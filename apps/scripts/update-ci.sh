@@ -109,10 +109,11 @@ check "resign refuses an expired manifest without --allow-expired" "$([[ $code -
 cp "$work/resigned/manifest.json" "$work/resigned/manifest.json.sig" "$work/www/"
 check "re-signed manifest: same version and sequence" \
     "$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["version"], m["sequence"])' "$work/www/manifest.json")" "99.0.0 3000"
-# Offered again: the client gets past the manifest checks to the download and the version
-# check of the artifact (the current build, not 99.0.0, so applying it fails there).
+# Offered again: the client accepts the re-signed manifest and downloads and verifies the
+# artifact against it (printed on stdout; applying it then fails, since the artifact is the
+# current build, and that message goes to River's log rather than to a fixed stream).
 fresh_state; run > /dev/null
-if grep -q "expired" "$work/out.log" || ! grep -q "did not report version 99.0.0" "$work/out.log"; then
+if grep -q "expired" "$work/out.log" || ! grep -q "downloaded and verified 99.0.0" "$work/out.log"; then
     echo "FAIL re-signed manifest not taken as an update"; sed 's/^/     | /' "$work/out.log"; fails=$((fails+1))
 else
     echo "ok   re-signed manifest taken as an update again"
