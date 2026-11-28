@@ -120,6 +120,11 @@ opt-level = 3
 [profile.wasm-release]
 inherits = "release"
 opt-level = 'z'
+# Not `strip = true` (inherited from release): on rustc 1.100 it removes the
+# `target_features` custom section, and wasm-bindgen then fails with "failed to
+# read wasm-bindgen data". dx strips afterwards via wasm-opt. UI-only profile;
+# the contract and delegate WASMs build with `--profile release`.
+strip = "debuginfo"
 
 [profile.wasm-dev]
 inherits = "dev"
