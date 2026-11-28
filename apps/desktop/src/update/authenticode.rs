@@ -21,8 +21,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, HANDLE, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
-    TRUST_E_SUBJECT_FORM_UNKNOWN,
+    CERT_E_CHAINING, CERT_E_UNTRUSTEDROOT, GetLastError, HANDLE, TRUST_E_NOSIGNATURE,
+    TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_COMMON_NAME,
@@ -30,8 +30,8 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
     WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 
@@ -53,11 +53,23 @@ impl std::fmt::Display for Signer {
 /// an untrusted root), or one it could not check.
 ///
 /// Revocation is not checked (the exe's bytes are already pinned by the signed manifest, and a
-/// revocation server that cannot be reached must not stop updates). Chain building may still
-/// fetch a missing intermediate or root the way Windows normally does: forbidding that would
-/// refuse every update on a machine that has not yet seen Microsoft's code-signing root, and
-/// the same call judges the running exe, so such a machine would never update at all.
+/// revocation server that cannot be reached must not stop updates). The first try uses only
+/// what this computer already has, so the usual case touches no network (this also runs when
+/// River starts). Only if that cannot build a chain to a trusted root does a second try let
+/// Windows fetch the missing root or intermediate the way it normally does: forbidding that
+/// would refuse every update on a machine that has not yet seen Microsoft's code-signing root,
+/// and the same call judges the running exe, so such a machine would never update at all.
 pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
+    match verify_file(exe, true) {
+        Err((CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING, _)) => verify_file(exe, false),
+        other => other,
+    }
+    .map_err(|(_, why)| why)
+}
+
+/// One WinVerifyTrust of `exe`; `cache_only` forbids fetching anything. The error carries
+/// WinVerifyTrust's status.
+fn verify_file(exe: &Path, cache_only: bool) -> Result<Option<Signer>, (i32, String)> {
     let wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -75,6 +87,9 @@ pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
     data.dwStateAction = WTD_STATEACTION_VERIFY;
     // WTD_REVOKE_NONE only stops checks beyond the policy's own; this stops those too.
     data.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+    if cache_only {
+        data.dwProvFlags |= WTD_CACHE_ONLY_URL_RETRIEVAL;
+    }
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: `data` and `file` (and `wide`, which `file` points into) outlive both calls; the
     // state WinVerifyTrust keeps in `data.hWVTStateData` is released by the CLOSE call below,
@@ -89,7 +104,12 @@ pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
     let result = match status {
         0 => unsafe { signer_from_state(data.hWVTStateData) }
             .map(Some)
-            .ok_or_else(|| "Windows trusted the signature but did not say who made it".into()),
+            .ok_or_else(|| {
+                (
+                    0,
+                    "Windows trusted the signature but did not say who made it".into(),
+                )
+            }),
         // Windows also answers NOSIGNATURE for a file it could not read; only these reasons
         // mean the file is there and unsigned (Microsoft's documented way to tell them apart).
         TRUST_E_NOSIGNATURE => {
@@ -104,15 +124,21 @@ pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
             {
                 Ok(None)
             } else {
-                Err(format!(
-                    "Windows could not read its signature (error {:#010x})",
-                    why as u32
+                Err((
+                    TRUST_E_NOSIGNATURE,
+                    format!(
+                        "Windows could not read its signature (error {:#010x})",
+                        why as u32
+                    ),
                 ))
             }
         }
-        other => Err(format!(
-            "Windows does not trust its signature (error {:#010x})",
-            other as u32
+        other => Err((
+            other,
+            format!(
+                "Windows does not trust its signature (error {:#010x})",
+                other as u32
+            ),
         )),
     };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -173,7 +199,8 @@ unsafe fn name_attr(cert: *const CERT_CONTEXT, oid: windows_sys::core::PCSTR) ->
             buf.len() as u32,
         )
     } as usize;
-    if n <= 1 || n > buf.len() {
+    // A result that fills the buffer may have been cut short.
+    if n <= 1 || n >= buf.len() {
         return None;
     }
     let s = String::from_utf16(&buf[..n - 1]).ok()?;
@@ -244,12 +271,17 @@ pub(super) mod tests {
     /// A real River release, signed by Azure Artifact Signing: the CI job downloads one into
     /// `RIVER_SIGNED_RELEASE_EXE` (apps.yml), so the check is proved against the chain River's
     /// releases actually carry, not only against Microsoft's own programs.
+    /// Required where `RIVER_REQUIRE_SIGNED_RELEASE_EXE` is set (the `other-platforms` job, at
+    /// job level, so deleting the fetch step fails rather than skips); other runs of the tests,
+    /// such as the release build's, skip it.
     #[test]
     fn a_river_release_is_signed_by_freenet() {
         let exe = std::env::var_os("RIVER_SIGNED_RELEASE_EXE");
         assert!(
-            exe.is_some() || std::env::var_os("CI").is_none(),
-            "CI must set RIVER_SIGNED_RELEASE_EXE"
+            exe.is_some()
+                || std::env::var_os("RIVER_REQUIRE_SIGNED_RELEASE_EXE")
+                    .is_none_or(|v| v.is_empty()),
+            "this job must set RIVER_SIGNED_RELEASE_EXE"
         );
         let Some(exe) = exe else {
             return;

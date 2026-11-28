@@ -106,6 +106,9 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # The Authenticode test must find the release exe the Windows step fetches.
+      RIVER_REQUIRE_SIGNED_RELEASE_EXE: ${{ matrix.os == 'windows-latest' && '1' || '' }}
     defaults:
       run:
         working-directory: apps
