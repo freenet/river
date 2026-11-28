@@ -83,8 +83,9 @@ check "newer sequence accepted" "$(run)" 10
 publish 99.0.0 1500
 check "replayed older manifest refused" "$(run)" 1; untouched "replay"
 
-# The monthly re-sign (update_tool resign): an expired manifest is refused, the same release
-# re-signed is accepted, and only a manifest the key itself signed is re-signed.
+# The re-sign (update_tool resign): an expired manifest is refused, the same manifest re-signed
+# (same sequence, later expiry) is accepted, and only a manifest the key itself signed is
+# re-signed. The automatic re-sign refuses an expired one; --allow-expired is the manual path.
 fresh_state; rm -rf "$work/pkg"; mkdir -p "$work/pkg/River"; cp "$install" "$work/pkg/River/river"
 tar -czf "$work/www/art.tar.gz" -C "$work/pkg" River
 "$tool" sign --key "$work/priv" --version 99.0.0 --released-at "$(( $(date +%s) - 40*86400 ))" \
@@ -98,11 +99,16 @@ set +e
     --out "$work/resign-other" > "$work/out.log" 2>&1; code=$?
 set -e
 check "resign refuses a manifest another key signed" "$([[ $code -ne 0 && ! -e $work/resign-other ]] && echo refused)" refused
+set +e
 "$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
-    --out "$work/resigned" > /dev/null
+    --out "$work/resign-expired" > "$work/out.log" 2>&1; code=$?
+set -e
+check "resign refuses an expired manifest without --allow-expired" "$([[ $code -ne 0 && ! -e $work/resign-expired ]] && echo refused)" refused
+"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+    --out "$work/resigned" --allow-expired > /dev/null
 cp "$work/resigned/manifest.json" "$work/resigned/manifest.json.sig" "$work/www/"
-check "re-signed manifest: same version, later sequence" \
-    "$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["version"], m["sequence"] > 3000)' "$work/www/manifest.json")" "99.0.0 True"
+check "re-signed manifest: same version and sequence" \
+    "$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["version"], m["sequence"])' "$work/www/manifest.json")" "99.0.0 3000"
 # Offered again: the client gets past the manifest checks to the download and the version
 # check of the artifact (the current build, not 99.0.0, so applying it fails there).
 fresh_state; run > /dev/null
@@ -112,6 +118,15 @@ else
     echo "ok   re-signed manifest taken as an update again"
 fi
 untouched "re-signed"
+
+# A client that already accepted a manifest takes its re-signed copy too: the same sequence is
+# not a replay.
+fresh_state; publish "$current" 4000
+check "before the re-sign: accepted" "$(run)" 10
+"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+    --out "$work/resigned2" --expires-in-days 60 > /dev/null
+cp "$work/resigned2/manifest.json" "$work/resigned2/manifest.json.sig" "$work/www/"
+check "after the re-sign, same client: accepted, not a replay" "$(run)" 10
 
 # A build with no key (what a release build is without RIVER_UPDATE_PUBKEY_HEX) says so.
 # Empty variables (an undefined workflow variable expands to "") count as unset.

@@ -1,0 +1,42 @@
+# Fails when River desktop's live update manifest is close to expiring (freenet/river#1090).
+#
+# nova re-signs it daily from 10 days before expiry (apps/scripts/resign-update-manifest.sh)
+# and emails when that fails. This is the check from outside nova, for the case where that
+# job never runs at all (cron entry gone, nova down, mail not delivered): a scheduled run that
+# fails is reported by GitHub to whoever last changed this schedule. An expired manifest stops
+# every installed River from seeing updates.
+name: Update manifest expiry
+
+on:
+  schedule:
+    - cron: "17 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  expiry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the live manifest's expiry
+        run: |
+          curl -fsS --max-time 60 --max-filesize 65536 -o manifest.json \
+            https://freenet.org/river/update/stable/manifest.json
+          python3 -I - manifest.json <<'EOF'
+          import json, sys, time
+          m = json.load(open(sys.argv[1]))
+          expires_at = m["expires_at"]
+          if not isinstance(expires_at, int):
+              sys.exit(f"expires_at is not a number: {expires_at!r}")
+          left = (expires_at - time.time()) / 86400
+          print(f"river {m.get('version')!r}: expires in {left:.1f} days")
+          if left < 5:
+              sys.exit(
+                  f"::error::The River desktop update manifest expires in {left:.1f} days. "
+                  "nova's daily re-sign (apps/scripts/resign-update-manifest.sh) has not renewed it; "
+                  "check its log (/tmp/river-manifest-resign.log on nova) or re-sign by hand "
+                  "(update_tool resign)."
+              )
+          EOF

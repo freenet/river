@@ -3,42 +3,57 @@
 #
 # The manifest at https://freenet.org/river/update/stable/manifest.json expires 30 days after it
 # is signed; an expired one makes every installed River report "the update manifest has expired"
-# and stop seeing updates. Run daily on nova, this re-signs the SAME release (`update_tool
-# resign`: same version and artifacts, a later sequence and expiry) once fewer than
-# RESIGN_WITHIN_DAYS (10) days are left, publishes it through a freenet/web pull request, and
-# checks the live copy. It emails only when something fails, so a quiet inbox means it worked;
-# with 10 days of margin, a failure leaves about ten daily retries and alerts before expiry.
+# and stop seeing updates. Run daily on nova, this re-signs the live manifest (`update_tool
+# resign`: same release, same sequence, later expiry) once fewer than RESIGN_WITHIN_DAYS (10)
+# days are left, publishes it through a freenet/web pull request, and checks the live copy. It
+# emails only when something fails, so with 10 days of margin a failure gets about ten daily
+# alerts and retries before anything expires. The `update-manifest-expiry` workflow checks the
+# live expiry from GitHub independently, in case this never runs at all.
 #
-# Cron (nova), from a checkout of main that is NOT updated automatically, because whatever it
-# runs reads the update key. Update it by hand after a reviewed change to this script or to
-# update_tool:
-#   23 9 * * * RESIGN_ALERT=<address> $HOME/code/freenet/river/manifest-resign/apps/scripts/resign-update-manifest.sh >> /tmp/river-manifest-resign.log 2>&1
+# Install (or update after a reviewed change to this script or update_tool), from a clean
+# checkout of main:
+#   apps/scripts/resign-update-manifest.sh --install
+# copies this script, a freshly built update_tool and the public key into RESIGN_HOME
+# (~/.local/share/river-manifest-resign) and prints the crontab line. The cron job runs only
+# that copy: nothing is built or fetched as code at run time, because the run reads the key.
 #
 # The key is ~/.freenet-signing/river-update.key (see ~/.claude/docs/release-signing.md); it is
 # only ever passed to update_tool by path and never printed. DRY_RUN=1 does everything up to
-# the push and prints what it would publish.
+# the push and prints what it would publish. RESIGN_ALERT (the address failures go to) is
+# required, and set in the crontab line, so no address lives in this public file.
 set -euo pipefail
 
+RESIGN_HOME=${RESIGN_HOME:-$HOME/.local/share/river-manifest-resign}
+
+if [[ "${1:-}" == "--install" ]]; then
+    apps="$(cd "$(dirname "$0")/.." && pwd)"
+    [[ -z "$(git -C "$apps" status --porcelain)" ]] || { echo "the checkout has changes; install from a clean main"; exit 1; }
+    (cd "$apps" && cargo build --locked --quiet --release -p river-desktop --example update_tool)
+    mkdir -p "$RESIGN_HOME"
+    install -m 0755 "$apps/target/release/examples/update_tool" "$RESIGN_HOME/update_tool"
+    install -m 0755 "$apps/scripts/resign-update-manifest.sh" "$RESIGN_HOME/resign-update-manifest.sh"
+    install -m 0644 "$apps/desktop/update-pubkey.hex" "$RESIGN_HOME/update-pubkey.hex"
+    git -C "$apps" rev-parse HEAD > "$RESIGN_HOME/installed-from"
+    echo "installed into $RESIGN_HOME from $(cat "$RESIGN_HOME/installed-from"). Crontab line:"
+    echo "23 9 * * * PATH=/usr/local/bin:/usr/bin:/bin RESIGN_ALERT=<address> $RESIGN_HOME/resign-update-manifest.sh >> /tmp/river-manifest-resign.log 2>&1"
+    exit 0
+fi
+
 KEY=${RIVER_UPDATE_KEY:-$HOME/.freenet-signing/river-update.key}
+TOOL=${RESIGN_TOOL:-$RESIGN_HOME/update_tool}
+PUBKEY_FILE=${RESIGN_PUBKEY_FILE:-$RESIGN_HOME/update-pubkey.hex}
 WITHIN_DAYS=${RESIGN_WITHIN_DAYS:-10}
 URL=${RIVER_MANIFEST_URL:-https://freenet.org/river/update/stable}
 WEB_REPO=${RESIGN_WEB_REPO:-freenet/web}
+WEB_GIT=${RESIGN_WEB_GIT:-https://github.com/$WEB_REPO.git}
 WEB_PATH=hugo-site/static/river/update/stable
 ALERT=${RESIGN_ALERT:?set RESIGN_ALERT to the address that gets failure mail}
 SENDMAIL=${RESIGN_SENDMAIL:-/usr/sbin/sendmail}
+GH=${RESIGN_GH:-gh}
 DRY_RUN=${DRY_RUN:-}
 
-apps="$(cd "$(dirname "$0")/.." && pwd)"
 log() { echo "$(date -u +%FT%TZ) resign-update-manifest: $*"; }
-
-work="$(mktemp -d "${RESIGN_WORK_PARENT:-$HOME/code/scratch}/river-manifest-resign.XXXXXX")"
-trace="$work/trace.log"
-exec 9> "${RESIGN_LOCK:-/tmp/river-manifest-resign.lock}"
-flock -n 9 || { log "another run holds the lock; skipping"; exit 0; }
-
-alert() { # $1 = subject
-    local body
-    body="$(tail -n 60 "$trace" 2>/dev/null)"
+mail_alert() { # $1 = subject, $2 = file whose tail goes in the body (may be missing)
     if {
         echo "To: $ALERT"
         echo "Subject: River desktop update manifest: $1"
@@ -46,98 +61,146 @@ alert() { # $1 = subject
         echo "resign-update-manifest.sh on $(hostname) failed: $1"
         echo
         echo "Live manifest: $URL/manifest.json (expires_at ${expires_at:-unknown}, now $(date +%s))."
-        echo "If it expires, every installed River stops seeing updates. Re-sign by hand:"
-        echo "apps/desktop/examples/update_tool.rs (resign), then freenet/web $WEB_PATH."
+        echo "If it expires, every installed River stops seeing updates. To re-sign by hand:"
+        echo "update_tool resign (apps/desktop/examples/update_tool.rs), then freenet/web $WEB_PATH."
         echo
         echo "Last lines of the run:"
-        echo "$body"
-    } | "$SENDMAIL" -t; then
-        log "alert mailed to $ALERT"
+        tail -n 60 "$2" 2>/dev/null || true
+    } | timeout 60 "$SENDMAIL" -t; then
+        log "alert mailed"
     else
         log "WARNING: sendmail failed; alert not delivered"
     fi
 }
-fail() { log "FAILED: $1"; alert "$1"; rm -rf "$work"; exit 1; }
-trap 'fail "unexpected error at line $LINENO (exit $?)"' ERR
 
-# Everything from here is also kept for the alert.
-exec > >(tee -a "$trace") 2>&1
+mkdir -p "$RESIGN_HOME"
+exec 9> "$RESIGN_HOME/lock"
+if ! flock -n 9; then
+    # A run takes minutes and this runs daily, so a held lock means a run is stuck.
+    log "a previous run still holds the lock"
+    mail_alert "a previous run is stuck (it still holds $RESIGN_HOME/lock)" /dev/null
+    exit 1
+fi
 
-pubkey="$(cat "$apps/desktop/update-pubkey.hex")"
-curl -fsS --max-time 60 -o "$work/live.json" "$URL/manifest.json" || fail "couldn't fetch $URL/manifest.json"
-curl -fsS --max-time 60 -o "$work/live.sig" "$URL/manifest.json.sig" || fail "couldn't fetch $URL/manifest.json.sig"
-field() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
-expires_at="$(field "$work/live.json" expires_at)"
+work="$(mktemp -d)"
+# This run's output, kept for the alert and copied to the cron log at exit. Written directly
+# (not through a pipe) so the tail an alert quotes is complete.
+trace="$RESIGN_HOME/last-run.log"
+: > "$trace"
+exec 3>&1
+exec >> "$trace" 2>&1
+trap 'cat "$trace" >&3' EXIT
+pr=""
+fail() {
+    log "FAILED: $1"
+    if [[ -n "$pr" ]]; then
+        # An unmerged re-sign must not be merged later by hand over something newer.
+        if timeout 120 "$GH" pr close "$pr" --repo "$WEB_REPO" --delete-branch > /dev/null 2>&1; then
+            log "closed $pr"
+        else
+            log "WARNING: couldn't close $pr"
+        fi
+    fi
+    mail_alert "$1" "$trace"
+    rm -rf "$work"
+    exit 1
+}
+trap 'fail "unexpected error at line $LINENO"' ERR
+
+# Checked every day, not only near expiry, so a broken setup alerts within a day of breaking
+# rather than in the last ten days.
+[[ -x "$TOOL" ]] || fail "update_tool is missing at $TOOL (run --install)"
+[[ -r "$PUBKEY_FILE" ]] || fail "the public key is missing at $PUBKEY_FILE (run --install)"
+[[ -r "$KEY" ]] || fail "the update key $KEY is not readable"
+[[ -x "$SENDMAIL" ]] || log "WARNING: $SENDMAIL is not executable, so failures cannot be mailed"
+timeout 60 "$GH" auth status > /dev/null 2>&1 || fail "gh is not logged in"
+pubkey="$(cat "$PUBKEY_FILE")"
+
+fetch() { # url file
+    curl -fsS --max-time 60 --max-filesize 65536 -o "$2" "$1"
+}
+fetch "$URL/manifest.json" "$work/live.json" || fail "couldn't fetch $URL/manifest.json"
+fetch "$URL/manifest.json.sig" "$work/live.sig" || fail "couldn't fetch $URL/manifest.json.sig"
+# Nothing is read from the manifest until it verifies, and then only through update_tool.
+expires_at="$("$TOOL" expires --pubkey "$pubkey" --manifest "$work/live.json" --sig "$work/live.sig")" \
+    || fail "the live manifest does not verify under the River update key"
+[[ "$expires_at" =~ ^[0-9]{1,12}$ ]] || fail "update_tool printed an unexpected expiry"
 now="$(date +%s)"
 left=$(( expires_at - now ))
 if (( left > WITHIN_DAYS * 86400 )); then
-    log "ok: river $(field "$work/live.json" version) expires in $(( left / 86400 )) days; nothing to do"
+    log "ok: the live manifest expires in $(( left / 86400 )) days; nothing to do"
     rm -rf "$work"
     exit 0
 fi
-log "river $(field "$work/live.json" version) expires in $(( left / 3600 )) hours: re-signing"
+log "the live manifest expires in $(( left / 3600 )) hours: re-signing"
 
-cd "$apps"
-nice -n 10 cargo build --locked --quiet -p river-desktop --example update_tool \
-    || fail "couldn't build update_tool"
-tool="$apps/target/debug/examples/update_tool"
-"$tool" verify --pubkey "$pubkey" --manifest "$work/live.json" --sig "$work/live.sig" \
-    || fail "the live manifest does not verify under update-pubkey.hex"
-[[ -r "$KEY" ]] || fail "the update key $KEY is not readable"
-"$tool" resign --key "$KEY" --manifest "$work/live.json" --sig "$work/live.sig" --out "$work/new" \
-    || fail "update_tool resign failed"
-"$tool" verify --pubkey "$pubkey" --manifest "$work/new/manifest.json" --sig "$work/new/manifest.json.sig" \
-    || fail "the re-signed manifest does not verify"
-sequence="$(field "$work/new/manifest.json" sequence)"
+# A clock far off would sign an expiry the installs judge differently.
+server_date="$(curl -fsSI --max-time 60 "$URL/manifest.json" | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -1)"
+server_now="$(date -d "$server_date" +%s 2>/dev/null)" || fail "couldn't read freenet.org's clock"
+[[ "$server_now" =~ ^[0-9]{1,12}$ ]] || fail "couldn't read freenet.org's clock"
+skew=$(( now - server_now ))
+(( ${skew#-} < 3600 )) || fail "this computer's clock differs from freenet.org's by ${skew}s"
 
-# Publish only on top of what is live: if freenet/web's main holds anything else (a release
-# merged since the fetch, a deploy still in flight), re-signing the older one would undo it.
-gitw() { git -C "$work/web" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
-gh auth status > /dev/null 2>&1 || fail "gh is not logged in"
-git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-    clone --quiet --depth 1 "https://github.com/$WEB_REPO.git" "$work/web" || fail "couldn't clone $WEB_REPO"
+# Publish only on top of what is live, and not while someone else's change to it is open: a
+# release merged or in review since the fetch would otherwise be raced.
+timeout 300 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+    clone --quiet --depth 1 "$WEB_GIT" "$work/web" || fail "couldn't clone $WEB_REPO"
 if ! cmp -s "$work/web/$WEB_PATH/manifest.json" "$work/live.json" \
     || ! cmp -s "$work/web/$WEB_PATH/manifest.json.sig" "$work/live.sig"; then
     fail "$WEB_REPO main does not hold the live manifest (a release or deploy in flight?); not re-signing over it"
 fi
-branch="river-manifest-resign-$sequence"
+open_prs="$(timeout 120 "$GH" pr list --repo "$WEB_REPO" --state open --json number,files \
+    --jq "[.[] | select(any(.files[]; .path | startswith(\"$WEB_PATH/\"))) | .number] | map(tostring) | join(\" \")")" \
+    || fail "couldn't list open $WEB_REPO pull requests"
+[[ -z "$open_prs" ]] || fail "open $WEB_REPO pull request(s) $open_prs change the manifest; merge or close them first"
+
+"$TOOL" resign --key "$KEY" --manifest "$work/live.json" --sig "$work/live.sig" --out "$work/new" \
+    || fail "update_tool resign failed"
+new_expiry="$("$TOOL" expires --pubkey "$pubkey" --manifest "$work/new/manifest.json" --sig "$work/new/manifest.json.sig")" \
+    || fail "the re-signed manifest does not verify"
+
+gitw() { timeout 300 git -C "$work/web" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+branch="river-manifest-resign-$new_expiry"
 gitw checkout --quiet -b "$branch"
 cp "$work/new/manifest.json" "$work/new/manifest.json.sig" "$work/web/$WEB_PATH/"
 gitw add "$WEB_PATH/manifest.json" "$WEB_PATH/manifest.json.sig"
-gitw -c user.name="River manifest re-sign" -c user.email="noreply@freenet.org" commit --quiet \
-    -m "chore(river): re-sign the desktop update manifest (sequence $sequence)" \
-    -m "Same release and artifacts, later sequence and expiry. Made by apps/scripts/resign-update-manifest.sh in freenet/river (#1090)."
+gitw -c user.name="River manifest re-sign" -c user.email="noreply@freenet.org" -c commit.gpgsign=false \
+    commit --quiet -m "chore(river): re-sign the desktop update manifest (expires_at $new_expiry)" \
+    -m "Same release and sequence, later expiry. Made by apps/scripts/resign-update-manifest.sh in freenet/river (#1090)."
 if [[ -n "$DRY_RUN" ]]; then
     log "DRY_RUN: would push $branch and merge it into $WEB_REPO:"
     gitw show --stat HEAD | sed 's/^/    /'
+    rm -rf "$RESIGN_HOME/dry-run"
+    cp -r "$work/new" "$RESIGN_HOME/dry-run"
+    log "DRY_RUN: the re-signed pair is in $RESIGN_HOME/dry-run"
     rm -rf "$work"
     exit 0
 fi
 gitw push --quiet origin "$branch" || fail "couldn't push $branch to $WEB_REPO"
-pr="$(cd "$work/web" && gh pr create --repo "$WEB_REPO" --base main --head "$branch" \
+pr="$(cd "$work/web" && timeout 120 "$GH" pr create --repo "$WEB_REPO" --base main --head "$branch" \
     --title "chore(river): re-sign the desktop update manifest" \
-    --body "The River desktop update manifest expires at $expires_at; this is the same release re-signed with a later sequence ($sequence) and expiry, by \`apps/scripts/resign-update-manifest.sh\` in freenet/river (#1090), verified with \`update_tool verify\` against \`apps/desktop/update-pubkey.hex\`.")" \
+    --body "The River desktop update manifest expires at $expires_at. This is the same manifest (same release, same sequence) re-signed to expire at $new_expiry, by \`apps/scripts/resign-update-manifest.sh\` in freenet/river (#1090), verified against \`apps/desktop/update-pubkey.hex\`.")" \
     || fail "couldn't open the pull request"
 log "opened $pr"
 head_sha="$(gitw rev-parse HEAD)"
 deadline=$(( $(date +%s) + 1800 ))
 while :; do
-    checks="$(gh pr checks "$pr" --json name,bucket 2>/dev/null || echo '[]')"
+    checks="$(timeout 120 "$GH" pr checks "$pr" --repo "$WEB_REPO" --json name,bucket 2>/dev/null || echo '[]')"
     if [[ "$checks" != "[]" ]] && ! grep -q '"pending"' <<< "$checks"; then break; fi
     (( $(date +%s) < deadline )) || fail "checks on $pr did not finish in 30 minutes"
     sleep 30
 done
 if grep -qE '"(fail|cancel)"' <<< "$checks"; then fail "a check did not pass on $pr: $checks"; fi
-gh pr merge "$pr" --squash --match-head-commit "$head_sha" || fail "couldn't merge $pr"
-log "merged $pr; waiting for freenet.org to serve sequence $sequence"
+timeout 120 "$GH" pr merge "$pr" --repo "$WEB_REPO" --squash --match-head-commit "$head_sha" \
+    || fail "couldn't merge $pr"
+merged="$pr"; pr=""
+log "merged $merged; waiting for freenet.org to serve it"
 deadline=$(( $(date +%s) + 1800 ))
-until curl -fsS --max-time 60 -o "$work/now.json" "$URL/manifest.json" 2>/dev/null \
-    && [[ "$(field "$work/now.json" sequence)" == "$sequence" ]]; do
-    (( $(date +%s) < deadline )) || fail "merged $pr, but freenet.org did not serve sequence $sequence within 30 minutes"
+until fetch "$URL/manifest.json" "$work/now.json" 2>/dev/null \
+    && fetch "$URL/manifest.json.sig" "$work/now.sig" 2>/dev/null \
+    && [[ "$("$TOOL" expires --pubkey "$pubkey" --manifest "$work/now.json" --sig "$work/now.sig" 2>/dev/null)" == "$new_expiry" ]]; do
+    (( $(date +%s) < deadline )) || fail "merged $merged, but freenet.org did not serve a verifying copy expiring at $new_expiry within 30 minutes"
     sleep 30
 done
-curl -fsS --max-time 60 -o "$work/now.sig" "$URL/manifest.json.sig" || fail "couldn't fetch the new signature"
-"$tool" verify --pubkey "$pubkey" --manifest "$work/now.json" --sig "$work/now.sig" \
-    || fail "freenet.org serves sequence $sequence but it does not verify (signature not deployed with it?)"
-log "done: river $(field "$work/now.json" version) re-signed, sequence $sequence, expires_at $(field "$work/now.json" expires_at)"
+log "done: the live manifest verifies and expires at $new_expiry"
 rm -rf "$work"

@@ -17,11 +17,17 @@
 //!     --sequence defaults to the current unix time, which rises with every signing.
 //!
 //! update_tool resign --key <private-key-file> --manifest <file> --sig <file> --out <dir> \
-//!       [--expires-in-days 30]
-//!     Sign the same release again with a later expiry: the manifest must verify under this
-//!     key (an expired one is fine), and everything in it is kept except `sequence` (now, and
-//!     always above the old one) and `expires_at` (now plus the days). `released_at` stays the
-//!     release's own time. What the monthly re-sign uses (`apps/scripts/resign-update-manifest.sh`).
+//!       [--expires-in-days 30] [--allow-expired]
+//!     Sign the same manifest again with a later expiry (now plus the days); everything else,
+//!     `sequence` included, is kept. The manifest must verify under this key and must not have
+//!     expired (`--allow-expired`, by hand only, re-signs one that has: check first that it is
+//!     the release that should be live). Keeping the sequence means installs take the re-signed
+//!     copy (they refuse only a LOWER sequence), a download already staged under it stays
+//!     current, and a re-signed older release can never outrank a newer one published since.
+//!     What the daily re-sign uses (`apps/scripts/resign-update-manifest.sh`).
+//!
+//! update_tool expires --pubkey <hex> --manifest <file> --sig <file>
+//!     Verify like `verify`, then print only `expires_at` (unix seconds), for scripts.
 //!
 //! update_tool check-key <hex>
 //!     Exit 0 if the 64 hex digits are an update-signing public key the app would accept in an
@@ -74,7 +80,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-use manifest::{Artifact, FORMAT, Manifest, signed_bytes, verify_and_parse};
+use manifest::{Artifact, FORMAT, MAX_FUTURE_SKEW_SECS, Manifest, signed_bytes, verify_and_parse};
 
 fn die(msg: &str) -> ! {
     eprintln!("update_tool: {msg}");
@@ -96,10 +102,11 @@ fn main() {
         ),
         Some("sign") => sign(args.collect()),
         Some("resign") => resign(args.collect()),
+        Some("expires") => expires(args.collect()),
         Some("verify") => verify(args.collect()),
         Some("check-key") => check_key(args.collect()),
         _ => die(
-            "usage: update_tool keygen|sign|resign|verify|check-key (see the top of \
+            "usage: update_tool keygen|sign|resign|expires|verify|check-key (see the top of \
              examples/update_tool.rs)",
         ),
     }
@@ -266,10 +273,11 @@ fn write_signed(manifest: &Manifest, key: &SigningKey, out: &str) {
 }
 
 fn resign(args: Vec<String>) {
-    let (o, extra) = options(args);
+    let (mut o, extra) = options_with_switches(args, &["allow-expired"]);
     if !extra.is_empty() {
         die("resign takes no --artifact: it keeps the release's own");
     }
+    let allow_expired = o.remove("allow-expired").is_some();
     let get = |k: &str| {
         o.get(k)
             .cloned()
@@ -296,21 +304,56 @@ fn resign(args: Vec<String>) {
         v.parse().unwrap_or_else(|_| die("bad --expires-in-days"))
     });
     let now = now();
-    let old_sequence = manifest.sequence;
-    manifest.sequence = now.max(old_sequence.saturating_add(1));
-    manifest.expires_at = days
+    if now > manifest.expires_at && !allow_expired {
+        die(
+            "the manifest has already expired; re-signing it automatically could bring back a \
+             release that was replaced. Check it is the one that should be live, then use \
+             --allow-expired",
+        );
+    }
+    // The installs' own limit: a sequence this far ahead of the clock is refused, so this
+    // clock is behind and anything signed now would be judged by a wrong idea of "now".
+    if manifest.sequence > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+        die("the manifest's sequence is more than a day ahead of this computer's clock");
+    }
+    let expires_at = days
         .checked_mul(86_400)
         .and_then(|d| now.checked_add(d))
         .unwrap_or_else(|| die("--expires-in-days is too large"));
+    if expires_at <= manifest.expires_at {
+        die("the new expiry would not be later than the current one; nothing to do");
+    }
+    let old_expiry = manifest.expires_at;
+    manifest.expires_at = expires_at;
     write_signed(&manifest, &key, &get("out"));
     println!(
-        "re-signed river {} (sequence {} -> {}, expires_at {})",
-        manifest.version, old_sequence, manifest.sequence, manifest.expires_at
+        "re-signed river {} (sequence {}, expires_at {} -> {})",
+        manifest.version, manifest.sequence, old_expiry, manifest.expires_at
     );
 }
 
-fn verify(args: Vec<String>) {
-    let (o, _) = options(args);
+/// `--name value` pairs as in [`options`], plus flags in `switches` that take no value.
+fn options_with_switches(
+    args: Vec<String>,
+    switches: &[&str],
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut rest = Vec::new();
+    let mut found = BTreeMap::new();
+    for a in args {
+        match a.strip_prefix("--").filter(|n| switches.contains(n)) {
+            Some(name) => {
+                found.insert(name.to_string(), String::new());
+            }
+            None => rest.push(a),
+        }
+    }
+    let (mut single, artifacts) = options(rest);
+    single.extend(found);
+    (single, artifacts)
+}
+
+/// Verify a manifest and its signature under `--pubkey`, or exit 1 saying why.
+fn verified(o: &BTreeMap<String, String>) -> Manifest {
     let get = |k: &str| {
         o.get(k)
             .cloned()
@@ -322,15 +365,23 @@ fn verify(args: Vec<String>) {
         .unwrap_or_else(|| die("bad --pubkey"));
     let manifest = fs::read(get("manifest")).unwrap_or_else(|e| die(&e.to_string()));
     let sig = fs::read(get("sig")).unwrap_or_else(|e| die(&e.to_string()));
-    match verify_and_parse(&manifest, &sig, &key) {
-        Ok(m) => println!(
-            "valid: river {} (sequence {}, {} artifacts)",
-            m.version,
-            m.sequence,
-            m.artifacts.len()
-        ),
-        Err(e) => die(&format!("invalid: {e}")),
-    }
+    verify_and_parse(&manifest, &sig, &key).unwrap_or_else(|e| die(&format!("invalid: {e}")))
+}
+
+fn expires(args: Vec<String>) {
+    let (o, _) = options(args);
+    println!("{}", verified(&o).expires_at);
+}
+
+fn verify(args: Vec<String>) {
+    let (o, _) = options(args);
+    let m = verified(&o);
+    println!(
+        "valid: river {} (sequence {}, {} artifacts)",
+        m.version,
+        m.sequence,
+        m.artifacts.len()
+    );
 }
 
 /// `check-key <hex>`: the same test the app applies to a key named by an update-key record.
