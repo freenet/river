@@ -16,6 +16,13 @@
 //!     Hash each artifact, write <dir>/manifest.json and <dir>/manifest.json.sig.
 //!     --sequence defaults to the current unix time, which rises with every signing.
 //!
+//! update_tool resign --key <private-key-file> --manifest <file> --sig <file> --out <dir> \
+//!       [--expires-in-days 30]
+//!     Sign the same release again with a later expiry: the manifest must verify under this
+//!     key (an expired one is fine), and everything in it is kept except `sequence` (now, and
+//!     always above the old one) and `expires_at` (now plus the days). `released_at` stays the
+//!     release's own time. What the monthly re-sign uses (`apps/scripts/resign-update-manifest.sh`).
+//!
 //! update_tool check-key <hex>
 //!     Exit 0 if the 64 hex digits are an update-signing public key the app would accept in an
 //!     update-key record (a canonical point, not weak, not all zero), else 1.
@@ -45,7 +52,9 @@
 //!    of the freenet/web repository and merge it. freenet.org is GitHub Pages: a deploy
 //!    publishes both files together, and caches serve the old pair for up to about ten minutes.
 //! 3. Sign again before `expires_at`, even with no new release, or clients stop seeing updates
-//!    ("the update manifest has expired"). A monthly re-sign keeps the 30-day window open.
+//!    ("the update manifest has expired"). `apps/scripts/resign-update-manifest.sh`, run daily
+//!    on nova, does this with `resign` when fewer than ten days are left, and emails when it
+//!    cannot.
 //!
 //! Keep the private key off any machine that builds untrusted code, and out of CI logs.
 
@@ -86,9 +95,13 @@ fn main() {
                 .unwrap_or_else(|| die("keygen needs a file name")),
         ),
         Some("sign") => sign(args.collect()),
+        Some("resign") => resign(args.collect()),
         Some("verify") => verify(args.collect()),
         Some("check-key") => check_key(args.collect()),
-        _ => die("usage: update_tool keygen|sign|verify (see the top of examples/update_tool.rs)"),
+        _ => die(
+            "usage: update_tool keygen|sign|resign|verify|check-key (see the top of \
+             examples/update_tool.rs)",
+        ),
     }
 }
 
@@ -231,20 +244,68 @@ fn sign(args: Vec<String>) {
         notes: o.get("notes").cloned().unwrap_or_default(),
         artifacts: map,
     };
+    write_signed(&manifest, &key, &get("out"));
+    println!(
+        "signed river {} (sequence {})",
+        manifest.version, manifest.sequence
+    );
+}
+
+/// Sign `manifest`, check it the way the app does, and write the pair into `out`.
+fn write_signed(manifest: &Manifest, key: &SigningKey, out: &str) {
     let bytes = manifest.canonical_bytes();
     let signature = key.sign(&signed_bytes(&bytes)).to_bytes();
     // The same checks the app makes, so a manifest it would refuse is never written.
     if let Err(e) = verify_and_parse(&bytes, &signature, &key.verifying_key().to_bytes()) {
         die(&format!("the manifest is not valid: {e}"));
     }
-    let out = get("out");
-    fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("couldn't create {out}: {e}")));
+    fs::create_dir_all(out).unwrap_or_else(|e| die(&format!("couldn't create {out}: {e}")));
     fs::write(format!("{out}/manifest.json"), &bytes).unwrap_or_else(|e| die(&e.to_string()));
     fs::write(format!("{out}/manifest.json.sig"), signature)
         .unwrap_or_else(|e| die(&e.to_string()));
+}
+
+fn resign(args: Vec<String>) {
+    let (o, extra) = options(args);
+    if !extra.is_empty() {
+        die("resign takes no --artifact: it keeps the release's own");
+    }
+    let get = |k: &str| {
+        o.get(k)
+            .cloned()
+            .unwrap_or_else(|| die(&format!("--{k} is required")))
+    };
+    let key = load_key(&get("key"));
+    let read = |k: &str| {
+        let path = get(k);
+        fs::read(&path).unwrap_or_else(|e| die(&format!("couldn't read {path}: {e}")))
+    };
+    // Only what this key signed is signed again, so a manifest someone else put in place
+    // cannot be given this key's signature.
+    let mut manifest = verify_and_parse(
+        &read("manifest"),
+        &read("sig"),
+        &key.verifying_key().to_bytes(),
+    )
+    .unwrap_or_else(|e| {
+        die(&format!(
+            "the current manifest does not verify under this key: {e}"
+        ))
+    });
+    let days: u64 = o.get("expires-in-days").map_or(30, |v| {
+        v.parse().unwrap_or_else(|_| die("bad --expires-in-days"))
+    });
+    let now = now();
+    let old_sequence = manifest.sequence;
+    manifest.sequence = now.max(old_sequence.saturating_add(1));
+    manifest.expires_at = days
+        .checked_mul(86_400)
+        .and_then(|d| now.checked_add(d))
+        .unwrap_or_else(|| die("--expires-in-days is too large"));
+    write_signed(&manifest, &key, &get("out"));
     println!(
-        "signed river {} (sequence {})",
-        manifest.version, manifest.sequence
+        "re-signed river {} (sequence {} -> {}, expires_at {})",
+        manifest.version, old_sequence, manifest.sequence, manifest.expires_at
     );
 }
 

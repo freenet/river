@@ -83,6 +83,36 @@ check "newer sequence accepted" "$(run)" 10
 publish 99.0.0 1500
 check "replayed older manifest refused" "$(run)" 1; untouched "replay"
 
+# The monthly re-sign (update_tool resign): an expired manifest is refused, the same release
+# re-signed is accepted, and only a manifest the key itself signed is re-signed.
+fresh_state; rm -rf "$work/pkg"; mkdir -p "$work/pkg/River"; cp "$install" "$work/pkg/River/river"
+tar -czf "$work/www/art.tar.gz" -C "$work/pkg" River
+"$tool" sign --key "$work/priv" --version 99.0.0 --released-at "$(( $(date +%s) - 40*86400 ))" \
+    --expires-in-days 30 --sequence 3000 --out "$work/www" \
+    --artifact "$arch=http://127.0.0.1:$port/art.tar.gz=$work/www/art.tar.gz" > /dev/null
+check "expired manifest refused" "$(run)" 1; untouched "expired"
+grep -q "expired" "$work/out.log" && echo "ok   expired manifest: says it expired" \
+    || { echo "FAIL expired manifest: no mention of expiry"; sed 's/^/     | /' "$work/out.log"; fails=$((fails+1)); }
+set +e
+"$tool" resign --key "$work/other" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+    --out "$work/resign-other" > "$work/out.log" 2>&1; code=$?
+set -e
+check "resign refuses a manifest another key signed" "$([[ $code -ne 0 && ! -e $work/resign-other ]] && echo refused)" refused
+"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+    --out "$work/resigned" > /dev/null
+cp "$work/resigned/manifest.json" "$work/resigned/manifest.json.sig" "$work/www/"
+check "re-signed manifest: same version, later sequence" \
+    "$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["version"], m["sequence"] > 3000)' "$work/www/manifest.json")" "99.0.0 True"
+# Offered again: the client gets past the manifest checks to the download and the version
+# check of the artifact (the current build, not 99.0.0, so applying it fails there).
+fresh_state; run > /dev/null
+if grep -q "expired" "$work/out.log" || ! grep -q "did not report version 99.0.0" "$work/out.log"; then
+    echo "FAIL re-signed manifest not taken as an update"; sed 's/^/     | /' "$work/out.log"; fails=$((fails+1))
+else
+    echo "ok   re-signed manifest taken as an update again"
+fi
+untouched "re-signed"
+
 # A build with no key (what a release build is without RIVER_UPDATE_PUBKEY_HEX) says so.
 # Empty variables (an undefined workflow variable expands to "") count as unset.
 RIVER_UPDATE_PUBKEY_HEX= RIVER_UPDATE_MIN_VERSION= RIVER_UPDATE_MIN_SEQUENCE= \
