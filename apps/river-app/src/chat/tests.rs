@@ -2694,6 +2694,57 @@ fn a_private_room_says_so() {
     assert!(rt.find("details-secret").is_some());
 }
 
+/// The text of the element keyed `key`.
+fn text_of(rt: &Runtime<RiverApp>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .and_then(|e| e.text)
+}
+
+#[test]
+fn a_public_rooms_details_show_the_web_uis_link_and_a_private_room_shows_none() {
+    // The id the web UI's link opens, read from the file the web UI includes.
+    let id = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../published-contract/contract-id.txt"
+    ))
+    .unwrap();
+    for room in ["town-square", super::example::EMPTY_ROOM] {
+        let mut rt = render(from_node(room), WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        let owner = rt.state.chat.room().unwrap().details.owner_key.clone();
+        let want = format!("https://freenet.org/open#{}/?room={owner}", id.trim());
+        assert_eq!(
+            text_of(&rt, "details-public-link-value").as_deref(),
+            Some(want.as_str()),
+            "{room}"
+        );
+        assert!(rt.find("details-public-link-copy").is_some(), "{room}");
+        assert!(shows(&rt, "Anyone with this link can read the room."));
+    }
+    let mut rt = render(from_node(PRIVATE_ROOM), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(rt.find("details-public-link").is_none());
+    assert!(rt.find("details-public-link-copy").is_none());
+}
+
+/// The link is built as the web UI builds it. If the web format changes, this fails.
+#[test]
+fn the_public_link_format_is_the_web_uis() {
+    let web = include_str!("../../../../ui/src/public_room.rs");
+    assert!(
+        web.contains(r#""https://freenet.org/open#{}/?{ROOM_PARAM}={room_param}""#),
+        "ui/src/public_room.rs builds the link differently"
+    );
+    assert!(web.contains(r#"pub const ROOM_PARAM: &str = "room";"#));
+    let id = include_str!("../../../../published-contract/contract-id.txt").trim();
+    assert_eq!(
+        super::details::public_room_link("KEY"),
+        format!("https://freenet.org/open#{id}/?room=KEY")
+    );
+}
+
 /// The top edge of the element keyed `key`.
 fn top(rt: &Runtime<RiverApp>, key: &str) -> f32 {
     rt.elements()
