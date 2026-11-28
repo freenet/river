@@ -18,7 +18,10 @@
 //! 3. At apply time, the stored manifest's signature and rules again, and the stored artifact's
 //!    hash again ([`Updater::apply`]): a file left on disk by an earlier run is not trusted
 //!    for having been checked then.
-//! 4. The unpacked binary must run and report the manifest's version ([`platform::Installer::prepare`]).
+//! 4. On macOS and Windows, the unpacked build must be signed by the same developer as the
+//!    running one (Developer ID team and identifier; Authenticode organization), checked
+//!    before it first runs. Then the binary must run and report the manifest's version
+//!    ([`platform::Installer::prepare`]).
 //!
 //! # The update-key record (key rotation and revocation, freenet/river#927)
 //!
@@ -105,6 +108,8 @@
 //! the preflight `--version` run before the swap exists to catch that case first, and the kept
 //! copy of the old binary is in `previous/` for a manual restore.
 
+#[cfg(windows)]
+mod authenticode;
 pub mod host;
 pub mod keyrecord;
 #[cfg(target_os = "linux")]

@@ -93,4 +93,6 @@ Pull requests that touch the packaging run the build and package jobs on all thr
 | `APPLE_ASC_API_KEY_P8_BASE64`, `APPLE_ASC_API_KEY_ID`, `APPLE_ASC_API_KEY_ISSUER_ID` | Notarization |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | Windows signing. The Entra federated credential is for `repo:freenet/river:environment:release` |
 
+Installed copies hold each update to the signer of the copy that is running: on macOS the Developer ID team and bundle identifier, on Windows the organization (O) and common name (CN) of the Authenticode certificate (`apps/desktop/src/update/authenticode.rs`; Azure's certificates and intermediate CAs rotate every few days, the validated name does not). **Changing the macOS team, or the Windows signing identity's O or CN, stops every installed copy from updating**: each refuses the new build and keeps running the old one, so its users must download the new version by hand once.
+
 `SHA256SUMS.txt` is not signed. **Never use `FREENET_RELEASE_SIGNING_KEY` here**: it is the Freenet updater's trust root.

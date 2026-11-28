@@ -11,11 +11,14 @@
 //! folder) or from a folder River cannot write to (Program Files without administrator rights)
 //! is not updated, and the message says what to do instead.
 //!
+//! The new exe must also carry an Authenticode signature Windows trusts, from the same
+//! organization as the running one ([`super::authenticode`]), checked before it is first run.
+//! The update key stays the trust anchor (the exe's bytes are fixed by the SHA-256 in the
+//! signed manifest); the signature check means the update key alone cannot install an exe that
+//! River's developer did not sign. A running River that is not signed itself (a build made by
+//! hand) does not update, because there is nothing to hold the new exe to.
+//!
 //! What this does not do:
-//! - Check the new exe's Authenticode signature. As on Linux, the trust anchor is the update
-//!   key: the exe's bytes are fixed by the SHA-256 in the signed manifest, and the exe is run
-//!   (`--version`) only after that matched. macOS adds a check of the Developer ID team because
-//!   macOS itself refuses a bundle whose signature is broken; Windows runs an exe either way.
 //! - Survive a crash in the moment between the two renames of a swap. If that happens no
 //!   `river.exe` is in the folder (the old one is the `.river-old-*.exe` beside it, and a copy is
 //!   in River's data folder under `update/previous/`), and no River is left to notice. A
@@ -26,7 +29,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
+
+use super::authenticode::{Signer, signer_of};
 
 use super::platform::{Installer, Support};
 use super::unpack::{MAX_UNPACKED, copy_hashing, preflight};
@@ -153,8 +159,22 @@ fn dir_is_writable(dir: &Path) -> bool {
         .is_ok()
 }
 
+/// What a new exe's signature must show.
+#[derive(Clone, Debug)]
+pub enum Check {
+    /// A signature Windows trusts, naming this organization. What a release uses.
+    SameSigner(Signer),
+    /// Nothing. Tests only: a test runner cannot sign the programs it builds. Does not exist
+    /// outside tests.
+    #[cfg(test)]
+    Unchecked,
+}
+
 pub struct WindowsInstaller {
     exe: PathBuf,
+    /// The check a new exe must pass, once known. `Some(None)`: the running exe is not signed.
+    /// A failure to find out is not kept, so the next update check asks again.
+    check: Mutex<Option<Option<Check>>>,
     /// Tests run from the temporary folder, which [`classify`] rightly refuses.
     #[cfg(test)]
     anywhere: bool,
@@ -171,18 +191,69 @@ impl WindowsInstaller {
         let exe = exe.canonicalize().map(|p| plain(&p)).unwrap_or(exe);
         WindowsInstaller {
             exe,
+            check: Mutex::new(None),
             #[cfg(test)]
             anywhere: false,
         }
     }
 
-    /// An installer whose install may be in the temporary folder.
+    /// An installer whose install may be in the temporary folder, and whose new exes are not
+    /// checked for a signature (test programs are unsigned).
     #[cfg(test)]
     pub fn anywhere(exe: PathBuf) -> WindowsInstaller {
+        WindowsInstaller::with_check(exe, Some(Check::Unchecked))
+    }
+
+    /// As [`Self::anywhere`], working out the check from the running exe as the app does.
+    #[cfg(test)]
+    pub fn anywhere_signed(exe: PathBuf) -> WindowsInstaller {
         WindowsInstaller {
             anywhere: true,
             ..WindowsInstaller::at(exe)
         }
+    }
+
+    /// As [`Self::anywhere`], requiring `check` of a new exe.
+    #[cfg(test)]
+    pub fn with_check(exe: PathBuf, check: Option<Check>) -> WindowsInstaller {
+        WindowsInstaller {
+            anywhere: true,
+            check: Mutex::new(Some(check)),
+            ..WindowsInstaller::at(exe)
+        }
+    }
+
+    /// `Ok(None)`: the running exe is not signed, so nothing can be required of a new one.
+    fn check(&self, install_path: &Path) -> Result<Option<Check>, String> {
+        if let Some(check) = self.check.lock().unwrap().as_ref() {
+            return Ok(check.clone());
+        }
+        // Not under the lock: `support()` is asked from the UI.
+        let check = signer_of(install_path)?.map(Check::SameSigner);
+        *self.check.lock().unwrap() = Some(check.clone());
+        Ok(check)
+    }
+}
+
+/// Refuse `exe` unless it passes `check`.
+fn verify(exe: &Path, check: &Check) -> Result<(), String> {
+    // Exhaustive, so a new variant cannot fall through to "accept".
+    #[allow(clippy::infallible_destructuring_match)]
+    let want = match check {
+        Check::SameSigner(want) => want,
+        #[cfg(test)]
+        Check::Unchecked => return Ok(()),
+    };
+    match signer_of(exe) {
+        Ok(Some(got)) if &got == want => Ok(()),
+        Ok(Some(got)) => Err(format!(
+            "the new River is signed by {got}, not by {want} like this one, so River will not \
+             install it"
+        )),
+        Ok(None) => {
+            Err("the new River is not signed by its developer, so River will not install it".into())
+        }
+        Err(e) => Err(format!("the new River was not installed: {e}")),
     }
 }
 
@@ -248,10 +319,32 @@ impl Installer for WindowsInstaller {
         let temp_dir = (!self.anywhere).then_some(temp.as_path());
         #[cfg(not(test))]
         let temp_dir = Some(temp.as_path());
-        classify(&Environment {
+        let support = classify(&Environment {
             exe: &self.exe,
             temp_dir,
-        })
+        });
+        if let Support::Replaceable { install_path } = &support {
+            match self.check(install_path) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Support::Unsupported(
+                        "This copy of River is not signed by its developer, so River can't \
+                         check that an update comes from the same place. Download the new \
+                         version from github.com/freenet/river/releases."
+                            .into(),
+                    );
+                }
+                Err(e) => {
+                    return Support::Unsupported(format!(
+                        "River couldn't check its own signature ({e}), so it can't update \
+                         itself. It will try again at the next update check; if this keeps \
+                         happening, download the new version from \
+                         github.com/freenet/river/releases."
+                    ));
+                }
+            }
+        }
+        support
     }
 
     fn prepare(
@@ -263,6 +356,9 @@ impl Installer for WindowsInstaller {
         let dir = install_path
             .parent()
             .ok_or("the install path has no directory")?;
+        let check = self.check(install_path)?.ok_or(
+            "this copy of River is not signed by its developer, so River can't check the update",
+        )?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".river-update-")
             .suffix(".exe")
@@ -273,7 +369,8 @@ impl Installer for WindowsInstaller {
         let (file, path) = tmp.keep().map_err(|e| e.to_string())?;
         // Windows will not run a file that is open for writing.
         drop(file);
-        if let Err(e) = preflight(&path, version) {
+        // Before the new exe is first run.
+        if let Err(e) = verify(&path, &check).and_then(|()| preflight(&path, version)) {
             let _ = retry_in_use(|| fs::remove_file(&path));
             return Err(e);
         }
@@ -586,7 +683,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
         let folder = install.parent().unwrap();
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let new = fs::read(testexe::build("0.2.0")).unwrap();
         let art = dir.path().join("a.zip");
         // The packaged layout: a folder holding river.exe, the licence and a README.
@@ -667,7 +764,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
         let folder = install.parent().unwrap().to_path_buf();
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let install = installer.exe.clone();
         let old_bytes = fs::read(&install).unwrap();
         let prepared = folder.join(".river-update-test.exe");
@@ -710,7 +807,7 @@ mod tests {
     fn a_tampered_previous_copy_is_not_restored() {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.2.0");
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let previous = dir.path().join("previous.exe");
         fs::copy(testexe::build("0.1.0"), &previous).unwrap();
         let sha = installer.fingerprint(&previous).unwrap();
@@ -726,7 +823,7 @@ mod tests {
     fn a_changed_install_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let prepared = install.with_file_name(".river-update-x.exe");
         fs::copy(testexe::build("0.2.0"), &prepared).unwrap();
         let previous = dir.path().join("prev/river-0.1.0");
@@ -742,7 +839,7 @@ mod tests {
     fn a_failed_swap_puts_the_running_exe_back() {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let old = run_from(&installer.exe);
         // The prepared file is missing: the second rename fails after the first moved the
         // running exe aside, which must be undone.
@@ -766,7 +863,7 @@ mod tests {
     fn a_swap_whose_undo_fails_puts_the_kept_copy_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
-        let installer = WindowsInstaller::at(install.clone());
+        let installer = WindowsInstaller::anywhere(install.clone());
         let old = run_from(&installer.exe);
         let prepared = install.with_file_name(".river-update-x.exe");
         fs::copy(testexe::build("0.2.0"), &prepared).unwrap();
@@ -820,7 +917,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let install = install_of(dir.path(), "0.1.0");
         let mark = dir.path().join("mark");
-        let mut child = WindowsInstaller::at(install.clone())
+        let mut child = WindowsInstaller::anywhere(install.clone())
             .spawn(
                 &install,
                 &["--mark".into()],
@@ -829,5 +926,154 @@ mod tests {
             .unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(fs::read_to_string(&mark).unwrap(), "river 0.1.0");
+    }
+
+    #[test]
+    fn an_unsigned_river_does_not_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = install_of(dir.path(), "0.1.0");
+        let support = WindowsInstaller::with_check(install.clone(), None).support();
+        let Support::Unsupported(why) = support else {
+            panic!("{support:?}")
+        };
+        assert!(why.contains("not signed"), "{why}");
+
+        // The installer the app uses works the running exe's signer out itself, and refuses
+        // to prepare anything for an unsigned one.
+        let art = dir.path().join("a.zip");
+        let new = fs::read(testexe::build("0.2.0")).unwrap();
+        fs::write(&art, zip_of(&[("river.exe", &new)])).unwrap();
+        let err = WindowsInstaller::at(install.clone())
+            .prepare(fs::File::open(&art).unwrap(), Version(0, 2, 0), &install)
+            .unwrap_err();
+        assert!(err.contains("not signed"), "{err}");
+        assert_eq!(fs::read_dir(install.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn prepare_checks_the_signer_before_it_runs_the_new_exe() {
+        let Some(program) = crate::update::authenticode::tests::signed_or_skip() else {
+            return;
+        };
+        let microsoft = signer_of(&program).unwrap().unwrap();
+        let freenet = Signer {
+            organization: "Freenet Project Inc".into(),
+            common_name: "Freenet Project Inc".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let install = install_of(dir.path(), "0.1.0");
+        let folder = install.parent().unwrap();
+        let art = dir.path().join("a.zip");
+        let prepare = |check: Check, exe: &[u8]| {
+            fs::write(&art, zip_of(&[("River/river.exe", exe)])).unwrap();
+            WindowsInstaller::with_check(install.clone(), Some(check))
+                .prepare(fs::File::open(&art).unwrap(), Version(0, 2, 0), &install)
+                .unwrap_err()
+        };
+        let signed = fs::read(&program).unwrap();
+        let unsigned = fs::read(testexe::build("0.2.0")).unwrap();
+
+        let err = prepare(Check::SameSigner(freenet.clone()), &unsigned);
+        assert!(err.contains("not signed by its developer"), "{err}");
+        // An unsigned exe that would also fail the version check: refused for its signature,
+        // so it was never run.
+        let old = fs::read(testexe::build("0.1.0")).unwrap();
+        let err = prepare(Check::SameSigner(freenet.clone()), &old);
+        assert!(err.contains("not signed by its developer"), "{err}");
+        let err = prepare(Check::SameSigner(freenet), &signed);
+        assert!(err.contains("Microsoft Corporation"), "{err}");
+        // The right signer passes the signature check, so the version check is what refuses
+        // it: the signature was checked first.
+        // (A copied program may not even start away from its folder; either way it was run.)
+        let err = prepare(Check::SameSigner(microsoft.clone()), &signed);
+        assert!(
+            err.contains("did not report version") || err.contains("does not run"),
+            "{err}"
+        );
+        // A byte changed after signing breaks the signature.
+        let mut tampered = signed.clone();
+        let mid = tampered.len() / 3;
+        tampered[mid] ^= 0xff;
+        let err = prepare(Check::SameSigner(microsoft), &tampered);
+        assert!(err.contains("does not trust"), "{err}");
+
+        let left: Vec<_> = fs::read_dir(folder).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "refused exes are not left behind: {left:?}");
+    }
+
+    #[test]
+    fn a_signed_river_holds_updates_to_its_own_signer() {
+        let Some(program) = crate::update::authenticode::tests::signed_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("River");
+        fs::create_dir_all(&folder).unwrap();
+        let install = folder.join("river.exe");
+        fs::copy(&program, &install).unwrap();
+        let installer = WindowsInstaller::anywhere_signed(install.clone());
+        let support = installer.support();
+        let Support::Replaceable { install_path } = support else {
+            panic!("{support:?}")
+        };
+        let microsoft = signer_of(&program).unwrap().unwrap();
+        assert!(
+            matches!(installer.check(&install_path), Ok(Some(Check::SameSigner(s))) if s == microsoft)
+        );
+
+        let art = dir.path().join("a.zip");
+        let unsigned = fs::read(testexe::build("0.2.0")).unwrap();
+        fs::write(&art, zip_of(&[("river.exe", &unsigned)])).unwrap();
+        let err = installer
+            .prepare(
+                fs::File::open(&art).unwrap(),
+                Version(0, 2, 0),
+                &install_path,
+            )
+            .unwrap_err();
+        assert!(err.contains("not signed by its developer"), "{err}");
+        let signed = fs::read(&program).unwrap();
+        fs::write(&art, zip_of(&[("river.exe", &signed)])).unwrap();
+        let err = installer
+            .prepare(
+                fs::File::open(&art).unwrap(),
+                Version(0, 2, 0),
+                &install_path,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("did not report version") || err.contains("does not run"),
+            "the same signer passes the signature check: {err}"
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_self_check_is_not_kept() {
+        let Some(program) = crate::update::authenticode::tests::signed_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("River");
+        fs::create_dir_all(&folder).unwrap();
+        let install = folder.join("river.exe");
+        let good = fs::read(&program).unwrap();
+        let mut broken = good.clone();
+        let mid = broken.len() / 3;
+        broken[mid] ^= 0xff;
+        fs::write(&install, &broken).unwrap();
+        let installer = WindowsInstaller::anywhere_signed(install.clone());
+        let support = installer.support();
+        let Support::Unsupported(why) = support else {
+            panic!("a running exe with a broken signature: {support:?}")
+        };
+        assert!(why.contains("couldn't check its own signature"), "{why}");
+        // Once the signature checks out, the next check says so.
+        fs::write(&install, &good).unwrap();
+        let support = installer.support();
+        assert!(
+            matches!(support, Support::Replaceable { .. }),
+            "{support:?}"
+        );
     }
 }
