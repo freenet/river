@@ -312,6 +312,12 @@ jobs:
       - name: Self-update checks
         run: scripts/update-ci.sh
 
+      # The daily manifest re-sign (scripts/resign-update-manifest.sh) against a local server,
+      # a local repository and stubbed gh and sendmail: it re-signs to the same release, never
+      # evaluates an unverified manifest, and mails on each refusal (see the script's header).
+      - name: Manifest re-sign checks
+        run: scripts/resign-ci.sh
+
   # The app on two Freenet nodes River never ran on (apps/scripts/fresh-node-e2e.sh):
   # it registers the chat delegate on each, creates a room and an invitation on one,
   # joins from it on the other, and each receives the other's message. Runs on two pinned
