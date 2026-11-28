@@ -29,6 +29,7 @@ mod release;
 mod single;
 mod tray;
 mod update;
+mod window_place;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -214,7 +215,11 @@ fn main() {
     let mut app = app
         .keep_running()
         .on_close(background::on_close)
-        .on_window(move |window| badge.attach(window));
+        .on_window(move |window| {
+            badge.attach(window);
+            window_place::attach(window);
+        })
+        .on_quit(|_, _| window_place::save_now());
     if background_start && tray_expected {
         windowless.store(true, std::sync::atomic::Ordering::Release);
         app = app.windowless();
@@ -223,7 +228,17 @@ fn main() {
     // The same id the notifications use; the entry is packaging/linux/org.freenet.River.desktop.
     #[cfg(target_os = "linux")]
     rune::set_app_id("org.freenet.River");
-    app.run();
+    // The window opens where it was last, on a display that is still there. Rune lists the
+    // displays only to a window factory, so the app is started through one.
+    let saved = river_app::window_state::load();
+    rune::run_windows_with(rune::RunOptions::default(), move |displays| {
+        let spec = rune::WindowSpec::from_app("river", app);
+        let (options, maximized) =
+            window_place::open_options(spec.options.clone(), saved, displays);
+        let mut spec = spec;
+        spec.options = options;
+        [spec.maximized(maximized)]
+    });
     // The window closed normally: this start was not a failed one.
     if let Some(u) = on_exit {
         u.clean_exit(started.elapsed());

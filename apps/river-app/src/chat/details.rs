@@ -825,6 +825,25 @@ fn technical(d: &Details, form: &DetailsForm, p: &Palette) -> El {
     )
 }
 
+/// The River web app's contract id, which a public link opens. The web UI reads the same file
+/// (`ui/src/public_room.rs`).
+const RIVER_WEB_APP: &str = include_str!("../../../../published-contract/contract-id.txt");
+
+/// The web UI's public link for the room with this owner key (base58):
+/// `https://freenet.org/open#<River web app id>/?room=<owner key>`, as
+/// `public_room::link_for` builds it.
+pub(super) fn public_room_link(owner_key: &str) -> String {
+    format!(
+        "https://freenet.org/open#{}/?room={owner_key}",
+        RIVER_WEB_APP.trim()
+    )
+}
+
+/// The link for a public room; none for a private one, which cannot be opened from its address.
+fn public_link(room: &Room) -> Option<String> {
+    (!room.private).then(|| public_room_link(&room.details.owner_key))
+}
+
 /// What a member sees of the limits: one plain line each, in the room's own units.
 fn limit_rows(d: &Details, p: &Palette) -> Vec<El> {
     let l = &d.limits;
@@ -1152,6 +1171,17 @@ pub(super) fn details_modal(
         owner_link(room, editable, &p),
         &p,
     ));
+    if let Some(link) = public_link(room) {
+        facts = facts.child(copy_field(
+            "details-public-link",
+            "Public link",
+            Some("Anyone with this link can read the room. They cannot post until they join."),
+            &link,
+            "Copy public link",
+            KEY_TEXT,
+            &p,
+        ));
+    }
     if !editable {
         // What matters to a member: how full the room is and how big a message may be.
         let mut members = col().gap(2.0).child(value_text(

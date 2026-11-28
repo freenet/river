@@ -1,0 +1,471 @@
+//! Where the main window was and how big, so the next start opens it there.
+//!
+//! The desktop shell saves the window's frame and whether it was maximized when the window
+//! closes or River quits (`capture`, `save`), and reads it at start (`load`, `plan`). The
+//! frame is kept in the preferences file under [`PREF`], in physical pixels as Rune reports and
+//! takes them. [`plan`] is what to apply given the displays there are now: a frame that no
+//! longer lies on any display is not restored, and a size larger than the display is cut down
+//! to it. Everything here is pure except `load` and `save`.
+
+use serde::{Deserialize, Serialize};
+
+/// The preference the window's place is kept under.
+pub const PREF: &str = "window";
+
+/// The least of a saved frame that must lie on a display for the frame to be restored: enough
+/// of the title bar to grab, in physical pixels.
+const MIN_VISIBLE: (u32, u32) = (100, 50);
+
+/// The smallest window the app allows, in points (`AppSpec::min_size`).
+const MIN_POINTS: (f64, f64) = (640.0, 480.0);
+
+/// A rectangle on the desktop, in physical pixels. `x` and `y` may be negative: a display to the
+/// left of or above the primary one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.w)
+    }
+
+    fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.h)
+    }
+
+    /// The width and height of the part of `self` that lies on `other`, none when they do not
+    /// overlap.
+    fn overlap(&self, other: &Rect) -> Option<(u32, u32)> {
+        let left = i64::from(self.x).max(i64::from(other.x));
+        let top = i64::from(self.y).max(i64::from(other.y));
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        (right > left && bottom > top).then(|| ((right - left) as u32, (bottom - top) as u32))
+    }
+}
+
+/// A display: where it is on the desktop and how many physical pixels a point is on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub rect: Rect,
+    pub scale: f64,
+}
+
+/// What is kept between runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The window's frame when it is not maximized; while maximized, the frame it returns to:
+    /// where the system says it (Windows), else the last frame saved before it was maximized.
+    pub frame: Option<Rect>,
+    pub maximized: bool,
+    /// The display the window was on, so a maximized window reopens on it.
+    #[serde(default)]
+    pub display: Option<Rect>,
+}
+
+/// What to open the window with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The frame's top-left; none leaves the placement to the system.
+    pub position: Option<(i32, i32)>,
+    /// The content size; none keeps the default.
+    pub size: Option<(u32, u32)>,
+    pub maximized: bool,
+}
+
+/// Rune reports no work area (the display less the taskbar), so the clamp keeps a fixed
+/// allowance, in points (scaled by the display's factor): the title bar and top border above the
+/// content, a taskbar's worth below it, and the side borders.
+const TITLE_BAR: f64 = 32.0;
+const TASKBAR: f64 = 48.0;
+const SIDE_BORDERS: f64 = 16.0;
+
+/// Windows reports a minimized window at about (-32000, -32000).
+fn is_minimized_sentinel(p: (i32, i32)) -> bool {
+    p.0 <= -30_000 || p.1 <= -30_000
+}
+
+/// What to save for the window as it is now, or none when the saved value should stay as it is:
+/// full screen, a minimized window (or one reported at the minimized sentinel position) says
+/// nothing about where the window lives. A maximized window with no restore frame (macOS,
+/// Linux) keeps `previous`'s frame and records the display it is on.
+pub fn capture(p: &rune::WindowPlacement, previous: Option<&Saved>) -> Option<Saved> {
+    if p.full_screen || p.minimized || is_minimized_sentinel(p.position) {
+        return None;
+    }
+    let rect = |((x, y), (w, h)): ((i32, i32), (u32, u32))| Rect { x, y, w, h };
+    let frame = if p.maximized {
+        p.restore.map(rect).or(previous.and_then(|s| s.frame))
+    } else {
+        Some(rect((p.position, p.content_size)))
+    };
+    let display = p.display.map(rect).or(previous.and_then(|s| s.display));
+    Some(Saved {
+        frame,
+        maximized: p.maximized,
+        display,
+    })
+}
+
+/// How to open the window given what was saved and the displays now. A frame that shows less
+/// than [`MIN_VISIBLE`] on every display (the one it was on is unplugged) is dropped, so the
+/// system places the window. Otherwise it is kept on the display that shows most of it, cut
+/// down so the whole outer frame (title bar and borders included) fits above a taskbar's
+/// allowance, but not below the app's minimum, and moved to lie on it with its top edge on the
+/// display. A maximized window with no frame to restore reopens on the display it was on, if
+/// that display is still there.
+pub fn plan(saved: &Saved, screens: &[Screen]) -> Plan {
+    let nowhere = Plan {
+        position: None,
+        size: None,
+        maximized: saved.maximized,
+    };
+    // A maximized window belongs to the display it was on, wherever the old frame lay.
+    let home = saved
+        .display
+        .filter(|_| saved.maximized)
+        .and_then(|d| screens.iter().find(|s| s.rect == d));
+    let candidates: Vec<&Screen> = match home {
+        Some(h) => vec![h],
+        None => screens.iter().collect(),
+    };
+    let on_home = |h: &Screen| Plan {
+        // Inside the display, so the system opens it there and maximizes it there.
+        position: Some((h.rect.x + 40, h.rect.y + 40)),
+        size: None,
+        maximized: saved.maximized,
+    };
+    let best = saved.frame.and_then(|frame| {
+        candidates
+            .iter()
+            .filter_map(|s| {
+                let (w, h) = frame.overlap(&s.rect)?;
+                (w >= MIN_VISIBLE.0 && h >= MIN_VISIBLE.1)
+                    .then_some((u64::from(w) * u64::from(h), *s))
+            })
+            .max_by_key(|(area, _)| *area)
+            .map(|(_, s)| (frame, s))
+    });
+    let Some((frame, screen)) = best else {
+        return home.map_or(nowhere, on_home);
+    };
+    let d = screen.rect;
+    let sc = screen.scale;
+    let (title, taskbar, sides) = (
+        (TITLE_BAR * sc).ceil() as i64,
+        (TASKBAR * sc).ceil() as i64,
+        (SIDE_BORDERS * sc).ceil() as i64,
+    );
+    let min_w = (MIN_POINTS.0 * sc).ceil() as i64;
+    let min_h = (MIN_POINTS.1 * sc).ceil() as i64;
+    let max_w = (i64::from(d.w) - sides).max(1);
+    let max_h = (i64::from(d.h) - title - taskbar).max(1);
+    let w = i64::from(frame.w).max(min_w).min(max_w);
+    let h = i64::from(frame.h).max(min_h).min(max_h);
+    // The outer frame is the content plus the title bar and side borders.
+    let x_hi = (d.right() - w - sides).max(i64::from(d.x));
+    let y_hi = (d.bottom() - taskbar - h - title).max(i64::from(d.y));
+    let x = i64::from(frame.x).clamp(i64::from(d.x), x_hi) as i32;
+    let y = i64::from(frame.y).clamp(i64::from(d.y), y_hi) as i32;
+    Plan {
+        position: Some((x, y)),
+        size: Some((w as u32, h as u32)),
+        maximized: saved.maximized,
+    }
+}
+
+/// The saved place, if there is one.
+pub fn load() -> Option<Saved> {
+    rune::prefs::Prefs::open("org.freenet.River").get::<Saved>(PREF)
+}
+
+/// Keep `saved` for the next start.
+pub fn save(saved: &Saved) {
+    crate::save_pref(PREF, saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: i32, y: i32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn screen(x: i32, y: i32, w: u32, h: u32) -> Screen {
+        Screen {
+            rect: r(x, y, w, h),
+            scale: 1.0,
+        }
+    }
+
+    fn saved(frame: Rect) -> Saved {
+        Saved {
+            frame: Some(frame),
+            maximized: false,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn a_frame_on_a_display_is_restored_as_it_was() {
+        let p = plan(&saved(r(200, 100, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!(
+            p,
+            Plan {
+                position: Some((200, 100)),
+                size: Some((1000, 700)),
+                maximized: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_on_an_unplugged_display_falls_back_to_the_default_placement() {
+        // Saved on a second display to the right; only the first is left.
+        let p = plan(&saved(r(2000, 100, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!((p.position, p.size), (None, None));
+        // Above the primary one.
+        let p = plan(&saved(r(0, -1200, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!((p.position, p.size), (None, None));
+        // No displays reported at all.
+        let p = plan(&saved(r(0, 0, 1000, 700)), &[]);
+        assert_eq!((p.position, p.size), (None, None));
+    }
+
+    #[test]
+    fn a_frame_with_only_a_sliver_on_a_display_counts_as_off_it() {
+        let p = plan(&saved(r(1900, 100, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!(p.position, None);
+        // Enough of the title bar to grab, restored and pulled wholly onto the display.
+        let p = plan(&saved(r(1800, 100, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!(p.position, Some((904, 100)));
+    }
+
+    #[test]
+    fn a_frame_on_a_second_display_is_restored_there() {
+        let screens = [screen(0, 0, 1920, 1080), screen(-1280, -200, 1280, 1024)];
+        let p = plan(&saved(r(-1200, -100, 900, 600)), &screens);
+        assert_eq!(p.position, Some((-1200, -100)));
+        assert_eq!(p.size, Some((900, 600)));
+    }
+
+    #[test]
+    fn a_size_larger_than_the_display_is_cut_to_it() {
+        // Saved on a big display, now only a small one: size and position come down to it.
+        let p = plan(&saved(r(100, 50, 2400, 1300)), &[screen(0, 0, 1366, 768)]);
+        // The whole outer frame fits: title bar above, a taskbar's allowance below.
+        assert_eq!(p.size, Some((1350, 688)));
+        assert_eq!(p.position, Some((0, 0)));
+    }
+
+    #[test]
+    fn a_frame_hanging_over_an_edge_is_moved_wholly_onto_the_display() {
+        let p = plan(&saved(r(-300, 900, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!(p.position, Some((0, 300)));
+        assert_eq!(p.size, Some((1000, 700)));
+    }
+
+    #[test]
+    fn the_display_that_shows_most_of_the_frame_decides() {
+        let screens = [screen(0, 0, 1000, 800), screen(1000, 0, 1000, 800)];
+        // 300 px on the first display, 700 on the second.
+        let p = plan(&saved(r(700, 100, 1000, 600)), &screens);
+        assert_eq!(p.position, Some((1000, 100)));
+        assert_eq!(p.size, Some((984, 600)));
+    }
+
+    #[test]
+    fn a_tiny_saved_size_is_not_below_the_minimum_window() {
+        let mut s = screen(0, 0, 3840, 2160);
+        s.scale = 2.0;
+        let p = plan(&saved(r(100, 100, 300, 200)), &[s]);
+        assert_eq!(p.size, Some((1280, 960)));
+    }
+
+    #[test]
+    fn maximized_is_kept_with_or_without_a_frame() {
+        let screens = [screen(0, 0, 1920, 1080)];
+        let with = Saved {
+            frame: Some(r(200, 100, 1000, 700)),
+            maximized: true,
+            display: None,
+        };
+        let p = plan(&with, &screens);
+        assert!(p.maximized);
+        assert_eq!(p.size, Some((1000, 700)), "what restoring returns to");
+        let without = Saved {
+            frame: None,
+            maximized: true,
+            display: None,
+        };
+        assert_eq!(
+            plan(&without, &screens),
+            Plan {
+                position: None,
+                size: None,
+                maximized: true
+            }
+        );
+        // Maximized on a display that is gone: still maximized, wherever the system puts it.
+        let gone = Saved {
+            frame: Some(r(5000, 0, 1000, 700)),
+            maximized: true,
+            display: None,
+        };
+        let p = plan(&gone, &screens);
+        assert!(p.maximized);
+        assert_eq!(p.position, None);
+    }
+
+    fn placement() -> rune::WindowPlacement {
+        rune::WindowPlacement {
+            position: (10, 20),
+            content_size: (1100, 750),
+            scale: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn capture_takes_the_frame_and_display_of_a_normal_window() {
+        let mut p = placement();
+        p.display = Some(((0, 0), (1920, 1080)));
+        assert_eq!(
+            capture(&p, None),
+            Some(Saved {
+                frame: Some(r(10, 20, 1100, 750)),
+                maximized: false,
+                display: Some(r(0, 0, 1920, 1080)),
+            })
+        );
+    }
+
+    #[test]
+    fn capture_of_a_maximized_window_keeps_the_frame_it_restores_to() {
+        let mut p = placement();
+        p.maximized = true;
+        p.content_size = (1920, 1040);
+        p.restore = Some(((300, 200), (1000, 700)));
+        assert_eq!(
+            capture(&p, None).unwrap().frame,
+            Some(r(300, 200, 1000, 700))
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_without_a_restore_frame_keeps_the_last_good_frame_and_its_display() {
+        let previous = Saved {
+            frame: Some(r(300, 200, 1000, 700)),
+            maximized: false,
+            display: Some(r(0, 0, 1920, 1080)),
+        };
+        let mut p = placement();
+        p.maximized = true;
+        p.content_size = (2560, 1380);
+        p.position = (1920, 0);
+        p.display = Some(((1920, 0), (2560, 1440)));
+        assert_eq!(
+            capture(&p, Some(&previous)),
+            Some(Saved {
+                frame: Some(r(300, 200, 1000, 700)),
+                maximized: true,
+                display: Some(r(1920, 0, 2560, 1440)),
+            })
+        );
+        // With nothing before it, the frame is unknown, not the maximized one.
+        assert_eq!(capture(&p, None).unwrap().frame, None);
+    }
+
+    #[test]
+    fn capture_never_replaces_the_saved_place_for_full_screen_or_a_minimized_window() {
+        let mut p = placement();
+        p.full_screen = true;
+        assert_eq!(capture(&p, None), None);
+        let mut p = placement();
+        p.minimized = true;
+        p.restore = Some(((5, 6), (900, 600)));
+        assert_eq!(capture(&p, None), None);
+        // Windows' minimized position, with the minimized flag not reported.
+        let mut p = placement();
+        p.position = (-32000, -32000);
+        assert_eq!(capture(&p, None), None);
+    }
+
+    #[test]
+    fn a_big_frame_on_a_small_display_keeps_its_title_bar_and_bottom_above_the_taskbar() {
+        let d = screen(0, 0, 1366, 768);
+        let p = plan(&saved(r(0, 0, 1366, 768)), &[d]);
+        let (size, pos) = (p.size.unwrap(), p.position.unwrap());
+        // Outer frame: 32 points of title bar above the content; 48 points of taskbar below.
+        assert!(pos.1 >= 0, "top edge on the display");
+        assert!(i64::from(pos.1) + 32 + i64::from(size.1) <= 768 - 48);
+        assert!(i64::from(pos.0) + i64::from(size.0) + 16 <= 1366);
+        // Scaled with the display.
+        let mut d = screen(0, 0, 2560, 1440);
+        d.scale = 2.0;
+        let p = plan(&saved(r(0, 0, 2560, 1440)), &[d]);
+        assert_eq!(p.size, Some((2560 - 32, 1440 - 64 - 96)));
+        // A frame saved above the display's top is brought down to it.
+        let p = plan(&saved(r(100, -40, 1000, 700)), &[screen(0, 0, 1920, 1080)]);
+        assert_eq!(p.position, Some((100, 0)));
+    }
+
+    #[test]
+    fn a_maximized_window_reopens_on_its_display_when_it_is_there() {
+        let screens = [screen(0, 0, 1920, 1080), screen(1920, 0, 2560, 1440)];
+        let s = Saved {
+            frame: Some(r(300, 200, 1000, 700)),
+            maximized: true,
+            display: Some(r(1920, 0, 2560, 1440)),
+        };
+        // The kept frame is on the first display, the window was on the second.
+        let p = plan(&s, &screens);
+        assert_eq!(p.position, Some((1960, 40)));
+        assert_eq!(p.size, None);
+        assert!(p.maximized);
+        // Without a frame at all.
+        let p = plan(&Saved { frame: None, ..s }, &screens);
+        assert_eq!(p.position, Some((1960, 40)));
+        // Its display is gone: the frame on a display that is there, else the system's choice.
+        let p = plan(&s, &screens[..1]);
+        assert_eq!(p.position, Some((300, 200)));
+        let p = plan(&Saved { frame: None, ..s }, &screens[..1]);
+        assert_eq!((p.position, p.maximized), (None, true));
+    }
+
+    #[test]
+    fn the_saved_place_survives_the_preferences_file() {
+        let s = Saved {
+            frame: Some(r(-1200, -100, 900, 600)),
+            maximized: true,
+            display: Some(r(-1280, -200, 1280, 1024)),
+        };
+        let json = serde_json::to_value(s).unwrap();
+        assert_eq!(serde_json::from_value::<Saved>(json).unwrap(), s);
+        // Through the same merge-and-write the other preferences use, and Rune's reader.
+        let dir = std::env::temp_dir().join(format!("river-window-state-{}", std::process::id()));
+        let path = dir.join("prefs.json");
+        crate::merge_pref(&path, "zoom_percent", &125).unwrap();
+        crate::merge_pref(&path, PREF, &s).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(map["zoom_percent"], 125, "the other preferences are kept");
+        assert_eq!(
+            serde_json::from_value::<Saved>(map[PREF].clone()).unwrap(),
+            s
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_value_that_is_not_a_place_reads_as_none() {
+        assert!(serde_json::from_value::<Saved>(serde_json::json!("big")).is_err());
+        assert!(serde_json::from_value::<Saved>(serde_json::json!({"frame": 3})).is_err());
+    }
+}
