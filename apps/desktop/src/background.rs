@@ -84,6 +84,9 @@ pub fn should_tell(action: Close, told: bool) -> bool {
 /// `App::on_close`: the window is closing. River keeps running (the app is built to) unless
 /// there is no tray to bring it back from, or the person asked for closing to quit.
 pub fn on_close(s: &mut RiverApp, tx: &mut Tx) {
+    // Where the window is now, for the next start (hiding it to the tray keeps River running,
+    // but a restart or a crash should still find it here).
+    crate::window_place::save_now();
     match close_action(tray_up(), CLOSE_TO_TRAY.load(Ordering::Acquire)) {
         // A hidden window gets no focus-lost event, and a River that still thinks it has focus
         // would show no notification for a message that arrives.

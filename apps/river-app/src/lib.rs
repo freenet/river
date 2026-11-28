@@ -21,6 +21,7 @@ pub mod signed_time;
 #[cfg(test)]
 mod tray_menu_tests;
 pub mod update;
+pub mod window_state;
 
 /// Where the web UI's code, copied verbatim into `chat/visual_fold.rs`, finds its neighbours.
 mod util {
