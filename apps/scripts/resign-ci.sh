@@ -8,9 +8,13 @@
 # key. Nothing reaches the network. It checks that the script:
 #   - does nothing and mails nothing while the manifest has more than ten days left;
 #   - re-signs (DRY_RUN) to the same release and sequence with a later expiry;
+#   - publishes end to end: pushes a branch, opens, waits for and merges the PR, and checks the
+#     copy the server then serves (the stub `gh` "deploys" a merge to the local server);
+#   - closes its pull request when a check fails;
 #   - never evaluates an unverified manifest (a hostile expires_at runs no command);
 #   - refuses, and mails, for an expired manifest, a manifest freenet/web's main does not hold,
-#     an open pull request changing the manifest, a missing update_tool, and a stuck run.
+#     an open pull request changing the manifest (the 31st of 31, through gh's real --jq filter),
+#     a live sequence lower than one seen before, a missing update_tool, and a stuck run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -36,18 +40,33 @@ python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" > "$w
 server_pid=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$port/" > /dev/null && break; sleep 0.1; done
 
-# Stubs. `gh` answers what the script asks before DRY_RUN stops it; GH_OPEN_PRS is what
-# `pr list` reports.
-mkdir -p "$work/bin"
-cat > "$work/bin/gh" <<'EOF'
-#!/usr/bin/env bash
+# Stubs. `gh` keeps its state in $work/gh: `pr list` runs the script's real --jq filter over
+# GH_PRS_FIXTURE (and insists on --limit, since gh's default of 30 hides PRs); `pr merge` copies
+# the merged branch's pair into the served directory, as the freenet.org deploy would;
+# GH_CHECKS is what `pr checks` reports.
+mkdir -p "$work/bin" "$work/gh"
+printf '#!/usr/bin/env bash\nstate="%s/gh"; web="%s/web.git"; www="%s/www"\n' "$work" "$work" "$work" > "$work/bin/gh"
+cat >> "$work/bin/gh" <<'GHSTUB'
+arg() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { echo "$2"; return; }; shift; done; }
+echo "$*" >> "$state/calls"
 case "$1 $2" in
-    "auth status") exit 0 ;;
-    "pr list") echo "${GH_OPEN_PRS:-}"; exit 0 ;;
-    "auth git-credential") exit 0 ;;
+    "auth status"|"auth git-credential") exit 0 ;;
+    "api repos/freenet/web") echo true ;;
+    "pr list")
+        [[ -n "$(arg --limit "$@")" ]] || { echo "gh stub: pr list without --limit sees only 30" >&2; exit 1; }
+        jq -r "$(arg --jq "$@")" "${GH_PRS_FIXTURE:-/dev/null}" ;;
+    "pr create") arg --head "$@" > "$state/branch"; echo "https://github.com/freenet/web/pull/77" ;;
+    "pr checks") echo "${GH_CHECKS:-[{\"name\":\"build\",\"bucket\":\"pass\"}]}" ;;
+    "pr merge")
+        b="$(cat "$state/branch")"
+        for f in manifest.json manifest.json.sig; do
+            git --git-dir="$web" show "$b:hugo-site/static/river/update/stable/$f" > "$www/$f"
+        done
+        echo merged > "$state/merged" ;;
+    "pr close") echo closed > "$state/closed" ;;
     *) echo "gh stub: unexpected: $*" >&2; exit 1 ;;
 esac
-EOF
+GHSTUB
 printf '#!/bin/sh\ncat >> "%s/mail"\n' "$work" > "$work/bin/sendmail"
 chmod +x "$work/bin/gh" "$work/bin/sendmail"
 
@@ -68,15 +87,24 @@ publish() { # released_at_days_ago expires_in_days [--no-web]
     git clone --quiet --bare "$work/web-src" "$work/web.git"
 }
 
+# 31 open PRs; only the last changes the manifest.
+python3 -I -c '
+import json, sys
+prs = [{"number": n, "files": [{"path": f"content/page{n}.md"}]} for n in range(1, 31)]
+prs.append({"number": 31, "files": [{"path": sys.argv[2] + "/manifest.json"}]})
+json.dump(prs, open(sys.argv[1], "w"))
+' "$work/prs.json" "$web_path"
+echo '[]' > "$work/no-prs.json"
+
 fails=0
 code=0
 run() { # extra env...
-    rm -f "$work/mail"
+    rm -f "$work/mail" "$work/gh/"*
     set +e
     env RESIGN_HOME="$work/home" RESIGN_TOOL="$tool" RESIGN_PUBKEY_FILE="$work/pub" \
         RIVER_UPDATE_KEY="$work/priv" RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
         RESIGN_WEB_GIT="$work/web.git" RESIGN_GH="$work/bin/gh" RESIGN_SENDMAIL="$work/bin/sendmail" \
-        RESIGN_ALERT=ci@example.invalid "$@" "$script" > "$work/out.log" 2>&1
+        RESIGN_ALERT=ci@example.invalid GH_PRS_FIXTURE="$work/no-prs.json" "$@" "$script" > "$work/out.log" 2>&1
     code=$?
     set -e
 }
@@ -121,8 +149,28 @@ run RESIGN_WITHIN_DAYS=40
 check "freenet/web main differs from live: refused, mailed" "$([[ $code -ne 0 ]] && mailed "does not hold the live manifest")"
 
 publish 1 30
-run RESIGN_WITHIN_DAYS=40 GH_OPEN_PRS=12
-check "an open PR changes the manifest: refused, mailed" "$([[ $code -ne 0 ]] && mailed "12 change the manifest")"
+run RESIGN_WITHIN_DAYS=40 GH_PRS_FIXTURE="$work/prs.json"
+check "the 31st open PR changes the manifest: refused, mailed" "$([[ $code -ne 0 ]] && mailed "31 change the manifest")"
+
+publish 1 30
+old_expiry="$("$tool" times --pubkey "$(cat "$work/pub")" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" | cut -d' ' -f1)"
+run RESIGN_WITHIN_DAYS=40
+new_live="$("$tool" times --pubkey "$(cat "$work/pub")" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig")"
+check "publish end to end: merged, live copy verifies with the same sequence and a later expiry" \
+    "$([[ $code -eq 0 && -e $work/gh/merged && ! -e $work/mail && ${new_live#* } == 5000 && ${new_live%% *} -gt $old_expiry ]] && grep -q "done: the live manifest verifies" "$work/out.log" && echo yes || echo no)"
+
+publish 1 30
+run RESIGN_WITHIN_DAYS=40 GH_CHECKS='[{"name":"build","bucket":"fail"}]'
+check "a failed check: not merged, PR closed, mailed" \
+    "$([[ $code -ne 0 && ! -e $work/gh/merged && -e $work/gh/closed ]] && mailed "a check did not pass")"
+
+# Seen 5000 above; a live manifest with a lower sequence is an older release put back.
+rm -f "$work/www/"*; printf 'artifact' > "$work/art.tar.gz"
+"$tool" sign --key "$work/priv" --version 9.9.8 --sequence 4000 --out "$work/www" \
+    --artifact "linux-x86_64=http://127.0.0.1:$port/River-9.9.8-linux-x86_64.tar.gz=$work/art.tar.gz" > /dev/null
+run
+check "a live sequence lower than seen before: mailed" "$([[ $code -ne 0 ]] && mailed "lower than 5000")"
+rm -f "$work/home/highest-sequence"
 
 run RESIGN_TOOL=/nonexistent/update_tool
 check "update_tool missing: mailed every day, not only near expiry" "$([[ $code -ne 0 ]] && mailed "update_tool is missing")"

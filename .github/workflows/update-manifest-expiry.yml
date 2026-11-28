@@ -2,9 +2,10 @@
 #
 # nova re-signs it daily from 10 days before expiry (apps/scripts/resign-update-manifest.sh)
 # and emails when that fails. This is the check from outside nova, for the case where that
-# job never runs at all (cron entry gone, nova down, mail not delivered): a scheduled run that
-# fails is reported by GitHub to whoever last changed this schedule. An expired manifest stops
-# every installed River from seeing updates.
+# job never runs at all (cron entry gone, nova down, mail not delivered). A failing run opens
+# (or comments on) an issue, so the alert reaches the repository's watchers rather than only
+# whoever last edited this schedule. An expired manifest stops every installed River from
+# seeing updates.
 name: Update manifest expiry
 
 on:
@@ -14,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  issues: write   # the failure issue only
 
 jobs:
   expiry:
@@ -40,3 +42,17 @@ jobs:
                   "(update_tool resign)."
               )
           EOF
+      - name: Open an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="River desktop update manifest is about to expire"
+          body="The daily expiry check failed: $RUN_URL. nova's re-sign (apps/scripts/resign-update-manifest.sh) has not renewed https://freenet.org/river/update/stable/manifest.json; an expired manifest stops every installed River from seeing updates. See .claude/rules/desktop-release.md step 5."
+          open="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "Still failing: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

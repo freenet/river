@@ -26,8 +26,8 @@
 //!     current, and a re-signed older release can never outrank a newer one published since.
 //!     What the daily re-sign uses (`apps/scripts/resign-update-manifest.sh`).
 //!
-//! update_tool expires --pubkey <hex> --manifest <file> --sig <file>
-//!     Verify like `verify`, then print only `expires_at` (unix seconds), for scripts.
+//! update_tool times --pubkey <hex> --manifest <file> --sig <file>
+//!     Verify like `verify`, then print `<expires_at> <sequence>` (two integers), for scripts.
 //!
 //! update_tool check-key <hex>
 //!     Exit 0 if the 64 hex digits are an update-signing public key the app would accept in an
@@ -102,11 +102,11 @@ fn main() {
         ),
         Some("sign") => sign(args.collect()),
         Some("resign") => resign(args.collect()),
-        Some("expires") => expires(args.collect()),
+        Some("times") => times(args.collect()),
         Some("verify") => verify(args.collect()),
         Some("check-key") => check_key(args.collect()),
         _ => die(
-            "usage: update_tool keygen|sign|resign|expires|verify|check-key (see the top of \
+            "usage: update_tool keygen|sign|resign|times|verify|check-key (see the top of \
              examples/update_tool.rs)",
         ),
     }
@@ -368,9 +368,10 @@ fn verified(o: &BTreeMap<String, String>) -> Manifest {
     verify_and_parse(&manifest, &sig, &key).unwrap_or_else(|e| die(&format!("invalid: {e}")))
 }
 
-fn expires(args: Vec<String>) {
+fn times(args: Vec<String>) {
     let (o, _) = options(args);
-    println!("{}", verified(&o).expires_at);
+    let m = verified(&o);
+    println!("{} {}", m.expires_at, m.sequence);
 }
 
 fn verify(args: Vec<String>) {
