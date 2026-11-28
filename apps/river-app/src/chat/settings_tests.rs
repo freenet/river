@@ -190,6 +190,18 @@ fn a_press_outside_closes_settings_in_the_wide_and_the_narrow_layout() {
     for size in [WINDOW_SIZE, NARROW_SCENE_SIZE] {
         let mut rt = open(size);
         assert!(is_open(&rt));
+        // Negative control: a press inside the dialog (on its title) leaves it open.
+        let inside = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-dialog"))
+            .expect("the dialog")
+            .rect;
+        let (x, y) = (inside[0] + inside[2] / 2.0, inside[1] + inside[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(is_open(&rt), "{size:?}: a press inside does not close it");
         // The window's corner is the scrim, outside the dialog.
         rt.pointer_down(4.0, 4.0);
         rt.pointer_up(4.0, 4.0);

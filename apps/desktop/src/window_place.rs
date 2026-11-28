@@ -20,9 +20,10 @@ pub fn attach(window: &rune::WindowHandle) {
 /// (Wayland hides window positions) or the window is full screen, nothing changes.
 pub fn save_now() {
     let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let previous = window_state::load();
     if let Some(saved) = window
         .and_then(|w| w.placement())
-        .and_then(|p| window_state::capture(&p))
+        .and_then(|p| window_state::capture(&p, previous.as_ref()))
     {
         window_state::save(&saved);
     }
@@ -88,6 +89,7 @@ mod tests {
                 h: 700,
             }),
             maximized,
+            display: None,
         }
     }
 
