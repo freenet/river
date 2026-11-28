@@ -143,7 +143,7 @@ sequence="${BASH_REMATCH[2]}"
 last_seen="$(cat "$RESIGN_HOME/highest-sequence" 2>/dev/null || echo 0)"
 [[ "$last_seen" =~ ^[0-9]{1,18}$ ]] || last_seen=0
 if (( 10#$sequence < 10#$last_seen )); then
-    fail "the live manifest's sequence $sequence is lower than $last_seen, seen before: an older release is live"
+    fail "the live manifest's sequence $sequence is lower than $last_seen, seen before: an older release is live. If that is intended, delete $RESIGN_HOME/highest-sequence"
 fi
 echo "$sequence" > "$RESIGN_HOME/highest-sequence"
 now="$(date +%s)"
@@ -220,7 +220,7 @@ done
 if grep -qE '"(fail|cancel)"' <<< "$checks"; then fail "a check did not pass on $pr: $checks"; fi
 timeout 120 "$GH" pr merge "$pr" --repo "$WEB_REPO" --squash --match-head-commit "$head_sha" \
     || fail "couldn't merge $pr"
-merged="$pr"; pr=""
+merged="$pr"; pr=""; pushed=""
 log "merged $merged; waiting for freenet.org to serve it"
 deadline=$(( $(date +%s) + 1800 ))
 until fetch "$URL/manifest.json" "$work/now.json" 2>/dev/null \

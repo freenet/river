@@ -121,16 +121,16 @@ untouched "re-signed"
 
 # resign's own refusals: an expiry that would not move later, and a sequence more than a day
 # ahead of this clock (installs would refuse what it signs).
-refuses() { # name, then the resign arguments after --key
-    set +e; "$tool" resign --key "$work/priv" "${@:2}" > "$work/out.log" 2>&1; local c=$?; set -e
-    check "$1" "$([[ $c -ne 0 ]] && echo refused)" refused
+refuses() { # name, the reason it must give, then the resign arguments after --key
+    set +e; "$tool" resign --key "$work/priv" "${@:3}" > "$work/out.log" 2>&1; local c=$?; set -e
+    check "$1" "$([[ $c -ne 0 ]] && grep -q "$2" "$work/out.log" && echo refused)" refused
 }
-refuses "resign refuses an expiry that would not move later" \
+refuses "resign refuses an expiry that would not move later" "not be later" \
     --manifest "$work/resigned/manifest.json" --sig "$work/resigned/manifest.json.sig" \
     --out "$work/resign-shorter" --expires-in-days 0
-"$tool" sign --key "$work/priv" --version 99.0.0 --sequence "$(( $(date +%s) + 3*86400 ))" --out "$work/ahead" \
+"$tool" sign --key "$work/priv" --version 99.0.0 --sequence "$(( $(date +%s) + 3*86400 ))" --expires-in-days 1 --out "$work/ahead" \
     --artifact "$arch=http://127.0.0.1:$port/art.tar.gz=$work/www/art.tar.gz" > /dev/null
-refuses "resign refuses a sequence more than a day ahead of the clock" \
+refuses "resign refuses a sequence more than a day ahead of the clock" "ahead of this computer" \
     --manifest "$work/ahead/manifest.json" --sig "$work/ahead/manifest.json.sig" --out "$work/resign-ahead"
 
 # A client that already accepted a manifest takes its re-signed copy too: the same sequence is

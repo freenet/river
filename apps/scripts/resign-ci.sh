@@ -51,11 +51,13 @@ arg() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] &
 echo "$*" >> "$state/calls"
 case "$1 $2" in
     "auth status"|"auth git-credential") exit 0 ;;
-    "api repos/freenet/web") echo true ;;
+    "api repos/freenet/web") echo "${GH_CAN_PUSH:-true}" ;;
     "pr list")
         [[ -n "$(arg --limit "$@")" ]] || { echo "gh stub: pr list without --limit sees only 30" >&2; exit 1; }
-        jq -r "$(arg --jq "$@")" "${GH_PRS_FIXTURE:-/dev/null}" ;;
-    "pr create") arg --head "$@" > "$state/branch"; echo "https://github.com/freenet/web/pull/77" ;;
+        jq -r ".[:$(arg --limit "$@")] | $(arg --jq "$@")" "${GH_PRS_FIXTURE:-/dev/null}" ;;
+    "pr create")
+        [[ -z "${GH_CREATE_FAILS:-}" ]] || exit 1
+        arg --head "$@" > "$state/branch"; echo "https://github.com/freenet/web/pull/77" ;;
     "pr checks") echo "${GH_CHECKS:-[{\"name\":\"build\",\"bucket\":\"pass\"}]}" ;;
     "pr merge")
         b="$(cat "$state/branch")"
@@ -158,6 +160,19 @@ run RESIGN_WITHIN_DAYS=40
 new_live="$("$tool" times --pubkey "$(cat "$work/pub")" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig")"
 check "publish end to end: merged, live copy verifies with the same sequence and a later expiry" \
     "$([[ $code -eq 0 && -e $work/gh/merged && ! -e $work/mail && ${new_live#* } == 5000 && ${new_live%% *} -gt $old_expiry ]] && grep -q "done: the live manifest verifies" "$work/out.log" && echo yes || echo no)"
+check "publish: checks waited for before a merge pinned to the pushed commit" \
+    "$(grep -n '^pr ' "$work/gh/calls" | grep -E 'pr (checks|merge)' | head -2 | grep -c . | grep -q 2 \
+        && grep '^pr merge' "$work/gh/calls" | grep -q -- '--match-head-commit' \
+        && [[ $(grep -n '^pr checks' "$work/gh/calls" | head -1 | cut -d: -f1) -lt $(grep -n '^pr merge' "$work/gh/calls" | cut -d: -f1) ]] && echo yes || echo no)"
+
+publish 1 30
+run RESIGN_WITHIN_DAYS=40 GH_CREATE_FAILS=1
+check "PR creation fails: the pushed branch is deleted, mailed" \
+    "$([[ $code -ne 0 && -z $(git --git-dir="$work/web.git" branch --list 'river-manifest-resign-*') ]] && mailed "couldn't open the pull request")"
+
+publish 1 30
+run GH_CAN_PUSH=false
+check "the gh login cannot push to freenet/web: mailed every day" "$([[ $code -ne 0 ]] && mailed "cannot push")"
 
 publish 1 30
 run RESIGN_WITHIN_DAYS=40 GH_CHECKS='[{"name":"build","bucket":"fail"}]'
