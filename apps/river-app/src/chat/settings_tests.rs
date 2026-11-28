@@ -186,6 +186,19 @@ fn the_gear_opens_settings_and_the_x_closes_it() {
 }
 
 #[test]
+fn a_press_outside_closes_settings_in_the_wide_and_the_narrow_layout() {
+    for size in [WINDOW_SIZE, NARROW_SCENE_SIZE] {
+        let mut rt = open(size);
+        assert!(is_open(&rt));
+        // The window's corner is the scrim, outside the dialog.
+        rt.pointer_down(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        settle(&mut rt);
+        assert!(!is_open(&rt), "{size:?}: a press outside closes Settings");
+    }
+}
+
+#[test]
 fn escape_closes_settings_from_every_section() {
     for section in Section::ALL {
         let (s, _) = with_shell(true);
