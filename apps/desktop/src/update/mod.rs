@@ -105,6 +105,8 @@
 //! the preflight `--version` run before the swap exists to catch that case first, and the kept
 //! copy of the old binary is in `previous/` for a manual restore.
 
+#[cfg(windows)]
+mod authenticode;
 pub mod host;
 pub mod keyrecord;
 #[cfg(target_os = "linux")]
