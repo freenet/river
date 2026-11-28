@@ -1,0 +1,62 @@
+name: Stable UI build
+
+# The root rust-toolchain.toml has no channel, so CI and publishes build with
+# whatever stable is current. A new stable can break the web UI build (the
+# wasm-bindgen adapter failure fixed alongside this workflow). This builds the
+# release web UI weekly so such a break shows up here before a publish hits it.
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ui-on-stable:
+    # Ubicloud, NOT a GitHub-hosted larger runner; see the `build` job in build.yml.
+    runs-on: ubicloud-standard-8
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: recursive
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+
+    - name: Install cargo-make
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-make@0.37.24
+        fallback: none
+
+    - name: Install cargo-binstall
+      uses: taiki-e/install-action@cargo-binstall
+
+    - name: Install the dx that matches the locked dioxus
+      # Same rule as build.yml: dx must equal the dioxus version in Cargo.lock;
+      # check-dx-version (Makefile.toml) fails the build otherwise.
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        version=$(awk '/^name = "dioxus"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+        cargo binstall -y --force "dioxus-cli@${version}"
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install Tailwind
+      run: npm install
+      working-directory: ./ui
+
+    - name: Show the toolchain
+      run: rustc --version --verbose
+
+    - name: Build the release web UI
+      run: cargo make build-ui

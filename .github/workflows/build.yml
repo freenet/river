@@ -137,10 +137,12 @@ jobs:
 
     # `--locked` asserts the committed Cargo.lock is complete and consistent
     # before any build runs (freenet/river#2776 A1). The lock is the single
-    # source of truth for the dependency graph — including the
-    # pins made for rustc 1.94.1 (constant_time_eq 0.4.2, which feeds the
-    # contract/delegate WASM via blake3; time 0.3.51, so cookie 0.18.1 in the
-    # room-contract `net` dev-deps compiles). This replaced the old per-run
+    # source of truth for the dependency graph. Two locked versions matter:
+    # constant_time_eq 0.4.2 is kept because it feeds the contract/delegate
+    # WASM via blake3 (a different version could change the WASM bytes); time
+    # 0.3.51 is only in the room-contract `net` dev-deps (not in any WASM). It
+    # was locked so cookie 0.18.1 compiles on a newer rustc; it still builds on
+    # current stable (checked), and nothing caps it, so it may be updated freely. This replaced the old per-run
     # `cargo update --precise` workarounds, which existed only because the lock
     # was gitignored and CI re-resolved every run.
     - name: Prefetch dependencies
@@ -455,8 +457,8 @@ jobs:
     # Build from the committed Cargo.lock (freenet/river#2776 A1). The old
     # `cargo generate-lockfile` + `cargo update --precise` dance re-resolved the
     # graph from scratch every run; it existed only because the lock was
-    # gitignored. The committed lock now carries the 1.94.1-era
-    # pins, so no per-run patching is needed.
+    # gitignored. The committed lock carries the reviewed versions, so no
+    # per-run patching is needed.
     - name: Build UI with example data
       run: cargo make build-ui-example-no-sync
 
