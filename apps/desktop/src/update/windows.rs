@@ -164,9 +164,9 @@ fn dir_is_writable(dir: &Path) -> bool {
 pub enum Check {
     /// A signature Windows trusts, naming this organization. What a release uses.
     SameSigner(Signer),
-    /// Nothing. Tests only: a test runner cannot sign the programs it builds. Never
-    /// constructed outside tests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Nothing. Tests only: a test runner cannot sign the programs it builds. Does not exist
+    /// outside tests.
+    #[cfg(test)]
     Unchecked,
 }
 
@@ -204,6 +204,15 @@ impl WindowsInstaller {
         WindowsInstaller::with_check(exe, Some(Check::Unchecked))
     }
 
+    /// As [`Self::anywhere`], working out the check from the running exe as the app does.
+    #[cfg(test)]
+    pub fn anywhere_signed(exe: PathBuf) -> WindowsInstaller {
+        WindowsInstaller {
+            anywhere: true,
+            ..WindowsInstaller::at(exe)
+        }
+    }
+
     /// As [`Self::anywhere`], requiring `check` of a new exe.
     #[cfg(test)]
     pub fn with_check(exe: PathBuf, check: Option<Check>) -> WindowsInstaller {
@@ -228,8 +237,12 @@ impl WindowsInstaller {
 
 /// Refuse `exe` unless it passes `check`.
 fn verify(exe: &Path, check: &Check) -> Result<(), String> {
-    let Check::SameSigner(want) = check else {
-        return Ok(());
+    // Exhaustive, so a new variant cannot fall through to "accept".
+    #[allow(clippy::infallible_destructuring_match)]
+    let want = match check {
+        Check::SameSigner(want) => want,
+        #[cfg(test)]
+        Check::Unchecked => return Ok(()),
     };
     match signer_of(exe) {
         Ok(Some(got)) if &got == want => Ok(()),
@@ -323,8 +336,10 @@ impl Installer for WindowsInstaller {
                 }
                 Err(e) => {
                     return Support::Unsupported(format!(
-                        "River couldn't check its own signature just now ({e}). It will try \
-                         again at the next update check."
+                        "River couldn't check its own signature ({e}), so it can't update \
+                         itself. It will try again at the next update check; if this keeps \
+                         happening, download the new version from \
+                         github.com/freenet/river/releases."
                     ));
                 }
             }
@@ -960,6 +975,11 @@ mod tests {
 
         let err = prepare(Check::SameSigner(freenet.clone()), &unsigned);
         assert!(err.contains("not signed by its developer"), "{err}");
+        // An unsigned exe that would also fail the version check: refused for its signature,
+        // so it was never run.
+        let old = fs::read(testexe::build("0.1.0")).unwrap();
+        let err = prepare(Check::SameSigner(freenet.clone()), &old);
+        assert!(err.contains("not signed by its developer"), "{err}");
         let err = prepare(Check::SameSigner(freenet), &signed);
         assert!(err.contains("Microsoft Corporation"), "{err}");
         // The right signer passes the signature check, so the version check is what refuses
@@ -979,5 +999,52 @@ mod tests {
 
         let left: Vec<_> = fs::read_dir(folder).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "refused exes are not left behind: {left:?}");
+    }
+
+    #[test]
+    fn a_signed_river_holds_updates_to_its_own_signer() {
+        let Some(program) = crate::update::authenticode::tests::signed_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("River");
+        fs::create_dir_all(&folder).unwrap();
+        let install = folder.join("river.exe");
+        fs::copy(&program, &install).unwrap();
+        let installer = WindowsInstaller::anywhere_signed(install.clone());
+        let support = installer.support();
+        let Support::Replaceable { install_path } = support else {
+            panic!("{support:?}")
+        };
+        let microsoft = signer_of(&program).unwrap().unwrap();
+        assert!(
+            matches!(installer.check(&install_path), Ok(Some(Check::SameSigner(s))) if s == microsoft)
+        );
+
+        let art = dir.path().join("a.zip");
+        let unsigned = fs::read(testexe::build("0.2.0")).unwrap();
+        fs::write(&art, zip_of(&[("river.exe", &unsigned)])).unwrap();
+        let err = installer
+            .prepare(
+                fs::File::open(&art).unwrap(),
+                Version(0, 2, 0),
+                &install_path,
+            )
+            .unwrap_err();
+        assert!(err.contains("not signed by its developer"), "{err}");
+        let signed = fs::read(&program).unwrap();
+        fs::write(&art, zip_of(&[("river.exe", &signed)])).unwrap();
+        let err = installer
+            .prepare(
+                fs::File::open(&art).unwrap(),
+                Version(0, 2, 0),
+                &install_path,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("did not report version") || err.contains("does not run"),
+            "the same signer passes the signature check: {err}"
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
 }

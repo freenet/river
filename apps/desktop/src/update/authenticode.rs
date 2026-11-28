@@ -30,7 +30,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
     WTHelperProvDataFromStateData, WinVerifyTrust,
 };
@@ -52,9 +52,11 @@ impl std::fmt::Display for Signer {
 /// names. `Err`: a signature Windows does not trust (broken, expired without a timestamp, from
 /// an untrusted root), or one it could not check.
 ///
-/// Revocation is not checked and nothing is fetched from the network: a computer offline, or
-/// behind a proxy that blocks certificate servers, must judge an update the same way as one
-/// online, and the exe's bytes are already pinned by the signed manifest.
+/// Revocation is not checked (the exe's bytes are already pinned by the signed manifest, and a
+/// revocation server that cannot be reached must not stop updates). Chain building may still
+/// fetch a missing intermediate or root the way Windows normally does: forbidding that would
+/// refuse every update on a machine that has not yet seen Microsoft's code-signing root, and
+/// the same call judges the running exe, so such a machine would never update at all.
 pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
     let wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut file = WINTRUST_FILE_INFO {
@@ -71,7 +73,8 @@ pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
     data.dwUnionChoice = WTD_CHOICE_FILE;
     data.Anonymous = WINTRUST_DATA_0 { pFile: &mut file };
     data.dwStateAction = WTD_STATEACTION_VERIFY;
-    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    // WTD_REVOKE_NONE only stops checks beyond the policy's own; this stops those too.
+    data.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: `data` and `file` (and `wide`, which `file` points into) outlive both calls; the
     // state WinVerifyTrust keeps in `data.hWVTStateData` is released by the CLOSE call below,
@@ -234,7 +237,33 @@ pub(super) mod tests {
         bytes[mid] ^= 0xff;
         let tampered = dir.path().join("tampered.exe");
         std::fs::write(&tampered, &bytes).unwrap();
-        assert!(signer_of(&tampered).is_err(), "a tampered exe was trusted");
+        let err = signer_of(&tampered).unwrap_err();
+        assert!(err.contains("does not trust"), "{err}");
+    }
+
+    /// A real River release, signed by Azure Artifact Signing: the CI job downloads one into
+    /// `RIVER_SIGNED_RELEASE_EXE` (apps.yml), so the check is proved against the chain River's
+    /// releases actually carry, not only against Microsoft's own programs.
+    #[test]
+    fn a_river_release_is_signed_by_freenet() {
+        let exe = std::env::var_os("RIVER_SIGNED_RELEASE_EXE");
+        assert!(
+            exe.is_some() || std::env::var_os("CI").is_none(),
+            "CI must set RIVER_SIGNED_RELEASE_EXE"
+        );
+        let Some(exe) = exe else {
+            return;
+        };
+        let signer = signer_of(Path::new(&exe))
+            .unwrap_or_else(|e| panic!("{exe:?}: {e}"))
+            .unwrap_or_else(|| panic!("{exe:?} has no signature"));
+        assert_eq!(
+            signer,
+            Signer {
+                organization: "Freenet Project Inc".into(),
+                common_name: "Freenet Project Inc".into(),
+            }
+        );
     }
 
     #[test]

@@ -123,6 +123,30 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # A real Azure-signed river.exe for the Authenticode test
+      # (src/update/authenticode.rs, a_river_release_is_signed_by_freenet), which fails on CI
+      # without it. Pinned to a published release so the test does not move under a PR.
+      - name: Fetch a signed River release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'signed-river'
+          gh release download river-desktop-v0.1.1 --repo $env:GITHUB_REPOSITORY -p 'River-0.1.1-windows-x86_64.zip' -D $d
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          Expand-Archive -Path (Join-Path $d 'River-0.1.1-windows-x86_64.zip') -DestinationPath $d -Force
+          $exe = Join-Path $d 'River\river.exe'
+          if (-not (Test-Path $exe)) { throw "no river.exe in the release zip" }
+          # The same signer test release-desktop.yml's "Verify the signature inside the zip"
+          # applies, proved here on a real release (that step runs only on a tag).
+          $sig = Get-AuthenticodeSignature $exe
+          $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
+          if ($sig.Status -ne 'Valid' -or -not ($names -contains 'O=Freenet Project Inc') -or -not ($names -contains 'CN=Freenet Project Inc')) {
+            throw "release-desktop.yml's signer check would refuse $exe : $($sig.Status) / $($sig.SignerCertificate.Subject)"
+          }
+          "RIVER_SIGNED_RELEASE_EXE=$exe" >> $env:GITHUB_ENV
+
       - name: Tests
         run: cargo test --locked
 
