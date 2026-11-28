@@ -135,14 +135,18 @@ jobs:
           $d = Join-Path $env:RUNNER_TEMP 'signed-river'
           gh release download river-desktop-v0.1.1 --repo $env:GITHUB_REPOSITORY -p 'River-0.1.1-windows-x86_64.zip' -D $d
           if ($LASTEXITCODE -ne 0) { throw "download failed" }
-          Expand-Archive -Path (Join-Path $d 'River-0.1.1-windows-x86_64.zip') -DestinationPath $d -Force
+          $zip = Join-Path $d 'River-0.1.1-windows-x86_64.zip'
+          # The release's SHA256SUMS.txt entry, so a re-uploaded asset cannot move the test.
+          $want = '7d86ddc92d9c4fc58cd6ad2d0a5c6210f1a1c88dfc9581288dc3f9b649554929'
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $want) { throw "the 0.1.1 Windows zip is not the released one" }
+          Expand-Archive -Path $zip -DestinationPath $d -Force
           $exe = Join-Path $d 'River\river.exe'
           if (-not (Test-Path $exe)) { throw "no river.exe in the release zip" }
           # The same signer test release-desktop.yml's "Verify the signature inside the zip"
           # applies, proved here on a real release (that step runs only on a tag).
           $sig = Get-AuthenticodeSignature $exe
           $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
-          if ($sig.Status -ne 'Valid' -or -not ($names -contains 'O=Freenet Project Inc') -or -not ($names -contains 'CN=Freenet Project Inc')) {
+          if ($sig.Status -ne 'Valid' -or -not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
             throw "release-desktop.yml's signer check would refuse $exe : $($sig.Status) / $($sig.SignerCertificate.Subject)"
           }
           "RIVER_SIGNED_RELEASE_EXE=$exe" >> $env:GITHUB_ENV

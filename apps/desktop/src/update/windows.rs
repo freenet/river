@@ -1047,4 +1047,33 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
+
+    #[test]
+    fn a_failed_self_check_is_not_kept() {
+        let Some(program) = crate::update::authenticode::tests::signed_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("River");
+        fs::create_dir_all(&folder).unwrap();
+        let install = folder.join("river.exe");
+        let good = fs::read(&program).unwrap();
+        let mut broken = good.clone();
+        let mid = broken.len() / 3;
+        broken[mid] ^= 0xff;
+        fs::write(&install, &broken).unwrap();
+        let installer = WindowsInstaller::anywhere_signed(install.clone());
+        let support = installer.support();
+        let Support::Unsupported(why) = support else {
+            panic!("a running exe with a broken signature: {support:?}")
+        };
+        assert!(why.contains("couldn't check its own signature"), "{why}");
+        // Once the signature checks out, the next check says so.
+        fs::write(&install, &good).unwrap();
+        let support = installer.support();
+        assert!(
+            matches!(support, Support::Replaceable { .. }),
+            "{support:?}"
+        );
+    }
 }

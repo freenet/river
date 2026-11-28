@@ -569,9 +569,9 @@ jobs:
           if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid inside the zip: $f" }
           if (-not $sig.TimeStamperCertificate) { throw "Missing timestamp inside the zip: $f" }
           # Installed copies refuse an update whose O or CN differs from their own
-          # (apps/desktop/src/update/authenticode.rs), so both must be exactly these.
+          # (apps/desktop/src/update/authenticode.rs), so both must be exactly these (case-sensitive, as there).
           $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
-          if (-not ($names -contains 'O=Freenet Project Inc') -or -not ($names -contains 'CN=Freenet Project Inc')) {
+          if (-not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
             throw "Unexpected signer inside the zip: '$($sig.SignerCertificate.Subject)'"
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
