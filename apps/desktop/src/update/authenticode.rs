@@ -21,8 +21,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CERT_E_CHAINING, CERT_E_UNTRUSTEDROOT, GetLastError, HANDLE, TRUST_E_NOSIGNATURE,
-    TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+    GetLastError, HANDLE, TRUST_E_BAD_DIGEST, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+    TRUST_E_SUBJECT_FORM_UNKNOWN,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_COMMON_NAME,
@@ -55,16 +55,20 @@ impl std::fmt::Display for Signer {
 /// Revocation is not checked (the exe's bytes are already pinned by the signed manifest, and a
 /// revocation server that cannot be reached must not stop updates). The first try uses only
 /// what this computer already has, so the usual case touches no network (this also runs when
-/// River starts). Only if that cannot build a chain to a trusted root does a second try let
-/// Windows fetch the missing root or intermediate the way it normally does: forbidding that
+/// River starts). Only if that fails for a reason other than the file itself does a second
+/// try let Windows fetch a missing root or intermediate the way it normally does: forbidding that
 /// would refuse every update on a machine that has not yet seen Microsoft's code-signing root,
 /// and the same call judges the running exe, so such a machine would never update at all.
 pub fn signer_of(exe: &Path) -> Result<Option<Signer>, String> {
     match verify_file(exe, true) {
-        Err((CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING, _)) => verify_file(exe, false),
-        other => other,
+        // The file itself is unsigned, unreadable or changed since signing: fetching cannot
+        // help. Anything else (CERT_E_UNTRUSTEDROOT, CERT_E_CHAINING, or whatever another
+        // Windows build answers when the cache is not enough) gets the second try, since a
+        // wrong refusal here stops that machine from ever updating.
+        Err((TRUST_E_NOSIGNATURE | TRUST_E_BAD_DIGEST, why)) => Err(why),
+        Err(_) => verify_file(exe, false).map_err(|(_, why)| why),
+        Ok(found) => Ok(found),
     }
-    .map_err(|(_, why)| why)
 }
 
 /// One WinVerifyTrust of `exe`; `cache_only` forbids fetching anything. The error carries
@@ -268,9 +272,10 @@ pub(super) mod tests {
         assert!(err.contains("does not trust"), "{err}");
     }
 
-    /// A real River release, signed by Azure Artifact Signing: the CI job downloads one into
-    /// `RIVER_SIGNED_RELEASE_EXE` (apps.yml), so the check is proved against the chain River's
-    /// releases actually carry, not only against Microsoft's own programs.
+    /// A real River release, signed by Azure Artifact Signing: the `other-platforms` job
+    /// downloads one into `RIVER_SIGNED_RELEASE_EXE` (apps.yml), so the check is proved against
+    /// the chain River's releases actually carry, not only against Microsoft's own programs.
+    ///
     /// Required where `RIVER_REQUIRE_SIGNED_RELEASE_EXE` is set (the `other-platforms` job, at
     /// job level, so deleting the fetch step fails rather than skips); other runs of the tests,
     /// such as the release build's, skip it.
