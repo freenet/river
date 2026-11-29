@@ -905,7 +905,7 @@ pub use native::{refresh, remove_before_exit, start, stop};
 
 /// The longest [`remove_before_exit`] waits for the UI thread.
 #[cfg(any(windows, target_os = "macos"))]
-const REMOVE_WAIT: Duration = Duration::from_secs(2);
+const REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Linux's tray is not an icon this process must remove before it ends.
 #[cfg(all(unix, not(target_os = "macos")))]
