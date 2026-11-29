@@ -92,22 +92,20 @@ fn is_minimized_sentinel(p: (i32, i32)) -> bool {
 
 /// Whether a window the system calls maximized really fills its display. Windows reports an
 /// Aero Snap (vertical maximize, half-screen) with the maximized flag, and its restore frame is
-/// the rectangle from before the snap. A window that fills the display less a taskbar and some
-/// borders is maximized; one clearly narrower or shorter than that is snapped. With no display
-/// to compare against it counts as maximized.
+/// the rectangle from before the snap. A window that fills the display less a taskbar (on either
+/// axis), the title bar and the borders is maximized; a narrower or shorter one is snapped. The
+/// allowances are the clamp's, scaled by the display's factor. With no display to compare
+/// against it counts as maximized.
 fn fills_display(p: &rune::WindowPlacement) -> bool {
     let Some((_, (w, h))) = p.display else {
         return true;
     };
     let (cw, ch) = p.content_size;
-    u64::from(cw) * 100 >= u64::from(w) * FILLS_WIDTH_PERCENT
-        && u64::from(ch) * 100 >= u64::from(h) * FILLS_HEIGHT_PERCENT
+    let scale = if p.scale > 0.0 { p.scale } else { 1.0 };
+    let min_w = f64::from(w) - (TASKBAR + SIDE_BORDERS) * scale;
+    let min_h = f64::from(h) - (TASKBAR + TITLE_BAR + SIDE_BORDERS) * scale;
+    f64::from(cw) >= min_w && f64::from(ch) >= min_h
 }
-
-/// A maximized window is at least this share of the display's width (a taskbar docked at a side
-/// takes a few percent) and height (a taskbar along the bottom takes a few percent).
-const FILLS_WIDTH_PERCENT: u64 = 90;
-const FILLS_HEIGHT_PERCENT: u64 = 85;
 
 /// What to save for the window as it is now, or none when the saved value should stay as it is:
 /// full screen, a minimized window (or one reported at the minimized sentinel position) says
@@ -400,6 +398,34 @@ mod tests {
         let saved = capture(&p, None).unwrap();
         assert_eq!(saved.frame, Some(r(960, 0, 944, 1000)));
         assert!(!saved.maximized);
+    }
+
+    #[test]
+    fn a_maximized_window_on_a_small_scaled_display_stays_maximized() {
+        let mut p = placement();
+        p.maximized = true;
+        p.scale = 1.5;
+        p.display = Some(((0, 0), (1366, 768)));
+        p.position = (-12, -12);
+        // 48 px taskbar, a 45 px title bar, borders.
+        p.content_size = (1366, 768 - 48 - 45);
+        p.restore = Some(((300, 200), (1000, 600)));
+        let saved = capture(&p, None).unwrap();
+        assert!(saved.maximized);
+        assert_eq!(saved.frame, Some(r(300, 200, 1000, 600)));
+    }
+
+    #[test]
+    fn a_left_half_snap_is_saved_where_it_is() {
+        let mut p = placement();
+        p.maximized = true;
+        p.display = Some(((0, 0), (1920, 1080)));
+        p.position = (0, 0);
+        p.content_size = (944, 1000);
+        p.restore = Some(((300, 200), (1000, 700)));
+        let saved = capture(&p, None).unwrap();
+        assert!(!saved.maximized);
+        assert_eq!(saved.frame, Some(r(0, 0, 944, 1000)));
     }
 
     #[test]
