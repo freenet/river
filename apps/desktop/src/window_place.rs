@@ -135,11 +135,12 @@ mod tests {
     /// lists the displays (nothing else does).
     #[test]
     fn the_place_is_saved_on_close_and_quit_and_read_at_start() {
-        let main = include_str!("main.rs");
+        // A Windows checkout has CRLF line endings.
+        let main = include_str!("main.rs").replace("\r\n", "\n");
         assert!(main.contains(".on_quit(|_, _| {\n            window_place::save_now();"));
         assert!(main.contains("rune::run_windows_with("));
         assert!(main.contains("window_state::load()"));
-        let background = include_str!("background.rs");
+        let background = include_str!("background.rs").replace("\r\n", "\n");
         let body = &background[background.find("pub fn on_close").unwrap()..];
         assert!(
             body.find("window_place::save_now()").unwrap()
