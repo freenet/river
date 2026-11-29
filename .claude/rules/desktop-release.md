@@ -17,9 +17,10 @@ Releases are GitHub releases under `river-desktop-v<version>` tags, built and si
 | Asset | Platform |
 |---|---|
 | Tarball | Linux x86_64 |
-| `River.app`, zipped, signed and notarized | macOS universal |
+| `River-<v>-macos-universal.zip`: `River.app`, signed and notarized. The self-update artifact; do not change its name or contents | macOS universal |
+| `River-<v>.dmg`: the same `River.app` plus an Applications link, signed, notarized and stapled. For new installs (open it, drag River into Applications); not in the update manifest | macOS universal |
 | Zip, signed | Windows x86_64 |
-| `SHA256SUMS.txt` | all |
+| `SHA256SUMS.txt` (lists all four downloads) | all |
 
 The workflow creates the release as a **draft**. A maintainer publishes it.
 
@@ -47,7 +48,7 @@ The `if: github.event_name == 'push'` conditions on the sign and release jobs ar
 
 1. In one PR, raise `MIN_INSTALL_VERSION` to the current Freenet release (check the latest freenet-core release; nothing automates this) and bump `[workspace.package] version` in `apps/Cargo.toml`. Merge it.
 2. `git tag river-desktop-v<version> <main commit> && git push origin river-desktop-v<version>`
-3. Download the draft's assets, check them against `SHA256SUMS.txt`, and run them on a real Mac and a real Windows PC: install Freenet, approve the grant, see rooms, send a message.
+3. Download the draft's assets, check them against `SHA256SUMS.txt`, and run them on a real Mac (open the DMG, drag River into Applications, launch it) and a real Windows PC: install Freenet, approve the grant, see rooms, send a message.
 4. Publish the draft with "Set as the latest release" unticked: `gh release edit <tag> --draft=false --latest=false` (API: `make_latest=false`). The workflow cannot enforce this. Every desktop release, from 1.0 on too, stays off "Latest" because riverctl releases hold the repo's "Latest" badge. 0.x versions are prereleases.
 5. Publish the signed update manifest, or installed copies never see the release (0.1.0 shipped without one and its update check showed "the server answered 404"). On nova: `update_tool sign --key ~/.freenet-signing/river-update.key --version <version> --out <dir> --artifact linux-x86_64=<URL>=<River-<v>-linux-x86_64.tar.gz> --artifact windows-x86_64=<URL>=<River-<v>-windows-x86_64.zip> --artifact macos-universal=<URL>=<River-<v>-macos-universal.zip>` (all three platforms update themselves from the release that carries freenet/river#1089; each key must name exactly that platform's release asset, signed as released: the Windows zip holds the signed `river.exe`, the macOS zip the signed, notarized, stapled `River.app`), check it with `update_tool verify --pubkey $(cat apps/desktop/update-pubkey.hex) ...`, then commit `manifest.json` and `manifest.json.sig` to `hugo-site/static/river/update/stable/` in freenet/web and merge. Details in `apps/desktop/examples/update_tool.rs`. The manifest expires after 30 days. nova re-signs the live one daily from 10 days before expiry (`apps/scripts/resign-update-manifest.sh`, cron; `update_tool resign` keeps the release and sequence and moves only the expiry) through a freenet/web PR, and emails only when it fails; the `update-manifest-expiry` workflow fails independently when fewer than 5 days are left. The cron job runs an installed copy, not a checkout: after changing the script or `update_tool`, run `apps/scripts/resign-update-manifest.sh --install` from a clean main. A release PR that conflicts with a re-sign PR keeps the release's pair (its sequence is higher).
 6. Point freenet.org at the new version: bump `$ver` at the top of the chooser section in `hugo-site/themes/freenet/layouts/river/list.html` in freenet/web (one line) and merge it. That page (`https://freenet.org/river/#desktop`) is the stable download link to give people: GitHub's `releases/latest` points at riverctl, and pre-releases are never "Latest". Installed copies update themselves, so this matters for new installs only.
@@ -83,7 +84,7 @@ A re-keying River publish needs a new desktop release ready first. Once its poin
 
 ## Packaging and signing
 
-Packaging lives in `apps/desktop/packaging/`. The icons in `icons/` are generated from `ui/assets/river_logo.svg` and committed. Whoever changes the logo runs `generate-icons.sh` and commits the result; `apps.yml` fails a PR that changes the logo without the icons. `apps/desktop/build.rs` embeds the Windows icon and version resource.
+Packaging lives in `apps/desktop/packaging/`. `make-dmg.sh` builds the DMG (plain `hdiutil`, UDZO, no background image). In the `sign-macos` job it runs after `sign-macos.sh`, on the signed app, and signs, notarizes (a second notarization submission), staples and checks the image (`spctl -a -t open --context context:primary-signature`, `stapler validate`, and the app's signature inside the mounted image). `build-macos` also builds an unsigned DMG on every run, so pull requests and the dry run rehearse the packaging. The icons in `icons/` are generated from `ui/assets/river_logo.svg` and committed. Whoever changes the logo runs `generate-icons.sh` and commits the result; `apps.yml` fails a PR that changes the logo without the icons. `apps/desktop/build.rs` embeds the Windows icon and version resource.
 
 Pull requests that touch the packaging run the build and package jobs on all three platforms, without secrets. Signing runs only for tags, in jobs that use the `release` environment. It holds:
 
