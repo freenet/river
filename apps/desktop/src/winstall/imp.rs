@@ -1,7 +1,6 @@
 //! The Windows half of [`super`]: the copy, the registry, the shortcut and the uninstall.
 
 use std::ffi::OsString;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -771,9 +770,8 @@ fn removed_words(config_dir: Option<&Path>, left: &[String]) -> String {
 /// the question (and before anything is removed) the first step starts a copy of itself from
 /// `%TEMP%` with `--uninstall-finish <folder> <pid>` and exits at once. The copy waits for this
 /// process to be gone, then removes the install (see [`remove_install`]: files first). The copy
-/// was opened with delete-on-close by this process before it started, so Windows deletes it when
-/// it exits: no `cmd`, and no administrator rights (`MoveFileEx` delay-until-reboot needs
-/// them). User data (the rooms and settings in River's config folder) is always kept.
+/// cannot delete itself (see [`start_finisher`]); the next uninstall sweeps it. No `cmd`, and no
+/// administrator rights (`MoveFileEx` delay-until-reboot needs them). User data (the rooms and settings in River's config folder) is always kept.
 pub fn uninstall_command() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match super::parse_command(&args)? {
@@ -864,20 +862,16 @@ fn uninstall(yes: bool) -> i32 {
 }
 
 /// Start a copy of `me` in `%TEMP%` that finishes the uninstall once this process has exited.
+///
+/// The copy cannot delete itself while it runs, and marking it delete-on-close does not help:
+/// Windows cannot delete a file whose image is mapped by a running process, and does not retry
+/// when that process ends (a release CI run showed the file left behind). So the copy stays in
+/// `%TEMP%`, and [`sweep_old_helpers`] removes earlier ones at the next uninstall.
 fn start_finisher(me: &Path, dir: &Path, quiet: bool) -> std::io::Result<()> {
-    let helper = std::env::temp_dir().join(format!("river-uninstall-{}.exe", std::process::id()));
+    let temp = std::env::temp_dir();
+    sweep_old_helpers(&temp);
+    let helper = temp.join(format!("{HELPER_PREFIX}{}.exe", std::process::id()));
     std::fs::copy(me, &helper)?;
-    // Reopened with only DELETE access, shared for read and delete, and delete-on-close: the
-    // new process can still map the file, and it is deleted when the last handle (the
-    // helper's own, after this one is dropped) closes.
-    const DELETE: u32 = 0x0001_0000;
-    const FILE_SHARE_READ_DELETE: u32 = 0x1 | 0x4;
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    let keep_until_started = std::fs::OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(FILE_SHARE_READ_DELETE)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(&helper);
     let mut args: Vec<OsString> = vec![
         FINISH_FLAG.into(),
         dir.into(),
@@ -887,14 +881,26 @@ fn start_finisher(me: &Path, dir: &Path, quiet: bool) -> std::io::Result<()> {
         args.push(YES_FLAG.into());
     }
     let started = start_detached(&helper, &args);
-    if started.is_err() || keep_until_started.is_err() {
-        // Not started, or the copy could not be marked: do not leave it behind if it never ran.
-        if started.is_err() {
-            drop(keep_until_started);
-            let _ = std::fs::remove_file(&helper);
-        }
+    if started.is_err() {
+        let _ = std::fs::remove_file(&helper);
     }
     started
+}
+
+const HELPER_PREFIX: &str = "river-uninstall-";
+
+/// Delete the uninstall helpers earlier runs left in `temp`. One that is still running cannot
+/// be deleted and stays.
+fn sweep_old_helpers(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with(HELPER_PREFIX) && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Wait for process `pid` to exit, up to a minute. A process that is already gone (or one that
@@ -935,6 +941,8 @@ fn finish(args: &[OsString]) -> i32 {
         );
         return 1;
     }
+    // Earlier helpers (this run's own cannot be deleted while it runs).
+    sweep_old_helpers(&std::env::temp_dir());
     match remove_install(&layout, config_dir.as_deref()) {
         Ok(left) => {
             if !quiet || !left.is_empty() {
@@ -955,6 +963,7 @@ fn finish(args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     /// A layout inside a temporary folder and under a registry key of this test's own, so the
     /// real Apps & features list and the real Start menu are never touched.
@@ -1199,33 +1208,27 @@ mod tests {
     }
 
     #[test]
-    fn the_uninstall_helper_is_deleted_when_it_exits_and_runs_meanwhile() {
-        // The helper's own copy is opened delete-on-close by the process that starts it: here
-        // the running test exe stands in for river.exe, and `--version` ends at once.
-        let me = std::env::current_exe().unwrap();
-        let helper =
-            std::env::temp_dir().join(format!("river-helper-test-{}.exe", std::process::id()));
-        std::fs::copy(&me, &helper).unwrap();
-        let guard = std::fs::OpenOptions::new()
-            .access_mode(0x0001_0000)
-            .share_mode(0x1 | 0x4)
-            .custom_flags(0x0400_0000)
-            .open(&helper)
-            .unwrap();
-        let mut child = Command::new(&helper)
-            .arg("--list")
+    fn old_uninstall_helpers_are_swept_and_a_running_one_is_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("river-uninstall-111.exe");
+        let other = tmp.path().join("something-else.exe");
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        // A real running program standing in for a helper that is still going.
+        let ping = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        let running = tmp.path().join("river-uninstall-222.exe");
+        std::fs::copy(&ping, &running).unwrap();
+        let mut child = Command::new(&running)
+            .args(["-n", "30", "127.0.0.1"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .expect("a delete-on-close exe can be started");
-        drop(guard);
-        child.wait().unwrap();
-        for _ in 0..50 {
-            if !helper.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!("the helper was not deleted when it exited");
+            .unwrap();
+        sweep_old_helpers(tmp.path());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!old.exists(), "a finished helper is deleted");
+        assert!(other.exists(), "other files are not touched");
+        assert!(running.exists(), "a running helper cannot be deleted");
     }
 }
