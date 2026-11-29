@@ -116,7 +116,8 @@ impl Prefs {
                 .find(|(k, _)| k.trim() == key)
                 .map(|(_, v)| v.trim().to_owned())
         };
-        let manual = get(KEY_MANUAL).is_some_and(|v| matches!(v.as_str(), "on" | "true" | "yes" | "1"));
+        let manual =
+            get(KEY_MANUAL).is_some_and(|v| matches!(v.as_str(), "on" | "true" | "yes" | "1"));
         let probe = (|| {
             let draw = match get(KEY_RESULT)?.as_str() {
                 "cpu" => Draw::Cpu,
@@ -338,38 +339,68 @@ mod tests {
     use super::*;
 
     fn a(name: &str, dx12: bool, software: bool) -> Adapter {
-        Adapter { name: name.into(), dx12, software }
+        Adapter {
+            name: name.into(),
+            dx12,
+            software,
+        }
     }
 
     #[test]
     fn only_a_software_dx12_adapter_means_the_cpu() {
         let warp = a("Microsoft Basic Render Driver", true, true);
         assert_eq!(decide(&[warp.clone()]), Draw::Cpu);
-        assert_eq!(decide(&[warp.clone(), a("Other software", true, true)]), Draw::Cpu);
+        assert_eq!(
+            decide(&[warp.clone(), a("Other software", true, true)]),
+            Draw::Cpu
+        );
         // A real GPU beside WARP keeps the GPU.
-        assert_eq!(decide(&[warp.clone(), a("GeForce", true, false)]), Draw::Gpu);
+        assert_eq!(
+            decide(&[warp.clone(), a("GeForce", true, false)]),
+            Draw::Gpu
+        );
         assert_eq!(decide(&[a("GeForce", true, false)]), Draw::Gpu);
         // Nothing found: Rune falls back to the CPU renderer by itself, nothing to change.
         assert_eq!(decide(&[]), Draw::Gpu);
         // Only DX12 counts: a software adapter on another backend decides nothing.
         assert_eq!(decide(&[a("llvmpipe", false, true)]), Draw::Gpu);
-        assert_eq!(decide(&[warp, a("llvmpipe", false, true), a("x", false, false)]), Draw::Cpu);
+        assert_eq!(
+            decide(&[warp, a("llvmpipe", false, true), a("x", false, false)]),
+            Draw::Cpu
+        );
     }
 
     #[test]
     fn the_rules_apply_in_order() {
         let now = 1_000_000;
         let none = Prefs::default();
-        let manual = Prefs { manual: true, probe: None };
+        let manual = Prefs {
+            manual: true,
+            probe: None,
+        };
         let cpu_probe = |at| Prefs {
             manual: false,
-            probe: Some(Probe { draw: Draw::Cpu, os: "w10".into(), at, adapters: vec![] }),
+            probe: Some(Probe {
+                draw: Draw::Cpu,
+                os: "w10".into(),
+                at,
+                adapters: vec![],
+            }),
         };
-        assert_eq!(plan(true, &none, true, true, "w10", now), Plan::Cpu(Why::Flag));
-        assert_eq!(plan(false, &manual, true, true, "w10", now), Plan::Cpu(Why::Setting));
+        assert_eq!(
+            plan(true, &none, true, true, "w10", now),
+            Plan::Cpu(Why::Flag)
+        );
+        assert_eq!(
+            plan(false, &manual, true, true, "w10", now),
+            Plan::Cpu(Why::Setting)
+        );
         // The person's own adapter choice is left alone, and nothing is probed.
         assert_eq!(plan(false, &none, true, true, "w10", now), Plan::Leave);
-        assert_eq!(plan(false, &cpu_probe(now), true, true, "w10", now), Plan::Leave);
+        assert_eq!(
+            plan(false, &cpu_probe(now), true, true, "w10", now),
+            Plan::Leave
+        );
         // Where detection does not apply (not Windows).
         assert_eq!(plan(false, &none, false, false, "x", now), Plan::Leave);
         assert_eq!(plan(false, &none, false, true, "w10", now), Plan::Probe);
@@ -379,20 +410,36 @@ mod tests {
         );
         let gpu = Prefs {
             manual: false,
-            probe: Some(Probe { draw: Draw::Gpu, os: "w10".into(), at: now, adapters: vec![] }),
+            probe: Some(Probe {
+                draw: Draw::Gpu,
+                os: "w10".into(),
+                at: now,
+                adapters: vec![],
+            }),
         };
         assert_eq!(plan(false, &gpu, false, true, "w10", now), Plan::Leave);
     }
 
     #[test]
     fn a_kept_probe_expires_and_follows_the_os_build() {
-        let p = Probe { draw: Draw::Cpu, os: "w10".into(), at: 1000, adapters: vec![] };
+        let p = Probe {
+            draw: Draw::Cpu,
+            os: "w10".into(),
+            at: 1000,
+            adapters: vec![],
+        };
         assert!(p.fresh("w10", 1000 + MAX_AGE_SECS - 1));
         assert!(!p.fresh("w10", 1000 + MAX_AGE_SECS), "too old");
         assert!(!p.fresh("w11", 1001), "the OS build changed");
         assert!(!p.fresh("w10", 999), "a clock set back");
-        let old = Prefs { manual: false, probe: Some(p) };
-        assert_eq!(plan(false, &old, false, true, "w10", 1000 + MAX_AGE_SECS), Plan::Probe);
+        let old = Prefs {
+            manual: false,
+            probe: Some(p),
+        };
+        assert_eq!(
+            plan(false, &old, false, true, "w10", 1000 + MAX_AGE_SECS),
+            Plan::Probe
+        );
     }
 
     #[test]
@@ -411,19 +458,35 @@ mod tests {
         assert_eq!(Prefs::load(dir.path()), Prefs::default(), "no file");
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
-        assert_eq!(Prefs::parse("garbage\n=\nprobe-result=maybe\n"), Prefs::default());
+        assert_eq!(
+            Prefs::parse("garbage\n=\nprobe-result=maybe\n"),
+            Prefs::default()
+        );
         // Missing pieces of a probe drop the probe, not the manual choice.
         assert_eq!(
             Prefs::parse("draw-on-cpu=on\nprobe-result=cpu\n"),
-            Prefs { manual: true, probe: None }
+            Prefs {
+                manual: true,
+                probe: None
+            }
         );
     }
 
     #[test]
     fn the_settings_choice_keeps_the_probe_and_back() {
         let dir = tempfile::tempdir().unwrap();
-        let probe = Probe { draw: Draw::Gpu, os: "o".into(), at: 5, adapters: vec!["g".into()] };
-        Prefs { manual: false, probe: Some(probe.clone()) }.save(dir.path()).unwrap();
+        let probe = Probe {
+            draw: Draw::Gpu,
+            os: "o".into(),
+            at: 5,
+            adapters: vec!["g".into()],
+        };
+        Prefs {
+            manual: false,
+            probe: Some(probe.clone()),
+        }
+        .save(dir.path())
+        .unwrap();
         save_manual(dir.path(), true).unwrap();
         let p = Prefs::load(dir.path());
         assert!(p.manual);
@@ -445,14 +508,22 @@ mod tests {
         assert!(got[0].dx12 && got[0].software);
         assert!(!got[1].dx12 && !got[1].software);
         assert_eq!(parse_probe(&lines(&["end"])), Some(vec![]));
-        assert_eq!(parse_probe(&lines(&["Dx12\tsoftware\tWARP"])), None, "died before end");
+        assert_eq!(
+            parse_probe(&lines(&["Dx12\tsoftware\tWARP"])),
+            None,
+            "died before end"
+        );
     }
 
     /// The name must not match any adapter: Rune matches it as a case-insensitive part of the
     /// adapter's name, so it must not be a part of "Microsoft Basic Render Driver".
     #[test]
     fn the_no_adapter_name_matches_nothing_real() {
-        for real in ["Microsoft Basic Render Driver", "NVIDIA GeForce 210", "llvmpipe (LLVM 15)"] {
+        for real in [
+            "Microsoft Basic Render Driver",
+            "NVIDIA GeForce 210",
+            "llvmpipe (LLVM 15)",
+        ] {
             assert!(!real.to_lowercase().contains(&NO_ADAPTER.to_lowercase()));
         }
     }

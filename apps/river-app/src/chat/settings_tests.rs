@@ -1012,7 +1012,7 @@ fn draw_on_cpu_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_s
     assert_eq!(find(&rt, "settings-cpu").role, "switch");
     assert!(
         find(&rt, "settings-cpu-note")
-            .label
+            .text
             .as_deref()
             .is_some_and(|t| t.contains("next time River starts"))
     );

@@ -52,7 +52,10 @@ fn main() {
         system_info::print();
         return;
     }
-    if matches!(std::env::args().nth(1).as_deref(), Some(cpu_render::PROBE_FLAG)) {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some(cpu_render::PROBE_FLAG)
+    ) {
         cpu_render::print_probe();
         return;
     }

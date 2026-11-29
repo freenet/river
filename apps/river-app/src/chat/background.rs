@@ -154,7 +154,9 @@ impl super::Chat {
 
     /// Why the last change of "Draw on the CPU" failed, if it did.
     pub fn draw_on_cpu_error(&self) -> Option<&str> {
-        self.background.as_ref().and_then(|b| b.cpu_error.as_deref())
+        self.background
+            .as_ref()
+            .and_then(|b| b.cpu_error.as_deref())
     }
 
     /// Flip the setup screen's "Start River when I log in" box. Writes nothing yet.
@@ -384,7 +386,13 @@ pub(super) fn draw_on_cpu_row(chat: &super::Chat, p: &Palette, k: &Kit) -> Optio
                 .key("settings-cpu-error"),
         );
     }
-    Some(col().key("settings-cpu-group").w_full().gap(8.0).children(rows))
+    Some(
+        col()
+            .key("settings-cpu-group")
+            .w_full()
+            .gap(8.0)
+            .children(rows),
+    )
 }
 
 fn note(text: &str, key: &'static str, p: &Palette) -> El {
