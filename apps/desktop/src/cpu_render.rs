@@ -217,6 +217,8 @@ pub fn plan(
 }
 
 fn now() -> u64 {
+    // Only the age of a kept probe is measured; nothing is signed (freenet/river#971).
+    #[allow(clippy::disallowed_methods)]
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -349,7 +351,7 @@ mod tests {
     #[test]
     fn only_a_software_dx12_adapter_means_the_cpu() {
         let warp = a("Microsoft Basic Render Driver", true, true);
-        assert_eq!(decide(&[warp.clone()]), Draw::Cpu);
+        assert_eq!(decide(std::slice::from_ref(&warp)), Draw::Cpu);
         assert_eq!(
             decide(&[warp.clone(), a("Other software", true, true)]),
             Draw::Cpu
