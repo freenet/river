@@ -626,7 +626,7 @@ fn finish(dir: Option<PathBuf>) -> i32 {
     let Some(layout) = Layout::for_user() else {
         return 1;
     };
-    if dir.as_deref().map(|d| super::folded(d)) != Some(super::folded(layout.dir())) {
+    if dir.as_deref().map(super::folded) != Some(super::folded(layout.dir())) {
         return 1;
     }
     let code = i32::from(remove_installed_files(&layout).is_err());

@@ -165,8 +165,12 @@ pub enum Value {
 /// the ones Windows reads; `UninstallString` runs `river.exe --uninstall`, which asks first.
 pub fn uninstall_entry(exe: &Path, version: &str) -> Vec<(&'static str, Value)> {
     let text = |s: &str| Value::Text(s.to_owned());
-    let dir = exe.parent().unwrap_or(exe).to_string_lossy().into_owned();
     let exe = exe.to_string_lossy().into_owned();
+    // Text, not `Path::parent`, so it means the same where the tests run on another platform.
+    let dir = exe
+        .rsplit_once(['\\', '/'])
+        .map_or("", |(dir, _)| dir)
+        .to_owned();
     vec![
         ("DisplayName", text("River")),
         ("DisplayVersion", text(version)),

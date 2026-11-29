@@ -19,6 +19,7 @@ Releases are GitHub releases under `river-desktop-v<version>` tags, built and si
 | Tarball | Linux x86_64 |
 | `River.app`, zipped, signed and notarized | macOS universal |
 | Zip, signed | Windows x86_64 |
+| Exe, signed | Windows x86_64: `River-<v>-windows-x86_64.exe`, the same signed `river.exe` as inside the zip (the release workflow compares their hashes). The download for new users: run from outside `%LOCALAPPDATA%\Programs\River` it offers to install itself (`apps/desktop/src/winstall.rs`). The zip stays the self-update artifact. |
 | `SHA256SUMS.txt` | all |
 
 The workflow creates the release as a **draft**. A maintainer publishes it.
