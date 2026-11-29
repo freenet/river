@@ -32,11 +32,14 @@
 //! only shows the running River never probes), and a second launch's wait outlasts it
 //! (`single::TRIES`). The result is kept with the OS build and the time, and
 //! reused while the OS build is unchanged and it is younger than its lifetime ([`Probe::fresh`]):
-//! a CPU result and a failed or timed-out probe (kept as unknown, which means the GPU) one
-//! day, a GPU result seven. A shorter life for the CPU result limits how long a probe made
-//! while only a software adapter was visible (login, a driver mid-update) can stay wrong; a kept
-//! failure means a hung or blocked probe costs one wait a day, not one per launch. Not done:
-//! re-probing in the background after start to notice a new driver under the same OS build; the
+//! a CPU result or a "no DX12 adapter" result one day, a GPU result seven, a failed or timed-out
+//! probe (kept as unknown, which means not forcing the CPU) one hour. A shorter life for the CPU
+//! result limits how long a probe made while only a software adapter was visible can stay wrong,
+//! and a CPU result from a start at login (`--background`, the display driver may not be loaded)
+//! is not kept at all. The failure is kept only an hour because a slow probe is likeliest on the
+//! WARP-only machines this is for, yet a hung or blocked probe should not cost a wait on every
+//! launch. Not done: re-probing in the background after start to notice a new driver under the
+//! same OS build; the
 //! lifetimes above bound it instead.
 
 use std::path::Path;
@@ -57,7 +60,8 @@ const KEY_OS: &str = "probe-os";
 const KEY_AT: &str = "probe-at";
 const KEY_ADAPTERS: &str = "probe-adapters";
 
-const DAY: u64 = 24 * 3600;
+const HOUR: u64 = 3600;
+const DAY: u64 = 24 * HOUR;
 /// How long startup waits for the probe child.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -92,11 +96,30 @@ pub fn decide(adapters: &[Adapter]) -> Draw {
     }
 }
 
+/// What the adapters mean: the CPU, a hardware adapter, or no DX12 adapter at all.
+pub fn classify(adapters: &[Adapter]) -> Outcome {
+    if !adapters.iter().any(|a| a.dx12) {
+        Outcome::NoAdapter
+    } else if decide(adapters) == Draw::Cpu {
+        Outcome::Cpu
+    } else {
+        Outcome::Gpu
+    }
+}
+
+/// Whether a probe result is kept for later starts. A CPU result from a start at login
+/// (`--background`) is used for that run only: the display driver may not be loaded yet then.
+pub fn keep_result(outcome: Outcome, background_start: bool) -> bool {
+    !(background_start && outcome == Outcome::Cpu)
+}
+
 /// What a probe found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Cpu,
     Gpu,
+    /// No DX12 adapter at all: Rune finds no GPU and chooses for itself.
+    NoAdapter,
     /// The probe failed or timed out. Means the GPU.
     Unknown,
 }
@@ -133,7 +156,8 @@ impl Probe {
     pub fn lifetime(&self) -> u64 {
         match self.outcome {
             Outcome::Gpu => 7 * DAY,
-            Outcome::Cpu | Outcome::Unknown => DAY,
+            Outcome::Cpu | Outcome::NoAdapter => DAY,
+            Outcome::Unknown => HOUR,
         }
     }
 
@@ -162,6 +186,7 @@ impl Prefs {
                 "cpu" => Outcome::Cpu,
                 "gpu" => Outcome::Gpu,
                 "unknown" => Outcome::Unknown,
+                "none" => Outcome::NoAdapter,
                 _ => return None,
             };
             Some(Probe {
@@ -186,6 +211,7 @@ impl Prefs {
                     Outcome::Cpu => "cpu",
                     Outcome::Gpu => "gpu",
                     Outcome::Unknown => "unknown",
+                    Outcome::NoAdapter => "none",
                 },
                 one_line(&p.os),
                 p.at,
@@ -225,6 +251,8 @@ pub enum Why {
     OnlySoftware,
     /// Automatic: a hardware adapter exists.
     HasGpu,
+    /// Automatic: no DX12 adapter was found, so Rune chooses.
+    NoDx12,
     /// The person set `WGPU_ADAPTER_NAME`.
     UserAdapter,
     RemoteSession,
@@ -244,29 +272,40 @@ pub struct Decision {
 impl Decision {
     fn why_text(&self) -> Option<&'static str> {
         Some(match self.why {
-            Why::Flag => "asked for with --cpu-render",
+            Why::Flag => "asked for with --cpu-render, this run only",
             Why::Chosen => "chosen in Settings",
             Why::OnlySoftware => "only a software graphics adapter was found",
-            Why::HasGpu => "automatic, a graphics adapter was found",
-            Why::UserAdapter => "WGPU_ADAPTER_NAME is set",
-            Why::RemoteSession => "a remote session, so River did not check the graphics",
-            Why::CheckFailed => "automatic, the graphics check did not finish",
+            Why::HasGpu => "a hardware graphics adapter was found",
+            Why::NoDx12 => "no DX12 adapter was found, so Rune chooses",
+            Why::UserAdapter => "you set WGPU_ADAPTER_NAME",
+            Why::RemoteSession => "remote session, graphics not checked",
+            Why::CheckFailed => "the graphics check did not finish",
             Why::NotAvailable => return None,
         })
     }
 
-    /// "Drawing on the CPU: only a software graphics adapter was found".
+    /// What River decided, as a sentence. A decision, not a claim about what Rune then does:
+    /// "not forcing the CPU" leaves the choice of adapter to Rune.
     pub fn describe(&self) -> String {
-        let what = if self.draw == Draw::Cpu { "CPU" } else { "GPU" };
+        let what = if self.draw == Draw::Cpu {
+            "Drawing on the CPU"
+        } else {
+            "River is not forcing the CPU"
+        };
         match self.why_text() {
-            Some(why) => format!("Drawing on the {what}: {why}"),
-            None => format!("Drawing on the {what}"),
+            Some(why) if self.draw == Draw::Cpu => format!("{what}: {why}"),
+            Some(why) => format!("{what} ({why})"),
+            None => what.to_owned(),
         }
     }
 
-    /// The Copy diagnostics line: "Drawing: CPU (chosen in Settings)".
+    /// The Copy diagnostics line, the same words: "Drawing: CPU (chosen in Settings)".
     pub fn diagnostics_line(&self) -> String {
-        let what = if self.draw == Draw::Cpu { "CPU" } else { "GPU" };
+        let what = if self.draw == Draw::Cpu {
+            "CPU"
+        } else {
+            "not forced to the CPU"
+        };
         match self.why_text() {
             Some(why) => format!("Drawing: {what} ({why})"),
             None => format!("Drawing: {what}"),
@@ -275,6 +314,8 @@ impl Decision {
 }
 
 static DECISION: OnceLock<Decision> = OnceLock::new();
+/// The choice in the `render` file when this River started, to tell a change made since.
+static STARTED_WITH: OnceLock<GraphicsChoice> = OnceLock::new();
 
 /// What this start decided, once [`apply_at_startup`] has run.
 pub fn decision() -> Option<Decision> {
@@ -319,6 +360,7 @@ pub fn plan(
             Outcome::Cpu => Plan::Cpu(Why::OnlySoftware),
             Outcome::Gpu => Plan::Leave(Why::HasGpu),
             Outcome::Unknown => Plan::Leave(Why::CheckFailed),
+            Outcome::NoAdapter => Plan::Leave(Why::NoDx12),
         },
         _ => Plan::Probe,
     }
@@ -424,10 +466,7 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
         Plan::Probe => {
             let (outcome, names) = match run_probe() {
                 Ok(adapters) => (
-                    match decide(&adapters) {
-                        Draw::Cpu => Outcome::Cpu,
-                        Draw::Gpu => Outcome::Gpu,
-                    },
+                    classify(&adapters),
                     adapters.iter().map(|a| a.name.clone()).collect(),
                 ),
                 Err(why) => {
@@ -435,7 +474,8 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
                     (Outcome::Unknown, Vec::new())
                 }
             };
-            if let Some(dir) = dir {
+            let background = std::env::args_os().any(|a| a == crate::autostart::BACKGROUND_FLAG);
+            if let Some(dir) = dir.filter(|_| keep_result(outcome, background)) {
                 let mut prefs = prefs.clone();
                 prefs.probe = Some(Probe {
                     outcome,
@@ -456,6 +496,10 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
                     draw: Draw::Gpu,
                     why: Why::HasGpu,
                 },
+                Outcome::NoAdapter => Decision {
+                    draw: Draw::Gpu,
+                    why: Why::NoDx12,
+                },
                 Outcome::Unknown => Decision {
                     draw: Draw::Gpu,
                     why: Why::CheckFailed,
@@ -467,6 +511,7 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
         use_cpu_renderer();
     }
     let _ = DECISION.set(decision);
+    let _ = STARTED_WITH.set(prefs.choice);
     Some(note.unwrap_or_else(|| decision.describe()))
 }
 
@@ -476,15 +521,16 @@ fn sentinel_set() -> bool {
 }
 
 /// Whether this is the name this module sets, which is not the person's choice.
-pub fn is_sentinel(value: &std::ffi::OsStr) -> bool {
+fn is_sentinel(value: &std::ffi::OsStr) -> bool {
     value == NO_ADAPTER
 }
 
 /// Remove the name this module set from this process's environment, if it is there.
 fn strip_sentinel() {
     if sentinel_set() {
-        // SAFETY: called from `main` first thing after the argument dispatch; on Windows the
-        // environment is process state the OS serializes, and nothing here has read it since.
+        // SAFETY: called from `main` before Rune and before any thread of River's own exists
+        // (`DesktopHost::new` and `DesktopUpdate::new` start none; the listener, log and
+        // updater threads come later); on Windows the environment is OS-serialized anyway.
         unsafe { std::env::remove_var("WGPU_ADAPTER_NAME") };
     }
 }
@@ -515,9 +561,26 @@ pub fn save_choice(dir: &Path, choice: GraphicsChoice) -> Result<(), String> {
     prefs.save(dir)
 }
 
-/// What the Settings line says: what River is doing now and why.
-pub fn status_line() -> String {
-    decision().map(|d| d.describe()).unwrap_or_default()
+/// What the Settings line says: what River did at this start and why, and that a choice made
+/// since applies at the next start.
+pub fn status_line(dir: Option<&Path>) -> String {
+    let saved = dir.map(|d| Prefs::load(d).choice);
+    status_text(decision(), STARTED_WITH.get().copied(), saved)
+}
+
+fn status_text(
+    decision: Option<Decision>,
+    started: Option<GraphicsChoice>,
+    saved: Option<GraphicsChoice>,
+) -> String {
+    let Some(d) = decision else {
+        return String::new();
+    };
+    let mut text = d.describe();
+    if started.is_some() && saved.is_some() && started != saved {
+        text.push_str(". The choice you just made applies the next time River starts.");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -695,16 +758,85 @@ mod tests {
         );
         assert_eq!(
             d(Draw::Gpu, Why::NotAvailable).describe(),
-            "Drawing on the GPU"
+            "River is not forcing the CPU"
+        );
+        assert_eq!(
+            d(Draw::Gpu, Why::RemoteSession).describe(),
+            "River is not forcing the CPU (remote session, graphics not checked)"
+        );
+        assert_eq!(
+            d(Draw::Gpu, Why::UserAdapter).diagnostics_line(),
+            "Drawing: not forced to the CPU (you set WGPU_ADAPTER_NAME)"
+        );
+        assert_eq!(
+            d(Draw::Gpu, Why::NoDx12).describe(),
+            "River is not forcing the CPU (no DX12 adapter was found, so Rune chooses)"
+        );
+        assert_eq!(
+            d(Draw::Gpu, Why::HasGpu).describe(),
+            "River is not forcing the CPU (a hardware graphics adapter was found)"
         );
         assert_eq!(
             d(Draw::Cpu, Why::Flag).diagnostics_line(),
-            "Drawing: CPU (asked for with --cpu-render)"
+            "Drawing: CPU (asked for with --cpu-render, this run only)"
         );
         assert_eq!(
             d(Draw::Gpu, Why::NotAvailable).diagnostics_line(),
-            "Drawing: GPU"
+            "Drawing: not forced to the CPU"
         );
+    }
+
+    #[test]
+    fn a_failed_probe_is_kept_an_hour_not_a_day() {
+        let at = 1000;
+        let failed = probe(Outcome::Unknown, at);
+        assert!(failed.fresh("w10", at + HOUR - 1));
+        assert!(!failed.fresh("w10", at + HOUR));
+    }
+
+    #[test]
+    fn adapters_are_classified_and_a_login_start_does_not_keep_a_cpu_result() {
+        let warp = a("WARP", true, true);
+        assert_eq!(classify(std::slice::from_ref(&warp)), Outcome::Cpu);
+        assert_eq!(classify(&[a("GeForce", true, false)]), Outcome::Gpu);
+        assert_eq!(classify(&[]), Outcome::NoAdapter);
+        assert_eq!(classify(&[a("llvmpipe", false, true)]), Outcome::NoAdapter);
+        assert_eq!(
+            plan(
+                false,
+                &prefs(AUTO, Some(probe(Outcome::NoAdapter, 5))),
+                false,
+                false,
+                "w10",
+                6
+            ),
+            Plan::Leave(Why::NoDx12)
+        );
+        assert!(
+            !keep_result(Outcome::Cpu, true),
+            "login start: this run only"
+        );
+        assert!(keep_result(Outcome::Cpu, false));
+        assert!(keep_result(Outcome::Gpu, true));
+        assert!(keep_result(Outcome::Unknown, true));
+    }
+
+    #[test]
+    fn the_status_says_when_a_new_choice_waits_for_the_next_start() {
+        let d = Some(Decision {
+            draw: Draw::Gpu,
+            why: Why::HasGpu,
+        });
+        let plain = status_text(d, Some(AUTO), Some(AUTO));
+        assert_eq!(
+            plain,
+            "River is not forcing the CPU (a hardware graphics adapter was found)"
+        );
+        let changed = status_text(d, Some(AUTO), Some(GraphicsChoice::Cpu));
+        assert!(
+            changed.starts_with(&plain) && changed.contains("applies the next time River starts")
+        );
+        assert_eq!(status_text(None, None, None), "");
     }
 
     #[test]

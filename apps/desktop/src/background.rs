@@ -283,7 +283,7 @@ impl BackgroundHost for DesktopBackground {
     }
 
     fn graphics_status(&self) -> String {
-        crate::cpu_render::status_line()
+        crate::cpu_render::status_line(self.dir.as_deref())
     }
 
     fn first_run(&self) -> bool {

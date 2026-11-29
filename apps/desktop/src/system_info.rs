@@ -111,8 +111,7 @@ fn collect() -> Vec<String> {
         out.push(format!("OS build: {os}"));
     }
     for name in ["WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "RUNE_GPU_BACKEND"] {
-        // The name River itself sets to draw on the CPU is the "Drawing:" line, not a setting.
-        if let Some(v) = std::env::var_os(name).filter(|v| !crate::cpu_render::is_sentinel(v)) {
+        if let Some(v) = std::env::var_os(name) {
             out.push(format!("{name} is set: {}", v.to_string_lossy()));
         }
     }
