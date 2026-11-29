@@ -7,14 +7,23 @@
 //! with its backend, type and driver, plus the overrides that change Rune's choice. Listing
 //! them makes a second wgpu instance and can take about a second on Windows, which is why it
 //! runs off the UI thread. It never panics into the app: a failure becomes a line saying so.
+//!
+//! **It waits before it looks.** Rune serializes its own instance and device creation behind a
+//! private lock (`GPU_INIT` in rune's `render/device.rs`) because concurrent initialization has
+//! crashed Vulkan loaders such as lavapipe, and a native crash is not a panic `catch_unwind`
+//! can stop. The app cannot take that lock, so it starts this only after the updater's
+//! `CONFIRM_AFTER` delay from the app's init, by which time the first window has made its GPU.
+//! A window opened for the first time at that same moment (a background start shown just then)
+//! or a GPU rebuilt after a device loss can still overlap; both are rare.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// Start collecting. Returns at once.
-pub fn spawn() {
+/// Start collecting after `delay`. Returns at once.
+pub fn spawn_after(delay: std::time::Duration) {
     let _ = std::thread::Builder::new()
         .name("river-system-info".into())
-        .spawn(|| {
+        .spawn(move || {
+            std::thread::sleep(delay);
             let lines = catch_unwind(AssertUnwindSafe(collect))
                 .unwrap_or_else(|_| vec!["System details: collecting them failed".to_owned()]);
             river_app::system_info::set(lines);

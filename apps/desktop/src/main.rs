@@ -62,8 +62,6 @@ fn main() {
     }
     #[cfg(windows)]
     notify::register_identity();
-    // The OS build and graphics adapters for "Copy diagnostics", gathered off the UI thread.
-    system_info::spawn();
     let host = Arc::new(host::DesktopHost::new());
     // The node to use: `--node host:port`, else $FREENET_NODE, else the address saved from the
     // app's own screens, else the Freenet on this computer.
@@ -143,6 +141,9 @@ fn main() {
         if !tray::start(&handle) {
             handle.open();
         }
+        // The OS build and graphics adapters for "Copy diagnostics", gathered once Rune has made
+        // its own GPU (see system_info for why the wait matters).
+        system_info::spawn_after(update::CONFIRM_AFTER);
         // An updater waiting on this process (and probation after a swap) hears that this
         // version works once it has connected to the node (the app reports that itself) or,
         // failing that, after it has run for a while with its event loop turning.
