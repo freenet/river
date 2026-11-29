@@ -1004,7 +1004,10 @@ fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shel
     let mut rt = render(s, WINDOW_SIZE);
     press(&mut rt, "settings");
     press(&mut rt, "settings-section-appearance");
-    assert!(rt.find("settings-graphics-cpu").is_none(), "no choice, no row");
+    assert!(
+        rt.find("settings-graphics-cpu").is_none(),
+        "no choice, no row"
+    );
 
     let (mut s, host) = with_shell(true);
     *host.cpu.lock().unwrap() = Some(Automatic);
@@ -1012,7 +1015,11 @@ fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shel
     let mut rt = render(s, WINDOW_SIZE);
     press(&mut rt, "settings");
     press(&mut rt, "settings-section-appearance");
-    for key in ["settings-graphics-auto", "settings-graphics-cpu", "settings-graphics-gpu"] {
+    for key in [
+        "settings-graphics-auto",
+        "settings-graphics-cpu",
+        "settings-graphics-gpu",
+    ] {
         find(&rt, key);
     }
     let note = find(&rt, "settings-graphics-note").text.unwrap();

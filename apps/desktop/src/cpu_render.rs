@@ -109,7 +109,10 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { choice: GraphicsChoice::Automatic, probe: None }
+        Prefs {
+            choice: GraphicsChoice::Automatic,
+            probe: None,
+        }
     }
 }
 
@@ -397,7 +400,10 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
     strip_sentinel();
     let flag = std::env::args_os().any(|a| a == FLAG);
     if !available() {
-        let _ = DECISION.set(Decision { draw: Draw::Gpu, why: Why::NotAvailable });
+        let _ = DECISION.set(Decision {
+            draw: Draw::Gpu,
+            why: Why::NotAvailable,
+        });
         return flag.then(|| format!("{FLAG} is ignored: only Windows can draw on the CPU"));
     }
     let prefs = dir.map(Prefs::load).unwrap_or_default();
@@ -406,8 +412,14 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
     let now = now();
     let mut note = None;
     let decision = match plan(flag, &prefs, user_adapter, remote_session(), &os, now) {
-        Plan::Leave(why) => Decision { draw: Draw::Gpu, why },
-        Plan::Cpu(why) => Decision { draw: Draw::Cpu, why },
+        Plan::Leave(why) => Decision {
+            draw: Draw::Gpu,
+            why,
+        },
+        Plan::Cpu(why) => Decision {
+            draw: Draw::Cpu,
+            why,
+        },
         Plan::Probe => {
             let (outcome, names) = match run_probe() {
                 Ok(adapters) => (
@@ -424,15 +436,29 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
             };
             if let Some(dir) = dir {
                 let mut prefs = prefs.clone();
-                prefs.probe = Some(Probe { outcome, os, at: now, adapters: names });
+                prefs.probe = Some(Probe {
+                    outcome,
+                    os,
+                    at: now,
+                    adapters: names,
+                });
                 if let Err(e) = prefs.save(dir) {
                     river_app::diag!("river: couldn't keep the graphics check: {e}");
                 }
             }
             match outcome {
-                Outcome::Cpu => Decision { draw: Draw::Cpu, why: Why::OnlySoftware },
-                Outcome::Gpu => Decision { draw: Draw::Gpu, why: Why::HasGpu },
-                Outcome::Unknown => Decision { draw: Draw::Gpu, why: Why::CheckFailed },
+                Outcome::Cpu => Decision {
+                    draw: Draw::Cpu,
+                    why: Why::OnlySoftware,
+                },
+                Outcome::Gpu => Decision {
+                    draw: Draw::Gpu,
+                    why: Why::HasGpu,
+                },
+                Outcome::Unknown => Decision {
+                    draw: Draw::Gpu,
+                    why: Why::CheckFailed,
+                },
             }
         }
     };
@@ -498,11 +524,20 @@ mod tests {
     use super::*;
 
     fn a(name: &str, dx12: bool, software: bool) -> Adapter {
-        Adapter { name: name.into(), dx12, software }
+        Adapter {
+            name: name.into(),
+            dx12,
+            software,
+        }
     }
 
     fn probe(outcome: Outcome, at: u64) -> Probe {
-        Probe { outcome, os: "w10".into(), at, adapters: vec![] }
+        Probe {
+            outcome,
+            os: "w10".into(),
+            at,
+            adapters: vec![],
+        }
     }
 
     fn prefs(choice: GraphicsChoice, probe: Option<Probe>) -> Prefs {
@@ -515,14 +550,23 @@ mod tests {
     fn only_a_software_dx12_adapter_means_the_cpu() {
         let warp = a("Microsoft Basic Render Driver", true, true);
         assert_eq!(decide(std::slice::from_ref(&warp)), Draw::Cpu);
-        assert_eq!(decide(&[warp.clone(), a("Other software", true, true)]), Draw::Cpu);
-        assert_eq!(decide(&[warp.clone(), a("GeForce", true, false)]), Draw::Gpu);
+        assert_eq!(
+            decide(&[warp.clone(), a("Other software", true, true)]),
+            Draw::Cpu
+        );
+        assert_eq!(
+            decide(&[warp.clone(), a("GeForce", true, false)]),
+            Draw::Gpu
+        );
         assert_eq!(decide(&[a("GeForce", true, false)]), Draw::Gpu);
         // Nothing found: Rune falls back to the CPU renderer by itself, nothing to change.
         assert_eq!(decide(&[]), Draw::Gpu);
         // Only DX12 counts.
         assert_eq!(decide(&[a("llvmpipe", false, true)]), Draw::Gpu);
-        assert_eq!(decide(&[warp, a("llvmpipe", false, true), a("x", false, false)]), Draw::Cpu);
+        assert_eq!(
+            decide(&[warp, a("llvmpipe", false, true), a("x", false, false)]),
+            Draw::Cpu
+        );
     }
 
     #[test]
@@ -531,12 +575,27 @@ mod tests {
         let none = Prefs::default();
         let cpu = prefs(GraphicsChoice::Cpu, None);
         let gpu = prefs(GraphicsChoice::Gpu, Some(probe(Outcome::Cpu, now)));
-        assert_eq!(plan(true, &gpu, true, true, "w10", now), Plan::Cpu(Why::Flag));
-        assert_eq!(plan(false, &cpu, true, true, "w10", now), Plan::Cpu(Why::Chosen));
+        assert_eq!(
+            plan(true, &gpu, true, true, "w10", now),
+            Plan::Cpu(Why::Flag)
+        );
+        assert_eq!(
+            plan(false, &cpu, true, true, "w10", now),
+            Plan::Cpu(Why::Chosen)
+        );
         // "Use the GPU" beats a kept CPU check and the person's own adapter name is not asked.
-        assert_eq!(plan(false, &gpu, false, false, "w10", now), Plan::Leave(Why::Chosen));
-        assert_eq!(plan(false, &none, true, false, "w10", now), Plan::Leave(Why::UserAdapter));
-        assert_eq!(plan(false, &none, false, true, "w10", now), Plan::Leave(Why::RemoteSession));
+        assert_eq!(
+            plan(false, &gpu, false, false, "w10", now),
+            Plan::Leave(Why::Chosen)
+        );
+        assert_eq!(
+            plan(false, &none, true, false, "w10", now),
+            Plan::Leave(Why::UserAdapter)
+        );
+        assert_eq!(
+            plan(false, &none, false, true, "w10", now),
+            Plan::Leave(Why::RemoteSession)
+        );
         assert_eq!(plan(false, &none, false, false, "w10", now), Plan::Probe);
         let kept = |o| prefs(AUTO, Some(probe(o, now - 10)));
         assert_eq!(
@@ -559,14 +618,20 @@ mod tests {
         let cpu = probe(Outcome::Cpu, at);
         assert!(cpu.fresh("w10", at + DAY - 1));
         assert!(!cpu.fresh("w10", at + DAY), "a CPU result lasts a day");
-        assert!(!probe(Outcome::Unknown, at).fresh("w10", at + DAY), "so does a failure");
+        assert!(
+            !probe(Outcome::Unknown, at).fresh("w10", at + DAY),
+            "so does a failure"
+        );
         let gpu = probe(Outcome::Gpu, at);
         assert!(gpu.fresh("w10", at + 7 * DAY - 1));
         assert!(!gpu.fresh("w10", at + 7 * DAY));
         assert!(!cpu.fresh("w11", at + 1), "the OS build changed");
         assert!(!cpu.fresh("w10", at - 1), "a clock set back");
         let old = prefs(AUTO, Some(cpu));
-        assert_eq!(plan(false, &old, false, false, "w10", at + DAY), Plan::Probe);
+        assert_eq!(
+            plan(false, &old, false, false, "w10", at + DAY),
+            Plan::Probe
+        );
     }
 
     #[test]
@@ -588,7 +653,10 @@ mod tests {
         let p = prefs(GraphicsChoice::Gpu, None);
         p.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), p);
-        assert_eq!(Prefs::parse("garbage\n=\nprobe-result=maybe\n"), Prefs::default());
+        assert_eq!(
+            Prefs::parse("garbage\n=\nprobe-result=maybe\n"),
+            Prefs::default()
+        );
         assert_eq!(
             Prefs::parse("graphics=cpu\nprobe-result=cpu\n"),
             prefs(GraphicsChoice::Cpu, None),
@@ -624,12 +692,18 @@ mod tests {
             d(Draw::Cpu, Why::Chosen).describe(),
             "Drawing on the CPU: chosen in Settings"
         );
-        assert_eq!(d(Draw::Gpu, Why::NotAvailable).describe(), "Drawing on the GPU");
+        assert_eq!(
+            d(Draw::Gpu, Why::NotAvailable).describe(),
+            "Drawing on the GPU"
+        );
         assert_eq!(
             d(Draw::Cpu, Why::Flag).diagnostics_line(),
             "Drawing: CPU (asked for with --cpu-render)"
         );
-        assert_eq!(d(Draw::Gpu, Why::NotAvailable).diagnostics_line(), "Drawing: GPU");
+        assert_eq!(
+            d(Draw::Gpu, Why::NotAvailable).diagnostics_line(),
+            "Drawing: GPU"
+        );
     }
 
     #[test]
@@ -645,7 +719,11 @@ mod tests {
         assert!(got[0].dx12 && got[0].software);
         assert!(!got[1].dx12 && !got[1].software);
         assert_eq!(parse_probe(&lines(&["end"])), Some(vec![]));
-        assert_eq!(parse_probe(&lines(&["Dx12\tsoftware\tWARP"])), None, "died before end");
+        assert_eq!(
+            parse_probe(&lines(&["Dx12\tsoftware\tWARP"])),
+            None,
+            "died before end"
+        );
     }
 
     /// The sentinel is not the person's adapter choice: stripped, the plan is what it is with
@@ -657,7 +735,10 @@ mod tests {
         assert!(sentinel_set());
         let mut cmd = std::process::Command::new("x");
         keep_sentinel_out(&mut cmd);
-        assert!(cmd.get_envs().any(|(k, v)| k == "WGPU_ADAPTER_NAME" && v.is_none()));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "WGPU_ADAPTER_NAME" && v.is_none())
+        );
         strip_sentinel();
         assert!(std::env::var_os("WGPU_ADAPTER_NAME").is_none());
         let user = std::env::var_os("WGPU_ADAPTER_NAME").is_some();
@@ -681,7 +762,11 @@ mod tests {
     /// Rune matches the name as a case-insensitive part of an adapter's name.
     #[test]
     fn the_no_adapter_name_matches_nothing_real() {
-        for real in ["Microsoft Basic Render Driver", "NVIDIA GeForce 210", "llvmpipe (LLVM 15)"] {
+        for real in [
+            "Microsoft Basic Render Driver",
+            "NVIDIA GeForce 210",
+            "llvmpipe (LLVM 15)",
+        ] {
             assert!(!real.to_lowercase().contains(&NO_ADAPTER.to_lowercase()));
         }
     }

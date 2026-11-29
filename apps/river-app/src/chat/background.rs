@@ -193,7 +193,9 @@ impl super::Chat {
 
     /// Why the last change of the graphics choice failed, if it did.
     pub fn graphics_error(&self) -> Option<&str> {
-        self.background.as_ref().and_then(|b| b.cpu_error.as_deref())
+        self.background
+            .as_ref()
+            .and_then(|b| b.cpu_error.as_deref())
     }
 
     /// Flip the setup screen's "Start River when I log in" box. Writes nothing yet.
@@ -398,7 +400,10 @@ pub(super) fn graphics_row(chat: &super::Chat, p: &Palette, k: &Kit) -> Option<E
         .as_ref()
         .map(|b| b.graphics_status.clone())
         .unwrap_or_default();
-    let mut options = rune::row().key("settings-graphics-options").gap(6.0).flex_wrap();
+    let mut options = rune::row()
+        .key("settings-graphics-options")
+        .gap(6.0)
+        .flex_wrap();
     for choice in GraphicsChoice::ALL {
         options = options.child(
             rune_kit::Button::new(choice.title())

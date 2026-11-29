@@ -1429,8 +1429,8 @@ fn the_instance_lock_is_taken_before_the_start_is_counted_and_handed_over_around
 }
 
 #[test]
-fn a_restart_keeps_the_arguments_but_not_the_tray_only_flag() {
-    let args = ["--node", "h:1", "--background", "x"].map(std::ffi::OsString::from);
+fn a_restart_keeps_the_arguments_but_not_the_one_run_flags() {
+    let args = ["--node", "h:1", "--background", "--cpu-render", "x"].map(std::ffi::OsString::from);
     assert_eq!(
         host::restart_args(args.into_iter()),
         ["--node", "h:1", "x"].map(std::ffi::OsString::from)

@@ -14,6 +14,10 @@ fn the_probe_prints_its_adapters_and_ends_with_end() {
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert_eq!(text.lines().last(), Some("end"), "{text}");
     for line in text.lines().filter(|l| *l != "end") {
-        assert_eq!(line.splitn(3, '\t').count(), 3, "backend, kind, name: {line}");
+        assert_eq!(
+            line.splitn(3, '\t').count(),
+            3,
+            "backend, kind, name: {line}"
+        );
     }
 }

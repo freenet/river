@@ -269,11 +269,9 @@ impl BackgroundHost for DesktopBackground {
     fn graphics_choice(&self) -> Option<GraphicsChoice> {
         // Only Windows has a CPU window to fall back to (see `cpu_render`).
         crate::cpu_render::available().then(|| {
-            self.dir
-                .as_deref()
-                .map_or(GraphicsChoice::Automatic, |d| {
-                    crate::cpu_render::Prefs::load(d).choice
-                })
+            self.dir.as_deref().map_or(GraphicsChoice::Automatic, |d| {
+                crate::cpu_render::Prefs::load(d).choice
+            })
         })
     }
 
@@ -503,7 +501,10 @@ mod tests {
             dir: Some(dir.path().to_owned()),
             login: None,
         };
-        let nowhere = DesktopBackground { dir: None, login: None };
+        let nowhere = DesktopBackground {
+            dir: None,
+            login: None,
+        };
         if !crate::cpu_render::available() {
             assert_eq!(host.graphics_choice(), None, "no CPU window, no choice");
             return;
