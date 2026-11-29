@@ -397,7 +397,9 @@ jobs:
     needs: [verify, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: macos-latest
-    timeout-minutes: 45
+    # App notarization (up to ~25 min when Apple is slow) plus the optional DMG step (bounded
+    # at 20 min, continue-on-error) must both fit, or a slow DMG would cancel the required job.
+    timeout-minutes: 75
     environment: release
     env:
       VERSION: ${{ needs.verify.outputs.version }}
