@@ -716,6 +716,14 @@ jobs:
               # A re-run: bring the existing draft up to date. (gh finds drafts
               # by tag: its release lookup queries drafts as well.)
               echo "Draft $TAG exists; replacing its assets, notes and flags"
+              # No DMG this run: remove one an earlier run left in the draft, since the
+              # checksums and notes written now no longer cover it.
+              if [ "$HAVE_DMG" != true ]; then
+                for name in $(gh release view "$TAG" --json assets --jq '.assets[].name | select(test("^River-.*\\.dmg$"))'); do
+                  echo "Removing stale $name from the draft"
+                  gh release delete-asset "$TAG" "$name" --yes
+                done
+              fi
               gh release upload "$TAG" dist/* --clobber
               gh release edit "$TAG" --draft=true --title "$title" --notes-file "$notes" \
                 --prerelease="$prerelease" --latest=false ;;
