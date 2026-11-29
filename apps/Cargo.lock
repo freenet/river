@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "river-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bincode",
  "blake3",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "river-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bs58",
  "directories",
