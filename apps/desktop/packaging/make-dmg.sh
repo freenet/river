@@ -95,7 +95,7 @@ if [[ "$SIGN" == true ]]; then
     echo ">> Notarizing the DMG"
     xcrun notarytool submit "$DMG" \
         --key "$ASC_API_KEY_PATH" --key-id "$ASC_API_KEY_ID" --issuer "$ASC_API_ISSUER_ID" \
-        --wait --output-format json > "$WORK/notary.json"
+        --wait --timeout 15m --output-format json > "$WORK/notary.json"
     cat "$WORK/notary.json"
     echo
     status="$(plutil -extract status raw -o - "$WORK/notary.json")"

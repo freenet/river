@@ -474,6 +474,12 @@ jobs:
         run: |
           apps/desktop/packaging/sign-macos.sh dist/River.app \
             "release/River-$VERSION-macos-universal.zip"
+      # The zip is uploaded first, so a slow or hung DMG step can never cost the release.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          path: release/River-*-macos-universal.zip
+          if-no-files-found: error
       # dist/River.app is now signed, notarized and stapled. The DMG holds that bundle; the
       # zip above stays the self-update artifact.
       # The DMG has its own step and artifact, and its failure does not fail this job or the
@@ -482,6 +488,8 @@ jobs:
       - name: Build, sign, notarize, staple and verify River.dmg
         id: dmg
         continue-on-error: true
+        # Bounds a queued notarization; a job-level timeout would skip the later steps.
+        timeout-minutes: 20
         env:
           ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
@@ -496,11 +504,6 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12" || true
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-macos
-          path: release/River-*-macos-universal.zip
-          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.dmg.outcome == 'success'
         with:
