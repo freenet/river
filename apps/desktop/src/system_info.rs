@@ -48,11 +48,20 @@ fn collect() -> Vec<String> {
     out
 }
 
-/// One line per adapter wgpu can see on any backend.
+/// The backends Rune itself draws with, and no others: on Windows only DX12, because loading
+/// Vulkan drivers has crashed processes there (rune `render/device.rs::wgpu_instance`), and a
+/// diagnostics probe must not load a driver River never uses.
+#[cfg(windows)]
+const BACKENDS: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(not(windows))]
+const BACKENDS: wgpu::Backends = wgpu::Backends::all();
+
+/// One line per adapter wgpu can see on the backends Rune uses.
 fn adapters() -> Vec<String> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let found = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = BACKENDS;
+    let instance = wgpu::Instance::new(desc);
+    let found = pollster::block_on(instance.enumerate_adapters(BACKENDS));
     found
         .iter()
         .map(|a| {
@@ -96,8 +105,8 @@ fn describe(
 /// The OS name, release and build, as the OS reports it.
 #[cfg(windows)]
 fn os_build() -> Option<String> {
-    let product = reg::string("ProductName")?;
     let build = reg::string("CurrentBuild").unwrap_or_else(|| "?".into());
+    let product = windows_name(&reg::string("ProductName")?, &build);
     let build = match reg::dword("UBR") {
         Some(ubr) => format!("build {build}.{ubr}"),
         None => format!("build {build}"),
@@ -108,6 +117,16 @@ fn os_build() -> Option<String> {
             None => format!("{product} ({build})"),
         },
     )
+}
+
+/// The registry's ProductName still says "Windows 10" on Windows 11; build 22000 is the first
+/// Windows 11 release.
+#[cfg(any(windows, test))]
+fn windows_name(product: &str, build: &str) -> String {
+    match (product.strip_prefix("Windows 10"), build.parse::<u32>()) {
+        (Some(rest), Ok(b)) if b >= 22000 => format!("Windows 11{rest}"),
+        _ => product.to_owned(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -224,6 +243,16 @@ mod tests {
             ),
             "Graphics adapter: llvmpipe (Vulkan, software)"
         );
+    }
+
+    #[test]
+    fn windows_11_is_not_reported_as_windows_10() {
+        assert_eq!(windows_name("Windows 10 Pro", "22631"), "Windows 11 Pro");
+        assert_eq!(
+            windows_name("Windows 10 Enterprise LTSC 2021", "19044"),
+            "Windows 10 Enterprise LTSC 2021"
+        );
+        assert_eq!(windows_name("Windows 10 Pro", "?"), "Windows 10 Pro");
     }
 
     #[test]
