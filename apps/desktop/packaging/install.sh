@@ -26,6 +26,7 @@
 #   SHA256SUMS.txt) are compromised. Download is HTTPS-only.
 #
 # Options (environment variables):
+#   XDG_DATA_HOME      base for the menu entry and icon (default: ~/.local/share).
 #   RIVER_INSTALL_DIR  directory for the binary (default: ~/.local/bin). The
 #                      self-updater only works for the binary where it lives.
 #   RIVER_ALLOW_ROOT   set to 1 to install as root anyway (into root's HOME).
@@ -131,8 +132,13 @@ main() {
         /*) ;;
         *) die "RIVER_INSTALL_DIR must be an absolute path (got '$BIN_DIR')." ;;
     esac
-    APP_DIR="$HOME/.local/share/applications"
-    ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+    DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+    case "$DATA_DIR" in
+        /*) ;;
+        *) die "XDG_DATA_HOME must be an absolute path (got '$DATA_DIR')." ;;
+    esac
+    APP_DIR="$DATA_DIR/applications"
+    ICON_DIR="$DATA_DIR/icons/hicolor/512x512/apps"
 
     # --- Tools -------------------------------------------------------------------
 
@@ -290,7 +296,7 @@ main() {
         update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
     fi
     if has_cmd gtk-update-icon-cache; then
-        gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        gtk-update-icon-cache -q -t "$DATA_DIR/icons/hicolor" >/dev/null 2>&1 || true
     fi
 
     success "River $VERSION installed to $BIN_DIR/river"

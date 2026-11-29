@@ -147,6 +147,16 @@ make_release 2.3.3
 if RIVER_INSTALL_DIR="$work/bad%dir" run_install "$home"; then fail "unsafe install dir accepted"; fi
 grep -q "desktop entry cannot hold" "$work/out" || { cat "$work/out"; fail "unsafe install dir not refused"; }
 
+# --- XDG_DATA_HOME honoured; relative refused ---
+make_release 2.3.5
+xhome="$work/home-xdg"; mkdir -p "$xhome"
+XDG_DATA_HOME="$work/xdg-data" run_install "$xhome" || { cat "$work/out"; fail "install with XDG_DATA_HOME failed"; }
+[[ -f "$work/xdg-data/applications/org.freenet.River.desktop" ]] || fail "desktop entry not under XDG_DATA_HOME"
+[[ -f "$work/xdg-data/icons/hicolor/512x512/apps/river.png" ]] || fail "icon not under XDG_DATA_HOME"
+[[ ! -e "$xhome/.local/share" ]] || fail "files written under ~/.local/share despite XDG_DATA_HOME"
+if XDG_DATA_HOME="rel/data" run_install "$xhome"; then fail "relative XDG_DATA_HOME accepted"; fi
+grep -q "XDG_DATA_HOME must be an absolute" "$work/out" || { cat "$work/out"; fail "relative XDG_DATA_HOME not refused"; }
+
 # --- relative install dir refused ---
 make_release 2.3.4
 if RIVER_INSTALL_DIR="rel/bin" run_install "$home"; then fail "relative install dir accepted"; fi
