@@ -90,6 +90,29 @@ fn is_minimized_sentinel(p: (i32, i32)) -> bool {
     p.0 <= -30_000 || p.1 <= -30_000
 }
 
+/// Whether a window the system calls maximized really fills its display. Windows reports an
+/// Aero Snap (vertical maximize, half-screen) with the maximized flag, and its restore frame is
+/// the rectangle from before the snap. Rune exposes no work area, so the taskbar's size is not
+/// known (a resized or multi-row taskbar can take 80 px or more, on any edge). The two
+/// misreadings cost differently: a snap read as maximized only reopens the window maximized,
+/// while a maximize read as snapped loses the maximized flag and the restore frame. So this errs
+/// toward maximized: a window within [`FILL_SLACK`] logical px of the display's width and height
+/// counts as filling it. A vertical maximize within that slack of the display's width reads as
+/// maximized (a known residual). With no display to compare against it counts as maximized.
+fn fills_display(p: &rune::WindowPlacement) -> bool {
+    let Some((_, (w, h))) = p.display else {
+        return true;
+    };
+    let (cw, ch) = p.content_size;
+    let scale = if p.scale > 0.0 { p.scale } else { 1.0 };
+    let slack = FILL_SLACK * scale;
+    f64::from(cw) >= f64::from(w) - slack && f64::from(ch) >= f64::from(h) - slack
+}
+
+/// How far short of the display, in logical px, a maximized window's content may fall: a
+/// taskbar, the title bar and the borders.
+const FILL_SLACK: f64 = 200.0;
+
 /// What to save for the window as it is now, or none when the saved value should stay as it is:
 /// full screen, a minimized window (or one reported at the minimized sentinel position) says
 /// nothing about where the window lives. A maximized window with no restore frame (macOS,
@@ -99,7 +122,11 @@ pub fn capture(p: &rune::WindowPlacement, previous: Option<&Saved>) -> Option<Sa
         return None;
     }
     let rect = |((x, y), (w, h)): ((i32, i32), (u32, u32))| Rect { x, y, w, h };
-    let frame = if p.maximized {
+    // A snapped window is not maximized, whatever the system flag says: what is worth saving is
+    // where it is now, not the frame it would restore to.
+    let snapped = p.maximized && p.restore.is_some() && !fills_display(p);
+    let maximized = p.maximized && !snapped;
+    let frame = if maximized {
         p.restore.map(rect).or(previous.and_then(|s| s.frame))
     } else {
         Some(rect((p.position, p.content_size)))
@@ -107,7 +134,7 @@ pub fn capture(p: &rune::WindowPlacement, previous: Option<&Saved>) -> Option<Sa
     let display = p.display.map(rect).or(previous.and_then(|s| s.display));
     Some(Saved {
         frame,
-        maximized: p.maximized,
+        maximized,
         display,
     })
 }
@@ -356,6 +383,79 @@ mod tests {
             capture(&p, None).unwrap().frame,
             Some(r(300, 200, 1000, 700))
         );
+    }
+
+    #[test]
+    fn a_snapped_window_saves_where_it_is_not_where_it_restores_to() {
+        let display = Some(((0, 0), (1920, 1080)));
+        // Vertical snap: full height, normal width; Windows still flags it maximized.
+        let mut p = placement();
+        p.maximized = true;
+        p.display = display;
+        p.position = (300, 0);
+        p.content_size = (1000, 1000);
+        p.restore = Some(((300, 200), (1000, 700)));
+        let saved = capture(&p, None).unwrap();
+        assert_eq!(saved.frame, Some(r(300, 0, 1000, 1000)));
+        assert!(!saved.maximized);
+        // Half-screen snap.
+        p.position = (960, 0);
+        p.content_size = (944, 1000);
+        let saved = capture(&p, None).unwrap();
+        assert_eq!(saved.frame, Some(r(960, 0, 944, 1000)));
+        assert!(!saved.maximized);
+    }
+
+    /// `capture` of a window the system flags maximized, on a `w` x `h` display at `scale`,
+    /// with content of `content`; whether it reads as maximized.
+    fn reads_maximized(display: (u32, u32), scale: f64, content: (u32, u32)) -> bool {
+        let mut p = placement();
+        p.maximized = true;
+        p.scale = scale;
+        p.display = Some(((0, 0), display));
+        p.content_size = content;
+        p.restore = Some(((300, 200), (1000, 600)));
+        let saved = capture(&p, None).unwrap();
+        if saved.maximized {
+            assert_eq!(saved.frame, Some(r(300, 200, 1000, 600)));
+        } else {
+            assert_eq!(saved.frame, Some(r(10, 20, content.0, content.1)));
+        }
+        saved.maximized
+    }
+
+    #[test]
+    fn a_real_maximize_stays_maximized_with_a_big_or_scaled_taskbar() {
+        // An 80 px taskbar, a 45 px title bar.
+        assert!(reads_maximized((1920, 1080), 1.0, (1920, 1080 - 80 - 32)));
+        // 1366x768 at 150%, a 48 px taskbar.
+        assert!(reads_maximized((1366, 768), 1.5, (1366, 768 - 48 - 45)));
+    }
+
+    #[test]
+    fn a_half_screen_or_narrower_vertical_maximize_reads_as_snapped() {
+        assert!(!reads_maximized((1920, 1080), 1.0, (944, 1000)));
+        assert!(!reads_maximized((1920, 1080), 1.0, (1200, 1000)));
+    }
+
+    /// The known residual: within the slack of the display's width, a vertical maximize cannot
+    /// be told from a maximize, and reopens maximized.
+    #[test]
+    fn a_near_full_width_vertical_maximize_reads_as_maximized() {
+        assert!(reads_maximized((1920, 1080), 1.0, (1800, 1000)));
+    }
+
+    #[test]
+    fn a_window_filling_the_display_is_maximized_even_with_a_taskbar() {
+        let mut p = placement();
+        p.maximized = true;
+        p.display = Some(((0, 0), (1920, 1080)));
+        p.position = (-8, -8);
+        p.content_size = (1904, 1000);
+        p.restore = Some(((300, 200), (1000, 700)));
+        let saved = capture(&p, None).unwrap();
+        assert!(saved.maximized);
+        assert_eq!(saved.frame, Some(r(300, 200, 1000, 700)));
     }
 
     #[test]

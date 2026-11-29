@@ -857,6 +857,7 @@ mod native {
             .build();
         match built {
             Ok(tray) => {
+                *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
                 TRAY.with(|t| *t.borrow_mut() = (Some(tray), rgba));
                 background::set_tray_up(true);
                 true
@@ -866,6 +867,27 @@ mod native {
                 false
             }
         }
+    }
+
+    /// The app, kept so a thread that is about to end the process can have the UI thread remove
+    /// the icon ([`remove_before_exit`]).
+    static APP: std::sync::Mutex<Option<AppHandle<RiverApp>>> = std::sync::Mutex::new(None);
+
+    /// For a thread other than the UI thread that is about to end the process with
+    /// `std::process::exit` (which runs no destructors, so the icon would stay as a ghost until
+    /// the pointer crosses it): have the UI thread take the icon off the bar, and wait for it,
+    /// but no longer than [`REMOVE_WAIT`] so a stuck UI thread cannot hold the exit. Does
+    /// nothing before the icon exists. Never call it on the UI thread: it would wait out the
+    /// timeout.
+    pub fn remove_before_exit() {
+        let app = APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(app) = app else { return };
+        let (done, wait) = std::sync::mpsc::channel();
+        app.update(move |_, _| {
+            stop();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(REMOVE_WAIT);
     }
 
     /// Take the icon off the bar, on the thread that made it (a Windows icon would otherwise
@@ -879,11 +901,66 @@ mod native {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use linux::{refresh, start};
 #[cfg(any(windows, target_os = "macos"))]
-pub use native::{refresh, start, stop};
+pub use native::{refresh, remove_before_exit, start, stop};
+
+/// The longest [`remove_before_exit`] waits for the UI thread.
+#[cfg(any(windows, target_os = "macos"))]
+const REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Linux's tray is not an icon this process must remove before it ends.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn remove_before_exit() {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rune's normal quit destroys its windows (the tray icon's message window among them),
+    /// then ends the process without destructors or the code after `run_windows_with`. So the
+    /// icon is removed in the `on_quit` hook, which runs before the windows go, with the
+    /// fast-exit hook and the code after the loop as backstops. This only pins where `stop`
+    /// is called from; that the icon really leaves the bar is verified on Windows only (quit,
+    /// then hover the tray area for a ghost).
+    #[test]
+    fn the_tray_icon_is_removed_in_on_quit_with_fast_exit_and_after_loop_backstops() {
+        let main = include_str!("main.rs");
+        let on_quit = &main[main.find(".on_quit(|_, _| {").expect("on_quit hook")..];
+        let body = &on_quit[..on_quit.find("});").unwrap()];
+        assert!(body.contains("tray::stop();"));
+        assert!(body.contains("cfg(any(windows, target_os = \"macos\"))"));
+        let hook = main
+            .find("rune::fast_exit(tray::stop)")
+            .expect("fast-exit hook");
+        let run = main.find("rune::run_windows_with(").unwrap();
+        assert!(hook < run, "the hook is set before the app runs");
+        assert!(main[run..].contains("tray::stop();"));
+        let tray = include_str!("tray.rs");
+        let stop = &tray[tray.find("pub fn stop()").unwrap()..];
+        assert!(stop.contains("t.borrow_mut().0 = None"));
+    }
+
+    /// Every `process::exit(0)` of the update path (a restart on a worker thread, and the rollback
+    /// at start) goes through `remove_before_exit` first, so no ghost icon is left. This pins
+    /// the call order only; real removal is verified on Windows only.
+    #[test]
+    fn each_update_exit_removes_the_tray_first() {
+        let host = include_str!("update/host.rs");
+        let mut sites = 0;
+        for (at, _) in host.match_indices("std::process::exit(0)") {
+            let before = &host[..at];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            if before[line_start..].trim_start().starts_with("//") {
+                continue;
+            }
+            sites += 1;
+            let tail = &before[before.len().saturating_sub(700)..];
+            assert!(
+                tail.contains("tray::remove_before_exit()"),
+                "an exit at byte {at} does not remove the tray first"
+            );
+        }
+        assert_eq!(sites, 2);
+    }
 
     #[test]
     fn the_logo_becomes_a_small_rgba_icon() {

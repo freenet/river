@@ -244,7 +244,13 @@ fn main() {
             badge.attach(window);
             window_place::attach(window);
         })
-        .on_quit(|_, _| window_place::save_now());
+        .on_quit(|_, _| {
+            window_place::save_now();
+            // Before Rune destroys its windows: the icon's message window is one of them, and
+            // removing the icon needs it alive. `fast_exit` below is the backstop.
+            #[cfg(any(windows, target_os = "macos"))]
+            tray::stop();
+        });
     if background_start && tray_expected {
         windowless.store(true, std::sync::atomic::Ordering::Release);
         app = app.windowless();
@@ -256,6 +262,10 @@ fn main() {
     // The window opens where it was last, on a display that is still there. Rune lists the
     // displays only to a window factory, so the app is started through one.
     let saved = river_app::window_state::load();
+    // Rune ends a quit with the process, running no destructors and nothing after
+    // `run_windows_with` returns, so the tray icon is taken off the bar in its last step.
+    #[cfg(any(windows, target_os = "macos"))]
+    rune::fast_exit(tray::stop);
     rune::run_windows_with(rune::RunOptions::default(), move |displays| {
         let spec = rune::WindowSpec::from_app("river", app);
         let (options, maximized) =
