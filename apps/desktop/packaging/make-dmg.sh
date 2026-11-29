@@ -10,6 +10,7 @@
 # pull requests and dry runs, so the packaging is rehearsed without secrets). Setting only
 # some of them is an error.
 #
+# The signing checks include the app's CDHash inside the image against the app passed in.
 # Pass an already signed, notarized and stapled River.app when signing: the app is copied
 # into the image as is, and the image is checked to hold a bundle with the same signature.
 # Plain hdiutil, as in freenet-core's scripts/package-macos.sh but without create-dmg: the
@@ -50,9 +51,21 @@ cleanup() {
         # fail a release whose image just passed the checks.
         hdiutil detach -force "$MOUNT" > /dev/null 2>&1 || echo "make-dmg.sh: could not detach $MOUNT" >&2
     fi
-    rm -rf "$WORK"
+    # Never let cleanup change the script's exit status.
+    rm -rf "$WORK" || true
 }
 trap cleanup EXIT
+
+# Runs a command up to 3 times: hdiutil sometimes fails with "Resource busy" on CI runners.
+retry() {
+    local n
+    for n in 1 2 3; do
+        "$@" && return 0
+        echo "make-dmg.sh: '$1 $2' failed (attempt $n of 3)" >&2
+        [[ "$n" -lt 3 ]] && sleep 5
+    done
+    return 1
+}
 
 mkdir -p "$OUT_DIR"
 DMG="$OUT_DIR/River-$VERSION.dmg"
@@ -66,7 +79,7 @@ ditto "$APP" "$STAGE/River.app"
 ln -s /Applications "$STAGE/Applications"
 
 echo ">> Creating $DMG"
-hdiutil create -volname "River" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+retry hdiutil create -volname "River" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
 
 if [[ "$SIGN" == true ]]; then
     echo ">> Signing the DMG"
@@ -98,18 +111,16 @@ if [[ "$SIGN" == true ]]; then
     xcrun stapler staple "$DMG"
     xcrun stapler validate "$DMG"
 
+    # spctl exits non-zero when Gatekeeper rejects the image (set -e stops the script).
     echo ">> Gatekeeper assessment of the DMG"
-    assessment="$(spctl -a -t open --context context:primary-signature -v "$DMG" 2>&1)"
-    echo "$assessment"
-    grep -q 'source=Notarized Developer ID' <<<"$assessment" \
-        || { echo "make-dmg.sh: Gatekeeper does not accept $DMG as a notarized Developer ID image" >&2; exit 1; }
+    spctl -a -t open --context context:primary-signature -v "$DMG"
 fi
 
 # Check what users will open: the contents, and (when signing) that the app's signature
 # survived the copy into the image.
 echo ">> Checking the image contents"
 mkdir -p "$MOUNT"
-hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" > /dev/null
+retry hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" > /dev/null
 attached=true
 [[ -d "$MOUNT/River.app" ]] || { echo "make-dmg.sh: River.app is missing from the image" >&2; exit 1; }
 [[ -L "$MOUNT/Applications" && "$(readlink "$MOUNT/Applications")" == "/Applications" ]] \
@@ -119,8 +130,12 @@ attached=true
 if [[ "$SIGN" == true ]]; then
     codesign --verify --deep --strict --verbose=2 "$MOUNT/River.app"
     xcrun stapler validate "$MOUNT/River.app"
-    info="$(codesign --display --verbose=4 "$MOUNT/River.app" 2>&1)"
-    grep -qxF "TeamIdentifier=$EXPECTED_TEAM_ID" <<<"$info" \
-        || { echo "make-dmg.sh: the app in the image is not signed by team $EXPECTED_TEAM_ID" >&2; exit 1; }
+    # The app in the image must be the signed app we were given: same code directory hash.
+    src_hash="$(codesign -dvvv "$APP" 2>&1 | sed -n 's/^CDHash=//p')"
+    img_hash="$(codesign -dvvv "$MOUNT/River.app" 2>&1 | sed -n 's/^CDHash=//p')"
+    if [[ -z "$src_hash" || "$src_hash" != "$img_hash" ]]; then
+        echo "make-dmg.sh: CDHash of the app in the image ('$img_hash') is not the signed app's ('$src_hash')" >&2
+        exit 1
+    fi
 fi
 echo ">> $DMG"

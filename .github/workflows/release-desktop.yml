@@ -401,6 +401,12 @@ jobs:
     environment: release
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      # Pinned on purpose: the same Developer ID freenet-core signs with. sign-macos.sh and
+      # make-dmg.sh require signatures to name exactly this identity and team. If a renewed
+      # certificate changes the name or team, change both here together with the
+      # APPLE_DEVELOPER_ID_P12_* secrets.
+      CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
+      EXPECTED_TEAM_ID: R55ZESJCXG
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -463,12 +469,6 @@ jobs:
           echo "ASC_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Sign, notarize, staple and verify
         env:
-          # Pinned on purpose: the same Developer ID freenet-core signs with.
-          # sign-macos.sh requires the signature to name exactly this identity
-          # and team. If a renewed certificate changes the name or team, change
-          # both here together with the APPLE_DEVELOPER_ID_P12_* secrets.
-          CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
-          EXPECTED_TEAM_ID: R55ZESJCXG
           ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
         run: |
@@ -476,13 +476,21 @@ jobs:
             "release/River-$VERSION-macos-universal.zip"
       # dist/River.app is now signed, notarized and stapled. The DMG holds that bundle; the
       # zip above stays the self-update artifact.
+      # The DMG has its own step and artifact, and its failure does not fail this job or the
+      # release: the zip above is what self-update needs. A failed DMG writes to a scratch
+      # directory that is never uploaded, and the release goes ahead without it, with a warning.
       - name: Build, sign, notarize, staple and verify River.dmg
+        id: dmg
+        continue-on-error: true
         env:
-          CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
-          EXPECTED_TEAM_ID: R55ZESJCXG
           ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
-        run: apps/desktop/packaging/make-dmg.sh dist/River.app "$VERSION" release
+        run: apps/desktop/packaging/make-dmg.sh dist/River.app "$VERSION" dmg-out
+      - name: Warn that the DMG failed
+        if: steps.dmg.outcome != 'success'
+        run: |
+          echo "::warning::River-$VERSION.dmg failed to build, sign, notarize or verify; the release will not include it."
+          echo "River-$VERSION.dmg FAILED in sign-macos; the release has no DMG." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove signing material
         if: always()
         run: |
@@ -491,9 +499,13 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-macos
-          path: |
-            release/River-*-macos-universal.zip
-            release/River-*.dmg
+          path: release/River-*-macos-universal.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.dmg.outcome == 'success'
+        with:
+          name: release-macos-dmg
+          path: dmg-out/River-*.dmg
           if-no-files-found: error
 
   sign-windows:
@@ -635,11 +647,20 @@ jobs:
           cd dist
           for f in "River-$VERSION-linux-x86_64.tar.gz" \
                    "River-$VERSION-macos-universal.zip" \
-                   "River-$VERSION.dmg" \
                    "River-$VERSION-windows-x86_64.zip"; do
             test -s "$f" || { echo "::error::missing release asset $f"; exit 1; }
           done
-          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne 4 ]; then
+          # The DMG is optional: it is built by a step allowed to fail (sign-macos).
+          expected=3
+          if [ -s "River-$VERSION.dmg" ]; then
+            expected=4
+            echo "HAVE_DMG=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::River-$VERSION.dmg is missing; releasing without it."
+            echo "River-$VERSION.dmg is missing from this release (the DMG step in sign-macos failed). Re-run it or release without it." >> "$GITHUB_STEP_SUMMARY"
+            echo "HAVE_DMG=false" >> "$GITHUB_ENV"
+          fi
+          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne "$expected" ]; then
             echo "::error::unexpected files in dist:"; ls -l; exit 1
           fi
           sha256sum River-* > SHA256SUMS.txt
@@ -660,6 +681,10 @@ jobs:
           prev="$(scripts/previous-tag.sh river-desktop-v "$TAG")"
           notes="$RUNNER_TEMP/notes.md"
           cp "$RUNNER_TEMP/notes/header.md" "$notes"
+          # The header tells Mac users to open the DMG; drop that line when there is none.
+          if [ "$HAVE_DMG" != true ]; then
+            sed -i '/^macOS: open /d' "$notes"
+          fi
           if [ -n "$prev" ]; then
             echo "Notes start at $prev"
             gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
