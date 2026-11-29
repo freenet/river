@@ -92,20 +92,26 @@ fn is_minimized_sentinel(p: (i32, i32)) -> bool {
 
 /// Whether a window the system calls maximized really fills its display. Windows reports an
 /// Aero Snap (vertical maximize, half-screen) with the maximized flag, and its restore frame is
-/// the rectangle from before the snap. A window that fills the display less a taskbar (on either
-/// axis), the title bar and the borders is maximized; a narrower or shorter one is snapped. The
-/// allowances are the clamp's, scaled by the display's factor. With no display to compare
-/// against it counts as maximized.
+/// the rectangle from before the snap. Rune exposes no work area, so the taskbar's size is not
+/// known (a resized or multi-row taskbar can take 80 px or more, on any edge). The two
+/// misreadings cost differently: a snap read as maximized only reopens the window maximized,
+/// while a maximize read as snapped loses the maximized flag and the restore frame. So this errs
+/// toward maximized: a window within [`FILL_SLACK`] logical px of the display's width and height
+/// counts as filling it. A vertical maximize within that slack of the display's width reads as
+/// maximized (a known residual). With no display to compare against it counts as maximized.
 fn fills_display(p: &rune::WindowPlacement) -> bool {
     let Some((_, (w, h))) = p.display else {
         return true;
     };
     let (cw, ch) = p.content_size;
     let scale = if p.scale > 0.0 { p.scale } else { 1.0 };
-    let min_w = f64::from(w) - (TASKBAR + SIDE_BORDERS) * scale;
-    let min_h = f64::from(h) - (TASKBAR + TITLE_BAR + SIDE_BORDERS) * scale;
-    f64::from(cw) >= min_w && f64::from(ch) >= min_h
+    let slack = FILL_SLACK * scale;
+    f64::from(cw) >= f64::from(w) - slack && f64::from(ch) >= f64::from(h) - slack
 }
+
+/// How far short of the display, in logical px, a maximized window's content may fall: a
+/// taskbar, the title bar and the borders.
+const FILL_SLACK: f64 = 200.0;
 
 /// What to save for the window as it is now, or none when the saved value should stay as it is:
 /// full screen, a minimized window (or one reported at the minimized sentinel position) says
@@ -400,32 +406,43 @@ mod tests {
         assert!(!saved.maximized);
     }
 
-    #[test]
-    fn a_maximized_window_on_a_small_scaled_display_stays_maximized() {
+    /// `capture` of a window the system flags maximized, on a `w` x `h` display at `scale`,
+    /// with content of `content`; whether it reads as maximized.
+    fn reads_maximized(display: (u32, u32), scale: f64, content: (u32, u32)) -> bool {
         let mut p = placement();
         p.maximized = true;
-        p.scale = 1.5;
-        p.display = Some(((0, 0), (1366, 768)));
-        p.position = (-12, -12);
-        // 48 px taskbar, a 45 px title bar, borders.
-        p.content_size = (1366, 768 - 48 - 45);
+        p.scale = scale;
+        p.display = Some(((0, 0), display));
+        p.content_size = content;
         p.restore = Some(((300, 200), (1000, 600)));
         let saved = capture(&p, None).unwrap();
-        assert!(saved.maximized);
-        assert_eq!(saved.frame, Some(r(300, 200, 1000, 600)));
+        if saved.maximized {
+            assert_eq!(saved.frame, Some(r(300, 200, 1000, 600)));
+        } else {
+            assert_eq!(saved.frame, Some(r(10, 20, content.0, content.1)));
+        }
+        saved.maximized
     }
 
     #[test]
-    fn a_left_half_snap_is_saved_where_it_is() {
-        let mut p = placement();
-        p.maximized = true;
-        p.display = Some(((0, 0), (1920, 1080)));
-        p.position = (0, 0);
-        p.content_size = (944, 1000);
-        p.restore = Some(((300, 200), (1000, 700)));
-        let saved = capture(&p, None).unwrap();
-        assert!(!saved.maximized);
-        assert_eq!(saved.frame, Some(r(0, 0, 944, 1000)));
+    fn a_real_maximize_stays_maximized_with_a_big_or_scaled_taskbar() {
+        // An 80 px taskbar, a 45 px title bar.
+        assert!(reads_maximized((1920, 1080), 1.0, (1920, 1080 - 80 - 32)));
+        // 1366x768 at 150%, a 48 px taskbar.
+        assert!(reads_maximized((1366, 768), 1.5, (1366, 768 - 48 - 45)));
+    }
+
+    #[test]
+    fn a_half_screen_or_narrower_vertical_maximize_reads_as_snapped() {
+        assert!(!reads_maximized((1920, 1080), 1.0, (944, 1000)));
+        assert!(!reads_maximized((1920, 1080), 1.0, (1200, 1000)));
+    }
+
+    /// The known residual: within the slack of the display's width, a vertical maximize cannot
+    /// be told from a maximize, and reopens maximized.
+    #[test]
+    fn a_near_full_width_vertical_maximize_reads_as_maximized() {
+        assert!(reads_maximized((1920, 1080), 1.0, (1800, 1000)));
     }
 
     #[test]
