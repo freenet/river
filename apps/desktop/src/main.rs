@@ -5,8 +5,9 @@
 //! `-- --version` prints the app's version. `-- --node host:port` (or `FREENET_NODE=host:port`)
 //! uses a Freenet node somewhere else instead of the one on this computer. `-- --node-check`
 //! prints the node the arguments and environment name and exits (2 if the address is not valid).
-//! `-- --cpu-render` draws on the CPU for one run (see `cpu_render`). `-- --self-update` checks for, installs and starts a newer signed River once, without a
-//! window (see `update/`). `-- --background` starts hidden in the tray (what start at login
+//! `-- --self-update` checks for, installs and starts a newer signed River once, without a
+//! window (see `update/`). On Windows, `-- --cpu-render` draws on the CPU for one run (see
+//! `cpu_render`). `-- --background` starts hidden in the tray (what start at login
 //! runs). Where nothing reads stderr (a Windows release build, a launcher with no output) the
 //! app's stderr goes to a log file instead (see `log`).
 //!
@@ -77,12 +78,17 @@ fn main() {
     #[cfg(windows)]
     notify::register_identity();
     let host = Arc::new(host::DesktopHost::new());
+    // Before Rune starts (it picks its renderer when the window opens), and before the
+    // single-instance lock, so a second launch never waits on the probe: draw on the CPU when
+    // the setting, `--cpu-render` or the only adapter being a software one says so.
+    let graphics_note = cpu_render::apply_at_startup(host.config_dir().as_deref());
     // The node to use: `--node host:port`, else $FREENET_NODE, else the address saved from the
     // app's own screens, else the Freenet on this computer.
     let startup = NodeChoice::startup(std::env::args_os(), host.config_dir().as_deref());
     // Lines for stderr that come before the log is open (it is opened only by a River that is
     // going to stay: a second launch must not rotate the first one's file).
     let mut early: Vec<String> = Vec::new();
+    early.extend(graphics_note);
     if let Some(problem) = &startup.problem {
         // From a terminal this is a command that failed. Anywhere else (a launcher, a Windows
         // release build with no console) nobody would see it, so the window says it.
@@ -139,11 +145,6 @@ fn main() {
     river_app::diag::on_failure(log::on_write_failure);
     let log_state = log::start(host.config_dir().as_deref());
     for line in &early {
-        river_app::diag!("river: {line}");
-    }
-    // Before Rune starts (it picks its renderer when the window opens): draw on the CPU when the
-    // setting, `--cpu-render` or the only adapter being a software one says so.
-    if let Some(line) = cpu_render::apply_at_startup(host.config_dir().as_deref()) {
         river_app::diag!("river: {line}");
     }
     let for_app = updater.clone();

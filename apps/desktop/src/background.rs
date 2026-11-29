@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use river_app::RiverApp;
-use river_app::chat::BackgroundHost;
+use river_app::chat::{BackgroundHost, GraphicsChoice};
 use rune::Tx;
 
 use crate::autostart::LoginItem;
@@ -266,19 +266,26 @@ impl BackgroundHost for DesktopBackground {
         }
     }
 
-    fn draw_on_cpu(&self) -> Option<bool> {
-        Some(
+    fn graphics_choice(&self) -> Option<GraphicsChoice> {
+        // Only Windows has a CPU window to fall back to (see `cpu_render`).
+        crate::cpu_render::available().then(|| {
             self.dir
                 .as_deref()
-                .is_some_and(|d| crate::cpu_render::Prefs::load(d).manual),
-        )
+                .map_or(GraphicsChoice::Automatic, |d| {
+                    crate::cpu_render::Prefs::load(d).choice
+                })
+        })
     }
 
-    fn set_draw_on_cpu(&self, on: bool) -> Result<(), String> {
+    fn set_graphics_choice(&self, choice: GraphicsChoice) -> Result<(), String> {
         match &self.dir {
-            Some(d) => crate::cpu_render::save_manual(d, on),
+            Some(d) => crate::cpu_render::save_choice(d, choice),
             None => Err("River has no place to keep settings.".into()),
         }
+    }
+
+    fn graphics_status(&self) -> String {
+        crate::cpu_render::status_line()
     }
 
     fn first_run(&self) -> bool {
@@ -487,5 +494,25 @@ mod tests {
         assert!(body.contains("still running"));
         assert!(body.contains(QUIT_CHORD));
         assert!(body.contains("Settings > Background and startup"));
+    }
+
+    #[test]
+    fn the_graphics_choice_is_kept_in_the_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DesktopBackground {
+            dir: Some(dir.path().to_owned()),
+            login: None,
+        };
+        let nowhere = DesktopBackground { dir: None, login: None };
+        if !crate::cpu_render::available() {
+            assert_eq!(host.graphics_choice(), None, "no CPU window, no choice");
+            return;
+        }
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Automatic));
+        host.set_graphics_choice(GraphicsChoice::Cpu).unwrap();
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Cpu));
+        host.set_graphics_choice(GraphicsChoice::Gpu).unwrap();
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Gpu));
+        assert!(nowhere.set_graphics_choice(GraphicsChoice::Cpu).is_err());
     }
 }

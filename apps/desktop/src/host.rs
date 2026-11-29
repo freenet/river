@@ -236,7 +236,10 @@ struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, bin: &Path, args: &[&str]) -> Result<(), String> {
-        run(Command::new(bin).args(args))
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        crate::cpu_render::keep_sentinel_out(&mut cmd);
+        run(&mut cmd)
     }
 }
 

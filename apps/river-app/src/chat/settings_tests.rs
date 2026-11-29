@@ -22,16 +22,19 @@ struct Shell {
     close_to_tray: std::sync::Mutex<bool>,
     login: std::sync::Mutex<bool>,
     /// `None`: the shell has no "Draw on the CPU" choice.
-    cpu: std::sync::Mutex<Option<bool>>,
+    cpu: std::sync::Mutex<Option<super::GraphicsChoice>>,
 }
 
 impl super::BackgroundHost for Shell {
-    fn draw_on_cpu(&self) -> Option<bool> {
+    fn graphics_choice(&self) -> Option<super::GraphicsChoice> {
         *self.cpu.lock().unwrap()
     }
-    fn set_draw_on_cpu(&self, on: bool) -> Result<(), String> {
-        *self.cpu.lock().unwrap() = Some(on);
+    fn set_graphics_choice(&self, choice: super::GraphicsChoice) -> Result<(), String> {
+        *self.cpu.lock().unwrap() = Some(choice);
         Ok(())
+    }
+    fn graphics_status(&self) -> String {
+        "Drawing on the GPU".into()
     }
     fn tray_available(&self) -> bool {
         self.tray
@@ -995,32 +998,36 @@ fn background_and_startup_is_listed_only_where_the_shell_offers_it() {
 }
 
 #[test]
-fn draw_on_cpu_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shell() {
+fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shell() {
+    use super::GraphicsChoice::*;
     let (s, _) = with_shell(true);
     let mut rt = render(s, WINDOW_SIZE);
     press(&mut rt, "settings");
     press(&mut rt, "settings-section-appearance");
-    assert!(rt.find("settings-cpu").is_none(), "no choice, no row");
+    assert!(rt.find("settings-graphics-cpu").is_none(), "no choice, no row");
 
-    let (s, host) = with_shell(true);
-    *host.cpu.lock().unwrap() = Some(false);
-    let mut s = s;
+    let (mut s, host) = with_shell(true);
+    *host.cpu.lock().unwrap() = Some(Automatic);
     s.chat.background = Some(super::BackgroundUi::new(host.clone()));
     let mut rt = render(s, WINDOW_SIZE);
     press(&mut rt, "settings");
     press(&mut rt, "settings-section-appearance");
-    assert_eq!(find(&rt, "settings-cpu").role, "switch");
-    assert!(
-        find(&rt, "settings-cpu-note")
-            .text
-            .as_deref()
-            .is_some_and(|t| t.contains("next time River starts"))
+    for key in ["settings-graphics-auto", "settings-graphics-cpu", "settings-graphics-gpu"] {
+        find(&rt, key);
+    }
+    let note = find(&rt, "settings-graphics-note").text.unwrap();
+    assert!(note.contains("next time River starts") && note.contains("slower"));
+    assert_eq!(
+        find(&rt, "settings-graphics-status").text.as_deref(),
+        Some("Drawing on the GPU")
     );
-    press(&mut rt, "settings-cpu");
-    assert_eq!(*host.cpu.lock().unwrap(), Some(true));
-    assert_eq!(rt.state.chat.draw_on_cpu(), Some(true));
-    press(&mut rt, "settings-cpu");
-    assert_eq!(*host.cpu.lock().unwrap(), Some(false));
+    press(&mut rt, "settings-graphics-cpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Cpu));
+    assert_eq!(rt.state.chat.graphics(), Some(Cpu));
+    press(&mut rt, "settings-graphics-gpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Gpu));
+    press(&mut rt, "settings-graphics-auto");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Automatic));
 }
 
 #[test]

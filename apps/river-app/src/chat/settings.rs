@@ -603,7 +603,7 @@ fn appearance_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
         .child(size)
         .child(rule(p))
         .child(shortcuts);
-    if let Some(cpu) = super::background::draw_on_cpu_row(chat, p, k) {
+    if let Some(cpu) = super::background::graphics_row(chat, p, k) {
         section = section.child(rule(p)).child(cpu);
     }
     section

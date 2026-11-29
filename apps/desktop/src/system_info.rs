@@ -42,9 +42,13 @@ pub fn spawn_after(delay: std::time::Duration) {
         .name("river-system-info".into())
         .spawn(move || {
             std::thread::sleep(delay);
-            river_app::system_info::set(run_child(FLAG, CHILD_TIMEOUT).unwrap_or_else(|why| {
+            let mut lines = run_child(FLAG, CHILD_TIMEOUT).unwrap_or_else(|why| {
                 vec![format!("System details: collecting them failed ({why})")]
-            }));
+            });
+            if let Some(d) = crate::cpu_render::decision() {
+                lines.insert(0, d.diagnostics_line());
+            }
+            river_app::system_info::set(lines);
         });
 }
 
@@ -55,6 +59,7 @@ pub fn run_child(flag: &str, timeout: std::time::Duration) -> Result<Vec<String>
     let exe = std::env::current_exe().map_err(|e| format!("no path to River: {e}"))?;
     let mut cmd = Command::new(exe);
     // All three handles explicit: a GUI River may have no valid ones to inherit.
+    crate::cpu_render::keep_sentinel_out(&mut cmd);
     cmd.arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -106,7 +111,8 @@ fn collect() -> Vec<String> {
         out.push(format!("OS build: {os}"));
     }
     for name in ["WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "RUNE_GPU_BACKEND"] {
-        if let Some(v) = std::env::var_os(name) {
+        // The name River itself sets to draw on the CPU is the "Drawing:" line, not a setting.
+        if let Some(v) = std::env::var_os(name).filter(|v| !crate::cpu_render::is_sentinel(v)) {
             out.push(format!("{name} is set: {}", v.to_string_lossy()));
         }
     }
