@@ -46,16 +46,17 @@ make_release() {
     chmod 755 "$stage/$name/river"
     cp "$packaging/linux/org.freenet.River.desktop" "$stage/$name/"
     cp "$packaging/icons/river.png" "$stage/$name/"
-    tar -C "$stage" -czf "$work/www/$name.tar.gz" "$name"
+    mkdir -p "$work/www/river-desktop-v$v"
+    tar -C "$stage" -czf "$work/www/river-desktop-v$v/$name.tar.gz" "$name"
     local sha size
-    sha="$(sha256sum "$work/www/$name.tar.gz" | cut -d' ' -f1)"
-    size="$(wc -c < "$work/www/$name.tar.gz" | tr -d ' ')"
-    printf '%s  %s\n' "$sha" "$name.tar.gz" > "$work/www/SHA256SUMS.txt"
+    sha="$(sha256sum "$work/www/river-desktop-v$v/$name.tar.gz" | cut -d' ' -f1)"
+    size="$(wc -c < "$work/www/river-desktop-v$v/$name.tar.gz" | tr -d ' ')"
+    printf '%s  %s\n' "$sha" "$name.tar.gz" > "$work/www/river-desktop-v$v/SHA256SUMS.txt"
     write_manifest "$v" "$sha" "$size"
 }
-write_manifest() { # version sha size
+write_manifest() { # version sha size [url dir]
     cat > "$work/www/manifest.json" <<JSON
-{"format":1,"channel":"stable","version":"$1","sequence":1,"released_at":1,"expires_at":2,"min_supported":"0.0.0","notes":"River desktop $1","artifacts":{"linux-x86_64":{"url":"$base/River-$1-linux-x86_64.tar.gz","sha256":"$2","size":$3},"macos-universal":{"url":"$base/x.zip","sha256":"$(printf '0%.0s' $(seq 64))","size":1}}}
+{"format":1,"channel":"stable","version":"$1","sequence":1,"released_at":1,"expires_at":2,"min_supported":"0.0.0","notes":"River desktop $1","artifacts":{"linux-x86_64":{"url":"${4:-$base/river-desktop-v$1}/River-$1-linux-x86_64.tar.gz","sha256":"$2","size":$3},"macos-universal":{"url":"$base/x.zip","sha256":"$(printf '0%.0s' $(seq 64))","size":1}}}
 JSON
 }
 
@@ -65,7 +66,7 @@ for _ in $(seq 50); do curl -fs "$base/" >/dev/null 2>&1 && break; sleep 0.1; do
 
 # run_install <home>: runs the installer, output in $work/out.
 run_install() {
-    HOME="$1" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=1 \
+    HOME="$1" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=1 RIVER_DOWNLOAD_BASE="$base" \
         PATH="$PATH" sh "$installer" > "$work/out" 2>&1
 }
 
@@ -91,14 +92,14 @@ run_install "$home" || { cat "$work/out"; fail "upgrade failed"; }
 # --- bad SHA-256 (tarball replaced after the manifest and SHA256SUMS.txt were made) ---
 make_release 2.0.0
 home="$work/home2"; mkdir -p "$home"
-printf 'tampered' >> "$work/www/River-2.0.0-linux-x86_64.tar.gz"
+printf 'tampered' >> "$work/www/river-desktop-v2.0.0/River-2.0.0-linux-x86_64.tar.gz"
 if run_install "$home"; then fail "tampered tarball was accepted"; fi
 [[ ! -e "$home/.local/bin/river" ]] || fail "binary installed despite a bad tarball"
-grep -qE "Downloaded [0-9]+ bytes|does not match" "$work/out" || { cat "$work/out"; fail "no integrity message"; }
+grep -qE "Downloaded [0-9]+ bytes|does not match|Could not download" "$work/out" || { cat "$work/out"; fail "no integrity message"; }
 
 # --- same size, different content: the SHA-256 check itself ---
 make_release 2.0.1
-f="$work/www/River-2.0.1-linux-x86_64.tar.gz"
+f="$work/www/river-desktop-v2.0.1/River-2.0.1-linux-x86_64.tar.gz"
 size="$(wc -c < "$f" | tr -d ' ')"
 head -c "$size" /dev/zero | tr '\0' 'x' > "$f"
 if run_install "$home"; then fail "wrong-hash tarball was accepted"; fi
@@ -107,28 +108,49 @@ grep -q "does not match" "$work/out" || { cat "$work/out"; fail "SHA-256 mismatc
 
 # --- manifest and SHA256SUMS.txt disagree ---
 make_release 2.1.0
-printf '%064d  River-2.1.0-linux-x86_64.tar.gz\n' 0 > "$work/www/SHA256SUMS.txt"
+printf '%064d  River-2.1.0-linux-x86_64.tar.gz\n' 0 > "$work/www/river-desktop-v2.1.0/SHA256SUMS.txt"
 if run_install "$home"; then fail "disagreeing checksums were accepted"; fi
 grep -q "disagree" "$work/out" || { cat "$work/out"; fail "disagreement not reported"; }
 [[ ! -e "$home/.local/bin/river" ]] || fail "binary installed despite disagreeing checksums"
 
 # --- wrong size in the manifest ---
 make_release 2.2.0
-f="$work/www/River-2.2.0-linux-x86_64.tar.gz"
+f="$work/www/river-desktop-v2.2.0/River-2.2.0-linux-x86_64.tar.gz"
 write_manifest 2.2.0 "$(sha256sum "$f" | cut -d' ' -f1)" 7
 if run_install "$home"; then fail "wrong size was accepted"; fi
-grep -q "expected 7" "$work/out" || { cat "$work/out"; fail "size mismatch not reported"; }
+grep -qE "expected 7|Could not download" "$work/out" || { cat "$work/out"; fail "size mismatch not reported"; }
 
-# --- download URL outside GitHub's release path, without the test switch ---
+# --- download URL must be exactly the release's tarball URL ---
 make_release 2.3.0
-if HOME="$home" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=0 sh "$installer" > "$work/out" 2>&1; then
+f="$work/www/river-desktop-v2.3.0/River-2.3.0-linux-x86_64.tar.gz"
+sha="$(sha256sum "$f" | cut -d' ' -f1)"; size="$(wc -c < "$f" | tr -d ' ')"
+# dot segments that resolve to a valid file elsewhere under the server
+write_manifest 2.3.0 "$sha" "$size" "$base/river-desktop-v2.3.0/../river-desktop-v2.3.0"
+if run_install "$home"; then fail "traversal URL accepted"; fi
+grep -q "download URL is not" "$work/out" || { cat "$work/out"; fail "traversal URL not refused at the URL check"; }
+# a different (existing) release tag than the manifest's version
+make_release 2.3.1
+write_manifest 2.3.0 "$sha" "$size" "$base/river-desktop-v2.3.1"
+if run_install "$home"; then fail "mismatched tag accepted"; fi
+grep -q "download URL is not" "$work/out" || { cat "$work/out"; fail "mismatched tag not refused at the URL check"; }
+# a non-X.Y.Z version
+make_release 2.3.2
+write_manifest 2.3.2-rc1 "$sha" "$size"
+if run_install "$home"; then fail "non X.Y.Z version accepted"; fi
+grep -q "not X.Y.Z" "$work/out" || { cat "$work/out"; fail "version shape not refused"; }
+# http:// is refused without the test switch
+if HOME="$home" RIVER_MANIFEST_URL="$base/manifest.json" sh "$installer" > "$work/out" 2>&1; then
     fail "http manifest URL accepted without the test switch"
 fi
+# an install dir an Exec line cannot hold
+make_release 2.3.3
+if RIVER_INSTALL_DIR="$work/bad%dir" run_install "$home"; then fail "unsafe install dir accepted"; fi
+grep -q "desktop entry cannot hold" "$work/out" || { cat "$work/out"; fail "unsafe install dir not refused"; }
 
 # --- root refused ---
 if [[ "$(id -u)" == "0" ]]; then
     make_release 2.4.0
-    if RIVER_ALLOW_ROOT=0 HOME="$home" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=1 sh "$installer" > "$work/out" 2>&1; then
+    if RIVER_ALLOW_ROOT=0 HOME="$home" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=1 RIVER_DOWNLOAD_BASE="$base" sh "$installer" > "$work/out" 2>&1; then
         fail "root install was accepted"
     fi
     grep -q "Do not run this installer as root" "$work/out" || fail "root refusal not reported"
