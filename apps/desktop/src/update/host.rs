@@ -216,13 +216,13 @@ fn restart_into(path: &std::path::Path) {
         // sets up its own log.
         use std::process::{Command, Stdio};
         let started = hand_over_instance(|| {
-            Command::new(path)
-                .args(std::env::args_os().skip(1))
+            let mut cmd = Command::new(path);
+            cmd.args(std::env::args_os().skip(1))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())
+                .stderr(Stdio::null());
+            crate::cpu_render::keep_sentinel_out(&mut cmd);
+            cmd.spawn().map_err(|e| e.to_string())
         });
         match started {
             Ok(_) => {
@@ -241,7 +241,8 @@ fn restart_into(path: &std::path::Path) {
 /// The arguments to start the new version with: this run's, without `--background`, so a River
 /// the person opened (from the tray, say) does not come back hidden.
 pub(crate) fn restart_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
-    args.filter(|a| a != crate::autostart::BACKGROUND_FLAG)
+    // `--cpu-render` is for one run: it is not carried into the new version.
+    args.filter(|a| a != crate::autostart::BACKGROUND_FLAG && a != crate::cpu_render::FLAG)
         .collect()
 }
 

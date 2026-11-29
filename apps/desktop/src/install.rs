@@ -438,6 +438,7 @@ fn spawn_installer(installer: &Path) -> std::io::Result<std::process::Child> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::cpu_render::keep_sentinel_out(&mut cmd);
         // Deliberately NOT `host::no_console_window`. `freenet.exe` is a console program, so a
         // console window opens behind the wizard, as it does when the user double-clicks it;
         // the wizard detaches it once the user chooses to install. With "run without

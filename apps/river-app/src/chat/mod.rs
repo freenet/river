@@ -77,7 +77,7 @@ mod view;
 pub(crate) mod visual_fold;
 pub mod zoom;
 
-pub use background::{BackgroundHost, BackgroundUi};
+pub use background::{BackgroundHost, BackgroundUi, GraphicsChoice};
 pub use diagnostics::{DiagnosticsUi, LogHost, LogState};
 pub use dm_model::DmArrival;
 /// The preference key of [`Chat::private_previews`], unchanged from before it had a switch.

@@ -18,6 +18,35 @@ use super::style::{self as st, Palette};
 use super::view::label;
 use crate::RiverApp;
 
+/// How the window is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsChoice {
+    /// River decides: the CPU where the only graphics adapter is a software one.
+    Automatic,
+    Cpu,
+    Gpu,
+}
+
+impl GraphicsChoice {
+    pub const ALL: [GraphicsChoice; 3] = [Self::Automatic, Self::Cpu, Self::Gpu];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Cpu => "Use the CPU",
+            Self::Gpu => "Use the GPU",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
 /// What the shell offers for running in the background. Every call is a small file or registry
 /// access, made on the UI thread.
 pub trait BackgroundHost: Send + Sync + 'static {
@@ -46,6 +75,24 @@ pub trait BackgroundHost: Send + Sync + 'static {
     /// The first run's setup is over: [`first_run`](BackgroundHost::first_run) is false from
     /// now on, in this run and the next.
     fn first_run_done(&self) {}
+
+    /// The person's choice of how to draw, or `None` where the shell has no such choice (it
+    /// draws one way only). Shown in Appearance.
+    fn graphics_choice(&self) -> Option<GraphicsChoice> {
+        None
+    }
+
+    /// Keep a new [`graphics_choice`](BackgroundHost::graphics_choice). It applies at the next
+    /// start: the renderer is chosen before the window opens.
+    fn set_graphics_choice(&self, _choice: GraphicsChoice) -> Result<(), String> {
+        Err("This app has no such setting.".into())
+    }
+
+    /// What River is doing now and why, for the line under the choice
+    /// ("Drawing on the CPU: only a software graphics adapter was found").
+    fn graphics_status(&self) -> String {
+        String::new()
+    }
 }
 
 /// The section and what it shows.
@@ -57,6 +104,12 @@ pub struct BackgroundUi {
     pub tray: bool,
     pub close_to_tray: bool,
     pub start_at_login: bool,
+    /// `Some` when the shell offers the choice of how to draw; what it last said.
+    pub graphics: Option<GraphicsChoice>,
+    /// What River is doing now and why.
+    pub graphics_status: String,
+    /// Why the last change of the graphics choice did not happen.
+    pub cpu_error: Option<String>,
     /// Why the last change did not happen.
     pub error: Option<String>,
     /// During the first run's setup, whether "Start River when I log in" is ticked on the setup
@@ -72,6 +125,9 @@ impl BackgroundUi {
             tray: false,
             close_to_tray: false,
             start_at_login: false,
+            graphics: None,
+            graphics_status: String::new(),
+            cpu_error: None,
             error: None,
             first_run_login: None,
         };
@@ -91,6 +147,8 @@ impl BackgroundUi {
         self.tray = self.host.tray_available();
         self.close_to_tray = self.host.close_to_tray();
         self.start_at_login = self.host.start_at_login();
+        self.graphics = self.host.graphics_choice();
+        self.graphics_status = self.host.graphics_status();
     }
 }
 
@@ -116,6 +174,28 @@ impl super::Chat {
             b.error = b.host.set_close_to_tray(want).err();
             b.refresh();
         }
+    }
+
+    /// Choose how to draw. Takes effect at the next start.
+    pub fn set_graphics(&mut self, choice: GraphicsChoice) {
+        if let Some(b) = &mut self.background
+            && b.graphics.is_some()
+        {
+            b.cpu_error = b.host.set_graphics_choice(choice).err();
+            b.refresh();
+        }
+    }
+
+    /// The graphics choice, as last read; `None` where the shell has none.
+    pub fn graphics(&self) -> Option<GraphicsChoice> {
+        self.background.as_ref().and_then(|b| b.graphics)
+    }
+
+    /// Why the last change of the graphics choice failed, if it did.
+    pub fn graphics_error(&self) -> Option<&str> {
+        self.background
+            .as_ref()
+            .and_then(|b| b.cpu_error.as_deref())
     }
 
     /// Flip the setup screen's "Start River when I log in" box. Writes nothing yet.
@@ -310,6 +390,60 @@ pub(super) fn background_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El
                 |_: &mut RiverApp, tx: &mut rune::Tx| tx.quit(),
             ))),
     )
+}
+
+/// The graphics rows of Appearance, when the shell offers the choice.
+pub(super) fn graphics_row(chat: &super::Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let now = chat.graphics()?;
+    let status = chat
+        .background
+        .as_ref()
+        .map(|b| b.graphics_status.clone())
+        .unwrap_or_default();
+    let mut options = rune::row()
+        .key("settings-graphics-options")
+        .gap(6.0)
+        .flex_wrap();
+    for choice in GraphicsChoice::ALL {
+        options = options.child(
+            rune_kit::Button::new(choice.title())
+                .variant(if choice == now {
+                    rune_kit::ButtonVariant::Contrast
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .on_press(move |s: &mut RiverApp| s.chat.set_graphics(choice))
+                .build(k)
+                .checked(choice == now)
+                .key(format!("settings-graphics-{}", choice.key())),
+        );
+    }
+    let mut group = col()
+        .key("settings-graphics-group")
+        .w_full()
+        .gap(8.0)
+        .child(label("Graphics", st::BODY, p.text))
+        .child(note(
+            "How River draws its window. Use the CPU if the window shows garbage or goes blank \
+             on an old graphics card; it is slower than the GPU. A change applies the next time \
+             River starts. Automatic uses the CPU only when the computer's only graphics \
+             adapter is a software one.",
+            "settings-graphics-note",
+            p,
+        ))
+        .child(options);
+    if !status.is_empty() {
+        group = group.child(note(&status, "settings-graphics-status", p));
+    }
+    if let Some(e) = chat.graphics_error() {
+        group = group.child(
+            label(e.to_owned(), st::SMALL, p.danger)
+                .wrap()
+                .w_full()
+                .key("settings-graphics-error"),
+        );
+    }
+    Some(group)
 }
 
 fn note(text: &str, key: &'static str, p: &Palette) -> El {

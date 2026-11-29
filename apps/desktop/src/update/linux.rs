@@ -256,6 +256,7 @@ impl Installer for LinuxInstaller {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        crate::cpu_render::keep_sentinel_out(&mut cmd);
         retry_busy(|| cmd.spawn())
     }
 }
