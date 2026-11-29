@@ -127,12 +127,16 @@ main() {
     fi
 
     BIN_DIR="${RIVER_INSTALL_DIR:-$HOME/.local/bin}"
+    case "$BIN_DIR" in
+        /*) ;;
+        *) die "RIVER_INSTALL_DIR must be an absolute path (got '$BIN_DIR')." ;;
+    esac
     APP_DIR="$HOME/.local/share/applications"
     ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 
     # --- Tools -------------------------------------------------------------------
 
-    for tool in tar gzip sha256sum wc sed awk tr grep mktemp mv cp chmod mkdir; do
+    for tool in curl tar gzip sha256sum wc sed awk tr grep mktemp mv cp chmod mkdir; do
         has_cmd "$tool" || die "Required tool '$tool' not found."
     done
 
@@ -144,17 +148,10 @@ main() {
 
     # fetch <url> <output file> [max bytes]
     fetch() {
-        if has_cmd curl; then
-            curl --proto "$CURL_PROTO" --tlsv1.2 -fsSL --retry 2 --max-filesize "${3:-1048576}" -o "$2" "$1"
-        elif has_cmd wget; then
-            if [ "$TEST_HTTP" = "1" ]; then
-                wget -q -O "$2" "$1"
-            else
-                wget -q --https-only -O "$2" "$1"
-            fi
-        else
-            die "Neither curl nor wget is installed."
-        fi
+        # curl only: wget's --https-only does not stop plain http URLs or https->http
+        # redirects outside recursive mode, and GitHub release downloads redirect.
+        curl --proto "$CURL_PROTO" --proto-redir "$CURL_PROTO" --tlsv1.2 -fsSL --retry 2 \
+            --max-filesize "${3:-1048576}" -o "$2" "$1"
     }
 
     TMP=$(mktemp -d "${TMPDIR:-/tmp}/river-install.XXXXXX")

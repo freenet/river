@@ -147,6 +147,20 @@ make_release 2.3.3
 if RIVER_INSTALL_DIR="$work/bad%dir" run_install "$home"; then fail "unsafe install dir accepted"; fi
 grep -q "desktop entry cannot hold" "$work/out" || { cat "$work/out"; fail "unsafe install dir not refused"; }
 
+# --- relative install dir refused ---
+make_release 2.3.4
+if RIVER_INSTALL_DIR="rel/bin" run_install "$home"; then fail "relative install dir accepted"; fi
+grep -q "must be an absolute path" "$work/out" || { cat "$work/out"; fail "relative install dir not refused"; }
+
+# --- no curl: refused, no wget fallback ---
+mkdir -p "$work/nocurl"
+for t in sh uname id tar gzip sha256sum wc sed awk tr grep mktemp mv cp chmod mkdir rm head cat; do
+    ln -sf "$(command -v "$t")" "$work/nocurl/$t"
+done
+if HOME="$home" PATH="$work/nocurl" RIVER_MANIFEST_URL="$base/manifest.json" RIVER_INSTALL_TEST_HTTP=1 \
+    "$work/nocurl/sh" "$installer" > "$work/out" 2>&1; then fail "install without curl succeeded"; fi
+grep -q "'curl' not found" "$work/out" || { cat "$work/out"; fail "missing curl not reported"; }
+
 # --- root refused ---
 if [[ "$(id -u)" == "0" ]]; then
     make_release 2.4.0
