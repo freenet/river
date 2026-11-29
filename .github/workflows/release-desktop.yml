@@ -271,6 +271,15 @@ jobs:
           cp -R ../dist/River.app "$RUNNER_TEMP/River.app"
           codesign --force --options runtime --sign - "$RUNNER_TEMP/River.app"
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/River.app"
+      # Rehearses the DMG on pull requests and dry runs, unsigned, from the unsigned bundle.
+      # Checks its contents; the uploaded copy is only for inspecting a dry run.
+      - name: Build River.dmg (unsigned)
+        run: desktop/packaging/make-dmg.sh ../dist/River.app "$VERSION" ../dist/unsigned-dmg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-macos-dmg
+          path: dist/unsigned-dmg/River-*.dmg
+          if-no-files-found: error
       # upload-artifact drops file modes; a tarball keeps the executable bit.
       - name: Archive River.app
         run: tar -czf ../dist/River-unsigned.app.tar.gz -C ../dist River.app
@@ -349,6 +358,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      VERSION: ${{ needs.verify.outputs.version }}
       WEBAPP_VERSION: ${{ needs.verify.outputs.webapp_version }}
       DELEGATE_HASH: ${{ needs.verify.outputs.delegate_hash }}
       CONTRACT_HASH: ${{ needs.verify.outputs.contract_hash }}
@@ -362,6 +372,8 @@ jobs:
           mkdir -p notes
           cat > notes/header.md <<EOF
           Preview release of River for the desktop: Linux x86_64, macOS (Apple silicon and Intel; signed and notarized) and Windows x86_64 (signed). \`SHA256SUMS.txt\` lists the SHA-256 of each download.
+
+          macOS: open \`River-${VERSION}.dmg\` and drag River into Applications.
 
           This preview can create and join rooms, make invitations, send and receive messages, replies, edits, deletions and reactions, direct messages, moderation (bans, deputies and room settings), and changing your nickname. It also stays in the system tray, shows notifications and an unread badge, and can start when you log in. New users do not need River in the browser first: the app sets up River's storage on your Freenet node itself, and offers to install Freenet if none is running. The first time, the app asks Freenet for permission: press the button in the app to open a page in your browser, on your Freenet node's own address (not River), and choose Allow there. If you already used River in your web browser, rooms from an earlier version show up here after you open River in the browser once. When a newer River is published, this version stops sending and creating and asks you to update from https://github.com/freenet/river/releases; it still shows your rooms.
 
@@ -385,10 +397,18 @@ jobs:
     needs: [verify, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: macos-latest
-    timeout-minutes: 45
+    # App notarization (up to ~25 min when Apple is slow) plus the optional DMG step (bounded
+    # at 20 min, continue-on-error) must both fit, or a slow DMG would cancel the required job.
+    timeout-minutes: 75
     environment: release
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      # Pinned on purpose: the same Developer ID freenet-core signs with. sign-macos.sh and
+      # make-dmg.sh require signatures to name exactly this identity and team. If a renewed
+      # certificate changes the name or team, change both here together with the
+      # APPLE_DEVELOPER_ID_P12_* secrets.
+      CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
+      EXPECTED_TEAM_ID: R55ZESJCXG
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -451,26 +471,46 @@ jobs:
           echo "ASC_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Sign, notarize, staple and verify
         env:
-          # Pinned on purpose: the same Developer ID freenet-core signs with.
-          # sign-macos.sh requires the signature to name exactly this identity
-          # and team. If a renewed certificate changes the name or team, change
-          # both here together with the APPLE_DEVELOPER_ID_P12_* secrets.
-          CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
-          EXPECTED_TEAM_ID: R55ZESJCXG
           ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
         run: |
           apps/desktop/packaging/sign-macos.sh dist/River.app \
             "release/River-$VERSION-macos-universal.zip"
+      # The zip is uploaded first, so a slow or hung DMG step can never cost the release.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          path: release/River-*-macos-universal.zip
+          if-no-files-found: error
+      # dist/River.app is now signed, notarized and stapled. The DMG holds that bundle; the
+      # zip above stays the self-update artifact.
+      # The DMG has its own step and artifact, and its failure does not fail this job or the
+      # release: the zip above is what self-update needs. A failed DMG writes to a scratch
+      # directory that is never uploaded, and the release goes ahead without it, with a warning.
+      - name: Build, sign, notarize, staple and verify River.dmg
+        id: dmg
+        continue-on-error: true
+        # Bounds a queued notarization; a job-level timeout would skip the later steps.
+        timeout-minutes: 20
+        env:
+          ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
+        run: apps/desktop/packaging/make-dmg.sh dist/River.app "$VERSION" dmg-out
+      - name: Warn that the DMG failed
+        if: steps.dmg.outcome != 'success'
+        run: |
+          echo "::warning::River-$VERSION.dmg failed to build, sign, notarize or verify; the release will not include it."
+          echo "River-$VERSION.dmg FAILED in sign-macos; the release has no DMG." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove signing material
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12" || true
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.dmg.outcome == 'success'
         with:
-          name: release-macos
-          path: release/River-*-macos-universal.zip
+          name: release-macos-dmg
+          path: dmg-out/River-*.dmg
           if-no-files-found: error
 
   sign-windows:
@@ -615,7 +655,17 @@ jobs:
                    "River-$VERSION-windows-x86_64.zip"; do
             test -s "$f" || { echo "::error::missing release asset $f"; exit 1; }
           done
-          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne 3 ]; then
+          # The DMG is optional: it is built by a step allowed to fail (sign-macos).
+          expected=3
+          if [ -s "River-$VERSION.dmg" ]; then
+            expected=4
+            echo "HAVE_DMG=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::River-$VERSION.dmg is missing; releasing without it."
+            echo "River-$VERSION.dmg is missing from this release (the DMG step in sign-macos failed). Re-run it or release without it." >> "$GITHUB_STEP_SUMMARY"
+            echo "HAVE_DMG=false" >> "$GITHUB_ENV"
+          fi
+          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne "$expected" ]; then
             echo "::error::unexpected files in dist:"; ls -l; exit 1
           fi
           sha256sum River-* > SHA256SUMS.txt
@@ -636,6 +686,10 @@ jobs:
           prev="$(scripts/previous-tag.sh river-desktop-v "$TAG")"
           notes="$RUNNER_TEMP/notes.md"
           cp "$RUNNER_TEMP/notes/header.md" "$notes"
+          # The header tells Mac users to open the DMG; drop that line when there is none.
+          if [ "$HAVE_DMG" != true ]; then
+            sed -i '/^macOS: open /d' "$notes"
+          fi
           if [ -n "$prev" ]; then
             echo "Notes start at $prev"
             gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
@@ -664,6 +718,14 @@ jobs:
               # A re-run: bring the existing draft up to date. (gh finds drafts
               # by tag: its release lookup queries drafts as well.)
               echo "Draft $TAG exists; replacing its assets, notes and flags"
+              # No DMG this run: remove one an earlier run left in the draft, since the
+              # checksums and notes written now no longer cover it.
+              if [ "$HAVE_DMG" != true ]; then
+                for name in $(gh release view "$TAG" --json assets --jq '.assets[].name | select(test("^River-.*\\.dmg$"))'); do
+                  echo "Removing stale $name from the draft"
+                  gh release delete-asset "$TAG" "$name" --yes
+                done
+              fi
               gh release upload "$TAG" dist/* --clobber
               gh release edit "$TAG" --draft=true --title "$title" --notes-file "$notes" \
                 --prerelease="$prerelease" --latest=false ;;
