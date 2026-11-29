@@ -8,26 +8,95 @@
 //! them makes a second wgpu instance and can take about a second on Windows, which is why it
 //! runs off the UI thread. It never panics into the app: a failure becomes a line saying so.
 //!
-//! **It waits before it looks.** Rune serializes its own instance and device creation behind a
-//! private lock (`GPU_INIT` in rune's `render/device.rs`) because concurrent initialization has
-//! crashed Vulkan loaders such as lavapipe, and a native crash is not a panic `catch_unwind`
-//! can stop. The app cannot take that lock, so it starts this only after the updater's
-//! `CONFIRM_AFTER` delay from the app's init, by which time the first window has made its GPU.
-//! A window opened for the first time at that same moment (a background start shown just then)
-//! or a GPU rebuilt after a device loss can still overlap; both are rare.
+//! **The probe runs in a child process** (`river --system-info`). Rune serializes its own
+//! instance and device creation behind a private lock (`GPU_INIT` in rune's
+//! `render/device.rs`) because concurrent initialization has crashed Vulkan loaders, and a
+//! native crash is not a panic `catch_unwind` can stop. The app cannot take that lock, so it
+//! never makes a second instance itself: a child does, with the same descriptor and backends
+//! Rune uses, and if a driver crashes it, only the child dies and the report says collection
+//! failed. The child is started after the updater's `CONFIRM_AFTER` delay so it does not
+//! compete with startup, and it is killed if it has not answered in [`CHILD_TIMEOUT`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// Start collecting after `delay`. Returns at once.
+/// The argument that makes `river` print these lines and exit.
+pub const FLAG: &str = "--system-info";
+
+/// How long the child may take before it is killed and the report says so.
+const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The child's side: print the lines and exit.
+pub fn print() {
+    use std::io::Write;
+    let lines = catch_unwind(AssertUnwindSafe(collect))
+        .unwrap_or_else(|_| vec!["System details: collecting them failed".to_owned()]);
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+/// Start the child after `delay` and record what it prints. Returns at once.
 pub fn spawn_after(delay: std::time::Duration) {
     let _ = std::thread::Builder::new()
         .name("river-system-info".into())
         .spawn(move || {
             std::thread::sleep(delay);
-            let lines = catch_unwind(AssertUnwindSafe(collect))
-                .unwrap_or_else(|_| vec!["System details: collecting them failed".to_owned()]);
-            river_app::system_info::set(lines);
+            river_app::system_info::set(from_child().unwrap_or_else(|why| {
+                vec![format!("System details: collecting them failed ({why})")]
+            }));
         });
+}
+
+fn from_child() -> Result<Vec<String>, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| format!("no path to River: {e}"))?;
+    let mut cmd = Command::new(exe);
+    // All three handles explicit: a GUI River may have no valid ones to inherit.
+    cmd.arg(FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < CHILD_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("no answer in 30 s".into());
+            }
+            Err(e) => return Err(format!("lost the child: {e}")),
+        }
+    };
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.by_ref().take(64 * 1024).read_to_string(&mut text);
+    }
+    if !status.success() {
+        return Err(format!("the probe exited with {status}"));
+    }
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.chars().take(300).collect())
+        .filter(|l: &String| !l.trim().is_empty())
+        .take(40)
+        .collect();
+    if lines.is_empty() {
+        return Err("the probe printed nothing".into());
+    }
+    Ok(lines)
 }
 
 fn collect() -> Vec<String> {
@@ -56,18 +125,32 @@ const BACKENDS: wgpu::Backends = wgpu::Backends::DX12;
 #[cfg(not(windows))]
 const BACKENDS: wgpu::Backends = wgpu::Backends::all();
 
-/// One line per adapter wgpu can see on the backends Rune uses.
-fn adapters() -> Vec<String> {
-    // The same descriptor Rune builds (rune `render/device.rs::instance_descriptor`), so the
-    // probe loads nothing Rune does not: notably FXC rather than a `dxcompiler.dll` found on
-    // PATH, whose incompatible copies crash the first compile.
+/// The same descriptor Rune builds (rune `render/device.rs::instance_descriptor`), so the probe
+/// loads nothing Rune does not: notably FXC rather than a `dxcompiler.dll` found on PATH, whose
+/// incompatible copies crash the first compile.
+fn descriptor(allow_noncompliant: bool) -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = BACKENDS;
     desc.flags
         .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    if allow_noncompliant {
+        desc.flags
+            .insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    }
     desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    let instance = wgpu::Instance::new(desc);
-    let found = pollster::block_on(instance.enumerate_adapters(BACKENDS));
+    desc
+}
+
+/// One line per adapter wgpu can see on the backends Rune uses.
+fn adapters() -> Vec<String> {
+    let mut found =
+        pollster::block_on(wgpu::Instance::new(descriptor(false)).enumerate_adapters(BACKENDS));
+    // Rune retries with non-conformant Vulkan drivers allowed when none are found (Mesa
+    // Honeykrisp on Apple silicon Linux reports conformance 0.0.0.0); so does the probe.
+    if found.is_empty() && cfg!(target_os = "linux") {
+        found =
+            pollster::block_on(wgpu::Instance::new(descriptor(true)).enumerate_adapters(BACKENDS));
+    }
     found
         .iter()
         .map(|a| {

@@ -45,6 +45,12 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // The OS build and graphics adapters, printed by a child process the app starts for its
+    // diagnostics (system_info.rs), so a driver crash while probing never takes the app down.
+    if matches!(std::env::args().nth(1).as_deref(), Some(system_info::FLAG)) {
+        system_info::print();
+        return;
+    }
     if std::env::args_os().any(|a| a == "--node-check") {
         node_check();
     }
