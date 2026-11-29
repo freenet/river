@@ -124,6 +124,22 @@ impl LoginItem {
     }
 }
 
+/// Windows: if start at login is on, make it run the program at `exe`. For an install that
+/// moved River to its install folder, so the login item does not keep naming the copy it was
+/// installed from.
+#[cfg(windows)]
+pub fn repoint_login_item(exe: &Path) {
+    if registry::exists(registry::VALUE) {
+        let _ = registry::set(registry::VALUE, &run_command(exe));
+    }
+}
+
+/// Windows: turn start at login off (it is already off when it was never on).
+#[cfg(windows)]
+pub fn remove_login_item() {
+    let _ = registry::remove(registry::VALUE);
+}
+
 /// Whether the program a login item names can no longer start: it is not there, or it is a
 /// deleted or macOS-translocated copy.
 fn is_gone(target: &Path) -> bool {

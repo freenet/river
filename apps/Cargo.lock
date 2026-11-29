@@ -3734,6 +3734,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "wgpu",
+ "windows",
  "windows-sys 0.59.0",
  "winresource",
  "zip",

@@ -33,6 +33,7 @@ mod system_info;
 mod tray;
 mod update;
 mod window_place;
+mod winstall;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -60,6 +61,11 @@ fn main() {
         cpu_render::print_probe();
         return;
     }
+    // `--uninstall`: remove River's install (Windows).
+    #[cfg(windows)]
+    if let Some(code) = winstall::uninstall_command() {
+        std::process::exit(code);
+    }
     if std::env::args_os().any(|a| a == "--node-check") {
         node_check();
     }
@@ -73,6 +79,12 @@ fn main() {
     // it, so rendering a screen never probes for a node or installs anything.
     if rune::is_headless() {
         rune::run(river_app::spec());
+        return;
+    }
+    // A Windows river.exe started from outside its install folder offers to install itself
+    // (see `winstall`) instead of starting.
+    #[cfg(windows)]
+    if winstall::maybe_offer() {
         return;
     }
     #[cfg(windows)]
