@@ -241,6 +241,10 @@ fn main() {
     // The window opens where it was last, on a display that is still there. Rune lists the
     // displays only to a window factory, so the app is started through one.
     let saved = river_app::window_state::load();
+    // Rune ends a quit with the process, running no destructors and nothing after
+    // `run_windows_with` returns, so the tray icon is taken off the bar in its last step.
+    #[cfg(any(windows, target_os = "macos"))]
+    rune::fast_exit(tray::stop);
     rune::run_windows_with(rune::RunOptions::default(), move |displays| {
         let spec = rune::WindowSpec::from_app("river", app);
         let (options, maximized) =
