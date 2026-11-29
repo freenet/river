@@ -46,6 +46,18 @@ pub trait BackgroundHost: Send + Sync + 'static {
     /// The first run's setup is over: [`first_run`](BackgroundHost::first_run) is false from
     /// now on, in this run and the next.
     fn first_run_done(&self) {}
+
+    /// Whether the person asked to draw on the CPU, or `None` where the shell has no such
+    /// choice (it draws one way only). Shown in Appearance.
+    fn draw_on_cpu(&self) -> Option<bool> {
+        None
+    }
+
+    /// Change [`draw_on_cpu`](BackgroundHost::draw_on_cpu), keeping the choice for the next
+    /// start: the renderer is chosen before the window opens.
+    fn set_draw_on_cpu(&self, _on: bool) -> Result<(), String> {
+        Err("This app has no such setting.".into())
+    }
 }
 
 /// The section and what it shows.
@@ -57,6 +69,10 @@ pub struct BackgroundUi {
     pub tray: bool,
     pub close_to_tray: bool,
     pub start_at_login: bool,
+    /// `Some` when the shell offers "Draw on the CPU"; what it last said.
+    pub draw_on_cpu: Option<bool>,
+    /// Why the last change of "Draw on the CPU" did not happen.
+    pub cpu_error: Option<String>,
     /// Why the last change did not happen.
     pub error: Option<String>,
     /// During the first run's setup, whether "Start River when I log in" is ticked on the setup
@@ -72,6 +88,8 @@ impl BackgroundUi {
             tray: false,
             close_to_tray: false,
             start_at_login: false,
+            draw_on_cpu: None,
+            cpu_error: None,
             error: None,
             first_run_login: None,
         };
@@ -91,6 +109,7 @@ impl BackgroundUi {
         self.tray = self.host.tray_available();
         self.close_to_tray = self.host.close_to_tray();
         self.start_at_login = self.host.start_at_login();
+        self.draw_on_cpu = self.host.draw_on_cpu();
     }
 }
 
@@ -116,6 +135,26 @@ impl super::Chat {
             b.error = b.host.set_close_to_tray(want).err();
             b.refresh();
         }
+    }
+
+    /// Flip "Draw on the CPU". Takes effect at the next start.
+    pub fn toggle_draw_on_cpu(&mut self) {
+        if let Some(b) = &mut self.background
+            && let Some(now) = b.draw_on_cpu
+        {
+            b.cpu_error = b.host.set_draw_on_cpu(!now).err();
+            b.refresh();
+        }
+    }
+
+    /// Whether "Draw on the CPU" is on, as last read; `None` where the shell has no such choice.
+    pub fn draw_on_cpu(&self) -> Option<bool> {
+        self.background.as_ref().and_then(|b| b.draw_on_cpu)
+    }
+
+    /// Why the last change of "Draw on the CPU" failed, if it did.
+    pub fn draw_on_cpu_error(&self) -> Option<&str> {
+        self.background.as_ref().and_then(|b| b.cpu_error.as_deref())
     }
 
     /// Flip the setup screen's "Start River when I log in" box. Writes nothing yet.
@@ -310,6 +349,42 @@ pub(super) fn background_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El
                 |_: &mut RiverApp, tx: &mut rune::Tx| tx.quit(),
             ))),
     )
+}
+
+/// The "Draw on the CPU" row of Appearance, when the shell offers the choice.
+pub(super) fn draw_on_cpu_row(chat: &super::Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let on = chat.draw_on_cpu()?;
+    let mut rows = vec![setting_row(
+        "settings-cpu-row",
+        label(
+            "Draw on the CPU (for graphics cards that draw incorrectly)",
+            st::BODY,
+            p.text,
+        ),
+        Some(note(
+            "Use this if the window shows garbage or goes blank. It applies the next time River \
+             starts. When it is off, River still draws on the CPU by itself if the only graphics \
+             driver it can use is a software one.",
+            "settings-cpu-note",
+            p,
+        )),
+        Switch::new(on)
+            .label("Draw on the CPU")
+            .hide_label()
+            .on_toggle(|s: &mut RiverApp| s.chat.toggle_draw_on_cpu())
+            .build(k)
+            .key("settings-cpu"),
+        p,
+    )];
+    if let Some(e) = chat.draw_on_cpu_error() {
+        rows.push(
+            label(e.to_owned(), st::SMALL, p.danger)
+                .wrap()
+                .w_full()
+                .key("settings-cpu-error"),
+        );
+    }
+    Some(col().key("settings-cpu-group").w_full().gap(8.0).children(rows))
 }
 
 fn note(text: &str, key: &'static str, p: &Palette) -> El {

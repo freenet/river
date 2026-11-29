@@ -5,7 +5,7 @@
 //! `-- --version` prints the app's version. `-- --node host:port` (or `FREENET_NODE=host:port`)
 //! uses a Freenet node somewhere else instead of the one on this computer. `-- --node-check`
 //! prints the node the arguments and environment name and exits (2 if the address is not valid).
-//! `-- --self-update` checks for, installs and starts a newer signed River once, without a
+//! `-- --cpu-render` draws on the CPU for one run (see `cpu_render`). `-- --self-update` checks for, installs and starts a newer signed River once, without a
 //! window (see `update/`). `-- --background` starts hidden in the tray (what start at login
 //! runs). Where nothing reads stderr (a Windows release build, a launcher with no output) the
 //! app's stderr goes to a log file instead (see `log`).
@@ -20,6 +20,7 @@ mod autostart;
 mod background;
 #[cfg(windows)]
 mod console;
+mod cpu_render;
 mod diagnostics;
 mod host;
 mod install;
@@ -49,6 +50,10 @@ fn main() {
     // diagnostics (system_info.rs), so a driver crash while probing never takes the app down.
     if matches!(std::env::args().nth(1).as_deref(), Some(system_info::FLAG)) {
         system_info::print();
+        return;
+    }
+    if matches!(std::env::args().nth(1).as_deref(), Some(cpu_render::PROBE_FLAG)) {
+        cpu_render::print_probe();
         return;
     }
     if std::env::args_os().any(|a| a == "--node-check") {
@@ -131,6 +136,11 @@ fn main() {
     river_app::diag::on_failure(log::on_write_failure);
     let log_state = log::start(host.config_dir().as_deref());
     for line in &early {
+        river_app::diag!("river: {line}");
+    }
+    // Before Rune starts (it picks its renderer when the window opens): draw on the CPU when the
+    // setting, `--cpu-render` or the only adapter being a software one says so.
+    if let Some(line) = cpu_render::apply_at_startup(host.config_dir().as_deref()) {
         river_app::diag!("river: {line}");
     }
     let for_app = updater.clone();

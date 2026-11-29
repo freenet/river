@@ -594,7 +594,7 @@ fn appearance_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
             .key("settings-shortcuts"),
         p,
     );
-    col()
+    let mut section = col()
         .key("settings-appearance")
         .w_full()
         .gap(14.0)
@@ -602,7 +602,11 @@ fn appearance_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
         .child(rule(p))
         .child(size)
         .child(rule(p))
-        .child(shortcuts)
+        .child(shortcuts);
+    if let Some(cpu) = super::background::draw_on_cpu_row(chat, p, k) {
+        section = section.child(rule(p)).child(cpu);
+    }
+    section
 }
 
 /// Where River's source is.

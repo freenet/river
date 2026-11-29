@@ -21,9 +21,18 @@ struct Shell {
     tray: bool,
     close_to_tray: std::sync::Mutex<bool>,
     login: std::sync::Mutex<bool>,
+    /// `None`: the shell has no "Draw on the CPU" choice.
+    cpu: std::sync::Mutex<Option<bool>>,
 }
 
 impl super::BackgroundHost for Shell {
+    fn draw_on_cpu(&self) -> Option<bool> {
+        *self.cpu.lock().unwrap()
+    }
+    fn set_draw_on_cpu(&self, on: bool) -> Result<(), String> {
+        *self.cpu.lock().unwrap() = Some(on);
+        Ok(())
+    }
     fn tray_available(&self) -> bool {
         self.tray
     }
@@ -48,6 +57,7 @@ fn shell(tray: bool) -> std::sync::Arc<Shell> {
         tray,
         close_to_tray: std::sync::Mutex::new(true),
         login: std::sync::Mutex::new(false),
+        cpu: std::sync::Mutex::new(None),
     })
 }
 
@@ -982,6 +992,35 @@ fn background_and_startup_is_listed_only_where_the_shell_offers_it() {
     );
     // The footer button for it is gone.
     assert!(rt.find("background").is_none());
+}
+
+#[test]
+fn draw_on_cpu_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shell() {
+    let (s, _) = with_shell(true);
+    let mut rt = render(s, WINDOW_SIZE);
+    press(&mut rt, "settings");
+    press(&mut rt, "settings-section-appearance");
+    assert!(rt.find("settings-cpu").is_none(), "no choice, no row");
+
+    let (s, host) = with_shell(true);
+    *host.cpu.lock().unwrap() = Some(false);
+    let mut s = s;
+    s.chat.background = Some(super::BackgroundUi::new(host.clone()));
+    let mut rt = render(s, WINDOW_SIZE);
+    press(&mut rt, "settings");
+    press(&mut rt, "settings-section-appearance");
+    assert_eq!(find(&rt, "settings-cpu").role, "switch");
+    assert!(
+        find(&rt, "settings-cpu-note")
+            .label
+            .as_deref()
+            .is_some_and(|t| t.contains("next time River starts"))
+    );
+    press(&mut rt, "settings-cpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(true));
+    assert_eq!(rt.state.chat.draw_on_cpu(), Some(true));
+    press(&mut rt, "settings-cpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(false));
 }
 
 #[test]

@@ -266,6 +266,21 @@ impl BackgroundHost for DesktopBackground {
         }
     }
 
+    fn draw_on_cpu(&self) -> Option<bool> {
+        Some(
+            self.dir
+                .as_deref()
+                .is_some_and(|d| crate::cpu_render::Prefs::load(d).manual),
+        )
+    }
+
+    fn set_draw_on_cpu(&self, on: bool) -> Result<(), String> {
+        match &self.dir {
+            Some(d) => crate::cpu_render::save_manual(d, on),
+            None => Err("River has no place to keep settings.".into()),
+        }
+    }
+
     fn first_run(&self) -> bool {
         self.login.is_some()
             && self
