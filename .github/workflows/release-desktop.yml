@@ -575,6 +575,19 @@ jobs:
           if (-not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
             throw "Unexpected signer inside the zip: '$($sig.SignerCertificate.Subject)'"
           }
+      # The install's own signature check, run by the signed exe on itself, so the Rust path
+      # (a plain path given to WinVerifyTrust, Freenet's O and CN) is proved on a real signed
+      # file every release. Start-Process -Wait: river.exe is a GUI-subsystem program, which a
+      # plain call does not wait for.
+      - name: Run the install's signer check on the signed exe
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'zipcheck\River\river.exe'
+          $txt = Join-Path $env:RUNNER_TEMP 'signer-check.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--check-install-signer' -Wait -PassThru -RedirectStandardOutput $txt
+          $said = Get-Content $txt -Raw
+          Write-Host "exit $($p.ExitCode): $said"
+          if ($p.ExitCode -ne 0 -or $said -notmatch 'Freenet Project Inc') { throw "river.exe --check-install-signer refused the signed exe: $said" }
       # The bare download: the same signed river.exe that is in the zip, which installs itself
       # when run (apps/desktop/src/winstall.rs). The zip stays the self-update artifact.
       - name: Add the bare river.exe download
