@@ -27,6 +27,7 @@ mod log;
 mod notify;
 mod release;
 mod single;
+mod system_info;
 mod tray;
 mod update;
 mod window_place;
@@ -61,6 +62,8 @@ fn main() {
     }
     #[cfg(windows)]
     notify::register_identity();
+    // The OS build and graphics adapters for "Copy diagnostics", gathered off the UI thread.
+    system_info::spawn();
     let host = Arc::new(host::DesktopHost::new());
     // The node to use: `--node host:port`, else $FREENET_NODE, else the address saved from the
     // app's own screens, else the Freenet on this computer.

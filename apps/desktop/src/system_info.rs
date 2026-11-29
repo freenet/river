@@ -1,0 +1,229 @@
+//! Collect the OS build and the graphics adapters for the diagnostics report
+//! ([`river_app::system_info`]), once, on a background thread a moment after start. A tester
+//! whose window draws garbage can then press "Copy diagnostics" instead of running commands
+//! (freenet/river#1105).
+//!
+//! Rune does not say which adapter it draws with, so this lists every adapter wgpu can see,
+//! with its backend, type and driver, plus the overrides that change Rune's choice. Listing
+//! them makes a second wgpu instance and can take about a second on Windows, which is why it
+//! runs off the UI thread. It never panics into the app: a failure becomes a line saying so.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// Start collecting. Returns at once.
+pub fn spawn() {
+    let _ = std::thread::Builder::new()
+        .name("river-system-info".into())
+        .spawn(|| {
+            let lines = catch_unwind(AssertUnwindSafe(collect))
+                .unwrap_or_else(|_| vec!["System details: collecting them failed".to_owned()]);
+            river_app::system_info::set(lines);
+        });
+}
+
+fn collect() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(os) = os_build() {
+        out.push(format!("OS build: {os}"));
+    }
+    for name in ["WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "RUNE_GPU_BACKEND"] {
+        if let Some(v) = std::env::var_os(name) {
+            out.push(format!("{name} is set: {}", v.to_string_lossy()));
+        }
+    }
+    let adapters = adapters();
+    if adapters.is_empty() {
+        out.push("Graphics adapter: none found".to_owned());
+    }
+    out.extend(adapters);
+    out
+}
+
+/// One line per adapter wgpu can see on any backend.
+fn adapters() -> Vec<String> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let found = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    found
+        .iter()
+        .map(|a| {
+            let i = a.get_info();
+            describe(&i.name, i.backend, i.device_type, &i.driver, &i.driver_info)
+        })
+        .collect()
+}
+
+fn describe(
+    name: &str,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    driver: &str,
+    driver_info: &str,
+) -> String {
+    let kind = match device_type {
+        wgpu::DeviceType::IntegratedGpu => "integrated GPU",
+        wgpu::DeviceType::DiscreteGpu => "discrete GPU",
+        wgpu::DeviceType::VirtualGpu => "virtual GPU",
+        wgpu::DeviceType::Cpu => "software",
+        wgpu::DeviceType::Other => "other",
+    };
+    let driver = [driver.trim(), driver_info.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let driver = if driver.is_empty() {
+        String::new()
+    } else {
+        format!(", driver {driver}")
+    };
+    format!(
+        "Graphics adapter: {} ({:?}, {kind}{driver})",
+        name.trim(),
+        backend
+    )
+}
+
+/// The OS name, release and build, as the OS reports it.
+#[cfg(windows)]
+fn os_build() -> Option<String> {
+    let product = reg::string("ProductName")?;
+    let build = reg::string("CurrentBuild").unwrap_or_else(|| "?".into());
+    let build = match reg::dword("UBR") {
+        Some(ubr) => format!("build {build}.{ubr}"),
+        None => format!("build {build}"),
+    };
+    Some(
+        match reg::string("DisplayVersion").or_else(|| reg::string("ReleaseId")) {
+            Some(release) => format!("{product} ({release}, {build})"),
+            None => format!("{product} ({build})"),
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn os_build() -> Option<String> {
+    let run = |arg: &str| {
+        std::process::Command::new("/usr/bin/sw_vers")
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    Some(format!(
+        "macOS {} (build {})",
+        run("-productVersion")?,
+        run("-buildVersion").unwrap_or_else(|| "?".into())
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn os_build() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim_matches('"').to_owned())
+}
+
+#[cfg(windows)]
+mod reg {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    const KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn string(name: &str) -> Option<String> {
+        let (key, name) = (wide(KEY), wide(name));
+        let mut buf = [0u16; 512];
+        let mut bytes = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: both strings are NUL-terminated; `buf` and `bytes` describe the same
+        // writable memory, which outlives the call. RRF_RT_REG_SZ makes the call fail on any
+        // other value type, and it NUL-terminates what it returns.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = (bytes as usize / 2).min(buf.len());
+        let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn dword(name: &str) -> Option<u32> {
+        let (key, name) = (wide(KEY), wide(name));
+        let mut value = 0u32;
+        let mut bytes = std::mem::size_of::<u32>() as u32;
+        // SAFETY: both strings are NUL-terminated; `value` and `bytes` describe four writable
+        // bytes that outlive the call; RRF_RT_REG_DWORD refuses any other type.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut bytes,
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_adapter_line_names_the_backend_kind_and_driver() {
+        assert_eq!(
+            describe(
+                "Microsoft Basic Render Driver",
+                wgpu::Backend::Dx12,
+                wgpu::DeviceType::Cpu,
+                "",
+                "10.0.19041.1"
+            ),
+            "Graphics adapter: Microsoft Basic Render Driver (Dx12, software, driver 10.0.19041.1)"
+        );
+        assert_eq!(
+            describe(
+                "llvmpipe",
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::Cpu,
+                "",
+                ""
+            ),
+            "Graphics adapter: llvmpipe (Vulkan, software)"
+        );
+    }
+
+    #[test]
+    fn collecting_never_panics_and_always_says_something() {
+        let lines = collect();
+        assert!(!lines.is_empty());
+        assert!(
+            lines.iter().any(|l| l.starts_with("Graphics adapter")),
+            "an adapter line or the none-found line: {lines:?}"
+        );
+    }
+}
