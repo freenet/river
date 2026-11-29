@@ -36,11 +36,61 @@ pub const UNINSTALL_FLAG: &str = "--uninstall";
 pub const YES_FLAG: &str = "--yes";
 /// The internal second step of an uninstall (see [`uninstall`]). Takes the install folder.
 pub const FINISH_FLAG: &str = "--uninstall-finish";
+/// Prints who signed this exe and exits 0 only if the install would accept it. The release job
+/// runs it on the signed `river.exe`, so the Rust signature check is exercised on a real file.
+pub const CHECK_SIGNER_FLAG: &str = "--check-install-signer";
 /// Set to anything to never show the install screen (scripts, test runs).
 pub const NO_OFFER_ENV: &str = "RIVER_NO_INSTALL_OFFER";
 /// A file in River's config folder: the person chose "Run without installing", so the screen is
 /// not shown again until `--install` is given.
 pub const DECLINED_FILE: &str = "install-offer-declined";
+
+/// What the command line asks of the uninstall and signer-check entry points.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cli {
+    Uninstall { yes: bool },
+    Finish,
+    CheckSigner,
+}
+
+/// `args` (without the program name) as one of those commands, or `None` for any other start.
+/// `--yes` may come before or after `--uninstall`; alone it means nothing.
+pub fn parse_command(args: &[std::ffi::OsString]) -> Option<Cli> {
+    let first = args.first()?.to_string_lossy();
+    match first.as_ref() {
+        FINISH_FLAG => Some(Cli::Finish),
+        CHECK_SIGNER_FLAG => Some(Cli::CheckSigner),
+        _ => {
+            let is = |a: &std::ffi::OsString, flag: &str| a == flag;
+            let only_ours = args
+                .iter()
+                .all(|a| is(a, UNINSTALL_FLAG) || is(a, YES_FLAG));
+            (only_ours && args.iter().any(|a| is(a, UNINSTALL_FLAG))).then(|| Cli::Uninstall {
+                yes: args.iter().any(|a| is(a, YES_FLAG)),
+            })
+        }
+    }
+}
+
+/// `\\?\C:\x` -> `C:\x` and `\\?\UNC\host\share\x` -> `\\host\share\x`: the plain spelling
+/// `canonicalize` replaces with its verbatim form. Any other path is returned as it is.
+pub fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && rest.as_bytes()[2] == b'\\' =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => p.to_path_buf(),
+    }
+}
 
 /// Where River installs, given `%LOCALAPPDATA%`.
 pub fn install_dir(local_app_data: &Path) -> PathBuf {
@@ -535,9 +585,12 @@ mod tests {
         // the updater goes through these two places: both must set the opt-out the offer
         // honours (the offer is shown to a copy outside the install folder).
         let host = include_str!("update/host.rs");
-        let restart = &host[host.find("fn restart_into").unwrap()..];
+        let from = host.find("fn restart_into").unwrap();
+        // Only that function: up to the next item at column 0.
+        let body = &host[from..];
+        let end = body[1..].find("\n}\n").map_or(body.len(), |i| i + 1);
         assert!(
-            restart.contains("NO_OFFER_ENV"),
+            body[..end].contains("NO_OFFER_ENV"),
             "restart_into must set it on the child"
         );
         let update = include_str!("update/mod.rs");
@@ -547,14 +600,47 @@ mod tests {
             window.contains("NO_OFFER_ENV"),
             "the updater's own spawn must set it"
         );
-        let downloads = Path::new(r"C:\Users\Ana\AppData\Roaming\River\update\previous\river.exe");
-        let with_env = offer_wanted(&Situation {
-            exe: downloads,
-            local_app_data: Path::new(LOCAL),
-            args: &[],
-            declined: false,
-            opted_out: true,
-        });
-        assert!(!with_env);
+    }
+
+    #[test]
+    fn the_verbatim_prefix_is_stripped_for_windows_trust() {
+        let plain = |s: &str| plain_path(Path::new(s));
+        assert_eq!(
+            plain(r"\\?\C:\Users\Ana\river.exe"),
+            Path::new(r"C:\Users\Ana\river.exe")
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\host\share\river.exe"),
+            Path::new(r"\\host\share\river.exe")
+        );
+        assert_eq!(
+            plain(r"C:\already\plain.exe"),
+            Path::new(r"C:\already\plain.exe")
+        );
+        // A volume-GUID path has no plain form.
+        assert_eq!(
+            plain(r"\\?\Volume{1234}\river.exe"),
+            Path::new(r"\\?\Volume{1234}\river.exe")
+        );
+    }
+
+    #[test]
+    fn yes_is_accepted_before_or_after_uninstall() {
+        let args = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let un = |yes| Some(Cli::Uninstall { yes });
+        assert_eq!(parse_command(&args(&["--uninstall"])), un(false));
+        assert_eq!(parse_command(&args(&["--uninstall", "--yes"])), un(true));
+        assert_eq!(parse_command(&args(&["--yes", "--uninstall"])), un(true));
+        assert_eq!(parse_command(&args(&["--yes"])), None);
+        assert_eq!(parse_command(&args(&["--uninstall", "--node", "x"])), None);
+        assert_eq!(parse_command(&args(&[])), None);
+        assert_eq!(
+            parse_command(&args(&["--uninstall-finish", "d", "1"])),
+            Some(Cli::Finish)
+        );
+        assert_eq!(
+            parse_command(&args(&["--check-install-signer"])),
+            Some(Cli::CheckSigner)
+        );
     }
 }

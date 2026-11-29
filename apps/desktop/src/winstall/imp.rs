@@ -20,10 +20,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    DECLINED_FILE, EXE_NAME, FINISH_FLAG, NO_OFFER_ENV, Situation, UNINSTALL_FLAG,
-    UNINSTALL_SUBKEY, Value, YES_FLAG, decline_marker, forwarded_args, install_date, install_dir,
-    is_declined, is_in_dir, kind_for, offer_wanted, parse_version_output, shortcut_path,
-    uninstall_entry,
+    DECLINED_FILE, EXE_NAME, FINISH_FLAG, NO_OFFER_ENV, PUBLISHER, Situation, UNINSTALL_SUBKEY,
+    Value, YES_FLAG, decline_marker, forwarded_args, install_date, install_dir, is_declined,
+    is_in_dir, kind_for, offer_wanted, parse_version_output, shortcut_path, uninstall_entry,
 };
 use crate::release::Version;
 
@@ -108,9 +107,11 @@ fn retry_in_use<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
 fn explain(e: &std::io::Error) -> String {
     match (e.raw_os_error(), e.kind()) {
         (Some(32 | 33), _) => "the file is in use by another program.".to_owned(),
+        // A running exe also answers 5 when it is replaced or deleted in place, so name that
+        // first; only then the read-only folder and scanner causes.
         (Some(5), _) | (_, std::io::ErrorKind::PermissionDenied) => {
-            "access was denied. The folder may be read-only, or antivirus software may be \
-             blocking River."
+            "access was denied. River may still be running (quit it from its tray icon), or \
+             the folder may be read-only, or antivirus software may be blocking River."
                 .to_owned()
         }
         (_, std::io::ErrorKind::NotFound) => {
@@ -419,9 +420,13 @@ pub fn install_into(layout: &Layout, src: &Path, version: &str) -> Result<Vec<St
 /// there is no entry (River was not installed here) or it is already right.
 fn refresh_display_version(layout: &Layout, version: &str) {
     if read_text(&layout.uninstall_key, "DisplayVersion").is_some_and(|v| v != version) {
+        let size = std::fs::metadata(&layout.exe).map_or(0, |m| m.len());
         let _ = write_values(
             &layout.uninstall_key,
-            &[("DisplayVersion", Value::Text(version.to_owned()))],
+            &[
+                ("DisplayVersion", Value::Text(version.to_owned())),
+                ("EstimatedSize", Value::Number(size.div_ceil(1024) as u32)),
+            ],
         );
     }
 }
@@ -480,14 +485,26 @@ fn installed_version(exe: &Path) -> Option<Version> {
     parse_version_output(&out)
 }
 
-/// Refuse a copy of River that is not signed: the installed copy holds its updates to the
-/// signer of the copy that is running (`update/windows.rs`), so an unsigned install would update
-/// from anyone who held the update key. Debug builds and tests are unsigned and skip this.
+/// Refuse a copy of River that is not signed by Freenet: the installed copy holds its updates
+/// to the signer of the copy that is running (`update/windows.rs`), so installing a copy signed
+/// by anyone else would pin updates to that signer. The expected signer is the one the release
+/// job checks (O and CN both [`PUBLISHER`]).
+///
+/// Revocation is not consulted (`authenticode::signer_of` turns it off and, after a cache-only
+/// try, lets Windows fetch a missing certificate), so a computer that is offline but already
+/// has Microsoft's signing root installs fine. A computer that has never seen that root and has
+/// no network cannot be told apart from a signature that chains to an untrusted root, and an
+/// unverifiable signer name must not be accepted, so that one case is refused with a message
+/// that says what to do. Debug builds and tests are unsigned and skip this.
 fn require_signed(
     signature: Result<Option<crate::update::authenticode::Signer>, String>,
-) -> Result<(), String> {
+) -> Result<crate::update::authenticode::Signer, String> {
     match signature {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(s)) if s.organization == PUBLISHER && s.common_name == PUBLISHER => Ok(s),
+        Ok(Some(s)) => Err(format!(
+            "This copy of River is signed by {s}, not by {PUBLISHER}, so it can't be \
+             installed. Download it again from github.com/freenet/river/releases."
+        )),
         Ok(None) => Err(
             "This copy of River is not signed by its developer, so it can't be \
              installed. Download it again from github.com/freenet/river/releases."
@@ -495,8 +512,38 @@ fn require_signed(
         ),
         Err(e) => Err(format!(
             "River could not check that this copy is signed by its developer ({e}), so it \
-             can't be installed."
+             can't be installed. If this computer is offline, connect it to the internet once \
+             so Windows can fetch the signing certificate, then try again."
         )),
+    }
+}
+
+/// The signature check the install does, on the file at `exe`: the path is given to Windows in
+/// its plain form (`C:\...`), as the updater gives it, not as `canonicalize` spells it
+/// (`\\?\C:\...`).
+fn check_signature(exe: &Path) -> Result<crate::update::authenticode::Signer, String> {
+    require_signed(crate::update::authenticode::signer_of(&super::plain_path(
+        exe,
+    )))
+}
+
+/// `river.exe --check-install-signer`: run by the release job on the signed exe, so the install
+/// check is exercised on a real signed file. Prints the signer; exits 0 only if the install
+/// would accept this exe.
+fn check_install_signer() -> i32 {
+    let exe = std::env::current_exe().map(|p| resolved(&p));
+    match exe
+        .map_err(|e| e.to_string())
+        .and_then(|e| check_signature(&e))
+    {
+        Ok(signer) => {
+            println!("signer: {signer}");
+            0
+        }
+        Err(e) => {
+            println!("refused: {e}");
+            1
+        }
     }
 }
 
@@ -511,7 +558,7 @@ struct Host {
 impl SelfInstallHost for Host {
     fn install(&self) -> Result<Installed, String> {
         if !cfg!(debug_assertions) {
-            require_signed(crate::update::authenticode::signer_of(&self.src))?;
+            check_signature(&self.src)?;
         }
         // Asked before the file is replaced: a River from anywhere holds the lock, and a new
         // start would only show it.
@@ -541,7 +588,8 @@ impl SelfInstallHost for Host {
 
     fn run_here(&self) {
         let marker = decline_marker(self.version, &self.src);
-        let remembered = self.config_dir.as_ref().is_some_and(|dir| {
+        // If the marker cannot be written, the start below still carries the decision.
+        let _ = self.config_dir.as_ref().is_some_and(|dir| {
             std::fs::create_dir_all(dir).is_ok()
                 && std::fs::write(dir.join(DECLINED_FILE), marker).is_ok()
         });
@@ -552,9 +600,6 @@ impl SelfInstallHost for Host {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS);
-        // However the choice is remembered, the copy started here must not ask again: if the
-        // marker could not be written, the start itself carries the decision.
-        let _ = remembered;
         cmd.env(NO_OFFER_ENV, "1");
         crate::cpu_render::keep_sentinel_out(&mut cmd);
         if let Err(e) = cmd.spawn() {
@@ -666,30 +711,56 @@ fn remove_installed_files(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+/// What a finished removal still leaves behind, as words for the person.
+fn leftovers(layout: &Layout, problems: &[String]) -> Vec<String> {
+    let mut left: Vec<String> = problems.to_vec();
+    if layout.dir().exists() {
+        left.push(format!(
+            "the folder {} still holds other files; delete it yourself if you do not need them",
+            layout.dir().display()
+        ));
+    }
+    left
+}
+
 /// Remove an install: the files first, then, only if they are gone, the shortcut, the
 /// Apps & features entry, the start-at-login value (when it starts this install) and the
 /// decline marker. If the files cannot be deleted, nothing else is touched, so the entry
 /// that removes River is still there to try again. User data is never touched.
-fn remove_install(layout: &Layout, config_dir: Option<&Path>) -> Result<(), String> {
+/// `Ok` carries what could not be removed after the program itself was (the entry, the
+/// shortcut, the folder), for the caller to tell the person.
+fn remove_install(layout: &Layout, config_dir: Option<&Path>) -> Result<Vec<String>, String> {
     remove_installed_files(layout)?;
-    for problem in unregister(layout) {
+    let problems = unregister(layout);
+    for problem in &problems {
         river_app::diag!("river: uninstall: {problem}");
     }
     crate::autostart::remove_login_item_naming(&layout.exe);
     if let Some(dir) = config_dir {
         let _ = std::fs::remove_file(dir.join(DECLINED_FILE));
     }
-    Ok(())
+    Ok(leftovers(layout, &problems))
 }
 
-fn removed_words(config_dir: Option<&Path>) -> String {
-    match config_dir {
-        Some(d) => format!(
-            "River was removed. Your rooms and settings are still in {}; delete that folder to \
-             remove them too.",
-            d.display()
-        ),
-        None => "River was removed.".to_owned(),
+/// What to tell the person after a removal that deleted the program: "removed" only when
+/// nothing was left over.
+fn removed_words(config_dir: Option<&Path>, left: &[String]) -> String {
+    let data = config_dir
+        .map(|d| {
+            format!(
+                " Your rooms and settings are still in {}; delete that folder to remove them \
+                 too.",
+                d.display()
+            )
+        })
+        .unwrap_or_default();
+    if left.is_empty() {
+        format!("River was removed.{data}")
+    } else {
+        format!(
+            "River's program was removed, but not everything: {}.{data}",
+            left.join("; ")
+        )
     }
 }
 
@@ -705,11 +776,10 @@ fn removed_words(config_dir: Option<&Path>) -> String {
 /// them). User data (the rooms and settings in River's config folder) is always kept.
 pub fn uninstall_command() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let first = args.first()?.to_string_lossy().into_owned();
-    match first.as_str() {
-        UNINSTALL_FLAG => Some(uninstall(args.iter().any(|a| a == YES_FLAG))),
-        FINISH_FLAG => Some(finish(&args[1..])),
-        _ => None,
+    match super::parse_command(&args)? {
+        super::Cli::Uninstall { yes } => Some(uninstall(yes)),
+        super::Cli::Finish => Some(finish(&args[1..])),
+        super::Cli::CheckSigner => Some(check_install_signer()),
     }
 }
 
@@ -749,11 +819,11 @@ fn uninstall(yes: bool) -> i32 {
     if !is_installed_copy(&me, base.data_local_dir()) {
         // Run from somewhere else (a downloaded copy): the installed file is not this one.
         return match remove_install(&layout, config_dir.as_deref()) {
-            Ok(()) => {
-                if !yes {
-                    say(&removed_words(config_dir.as_deref()));
+            Ok(left) => {
+                if !yes || !left.is_empty() {
+                    say(&removed_words(config_dir.as_deref(), &left));
                 }
-                0
+                i32::from(!left.is_empty())
             }
             Err(e) => {
                 say(&format!(
@@ -766,8 +836,27 @@ fn uninstall(yes: bool) -> i32 {
     match start_finisher(&me, layout.dir(), yes) {
         Ok(()) => 0,
         Err(e) => {
+            // The helper cannot start (a policy such as AppLocker can block %TEMP%), so this
+            // running exe cannot be deleted. Take River out of the places that launch or list
+            // it, leave the program file, and say which folder to delete. Not a success.
+            let problems = unregister(&layout);
+            for problem in &problems {
+                river_app::diag!("river: uninstall: {problem}");
+            }
+            crate::autostart::remove_login_item_naming(&layout.exe);
+            if let Some(dir) = config_dir.as_deref() {
+                let _ = std::fs::remove_file(dir.join(DECLINED_FILE));
+            }
+            let also = if problems.is_empty() {
+                String::new()
+            } else {
+                format!(" Also not removed: {}.", problems.join("; "))
+            };
             say(&format!(
-                "River could not start its uninstaller ({e}). Nothing was removed."
+                "River could not start its uninstaller ({e}), so its program file is still \
+                 there. It is no longer in the Start menu or Apps & features. To finish, quit \
+                 River and delete the folder {}.{also}",
+                layout.dir().display()
             ));
             1
         }
@@ -847,11 +936,11 @@ fn finish(args: &[OsString]) -> i32 {
         return 1;
     }
     match remove_install(&layout, config_dir.as_deref()) {
-        Ok(()) => {
-            if !quiet {
-                say(&removed_words(config_dir.as_deref()));
+        Ok(left) => {
+            if !quiet || !left.is_empty() {
+                say(&removed_words(config_dir.as_deref(), &left));
             }
-            0
+            i32::from(!left.is_empty())
         }
         Err(e) => {
             say(&format!(
@@ -932,7 +1021,7 @@ mod tests {
         );
 
         // Removing takes out the files, then the entry and the shortcut, and is fine to repeat.
-        remove_install(&l, None).unwrap();
+        assert!(remove_install(&l, None).unwrap().is_empty());
         assert!(!key_exists(&l.uninstall_key));
         assert!(!l.shortcut.exists());
         assert!(!l.exe.exists());
