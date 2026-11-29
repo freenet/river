@@ -28,8 +28,9 @@
 //! **Detection** needs the adapter list, and this process must not make a wgpu instance (Rune
 //! serializes its own GPU start behind a private lock), so a child process (`river
 //! --gpu-probe`, built like Rune's instance in `system_info`) lists them, with a
-//! [`PROBE_TIMEOUT`] timeout. It runs before the single-instance lock is taken, so a second
-//! launch is never left waiting on it. The result is kept with the OS build and the time, and
+//! [`PROBE_TIMEOUT`] timeout. It runs after the single-instance lock is taken (a launch that
+//! only shows the running River never probes), and a second launch's wait outlasts it
+//! (`single::TRIES`). The result is kept with the OS build and the time, and
 //! reused while the OS build is unchanged and it is younger than its lifetime ([`Probe::fresh`]):
 //! a CPU result and a failed or timed-out probe (kept as unknown, which means the GPU) one
 //! day, a GPU result seven. A shorter life for the CPU result limits how long a probe made
@@ -58,7 +59,7 @@ const KEY_ADAPTERS: &str = "probe-adapters";
 
 const DAY: u64 = 24 * 3600;
 /// How long startup waits for the probe child.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A name no adapter has: Rune's picker then fails and the window stays on the CPU renderer.
 const NO_ADAPTER: &str = "river-cpu-render (no GPU adapter has this name)";

@@ -78,17 +78,12 @@ fn main() {
     #[cfg(windows)]
     notify::register_identity();
     let host = Arc::new(host::DesktopHost::new());
-    // Before Rune starts (it picks its renderer when the window opens), and before the
-    // single-instance lock, so a second launch never waits on the probe: draw on the CPU when
-    // the setting, `--cpu-render` or the only adapter being a software one says so.
-    let graphics_note = cpu_render::apply_at_startup(host.config_dir().as_deref());
     // The node to use: `--node host:port`, else $FREENET_NODE, else the address saved from the
     // app's own screens, else the Freenet on this computer.
     let startup = NodeChoice::startup(std::env::args_os(), host.config_dir().as_deref());
     // Lines for stderr that come before the log is open (it is opened only by a River that is
     // going to stay: a second launch must not rotate the first one's file).
     let mut early: Vec<String> = Vec::new();
-    early.extend(graphics_note);
     if let Some(problem) = &startup.problem {
         // From a terminal this is a command that failed. Anywhere else (a launcher, a Windows
         // release build with no console) nobody would see it, so the window says it.
@@ -141,6 +136,12 @@ fn main() {
             }
         }
     });
+    // Only the River that stays decides how to draw: a launch that just shows the first one
+    // has left above without probing. This is after the lock is taken and before Rune starts
+    // (it picks its renderer when the window opens), and before this River answers a second
+    // launch (`serve`, below), whose wait covers the probe (`single::TRIES`). Draws on the CPU
+    // when the setting, `--cpu-render` or the only adapter being a software one says so.
+    early.extend(cpu_render::apply_at_startup(host.config_dir().as_deref()));
     // Diagnostics go to a file when nobody is reading stderr (see `log`).
     river_app::diag::on_failure(log::on_write_failure);
     let log_state = log::start(host.config_dir().as_deref());
