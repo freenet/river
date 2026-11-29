@@ -229,7 +229,13 @@ fn main() {
             badge.attach(window);
             window_place::attach(window);
         })
-        .on_quit(|_, _| window_place::save_now());
+        .on_quit(|_, _| {
+            window_place::save_now();
+            // Before Rune destroys its windows: the icon's message window is one of them, and
+            // removing the icon needs it alive. `fast_exit` below is the backstop.
+            #[cfg(any(windows, target_os = "macos"))]
+            tray::stop();
+        });
     if background_start && tray_expected {
         windowless.store(true, std::sync::atomic::Ordering::Release);
         app = app.windowless();

@@ -885,20 +885,27 @@ pub use native::{refresh, start, stop};
 mod tests {
     use super::*;
 
-    /// Rune's normal quit ends the process without running destructors or the code after
-    /// `run_windows_with`, so the tray icon (dropped to leave the bar) is removed in Rune's
-    /// fast-exit hook as well as after the loop. Without it Windows keeps a ghost icon.
+    /// Rune's normal quit destroys its windows (the tray icon's message window among them),
+    /// then ends the process without destructors or the code after `run_windows_with`. So the
+    /// icon is removed in the `on_quit` hook, which runs before the windows go, with the
+    /// fast-exit hook and the code after the loop as backstops. This only pins where `stop`
+    /// is called from; that the icon really leaves the bar is verified on Windows only (quit,
+    /// then hover the tray area for a ghost).
     #[test]
-    fn the_tray_icon_is_removed_in_the_fast_exit_hook_and_after_the_loop() {
+    fn the_tray_icon_is_removed_in_on_quit_with_fast_exit_and_after_loop_backstops() {
         let main = include_str!("main.rs");
+        let on_quit = &main[main.find(".on_quit(|_, _| {").expect("on_quit hook")..];
+        let body = &on_quit[..on_quit.find("});").unwrap()];
+        assert!(body.contains("tray::stop();"));
+        assert!(body.contains("cfg(any(windows, target_os = \"macos\"))"));
         let hook = main
             .find("rune::fast_exit(tray::stop)")
             .expect("fast-exit hook");
         let run = main.find("rune::run_windows_with(").unwrap();
         assert!(hook < run, "the hook is set before the app runs");
         assert!(main[run..].contains("tray::stop();"));
-        let stop =
-            &include_str!("tray.rs")[include_str!("tray.rs").find("pub fn stop()").unwrap()..];
+        let tray = include_str!("tray.rs");
+        let stop = &tray[tray.find("pub fn stop()").unwrap()..];
         assert!(stop.contains("t.borrow_mut().0 = None"));
     }
 

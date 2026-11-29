@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn the_place_is_saved_on_close_and_quit_and_read_at_start() {
         let main = include_str!("main.rs");
-        assert!(main.contains(".on_quit(|_, _| window_place::save_now())"));
+        assert!(main.contains(".on_quit(|_, _| {\n            window_place::save_now();"));
         assert!(main.contains("rune::run_windows_with("));
         assert!(main.contains("window_state::load()"));
         let background = include_str!("background.rs");
