@@ -1607,15 +1607,20 @@ fn beautify_freenet_label(url: &str) -> Option<String> {
     if parsed.suffix.contains(['<', '>', '"']) {
         return None;
     }
+    let id_prefix = &parsed.contract_id[..8];
+    // A River room link names a second id on purpose, the room owner's key:
+    // shorten both, so the label still shows which contract it opens first.
+    if let Some(key) = room_link_key(parsed.suffix) {
+        return Some(format!("freenet:{id_prefix}/?room={}", &key[..8]));
+    }
     // The label shows only an 8-character id prefix, so the rest of it must
     // not read as a Freenet link of its own: `…/web/<B>/freenet:<A>` would
     // otherwise read as a link to A. Show such a URL in full instead.
     let suffix_seen = crate::util::confusable::visual_ascii(parsed.suffix).to_ascii_lowercase();
-    let names_a_contract = parsed
-        .suffix
-        .split(|c: char| !is_base58_char(c))
-        .any(crate::util::share_link::is_valid_contract_id);
-    if suffix_seen.contains("freenet") || suffix_seen.contains("contract/web") || names_a_contract {
+    if suffix_seen.contains("freenet")
+        || suffix_seen.contains("contract/web")
+        || suffix_names_a_contract(parsed.suffix)
+    {
         return None;
     }
     // A bare trailing slash adds no information; drop it.
@@ -1624,8 +1629,43 @@ fn beautify_freenet_label(url: &str) -> Option<String> {
     } else {
         parsed.suffix
     };
-    let id_prefix = &parsed.contract_id[..8];
     Some(format!("freenet:{id_prefix}{suffix}"))
+}
+
+/// The owner key of a River room link, if `suffix` is exactly `/?room=<key>`
+/// with a key of contract-id shape and nothing else: no other parameter, no
+/// fragment, no path. Anything else is judged as any other suffix.
+fn room_link_key(suffix: &str) -> Option<&str> {
+    let key = suffix.strip_prefix("/?room=")?;
+    crate::util::share_link::is_valid_contract_id(key).then_some(key)
+}
+
+/// True if `suffix` holds a contract id as a token of its own: a run of base58
+/// characters between anything else, a percent-escape (`%3D`) included, since
+/// it reads as a separator.
+fn suffix_names_a_contract(suffix: &str) -> bool {
+    let bytes = suffix.as_bytes();
+    let mut seen = String::with_capacity(suffix.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            seen.push(' ');
+            i += 3;
+        } else {
+            // Non-ASCII bytes are never base58, so each one separates.
+            seen.push(if bytes[i].is_ascii() {
+                bytes[i] as char
+            } else {
+                ' '
+            });
+            i += 1;
+        }
+    }
+    seen.split(|c: char| !is_base58_char(c))
+        .any(crate::util::share_link::is_valid_contract_id)
 }
 
 #[cfg(test)]
@@ -3260,6 +3300,125 @@ mod tests {
             html.contains(">freenet:UDzGbcWr/?invite=abc</a>"),
             "query string should be kept: {html}"
         );
+    }
+
+    /// The owner key of a River room, as a `?room=` link carries it. It has
+    /// the shape of a contract id (base58 of 32 bytes).
+    const ROOM_KEY: &str = "9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
+
+    /// A pasted River room link (`…/web/<River>/?room=<owner key>`) is
+    /// shortened like any other node URL. The owner key has the shape of a
+    /// contract id, which used to make every room link show in full.
+    #[test]
+    fn room_link_label_shortened() {
+        for (container, key) in [(RIVER_ID, ROOM_KEY), (SAMPLE_ID_2, SAMPLE_ID)] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{container}/?room={key}");
+            let label = format!("freenet:{}/?room={}", &container[..8], &key[..8]);
+            let html = message_to_html(&url);
+            assert!(
+                html.contains(&format!(
+                    "href=\"/v1/contract/web/{container}/?room={key}\""
+                )),
+                "href must keep the full room key: {html}"
+            );
+            assert!(
+                html.contains(&format!(">{label}</a>")),
+                "room link should be shortened to {label}: {html}"
+            );
+            // The shortened label names only its own destination.
+            assert_eq!(label_claimed_ids(&label), vec![container[..8].to_string()]);
+            assert!(!label_contradicts_destination(
+                &label,
+                None,
+                Some(container.to_string())
+            ));
+        }
+    }
+
+    /// Only the exact room-link shape is shortened: any other contract id in
+    /// the suffix, or a room key anywhere but as the sole `room` query
+    /// parameter, still shows the URL in full, so the 8-character label never
+    /// hides a second id.
+    #[test]
+    fn room_link_exception_is_exact() {
+        let (b, a) = (SAMPLE_ID_2, SAMPLE_ID);
+        for suffix in [
+            format!("/freenet:{a}"),
+            format!("/?x={a}"),
+            format!("/?room={a}&x={a}"),
+            format!("/?room={a}&room={ROOM_KEY}"),
+            format!("/?room={a}&x=1"),
+            format!("/?x=1&room={a}"),
+            format!("/?room={a}#{a}"),
+            format!("/?room={a}#f"),
+            format!("/?room={a}/"),
+            format!("/?room={a}%20"),
+            format!("/#{a}"),
+            format!("/#?room={a}"),
+            format!("/{a}/"),
+            format!("/{a}/?room={a}"),
+            format!("/x/?room={a}"),
+            format!("?room={a}"),
+            format!("/?ROOM={a}"),
+            format!("/?room%3D{a}"),
+            format!("/?r\u{043E}om={a}"),
+            format!("/\u{FF1F}room={a}"),
+        ] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}{suffix}");
+            assert_eq!(beautify_freenet_label(&url), None, "{url}");
+        }
+    }
+
+    /// A percent-escape reads as a separator, so an id right after one is a
+    /// second contract like any other (`?next=%2F<A>` used to be shortened,
+    /// since `2F<A>` is not an id).
+    #[test]
+    fn percent_escape_does_not_hide_an_id() {
+        let (b, a) = (SAMPLE_ID_2, SAMPLE_ID);
+        for suffix in [
+            format!("/?next=%2F{a}"),
+            format!("/?q=%3d{a}%20x"),
+            format!("/%E2%80%8B{a}"),
+        ] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}{suffix}");
+            assert_eq!(beautify_freenet_label(&url), None, "{url}");
+        }
+        // Not an escape: `%` without two hex digits, or an id inside a longer run.
+        let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}/?q=%zz1");
+        assert_eq!(
+            beautify_freenet_label(&url),
+            Some(format!("freenet:{}/?q=%zz1", &b[..8]))
+        );
+    }
+
+    /// A room key that is not a valid id (a short handle, a mistyped key) is
+    /// not a second contract: the suffix is shown as it is, as before.
+    #[test]
+    fn room_link_with_a_handle_keeps_its_suffix() {
+        // Too long to be an id either: shown whole, like an invitation code.
+        let long = format!("{SAMPLE_ID}{SAMPLE_ID}");
+        for value in ["abc123", long.as_str()] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={value}");
+            assert_eq!(
+                beautify_freenet_label(&url),
+                Some(format!("freenet:{}/?room={value}", &RIVER_ID[..8]))
+            );
+        }
+    }
+
+    /// A room's freenet.org/open share link is a share link, not a node URL:
+    /// it keeps its own rendering.
+    #[test]
+    fn room_share_link_unaffected() {
+        let link = format!("https://freenet.org/open#{RIVER_ID}/?room={ROOM_KEY}");
+        let html = message_to_html(&link);
+        assert!(
+            html.contains(&format!(
+                "href=\"/v1/contract/web/{RIVER_ID}/?room={ROOM_KEY}\""
+            )),
+            "{html}"
+        );
+        assert!(html.contains(&format!(">{link}</a>")), "{html}");
     }
 
     #[test]
