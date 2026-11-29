@@ -1030,6 +1030,9 @@ pub struct Diagnostics {
     pub rooms_following: Option<usize>,
     /// Errors as a category and a time.
     pub errors: Vec<(u64, ErrorKind)>,
+    /// The OS build and the graphics adapters, as the desktop host found them
+    /// ([`crate::system_info`]). Empty until the host has looked.
+    pub system: Vec<String>,
 }
 
 fn or_unknown(v: Option<&str>) -> String {
@@ -1055,11 +1058,18 @@ pub fn format_diagnostics(d: &Diagnostics) -> String {
     let mut s = String::new();
     s.push_str("River node status\n");
     s.push_str(
-        "Includes: versions, OS, the node's host and port, connection state, counts, error \
-         categories. Leaves out: room names and keys, messages, credentials, error text.\n",
+        "Includes: versions, OS, graphics adapters, the node's host and port, connection \
+         state, counts, error categories. Leaves out: room names and keys, messages, \
+         credentials, error text.\n",
     );
     s.push_str(&format!("River: {}\n", safe_version(&d.river_version)));
     s.push_str(&format!("OS: {} {}\n", sanitize(&d.os), sanitize(&d.arch)));
+    if d.system.is_empty() {
+        s.push_str("System details: not collected yet\n");
+    }
+    for line in &d.system {
+        s.push_str(&format!("{}\n", sanitize(line)));
+    }
     s.push_str(&format!(
         "Node host and port (identifying if remote): {} ({})\n",
         redact_address(&d.node_address),
@@ -1121,6 +1131,7 @@ impl Diagnostics {
             rooms: st.rooms.map(|(all, _)| all),
             rooms_following: st.rooms.and_then(|(_, following)| following),
             errors: st.errors_here().map(|e| (e.at, e.kind)).collect(),
+            system: crate::system_info::lines().to_vec(),
         }
     }
 }
@@ -1344,8 +1355,8 @@ pub(crate) fn dialog(chat: &super::Chat, k: &Kit, layer: &mut Vec<El>) {
     }
     rows = rows.child(
         label(
-            "Copy diagnostics copies versions, the OS, the node's host and port, the connection \
-             state, counts and the kind and time of recent errors. It leaves out room names, \
+            "Copy diagnostics copies versions, the OS and graphics adapters, the node's host and \
+             port, the connection state, counts and the kind and time of recent errors. It leaves out room names, \
              keys, messages, credentials and error text.",
             st::SMALL,
             p.text_muted,
@@ -1409,15 +1420,21 @@ mod tests {
             rooms: Some(3),
             rooms_following: Some(3),
             errors: vec![(1_700_000_000, ErrorKind::NodeUnreachable)],
+            system: vec![
+                "OS build: Windows 10 Enterprise LTSC 2021 (21H2, build 19044.5737)".into(),
+                "Graphics adapter: Intel(R) UHD Graphics 620 (Dx12, integrated GPU, driver 31.0.101.2111)".into(),
+            ],
         }
     }
 
     #[test]
     fn the_diagnostics_have_a_fixed_shape() {
         let expected = "River node status\n\
-            Includes: versions, OS, the node's host and port, connection state, counts, error categories. Leaves out: room names and keys, messages, credentials, error text.\n\
+            Includes: versions, OS, graphics adapters, the node's host and port, connection state, counts, error categories. Leaves out: room names and keys, messages, credentials, error text.\n\
             River: 0.1.0\n\
             OS: linux x86_64\n\
+            OS build: Windows 10 Enterprise LTSC 2021 (21H2, build 19044.5737)\n\
+            Graphics adapter: Intel(R) UHD Graphics 620 (Dx12, integrated GPU, driver 31.0.101.2111)\n\
             Node host and port (identifying if remote): 127.0.0.1:7509 (this computer)\n\
             Connection: Connected\n\
             Node version: 0.2.158 (meets the minimum; River needs 0.2.156 or newer)\n\
@@ -1436,7 +1453,9 @@ mod tests {
         d.rooms = None;
         d.rooms_following = None;
         d.errors.clear();
+        d.system.clear();
         let t = format_diagnostics(&d);
+        assert!(t.contains("System details: not collected yet"), "{t}");
         assert!(
             t.contains("Node version: unknown (minimum not checked"),
             "{t}"

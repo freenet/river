@@ -27,6 +27,7 @@ mod log;
 mod notify;
 mod release;
 mod single;
+mod system_info;
 mod tray;
 mod update;
 mod window_place;
@@ -42,6 +43,12 @@ fn main() {
         // Not println!, which panics when stdout is a closed pipe.
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // The OS build and graphics adapters, printed by a child process the app starts for its
+    // diagnostics (system_info.rs), so a driver crash while probing never takes the app down.
+    if matches!(std::env::args().nth(1).as_deref(), Some(system_info::FLAG)) {
+        system_info::print();
         return;
     }
     if std::env::args_os().any(|a| a == "--node-check") {
@@ -140,6 +147,9 @@ fn main() {
         if !tray::start(&handle) {
             handle.open();
         }
+        // The OS build and graphics adapters for "Copy diagnostics", gathered once Rune has made
+        // its own GPU (see system_info for why the wait matters).
+        system_info::spawn_after(update::CONFIRM_AFTER);
         // An updater waiting on this process (and probation after a swap) hears that this
         // version works once it has connected to the node (the app reports that itself) or,
         // failing that, after it has run for a while with its event loop turning.
