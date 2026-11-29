@@ -122,6 +122,9 @@ fn main() {
             Ok(single::Start::First(guard)) => {
                 let guard = Arc::new(guard);
                 single::register(&guard);
+                // The installed copy keeps Apps & features' version current (winstall).
+                #[cfg(windows)]
+                winstall::refresh_registration();
                 Some(guard)
             }
             Ok(single::Start::Running { asked }) => {

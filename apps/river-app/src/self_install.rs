@@ -67,20 +67,21 @@ impl Kind {
     }
 }
 
-/// Why an install did not finish.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// The installed River is running and must be quit first. The words say how.
-    Running(String),
-    /// Anything else, in words for the person.
-    Other(String),
+/// How an install that worked ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// The installed River was started: this window is done.
+    Started,
+    /// A River was already running, so the installed one was not started (it would only show
+    /// the running one). The window says so and stays until closed.
+    StillRunning,
 }
 
 /// What the shell does for the screen.
 pub trait SelfInstallHost: Send + Sync + 'static {
     /// Copy this program into place, register it, and start the installed copy. Blocking: the
-    /// screen calls it on a worker thread. On success the screen quits.
-    fn install(&self) -> Result<(), Failure>;
+    /// screen calls it on a worker thread. The error is in words for the person.
+    fn install(&self) -> Result<Installed, String>;
 
     /// "Run without installing": start this copy as it is, without the offer, and remember the
     /// choice. The screen quits afterwards.
@@ -91,8 +92,8 @@ pub trait SelfInstallHost: Send + Sync + 'static {
 pub enum Stage {
     Offer,
     Working,
-    /// The installed River is running. Quit it, then try again.
-    Blocked(String),
+    /// Installed, but a River was running and was left alone. The words say what to do.
+    Done(String),
     Failed(String),
 }
 
@@ -104,6 +105,11 @@ pub struct SelfInstall {
     host: Option<Arc<dyn SelfInstallHost>>,
     handle: Option<AppHandle<RiverApp>>,
 }
+
+/// What the window says when it installed but left a running River alone.
+pub const STILL_RUNNING: &str = "River was installed. A River is already running, so it was not \
+restarted: quit it from its tray icon (right-click it, then Quit River), then start River from the \
+Start menu.";
 
 impl SelfInstall {
     /// For a scene or a test: nothing is installed by pressing its buttons.
@@ -142,10 +148,12 @@ impl SelfInstall {
         std::thread::spawn(move || {
             let result = host.install();
             handle.update(move |s, tx| match (&mut s.self_install, result) {
-                (_, Ok(())) => tx.quit(),
-                (Some(i), Err(Failure::Running(words))) => i.stage = Stage::Blocked(words),
-                (Some(i), Err(Failure::Other(words))) => i.stage = Stage::Failed(words),
-                (None, Err(_)) => {}
+                (_, Ok(Installed::Started)) => tx.quit(),
+                (Some(i), Ok(Installed::StillRunning)) => {
+                    i.stage = Stage::Done(STILL_RUNNING.into())
+                }
+                (Some(i), Err(words)) => i.stage = Stage::Failed(words),
+                (None, _) => {}
             });
         });
     }

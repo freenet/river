@@ -71,19 +71,67 @@ fn folded(p: &Path) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
-/// Whether `exe` is a file in the install folder under `local_app_data`.
-pub fn is_install_location(exe: &Path, local_app_data: &Path) -> bool {
-    let exe = folded(exe);
-    let dir = folded(&install_dir(local_app_data));
+/// Whether `exe` is a file in the folder `dir`.
+pub fn is_in_dir(exe: &Path, dir: &Path) -> bool {
+    let (exe, dir) = (folded(exe), folded(dir));
     exe.rsplit_once('\\')
         .is_some_and(|(parent, name)| parent == dir && !name.is_empty())
 }
 
-/// Whether `exe` is a cargo build (`target\debug` or `target\release`), which is run to develop
-/// River, not installed.
+/// Whether `exe` is a file in the install folder under `local_app_data`. Both must already be
+/// in one spelling (see `imp::is_installed_copy`, which resolves links and short names).
+pub fn is_install_location(exe: &Path, local_app_data: &Path) -> bool {
+    is_in_dir(exe, &install_dir(local_app_data))
+}
+
+/// Whether `exe` is a cargo build: `river.exe` directly in `target\debug` or `target\release`,
+/// or in one of those under a target-triple folder. Those are run to develop River, not
+/// installed. A folder that merely has such a name above the exe does not count.
 fn is_cargo_build(exe: &Path) -> bool {
     let s = folded(exe);
-    s.contains(r"\target\debug\") || s.contains(r"\target\release\")
+    let parts: Vec<&str> = s.split('\\').collect();
+    let n = parts.len();
+    if n < 3 || parts[n - 1] != EXE_NAME || !matches!(parts[n - 2], "debug" | "release") {
+        return false;
+    }
+    parts[n - 3] == "target" || (n >= 4 && parts[n - 4] == "target")
+}
+
+/// What the decline marker holds for a copy of River: its version and where it is.
+pub fn decline_marker(version: &str, exe: &Path) -> String {
+    format!("{version}\n{}\n", folded(exe))
+}
+
+/// Whether `marker` (the file's text, if there is one) records that this very copy, at this
+/// version, was chosen to run without installing. A new version, or the file moved, is asked
+/// about again once.
+pub fn is_declined(marker: Option<&str>, version: &str, exe: &Path) -> bool {
+    marker.is_some_and(|m| m == decline_marker(version, exe))
+}
+
+/// The arguments to start the installed copy (or a copy that runs here) with: the ones this launch
+/// had, without the one that asked for the install screen.
+pub fn forwarded_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    args.iter()
+        .filter(|a| *a != INSTALL_FLAG)
+        .cloned()
+        .collect()
+}
+
+/// `YYYYMMDD` for a time in seconds since 1970 (UTC), the form Apps & features reads
+/// `InstallDate` in.
+pub fn install_date(unix_secs: u64) -> String {
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}{:02}{:02}", if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// Whether the command line is a plain start: nothing but the options an ordinary launch can
@@ -163,7 +211,12 @@ pub enum Value {
 
 /// The Apps & features entry for River installed at `exe`, as (name, value) pairs. The names are
 /// the ones Windows reads; `UninstallString` runs `river.exe --uninstall`, which asks first.
-pub fn uninstall_entry(exe: &Path, version: &str) -> Vec<(&'static str, Value)> {
+pub fn uninstall_entry(
+    exe: &Path,
+    version: &str,
+    size_bytes: u64,
+    date: &str,
+) -> Vec<(&'static str, Value)> {
     let text = |s: &str| Value::Text(s.to_owned());
     let exe = exe.to_string_lossy().into_owned();
     // Text, not `Path::parent`, so it means the same where the tests run on another platform.
@@ -181,6 +234,12 @@ pub fn uninstall_entry(exe: &Path, version: &str) -> Vec<(&'static str, Value)> 
             "UninstallString",
             text(&format!("\"{exe}\" {UNINSTALL_FLAG}")),
         ),
+        ("InstallDate", text(date)),
+        // In KB, as Apps & features shows it.
+        (
+            "EstimatedSize",
+            Value::Number(size_bytes.div_ceil(1024) as u32),
+        ),
         ("NoModify", Value::Number(1)),
         ("NoRepair", Value::Number(1)),
     ]
@@ -189,7 +248,7 @@ pub fn uninstall_entry(exe: &Path, version: &str) -> Vec<(&'static str, Value)> 
 #[cfg(windows)]
 mod imp;
 #[cfg(windows)]
-pub use imp::{maybe_offer, uninstall_command};
+pub use imp::{maybe_offer, refresh_registration, uninstall_command};
 
 #[cfg(test)]
 mod tests {
@@ -370,7 +429,7 @@ mod tests {
     #[test]
     fn the_apps_and_features_entry_names_river_and_how_to_remove_it() {
         let exe = Path::new(r"C:\Users\Ana\AppData\Local\Programs\River\river.exe");
-        let entry = uninstall_entry(exe, "0.1.4");
+        let entry = uninstall_entry(exe, "0.1.4", 5_000_001, "20261129");
         let get = |name: &str| {
             entry
                 .iter()
@@ -391,11 +450,111 @@ mod tests {
             get("UninstallString"),
             text(r#""C:\Users\Ana\AppData\Local\Programs\River\river.exe" --uninstall"#)
         );
+        assert_eq!(get("InstallDate"), text("20261129"));
+        assert_eq!(get("EstimatedSize"), Value::Number(4883));
         assert_eq!(get("NoModify"), Value::Number(1));
         assert_eq!(get("NoRepair"), Value::Number(1));
         assert!(
             UNINSTALL_SUBKEY.ends_with(r"CurrentVersion\Uninstall\River"),
             "Apps & features reads this key"
         );
+    }
+
+    #[test]
+    fn only_cargo_output_folders_count_as_cargo_builds() {
+        for exe in [
+            r"C:\src\river\apps\target\debug\river.exe",
+            r"C:\src\river\apps\target\release\river.exe",
+            r"C:\src\river\apps\target\x86_64-pc-windows-gnu\release\river.exe",
+        ] {
+            assert!(is_cargo_build(Path::new(exe)), "{exe}");
+        }
+        for exe in [
+            // A folder that merely has such a name above the exe, or another program.
+            r"C:\Users\Ana\target\release\Downloads\river.exe",
+            r"C:\Users\Ana\target\release\river-old.exe",
+            r"C:\Users\Ana\release\river.exe",
+            r"C:\Users\Ana\Downloads\river.exe",
+        ] {
+            assert!(!is_cargo_build(Path::new(exe)), "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_decline_holds_only_for_that_copy_at_that_version() {
+        let exe = Path::new(r"C:\Users\Ana\Downloads\river.exe");
+        let marker = decline_marker("0.1.4", exe);
+        assert!(is_declined(Some(&marker), "0.1.4", exe));
+        // The same copy's path spelled another way.
+        assert!(is_declined(
+            Some(&marker),
+            "0.1.4",
+            Path::new("c:/users/ana/downloads/RIVER.EXE")
+        ));
+        assert!(
+            !is_declined(Some(&marker), "0.1.5", exe),
+            "a new version is asked about again"
+        );
+        assert!(!is_declined(
+            Some(&marker),
+            "0.1.4",
+            Path::new(r"C:\Users\Ana\Desktop\river.exe")
+        ));
+        assert!(!is_declined(None, "0.1.4", exe));
+        assert!(
+            !is_declined(Some(""), "0.1.4", exe),
+            "an empty marker from an older build"
+        );
+    }
+
+    #[test]
+    fn the_install_flag_is_not_passed_on() {
+        assert_eq!(
+            forwarded_args(&args(&[
+                "--install",
+                "--node",
+                "10.0.0.2:7509",
+                "--cpu-render"
+            ])),
+            args(&["--node", "10.0.0.2:7509", "--cpu-render"])
+        );
+        assert!(forwarded_args(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_install_date_is_year_month_day() {
+        assert_eq!(install_date(0), "19700101");
+        assert_eq!(install_date(1_796_000_000), "20261130");
+        assert_eq!(install_date(1_709_164_800), "20240229", "a leap day");
+        assert_eq!(install_date(1_735_689_599), "20241231");
+    }
+
+    #[test]
+    fn an_updater_started_river_is_never_offered_the_install() {
+        // Rollback starts the previous build from River's data folder, and every restart of
+        // the updater goes through these two places: both must set the opt-out the offer
+        // honours (the offer is shown to a copy outside the install folder).
+        let host = include_str!("update/host.rs");
+        let restart = &host[host.find("fn restart_into").unwrap()..];
+        assert!(
+            restart.contains("NO_OFFER_ENV"),
+            "restart_into must set it on the child"
+        );
+        let update = include_str!("update/mod.rs");
+        let spawn = &update[update.find("self.installer.spawn(").unwrap()..];
+        let window: String = spawn.chars().take(400).collect();
+        assert!(
+            window.contains("NO_OFFER_ENV"),
+            "the updater's own spawn must set it"
+        );
+        let downloads = Path::new(r"C:\Users\Ana\AppData\Roaming\River\update\previous\river.exe");
+        let with_env = offer_wanted(&Situation {
+            exe: downloads,
+            local_app_data: Path::new(LOCAL),
+            args: &[],
+            declined: false,
+            opted_out: true,
+        });
+        assert!(!with_env);
     }
 }

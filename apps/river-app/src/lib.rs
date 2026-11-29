@@ -1688,16 +1688,13 @@ pub const SCENES: &[Scene] = &[
             self_install::Stage::Working,
         ))
     }),
-    ("self-install-running", |s| {
+    ("self-install-done", |s| {
         s.self_install = Some(self_install::SelfInstall::preview(
             self_install::Kind::Update {
                 installed: "0.1.3".into(),
             },
             "0.1.4",
-            self_install::Stage::Blocked(
-                "River is running. Quit it from its tray icon (right-click, Quit River), then press Update again."
-                    .into(),
-            ),
+            self_install::Stage::Done(self_install::STILL_RUNNING.into()),
         ))
     }),
     ("self-install-failed", |s| {
@@ -3599,12 +3596,18 @@ fn self_install_screen(
             None,
             vec![],
         ),
-        Stage::Blocked(words) => panel(
+        Stage::Done(words) => panel(
             t,
-            "River is running",
+            "River is installed",
             words,
             None,
-            vec![install_button("Try again"), run_button],
+            vec![
+                Button::new("Close")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press_tx(|_: &mut RiverApp, tx: &mut Tx| tx.quit())
+                    .build(k)
+                    .key("self-install-close"),
+            ],
         ),
         Stage::Failed(words) => panel(
             t,

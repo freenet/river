@@ -1,30 +1,36 @@
 //! The Windows half of [`super`]: the copy, the registry, the shortcut and the uninstall.
 
 use std::ffi::OsString;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use river_app::self_install::{Failure, SelfInstallHost};
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use river_app::self_install::{Installed, SelfInstallHost};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+    REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
 };
 
 use super::{
-    DECLINED_FILE, EXE_NAME, FINISH_FLAG, INSTALL_FLAG, NO_OFFER_ENV, Situation, UNINSTALL_FLAG,
-    UNINSTALL_SUBKEY, Value, YES_FLAG, install_dir, is_install_location, kind_for, offer_wanted,
-    parse_version_output, shortcut_path, uninstall_entry,
+    DECLINED_FILE, EXE_NAME, FINISH_FLAG, NO_OFFER_ENV, Situation, UNINSTALL_FLAG,
+    UNINSTALL_SUBKEY, Value, YES_FLAG, decline_marker, forwarded_args, install_date, install_dir,
+    is_declined, is_in_dir, kind_for, offer_wanted, parse_version_output, shortcut_path,
+    uninstall_entry,
 };
 use crate::release::Version;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_TIMEOUT_MS: u32 = 60_000;
 
 /// Where one install keeps its pieces. Tests point it at a temporary folder and a key of their
 /// own.
@@ -48,6 +54,26 @@ impl Layout {
     pub fn dir(&self) -> &Path {
         self.exe.parent().unwrap_or(&self.exe)
     }
+}
+
+/// `path` with links, junctions and short (8.3) names resolved, so two spellings of one place
+/// compare equal. A path that does not exist yet keeps its spelling, but its nearest existing
+/// parent is resolved.
+fn resolved(path: &Path) -> PathBuf {
+    if let Ok(p) = path.canonicalize() {
+        return p;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if parent != path => resolved(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether `exe` is a file in the install folder under `local_app_data`, however either is
+/// spelled: both are resolved first, so a junction or short name in the user's profile path
+/// (or in the install folder itself) does not make the installed copy look like it is elsewhere.
+pub fn is_installed_copy(exe: &Path, local_app_data: &Path) -> bool {
+    is_in_dir(&resolved(exe), &resolved(&install_dir(local_app_data)))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -75,6 +101,24 @@ fn retry_in_use<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
             }
             other => return other,
         }
+    }
+}
+
+/// The cause of a failed file operation, in words, naming what is usually behind it.
+fn explain(e: &std::io::Error) -> String {
+    match (e.raw_os_error(), e.kind()) {
+        (Some(32 | 33), _) => "the file is in use by another program.".to_owned(),
+        (Some(5), _) | (_, std::io::ErrorKind::PermissionDenied) => {
+            "access was denied. The folder may be read-only, or antivirus software may be \
+             blocking River."
+                .to_owned()
+        }
+        (_, std::io::ErrorKind::NotFound) => {
+            "a file went missing while it was being copied. Antivirus software may have \
+             removed it."
+                .to_owned()
+        }
+        _ => format!("{e}."),
     }
 }
 
@@ -144,9 +188,7 @@ fn write_values(subkey: &str, values: &[(&str, Value)]) -> Result<(), String> {
 }
 
 /// The text value `name` under `HKEY_CURRENT_USER\subkey`, if it is there and is text.
-#[cfg(test)]
 fn read_text(subkey: &str, name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegOpenKeyExW, RegQueryValueExW};
     let subkey = wide(subkey);
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: as in `open_or_create`.
@@ -190,7 +232,6 @@ fn read_text(subkey: &str, name: &str) -> Option<String> {
 /// Whether `HKEY_CURRENT_USER\subkey` exists.
 #[cfg(test)]
 fn key_exists(subkey: &str) -> bool {
-    use windows_sys::Win32::System::Registry::RegOpenKeyExW;
     let subkey = wide(subkey);
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: as in `open_or_create`.
@@ -266,45 +307,81 @@ fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
 
 // ---- install -------------------------------------------------------------------------------
 
-/// Put `src` in the install folder as `river.exe`: copied beside it first, then renamed over,
-/// so a failed copy never leaves half a program where the updater and the shortcut look.
+/// Take the Mark of the Web off the file at `path`: the person chose to install it, and an
+/// installed copy that kept the mark can raise a security prompt at every start. A file
+/// without the stream is fine.
+fn strip_mark_of_the_web(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let _ = std::fs::remove_file(PathBuf::from(stream));
+}
+
+/// A name beside `exe` for the program being moved out of the way. The updater sweeps these
+/// (`.river-old-*`) at its next start.
+fn aside_name(exe: &Path) -> PathBuf {
+    let dir = exe.parent().unwrap_or(exe);
+    (0..1000u32)
+        .map(|n| dir.join(format!(".river-old-{}-{n}.exe", std::process::id())))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!(".river-old-{}-x.exe", std::process::id())))
+}
+
+/// Put `src` in the install folder as `river.exe`. Copied beside it first, then renamed into
+/// place, so a failed copy never leaves half a program where the updater and the shortcut look.
+/// A program already there is renamed aside rather than overwritten: Windows allows that for
+/// a running exe, which is how the updater replaces one too, so installing over a River that
+/// is running works (it goes on running the old file until it is quit).
 fn copy_exe(layout: &Layout, src: &Path) -> Result<(), String> {
     let dir = layout.dir();
     std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
     let partial = dir.join(format!(".river-install-{}.exe", std::process::id()));
-    let copied = retry_in_use(|| std::fs::copy(src, &partial))
-        .map_err(|e| format!("couldn't copy River to {}: {}", dir.display(), explain(&e)));
-    let placed = copied.and_then(|_| {
-        retry_in_use(|| std::fs::rename(&partial, &layout.exe)).map_err(|e| {
-            format!(
-                "couldn't replace {}: {} Quit River if it is running.",
+    let result = (|| {
+        retry_in_use(|| std::fs::copy(src, &partial))
+            .map_err(|e| format!("couldn't copy River to {}: {}", dir.display(), explain(&e)))?;
+        strip_mark_of_the_web(&partial);
+        let aside = layout.exe.exists().then(|| aside_name(&layout.exe));
+        if let Some(aside) = &aside {
+            retry_in_use(|| std::fs::rename(&layout.exe, aside)).map_err(|e| {
+                format!("couldn't replace {}: {}", layout.exe.display(), explain(&e))
+            })?;
+        }
+        if let Err(e) = retry_in_use(|| std::fs::rename(&partial, &layout.exe)) {
+            if let Some(aside) = &aside {
+                let _ = std::fs::rename(aside, &layout.exe);
+            }
+            return Err(format!(
+                "couldn't put River in {}: {}",
                 layout.exe.display(),
                 explain(&e)
-            )
-        })
-    });
-    if placed.is_err() {
+            ));
+        }
+        // Gone now unless the old program is still running; then the updater's sweep gets it.
+        if let Some(aside) = &aside {
+            let _ = std::fs::remove_file(aside);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
-    placed
+    result
 }
 
-fn explain(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(5) => "access is denied.".to_owned(),
-        Some(32 | 33) => "the file is in use.".to_owned(),
-        _ => format!("{e}."),
-    }
+// The date Apps & features shows, not a time anything signs.
+#[allow(clippy::disallowed_methods)]
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The Apps & features entry and the Start menu shortcut for the program at `layout.exe`.
 /// Each failure is returned as words and does not stop the other.
 fn register(layout: &Layout, version: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Err(e) = write_values(
-        &layout.uninstall_key,
-        &uninstall_entry(&layout.exe, version),
-    ) {
+    let size = std::fs::metadata(&layout.exe).map_or(0, |m| m.len());
+    let entry = uninstall_entry(&layout.exe, version, size, &install_date(now_unix()));
+    if let Err(e) = write_values(&layout.uninstall_key, &entry) {
         problems.push(e);
     }
     if let Err(e) = create_shortcut(&layout.shortcut, &layout.exe) {
@@ -335,6 +412,33 @@ fn unregister(layout: &Layout) -> Vec<String> {
 pub fn install_into(layout: &Layout, src: &Path, version: &str) -> Result<Vec<String>, String> {
     copy_exe(layout, src)?;
     Ok(register(layout, version))
+}
+
+/// Keep Apps & features' version current: when the installed River starts at a version the
+/// entry does not show (a self-update replaced the file), write the new one. Does nothing when
+/// there is no entry (River was not installed here) or it is already right.
+fn refresh_display_version(layout: &Layout, version: &str) {
+    if read_text(&layout.uninstall_key, "DisplayVersion").is_some_and(|v| v != version) {
+        let _ = write_values(
+            &layout.uninstall_key,
+            &[("DisplayVersion", Value::Text(version.to_owned()))],
+        );
+    }
+}
+
+/// Called at start by a River that is staying: if this is the installed copy, make Apps &
+/// features show its version.
+pub fn refresh_registration() {
+    let (Ok(exe), Some(layout), Some(base)) = (
+        std::env::current_exe(),
+        Layout::for_user(),
+        directories::BaseDirs::new(),
+    ) else {
+        return;
+    };
+    if is_installed_copy(&exe, base.data_local_dir()) {
+        refresh_display_version(&layout, env!("CARGO_PKG_VERSION"));
+    }
 }
 
 fn start_detached(exe: &Path, args: &[OsString]) -> std::io::Result<()> {
@@ -376,6 +480,26 @@ fn installed_version(exe: &Path) -> Option<Version> {
     parse_version_output(&out)
 }
 
+/// Refuse a copy of River that is not signed: the installed copy holds its updates to the
+/// signer of the copy that is running (`update/windows.rs`), so an unsigned install would update
+/// from anyone who held the update key. Debug builds and tests are unsigned and skip this.
+fn require_signed(
+    signature: Result<Option<crate::update::authenticode::Signer>, String>,
+) -> Result<(), String> {
+    match signature {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(
+            "This copy of River is not signed by its developer, so it can't be \
+             installed. Download it again from github.com/freenet/river/releases."
+                .into(),
+        ),
+        Err(e) => Err(format!(
+            "River could not check that this copy is signed by its developer ({e}), so it \
+             can't be installed."
+        )),
+    }
+}
+
 /// What the install screen does for the running `river.exe`.
 struct Host {
     src: PathBuf,
@@ -385,20 +509,14 @@ struct Host {
 }
 
 impl SelfInstallHost for Host {
-    fn install(&self) -> Result<(), Failure> {
-        // The installed program cannot be replaced while it runs, and a River from anywhere
-        // else holds the same lock: either way, ask for it to be quit.
-        if let Some(dir) = &self.config_dir
-            && single_running(dir)
-        {
-            return Err(Failure::Running(
-                "River is running. Quit it from its tray icon (right-click it, then Quit River), \
-                 then press Try again."
-                    .into(),
-            ));
+    fn install(&self) -> Result<Installed, String> {
+        if !cfg!(debug_assertions) {
+            require_signed(crate::update::authenticode::signer_of(&self.src))?;
         }
-        let warnings =
-            install_into(&self.layout, &self.src, self.version).map_err(Failure::Other)?;
+        // Asked before the file is replaced: a River from anywhere holds the lock, and a new
+        // start would only show it.
+        let running = self.config_dir.as_deref().is_some_and(single_running);
+        let warnings = install_into(&self.layout, &self.src, self.version)?;
         for w in &warnings {
             river_app::diag!("river: install: {w}");
         }
@@ -406,25 +524,40 @@ impl SelfInstallHost for Host {
         if let Some(dir) = &self.config_dir {
             let _ = std::fs::remove_file(dir.join(DECLINED_FILE));
         }
-        start_detached(&self.layout.exe, &[]).map_err(|e| {
-            Failure::Other(format!(
-                "River was installed in {}, but starting it failed: {e}. Start it from the Start menu.",
+        if running {
+            return Ok(Installed::StillRunning);
+        }
+        // The arguments this launch had (a node address, a rendering choice) carry over.
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        start_detached(&self.layout.exe, &forwarded_args(&args)).map_err(|e| {
+            format!(
+                "River was installed in {}, but starting it failed: {e}. Start it from the \
+                 Start menu.",
                 self.layout.dir().display()
-            ))
-        })
+            )
+        })?;
+        Ok(Installed::Started)
     }
 
     fn run_here(&self) {
-        if let Some(dir) = &self.config_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(DECLINED_FILE), b"");
-        }
-        // The same command line, without the flag that asked for this screen.
-        let args: Vec<OsString> = std::env::args_os()
-            .skip(1)
-            .filter(|a| a != INSTALL_FLAG)
-            .collect();
-        if let Err(e) = start_detached(&self.src, &args) {
+        let marker = decline_marker(self.version, &self.src);
+        let remembered = self.config_dir.as_ref().is_some_and(|dir| {
+            std::fs::create_dir_all(dir).is_ok()
+                && std::fs::write(dir.join(DECLINED_FILE), marker).is_ok()
+        });
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let mut cmd = Command::new(&self.src);
+        cmd.args(forwarded_args(&args))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS);
+        // However the choice is remembered, the copy started here must not ask again: if the
+        // marker could not be written, the start itself carries the decision.
+        let _ = remembered;
+        cmd.env(NO_OFFER_ENV, "1");
+        crate::cpu_render::keep_sentinel_out(&mut cmd);
+        if let Err(e) = cmd.spawn() {
             crate::tell_user(&format!("River could not start: {e}"));
         }
     }
@@ -441,43 +574,49 @@ pub fn maybe_offer() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let exe = exe.canonicalize().unwrap_or(exe);
     let (Some(layout), Some(base)) = (Layout::for_user(), directories::BaseDirs::new()) else {
         return false;
     };
+    // The same spelling for the running exe and the install folder (see `is_installed_copy`):
+    // the folder's own resolved form goes in as the base of the comparison.
+    let exe = resolved(&exe);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let config_dir = crate::host::config_local_dir();
+    let version = env!("CARGO_PKG_VERSION");
+    let marker = config_dir
+        .as_ref()
+        .and_then(|d| std::fs::read_to_string(d.join(DECLINED_FILE)).ok());
+    let installed_folder = resolved(&install_dir(base.data_local_dir()));
     let situation = Situation {
         exe: &exe,
-        local_app_data: base.data_local_dir(),
+        // `install_dir` of this is the resolved folder.
+        local_app_data: installed_folder
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(base.data_local_dir()),
         args: &args,
-        declined: config_dir
-            .as_ref()
-            .is_some_and(|d| d.join(DECLINED_FILE).exists()),
+        declined: is_declined(marker.as_deref(), version, &exe),
         opted_out: std::env::var_os(NO_OFFER_ENV).is_some(),
     };
-    if !offer_wanted(&situation) {
+    if !offer_wanted(&situation) || is_in_dir(&exe, &installed_folder) {
         return false;
     }
     // The window may need the CPU renderer on this computer, as River's own does.
     let _ = crate::cpu_render::apply_at_startup(config_dir.as_deref());
-    let this = crate::release::parse_version(env!("CARGO_PKG_VERSION")).unwrap_or(Version(0, 0, 0));
+    let this = crate::release::parse_version(version).unwrap_or(Version(0, 0, 0));
+    let present = layout.exe.exists();
     let kind = kind_for(
-        layout.exe.exists(),
-        layout
-            .exe
-            .exists()
-            .then(|| installed_version(&layout.exe))
-            .flatten(),
+        present,
+        present.then(|| installed_version(&layout.exe)).flatten(),
         this,
     );
     let host = std::sync::Arc::new(Host {
         src: exe,
         layout,
         config_dir,
-        version: env!("CARGO_PKG_VERSION"),
+        version,
     });
-    let app = river_app::self_install_app(host, kind, env!("CARGO_PKG_VERSION"));
+    let app = river_app::self_install_app(host, kind, version);
     rune::run_windows_with(rune::RunOptions::default(), move |_| {
         [rune::WindowSpec::from_app("river-install", app)]
     });
@@ -496,9 +635,9 @@ fn say(text: &str) {
     message_box(text, MB_OK | MB_ICONINFORMATION);
 }
 
-/// Delete everything River put in `layout`'s folder: the program, and what the updater and
-/// the installer leave beside it. Retries for a while, because this is run as the River that
-/// was running there exits. The folder goes too if nothing else is in it.
+/// Delete the installed program, then what the updater and the installer leave beside it, then
+/// the folder if nothing else is in it. Retries for a while for a program that is only just
+/// exiting. An error means the program is still there.
 fn remove_installed_files(layout: &Layout) -> Result<(), String> {
     match retry_in_use(|| std::fs::remove_file(&layout.exe)) {
         Ok(()) => {}
@@ -527,28 +666,55 @@ fn remove_installed_files(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+/// Remove an install: the files first, then, only if they are gone, the shortcut, the
+/// Apps & features entry, the start-at-login value (when it starts this install) and the
+/// decline marker. If the files cannot be deleted, nothing else is touched, so the entry
+/// that removes River is still there to try again. User data is never touched.
+fn remove_install(layout: &Layout, config_dir: Option<&Path>) -> Result<(), String> {
+    remove_installed_files(layout)?;
+    for problem in unregister(layout) {
+        river_app::diag!("river: uninstall: {problem}");
+    }
+    crate::autostart::remove_login_item_naming(&layout.exe);
+    if let Some(dir) = config_dir {
+        let _ = std::fs::remove_file(dir.join(DECLINED_FILE));
+    }
+    Ok(())
+}
+
+fn removed_words(config_dir: Option<&Path>) -> String {
+    match config_dir {
+        Some(d) => format!(
+            "River was removed. Your rooms and settings are still in {}; delete that folder to \
+             remove them too.",
+            d.display()
+        ),
+        None => "River was removed.".to_owned(),
+    }
+}
+
 /// `river.exe --uninstall [--yes]` and its internal second step. `Some(exit code)` when this
 /// is one of them, `None` for any other start.
 ///
-/// A running exe cannot delete itself, and this one is the installed `river.exe`. So the first
-/// step removes the shortcut, the Apps & features entry and the start-at-login value, copies
-/// itself to `%TEMP%\river-uninstall-<pid>.exe` and starts that with `--uninstall-finish`, then
-/// exits. The copy waits for the installed file to be free, deletes it and the folder, and
-/// deletes itself by a short `cmd` that outlives it (`MoveFileEx` with delay-until-reboot needs
-/// administrator rights, which a per-user install does not have). User data (the rooms and
-/// settings in River's config folder) is always kept; the confirmation says where it is.
+/// A running exe cannot delete itself, and this one is the installed `river.exe`. So after
+/// the question (and before anything is removed) the first step starts a copy of itself from
+/// `%TEMP%` with `--uninstall-finish <folder> <pid>` and exits at once. The copy waits for this
+/// process to be gone, then removes the install (see [`remove_install`]: files first). The copy
+/// was opened with delete-on-close by this process before it started, so Windows deletes it when
+/// it exits: no `cmd`, and no administrator rights (`MoveFileEx` delay-until-reboot needs
+/// them). User data (the rooms and settings in River's config folder) is always kept.
 pub fn uninstall_command() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let first = args.first()?.to_string_lossy().into_owned();
     match first.as_str() {
         UNINSTALL_FLAG => Some(uninstall(args.iter().any(|a| a == YES_FLAG))),
-        FINISH_FLAG => Some(finish(args.get(1).map(PathBuf::from))),
+        FINISH_FLAG => Some(finish(&args[1..])),
         _ => None,
     }
 }
 
 fn uninstall(yes: bool) -> i32 {
-    let Some(layout) = Layout::for_user() else {
+    let (Some(layout), Some(base)) = (Layout::for_user(), directories::BaseDirs::new()) else {
         say("River can't find your user folders, so it can't remove itself.");
         return 1;
     };
@@ -563,7 +729,13 @@ fn uninstall(yes: bool) -> i32 {
     if !yes {
         let kept = config_dir
             .as_ref()
-            .map(|d| format!("\n\nYour rooms and settings stay in {}; delete that folder to remove them too.", d.display()))
+            .map(|d| {
+                format!(
+                    "\n\nYour rooms and settings stay in {}; delete that folder to remove them \
+                     too.",
+                    d.display()
+                )
+            })
             .unwrap_or_default();
         let answer = message_box(
             &format!("Remove River from this computer?{kept}"),
@@ -573,76 +745,122 @@ fn uninstall(yes: bool) -> i32 {
             return 0;
         }
     }
-    for problem in unregister(&layout) {
-        river_app::diag!("river: uninstall: {problem}");
-    }
-    crate::autostart::remove_login_item();
     let me = std::env::current_exe().unwrap_or_default();
-    if !is_install_location(
-        &me,
-        directories::BaseDirs::new()
-            .as_ref()
-            .map_or(Path::new(""), |b| b.data_local_dir()),
-    ) {
+    if !is_installed_copy(&me, base.data_local_dir()) {
         // Run from somewhere else (a downloaded copy): the installed file is not this one.
-        return match remove_installed_files(&layout) {
+        return match remove_install(&layout, config_dir.as_deref()) {
             Ok(()) => {
                 if !yes {
-                    say("River was removed.");
+                    say(&removed_words(config_dir.as_deref()));
                 }
                 0
             }
             Err(e) => {
-                say(&e);
+                say(&format!(
+                    "{e} River was not removed; it is still listed in Apps & features."
+                ));
                 1
             }
         };
     }
-    let helper = std::env::temp_dir().join(format!("river-uninstall-{}.exe", std::process::id()));
-    let started = std::fs::copy(&me, &helper)
-        .and_then(|_| start_detached(&helper, &[FINISH_FLAG.into(), layout.dir().into()]));
-    match started {
-        Ok(()) => {
-            if !yes {
-                say("River is being removed.");
-            }
-            0
-        }
+    match start_finisher(&me, layout.dir(), yes) {
+        Ok(()) => 0,
         Err(e) => {
             say(&format!(
-                "River's entries were removed, but its program could not be deleted: {e}. \
-                 You can delete {} yourself.",
-                layout.dir().display()
+                "River could not start its uninstaller ({e}). Nothing was removed."
             ));
             1
         }
     }
 }
 
-/// The copy of `river.exe` in `%TEMP%`: delete the installed program and the folder, then
-/// itself. `dir` must be the install folder; anything else is refused, so this flag cannot be
-/// used to delete another folder's `river.exe`.
-fn finish(dir: Option<PathBuf>) -> i32 {
-    let Some(layout) = Layout::for_user() else {
+/// Start a copy of `me` in `%TEMP%` that finishes the uninstall once this process has exited.
+fn start_finisher(me: &Path, dir: &Path, quiet: bool) -> std::io::Result<()> {
+    let helper = std::env::temp_dir().join(format!("river-uninstall-{}.exe", std::process::id()));
+    std::fs::copy(me, &helper)?;
+    // Reopened with only DELETE access, shared for read and delete, and delete-on-close: the
+    // new process can still map the file, and it is deleted when the last handle (the
+    // helper's own, after this one is dropped) closes.
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ_DELETE: u32 = 0x1 | 0x4;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let keep_until_started = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ_DELETE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&helper);
+    let mut args: Vec<OsString> = vec![
+        FINISH_FLAG.into(),
+        dir.into(),
+        std::process::id().to_string().into(),
+    ];
+    if quiet {
+        args.push(YES_FLAG.into());
+    }
+    let started = start_detached(&helper, &args);
+    if started.is_err() || keep_until_started.is_err() {
+        // Not started, or the copy could not be marked: do not leave it behind if it never ran.
+        if started.is_err() {
+            drop(keep_until_started);
+            let _ = std::fs::remove_file(&helper);
+        }
+    }
+    started
+}
+
+/// Wait for process `pid` to exit, up to a minute. A process that is already gone (or one that
+/// cannot be opened) is not waited for.
+fn wait_for_exit(pid: u32) {
+    // SAFETY: plain calls; the handle is closed once, only if it was opened.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, WAIT_TIMEOUT_MS);
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// The copy in `%TEMP%`: `--uninstall-finish <install folder> <pid of the uninstall> [--yes]`.
+/// `dir` must be the install folder; anything else is refused, so this flag cannot be used
+/// to delete another folder's `river.exe`.
+fn finish(args: &[OsString]) -> i32 {
+    let (Some(layout), Some(dir), Some(pid)) = (
+        Layout::for_user(),
+        args.first().map(PathBuf::from),
+        args.get(1)
+            .and_then(|a| a.to_string_lossy().parse::<u32>().ok()),
+    ) else {
         return 1;
     };
-    if dir.as_deref().map(super::folded) != Some(super::folded(layout.dir())) {
+    let quiet = args.iter().any(|a| a == YES_FLAG);
+    if super::folded(&dir) != super::folded(layout.dir()) {
         return 1;
     }
-    let code = i32::from(remove_installed_files(&layout).is_err());
-    if let Ok(me) = std::env::current_exe() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.raw_arg(format!(
-            "/C ping -n 3 127.0.0.1 >nul & del /f /q \"{}\"",
-            me.display()
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        let _ = cmd.spawn();
+    wait_for_exit(pid);
+    let config_dir = crate::host::config_local_dir();
+    if config_dir.as_deref().is_some_and(single_running) {
+        say(
+            "River is running. Quit it from its tray icon (right-click it, then Quit River), \
+             then remove it again.",
+        );
+        return 1;
     }
-    code
+    match remove_install(&layout, config_dir.as_deref()) {
+        Ok(()) => {
+            if !quiet {
+                say(&removed_words(config_dir.as_deref()));
+            }
+            0
+        }
+        Err(e) => {
+            say(&format!(
+                "{e} River was not removed, and it is still listed in Apps & features. Quit \
+                 anything using it and remove it from there again."
+            ));
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -688,6 +906,7 @@ mod tests {
             read_text(&l.uninstall_key, "UninstallString").unwrap(),
             format!("\"{}\" --uninstall", l.exe.display())
         );
+        assert!(read_text(&l.uninstall_key, "InstallDate").is_some_and(|d| d.len() == 8));
         assert!(
             l.shortcut.metadata().unwrap().len() > 0,
             "the shortcut was written"
@@ -712,15 +931,37 @@ mod tests {
             Some("0.1.5")
         );
 
-        // Removing takes out the entry, the shortcut and the files, and is fine to repeat.
-        assert!(unregister(&l).is_empty());
-        remove_installed_files(&l).unwrap();
+        // Removing takes out the files, then the entry and the shortcut, and is fine to repeat.
+        remove_install(&l, None).unwrap();
         assert!(!key_exists(&l.uninstall_key));
         assert!(!l.shortcut.exists());
         assert!(!l.exe.exists());
         assert!(!l.dir().exists(), "the empty folder goes too");
-        assert!(unregister(&l).is_empty());
-        remove_installed_files(&l).unwrap();
+        remove_install(&l, None).unwrap();
+        cleanup_key(&l);
+    }
+
+    #[test]
+    fn installing_over_a_running_program_moves_it_aside_instead_of_refusing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = layout(tmp.path(), "over-running");
+        std::fs::create_dir_all(l.dir()).unwrap();
+        let src = tmp.path().join("new.exe");
+        std::fs::write(&src, b"new").unwrap();
+        // A real running program in the install folder: ping.exe, which ends on its own.
+        let ping = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        std::fs::copy(&ping, &l.exe).unwrap();
+        let mut running = Command::new(&l.exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let result = copy_exe(&l, &src);
+        let _ = running.kill();
+        let _ = running.wait();
+        result.unwrap();
+        assert_eq!(std::fs::read(&l.exe).unwrap(), b"new");
         cleanup_key(&l);
     }
 
@@ -738,6 +979,49 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_loses_the_mark_of_the_web() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = layout(tmp.path(), "motw");
+        let src = tmp.path().join("downloaded.exe");
+        std::fs::write(&src, b"x").unwrap();
+        let mut stream = src.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        copy_exe(&l, &src).unwrap();
+        let mut installed = l.exe.as_os_str().to_owned();
+        installed.push(":Zone.Identifier");
+        assert!(
+            std::fs::read(&installed).is_err(),
+            "the installed copy has no Zone.Identifier stream"
+        );
+        remove_install(&l, None).unwrap();
+        cleanup_key(&l);
+    }
+
+    #[test]
+    fn removing_files_that_cannot_be_deleted_keeps_the_entry_that_removes_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = layout(tmp.path(), "undeletable");
+        let src = tmp.path().join("river-download.exe");
+        std::fs::write(&src, b"x").unwrap();
+        install_into(&l, &src, "0.1.4").unwrap();
+        // Held without delete sharing, as a program that is still running is.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&l.exe)
+            .unwrap();
+        let err = remove_install(&l, None).unwrap_err();
+        assert!(err.contains("couldn't delete"), "{err}");
+        assert!(key_exists(&l.uninstall_key), "the entry is kept");
+        assert!(l.shortcut.exists(), "so is the shortcut");
+        drop(held);
+        remove_install(&l, None).unwrap();
+        assert!(!key_exists(&l.uninstall_key));
+        cleanup_key(&l);
+    }
+
+    #[test]
     fn removing_leaves_a_folder_that_holds_something_else() {
         let tmp = tempfile::tempdir().unwrap();
         let l = layout(tmp.path(), "keeps-others");
@@ -745,9 +1029,114 @@ mod tests {
         std::fs::write(&l.exe, b"x").unwrap();
         std::fs::write(l.dir().join(".river-old-1-0.exe"), b"x").unwrap();
         std::fs::write(l.dir().join("notes.txt"), b"mine").unwrap();
-        remove_installed_files(&l).unwrap();
+        remove_install(&l, None).unwrap();
         assert!(!l.exe.exists());
         assert!(!l.dir().join(".river-old-1-0.exe").exists());
         assert!(l.dir().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn uninstalling_clears_the_decline_marker_so_a_new_download_is_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = layout(tmp.path(), "marker");
+        let config = tmp.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(DECLINED_FILE), "0.1.4\nx\n").unwrap();
+        remove_install(&l, Some(&config)).unwrap();
+        assert!(!config.join(DECLINED_FILE).exists());
+        cleanup_key(&l);
+    }
+
+    #[test]
+    fn apps_and_features_follows_the_version_that_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = layout(tmp.path(), "refresh");
+        // No entry: nothing is created.
+        refresh_display_version(&l, "0.1.9");
+        assert!(!key_exists(&l.uninstall_key));
+        let src = tmp.path().join("river-download.exe");
+        std::fs::write(&src, b"x").unwrap();
+        install_into(&l, &src, "0.1.4").unwrap();
+        refresh_display_version(&l, "0.1.9");
+        assert_eq!(
+            read_text(&l.uninstall_key, "DisplayVersion").as_deref(),
+            Some("0.1.9")
+        );
+        assert_eq!(
+            read_text(&l.uninstall_key, "DisplayName").as_deref(),
+            Some("River")
+        );
+        remove_install(&l, None).unwrap();
+        cleanup_key(&l);
+    }
+
+    #[test]
+    fn an_unsigned_copy_is_refused() {
+        assert!(require_signed(Ok(None)).unwrap_err().contains("not signed"));
+        assert!(require_signed(Err("x".into())).is_err());
+        let signer = crate::update::authenticode::Signer {
+            organization: "Freenet Project Inc".into(),
+            common_name: "Freenet Project Inc".into(),
+        };
+        assert!(require_signed(Ok(Some(signer))).is_ok());
+    }
+
+    #[test]
+    fn the_install_folder_is_found_through_a_junction_and_a_short_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-local");
+        let exe = install_dir(&real).join(EXE_NAME);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        // The profile path reached through a junction (what a redirected profile looks like).
+        let link = tmp.path().join("linked-local");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // The running exe is seen by its real path; the expected folder by the junction.
+        assert!(is_installed_copy(&exe, &link));
+        // And the other way round.
+        assert!(is_installed_copy(&install_dir(&link).join(EXE_NAME), &real));
+        // A different folder is still not it.
+        assert!(!is_installed_copy(&tmp.path().join("river.exe"), &real));
+        // Differently-cased spelling of the same folder.
+        let upper = PathBuf::from(exe.to_string_lossy().to_uppercase());
+        assert!(is_installed_copy(&upper, &real));
+    }
+
+    #[test]
+    fn the_uninstall_helper_is_deleted_when_it_exits_and_runs_meanwhile() {
+        // The helper's own copy is opened delete-on-close by the process that starts it: here
+        // the running test exe stands in for river.exe, and `--version` ends at once.
+        let me = std::env::current_exe().unwrap();
+        let helper =
+            std::env::temp_dir().join(format!("river-helper-test-{}.exe", std::process::id()));
+        std::fs::copy(&me, &helper).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .share_mode(0x1 | 0x4)
+            .custom_flags(0x0400_0000)
+            .open(&helper)
+            .unwrap();
+        let mut child = Command::new(&helper)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a delete-on-close exe can be started");
+        drop(guard);
+        child.wait().unwrap();
+        for _ in 0..50 {
+            if !helper.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the helper was not deleted when it exited");
     }
 }
