@@ -142,6 +142,8 @@ impl DesktopUpdate {
     /// new one has confirmed it started (the lock is released first).
     fn restart_with(&self, args: &[OsString]) -> Result<(), String> {
         self.restart_and_release(args)?;
+        // On a worker thread: the UI thread takes the tray icon off the bar first.
+        crate::tray::remove_before_exit();
         std::process::exit(0);
     }
 
@@ -223,7 +225,11 @@ fn restart_into(path: &std::path::Path) {
                 .map_err(|e| e.to_string())
         });
         match started {
-            Ok(_) => std::process::exit(0),
+            Ok(_) => {
+                // No tray yet at start; this is a no-op there, and keeps every exit alike.
+                crate::tray::remove_before_exit();
+                std::process::exit(0)
+            }
             Err(err) => river_app::diag!(
                 "River: couldn't start the previous version {}: {err}",
                 path.display()

@@ -857,6 +857,7 @@ mod native {
             .build();
         match built {
             Ok(tray) => {
+                *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
                 TRAY.with(|t| *t.borrow_mut() = (Some(tray), rgba));
                 background::set_tray_up(true);
                 true
@@ -866,6 +867,27 @@ mod native {
                 false
             }
         }
+    }
+
+    /// The app, kept so a thread that is about to end the process can have the UI thread remove
+    /// the icon ([`remove_before_exit`]).
+    static APP: std::sync::Mutex<Option<AppHandle<RiverApp>>> = std::sync::Mutex::new(None);
+
+    /// For a thread other than the UI thread that is about to end the process with
+    /// `std::process::exit` (which runs no destructors, so the icon would stay as a ghost until
+    /// the pointer crosses it): have the UI thread take the icon off the bar, and wait for it,
+    /// but no longer than [`REMOVE_WAIT`] so a stuck UI thread cannot hold the exit. Does
+    /// nothing before the icon exists. Never call it on the UI thread: it would wait out the
+    /// timeout.
+    pub fn remove_before_exit() {
+        let app = APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(app) = app else { return };
+        let (done, wait) = std::sync::mpsc::channel();
+        app.update(move |_, _| {
+            stop();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(REMOVE_WAIT);
     }
 
     /// Take the icon off the bar, on the thread that made it (a Windows icon would otherwise
@@ -879,7 +901,15 @@ mod native {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use linux::{refresh, start};
 #[cfg(any(windows, target_os = "macos"))]
-pub use native::{refresh, start, stop};
+pub use native::{refresh, remove_before_exit, start, stop};
+
+/// The longest [`remove_before_exit`] waits for the UI thread.
+#[cfg(any(windows, target_os = "macos"))]
+const REMOVE_WAIT: Duration = Duration::from_secs(2);
+
+/// Linux's tray is not an icon this process must remove before it ends.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn remove_before_exit() {}
 
 #[cfg(test)]
 mod tests {
@@ -907,6 +937,29 @@ mod tests {
         let tray = include_str!("tray.rs");
         let stop = &tray[tray.find("pub fn stop()").unwrap()..];
         assert!(stop.contains("t.borrow_mut().0 = None"));
+    }
+
+    /// Every `process::exit(0)` of the update path (a restart on a worker thread, and the rollback
+    /// at start) goes through `remove_before_exit` first, so no ghost icon is left. This pins
+    /// the call order only; real removal is verified on Windows only.
+    #[test]
+    fn each_update_exit_removes_the_tray_first() {
+        let host = include_str!("update/host.rs");
+        let mut sites = 0;
+        for (at, _) in host.match_indices("std::process::exit(0)") {
+            let before = &host[..at];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            if before[line_start..].trim_start().starts_with("//") {
+                continue;
+            }
+            sites += 1;
+            let tail = &before[before.len().saturating_sub(700)..];
+            assert!(
+                tail.contains("tray::remove_before_exit()"),
+                "an exit at byte {at} does not remove the tray first"
+            );
+        }
+        assert_eq!(sites, 2);
     }
 
     #[test]
