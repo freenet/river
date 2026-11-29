@@ -42,19 +42,25 @@ pub fn spawn_after(delay: std::time::Duration) {
         .name("river-system-info".into())
         .spawn(move || {
             std::thread::sleep(delay);
-            river_app::system_info::set(from_child().unwrap_or_else(|why| {
+            let mut lines = run_child(FLAG, CHILD_TIMEOUT).unwrap_or_else(|why| {
                 vec![format!("System details: collecting them failed ({why})")]
-            }));
+            });
+            if let Some(d) = crate::cpu_render::decision() {
+                lines.insert(0, d.diagnostics_line());
+            }
+            river_app::system_info::set(lines);
         });
 }
 
-fn from_child() -> Result<Vec<String>, String> {
+/// Run `river <flag>` as a child and return the lines it printed. Killed after `timeout`.
+pub fn run_child(flag: &str, timeout: std::time::Duration) -> Result<Vec<String>, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().map_err(|e| format!("no path to River: {e}"))?;
     let mut cmd = Command::new(exe);
     // All three handles explicit: a GUI River may have no valid ones to inherit.
-    cmd.arg(FLAG)
+    crate::cpu_render::keep_sentinel_out(&mut cmd);
+    cmd.arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -69,13 +75,13 @@ fn from_child() -> Result<Vec<String>, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < CHILD_TIMEOUT => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("no answer in 30 s".into());
+                return Err(format!("no answer in {} s", timeout.as_secs()));
             }
             Err(e) => return Err(format!("lost the child: {e}")),
         }
@@ -141,8 +147,8 @@ fn descriptor(allow_noncompliant: bool) -> wgpu::InstanceDescriptor {
     desc
 }
 
-/// One line per adapter wgpu can see on the backends Rune uses.
-fn adapters() -> Vec<String> {
+/// Every adapter wgpu can see on the backends Rune uses.
+pub fn enumerate() -> Vec<wgpu::AdapterInfo> {
     let mut found =
         pollster::block_on(wgpu::Instance::new(descriptor(false)).enumerate_adapters(BACKENDS));
     // Rune retries with non-conformant Vulkan drivers allowed when none are found (Mesa
@@ -151,12 +157,14 @@ fn adapters() -> Vec<String> {
         found =
             pollster::block_on(wgpu::Instance::new(descriptor(true)).enumerate_adapters(BACKENDS));
     }
-    found
+    found.iter().map(|a| a.get_info()).collect()
+}
+
+/// One line per adapter wgpu can see on the backends Rune uses.
+fn adapters() -> Vec<String> {
+    enumerate()
         .iter()
-        .map(|a| {
-            let i = a.get_info();
-            describe(&i.name, i.backend, i.device_type, &i.driver, &i.driver_info)
-        })
+        .map(|i| describe(&i.name, i.backend, i.device_type, &i.driver, &i.driver_info))
         .collect()
 }
 
@@ -193,7 +201,7 @@ fn describe(
 
 /// The OS name, release and build, as the OS reports it.
 #[cfg(windows)]
-fn os_build() -> Option<String> {
+pub fn os_build() -> Option<String> {
     let build = reg::string("CurrentBuild").unwrap_or_else(|| "?".into());
     let product = windows_name(&reg::string("ProductName")?, &build);
     let build = match reg::dword("UBR") {
@@ -219,7 +227,7 @@ fn windows_name(product: &str, build: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn os_build() -> Option<String> {
+pub fn os_build() -> Option<String> {
     let run = |arg: &str| {
         std::process::Command::new("/usr/bin/sw_vers")
             .arg(arg)
@@ -238,7 +246,7 @@ fn os_build() -> Option<String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn os_build() -> Option<String> {
+pub fn os_build() -> Option<String> {
     let text = std::fs::read_to_string("/etc/os-release").ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("PRETTY_NAME="))

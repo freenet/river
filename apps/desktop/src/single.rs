@@ -36,9 +36,11 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(3);
 /// How many connections are handled at once. The rest are dropped.
 const MAX_CONNECTIONS: usize = 8;
 /// How many times a second launch tries, and how long it waits between tries. The holder has
-/// the lock a moment before it has written its port, and may be on its way out.
-const TRIES: u32 = 20;
-const TRY_WAIT: Duration = Duration::from_millis(100);
+/// the lock a moment before it has written its port, and may be on its way out; a holder that
+/// is starting runs the graphics probe (`cpu_render`) after taking the lock and before it
+/// answers, so the wait must outlast that (see the test of `TRIES` and `TRY_WAIT`).
+pub const TRIES: u32 = 90;
+pub const TRY_WAIT: Duration = Duration::from_millis(100);
 /// How long a River that handed its lock over waits to take it back.
 const REACQUIRE_TRIES: u32 = 20;
 const REACQUIRE_WAIT: Duration = Duration::from_millis(250);
@@ -347,6 +349,18 @@ fn ask_once(dir: &Path, activation: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// A second launch that arrives while the first is still probing the graphics must not give
+    /// up first and report that River "did not answer".
+    #[test]
+    fn a_second_launch_waits_longer_than_the_graphics_probe() {
+        let wait = TRY_WAIT * TRIES;
+        let probe = crate::cpu_render::PROBE_TIMEOUT;
+        assert!(
+            wait > probe + Duration::from_secs(3),
+            "{wait:?} vs {probe:?}"
+        );
+    }
 
     /// How often, and how far apart, a test takes a lock that was just let go of. Other tests in
     /// this binary start processes, and a child holds a copy of every open descriptor, the
