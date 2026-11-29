@@ -468,6 +468,7 @@ impl Installer for WindowsInstaller {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        crate::cpu_render::keep_sentinel_out(&mut cmd);
         cmd.spawn()
     }
 }

@@ -51,7 +51,7 @@ pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A name no adapter has: Rune's picker then fails and the window stays on the CPU renderer.
-const NO_ADAPTER: &str = "river-draw-on-the-cpu (no adapter has this name)";
+const NO_ADAPTER: &str = "river-cpu-render (no GPU adapter has this name)";
 
 /// One adapter, as the probe reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +273,9 @@ fn run_probe() -> Result<Vec<Adapter>, String> {
 pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
     let flag = std::env::args_os().any(|a| a == FLAG);
     let prefs = dir.map(Prefs::load).unwrap_or_default();
+    // A River that restarted into this one (an update) passed on the name this module set: it
+    // is not the person's choice, so forget it and decide afresh.
+    strip_sentinel();
     let user_adapter = std::env::var_os("WGPU_ADAPTER_NAME").is_some();
     let os = crate::system_info::os_build().unwrap_or_default();
     let detect = cfg!(windows);
@@ -320,6 +323,27 @@ pub fn apply_at_startup(dir: Option<&Path>) -> Option<String> {
         use_cpu_renderer();
     }
     Some(note)
+}
+
+/// Whether `WGPU_ADAPTER_NAME` holds the name this module sets (see [`NO_ADAPTER`]).
+fn sentinel_set() -> bool {
+    std::env::var_os("WGPU_ADAPTER_NAME").is_some_and(|v| v == NO_ADAPTER)
+}
+
+/// Remove the name this module set from this process's environment, if it is there.
+fn strip_sentinel() {
+    if sentinel_set() {
+        // SAFETY: called from `main` before this process starts Rune or any thread of its own.
+        unsafe { std::env::remove_var("WGPU_ADAPTER_NAME") };
+    }
+}
+
+/// A replacement River (self-update, restart) must not inherit the name this module set, or
+/// turning the setting off would not bring the GPU back.
+pub fn keep_sentinel_out(cmd: &mut std::process::Command) {
+    if sentinel_set() {
+        cmd.env_remove("WGPU_ADAPTER_NAME");
+    }
 }
 
 /// Name an adapter that does not exist (see the module comment).
@@ -515,6 +539,40 @@ mod tests {
             None,
             "died before end"
         );
+    }
+
+    /// With the sentinel stripped, the plan is the same as with the variable unset: the setting
+    /// off and an old probe means a new probe, not "the person chose an adapter".
+    #[test]
+    fn the_sentinel_is_not_a_users_adapter_choice() {
+        // SAFETY: the only test that touches this variable.
+        unsafe { std::env::set_var("WGPU_ADAPTER_NAME", NO_ADAPTER) };
+        assert!(sentinel_set());
+        strip_sentinel();
+        assert!(std::env::var_os("WGPU_ADAPTER_NAME").is_none());
+        let user = std::env::var_os("WGPU_ADAPTER_NAME").is_some();
+        let old = Prefs {
+            manual: false,
+            probe: Some(Probe {
+                draw: Draw::Cpu,
+                os: "o".into(),
+                at: 0,
+                adapters: vec![],
+            }),
+        };
+        assert_eq!(
+            plan(false, &old, user, true, "o", MAX_AGE_SECS + 1),
+            plan(false, &old, false, true, "o", MAX_AGE_SECS + 1)
+        );
+        assert_eq!(
+            plan(false, &old, user, true, "o", MAX_AGE_SECS + 1),
+            Plan::Probe
+        );
+        // A name the person set is kept.
+        unsafe { std::env::set_var("WGPU_ADAPTER_NAME", "GeForce") };
+        strip_sentinel();
+        assert_eq!(std::env::var("WGPU_ADAPTER_NAME").as_deref(), Ok("GeForce"));
+        unsafe { std::env::remove_var("WGPU_ADAPTER_NAME") };
     }
 
     /// The name must not match any adapter: Rune matches it as a case-insensitive part of the
