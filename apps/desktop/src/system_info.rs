@@ -58,8 +58,14 @@ const BACKENDS: wgpu::Backends = wgpu::Backends::all();
 
 /// One line per adapter wgpu can see on the backends Rune uses.
 fn adapters() -> Vec<String> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    // The same descriptor Rune builds (rune `render/device.rs::instance_descriptor`), so the
+    // probe loads nothing Rune does not: notably FXC rather than a `dxcompiler.dll` found on
+    // PATH, whose incompatible copies crash the first compile.
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = BACKENDS;
+    desc.flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     let instance = wgpu::Instance::new(desc);
     let found = pollster::block_on(instance.enumerate_adapters(BACKENDS));
     found
