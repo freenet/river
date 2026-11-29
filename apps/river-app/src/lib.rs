@@ -18,6 +18,7 @@ mod notify_actions;
 pub mod rooms;
 pub mod setup;
 pub mod signed_time;
+pub mod system_info;
 #[cfg(test)]
 mod tray_menu_tests;
 pub mod update;
