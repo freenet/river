@@ -4864,3 +4864,115 @@ fn the_outbox_clock_that_stamps_a_send_and_a_retry_is_rounded() {
     let ob = awkward_clock();
     assert_whole_ms(ob.now());
 }
+
+// Open admission --------------------------------------------------------------------------------
+
+/// A public room that admits by proof of work (no work needed to hold an entry here), with `me`
+/// held as a provisional member (`held` entry) and not in `members`.
+fn open_state(f: &Fixture, held: bool) -> ChatRoomStateV1 {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, PowPolicy, ProvisionalMember,
+        PublicRoomPolicy,
+    };
+    let mut state = with_config(f, public_state(f), |c| {
+        c.public_admission = Some(PublicRoomPolicy {
+            listed: false,
+            max_provisional: 4,
+            max_provisional_messages: 8,
+            max_provisional_bans: 0,
+            pow: Some(PowPolicy {
+                difficulty_bits: 0,
+                epoch: 1,
+            }),
+        });
+    });
+    state.members.members.clear();
+    state.recent_messages.messages.truncate(1);
+    if held {
+        state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &f.owner.verifying_key(),
+                ProvisionalMember {
+                    member_vk: f.me.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                &f.me,
+            ));
+    }
+    state
+}
+
+fn open_room(f: &Fixture, held: bool) -> LiveRoom {
+    let mut stored = f.stored(open_state(f, held));
+    stored.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: f.me_id(),
+            version: 0,
+            preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
+            deputies: Vec::new(),
+        },
+        &f.me,
+    ));
+    LiveRoom::new(stored)
+}
+
+#[test]
+fn a_provisional_member_can_send_and_the_room_takes_the_message() {
+    let f = Fixture::new();
+    let room = open_room(&f, true);
+    assert_eq!(participation(&room), Ok(()));
+    let view = outbox().view(&room, &minutes);
+    assert!(view.send_block.is_none());
+    assert!(!view.not_member);
+    let m = sent(&mut outbox(), &room, say("hello from a newcomer"));
+    assert_eq!(m[0].message.author, f.me_id());
+}
+
+#[test]
+fn a_provisional_member_who_already_holds_two_messages_can_still_send() {
+    // The room keeps the author's newest two (the oldest goes), so a third is taken, as in the
+    // web UI, which does not refuse it either.
+    let f = Fixture::new();
+    let mut state = open_state(&f, true);
+    for (i, t) in [(0u64, "one"), (1, "two")] {
+        state.recent_messages.messages.push(f.message(
+            &f.me,
+            BASE - 40 + i,
+            RoomMessageBody::public(t.into()),
+        ));
+    }
+    let room = LiveRoom::new(f.stored(state));
+    assert_eq!(participation(&room), Ok(()));
+    let m = sent(&mut outbox(), &room, say("three"));
+    assert_eq!(m.len(), 1);
+}
+
+#[test]
+fn a_pruned_open_member_is_told_so_and_a_plain_non_member_is_not() {
+    let f = Fixture::new();
+    let pruned = open_room(&f, false);
+    assert_eq!(participation(&pruned), Err(Blocked::Pruned));
+    let why = Blocked::Pruned.reason();
+    assert!(why.contains("pushed yours out"), "{why}");
+    assert!(!why.contains("not a member"), "{why}");
+    let view = outbox().view(&pruned, &minutes);
+    assert_eq!(view.send_block.as_deref(), Some(why));
+    assert!(view.not_member);
+
+    // Never admitted (no stored record): the plain refusal, as before.
+    let stranger = f.stored(open_state(&f, false));
+    assert_eq!(
+        participation(&LiveRoom::new(stranger)),
+        Err(Blocked::NotMember)
+    );
+    // An invite-only room: the same.
+    let mut closed = f.stored(public_state(&f));
+    closed.room_state.members.members.clear();
+    closed.self_member_info = pruned.stored.self_member_info.clone();
+    assert_eq!(
+        participation(&LiveRoom::new(closed)),
+        Err(Blocked::NotMember)
+    );
+}

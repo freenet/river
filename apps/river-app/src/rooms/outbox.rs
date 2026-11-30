@@ -670,6 +670,9 @@ pub enum Blocked {
     NoKey,
     Banned,
     NotMember,
+    /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`): the web UI
+    /// re-admits them with a short proof of work, which this app cannot do.
+    Pruned,
     NoSecret,
 }
 
@@ -683,6 +686,12 @@ impl Blocked {
             Blocked::Banned => "You have been banned from sending messages in this room.",
             Blocked::NotMember => {
                 "You're not a member of this room. To join, ask a member for an invitation."
+            }
+            Blocked::Pruned => {
+                "The room keeps a limited number of newcomers and their recent messages, and \
+                 newer activity pushed yours out. Rejoining needs a short proof of work, which \
+                 this app can't do yet: use River in your browser, or ask a member for an \
+                 invitation."
             }
             Blocked::NoSecret => {
                 "This private room's key hasn't reached this computer yet, so you can't send \
@@ -706,13 +715,40 @@ pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
         || state.members.members.iter().any(|m| m.member.member_vk == vk)
         // Pruned for inactivity, and able to re-add themselves.
         || room.stored.self_authorized_member.is_some();
-    if !member {
-        return Err(Blocked::NotMember);
+    // An open-admission newcomer the room holds as a provisional member can post, as the web UI's
+    // `is_self_provisional`. The room keeps their newest two messages, so a third is not refused.
+    let provisional = state
+        .provisional
+        .entries
+        .iter()
+        .any(|e| e.provisional.member_vk == vk);
+    if !member && !provisional {
+        return Err(if pruned_open_member(room, &vk) {
+            Blocked::Pruned
+        } else {
+            Blocked::NotMember
+        });
     }
     if room.is_private() && room.current_secret().is_none() {
         return Err(Blocked::NoSecret);
     }
     Ok(())
+}
+
+/// The web UI's `RoomData::is_pruned_open_member`: a member of a public room that admits by proof
+/// of work, with a record of their own, whom the room no longer holds. The caller has already
+/// found them neither the owner, listed, nor provisional.
+fn pruned_open_member(room: &LiveRoom, vk: &VerifyingKey) -> bool {
+    let config = &room.stored.room_state.configuration.configuration;
+    *vk != room.stored.owner_vk
+        && room.stored.self_authorized_member.is_none()
+        && room.stored.self_member_info.is_some()
+        // `admission::admits_by_pow`, which this build of river-core does not compile in.
+        && config.privacy_mode == river_core::room_state::privacy::PrivacyMode::Public
+        && config
+            .public_admission
+            .as_ref()
+            .is_some_and(|p| p.pow.is_some())
 }
 
 /// The web UI's `is_self_enforced_banned`: the room's enforced bans, with this member and
@@ -3911,7 +3947,7 @@ impl Outbox {
         view.send_block = participation(room).err().map(|b| b.reason().to_owned());
         view.not_member = matches!(
             participation(room),
-            Err(Blocked::Banned | Blocked::NotMember)
+            Err(Blocked::Banned | Blocked::NotMember | Blocked::Pruned)
         );
         view.nickname_block = rejoin(room).0.is_some().then(|| PRUNED.to_owned());
         // A change to your deputies is a change to your record: the room must take it, and it
