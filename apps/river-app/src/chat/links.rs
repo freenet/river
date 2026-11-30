@@ -988,29 +988,36 @@ fn label_seen_text(inner: &str) -> String {
     // punctuation, ...), and reading one more marker only adds claims.
     // Anywhere else such a character stays what it is, so one inside an id
     // still joins it.
+    //
+    // One pass: the last 7 ASCII characters seen (lowercased, so a mark in
+    // or after the word does not hide it, `freenet\u{05BC}\u{0C03}`), and
+    // whether the ASCII character after the current non-ASCII run is part of
+    // an id (not a real `:` after a mark, `freenet\u{05BC}:`, dropped below).
     let mut folded = folded;
-    for k in 7..folded.len() {
+    let mut last_ascii: std::collections::VecDeque<char> =
+        std::collections::VecDeque::with_capacity(8);
+    let mut id_follows: Option<bool> = None;
+    for k in 0..folded.len() {
         let c = folded[k];
         // U+205D, a tricolon, is a colon look-alike in a separating block.
-        if c.is_ascii() || separates(c) && c != '\u{205D}' {
-            continue;
+        let joining = !c.is_ascii() && (!separates(c) || c == '\u{205D}');
+        if joining && last_ascii.iter().copied().eq("freenet".chars()) {
+            let follows = *id_follows.get_or_insert_with(|| {
+                folded[k + 1..]
+                    .iter()
+                    .find(|c| c.is_ascii() || c.is_whitespace())
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            });
+            if follows {
+                folded[k] = ':';
+            }
         }
-        // The last 7 ASCII characters before it, so a mark in or after the
-        // word does not hide it (`freenet\u{05BC}\u{0C03}`).
-        let after_freenet = folded[..k]
-            .iter()
-            .rev()
-            .filter(|c| c.is_ascii())
-            .take(7)
-            .map(char::to_ascii_lowercase)
-            .eq("teneerf".chars());
-        // Not a mark before a real `:` (`freenet\u{05BC}:`), dropped below.
-        let id_follows = folded[k + 1..]
-            .iter()
-            .find(|c| c.is_ascii() || c.is_whitespace())
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-        if after_freenet && id_follows {
-            folded[k] = ':';
+        if folded[k].is_ascii() {
+            id_follows = None;
+            if last_ascii.len() == 7 {
+                last_ascii.pop_front();
+            }
+            last_ascii.push_back(folded[k].to_ascii_lowercase());
         }
     }
     let mut text = String::with_capacity(folded.len());
@@ -1086,8 +1093,12 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
         // A mark joined into the marker's word (`fre\u{05BC}enet:`) does not
         // hide it.
-        let before: String = lower[..start].chars().filter(|&c| c != JOINED).collect();
-        let after_marker = before.trim_end_matches('/').ends_with("freenet:");
+        let mut before = lower[..start]
+            .chars()
+            .rev()
+            .filter(|&c| c != JOINED)
+            .skip_while(|&c| c == '/');
+        let after_marker = "freenet:".chars().rev().all(|m| before.next() == Some(m));
         let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
         runs.push((run.to_string(), claim));
     };
