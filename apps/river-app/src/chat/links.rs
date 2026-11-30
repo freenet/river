@@ -1036,9 +1036,15 @@ fn label_seen_text(inner: &str) -> String {
         // Marks sitting on a marker's `:` or `/` (`freenet:\u{05BC}<id>`)
         // are dropped, so the marker still sits right before the id.
         let on_marker = k > 0 && matches!(folded[k - 1], ':' | '/') && next_is_alnum && joins;
+        // So are marks between a marker's last letter and its `:`
+        // (`freenet\u{05BC}:<id>`).
+        let before_colon = k > 0
+            && folded[k - 1].is_ascii_alphanumeric()
+            && folded.get(run_end) == Some(&':')
+            && joins;
         if flanked {
             text.push(JOINED);
-        } else if !on_marker {
+        } else if !on_marker && !before_colon {
             text.push(' ');
         }
         k = run_end;
@@ -1077,7 +1083,10 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
         // after the first character), so "Freenet: GitHub mirror" is prose.
         let id_like_short = run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
-        let after_marker = lower[..start].trim_end_matches('/').ends_with("freenet:");
+        // A mark joined into the marker's word (`fre\u{05BC}enet:`) does not
+        // hide it.
+        let before: String = lower[..start].chars().filter(|&c| c != JOINED).collect();
+        let after_marker = before.trim_end_matches('/').ends_with("freenet:");
         let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
         runs.push((run.to_string(), claim));
     };
@@ -2828,6 +2837,11 @@ mod tests {
             format!("[{real} (FreenetDevs)]({to_real})"),
             format!("[freenet\u{0703}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{2982}{c8}/?room={k12}]({to_other})"),
+            // Marks the fold leaves alone, in or next to the marker.
+            format!("[freenet\u{05BC}:{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0951}:{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet:{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet:{}]({})", &SAMPLE_ID[..8], node("")),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
             // A marker-only colon look-alike inside an id still joins it.
