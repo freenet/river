@@ -16,7 +16,7 @@
 //!    DIFFERENT contract is unlinked: its label is shown as plain text.
 //! 4. A pasted gateway URL's label is shortened to `freenet:<first 8 of the id>[suffix]`, and
 //!    a room link (`/?room=<owner key>`) to `freenet:<first 8 of the id>/?room=<first 12 of the key>`;
-//!    A label's room claims (ids after its `freenet:` claim) must agree with what the
+//!    A label's room claims (any ids after its `freenet:` claim) must agree with what the
 //!    destination opens: none over an `invitation`, and over a `room` each must start every
 //!    value (12+ characters, or the whole value). See `label_rooms_contradict_destination`.
 //!
@@ -899,10 +899,6 @@ fn label_contradicts_destination(
 /// [`label_seen_text`]); it can never be a prefix of an ASCII id.
 const JOINED: char = '\u{FFFD}';
 
-/// Placeholder for a run of non-ASCII characters that separates, as it looks,
-/// but is not a space (punctuation, a CJK character): [`label_seen_text`].
-const SEPARATED: char = '\u{FFFC}';
-
 // keep in sync with ui/src/components/conversation/markdown.rs::label_seen_text (parity rule: same inputs, same verdict; see module docs)
 /// An anchor's visible text as the claim checks read it: decoded, look-alikes
 /// folded to ASCII, invisible characters dropped, and a non-ASCII run inside
@@ -1026,10 +1022,7 @@ fn label_seen_text(inner: &str) -> String {
         if flanked {
             text.push(JOINED);
         } else if !on_marker {
-            // A space where one shows; any other separator stays one too, but
-            // not a space (see [`label_claimed_rooms`]).
-            let shows_a_space = run.iter().any(|c| c.is_whitespace());
-            text.push(if shows_a_space { ' ' } else { SEPARATED });
+            text.push(' ');
         }
         k = run_end;
     }
@@ -1042,15 +1035,14 @@ fn label_seen_text(inner: &str) -> String {
 fn label_claimed_ids(inner: &str) -> Vec<String> {
     label_runs(inner)
         .into_iter()
-        .filter_map(|(run, claim, _)| claim.then_some(run))
+        .filter_map(|(run, claim)| claim.then_some(run))
         .collect()
 }
 
 // keep in sync with ui/src/components/conversation/markdown.rs::label_runs (parity rule: same inputs, same verdict; see module docs)
 /// Every run of id characters in an anchor's visible text, in order, each with
-/// whether it is a contract-id claim and whether a visible space separates it
-/// from the run before (not counting one followed by URL punctuation).
-fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
+/// whether it is a contract-id claim.
+fn label_runs(inner: &str) -> Vec<(String, bool)> {
     let text = label_seen_text(inner);
     let lower = text.to_ascii_lowercase();
     // Runs are over ASCII letters and digits, not just base58: `O`, `0`, `I`
@@ -1058,8 +1050,7 @@ fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
     // prefix of a real id.
     let in_run = |c: char| c.is_ascii_alphanumeric() || c == JOINED;
     let mut runs = Vec::new();
-    let mut prev_end = 0;
-    let mut flush = |start: usize, end: usize, runs: &mut Vec<(String, bool, bool)>| {
+    let flush = |start: usize, end: usize, runs: &mut Vec<(String, bool)>| {
         let run = &text[start..end];
         let len = run.chars().count();
         let has_upper = run.chars().any(|c| c.is_ascii_uppercase());
@@ -1071,13 +1062,7 @@ fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
         let after_marker = lower[..start].trim_end_matches('/').ends_with("freenet:");
         let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
-        // A space ends a claim (prose follows) unless URL punctuation comes
-        // right before the run, as in `?room= <key>`.
-        let gap = &text[prev_end..start];
-        let spaced = gap.contains(char::is_whitespace)
-            && !gap.trim_end().ends_with(['/', '?', '=', '&', ':', '#']);
-        prev_end = end;
-        runs.push((run.to_string(), claim, spaced));
+        runs.push((run.to_string(), claim));
     };
     let mut run_start: Option<usize> = None;
     for (i, c) in text.char_indices() {
@@ -1099,32 +1084,26 @@ fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
 // keep in sync with ui/src/components/conversation/markdown.rs::label_claimed_rooms (parity rule: same inputs, same verdict; see module docs)
 /// The room claims in an anchor's visible text, as a shortened room link
 /// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`): after a
-/// contract claim (see [`label_claimed_ids`]), every run up to the next
-/// visible space (not one followed by URL punctuation) that looks like an id (8+ long, with a digit or a capital
-/// after the first character) and is not itself a contract claim. It does not
-/// depend on how the label spells `room`, or whether it does. Text after a
-/// space is prose (`freenet:raAqMhMG (FreenetDevs)`), and text with no
-/// contract claim claims no room, as a short id claims nothing without its
-/// `freenet:` marker.
+/// contract claim (see [`label_claimed_ids`]), every run that looks like an id
+/// (8+ long, with a digit or a capital after the first character) and is not
+/// itself a contract claim, however the label spells `room`, whether it does,
+/// and whatever separates them. This errs towards claiming: a label that
+/// names a room after its contract (`freenet:raAqMhMG (FreenetDevs)`) is read
+/// as a claim too, which only matters over a link that opens a room. Text
+/// with no contract claim claims no room, as a short id claims nothing
+/// without its `freenet:` marker.
 fn label_claimed_rooms(inner: &str) -> Vec<String> {
     let id_like = |run: &str| {
         run.chars().count() >= 8
             && (run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
                 || run.chars().skip(1).any(|c| c.is_ascii_uppercase()))
     };
-    let mut rooms = Vec::new();
-    let mut after_claim = false;
-    for (run, claim, spaced) in label_runs(inner) {
-        if claim {
-            after_claim = true;
-        } else if spaced {
-            after_claim = false;
-        }
-        if after_claim && !claim && id_like(&run) {
-            rooms.push(run);
-        }
-    }
-    rooms
+    label_runs(inner)
+        .into_iter()
+        .skip_while(|(_, claim)| !claim)
+        .filter(|(run, claim)| !claim && id_like(run))
+        .map(|(run, _)| run)
+        .collect()
 }
 
 // keep in sync with ui/src/components/conversation/markdown.rs::label_rooms_contradict_destination (parity rule: same inputs, same verdict; see module docs)
@@ -2780,12 +2759,8 @@ mod tests {
                 format!("freenet:{c8}/settings?room={k12}"),
                 node(&format!("settings?room={ROOM_KEY}")),
             ),
-            // Prose after a space.
-            (format!("{real} (FreenetDevs)"), to_real.clone()),
-            (
-                format!("freenet:{c8} \u{2014} River 2024Release"),
-                to_other.clone(),
-            ),
+            // Prose that is no id, or an id over a destination that opens no room.
+            (format!("freenet:{c8} \u{2014} River 2024Release"), node("")),
             (format!("freenet:{c8} documentation"), to_other.clone()),
             // A destination that opens no room is not misdirected by an id.
             (real.clone(), node("")),
@@ -2826,6 +2801,10 @@ mod tests {
             format!("[freenet:{c8}/?roorn={k12}]({to_other})"),
             format!("[freenet:{c8}/?room= {k12}]({to_other})"),
             format!("[freenet:{c8} /?room={k12}]({to_other})"),
+            format!("[freenet:{c8}/?room\u{FE66} {k12}]({to_other})"),
+            format!("[freenet:{c8}/?room {k12}]({to_other})"),
+            // A room named after the contract claim reads as a claim (fails safe).
+            format!("[{real} (FreenetDevs)]({to_real})"),
             format!("[freenet\u{0703}{c8}/?room={k12}]({to_other})"),
             // Longer than the value the destination opens.
             format!("[{real}]({})", node("?room=lobby")),
