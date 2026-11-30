@@ -15,7 +15,7 @@
 //! 3. A link whose destination opens a contract on the node but whose label visibly names a
 //!    DIFFERENT contract is unlinked: its label is shown as plain text.
 //! 4. A pasted gateway URL's label is shortened to `freenet:<first 8 of the id>[suffix]`, and
-//!    a room link (`/?room=<owner key>`) to `freenet:<first 8 of the id>/?room=<first 12 of the key>`;
+//!    a room link (`/?room=<owner key>`) to `freenet:<first 8 of the id>/?room=<first 12 of the key>`.
 //!    A label's room claims (any ids after its `freenet:` claim) must agree with what the
 //!    destination opens: none over an `invitation`, and over a `room` each must start every
 //!    value (12+ characters, or the whole value). See `label_rooms_contradict_destination`.
@@ -895,6 +895,7 @@ fn label_contradicts_destination(
         .any(|claim| !dest_id.starts_with(claim.as_str()))
 }
 
+// keep in sync with ui/src/components/conversation/markdown.rs::JOINED (parity rule: same inputs, same verdict; see module docs)
 /// Placeholder for a run of characters that joins an id run (see
 /// [`label_seen_text`]); it can never be a prefix of an ASCII id.
 const JOINED: char = '\u{FFFD}';
@@ -929,27 +930,43 @@ fn label_seen_text(inner: &str) -> String {
     let folded: Vec<char> = super::visual_fold::visual_ascii(&spaced)
         .chars()
         .map(|c| match c {
-            '\u{02D0}'
-            | '\u{02F8}'
-            | '\u{0589}'
-            | '\u{05C3}'
-            | '\u{0703}'..='\u{0708}'
-            | '\u{0903}'
-            | '\u{0A83}'
-            | '\u{16EC}'
-            | '\u{205D}'
-            | '\u{1361}'
-            | '\u{1804}'
-            | '\u{205A}'
-            | '\u{2236}'
-            | '\u{A4FD}'
-            | '\u{A789}'
-            | '\u{FE13}'
-            | '\u{FE30}'
-            | '\u{FE55}' => ':',
+            '\u{02D0}' | '\u{02F8}' | '\u{0589}' | '\u{05C3}' | '\u{0903}' | '\u{0A83}'
+            | '\u{1361}' | '\u{1804}' | '\u{205A}' | '\u{2236}' | '\u{A4FD}' | '\u{A789}'
+            | '\u{FE13}' | '\u{FE30}' | '\u{FE55}' => ':',
             other => other,
         })
         .collect();
+    // More colon look-alikes, read as a marker's `:` only right after
+    // `freenet`: anywhere else they stay what they are, so one inside an id
+    // still joins it (a room claim follows a contract claim, so a hidden
+    // marker would hide both).
+    let mut folded = folded;
+    for k in 7..folded.len() {
+        let colon_like = matches!(
+            folded[k],
+            '\u{0703}'
+                ..='\u{0708}'
+                    | '\u{0983}'
+                    | '\u{0A03}'
+                    | '\u{0C83}'
+                    | '\u{0D83}'
+                    | '\u{0F14}'
+                    | '\u{0F7F}'
+                    | '\u{1365}'
+                    | '\u{16EC}'
+                    | '\u{1803}'
+                    | '\u{205D}'
+                    | '\u{2982}'
+                    | '\u{A6F4}'
+        );
+        let after_freenet = folded[k - 7..k]
+            .iter()
+            .map(char::to_ascii_lowercase)
+            .eq("freenet".chars());
+        if colon_like && after_freenet {
+            folded[k] = ':';
+        }
+    }
     // A run of non-ASCII characters left between two ASCII letters/digits
     // after the visual fold is kept IN the id run as one placeholder (which
     // can never be a prefix of an ASCII id): an unfolded homoglyph, a lone
@@ -1084,8 +1101,8 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
 // keep in sync with ui/src/components/conversation/markdown.rs::label_claimed_rooms (parity rule: same inputs, same verdict; see module docs)
 /// The room claims in an anchor's visible text, as a shortened room link
 /// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`): after a
-/// contract claim (see [`label_claimed_ids`]), every run that looks like an id
-/// (8+ long, with a digit or a capital after the first character) and is not
+/// contract claim (see [`label_claimed_ids`]), every run that could be a key
+/// (12+ long, or 8+ with a digit, or a capital after the first character) and is not
 /// itself a contract claim, however the label spells `room`, whether it does,
 /// and whatever separates them. This errs towards claiming: a label that
 /// names a room after its contract (`freenet:raAqMhMG (FreenetDevs)`) is read
@@ -1093,10 +1110,14 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
 /// with no contract claim claims no room, as a short id claims nothing
 /// without its `freenet:` marker.
 fn label_claimed_rooms(inner: &str) -> Vec<String> {
+    // 12+ counts whatever it holds: a key's shown prefix can be all
+    // lowercase after its first character.
     let id_like = |run: &str| {
-        run.chars().count() >= 8
-            && (run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
-                || run.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+        let len = run.chars().count();
+        len >= 12
+            || len >= 8
+                && (run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
+                    || run.chars().skip(1).any(|c| c.is_ascii_uppercase()))
     };
     label_runs(inner)
         .into_iter()
@@ -2673,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn room_link_with_a_handle_keeps_its_suffix() {
+    fn room_link_with_a_non_id_value_keeps_its_suffix() {
         let long = format!("{SAMPLE_ID}{SAMPLE_ID}");
         for value in ["abc123", long.as_str()] {
             let url = format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={value}");
@@ -2761,7 +2782,7 @@ mod tests {
             ),
             // Prose that is no id, or an id over a destination that opens no room.
             (format!("freenet:{c8} \u{2014} River 2024Release"), node("")),
-            (format!("freenet:{c8} documentation"), to_other.clone()),
+            (format!("freenet:{c8} documentation"), node("docs")),
             // A destination that opens no room is not misdirected by an id.
             (real.clone(), node("")),
             (real.clone(), node(&format!("#?room={ROOM_KEY}"))),
@@ -2806,6 +2827,16 @@ mod tests {
             // A room named after the contract claim reads as a claim (fails safe).
             format!("[{real} (FreenetDevs)]({to_real})"),
             format!("[freenet\u{0703}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{2982}{c8}/?room={k12}]({to_other})"),
+            // A prefix with no digit and no inner capital.
+            format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
+            // A marker-only colon look-alike inside an id still joins it.
+            format!(
+                "[{}\u{0703}{}]({})",
+                &SAMPLE_ID[..22],
+                &SAMPLE_ID[22..],
+                node("")
+            ),
             // Longer than the value the destination opens.
             format!("[{real}]({})", node("?room=lobby")),
             format!("[freenet:{c8}/?r0om={k12}]({to_other})"),
