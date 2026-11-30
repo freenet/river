@@ -113,6 +113,11 @@ fn fills_display(p: &rune::WindowPlacement) -> bool {
 /// taskbar, the title bar and the borders.
 const FILL_SLACK: f64 = 200.0;
 
+/// How far off the display a saved frame's outer position may lie and still count as fitting:
+/// Windows 10 and 11 draw an invisible resize border (7 px at 100%) outside the visible frame,
+/// so a window snapped to an edge reports its outer position that far past the edge.
+const INVISIBLE_BORDER: f64 = 8.0;
+
 /// What to save for the window as it is now, or none when the saved value should stay as it is:
 /// full screen, a minimized window (or one reported at the minimized sentinel position) says
 /// nothing about where the window lives. A maximized window with no restore frame (macOS,
@@ -183,6 +188,31 @@ pub fn plan(saved: &Saved, screens: &[Screen]) -> Plan {
     };
     let d = screen.rect;
     let sc = screen.scale;
+    // A frame that already lies on this display is restored exactly as it was. Snapped windows
+    // (Windows reports them as not maximized, at exactly the work area's height) and windows
+    // pushed against a screen edge would otherwise be trimmed by the allowances below on every
+    // start (freenet/river#1122). Only a frame that does not fit is clamped.
+    // The frame is the outer top-left plus the content size, so the outer frame also holds the
+    // title bar above the content and the side borders.
+    let edge = (INVISIBLE_BORDER * sc).ceil() as i64;
+    let (title_px, sides_px) = (
+        (TITLE_BAR * sc).ceil() as i64,
+        (SIDE_BORDERS * sc).ceil() as i64,
+    );
+    if !saved.maximized
+        && i64::from(frame.x) >= i64::from(d.x) - edge
+        && i64::from(frame.y) >= i64::from(d.y) - edge
+        && i64::from(frame.x) + i64::from(frame.w) + sides_px <= d.right() + edge
+        && i64::from(frame.y) + title_px + i64::from(frame.h) <= d.bottom() + edge
+        && frame.w >= (MIN_POINTS.0 * sc).ceil() as u32
+        && frame.h >= (MIN_POINTS.1 * sc).ceil() as u32
+    {
+        return Plan {
+            position: Some((frame.x, frame.y)),
+            size: Some((frame.w, frame.h)),
+            maximized: false,
+        };
+    }
     let (title, taskbar, sides) = (
         (TITLE_BAR * sc).ceil() as i64,
         (TASKBAR * sc).ceil() as i64,
@@ -495,6 +525,29 @@ mod tests {
         let mut p = placement();
         p.position = (-32000, -32000);
         assert_eq!(capture(&p, None), None);
+    }
+
+    /// A snapped window (Windows reports it as not maximized, filling the work area's height)
+    /// and a window pushed against a screen edge reopen exactly where they were (#1122).
+    #[test]
+    fn a_frame_that_fits_the_display_is_restored_exactly() {
+        let d = screen(0, 0, 1920, 1080);
+        // Vertical maximize: full work-area height (1080 - 48 taskbar), its own width.
+        let vertical = r(600, 0, 700, 1080 - 48 - 32 - 7);
+        let p = plan(&saved(vertical), &[d]);
+        assert_eq!((p.position, p.size), (Some((600, 0)), Some((700, 993))));
+        // Left half: Windows puts the outer position 7 px past the left edge (invisible border).
+        let left = r(-7, 0, 960 - 2, 1080 - 48 - 32 - 7);
+        let p = plan(&saved(left), &[d]);
+        assert_eq!((p.position, p.size), (Some((-7, 0)), Some((958, 993))));
+        // Right half at 150%: offsets scale with the display.
+        let mut hi = screen(0, 0, 2880, 1620);
+        hi.scale = 1.5;
+        // Half the display, less the side borders (2 x 7 px x 1.5).
+        let right = r(1440 - 11, 0, 1440 - 21, 1620 - 72 - 48 - 11);
+        let p = plan(&saved(right), &[hi]);
+        assert_eq!((p.position, p.size), (Some((1429, 0)), Some((1419, 1489))));
+        assert!(!p.maximized);
     }
 
     #[test]
