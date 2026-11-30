@@ -845,6 +845,15 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
             add.push(ancestor.clone());
         }
     }
+    let info = own_record(room, sk);
+    (Some(MembersDelta::new(add)), info.map(|i| vec![i]))
+}
+
+/// The record to publish for the user's own nickname when the room no longer holds one: the
+/// stored one, or one made from the nickname they chose.
+fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<AuthorizedMemberInfo> {
+    let vk = sk.verifying_key();
+    let state = &room.stored.room_state;
     // A stored record is reused, but in a private room only a sealed one: a plain nickname
     // must not be republished there.
     let reusable = room.stored.self_member_info.as_ref().filter(|info| {
@@ -854,7 +863,7 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
                 SealedBytes::Private { .. }
             )
     });
-    let info = match reusable {
+    match reusable {
         Some(info) => Some(info.clone()),
         None => room.stored.self_nickname.as_ref().and_then(|nickname| {
             let me = MemberId::from(&vk);
@@ -880,18 +889,34 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
                 )
             })
         }),
-    };
-    (Some(MembersDelta::new(add)), info.map(|i| vec![i]))
+    }
 }
 
 /// The update that publishes `messages` in `room`, re-adding the member first if needed.
 pub(super) fn delta(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> ChatRoomStateV1Delta {
-    let (members, member_info) = rejoin(room);
+    let (members, mut member_info) = rejoin(room);
+    let provisional = newcomer_entry(room);
+    if provisional.is_some()
+        && member_info.is_none()
+        && let Some(sk) = &room.stored.self_sk
+    {
+        // The node that pruned the newcomer also dropped their record, so the message would show
+        // under an id: send the held record (or the cached one), as the rejoin of a member does.
+        let me = MemberId::from(&sk.verifying_key());
+        member_info = room
+            .stored
+            .room_state
+            .member_info
+            .canonical(me)
+            .cloned()
+            .or_else(|| own_record(room, sk))
+            .map(|i| vec![i]);
+    }
     ChatRoomStateV1Delta {
         recent_messages: Some(messages.to_vec()),
         members,
         member_info,
-        provisional: newcomer_entry(room),
+        provisional,
         ..Default::default()
     }
 }

@@ -5166,6 +5166,15 @@ fn a_newcomers_message_carries_their_entry_so_a_node_that_pruned_it_keeps_the_me
     let mut with = node.clone();
     with.apply_delta(d.clone()).unwrap();
     assert!(holds(&with, "after the prune"));
+    // Their record travels with it, so the message shows under the nickname, not an id.
+    assert!(
+        with.stored
+            .room_state
+            .member_info
+            .canonical(f.me_id())
+            .is_some(),
+        "the nickname resolves"
+    );
 
     let mut without = node.clone();
     without
