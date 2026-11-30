@@ -1384,7 +1384,13 @@ fn is_base58_char(c: char) -> bool {
 /// The browser resolves the absolute path against the current page's origin,
 /// so the rewritten link points at whichever gateway River is loaded from —
 /// fixing pasted links that hard-code the sender's local gateway address.
+/// A protocol-relative `//host/…` takes the page's scheme, as
+/// `node_destination` reads it, so it is rewritten too rather than left to
+/// open that host.
 fn rewrite_freenet_href(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("//") {
+        return rewrite_freenet_href(&format!("http://{rest}"));
+    }
     Some(parse_freenet_web_url(url)?.absolute_path.to_string())
 }
 
@@ -2874,6 +2880,10 @@ mod tests {
             format!(
                 "[{real}](https://h.example?room={ROOM_KEY}/v1/contract/web/{RIVER_ID}/?room={other})"
             ),
+            format!(
+                "[{real}](//h.example?room={ROOM_KEY}/v1/contract/web/{RIVER_ID}/?room={other})"
+            ),
+            format!("[{real}](//h.example#x/v1/contract/web/{RIVER_ID}/?room={other})"),
             format!("[freenet\u{0C03}{}]({})", &SAMPLE_ID[..8], node("")),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
@@ -2916,6 +2926,10 @@ mod tests {
     #[test]
     fn href_rewrite_cases() {
         let id = SAMPLE_ID;
+        assert_eq!(
+            rewrite_freenet_href(&format!("//gw.example/v1/contract/web/{id}/x")),
+            Some(format!("/v1/contract/web/{id}/x"))
+        );
         assert_eq!(
             rewrite_freenet_href(&format!("http://127.0.0.1:7509/v1/contract/web/{id}/foo")),
             Some(format!("/v1/contract/web/{id}/foo"))
