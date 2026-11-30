@@ -68,6 +68,8 @@ A room the app stores does not hide older rooms from the web UI. The web UI's jo
 
 The chat screen (`src/chat/`) shows the rooms. Snapshots and tests use built-in example data (`chat::Source::Example`). Colours and sizes follow the web UI in `ui/`.
 
+A provisional (open-admission) member, one whose entry is in `room_state.provisional`, can post messages, reactions and a nickname (`outbox::can_post`, as the web UI's `is_self_provisional`); the room keeps their newest two messages, so no limit is enforced here, and newer newcomers' messages can push theirs out (as on the web). `participation()` stays member-only and gates direct messages, purges, invitations and bans, which the room's contract drops from a newcomer: they get `Blocked::Newcomer`. A member the room pruned (`Blocked::Pruned`) is told so; this app cannot do the proof of work that rejoins them.
+
 ## What river-app writes
 
 | Write | Where | Guard |

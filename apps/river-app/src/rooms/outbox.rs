@@ -115,6 +115,7 @@ use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageId, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::SealedBytes;
+use river_core::room_state::provisional::ProvisionalDelta;
 use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 
 use super::room::{LiveRoom, message_key};
@@ -670,6 +671,12 @@ pub enum Blocked {
     NoKey,
     Banned,
     NotMember,
+    /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`): the web UI
+    /// re-admits them with a short proof of work, which this app cannot do.
+    Pruned,
+    /// A provisional (open-admission) newcomer: the room takes their messages and nickname, but
+    /// not direct messages, invitations, bans or purges, which need a listed member.
+    Newcomer,
     NoSecret,
 }
 
@@ -684,6 +691,16 @@ impl Blocked {
             Blocked::NotMember => {
                 "You're not a member of this room. To join, ask a member for an invitation."
             }
+            Blocked::Pruned => {
+                "The room keeps a limited number of newcomers and their recent messages, and \
+                 newer activity pushed yours out. Rejoining needs a short proof of work, which \
+                 this app can't do yet: use River in your browser, or ask a member for an \
+                 invitation."
+            }
+            Blocked::Newcomer => {
+                "Newcomers can post in the room; direct messages, invitations and bans need full \
+                 membership."
+            }
             Blocked::NoSecret => {
                 "This private room's key hasn't reached this computer yet, so you can't send \
                  messages here until it does."
@@ -692,7 +709,20 @@ impl Blocked {
     }
 }
 
-/// Whether the user can send in `room`, as the web UI decides it.
+/// Whether the user can post in `room` (a message, a reaction, a nickname): everyone
+/// [`participation`] admits, and a provisional newcomer, as the web UI's `can_participate`.
+pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
+    match participation(room) {
+        Err(Blocked::Newcomer) => secret_check(room),
+        other => other,
+    }
+}
+
+/// Whether the user is a listed member of `room` (or the owner, or able to re-add themselves),
+/// which the room needs for a direct message, an invitation, a ban or a purge: its contract
+/// resolves those only through the member list, so it drops them from a provisional newcomer
+/// (`Blocked::Newcomer`). The web UI's `can_participate` admits a newcomer to these too; this
+/// does not, to avoid reporting a send the room then drops.
 pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
     let Some(sk) = &room.stored.self_sk else {
         return Err(Blocked::NoKey);
@@ -707,12 +737,38 @@ pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
         // Pruned for inactivity, and able to re-add themselves.
         || room.stored.self_authorized_member.is_some();
     if !member {
-        return Err(Blocked::NotMember);
+        let provisional = state
+            .provisional
+            .entries
+            .iter()
+            .any(|e| e.provisional.member_vk == vk);
+        return Err(if provisional {
+            Blocked::Newcomer
+        } else if pruned_open_member(room, &vk) {
+            Blocked::Pruned
+        } else {
+            Blocked::NotMember
+        });
     }
+    secret_check(room)
+}
+
+fn secret_check(room: &LiveRoom) -> Result<(), Blocked> {
     if room.is_private() && room.current_secret().is_none() {
         return Err(Blocked::NoSecret);
     }
     Ok(())
+}
+
+/// The web UI's `RoomData::is_pruned_open_member`: a member of a public room that admits by proof
+/// of work, with a record of their own, whom the room no longer holds. The caller has already
+/// found them neither the owner, listed, nor provisional.
+fn pruned_open_member(room: &LiveRoom, vk: &VerifyingKey) -> bool {
+    let config = &room.stored.room_state.configuration.configuration;
+    *vk != room.stored.owner_vk
+        && room.stored.self_authorized_member.is_none()
+        && room.stored.self_member_info.is_some()
+        && river_core::room_state::admission::admits_by_pow(config)
 }
 
 /// The web UI's `is_self_enforced_banned`: the room's enforced bans, with this member and
@@ -789,6 +845,15 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
             add.push(ancestor.clone());
         }
     }
+    let info = own_record(room, sk);
+    (Some(MembersDelta::new(add)), info.map(|i| vec![i]))
+}
+
+/// The record to publish for the user's own nickname when the room no longer holds one: the
+/// stored one, or one made from the nickname they chose.
+fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<AuthorizedMemberInfo> {
+    let vk = sk.verifying_key();
+    let state = &room.stored.room_state;
     // A stored record is reused, but in a private room only a sealed one: a plain nickname
     // must not be republished there.
     let reusable = room.stored.self_member_info.as_ref().filter(|info| {
@@ -798,7 +863,7 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
                 SealedBytes::Private { .. }
             )
     });
-    let info = match reusable {
+    match reusable {
         Some(info) => Some(info.clone()),
         None => room.stored.self_nickname.as_ref().and_then(|nickname| {
             let me = MemberId::from(&vk);
@@ -824,19 +889,65 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
                 )
             })
         }),
-    };
-    (Some(MembersDelta::new(add)), info.map(|i| vec![i]))
+    }
 }
 
 /// The update that publishes `messages` in `room`, re-adding the member first if needed.
 pub(super) fn delta(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> ChatRoomStateV1Delta {
-    let (members, member_info) = rejoin(room);
+    let (members, mut member_info) = rejoin(room);
+    let provisional = newcomer_entry(room);
+    if provisional.is_some()
+        && member_info.is_none()
+        && let Some(sk) = &room.stored.self_sk
+    {
+        // The node that pruned the newcomer also dropped their record, so the message would show
+        // under an id: send the held record (or the cached one), as the rejoin of a member does.
+        let me = MemberId::from(&sk.verifying_key());
+        member_info = room
+            .stored
+            .room_state
+            .member_info
+            .canonical(me)
+            .cloned()
+            .or_else(|| own_record(room, sk))
+            .map(|i| vec![i]);
+    }
     ChatRoomStateV1Delta {
         recent_messages: Some(messages.to_vec()),
         members,
         member_info,
+        provisional,
         ..Default::default()
     }
+}
+
+/// A provisional newcomer's own held entry, to ride with their message: a node that already
+/// pruned it would otherwise drop the message for lack of an author key. The room skips an
+/// entry that fails its current policy and keeps one it already holds once. The web UI's send
+/// path does not attach it. Nothing for the owner or a listed member.
+fn newcomer_entry(room: &LiveRoom) -> Option<ProvisionalDelta> {
+    let vk = room.stored.self_sk.as_ref()?.verifying_key();
+    let state = &room.stored.room_state;
+    if vk == room.stored.owner_vk
+        || state
+            .members
+            .members
+            .iter()
+            .any(|m| m.member.member_vk == vk)
+    {
+        return None;
+    }
+    let entries: Vec<_> = state
+        .provisional
+        .entries
+        .iter()
+        .filter(|e| e.provisional.member_vk == vk)
+        .cloned()
+        .collect();
+    (!entries.is_empty()).then_some(ProvisionalDelta {
+        entries,
+        bans: Vec::new(),
+    })
 }
 
 /// Why a nickname can't be changed while the room does not list you as a member: removed for
@@ -1158,7 +1269,7 @@ fn build_record(
     version: u32,
     base: Option<&AuthorizedMemberInfo>,
 ) -> Result<(VerifyingKey, AuthorizedMemberInfo), String> {
-    participation(room).map_err(|b| b.reason().to_owned())?;
+    can_post(room).map_err(|b| b.reason().to_owned())?;
     let sk = room
         .stored
         .self_sk
@@ -1572,7 +1683,7 @@ fn build(
     time: SystemTime,
 ) -> Result<(VerifyingKey, Vec<AuthorizedMessageV1>), String> {
     let time = crate::signed_time::whole_millis(time);
-    participation(room).map_err(|b| b.reason().to_owned())?;
+    can_post(room).map_err(|b| b.reason().to_owned())?;
     let sk = room
         .stored
         .self_sk
@@ -3175,7 +3286,13 @@ impl Outbox {
                 }
             }
             if !entry.sent {
-                if let Err(blocked) = participation(room) {
+                // A direct message or purge needs a listed member; the rest a poster.
+                let allowed = if entry.dm.is_some() || entry.purge.is_some() {
+                    participation(room)
+                } else {
+                    can_post(room)
+                };
+                if let Err(blocked) = allowed {
                     entry.status = Status::Failed(blocked.reason().into());
                     *changed = true;
                     continue;
@@ -3908,10 +4025,10 @@ impl Outbox {
             .retain(|uid, _| listed.contains(uid.as_str()));
         view.ban_preview
             .retain(|uid, _| listed.contains(uid.as_str()));
-        view.send_block = participation(room).err().map(|b| b.reason().to_owned());
+        view.send_block = can_post(room).err().map(|b| b.reason().to_owned());
         view.not_member = matches!(
             participation(room),
-            Err(Blocked::Banned | Blocked::NotMember)
+            Err(Blocked::Banned | Blocked::NotMember | Blocked::Pruned)
         );
         view.nickname_block = rejoin(room).0.is_some().then(|| PRUNED.to_owned());
         // A change to your deputies is a change to your record: the room must take it, and it
