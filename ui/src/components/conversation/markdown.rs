@@ -1005,7 +1005,7 @@ fn label_seen_text(inner: &str) -> String {
                 folded[k + 1..]
                     .iter()
                     .find(|c| c.is_ascii() || c.is_whitespace())
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '/')
             });
             if follows {
                 folded[k] = ':';
@@ -1159,6 +1159,11 @@ fn label_rooms_contradict_destination(texts: &[&str], href: &str) -> bool {
     if claims.is_empty() {
         return false;
     }
+    // The query the link opens: a gateway URL on any host is rewritten to its
+    // contract path, so read that (`https://h?room=<A>/v1/contract/web/…?room=<B>`
+    // opens B).
+    let rewritten = rewrite_freenet_href(href);
+    let href = rewritten.as_deref().unwrap_or(href);
     if !query_values(href, "invitation").is_empty() {
         return true;
     }
@@ -3744,6 +3749,11 @@ mod tests {
             format!("[freenet\u{0C03}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{1D108}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{205D}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0C03}//{c8}/?room={k12}]({to_other})"),
+            // The query the rewritten link opens, not one before its path.
+            format!(
+                "[{real}](https://h.example?room={ROOM_KEY}/v1/contract/web/{RIVER_ID}/?room={other})"
+            ),
             format!("[freenet\u{0C03}{}]({})", &SAMPLE_ID[..8], node("")),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
