@@ -5149,3 +5149,38 @@ fn a_pruned_open_member_is_told_so_and_a_plain_non_member_is_not() {
         Err(Blocked::NotMember)
     );
 }
+
+#[test]
+fn a_newcomers_message_carries_their_entry_so_a_node_that_pruned_it_keeps_the_message() {
+    let f = Fixture::new();
+    let room = open_room(&f, true);
+    let m = sent(&mut outbox(), &room, say("after the prune"));
+    let d = delta(&room, &m);
+    assert_eq!(d.provisional.as_ref().map(|p| p.entries.len()), Some(1));
+
+    // The node's copy: the entry (and the newcomer's old message) already pruned.
+    let mut node = open_room(&f, false);
+    node.stored.self_member_info = None;
+    assert!(node.stored.room_state.provisional.entries.is_empty());
+
+    let mut with = node.clone();
+    with.apply_delta(d.clone()).unwrap();
+    assert!(holds(&with, "after the prune"));
+
+    let mut without = node.clone();
+    without
+        .apply_delta(ChatRoomStateV1Delta {
+            provisional: None,
+            ..d
+        })
+        .unwrap();
+    assert!(
+        !holds(&without, "after the prune"),
+        "no author key without the entry"
+    );
+
+    // A listed member's message carries none.
+    let member = public_room(&f);
+    let m = sent(&mut outbox(), &member, say("hi"));
+    assert!(delta(&member, &m).provisional.is_none());
+}

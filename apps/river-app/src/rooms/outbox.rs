@@ -115,6 +115,7 @@ use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageId, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::SealedBytes;
+use river_core::room_state::provisional::ProvisionalDelta;
 use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 
 use super::room::{LiveRoom, message_key};
@@ -890,8 +891,38 @@ pub(super) fn delta(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> ChatRo
         recent_messages: Some(messages.to_vec()),
         members,
         member_info,
+        provisional: newcomer_entry(room),
         ..Default::default()
     }
+}
+
+/// A provisional newcomer's own held entry, to ride with their message: a node that already
+/// pruned it would otherwise drop the message for lack of an author key. The room skips an
+/// entry that fails its current policy and keeps one it already holds once. The web UI's send
+/// path does not attach it. Nothing for the owner or a listed member.
+fn newcomer_entry(room: &LiveRoom) -> Option<ProvisionalDelta> {
+    let vk = room.stored.self_sk.as_ref()?.verifying_key();
+    let state = &room.stored.room_state;
+    if vk == room.stored.owner_vk
+        || state
+            .members
+            .members
+            .iter()
+            .any(|m| m.member.member_vk == vk)
+    {
+        return None;
+    }
+    let entries: Vec<_> = state
+        .provisional
+        .entries
+        .iter()
+        .filter(|e| e.provisional.member_vk == vk)
+        .cloned()
+        .collect();
+    (!entries.is_empty()).then_some(ProvisionalDelta {
+        entries,
+        bans: Vec::new(),
+    })
 }
 
 /// Why a nickname can't be changed while the room does not list you as a member: removed for
