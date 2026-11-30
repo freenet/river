@@ -4889,6 +4889,12 @@ fn open_state(f: &Fixture, held: bool) -> ChatRoomStateV1 {
     state.members.members.clear();
     state.recent_messages.messages.truncate(1);
     if held {
+        // The room keeps a newcomer's entry and record while they have a message in it.
+        state.recent_messages.messages.push(f.message(
+            &f.me,
+            BASE - 60,
+            RoomMessageBody::public("first".into()),
+        ));
         state
             .provisional
             .entries
@@ -4919,34 +4925,201 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
 }
 
 #[test]
-fn a_provisional_member_can_send_and_the_room_takes_the_message() {
+fn a_provisional_member_can_post_but_not_do_what_needs_a_listed_member() {
     let f = Fixture::new();
     let room = open_room(&f, true);
-    assert_eq!(participation(&room), Ok(()));
+    assert_eq!(can_post(&room), Ok(()));
+    assert_eq!(participation(&room), Err(Blocked::Newcomer));
     let view = outbox().view(&room, &minutes);
     assert!(view.send_block.is_none());
     assert!(!view.not_member);
     let m = sent(&mut outbox(), &room, say("hello from a newcomer"));
     assert_eq!(m[0].message.author, f.me_id());
+
+    // A nickname goes out too: the room takes a newcomer's record.
+    let mut ob = outbox();
+    assert!(ob.command(
+        &room,
+        Action::SetNickname {
+            nickname: "Mia2".into()
+        }
+    ));
+    let d = next(&mut ob, &room, Instant::now()).unwrap_or_else(|| {
+        panic!(
+            "the nickname goes out: {:?}",
+            ob.view(&room, &minutes).notices
+        )
+    });
+    assert!(d.member_info.is_some());
+
+    // The rest needs a listed member, and says so.
+    let why = Blocked::Newcomer.reason();
+    assert!(why.contains("need full membership"), "{why}");
+    let peer = MemberId::from(&f.owner.verifying_key());
+    assert_eq!(
+        crate::rooms::dm_send::preflight(&room, peer, "hi"),
+        Err(crate::rooms::dm_send::Refusal::Blocked(Blocked::Newcomer))
+    );
+    assert_eq!(
+        crate::rooms::dm_purge::prepare(&room, peer, &[]).err(),
+        Some(crate::rooms::dm_purge::Refusal::Blocked(Blocked::Newcomer))
+    );
+    let mut other = public_room(&f).stored;
+    other.owner_vk = SigningKey::from_bytes(&[77; 32]).verifying_key();
+    let elsewhere = LiveRoom::new(other);
+    assert_eq!(
+        crate::rooms::dm_invite::can_invite_to(&elsewhere, &room),
+        Err(why.to_owned())
+    );
+    assert_eq!(
+        crate::rooms::bans::build(&room, peer, at(BASE))
+            .err()
+            .as_deref(),
+        Some(why)
+    );
+}
+
+/// A room whose newcomer quota (4) and pool (2 authors) are full of OTHER provisional authors'
+/// older messages, with `me` held as a provisional member.
+fn full_open_room(f: &Fixture) -> (LiveRoom, Vec<SigningKey>) {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+    };
+    let mut state = open_state(f, true);
+    state.configuration = {
+        let mut c = state.configuration.configuration.clone();
+        c.public_admission.as_mut().unwrap().max_provisional = 2;
+        c.public_admission
+            .as_mut()
+            .unwrap()
+            .max_provisional_messages = 4;
+        c.configuration_version += 1;
+        AuthorizedConfigurationV1::new(c, &f.owner)
+    };
+    let others: Vec<SigningKey> = (0u8..2)
+        .map(|i| SigningKey::from_bytes(&[90 + i; 32]))
+        .collect();
+    for (n, k) in others.iter().enumerate() {
+        state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &f.owner.verifying_key(),
+                ProvisionalMember {
+                    member_vk: k.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                k,
+            ));
+        for j in 0..2u64 {
+            state.recent_messages.messages.push(f.message(
+                k,
+                BASE - 30 + n as u64 * 2 + j,
+                RoomMessageBody::public(format!("older {n}.{j}")),
+            ));
+        }
+    }
+    (LiveRoom::new(f.stored(state)), others)
+}
+
+fn holds(room: &LiveRoom, text: &str) -> bool {
+    room.stored
+        .room_state
+        .recent_messages
+        .messages
+        .iter()
+        .any(|m| matches!(&m.message.content, RoomMessageBody::Public { data, .. } if data.windows(text.len()).any(|w| w == text.as_bytes())))
 }
 
 #[test]
-fn a_provisional_member_who_already_holds_two_messages_can_still_send() {
-    // The room keeps the author's newest two (the oldest goes), so a third is taken, as in the
-    // web UI, which does not refuse it either.
+fn a_newcomers_newest_message_is_kept_when_older_newcomers_fill_the_quota_and_pool() {
     let f = Fixture::new();
-    let mut state = open_state(&f, true);
-    for (i, t) in [(0u64, "one"), (1, "two")] {
-        state.recent_messages.messages.push(f.message(
-            &f.me,
-            BASE - 40 + i,
-            RoomMessageBody::public(t.into()),
-        ));
-    }
-    let room = LiveRoom::new(f.stored(state));
-    assert_eq!(participation(&room), Ok(()));
-    let m = sent(&mut outbox(), &room, say("three"));
-    assert_eq!(m.len(), 1);
+    let (room, _) = full_open_room(&f);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("mine")));
+    let mut changed = false;
+    let d = ob
+        .next_update(&room, Instant::now(), &mut changed)
+        .expect("goes out: the room keeps it");
+    let mut after = room.clone();
+    after.apply_delta(d).unwrap();
+    assert!(holds(&after, "mine"));
+    assert!(ob.view(&after, &minutes).notices.is_empty());
+}
+
+#[test]
+fn a_later_newer_message_by_another_newcomer_can_push_a_newcomers_message_out() {
+    // As in the web UI: the room keeps the newest provisional messages, with no warning.
+    let f = Fixture::new();
+    let (room, others) = full_open_room(&f);
+    let m = sent(&mut outbox(), &room, say("mine"));
+    let mut after = room.clone();
+    after
+        .apply_delta(ChatRoomStateV1Delta {
+            recent_messages: Some(m),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(holds(&after, "mine"));
+    let newer: Vec<_> = others
+        .iter()
+        .enumerate()
+        .map(|(j, k)| {
+            f.message(
+                k,
+                BASE + 1000 + j as u64,
+                RoomMessageBody::public(format!("newer {j}")),
+            )
+        })
+        .collect();
+    // They come back with their entries, as the web UI's admission delta carries them.
+    let entries = room
+        .stored
+        .room_state
+        .provisional
+        .entries
+        .iter()
+        .filter(|e| e.provisional.member_vk != f.me.verifying_key())
+        .cloned()
+        .collect();
+    after
+        .apply_delta(ChatRoomStateV1Delta {
+            recent_messages: Some(newer),
+            provisional: Some(river_core::room_state::provisional::ProvisionalDelta {
+                entries,
+                bans: Vec::new(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(holds(&after, "newer 1"));
+    assert!(
+        !holds(&after, "mine"),
+        "pushed out by newer newcomer messages"
+    );
+}
+
+#[test]
+fn a_pruned_open_member_cannot_change_their_nickname_and_is_not_told_to_send_first() {
+    let f = Fixture::new();
+    let room = open_room(&f, false);
+    let mut ob = outbox();
+    ob.command(
+        &room,
+        Action::SetNickname {
+            nickname: "X".into(),
+        },
+    );
+    let view = ob.view(&room, &minutes);
+    assert_eq!(view.send_block.as_deref(), Some(Blocked::Pruned.reason()));
+    assert!(view.nickname_block.is_none(), "{:?}", view.nickname_block);
+    assert!(
+        view.notices
+            .iter()
+            .all(|n| !n.text.contains("Send a message first")),
+        "{:?}",
+        view.notices
+    );
 }
 
 #[test]

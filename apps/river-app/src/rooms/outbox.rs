@@ -673,6 +673,9 @@ pub enum Blocked {
     /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`): the web UI
     /// re-admits them with a short proof of work, which this app cannot do.
     Pruned,
+    /// A provisional (open-admission) newcomer: the room takes their messages and nickname, but
+    /// not direct messages, invitations, bans or purges, which need a listed member.
+    Newcomer,
     NoSecret,
 }
 
@@ -693,6 +696,10 @@ impl Blocked {
                  this app can't do yet: use River in your browser, or ask a member for an \
                  invitation."
             }
+            Blocked::Newcomer => {
+                "Newcomers can post in the room; direct messages, invitations and bans need full \
+                 membership."
+            }
             Blocked::NoSecret => {
                 "This private room's key hasn't reached this computer yet, so you can't send \
                  messages here until it does."
@@ -701,7 +708,20 @@ impl Blocked {
     }
 }
 
-/// Whether the user can send in `room`, as the web UI decides it.
+/// Whether the user can post in `room` (a message, a reaction, a nickname): everyone
+/// [`participation`] admits, and a provisional newcomer, as the web UI's `can_participate`.
+pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
+    match participation(room) {
+        Err(Blocked::Newcomer) => secret_check(room),
+        other => other,
+    }
+}
+
+/// Whether the user is a listed member of `room` (or the owner, or able to re-add themselves),
+/// which the room needs for a direct message, an invitation, a ban or a purge: its contract
+/// resolves those only through the member list, so it drops them from a provisional newcomer
+/// (`Blocked::Newcomer`). The web UI's `can_participate` admits a newcomer to these too; this
+/// does not, to avoid reporting a send the room then drops.
 pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
     let Some(sk) = &room.stored.self_sk else {
         return Err(Blocked::NoKey);
@@ -715,20 +735,24 @@ pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
         || state.members.members.iter().any(|m| m.member.member_vk == vk)
         // Pruned for inactivity, and able to re-add themselves.
         || room.stored.self_authorized_member.is_some();
-    // An open-admission newcomer the room holds as a provisional member can post, as the web UI's
-    // `is_self_provisional`. The room keeps their newest two messages, so a third is not refused.
-    let provisional = state
-        .provisional
-        .entries
-        .iter()
-        .any(|e| e.provisional.member_vk == vk);
-    if !member && !provisional {
-        return Err(if pruned_open_member(room, &vk) {
+    if !member {
+        let provisional = state
+            .provisional
+            .entries
+            .iter()
+            .any(|e| e.provisional.member_vk == vk);
+        return Err(if provisional {
+            Blocked::Newcomer
+        } else if pruned_open_member(room, &vk) {
             Blocked::Pruned
         } else {
             Blocked::NotMember
         });
     }
+    secret_check(room)
+}
+
+fn secret_check(room: &LiveRoom) -> Result<(), Blocked> {
     if room.is_private() && room.current_secret().is_none() {
         return Err(Blocked::NoSecret);
     }
@@ -743,12 +767,7 @@ fn pruned_open_member(room: &LiveRoom, vk: &VerifyingKey) -> bool {
     *vk != room.stored.owner_vk
         && room.stored.self_authorized_member.is_none()
         && room.stored.self_member_info.is_some()
-        // `admission::admits_by_pow`, which this build of river-core does not compile in.
-        && config.privacy_mode == river_core::room_state::privacy::PrivacyMode::Public
-        && config
-            .public_admission
-            .as_ref()
-            .is_some_and(|p| p.pow.is_some())
+        && river_core::room_state::admission::admits_by_pow(config)
 }
 
 /// The web UI's `is_self_enforced_banned`: the room's enforced bans, with this member and
@@ -1194,7 +1213,7 @@ fn build_record(
     version: u32,
     base: Option<&AuthorizedMemberInfo>,
 ) -> Result<(VerifyingKey, AuthorizedMemberInfo), String> {
-    participation(room).map_err(|b| b.reason().to_owned())?;
+    can_post(room).map_err(|b| b.reason().to_owned())?;
     let sk = room
         .stored
         .self_sk
@@ -1608,7 +1627,7 @@ fn build(
     time: SystemTime,
 ) -> Result<(VerifyingKey, Vec<AuthorizedMessageV1>), String> {
     let time = crate::signed_time::whole_millis(time);
-    participation(room).map_err(|b| b.reason().to_owned())?;
+    can_post(room).map_err(|b| b.reason().to_owned())?;
     let sk = room
         .stored
         .self_sk
@@ -3211,7 +3230,13 @@ impl Outbox {
                 }
             }
             if !entry.sent {
-                if let Err(blocked) = participation(room) {
+                // A direct message or purge needs a listed member; the rest a poster.
+                let allowed = if entry.dm.is_some() || entry.purge.is_some() {
+                    participation(room)
+                } else {
+                    can_post(room)
+                };
+                if let Err(blocked) = allowed {
                     entry.status = Status::Failed(blocked.reason().into());
                     *changed = true;
                     continue;
@@ -3944,7 +3969,7 @@ impl Outbox {
             .retain(|uid, _| listed.contains(uid.as_str()));
         view.ban_preview
             .retain(|uid, _| listed.contains(uid.as_str()));
-        view.send_block = participation(room).err().map(|b| b.reason().to_owned());
+        view.send_block = can_post(room).err().map(|b| b.reason().to_owned());
         view.not_member = matches!(
             participation(room),
             Err(Blocked::Banned | Blocked::NotMember | Blocked::Pruned)
