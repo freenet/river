@@ -959,10 +959,15 @@ fn label_seen_text(inner: &str) -> String {
                     | '\u{2982}'
                     | '\u{A6F4}'
         );
-        let after_freenet = folded[k - 7..k]
+        // The last 7 ASCII characters before it, so a mark in or after the
+        // word does not hide it (`freenet\u{05BC}\u{0703}`).
+        let after_freenet = folded[..k]
             .iter()
+            .rev()
+            .filter(|c| c.is_ascii())
+            .take(7)
             .map(char::to_ascii_lowercase)
-            .eq("freenet".chars());
+            .eq("teneerf".chars());
         if colon_like && after_freenet {
             folded[k] = ':';
         }
@@ -2842,6 +2847,8 @@ mod tests {
             format!("[freenet\u{0951}:{c8}/?room={k12}]({to_other})"),
             format!("[fre\u{05BC}enet:{c8}/?room={k12}]({to_other})"),
             format!("[fre\u{05BC}enet:{}]({})", &SAMPLE_ID[..8], node("")),
+            format!("[freenet\u{05BC}\u{0703}{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet\u{2982}{c8}/?room={k12}]({to_other})"),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
             // A marker-only colon look-alike inside an id still joins it.
