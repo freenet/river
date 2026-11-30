@@ -936,36 +936,6 @@ fn label_seen_text(inner: &str) -> String {
             other => other,
         })
         .collect();
-    // After `freenet`, any visible non-ASCII character with an id behind it
-    // (marks between allowed) reads as the marker's `:`. A list of colon
-    // look-alikes is never complete (visargas, Syriac and Mongolian
-    // punctuation, ...), and reading one more marker only adds claims.
-    // Anywhere else such a character stays what it is, so one inside an id
-    // still joins it.
-    let mut folded = folded;
-    for k in 7..folded.len() {
-        let c = folded[k];
-        if c.is_ascii() || c.is_whitespace() {
-            continue;
-        }
-        // The last 7 ASCII characters before it, so a mark in or after the
-        // word does not hide it (`freenet\u{05BC}\u{0C03}`).
-        let after_freenet = folded[..k]
-            .iter()
-            .rev()
-            .filter(|c| c.is_ascii())
-            .take(7)
-            .map(char::to_ascii_lowercase)
-            .eq("teneerf".chars());
-        // Not a mark before a real `:` (`freenet\u{05BC}:`), dropped below.
-        let id_follows = folded[k + 1..]
-            .iter()
-            .find(|c| c.is_ascii() || c.is_whitespace())
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-        if after_freenet && id_follows {
-            folded[k] = ':';
-        }
-    }
     // A run of non-ASCII characters left between two ASCII letters/digits
     // after the visual fold is kept IN the id run as one placeholder (which
     // can never be a prefix of an ASCII id): an unfolded homoglyph, a lone
@@ -1011,6 +981,38 @@ fn label_seen_text(inner: &str) -> String {
             | 0x17B4..=0x17D3 | 0x17DD); // Khmer
         block && !mark
     };
+    // After `freenet`, any non-ASCII character that would join (not one that
+    // separates, as a dash, CJK or an emoji does) and has an id behind it
+    // (marks between allowed) reads as the marker's `:`. A list of colon
+    // look-alikes is never complete (visargas, Syriac and Mongolian
+    // punctuation, ...), and reading one more marker only adds claims.
+    // Anywhere else such a character stays what it is, so one inside an id
+    // still joins it.
+    let mut folded = folded;
+    for k in 7..folded.len() {
+        let c = folded[k];
+        // U+205D, a tricolon, is a colon look-alike in a separating block.
+        if c.is_ascii() || separates(c) && c != '\u{205D}' {
+            continue;
+        }
+        // The last 7 ASCII characters before it, so a mark in or after the
+        // word does not hide it (`freenet\u{05BC}\u{0C03}`).
+        let after_freenet = folded[..k]
+            .iter()
+            .rev()
+            .filter(|c| c.is_ascii())
+            .take(7)
+            .map(char::to_ascii_lowercase)
+            .eq("teneerf".chars());
+        // Not a mark before a real `:` (`freenet\u{05BC}:`), dropped below.
+        let id_follows = folded[k + 1..]
+            .iter()
+            .find(|c| c.is_ascii() || c.is_whitespace())
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if after_freenet && id_follows {
+            folded[k] = ':';
+        }
+    }
     let mut text = String::with_capacity(folded.len());
     let mut k = 0;
     while k < folded.len() {
@@ -2803,10 +2805,11 @@ mod tests {
             // without its `freenet:` marker).
             ("Lobby".to_string(), to_other.clone()),
             ("River room: FreenetDevs".to_string(), to_other.clone()),
-            (
-                "Freenet\u{4E0A}\u{7684}Lobby2024".to_string(),
-                to_other.clone(),
-            ),
+            // A visible break after `Freenet` is no marker.
+            ("Freenet\u{4E0A}Lobby2024".to_string(), node("docs")),
+            ("Freenet\u{2014}WebAssembly".to_string(), node("docs")),
+            ("Freenet\u{306E}Release2024".to_string(), node("docs")),
+            ("Freenet\u{1F680}Release2024".to_string(), node("docs")),
             (format!("room={k12}"), to_other.clone()),
         ];
         for (label, dest) in honest {
@@ -2849,6 +2852,7 @@ mod tests {
             format!("[fre\u{05BC}enet\u{2982}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{0C03}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{1D108}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{205D}{c8}/?room={k12}]({to_other})"),
             format!("[freenet\u{0C03}{}]({})", &SAMPLE_ID[..8], node("")),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
