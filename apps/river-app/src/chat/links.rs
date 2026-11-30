@@ -14,7 +14,11 @@
 //!    with a dot segment (literal or percent-encoded) is never rewritten.
 //! 3. A link whose destination opens a contract on the node but whose label visibly names a
 //!    DIFFERENT contract is unlinked: its label is shown as plain text.
-//! 4. A pasted gateway URL's label is shortened to `freenet:<first 8 of the id>[suffix]`.
+//! 4. A pasted gateway URL's label is shortened to `freenet:<first 8 of the id>[suffix]`, and
+//!    a room link (`/?room=<owner key>`) to `freenet:<first 8 of the id>/?room=<first 12 of the key>`.
+//!    A label's room claims (any ids after its `freenet:` claim) must agree with what the
+//!    destination opens: none over an `invitation`, and over a `room` each must start every
+//!    value (12+ characters, or the whole value). See `label_rooms_contradict_destination`.
 //!
 //! PARITY RULE: the decisions (which labels contradict their destination, which URLs are
 //! rewritten, what a share link is) must give the web UI's verdict for the same text. They are
@@ -398,10 +402,17 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
         let unlink = if bare {
             (dest_id.is_none() && !plain_absolute_url(label))
                 || pasted_url_poses_before_its_path(label)
-                || title
-                    .is_some_and(|t| label_contradicts_destination(t, None, &[], dest_id.clone()))
+                || title.is_some_and(|t| {
+                    label_contradicts_destination(t, None, &[], dest_id.clone())
+                        || label_rooms_contradict_destination(&[t], &l.dest)
+                })
         } else {
+            let texts: Vec<&str> = std::iter::once(label)
+                .chain(title)
+                .chain(l.img_titles.iter().map(String::as_str))
+                .collect();
             label_contradicts_destination(label, title, &l.img_titles, dest_id)
+                || label_rooms_contradict_destination(&texts, &l.dest)
         };
         if unlink {
             return Some(unlinked_md(label));
@@ -855,6 +866,10 @@ fn node_destination(href: Option<&str>) -> Option<Option<String>> {
 /// broken up by a visible ASCII space or punctuation is not recognised
 /// (freenet/river#736); a label naming no contract (`[River update](…)`)
 /// claims nothing, like any other link text.
+///
+/// A room claim (an id after a contract claim, as in
+/// `freenet:raAqMhMG/?room=9Y8SCSHK8mAG`) is checked against the destination's query
+/// by [`label_rooms_contradict_destination`].
 fn label_contradicts_destination(
     inner: &str,
     title: Option<&str>,
@@ -880,10 +895,16 @@ fn label_contradicts_destination(
         .any(|claim| !dest_id.starts_with(claim.as_str()))
 }
 
-// keep in sync with ui/src/components/conversation/markdown.rs::label_claimed_ids (parity rule: same inputs, same verdict; see module docs)
-/// The contract-id claims in an anchor's visible text. See
-/// [`label_contradicts_destination`].
-fn label_claimed_ids(inner: &str) -> Vec<String> {
+// keep in sync with ui/src/components/conversation/markdown.rs::JOINED (parity rule: same inputs, same verdict; see module docs)
+/// Placeholder for a run of characters that joins an id run (see
+/// [`label_seen_text`]); it can never be a prefix of an ASCII id.
+const JOINED: char = '\u{FFFD}';
+
+// keep in sync with ui/src/components/conversation/markdown.rs::label_seen_text (parity rule: same inputs, same verdict; see module docs)
+/// An anchor's visible text as the claim checks read it: decoded, look-alikes
+/// folded to ASCII, invisible characters dropped, and a non-ASCII run inside
+/// an id kept as one [`JOINED`]. See [`label_contradicts_destination`].
+fn label_seen_text(inner: &str) -> String {
     // Anything that can split an id without the reader seeing a break must
     // not (the whitespace and joining rules below). This is a comparison, not
     // rendering, so joining too much can only unlink more, never link
@@ -924,7 +945,6 @@ fn label_claimed_ids(inner: &str) -> Vec<String> {
     // Yi, fullwidth forms, emoji), or a real word of a script written without
     // spaces (Thai, Lao, Myanmar, Khmer). This errs towards joining: joining
     // can only unlink more, never link something new.
-    const JOINED: char = '\u{FFFD}';
     let separates = |c: char| {
         // Combining marks inside the full-width blocks still stack, and a few
         // characters there read as a Latin letter (`⸦`/`⸧` as C, `〇` and the
@@ -961,6 +981,45 @@ fn label_claimed_ids(inner: &str) -> Vec<String> {
             | 0x17B4..=0x17D3 | 0x17DD); // Khmer
         block && !mark
     };
+    // After `freenet`, any non-ASCII character that would join (not one that
+    // separates, as a dash, CJK or an emoji does) and has an id behind it
+    // (marks between allowed) reads as the marker's `:`. A list of colon
+    // look-alikes is never complete (visargas, Syriac and Mongolian
+    // punctuation, ...), and reading one more marker only adds claims.
+    // Anywhere else such a character stays what it is, so one inside an id
+    // still joins it.
+    //
+    // One pass: the last 7 ASCII characters seen (lowercased, so a mark in
+    // or after the word does not hide it, `freenet\u{05BC}\u{0C03}`), and
+    // whether the ASCII character after the current non-ASCII run is part of
+    // an id (not a real `:` after a mark, `freenet\u{05BC}:`, dropped below).
+    let mut folded = folded;
+    let mut last_ascii: std::collections::VecDeque<char> =
+        std::collections::VecDeque::with_capacity(8);
+    let mut id_follows: Option<bool> = None;
+    for k in 0..folded.len() {
+        let c = folded[k];
+        // U+205D, a tricolon, is a colon look-alike in a separating block.
+        let joining = !c.is_ascii() && (!separates(c) || c == '\u{205D}');
+        if joining && last_ascii.iter().copied().eq("freenet".chars()) {
+            let follows = *id_follows.get_or_insert_with(|| {
+                folded[k + 1..]
+                    .iter()
+                    .find(|c| c.is_ascii() || c.is_whitespace())
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '/')
+            });
+            if follows {
+                folded[k] = ':';
+            }
+        }
+        if folded[k].is_ascii() {
+            id_follows = None;
+            if last_ascii.len() == 7 {
+                last_ascii.pop_front();
+            }
+            last_ascii.push_back(folded[k].to_ascii_lowercase());
+        }
+    }
     let mut text = String::with_capacity(folded.len());
     let mut k = 0;
     while k < folded.len() {
@@ -985,20 +1044,44 @@ fn label_claimed_ids(inner: &str) -> Vec<String> {
         // Marks sitting on a marker's `:` or `/` (`freenet:\u{05BC}<id>`)
         // are dropped, so the marker still sits right before the id.
         let on_marker = k > 0 && matches!(folded[k - 1], ':' | '/') && next_is_alnum && joins;
+        // So are marks between a marker's last letter and its `:`
+        // (`freenet\u{05BC}:<id>`).
+        let before_colon = k > 0
+            && folded[k - 1].is_ascii_alphanumeric()
+            && folded.get(run_end) == Some(&':')
+            && joins;
         if flanked {
             text.push(JOINED);
-        } else if !on_marker {
+        } else if !on_marker && !before_colon {
             text.push(' ');
         }
         k = run_end;
     }
+    text
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::label_claimed_ids (parity rule: same inputs, same verdict; see module docs)
+/// The contract-id claims in an anchor's visible text. See
+/// [`label_contradicts_destination`].
+fn label_claimed_ids(inner: &str) -> Vec<String> {
+    label_runs(inner)
+        .into_iter()
+        .filter_map(|(run, claim)| claim.then_some(run))
+        .collect()
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::label_runs (parity rule: same inputs, same verdict; see module docs)
+/// Every run of id characters in an anchor's visible text, in order, each with
+/// whether it is a contract-id claim.
+fn label_runs(inner: &str) -> Vec<(String, bool)> {
+    let text = label_seen_text(inner);
     let lower = text.to_ascii_lowercase();
     // Runs are over ASCII letters and digits, not just base58: `O`, `0`, `I`
     // and `l` read as part of an id, and a run containing one can never be a
     // prefix of a real id.
     let in_run = |c: char| c.is_ascii_alphanumeric() || c == JOINED;
-    let mut claims = Vec::new();
-    let flush = |start: usize, end: usize, claims: &mut Vec<String>| {
+    let mut runs = Vec::new();
+    let flush = |start: usize, end: usize, runs: &mut Vec<(String, bool)>| {
         let run = &text[start..end];
         let len = run.chars().count();
         let has_upper = run.chars().any(|c| c.is_ascii_uppercase());
@@ -1008,26 +1091,143 @@ fn label_claimed_ids(inner: &str) -> Vec<String> {
         // after the first character), so "Freenet: GitHub mirror" is prose.
         let id_like_short = run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
-        let after_marker = lower[..start].trim_end_matches('/').ends_with("freenet:");
-        if (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short) {
-            claims.push(run.to_string());
-        }
+        // A mark joined into the marker's word (`fre\u{05BC}enet:`) does not
+        // hide it.
+        let mut before = lower[..start]
+            .chars()
+            .rev()
+            .filter(|&c| c != JOINED)
+            .skip_while(|&c| c == '/');
+        let after_marker = "freenet:".chars().rev().all(|m| before.next() == Some(m));
+        let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
+        runs.push((run.to_string(), claim));
     };
     let mut run_start: Option<usize> = None;
     for (i, c) in text.char_indices() {
         match (in_run(c), run_start) {
             (true, None) => run_start = Some(i),
             (false, Some(start)) => {
-                flush(start, i, &mut claims);
+                flush(start, i, &mut runs);
                 run_start = None;
             }
             _ => {}
         }
     }
     if let Some(start) = run_start {
-        flush(start, text.len(), &mut claims);
+        flush(start, text.len(), &mut runs);
     }
-    claims
+    runs
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::label_claimed_rooms (parity rule: same inputs, same verdict; see module docs)
+/// The room claims in an anchor's visible text, as a shortened room link
+/// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`): after a
+/// contract claim (see [`label_claimed_ids`]), every run that could be a key
+/// (12+ long, or 8+ with a digit, or a capital after the first character) and is not
+/// itself a contract claim, however the label spells `room`, whether it does,
+/// and whatever separates them. This errs towards claiming: a label that
+/// names a room after its contract (`freenet:raAqMhMG (FreenetDevs)`) is read
+/// as a claim too, which only matters over a link that opens a room. Text
+/// with no contract claim claims no room, as a short id claims nothing
+/// without its `freenet:` marker.
+fn label_claimed_rooms(inner: &str) -> Vec<String> {
+    // 12+ counts whatever it holds: a key's shown prefix can be all
+    // lowercase after its first character.
+    let id_like = |run: &str| {
+        let len = run.chars().count();
+        len >= 12
+            || len >= 8
+                && (run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
+                    || run.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+    };
+    label_runs(inner)
+        .into_iter()
+        .skip_while(|(_, claim)| !claim)
+        .filter(|(run, claim)| !claim && id_like(run))
+        .map(|(run, _)| run)
+        .collect()
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::label_rooms_contradict_destination (parity rule: same inputs, same verdict; see module docs)
+/// True if any of `texts` (a label and its tooltips) claims a room (see
+/// [`label_claimed_rooms`]) that `href` does not open. The page opens the
+/// query's `room` parameter, unless the query also carries an `invitation`,
+/// which it joins instead: so a room claim over an invitation contradicts,
+/// and over a room every claim must start every `room` value. A claim shorter
+/// than the 12 characters River shows contradicts unless it is the whole
+/// value, since 8 are cheap to grind into a new owner key. A destination that
+/// opens no room is not misdirected by an id in its label (a commit hash, a
+/// section anchor), and is left alone. Without this, the shortened label of
+/// one room could be written by hand over a link to another.
+fn label_rooms_contradict_destination(texts: &[&str], href: &str) -> bool {
+    let claims: Vec<String> = texts.iter().flat_map(|t| label_claimed_rooms(t)).collect();
+    if claims.is_empty() {
+        return false;
+    }
+    // The query the link opens: a gateway URL on any host is rewritten to its
+    // contract path, so read that (`https://h?room=<A>/v1/contract/web/…?room=<B>`
+    // opens B).
+    let rewritten = rewrite_freenet_href(href);
+    let href = rewritten.as_deref().unwrap_or(href);
+    if !query_values(href, "invitation").is_empty() {
+        return true;
+    }
+    let rooms = query_values(href, "room");
+    claims.iter().any(|claim| {
+        rooms.iter().any(|room| {
+            !room.starts_with(claim.as_str())
+                || (claim.chars().count() < 12 && claim.chars().count() < room.chars().count())
+        })
+    })
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::query_values (parity rule: same inputs, same verdict; see module docs)
+/// The values of parameter `name` in `href`'s query, names and values decoded
+/// as `URLSearchParams` decodes them (`+` is a space, percent-escapes decoded).
+fn query_values(href: &str, name: &str) -> Vec<String> {
+    // Native: `href` is the destination as the parser decoded it.
+    let before_fragment = href.split_once('#').map_or(href, |(h, _)| h);
+    let Some((_, query)) = before_fragment.split_once('?') else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (form_decode(k) == name).then(|| form_decode(v))
+        })
+        .collect()
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::form_decode (parity rule: same inputs, same verdict; see module docs)
+/// `application/x-www-form-urlencoded` decoding, lossy: `+` is a space and
+/// `%XX` the byte it names; an invalid escape is kept as it is.
+fn form_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], escape) {
+            (_, Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (b, None) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // keep in sync with ui/src/components/conversation/markdown.rs::has_scheme_and_authority (parity rule: same inputs, same verdict; see module docs)
@@ -1184,13 +1384,20 @@ fn is_base58_char(c: char) -> bool {
 /// The browser resolves the absolute path against the current page's origin,
 /// so the rewritten link points at whichever gateway River is loaded from —
 /// fixing pasted links that hard-code the sender's local gateway address.
+/// A protocol-relative `//host/…` takes the page's scheme, as
+/// `node_destination` reads it, so it is rewritten too rather than left to
+/// open that host.
 fn rewrite_freenet_href(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("//") {
+        return rewrite_freenet_href(&format!("http://{rest}"));
+    }
     Some(parse_freenet_web_url(url)?.absolute_path.to_string())
 }
 
 // keep in sync with ui/src/components/conversation/markdown.rs::beautify_freenet_label (parity rule: same inputs, same verdict; see module docs)
 /// If `url` is a Freenet web-contract URL, return a beautified label like
-/// `freenet:UDzGbcWr` or `freenet:UDzGbcWr/index.html`. Returns None for any
+/// `freenet:UDzGbcWr`, `freenet:UDzGbcWr/index.html`, or for a room link
+/// `freenet:raAqMhMG/?room=9Y8SCSHK8mAG`. Returns None for any
 /// other URL so the caller falls back to the original link text.
 fn beautify_freenet_label(url: &str) -> Option<String> {
     let parsed = parse_freenet_web_url(url)?;
@@ -1201,15 +1408,23 @@ fn beautify_freenet_label(url: &str) -> Option<String> {
     if parsed.suffix.contains(['<', '>', '"']) {
         return None;
     }
+    let id_prefix = &parsed.contract_id[..8];
+    // A room link (River's `?room=<owner key>`) names a second id on
+    // purpose: shorten both, the contract first. The key keeps 12 characters,
+    // since it is all that tells two rooms of one app apart and a key is
+    // free to make (`label_rooms_contradict_destination` holds a hand-written
+    // copy of this label to its destination).
+    if let Some(key) = room_link_key(parsed.suffix) {
+        return Some(format!("freenet:{id_prefix}/?room={}", &key[..12]));
+    }
     // The label shows only an 8-character id prefix, so the rest of it must
     // not read as a Freenet link of its own: `…/web/<B>/freenet:<A>` would
     // otherwise read as a link to A. Show such a URL in full instead.
     let suffix_seen = super::visual_fold::visual_ascii(parsed.suffix).to_ascii_lowercase();
-    let names_a_contract = parsed
-        .suffix
-        .split(|c: char| !is_base58_char(c))
-        .any(super::share_link::is_valid_contract_id);
-    if suffix_seen.contains("freenet") || suffix_seen.contains("contract/web") || names_a_contract {
+    if suffix_seen.contains("freenet")
+        || suffix_seen.contains("contract/web")
+        || suffix_names_a_contract(parsed.suffix)
+    {
         return None;
     }
     // A bare trailing slash adds no information; drop it.
@@ -1218,8 +1433,42 @@ fn beautify_freenet_label(url: &str) -> Option<String> {
     } else {
         parsed.suffix
     };
-    let id_prefix = &parsed.contract_id[..8];
     Some(format!("freenet:{id_prefix}{suffix}"))
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::room_link_key (parity rule: same inputs, same verdict; see module docs)
+/// The owner key of a room link (River's shape, though any web contract may
+/// use it): `suffix` must be exactly `/?room=<key>` with a key of contract-id
+/// shape, and nothing else (no other parameter, fragment or path). Anything
+/// else is judged as any other suffix.
+fn room_link_key(suffix: &str) -> Option<&str> {
+    let key = suffix.strip_prefix("/?room=")?;
+    super::share_link::is_valid_contract_id(key).then_some(key)
+}
+
+// keep in sync with ui/src/components/conversation/markdown.rs::suffix_names_a_contract (parity rule: same inputs, same verdict; see module docs)
+/// True if `suffix` holds a contract id as a token of its own: a run of base58
+/// characters between anything else, a percent-escape (`%3D`) included, since
+/// it reads as a separator.
+fn suffix_names_a_contract(suffix: &str) -> bool {
+    let bytes = suffix.as_bytes();
+    let mut seen = String::with_capacity(suffix.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            seen.push(' ');
+            i += 3;
+        } else {
+            // A non-ASCII byte becomes a non-ASCII char, never base58.
+            seen.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    seen.split(|c: char| !is_base58_char(c))
+        .any(super::share_link::is_valid_contract_id)
 }
 
 #[cfg(test)]
@@ -2320,6 +2569,9 @@ mod tests {
             format!("| x |\n|-|\n| freenet:{a}/p |"),
             "[docs](/docs) [x](javascript:alert(1))".to_string(),
             format!("[@m]({}:member) freenet:{a}", model::mention_scheme()),
+            format!("http://h.example/v1/contract/web/{b}/docs#GettingStarted"),
+            format!("http://h.example/v1/contract/web/{a}/?room={ROOM_KEY}"),
+            format!("http://h.example/v1/contract/web/{a}/?room=lobby2024"),
         ] {
             let once = prepare(&md);
             assert_eq!(prepare(&once), once, "{md:?}");
@@ -2401,9 +2653,283 @@ mod tests {
         assert_eq!(beautify_freenet_label("https://example.com/x"), None);
     }
 
+    /// The owner key of a River room, as a `?room=` link carries it. It has
+    /// the shape of a contract id (base58 of 32 bytes).
+    const ROOM_KEY: &str = "9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
+
+    #[test]
+    fn room_link_label_shortened() {
+        for (container, key) in [(RIVER_ID, ROOM_KEY), (SAMPLE_ID_2, SAMPLE_ID)] {
+            let path = format!("/v1/contract/web/{container}/?room={key}");
+            let label = format!("freenet:{}/?room={}", &container[..8], &key[..12]);
+            let url = format!("http://127.0.0.1:7509{path}");
+            for text in [url.clone(), format!("Join: {url}"), format!("<{url}>")] {
+                one_link(&text, &local(&path), &label);
+            }
+            // The shortened label names only its own destination.
+            assert_eq!(label_claimed_ids(&label), vec![container[..8].to_string()]);
+            assert!(!label_contradicts_destination(
+                &label,
+                None,
+                &[],
+                Some(container.to_string())
+            ));
+        }
+    }
+
+    #[test]
+    fn room_link_exception_is_exact() {
+        let (b, a) = (SAMPLE_ID_2, SAMPLE_ID);
+        for suffix in [
+            format!("/freenet:{a}"),
+            format!("/?x={a}"),
+            format!("/?room={a}&x={a}"),
+            format!("/?room={a}&room={ROOM_KEY}"),
+            format!("/?room={a}&x=1"),
+            format!("/?x=1&room={a}"),
+            format!("/?room={a}#{a}"),
+            format!("/?room={a}#f"),
+            format!("/?room={a}/"),
+            format!("/?room={a}%20"),
+            format!("/#{a}"),
+            format!("/#?room={a}"),
+            format!("/{a}/"),
+            format!("/{a}/?room={a}"),
+            format!("/x/?room={a}"),
+            format!("?room={a}"),
+            format!("/?ROOM={a}"),
+            format!("/?room%3D{a}"),
+            format!("/?r\u{043E}om={a}"),
+            format!("/\u{FF1F}room={a}"),
+        ] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}{suffix}");
+            assert_eq!(beautify_freenet_label(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn percent_escape_does_not_hide_an_id() {
+        let (b, a) = (SAMPLE_ID_2, SAMPLE_ID);
+        for suffix in [
+            format!("/?next=%2F{a}"),
+            format!("/?q=%3d{a}%20x"),
+            format!("/%E2%80%8B{a}"),
+        ] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}{suffix}");
+            assert_eq!(beautify_freenet_label(&url), None, "{url}");
+        }
+        let url = format!("http://127.0.0.1:7509/v1/contract/web/{b}/?q=%zz1");
+        assert_eq!(
+            beautify_freenet_label(&url),
+            Some(format!("freenet:{}/?q=%zz1", &b[..8]))
+        );
+    }
+
+    #[test]
+    fn room_link_with_a_non_id_value_keeps_its_suffix() {
+        let long = format!("{SAMPLE_ID}{SAMPLE_ID}");
+        for value in ["abc123", long.as_str()] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={value}");
+            assert_eq!(
+                beautify_freenet_label(&url),
+                Some(format!("freenet:{}/?room={value}", &RIVER_ID[..8]))
+            );
+        }
+    }
+
+    /// A room's freenet.org/open share link is a share link, not a node URL:
+    /// it keeps its own rendering.
+    #[test]
+    fn room_share_link_unaffected() {
+        let link = format!("https://freenet.org/open#{RIVER_ID}/?room={ROOM_KEY}");
+        one_link(
+            &link,
+            &local(&format!("/v1/contract/web/{RIVER_ID}/?room={ROOM_KEY}")),
+            &link,
+        );
+    }
+
+    /// A 43-character id (32 bytes with a small first byte) works as either id.
+    const ID_43: &str = "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw";
+
+    #[test]
+    fn room_link_with_43_character_ids_shortened() {
+        for (container, key) in [(RIVER_ID, ID_43), (ID_43, ROOM_KEY)] {
+            let url = format!("http://h.example/v1/contract/web/{container}/?room={key}");
+            assert_eq!(
+                beautify_freenet_label(&url),
+                Some(format!("freenet:{}/?room={}", &container[..8], &key[..12]))
+            );
+        }
+    }
+
+    /// With an `&`, which is not the room shape. (The web's `&amp;` case: the
+    /// parser here hands over the decoded text.)
+    #[test]
+    fn room_link_in_context() {
+        let path = format!("/v1/contract/web/{RIVER_ID}/?room={ROOM_KEY}&x=1");
+        one_link(
+            &format!("http://127.0.0.1:7509{path}"),
+            &local(&path),
+            &format!("http://127.0.0.1:7509{path}"),
+        );
+    }
+
+    #[test]
+    fn room_link_with_a_non_key_keeps_its_suffix() {
+        let z44 = "z".repeat(44);
+        for value in [z44.as_str(), &ROOM_KEY[..42]] {
+            let url = format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={value}");
+            assert_eq!(
+                beautify_freenet_label(&url),
+                Some(format!("freenet:{}/?room={value}", &RIVER_ID[..8]))
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_written_room_label_must_match_its_room() {
+        let other = SAMPLE_ID;
+        let c8 = &RIVER_ID[..8];
+        let k12 = &ROOM_KEY[..12];
+        let real = format!("freenet:{c8}/?room={k12}");
+        let node = |q: &str| format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/{q}");
+        let to_real = node(&format!("?room={ROOM_KEY}"));
+        let to_other = node(&format!("?room={other}"));
+        let linked = |md: &str| !opens(&prepare(md)).is_empty();
+        let honest = [
+            // The label's room is the destination's (other parameters and
+            // escapes in the destination are fine; a short value shown whole).
+            (real.clone(), to_real.clone()),
+            (real.clone(), node(&format!("?room={ROOM_KEY}&x=1"))),
+            (real.clone(), node(&format!("?room=%39{}", &ROOM_KEY[1..]))),
+            (
+                format!("freenet:{c8}/?room=lobby2024"),
+                node("?room=lobby2024"),
+            ),
+            // A word in the path is not an id.
+            (
+                format!("freenet:{c8}/settings?room={k12}"),
+                node(&format!("settings?room={ROOM_KEY}")),
+            ),
+            // Prose that is no id, or an id over a destination that opens no room.
+            (format!("freenet:{c8} \u{2014} River 2024Release"), node("")),
+            (format!("freenet:{c8} documentation"), node("docs")),
+            // A destination that opens no room is not misdirected by an id.
+            (real.clone(), node("")),
+            (real.clone(), node(&format!("#?room={ROOM_KEY}"))),
+            (real.clone(), node(&format!("?ROOM={other}"))),
+            (
+                format!("freenet:{c8}/docs#GettingStarted"),
+                node("docs#GettingStarted"),
+            ),
+            // No contract claim, no room claim (as a short id claims nothing
+            // without its `freenet:` marker).
+            ("Lobby".to_string(), to_other.clone()),
+            ("River room: FreenetDevs".to_string(), to_other.clone()),
+            // A visible break after `Freenet` is no marker.
+            ("Freenet\u{4E0A}Lobby2024".to_string(), node("docs")),
+            ("Freenet\u{2014}WebAssembly".to_string(), node("docs")),
+            ("Freenet\u{306E}Release2024".to_string(), node("docs")),
+            ("Freenet\u{1F680}Release2024".to_string(), node("docs")),
+            (format!("room={k12}"), to_other.clone()),
+        ];
+        for (label, dest) in honest {
+            let md = format!("[{label}]({dest})");
+            assert!(linked(&md), "{md}: {}", prepare(&md));
+        }
+        for md in [
+            format!("[{real}]({to_other})"),
+            format!(
+                "[{real}]({})",
+                node(&format!("?room={ROOM_KEY}&room={other}"))
+            ),
+            format!(
+                "[{real}]({})",
+                node(&format!("?invitation=abc&room={ROOM_KEY}"))
+            ),
+            format!("[{real}]({})", node("?invitation=abc")),
+            format!(
+                "[{real}]({})",
+                node(&format!("?%72oom={other}&room={ROOM_KEY}"))
+            ),
+            // 8 characters are cheap to grind into a new owner key.
+            format!("[freenet:{c8}/?room={}]({to_real})", &ROOM_KEY[..8]),
+            // However `room` is spelled, or left out, and whatever separates.
+            format!("[freenet:{c8}/?roorn={k12}]({to_other})"),
+            format!("[freenet:{c8}/?room= {k12}]({to_other})"),
+            format!("[freenet:{c8} /?room={k12}]({to_other})"),
+            format!("[freenet:{c8}/?room\u{FE66} {k12}]({to_other})"),
+            format!("[freenet:{c8}/?room {k12}]({to_other})"),
+            // A room named after the contract claim reads as a claim (fails safe).
+            format!("[{real} (FreenetDevs)]({to_real})"),
+            format!("[freenet\u{0703}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{2982}{c8}/?room={k12}]({to_other})"),
+            // Marks the fold leaves alone, in or next to the marker.
+            format!("[freenet\u{05BC}:{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0951}:{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet:{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet:{}]({})", &SAMPLE_ID[..8], node("")),
+            format!("[freenet\u{05BC}\u{0703}{c8}/?room={k12}]({to_other})"),
+            format!("[fre\u{05BC}enet\u{2982}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0C03}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{1D108}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{205D}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0C03}//{c8}/?room={k12}]({to_other})"),
+            // The query the rewritten link opens, not one before its path.
+            format!(
+                "[{real}](https://h.example?room={ROOM_KEY}/v1/contract/web/{RIVER_ID}/?room={other})"
+            ),
+            format!(
+                "[{real}](//h.example?room={ROOM_KEY}/v1/contract/web/{RIVER_ID}/?room={other})"
+            ),
+            format!("[{real}](//h.example#x/v1/contract/web/{RIVER_ID}/?room={other})"),
+            format!("[freenet\u{0C03}{}]({})", &SAMPLE_ID[..8], node("")),
+            // A prefix with no digit and no inner capital.
+            format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
+            // A marker-only colon look-alike inside an id still joins it.
+            format!(
+                "[{}\u{0703}{}]({})",
+                &SAMPLE_ID[..22],
+                &SAMPLE_ID[22..],
+                node("")
+            ),
+            // Longer than the value the destination opens.
+            format!("[{real}]({})", node("?room=lobby")),
+            format!("[freenet:{c8}/?r0om={k12}]({to_other})"),
+            format!("[freenet:{c8}/{k12}]({to_other})"),
+            format!("[freenet:{c8}/?room\u{FE66}{k12}]({to_other})"),
+            format!("[freenet:{c8}/?room\u{30A0}{k12}]({to_other})"),
+            format!("[freenet:{c8}/?r\u{0966}om={k12}]({to_other})"),
+            format!("[freenet:{c8}/?\u{FF52}\u{FF4F}\u{FF4F}\u{FF4D}\u{FF1D}{k12}]({to_other})"),
+            // A character the fold leaves alone, inside the key: never a prefix.
+            format!("[freenet:{c8}/?room=9Y8S\u{03BB}SHK8mAG]({to_real})"),
+            // The tooltip, an image in the label, a bare link's tooltip.
+            format!("[Lobby]({to_other} \"{real}\")"),
+            format!("[![{real}](x.png)]({to_other})"),
+            format!("[{to_other}]({to_other} \"{real}\")"),
+            // An image tooltip (the web drops it).
+            format!("[![x](y.png \"{real}\")]({to_other})"),
+        ] {
+            assert!(!linked(&md), "{md}: {}", prepare(&md));
+        }
+    }
+
+    #[test]
+    fn query_values_decode_like_url_search_params() {
+        let href = "/x/?room=a%2Bb+c&%72oom=d&x=room%3De&room#room=f";
+        assert_eq!(query_values(href, "room"), vec!["a+b c", "d", ""]);
+        assert_eq!(query_values("/x/#?room=1", "room"), Vec::<String>::new());
+        assert_eq!(form_decode("%zz%4"), "%zz%4");
+    }
+
     #[test]
     fn href_rewrite_cases() {
         let id = SAMPLE_ID;
+        assert_eq!(
+            rewrite_freenet_href(&format!("//gw.example/v1/contract/web/{id}/x")),
+            Some(format!("/v1/contract/web/{id}/x"))
+        );
         assert_eq!(
             rewrite_freenet_href(&format!("http://127.0.0.1:7509/v1/contract/web/{id}/foo")),
             Some(format!("/v1/contract/web/{id}/foo"))
