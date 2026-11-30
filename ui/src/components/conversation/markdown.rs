@@ -900,6 +900,10 @@ fn label_contradicts_destination(
 /// [`label_seen_text`]); it can never be a prefix of an ASCII id.
 const JOINED: char = '\u{FFFD}';
 
+/// Placeholder for a run of non-ASCII characters that separates, as it looks,
+/// but is not a space (punctuation, a CJK character): [`label_seen_text`].
+const SEPARATED: char = '\u{FFFC}';
+
 /// An anchor's visible text as the claim checks read it: decoded, look-alikes
 /// folded to ASCII, invisible characters dropped, and a non-ASCII run inside
 /// an id kept as one [`JOINED`]. See [`label_contradicts_destination`].
@@ -1006,7 +1010,10 @@ fn label_seen_text(inner: &str) -> String {
         if flanked {
             text.push(JOINED);
         } else if !on_marker {
-            text.push(' ');
+            // A space where one shows; any other separator stays one too, but
+            // not a space (see [`label_claimed_rooms`]).
+            let shows_a_space = run.iter().any(|c| c.is_whitespace());
+            text.push(if shows_a_space { ' ' } else { SEPARATED });
         }
         k = run_end;
     }
@@ -1018,13 +1025,14 @@ fn label_seen_text(inner: &str) -> String {
 fn label_claimed_ids(inner: &str) -> Vec<String> {
     label_runs(inner)
         .into_iter()
-        .filter_map(|(run, claim)| claim.then_some(run))
+        .filter_map(|(run, claim, _)| claim.then_some(run))
         .collect()
 }
 
 /// Every run of id characters in an anchor's visible text, in order, each with
-/// whether it is a contract-id claim.
-fn label_runs(inner: &str) -> Vec<(String, bool)> {
+/// whether it is a contract-id claim and whether a visible space separates it
+/// from the run before.
+fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
     let text = label_seen_text(inner);
     let lower = text.to_ascii_lowercase();
     // Runs are over ASCII letters and digits, not just base58: `O`, `0`, `I`
@@ -1032,7 +1040,8 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
     // prefix of a real id.
     let in_run = |c: char| c.is_ascii_alphanumeric() || c == JOINED;
     let mut runs = Vec::new();
-    let flush = |start: usize, end: usize, runs: &mut Vec<(String, bool)>| {
+    let mut prev_end = 0;
+    let mut flush = |start: usize, end: usize, runs: &mut Vec<(String, bool, bool)>| {
         let run = &text[start..end];
         let len = run.chars().count();
         let has_upper = run.chars().any(|c| c.is_ascii_uppercase());
@@ -1044,7 +1053,9 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
         let after_marker = lower[..start].trim_end_matches('/').ends_with("freenet:");
         let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
-        runs.push((run.to_string(), claim));
+        let spaced = text[prev_end..start].contains(char::is_whitespace);
+        prev_end = end;
+        runs.push((run.to_string(), claim, spaced));
     };
     let mut run_start: Option<usize> = None;
     for (i, c) in text.char_indices() {
@@ -1063,47 +1074,60 @@ fn label_runs(inner: &str) -> Vec<(String, bool)> {
     runs
 }
 
-/// The room claims in an anchor's visible text: once the text has claimed a
-/// contract (`freenet:raAqMhMG`, see [`label_claimed_ids`]), every later run
-/// that looks like an id (8+ long, with a digit or a capital after the first
-/// character) and is not itself a contract claim, as a shortened room link
-/// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`). It does not
-/// depend on how the label spells `room`, or whether it does, and text with
-/// no contract claim (`River room: FreenetDevs`) claims no room, as a short
-/// id claims nothing without its `freenet:` marker.
+/// The room claims in an anchor's visible text, as a shortened room link
+/// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`): after a
+/// contract claim (see [`label_claimed_ids`]), every run up to the next
+/// visible space that looks like an id (8+ long, with a digit or a capital
+/// after the first character) and is not itself a contract claim. It does not
+/// depend on how the label spells `room`, or whether it does. Text after a
+/// space is prose (`freenet:raAqMhMG (FreenetDevs)`), and text with no
+/// contract claim claims no room, as a short id claims nothing without its
+/// `freenet:` marker.
 fn label_claimed_rooms(inner: &str) -> Vec<String> {
     let id_like = |run: &str| {
         run.chars().count() >= 8
             && (run.chars().any(|c| c.is_ascii_digit() || c == JOINED)
                 || run.chars().skip(1).any(|c| c.is_ascii_uppercase()))
     };
-    label_runs(inner)
-        .into_iter()
-        .skip_while(|(_, claim)| !claim)
-        .filter(|(run, claim)| !claim && id_like(run))
-        .map(|(run, _)| run)
-        .collect()
+    let mut rooms = Vec::new();
+    let mut after_claim = false;
+    for (run, claim, spaced) in label_runs(inner) {
+        if claim {
+            after_claim = true;
+        } else if spaced {
+            after_claim = false;
+        }
+        if after_claim && !claim && id_like(&run) {
+            rooms.push(run);
+        }
+    }
+    rooms
 }
 
 /// True if any of `texts` (a label and its tooltips) claims a room (see
 /// [`label_claimed_rooms`]) that `href` does not open. The page opens the
-/// query's `room` parameter unless the query also carries an `invitation`, so
-/// there must be a `room`, no `invitation`, and every `room` value must start
-/// with every claim. Without this, the shortened label of one room could be
-/// written by hand over a link to another. A claim shorter than the 12
-/// characters River shows always contradicts: 8 are cheap to grind into a
-/// new owner key. (A short handle, about 22 characters, is shown whole.)
+/// query's `room` parameter, unless the query also carries an `invitation`,
+/// which it joins instead: so a room claim over an invitation contradicts,
+/// and over a room every claim must start every `room` value. A claim shorter
+/// than the 12 characters River shows contradicts unless it is the whole
+/// value, since 8 are cheap to grind into a new owner key. A destination that
+/// opens no room is not misdirected by an id in its label (a commit hash, a
+/// section anchor), and is left alone. Without this, the shortened label of
+/// one room could be written by hand over a link to another.
 fn label_rooms_contradict_destination(texts: &[&str], href: &str) -> bool {
     let claims: Vec<String> = texts.iter().flat_map(|t| label_claimed_rooms(t)).collect();
     if claims.is_empty() {
         return false;
     }
-    let rooms = query_values(href, "room");
-    if rooms.is_empty() || !query_values(href, "invitation").is_empty() {
+    if !query_values(href, "invitation").is_empty() {
         return true;
     }
+    let rooms = query_values(href, "room");
     claims.iter().any(|claim| {
-        claim.chars().count() < 12 || rooms.iter().any(|room| !room.starts_with(claim.as_str()))
+        rooms.iter().any(|room| {
+            !room.starts_with(claim.as_str())
+                || (claim.chars().count() < 12 && claim.len() < room.len())
+        })
     })
 }
 
@@ -3602,35 +3626,48 @@ mod tests {
         let to_real = node(&format!("?room={ROOM_KEY}"));
         let to_other = node(&format!("?room={other}"));
         let linked = |md: &str| message_to_html(md).contains("<a ");
-        // Honest: the label's room is the destination's (other parameters
-        // and escapes in the destination are fine), or it names no room.
-        for (label, dest) in [
+        let honest = [
+            // The label's room is the destination's (other parameters and
+            // escapes in the destination are fine; a short value shown whole).
             (real.clone(), to_real.clone()),
             (real.clone(), node(&format!("?room={ROOM_KEY}&x=1"))),
             (real.clone(), node(&format!("?room=%39{}", &ROOM_KEY[1..]))),
-            (format!("freenet:{c8} (River)"), to_other.clone()),
+            (
+                format!("freenet:{c8}/?room=lobby2024"),
+                node("?room=lobby2024"),
+            ),
+            // A word in the path is not an id.
+            (
+                format!("freenet:{c8}/settings?room={k12}"),
+                node(&format!("settings?room={ROOM_KEY}")),
+            ),
+            // Prose after a space.
+            (format!("{real} (FreenetDevs)"), to_real.clone()),
+            (
+                format!("freenet:{c8} \u{2014} River 2024Release"),
+                to_other.clone(),
+            ),
             (format!("freenet:{c8} documentation"), to_other.clone()),
-            (format!("freenet:{c8}/index.html"), to_other.clone()),
-        ] {
+            // A destination that opens no room is not misdirected by an id.
+            (real.clone(), node("")),
+            (real.clone(), node(&format!("#?room={ROOM_KEY}"))),
+            (real.clone(), node(&format!("?ROOM={other}"))),
+            (
+                format!("freenet:{c8}/docs#GettingStarted"),
+                node("docs#GettingStarted"),
+            ),
+            // No contract claim, no room claim (as a short id claims nothing
+            // without its `freenet:` marker).
+            ("Lobby".to_string(), to_other.clone()),
+            ("River room: FreenetDevs".to_string(), to_other.clone()),
+            (format!("room={k12}"), to_other.clone()),
+        ];
+        for (label, dest) in honest {
             let md = format!("[{label}]({dest})");
-            assert!(linked(&md), "{md}: {}", message_to_html(&md));
-        }
-        // Text with no contract claim claims no room, however it reads (as a
-        // short id claims nothing without its `freenet:` marker).
-        for label in [
-            "Lobby",
-            "River room: FreenetDevs",
-            "Room: Developers",
-            "Chatroom JavaScript",
-            "room=general-chat-2024",
-            &format!("room={k12}"),
-        ] {
-            let md = format!("[{label}]({to_other})");
             assert!(linked(&md), "{md}: {}", message_to_html(&md));
         }
         for md in [
             format!("[{real}]({to_other})"),
-            format!("[{real}]({})", node("")),
             format!(
                 "[{real}]({})",
                 node(&format!("?room={ROOM_KEY}&room={other}"))
@@ -3639,20 +3676,19 @@ mod tests {
                 "[{real}]({})",
                 node(&format!("?invitation=abc&room={ROOM_KEY}"))
             ),
+            format!("[{real}]({})", node("?invitation=abc")),
             format!(
                 "[{real}]({})",
                 node(&format!("?%72oom={other}&room={ROOM_KEY}"))
             ),
-            format!("[{real}]({})", node(&format!("#?room={ROOM_KEY}"))),
-            format!("[{real}]({})", node(&format!("?ROOM={ROOM_KEY}"))),
             // 8 characters are cheap to grind into a new owner key.
             format!("[freenet:{c8}/?room={}]({to_real})", &ROOM_KEY[..8]),
-            // However `room` is spelled, or left out.
+            // However `room` is spelled, or left out, and whatever separates.
             format!("[freenet:{c8}/?roorn={k12}]({to_other})"),
             format!("[freenet:{c8}/?r0om={k12}]({to_other})"),
             format!("[freenet:{c8}/{k12}]({to_other})"),
-            format!("[freenet:{c8} room = {k12}]({to_other})"),
             format!("[freenet:{c8}/?room\u{FE66}{k12}]({to_other})"),
+            format!("[freenet:{c8}/?room\u{30A0}{k12}]({to_other})"),
             format!("[freenet:{c8}/?r\u{0966}om={k12}]({to_other})"),
             format!("[freenet:{c8}/?\u{FF52}\u{FF4F}\u{FF4F}\u{FF4D}\u{FF1D}{k12}]({to_other})"),
             // A character the fold leaves alone, inside the key: never a prefix.
