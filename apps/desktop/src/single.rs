@@ -129,6 +129,21 @@ fn acquire_with(
     Ok(Start::Running { asked: false })
 }
 
+/// Whether a River holds the lock in `dir` now. It takes the lock for an instant to find out and
+/// asks the holder nothing, so it is safe from a program that is only deciding what to do.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_running(dir: &Path) -> std::io::Result<bool> {
+    if !dir.join(LOCK_FILE).exists() {
+        return Ok(false);
+    }
+    let lock = open_lock(dir)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
 fn open_lock(dir: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -408,6 +423,16 @@ mod tests {
         assert_eq!(next(&shown), Some("token-1".to_owned()));
         assert!(second(dir.path(), None));
         assert_eq!(next(&shown), None);
+    }
+
+    #[test]
+    fn a_running_river_is_seen_without_being_asked_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_running(dir.path()).unwrap(), "no lock file yet");
+        let guard = first_in(dir.path());
+        assert!(is_running(dir.path()).unwrap());
+        guard.release();
+        assert!(!is_running(dir.path()).unwrap());
     }
 
     #[test]

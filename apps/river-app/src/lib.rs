@@ -16,6 +16,7 @@ mod node_ui_tests;
 pub mod notify;
 mod notify_actions;
 pub mod rooms;
+pub mod self_install;
 pub mod setup;
 pub mod signed_time;
 pub mod system_info;
@@ -103,6 +104,9 @@ pub struct RiverApp {
     /// A node the person typed, kept until it has answered as Freenet: a typo must not become
     /// the saved choice.
     pending_save: Option<NodeChoice>,
+    /// Set in the window a Windows `river.exe` opens to offer installing itself, which shows
+    /// that screen instead of any other ([`self_install`]).
+    self_install: Option<self_install::SelfInstall>,
 }
 
 /// How often the running node's version is looked at, to notice that it updated itself.
@@ -228,6 +232,7 @@ impl RiverApp {
             pending_notice: None,
             node_generation: 0,
             pending_save: None,
+            self_install: None,
         }
     }
 
@@ -314,6 +319,7 @@ impl RiverApp {
             pending_notice: None,
             node_generation: link_generation,
             pending_save: None,
+            self_install: None,
         }
     }
 
@@ -1659,6 +1665,47 @@ pub const SCENES: &[Scene] = &[
         )));
     }),
     ("not-installed", |s| s.setup = Setup::NotInstalled),
+    ("self-install", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Offer,
+        ))
+    }),
+    ("self-install-update", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Update {
+                installed: "0.1.3".into(),
+            },
+            "0.1.4",
+            self_install::Stage::Offer,
+        ))
+    }),
+    ("self-install-working", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Working,
+        ))
+    }),
+    ("self-install-done", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Update {
+                installed: "0.1.3".into(),
+            },
+            "0.1.4",
+            self_install::Stage::Done(self_install::STILL_RUNNING.into()),
+        ))
+    }),
+    ("self-install-failed", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Failed(
+                "couldn't copy River to C:\\Users\\Ana\\AppData\\Local\\Programs\\River: access is denied".into(),
+            ),
+        ))
+    }),
     ("finding-release", |s| {
         s.setup = Setup::Installing(InstallStep::FindingRelease)
     }),
@@ -3312,6 +3359,33 @@ pub fn app(make: impl FnOnce(AppHandle<RiverApp>) -> RiverApp + 'static) -> rune
     app.init(move || make(handle))
 }
 
+/// The window a Windows `river.exe` opens to offer installing itself, before (and instead of)
+/// the app. `kind` says what installing would do to what is already there.
+pub fn self_install_app(
+    host: std::sync::Arc<dyn self_install::SelfInstallHost>,
+    kind: self_install::Kind,
+    version: &str,
+) -> rune::App<RiverApp> {
+    let version = version.to_owned();
+    let spec = AppSpec {
+        size: SELF_INSTALL_SIZE,
+        min_size: Some(SELF_INSTALL_SIZE),
+        ..spec()
+    };
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    app.init(move || {
+        let mut s = RiverApp::detached();
+        s.self_install = Some(self_install::SelfInstall::live(
+            kind, &version, host, handle,
+        ));
+        s
+    })
+}
+
+/// The install window's size, in points: the card with room around it.
+pub const SELF_INSTALL_SIZE: (f32, f32) = (560.0, 520.0);
+
 pub fn view(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
     // The theme of this frame: the Appearance setting, or the system's when it says so.
     chat::style::set_dark(s.chat.theme().dark(cx.system_dark()));
@@ -3324,6 +3398,9 @@ fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
     let k = Kit::neutral(chat::style::is_dark());
     let logo = s.logo.as_ref().map(|l| l.image.pixels());
     let t = (&palette, logo);
+    if let Some(install) = &s.self_install {
+        return self_install_screen(install, t, &k, &palette);
+    }
     let node = &s.chat.node.choice;
     let existing = node.is_existing_node();
     let at = node.address.authority();
@@ -3473,6 +3550,83 @@ fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
                 .key("node-status-open"),
         ),
         layer,
+    )
+}
+
+/// The offer to install this `river.exe` for the user ([`self_install`]).
+fn self_install_screen(
+    i: &self_install::SelfInstall,
+    t: Look,
+    k: &Kit,
+    palette: &chat::style::Palette,
+) -> El {
+    use self_install::Stage;
+    let install_button = |label: &str| {
+        Button::new(label.to_owned())
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut RiverApp| {
+                if let Some(i) = s.self_install.as_mut() {
+                    i.start();
+                }
+            })
+            .build(k)
+            .key("self-install")
+    };
+    let run_button = Button::new("Run without installing")
+        .variant(ButtonVariant::Ghost)
+        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
+            if let Some(i) = s.self_install.as_mut() {
+                i.run_here(tx);
+            }
+        })
+        .build(k)
+        .key("self-install-run-here");
+    let body = match &i.stage {
+        Stage::Offer => panel(
+            t,
+            i.kind.title(),
+            &i.kind.body(&i.version),
+            None,
+            vec![install_button(i.kind.button()), run_button],
+        ),
+        Stage::Working => panel(
+            t,
+            "Installing River…",
+            "This takes a few seconds.",
+            None,
+            vec![],
+        ),
+        Stage::Done(words) => panel(
+            t,
+            "River is installed",
+            words,
+            None,
+            vec![
+                Button::new("Close")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press_tx(|_: &mut RiverApp, tx: &mut Tx| tx.quit())
+                    .build(k)
+                    .key("self-install-close"),
+            ],
+        ),
+        Stage::Failed(words) => panel(
+            t,
+            "River was not installed",
+            words,
+            None,
+            vec![install_button("Try again"), run_button],
+        ),
+    };
+    rune_kit::root(
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .center()
+            .padding(24.0)
+            .fill(palette.rail)
+            .child(body),
+        Vec::new(),
     )
 }
 
@@ -4007,6 +4161,9 @@ mod tests {
     #[test]
     fn every_screen_has_a_scene() {
         fn screen(app: &RiverApp) -> &'static str {
+            if app.self_install.is_some() {
+                return "self-install";
+            }
             match &app.setup {
                 Setup::Checking => "checking",
                 Setup::NotInstalled => "not-installed",
@@ -4046,7 +4203,7 @@ mod tests {
             .collect();
         covered.sort();
         covered.dedup();
-        assert_eq!(covered.len(), 18, "{covered:?}");
+        assert_eq!(covered.len(), 19, "{covered:?}");
     }
 
     /// The logo is a gradient SVG shared with the web UI; this fails if an edit there breaks

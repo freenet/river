@@ -20,7 +20,8 @@ Releases are GitHub releases under `river-desktop-v<version>` tags, built and si
 | `River-<v>-macos-universal.zip`: `River.app`, signed and notarized. The self-update artifact; do not change its name or contents | macOS universal |
 | `River-<v>.dmg`: the same `River.app` plus an Applications link, signed, notarized and stapled. For new installs (open it, drag River into Applications); not in the update manifest | macOS universal |
 | Zip, signed | Windows x86_64 |
-| `SHA256SUMS.txt` (lists all four downloads) | all |
+| Exe, signed | Windows x86_64: `River-<v>-windows-x86_64.exe`, the same signed `river.exe` as inside the zip (the release workflow compares their hashes). The download for new users: run from outside `%LOCALAPPDATA%\Programs\River` it offers to install itself (`apps/desktop/src/winstall.rs`). The zip stays the self-update artifact. |
+| `SHA256SUMS.txt` (every download, the DMG when present) | all |
 
 The workflow creates the release as a **draft**. A maintainer publishes it.
 

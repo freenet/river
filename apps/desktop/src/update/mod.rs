@@ -109,7 +109,7 @@
 //! copy of the old binary is in `previous/` for a manual restore.
 
 #[cfg(windows)]
-mod authenticode;
+pub(crate) mod authenticode;
 pub mod host;
 pub mod keyrecord;
 #[cfg(target_os = "linux")]
@@ -841,7 +841,10 @@ impl Updater {
         let mut child = match self.installer.spawn(
             &applied.install_path,
             args,
-            &[(HANDSHAKE_ENV, marker.to_string_lossy().into_owned())],
+            &[
+                (HANDSHAKE_ENV, marker.to_string_lossy().into_owned()),
+                (crate::winstall::NO_OFFER_ENV, "1".to_owned()),
+            ],
         ) {
             Ok(c) => c,
             Err(e) => {

@@ -217,7 +217,10 @@ fn restart_into(path: &std::path::Path) {
         use std::process::{Command, Stdio};
         let started = hand_over_instance(|| {
             let mut cmd = Command::new(path);
+            // The previous build runs from River's data folder, not the install folder: it must
+            // not meet the Windows install screen (winstall).
             cmd.args(std::env::args_os().skip(1))
+                .env(crate::winstall::NO_OFFER_ENV, "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());

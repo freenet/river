@@ -615,10 +615,40 @@ jobs:
           if (-not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
             throw "Unexpected signer inside the zip: '$($sig.SignerCertificate.Subject)'"
           }
+      # The install's own signature check, run by the signed exe on itself, so the Rust path
+      # (a plain path given to WinVerifyTrust, Freenet's O and CN) is proved on a real signed
+      # file every release. Start-Process -Wait: river.exe is a GUI-subsystem program, which a
+      # plain call does not wait for.
+      - name: Run the install's signer check on the signed exe
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'zipcheck\River\river.exe'
+          $txt = Join-Path $env:RUNNER_TEMP 'signer-check.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--check-install-signer' -Wait -PassThru -RedirectStandardOutput $txt
+          $said = Get-Content $txt -Raw
+          Write-Host "exit $($p.ExitCode): $said"
+          if ($p.ExitCode -ne 0 -or $said -notmatch 'Freenet Project Inc') { throw "river.exe --check-install-signer refused the signed exe: $said" }
+      # The bare download: the same signed river.exe that is in the zip, which installs itself
+      # when run (apps/desktop/src/winstall.rs). The zip stays the self-update artifact.
+      - name: Add the bare river.exe download
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem release\River-*-windows-x86_64.zip | Select-Object -First 1
+          $out = Join-Path $env:RUNNER_TEMP 'zipcompare'
+          Expand-Archive -Path $zip.FullName -DestinationPath $out -Force
+          $bare = "release\River-$env:VERSION-windows-x86_64.exe"
+          Copy-Item signing\river.exe $bare
+          $a = (Get-FileHash -Algorithm SHA256 $bare).Hash
+          $b = (Get-FileHash -Algorithm SHA256 (Join-Path $out 'River\river.exe')).Hash
+          if ($a -ne $b) { throw "the bare river.exe ($a) is not the exe inside the zip ($b)" }
+          $sig = Get-AuthenticodeSignature $bare
+          if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid: $bare" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-windows
-          path: release/River-*-windows-x86_64.zip
+          path: |
+            release/River-*-windows-x86_64.zip
+            release/River-*-windows-x86_64.exe
           if-no-files-found: error
 
   github-release:
@@ -652,13 +682,14 @@ jobs:
           cd dist
           for f in "River-$VERSION-linux-x86_64.tar.gz" \
                    "River-$VERSION-macos-universal.zip" \
-                   "River-$VERSION-windows-x86_64.zip"; do
+                   "River-$VERSION-windows-x86_64.zip" \
+                   "River-$VERSION-windows-x86_64.exe"; do
             test -s "$f" || { echo "::error::missing release asset $f"; exit 1; }
           done
           # The DMG is optional: it is built by a step allowed to fail (sign-macos).
-          expected=3
+          expected=4
           if [ -s "River-$VERSION.dmg" ]; then
-            expected=4
+            expected=5
             echo "HAVE_DMG=true" >> "$GITHUB_ENV"
           else
             echo "::warning::River-$VERSION.dmg is missing; releasing without it."
