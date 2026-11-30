@@ -935,31 +935,20 @@ fn label_seen_text(inner: &str) -> String {
             other => other,
         })
         .collect();
-    // More colon look-alikes, read as a marker's `:` only right after
-    // `freenet`: anywhere else they stay what they are, so one inside an id
-    // still joins it (a room claim follows a contract claim, so a hidden
-    // marker would hide both).
+    // After `freenet`, any visible non-ASCII character with an id behind it
+    // (marks between allowed) reads as the marker's `:`. A list of colon
+    // look-alikes is never complete (visargas, Syriac and Mongolian
+    // punctuation, ...), and reading one more marker only adds claims.
+    // Anywhere else such a character stays what it is, so one inside an id
+    // still joins it.
     let mut folded = folded;
     for k in 7..folded.len() {
-        let colon_like = matches!(
-            folded[k],
-            '\u{0703}'
-                ..='\u{0708}'
-                    | '\u{0983}'
-                    | '\u{0A03}'
-                    | '\u{0C83}'
-                    | '\u{0D83}'
-                    | '\u{0F14}'
-                    | '\u{0F7F}'
-                    | '\u{1365}'
-                    | '\u{16EC}'
-                    | '\u{1803}'
-                    | '\u{205D}'
-                    | '\u{2982}'
-                    | '\u{A6F4}'
-        );
+        let c = folded[k];
+        if c.is_ascii() || c.is_whitespace() {
+            continue;
+        }
         // The last 7 ASCII characters before it, so a mark in or after the
-        // word does not hide it (`freenet\u{05BC}\u{0703}`).
+        // word does not hide it (`freenet\u{05BC}\u{0C03}`).
         let after_freenet = folded[..k]
             .iter()
             .rev()
@@ -967,7 +956,12 @@ fn label_seen_text(inner: &str) -> String {
             .take(7)
             .map(char::to_ascii_lowercase)
             .eq("teneerf".chars());
-        if colon_like && after_freenet {
+        // Not a mark before a real `:` (`freenet\u{05BC}:`), dropped below.
+        let id_follows = folded[k + 1..]
+            .iter()
+            .find(|c| c.is_ascii() || c.is_whitespace())
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if after_freenet && id_follows {
             folded[k] = ':';
         }
     }
@@ -3689,6 +3683,10 @@ mod tests {
             // without its `freenet:` marker).
             ("Lobby".to_string(), to_other.clone()),
             ("River room: FreenetDevs".to_string(), to_other.clone()),
+            (
+                "Freenet\u{4E0A}\u{7684}Lobby2024".to_string(),
+                to_other.clone(),
+            ),
             (format!("room={k12}"), to_other.clone()),
         ];
         for (label, dest) in honest {
@@ -3729,6 +3727,9 @@ mod tests {
             format!("[fre\u{05BC}enet:{}]({})", &SAMPLE_ID[..8], node("")),
             format!("[freenet\u{05BC}\u{0703}{c8}/?room={k12}]({to_other})"),
             format!("[fre\u{05BC}enet\u{2982}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0C03}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{1D108}{c8}/?room={k12}]({to_other})"),
+            format!("[freenet\u{0C03}{}]({})", &SAMPLE_ID[..8], node("")),
             // A prefix with no digit and no inner capital.
             format!("[freenet:{c8}/?room=Hipratttbvrn]({to_other})"),
             // A marker-only colon look-alike inside an id still joins it.
