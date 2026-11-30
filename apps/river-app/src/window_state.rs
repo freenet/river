@@ -547,6 +547,18 @@ mod tests {
         assert_eq!(plan(&saved(low), &[d]).position, Some((100, 100)));
     }
 
+    /// A manual vertical snap on Windows 10 at 100% (taskbar 40 px, not Windows 11's 48): the
+    /// content is the work area's height less the title bar and the 1 px bottom border. The old
+    /// clamp, which reserved 32 + 48 px, cut 8 px off it, leaving the bottom edge above the
+    /// taskbar (freenet/river#1122, reported on 0.1.3).
+    #[test]
+    fn a_windows_10_vertical_snap_reopens_touching_the_taskbar() {
+        let d = screen(0, 0, 1920, 1080);
+        let snapped = r(500, 0, 900, 1080 - 40 - 31 - 1);
+        let p = plan(&saved(snapped), &[d]);
+        assert_eq!((p.position, p.size), (Some((500, 0)), Some((900, 1008))));
+    }
+
     /// Frames that do not fit are still clamped: more than the invisible border off an edge, above
     /// the top, across two displays, smaller than the minimum, or on a negative-origin display.
     #[test]
