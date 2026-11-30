@@ -151,6 +151,9 @@ pub fn capture(p: &rune::WindowPlacement, previous: Option<&Saved>) -> Option<Sa
 /// allowance, but not below the app's minimum, and moved to lie on it with its top edge on the
 /// display. A maximized window with no frame to restore reopens on the display it was on, if
 /// that display is still there.
+/// A frame that already lies on that display (the invisible resize border Windows reports past
+/// the left, right and bottom edges allowed for) is restored exactly as saved, taskbar or not:
+/// the user left it there. Only a frame that does not fit is cut down as above.
 pub fn plan(saved: &Saved, screens: &[Screen]) -> Plan {
     let nowhere = Plan {
         position: None,
@@ -188,22 +191,22 @@ pub fn plan(saved: &Saved, screens: &[Screen]) -> Plan {
     };
     let d = screen.rect;
     let sc = screen.scale;
-    // A frame that already lies on this display is restored exactly as it was. Snapped windows
-    // (Windows reports them as not maximized, at exactly the work area's height) and windows
-    // pushed against a screen edge would otherwise be trimmed by the allowances below on every
-    // start (freenet/river#1122). Only a frame that does not fit is clamped.
-    // The frame is the outer top-left plus the content size, so the outer frame also holds the
-    // title bar above the content and the side borders.
-    let edge = (INVISIBLE_BORDER * sc).ceil() as i64;
-    let (title_px, sides_px) = (
+    let (title, taskbar, sides) = (
         (TITLE_BAR * sc).ceil() as i64,
+        (TASKBAR * sc).ceil() as i64,
         (SIDE_BORDERS * sc).ceil() as i64,
     );
+    // A frame that already lies on this display is restored exactly as it was. A window snapped
+    // to the left or right edge has its outer position 7 px past that edge (Windows' invisible
+    // resize border, on the left, right and bottom only), which the clamp below would move back
+    // on every start (freenet/river#1122). The frame is the outer top-left plus the content size,
+    // so the outer frame also holds the title bar above the content and the side borders.
+    let edge = (INVISIBLE_BORDER * sc).ceil() as i64;
     if !saved.maximized
         && i64::from(frame.x) >= i64::from(d.x) - edge
-        && i64::from(frame.y) >= i64::from(d.y) - edge
-        && i64::from(frame.x) + i64::from(frame.w) + sides_px <= d.right() + edge
-        && i64::from(frame.y) + title_px + i64::from(frame.h) <= d.bottom() + edge
+        && i64::from(frame.y) >= i64::from(d.y)
+        && i64::from(frame.x) + i64::from(frame.w) + sides <= d.right() + edge
+        && i64::from(frame.y) + title + i64::from(frame.h) <= d.bottom() + edge
         && frame.w >= (MIN_POINTS.0 * sc).ceil() as u32
         && frame.h >= (MIN_POINTS.1 * sc).ceil() as u32
     {
@@ -213,11 +216,6 @@ pub fn plan(saved: &Saved, screens: &[Screen]) -> Plan {
             maximized: false,
         };
     }
-    let (title, taskbar, sides) = (
-        (TITLE_BAR * sc).ceil() as i64,
-        (TASKBAR * sc).ceil() as i64,
-        (SIDE_BORDERS * sc).ceil() as i64,
-    );
     let min_w = (MIN_POINTS.0 * sc).ceil() as i64;
     let min_h = (MIN_POINTS.1 * sc).ceil() as i64;
     let max_w = (i64::from(d.w) - sides).max(1);
@@ -527,27 +525,63 @@ mod tests {
         assert_eq!(capture(&p, None), None);
     }
 
-    /// A snapped window (Windows reports it as not maximized, filling the work area's height)
-    /// and a window pushed against a screen edge reopen exactly where they were (#1122).
+    /// A window snapped to the left or right edge reopens exactly where it was: Windows reports
+    /// its outer position 7 px past the edge, which the clamp used to move back (#1122).
     #[test]
     fn a_frame_that_fits_the_display_is_restored_exactly() {
         let d = screen(0, 0, 1920, 1080);
-        // Vertical maximize: full work-area height (1080 - 48 taskbar), its own width.
-        let vertical = r(600, 0, 700, 1080 - 48 - 32 - 7);
-        let p = plan(&saved(vertical), &[d]);
-        assert_eq!((p.position, p.size), (Some((600, 0)), Some((700, 993))));
-        // Left half: Windows puts the outer position 7 px past the left edge (invisible border).
+        // Left half: the outer position is 7 px left of the display (fails without the fix).
         let left = r(-7, 0, 960 - 2, 1080 - 48 - 32 - 7);
         let p = plan(&saved(left), &[d]);
         assert_eq!((p.position, p.size), (Some((-7, 0)), Some((958, 993))));
-        // Right half at 150%: offsets scale with the display.
+        // Right half at 150%: its right border 11 px past the right edge (fails without the fix).
         let mut hi = screen(0, 0, 2880, 1620);
         hi.scale = 1.5;
-        // Half the display, less the side borders (2 x 7 px x 1.5).
-        let right = r(1440 - 11, 0, 1440 - 21, 1620 - 72 - 48 - 11);
+        // Half the display, less the visible 1 px borders.
+        let right = r(1440 - 11, 0, 1438, 1620 - 72 - 48 - 11);
         let p = plan(&saved(right), &[hi]);
-        assert_eq!((p.position, p.size), (Some((1429, 0)), Some((1419, 1489))));
+        assert_eq!((p.position, p.size), (Some((1429, 0)), Some((1438, 1489))));
         assert!(!p.maximized);
+        // A window left partly over a bottom taskbar is restored as the user left it.
+        let low = r(100, 100, 1000, 950);
+        assert_eq!(plan(&saved(low), &[d]).position, Some((100, 100)));
+    }
+
+    /// Frames that do not fit are still clamped: more than the invisible border off an edge, above
+    /// the top, across two displays, smaller than the minimum, or on a negative-origin display.
+    #[test]
+    fn a_frame_that_does_not_fit_is_still_clamped() {
+        let d = screen(0, 0, 1920, 1080);
+        assert_ne!(
+            plan(&saved(r(-30, 0, 900, 900)), &[d]).position,
+            Some((-30, 0))
+        );
+        assert_ne!(
+            plan(&saved(r(100, -5, 900, 900)), &[d]).position,
+            Some((100, -5))
+        );
+        assert_ne!(
+            plan(&saved(r(1600, 100, 900, 700)), &[d]).position,
+            Some((1600, 100))
+        );
+        let two = [screen(0, 0, 1920, 1080), screen(1920, 0, 1920, 1080)];
+        let across = plan(&saved(r(1500, 100, 900, 700)), &two);
+        assert!(across.position != Some((1500, 100)) || across.size != Some((900, 700)));
+        assert_eq!(
+            plan(&saved(r(100, 100, 300, 200)), &[d])
+                .size
+                .map(|s| s.0 >= 640),
+            Some(true)
+        );
+        let left = screen(-1920, 0, 1920, 1080);
+        assert_eq!(
+            plan(&saved(r(-1500, 100, 900, 700)), &[left]).position,
+            Some((-1500, 100))
+        );
+        assert_ne!(
+            plan(&saved(r(-1945, 100, 900, 700)), &[left]).position,
+            Some((-1945, 100))
+        );
     }
 
     #[test]
