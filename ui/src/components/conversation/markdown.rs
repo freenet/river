@@ -874,6 +874,7 @@ fn node_destination(href: Option<&str>) -> Option<Option<String>> {
 /// broken up by a visible ASCII space or punctuation is not recognised
 /// (freenet/river#736); a label naming no contract (`[River update](…)`)
 /// claims nothing, like any other link text.
+///
 /// A room claim (an id after a contract claim, as in
 /// `freenet:raAqMhMG/?room=9Y8SCSHK8mAG`) is checked against the destination's query
 /// by [`label_rooms_contradict_destination`].
@@ -932,9 +933,24 @@ fn label_seen_text(inner: &str) -> String {
     let folded: Vec<char> = crate::util::confusable::visual_ascii(&spaced)
         .chars()
         .map(|c| match c {
-            '\u{02D0}' | '\u{02F8}' | '\u{0589}' | '\u{05C3}' | '\u{0903}' | '\u{0A83}'
-            | '\u{1361}' | '\u{1804}' | '\u{205A}' | '\u{2236}' | '\u{A4FD}' | '\u{A789}'
-            | '\u{FE13}' | '\u{FE30}' | '\u{FE55}' => ':',
+            '\u{02D0}'
+            | '\u{02F8}'
+            | '\u{0589}'
+            | '\u{05C3}'
+            | '\u{0703}'..='\u{0708}'
+            | '\u{0903}'
+            | '\u{0A83}'
+            | '\u{16EC}'
+            | '\u{205D}'
+            | '\u{1361}'
+            | '\u{1804}'
+            | '\u{205A}'
+            | '\u{2236}'
+            | '\u{A4FD}'
+            | '\u{A789}'
+            | '\u{FE13}'
+            | '\u{FE30}'
+            | '\u{FE55}' => ':',
             other => other,
         })
         .collect();
@@ -1031,7 +1047,7 @@ fn label_claimed_ids(inner: &str) -> Vec<String> {
 
 /// Every run of id characters in an anchor's visible text, in order, each with
 /// whether it is a contract-id claim and whether a visible space separates it
-/// from the run before.
+/// from the run before (not counting one followed by URL punctuation).
 fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
     let text = label_seen_text(inner);
     let lower = text.to_ascii_lowercase();
@@ -1053,7 +1069,11 @@ fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
             || run.chars().skip(1).any(|c| c.is_ascii_uppercase());
         let after_marker = lower[..start].trim_end_matches('/').ends_with("freenet:");
         let claim = (len >= 32 && has_upper) || (len >= 8 && after_marker && id_like_short);
-        let spaced = text[prev_end..start].contains(char::is_whitespace);
+        // A space ends a claim (prose follows) unless URL punctuation comes
+        // right before the run, as in `?room= <key>`.
+        let gap = &text[prev_end..start];
+        let spaced = gap.contains(char::is_whitespace)
+            && !gap.trim_end().ends_with(['/', '?', '=', '&', ':', '#']);
         prev_end = end;
         runs.push((run.to_string(), claim, spaced));
     };
@@ -1077,7 +1097,7 @@ fn label_runs(inner: &str) -> Vec<(String, bool, bool)> {
 /// The room claims in an anchor's visible text, as a shortened room link
 /// shows its owner key (`freenet:raAqMhMG/?room=9Y8SCSHK8mAG`): after a
 /// contract claim (see [`label_claimed_ids`]), every run up to the next
-/// visible space that looks like an id (8+ long, with a digit or a capital
+/// visible space (not one followed by URL punctuation) that looks like an id (8+ long, with a digit or a capital
 /// after the first character) and is not itself a contract claim. It does not
 /// depend on how the label spells `room`, or whether it does. Text after a
 /// space is prose (`freenet:raAqMhMG (FreenetDevs)`), and text with no
@@ -1126,7 +1146,7 @@ fn label_rooms_contradict_destination(texts: &[&str], href: &str) -> bool {
     claims.iter().any(|claim| {
         rooms.iter().any(|room| {
             !room.starts_with(claim.as_str())
-                || (claim.chars().count() < 12 && claim.len() < room.len())
+                || (claim.chars().count() < 12 && claim.chars().count() < room.chars().count())
         })
     })
 }
@@ -3534,7 +3554,7 @@ mod tests {
         );
     }
 
-    /// A room key that is not a valid id (a short handle, a mistyped key) is
+    /// A `room` value that is not a valid id (a mistyped key, anything else) is
     /// not a second contract: the suffix is shown as it is, as before.
     #[test]
     fn room_link_with_a_handle_keeps_its_suffix() {
@@ -3685,6 +3705,11 @@ mod tests {
             format!("[freenet:{c8}/?room={}]({to_real})", &ROOM_KEY[..8]),
             // However `room` is spelled, or left out, and whatever separates.
             format!("[freenet:{c8}/?roorn={k12}]({to_other})"),
+            format!("[freenet:{c8}/?room= {k12}]({to_other})"),
+            format!("[freenet:{c8} /?room={k12}]({to_other})"),
+            format!("[freenet\u{0703}{c8}/?room={k12}]({to_other})"),
+            // Longer than the value the destination opens.
+            format!("[{real}]({})", node("?room=lobby")),
             format!("[freenet:{c8}/?r0om={k12}]({to_other})"),
             format!("[freenet:{c8}/{k12}]({to_other})"),
             format!("[freenet:{c8}/?room\u{FE66}{k12}]({to_other})"),
