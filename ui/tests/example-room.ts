@@ -38,12 +38,7 @@ export async function settle(page: Page) {
 /// returned array is still empty at the end.
 export function panicsOf(page: Page): string[] {
   const panics: string[] = [];
-  // A page error counts only when it is a WASM trap or a Rust panic. An engine
-  // missing a web API is a page error too (mobile WebKit has no `Notification`:
-  // "Can't find variable: Notification") and says nothing about a panic.
-  page.on("pageerror", (e) => {
-    if (/panicked|unreachable|already borrowed|RuntimeError/.test(`${e.name} ${e.message}`)) panics.push(e.message);
-  });
+  page.on("pageerror", (e) => panics.push(e.message));
   page.on("console", (m) => {
     if (m.type() === "error" && /panicked|unreachable|already borrowed/.test(m.text())) panics.push(m.text());
   });
