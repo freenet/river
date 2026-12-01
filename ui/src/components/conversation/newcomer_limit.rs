@@ -28,21 +28,24 @@
 //! dropped before this session, or by an apply on another device, is not shown.
 
 use crate::components::app::ROOMS;
-use crate::public_join::queue_limit;
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use river_core::room_state::configuration::Configuration;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::message::{MessageId, MessagesV1};
+use river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR;
 use std::collections::{HashMap, HashSet};
 
 /// How many messages a newcomer keeps under `config`, `None` when the room has
-/// no open-admission policy. The same clamp the visitor's queue uses.
+/// no open-admission policy: the room's newcomer quota
+/// (`PublicRoomPolicy::quota`, which includes the half of the history window),
+/// never more than one author keeps. It can be 0 in a tiny window, where
+/// nobody can post as a newcomer.
 pub(crate) fn allowance(config: &Configuration) -> Option<usize> {
-    config
-        .public_admission
-        .as_ref()
-        .map(|p| queue_limit(p.max_provisional_messages))
+    config.public_admission.as_ref().map(|p| {
+        p.quota(config.max_recent_messages)
+            .min(PROVISIONAL_MESSAGES_PER_AUTHOR)
+    })
 }
 
 fn messages_phrase(n: usize) -> String {
@@ -55,6 +58,10 @@ fn messages_phrase(n: usize) -> String {
 
 /// The note under which a newcomer writes.
 pub(crate) fn newcomer_note(allowance: usize) -> String {
+    if allowance == 0 {
+        return "This room keeps no messages from newcomers until a member sponsors them."
+            .to_string();
+    }
     format!(
         "Newcomers keep their {} until a member sponsors them.",
         messages_phrase(allowance)
@@ -63,7 +70,9 @@ pub(crate) fn newcomer_note(allowance: usize) -> String {
 
 /// Shown beside a message of the reader's own that the room no longer keeps.
 pub(crate) fn dropped_line(allowance: usize) -> String {
-    let keep = if allowance == 1 {
+    let keep = if allowance == 0 {
+        "no messages".to_string()
+    } else if allowance == 1 {
         "1 message".to_string()
     } else {
         format!("{allowance} messages")
@@ -129,6 +138,45 @@ pub(crate) fn tracked_drops(
         .collect()
 }
 
+/// The messages an entry's effects delete, and the new text of those they edit.
+pub(crate) fn deletes_and_edits(
+    effects: &[super::outbox::PendingEffect],
+) -> (HashSet<MessageId>, HashMap<MessageId, String>) {
+    use super::outbox::PendingEffect;
+    let mut deletes = HashSet::new();
+    let mut edits = HashMap::new();
+    for effect in effects {
+        match effect {
+            PendingEffect::Delete { target } => {
+                deletes.insert(target.clone());
+            }
+            PendingEffect::Edit { target, text } => {
+                edits.insert(target.clone(), text.clone());
+            }
+            PendingEffect::React { .. } | PendingEffect::Unreact { .. } => {}
+        }
+    }
+    (deletes, edits)
+}
+
+/// `before` adjusted for the entry about to be applied: a message the entry
+/// deletes is not offered (the user just deleted it, whatever the cap then does
+/// to it), and a message the entry edits reads as the new text.
+pub(crate) fn adjust_for_entry(
+    before: Vec<OwnMessage>,
+    deletes: &HashSet<MessageId>,
+    edits: &HashMap<MessageId, String>,
+) -> Vec<OwnMessage> {
+    before
+        .into_iter()
+        .filter(|(id, _)| !deletes.contains(id))
+        .map(|(id, text)| match edits.get(&id) {
+            Some(new) => (id, new.clone()),
+            None => (id, text),
+        })
+        .collect()
+}
+
 /// `list` with `new` added (each id once), keeping the newest [`KEEP_DROPPED`].
 pub(crate) fn push_capped(list: &mut Vec<OwnMessage>, new: Vec<OwnMessage>) {
     for item in new {
@@ -180,9 +228,9 @@ fn forget_markers(room: VerifyingKey, ids: Option<Vec<MessageId>>) {
 /// How many markers are held for `room` (a test hook reads it).
 pub(crate) fn marker_count(room: &VerifyingKey) -> usize {
     NEWCOMER_DROPPED
-        .peek()
-        .get(room)
-        .map_or(0, |list| list.len())
+        .try_peek()
+        .map(|all| all.get(room).map_or(0, |list| list.len()))
+        .unwrap_or(0)
 }
 
 /// The note and the dropped lines, for a provisional member of `room`. Nothing
@@ -335,6 +383,17 @@ mod tests {
         assert_eq!(allowance(&config(2)), Some(2));
         assert_eq!(allowance(&config(40)), Some(2)); // never more than one author keeps
         assert_eq!(allowance(&Configuration::default()), None);
+        // The room's quota is also half its history window (`PublicRoomPolicy::quota`).
+        let small = |recent: usize| Configuration {
+            max_recent_messages: recent,
+            ..config(40)
+        };
+        assert_eq!(allowance(&small(100)), Some(2));
+        assert_eq!(allowance(&small(4)), Some(2));
+        assert_eq!(allowance(&small(3)), Some(1));
+        assert_eq!(allowance(&small(2)), Some(1));
+        assert_eq!(allowance(&small(1)), Some(0));
+        assert_eq!(allowance(&small(0)), Some(0));
         assert_eq!(
             texts(tracked_drops(true, Some(1), &own(&[1]), &held(&[2]))),
             vec!["m1"]
@@ -350,9 +409,65 @@ mod tests {
         );
     }
 
+    /// Deleting the oldest held message makes the cap drop it, but the user
+    /// deleted it: it is not offered. An edit of it reads as the new text.
+    #[test]
+    fn an_entry_that_deletes_or_edits_a_message_adjusts_what_is_offered() {
+        let deletes: HashSet<MessageId> = [id(1)].into_iter().collect();
+        let none_edits = HashMap::new();
+        let adjusted = adjust_for_entry(own(&[1, 2]), &deletes, &none_edits);
+        assert_eq!(texts(adjusted.clone()), vec!["m2"]);
+        // The delete is the newcomer's newest action, so the cap drops message 1;
+        // it is not offered, so nothing is marked.
+        assert!(tracked_drops(true, Some(2), &adjusted, &held(&[2, 9])).is_empty());
+
+        let edits: HashMap<MessageId, String> =
+            [(id(1), "m1 edited".to_string())].into_iter().collect();
+        let adjusted = adjust_for_entry(own(&[1, 2]), &HashSet::new(), &edits);
+        assert_eq!(
+            texts(tracked_drops(true, Some(2), &adjusted, &held(&[2, 9]))),
+            vec!["m1 edited"]
+        );
+        // No effects: unchanged.
+        assert_eq!(
+            texts(adjust_for_entry(
+                own(&[1, 2]),
+                &HashSet::new(),
+                &HashMap::new()
+            )),
+            vec!["m1", "m2"]
+        );
+    }
+
+    #[test]
+    fn an_entrys_deletes_and_edits_are_read_from_its_effects() {
+        use super::super::outbox::PendingEffect::*;
+        let effects = vec![
+            Delete { target: id(1) },
+            Edit {
+                target: id(2),
+                text: "new".into(),
+            },
+            React {
+                target: id(3),
+                emoji: "x".into(),
+            },
+            Unreact {
+                target: id(4),
+                emoji: "x".into(),
+            },
+        ];
+        let (deletes, edits) = deletes_and_edits(&effects);
+        assert_eq!(deletes, held(&[1]));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits.get(&id(2)).map(String::as_str), Some("new"));
+        let (d, e) = deletes_and_edits(&[]);
+        assert!(d.is_empty() && e.is_empty());
+    }
+
     #[test]
     fn the_wording_promises_nothing_about_the_message() {
-        for n in [1, 2] {
+        for n in [0, 1, 2] {
             for text in [newcomer_note(n), dropped_line(n)] {
                 for banned in [
                     "deleted",
@@ -414,6 +529,27 @@ mod tests {
             "drops must be tracked for every action, not only sends"
         );
         assert!(prod.contains("super::newcomer_limit::tracked_drops("));
+        assert!(
+            !prod.contains("tracked_drops(false"),
+            "a call that says the author is not a newcomer tracks nothing"
+        );
+        // No kind-of-entry condition between the start of the per-entry loop and
+        // the tracking call (a Send-only gate written any way at all).
+        let from = prod
+            .find("ready.iter().map(|e|{")
+            .expect("the per-entry apply loop");
+        let to = prod[from..]
+            .find("tracked_drops(")
+            .expect("the tracking call")
+            + from;
+        let region = &prod[from..to];
+        assert!(!region.contains("PendingKind::Send"), "{region}");
+        // The delete/edit adjustment is applied to every entry before the apply.
+        assert!(prod.contains("super::newcomer_limit::adjust_for_entry("));
+        assert!(
+            prod.contains("PendingKind::Action{effects,..}=>super::newcomer_limit::deletes_and_edits(effects)"),
+            "an entry's own deletes and edits must be read from its effects"
+        );
     }
 
     fn message_with(

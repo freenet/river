@@ -73,15 +73,18 @@ test("members the room invited, and owners, see no newcomer note", async ({ page
   await expect(page.getByTestId("newcomer-limit-note")).toHaveCount(0);
 });
 
-test("a full member who sends three or more messages is told nothing", async ({ page }) => {
-  await page.goto("/");
-  await waitForApp(page);
-  await selectListedRoom(page, "Team Chat Room"); // you are a member the room invited
-  for (const text of ["Member one", "Member two", "Member three", "Member four"]) {
+test("a member the room invited, in a room with open admission, sends three messages and is told nothing", async ({ page }) => {
+  // The open fixture room has an admission policy, so a newcomer there is limited;
+  // after a member sponsors the visitor, the visitor is not.
+  await joinOpenRoom(page, "Sponsored one");
+  await expect(page.getByTestId("newcomer-limit-note")).toBeVisible(); // a newcomer, for now
+  await callRiverTest(page, "sponsorSelf");
+  await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
+  for (const text of ["Sponsored two", "Sponsored three", "Sponsored four"]) {
     await send(page, text);
   }
-  // The four messages are all there: nothing was dropped, and nothing explains a drop.
-  for (const text of ["Member one", "Member two", "Member three", "Member four"]) {
+  // All four are in the room: the cap does not act on a member, and nothing explains one.
+  for (const text of ["Sponsored one", "Sponsored two", "Sponsored three", "Sponsored four"]) {
     expect(await callRiverTest(page, "roomMessageCount", text)).toBe(1);
   }
   await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);

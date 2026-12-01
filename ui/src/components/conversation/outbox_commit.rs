@@ -226,7 +226,7 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
                 .iter()
                 .map(|e| {
                     let before = room_data.is_self_provisional().then(|| {
-                        room_data
+                        let live = room_data
                             .self_member_id()
                             .map(|me| {
                                 super::newcomer_limit::own_live_messages(
@@ -234,7 +234,11 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
                                     me,
                                 )
                             })
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        // What this entry itself deletes or edits is not offered as
+                        // it was: the user just changed it.
+                        let (deletes, edits) = entry_deletes_and_edits(e);
+                        super::newcomer_limit::adjust_for_entry(live, &deletes, &edits)
                     });
                     let outcome = apply_entry(room_data, e);
                     if let (Some(before), Ok(()), Some(me)) =
@@ -282,6 +286,19 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     if any_applied {
         crate::util::debug_log("[send] delta applied OK, marking NEEDS_SYNC");
         crate::components::app::mark_needs_sync(room);
+    }
+}
+
+/// The messages an entry deletes, and the new text of those it edits.
+fn entry_deletes_and_edits(
+    entry: &PendingEntry,
+) -> (
+    std::collections::HashSet<river_core::room_state::message::MessageId>,
+    std::collections::HashMap<river_core::room_state::message::MessageId, String>,
+) {
+    match &entry.kind {
+        PendingKind::Action { effects, .. } => super::newcomer_limit::deletes_and_edits(effects),
+        PendingKind::Send { .. } => Default::default(),
     }
 }
 
