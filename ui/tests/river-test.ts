@@ -41,6 +41,13 @@ type RiverTestHooks = {
   // The next n config signings each have the room's config changed by another device (max_nickname_size + 1) after the edit was prepared and before it is signed; bumpVersion false changes it at the SAME version.
   raceConfigSignings(n: number, bumpVersion: boolean): void;
   releaseConfigSigning(): void;
+  currentRoomMaxUserBans(): number;
+  // Whether this build offers the actions that open admission (feature open-admission-ui).
+  openAdmissionUi(): boolean;
+  // Gives the current (owned) room the default open-admission policy, as riverctl would.
+  openCurrentRoomAsOwner(): Promise<boolean>;
+  // JSON of the current room's public_admission policy ("null" when none, "" without a room).
+  currentRoomAdmission(): string;
   // Base58 owner key of an example room a ?room= link can open: "public" or "private"; "member" is a room in the list; "open", "hard" and "full" are public rooms that admit by proof of work (full has its one open slot held); "missing" is a valid key no room has. Only "member" is in the room list.
   viewableRoomKey(kind: "public" | "private" | "missing" | "member" | "open" | "hard" | "full"): string;
   // Base58 short-link handle of a viewable example room; "missing" has no resolver entry, "mismatch" has an entry that points at another room's key.

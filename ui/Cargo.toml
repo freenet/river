@@ -11,6 +11,11 @@ delegate = [] # Define the delegate feature
 # optional dependency pulled in only when example-data is enabled.
 example-data = ["dep:lipsum"]
 no-sync = []
+# Owner-facing "Anyone can join" actions that OPEN admission (the create-room
+# checkbox, and turning it on in room details). Off in release builds until the
+# open-admission launch; the example/test builds enable it. Closing an already
+# open room is never gated. To launch: add it to `default` (see the launch plan).
+open-admission-ui = []
 
 [dependencies]
 bs58 = "0.5.0"

@@ -220,6 +220,17 @@ pub fn EditRoomModal() -> Element {
                             }
                         }
 
+                        // Open admission: Public rooms, and only where this
+                        // device can sign the resulting config edit.
+                        if crate::util::open_admission::show_edit_control(
+                            &config.privacy_mode,
+                            *user_can_edit.read(),
+                            config.public_admission.is_some(),
+                            crate::util::open_admission::OPEN_ACTIONS_ENABLED,
+                        ) {
+                            AnyoneCanJoinField { config: config.clone() }
+                        }
+
                         // Read-only room info
                         if let Some(room_data) = editing_room.read().as_ref() {
                             // Room Public Key
@@ -794,6 +805,186 @@ fn NumericConfigField(
                 onchange: update_value,
             }
             ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// The edit that turns open admission `on` or off. Made against the room as it
+/// is when it is signed: a closed room is not opened unless this build can open
+/// rooms (`open_enabled`), whatever asked, so a queued edit cannot get around it.
+fn admission_edit(
+    on: bool,
+    open_enabled: bool,
+) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
+    move |c, _| {
+        if !crate::util::open_admission::open_allowed(
+            on,
+            c.public_admission.is_some(),
+            open_enabled,
+        ) {
+            return Err(crate::util::open_admission::OPEN_NOT_AVAILABLE.to_string());
+        }
+        crate::util::open_admission::apply_admission(c, on);
+        Ok(())
+    }
+}
+
+/// Whether the question the owner was asked (`confirming`: true is "turn on")
+/// has already been answered by the room: its policy now is what was asked for.
+fn confirm_withdrawn(confirming: Option<bool>, is_open: bool) -> bool {
+    confirming == Some(is_open)
+}
+
+/// An open or close that was refused as "changed elsewhere" because the room
+/// changed while it was being signed: if the room now is as asked (a random
+/// epoch means two opens never look equal), that is success, not a refusal.
+/// `is_open_now` is `None` when the room's state could not be read (the room is
+/// gone, or the read failed): then the refusal stands.
+fn settle_admission_refusal(
+    refusal: Option<String>,
+    asked_on: bool,
+    is_open_now: Option<bool>,
+) -> Option<String> {
+    match refusal {
+        Some(r)
+            if (r == CHANGED_ELSEWHERE || r == SECRET_CHANGED) && is_open_now == Some(asked_on) =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
+/// Whether the room `owner_key` has an open-admission policy right now; `None`
+/// if it is not there or the read failed. It reads the room the edit was for,
+/// not whichever room the dialog shows by the time the edit finishes.
+fn room_open_state(owner_key: &VerifyingKey) -> Option<bool> {
+    let rooms = ROOMS.try_read().ok()?;
+    rooms.map.get(owner_key).map(|r| {
+        r.room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_some()
+    })
+}
+
+/// Owner control for open admission. Turning it on or off asks first: opening
+/// shows what an unwatched open room risks, closing says it clears the open
+/// members and their provisional bans. Either way it then signs one config
+/// edit, applied to the configuration the room holds at that moment.
+#[component]
+fn AnyoneCanJoinField(config: Configuration) -> Element {
+    use crate::util::open_admission::{
+        ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
+    };
+    let config_error = use_signal(|| None::<String>);
+    // What the owner was asked (true: turn on). The question is withdrawn when
+    // the room's policy already is what it asked for (changed from elsewhere),
+    // which also keeps an unrelated edit that lands meanwhile from dropping it.
+    let mut confirming = use_signal(|| None::<bool>);
+    let is_on = config.public_admission.is_some();
+    let pending = confirming().filter(|on| *on != is_on);
+    // A question the room has already answered (its policy changed elsewhere)
+    // is cleared, so it cannot come back if the policy flips again.
+    if confirm_withdrawn(confirming(), is_on) {
+        crate::util::defer(move || {
+            crate::util::try_set(confirming, None);
+        });
+    }
+    let no_pow = config
+        .public_admission
+        .as_ref()
+        .is_some_and(|p| p.pow.is_none());
+
+    // Signs one config edit; the refusal (if any) shows under the checkbox.
+    let commit = move |on: bool| {
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            "Anyone can join",
+            admission_edit(on, crate::util::open_admission::OPEN_ACTIONS_ENABLED),
+            move |refusal| {
+                let refusal = settle_admission_refusal(refusal, on, room_open_state(&owner_key));
+                report_edit_result(config_error, refusal)
+            },
+        );
+    };
+
+    rsx! {
+        div { class: "mb-4",
+            label { class: "flex items-center gap-3 cursor-pointer",
+                AnyoneCanJoinBox {
+                    is_on,
+                    on_toggle: move |want_on: bool| {
+                        // Nothing is signed until the owner confirms.
+                        crate::util::defer(move || confirming.set(Some(want_on)));
+                    },
+                }
+                span { class: "text-sm font-medium text-text", "Anyone can join (needs moderation)" }
+            }
+            if is_on {
+                p { class: "mt-1 text-xs text-text-muted", "{ANYONE_CAN_JOIN_WARNING}" }
+            }
+            if no_pow {
+                p {
+                    "data-testid": "edit-room-anyone-can-join-no-pow",
+                    class: "mt-1 text-xs text-text-muted",
+                    "This room's policy has no proof-of-work set, so nobody can join by solving a puzzle."
+                }
+            }
+            if let Some(want_on) = pending {
+                div {
+                    "data-testid": "edit-room-anyone-can-join-confirm",
+                    class: "mt-2 p-3 bg-surface border border-border rounded-xl",
+                    p { class: "text-sm text-text mb-2",
+                        if want_on { "{TURN_ON_CONFIRMATION}" } else { "{TURN_OFF_CONFIRMATION}" }
+                    }
+                    div { class: "flex gap-2",
+                        button {
+                            "data-testid": "edit-room-anyone-can-join-confirm-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
+                            onclick: move |_| {
+                                crate::util::defer(move || {
+                                    confirming.set(None);
+                                    commit(want_on);
+                                });
+                            },
+                            if want_on { "Let anyone join" } else { "Turn off" }
+                        }
+                        button {
+                            "data-testid": "edit-room-anyone-can-join-cancel-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
+                            onclick: move |_| {
+                                crate::util::defer(move || confirming.set(None));
+                            },
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+            ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// The checkbox. The click's default (the browser flipping the box) is
+/// cancelled and the box re-renders from the room's actual policy, so a
+/// change that is cancelled or refused leaves it as it was.
+#[component]
+fn AnyoneCanJoinBox(is_on: bool, on_toggle: EventHandler<bool>) -> Element {
+    rsx! {
+        input {
+            "data-testid": "edit-room-anyone-can-join-checkbox",
+            r#type: "checkbox",
+            class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
+            checked: "{is_on}",
+            onclick: move |evt| {
+                evt.prevent_default();
+                on_toggle.call(!is_on);
+            }
         }
     }
 }
@@ -2354,5 +2545,78 @@ mod config_signing_tests {
             held.display.name.to_string_lossy(),
             "[Encrypted: the album]"
         );
+    }
+
+    #[test]
+    fn a_question_the_room_already_answered_is_withdrawn() {
+        assert!(confirm_withdrawn(Some(true), true)); // asked to open, now open
+        assert!(confirm_withdrawn(Some(false), false)); // asked to close, now closed
+        assert!(!confirm_withdrawn(Some(true), false)); // still to be answered
+        assert!(!confirm_withdrawn(Some(false), true));
+        assert!(!confirm_withdrawn(None, true));
+        assert!(!confirm_withdrawn(None, false));
+    }
+
+    #[test]
+    fn a_refused_open_that_found_the_room_open_is_a_success() {
+        let elsewhere = Some(CHANGED_ELSEWHERE.to_string());
+        let rotated = Some(SECRET_CHANGED.to_string());
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, Some(true)),
+            None
+        );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, Some(false)),
+            None
+        );
+        assert_eq!(settle_admission_refusal(rotated, true, Some(true)), None);
+        // Not what was asked: still reported (a close that left the room open).
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, Some(false)),
+            elsewhere
+        );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, Some(true)),
+            elsewhere
+        );
+        // The room cannot be read (gone, or the read failed): the refusal stands.
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, None),
+            elsewhere
+        );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, None),
+            elsewhere
+        );
+        // Another refusal, or none.
+        let other = Some("nope".to_string());
+        assert_eq!(
+            settle_admission_refusal(other.clone(), true, Some(true)),
+            other
+        );
+        assert_eq!(settle_admission_refusal(None, true, Some(true)), None);
+    }
+
+    /// A build that cannot open rooms refuses to open a closed one, whatever
+    /// asked and however late; it still closes, and keeps an open room open.
+    #[test]
+    fn a_build_without_the_open_actions_never_opens_a_closed_room() {
+        let (closed, _) = owned();
+        let c = ctx(false, 0);
+        let mut c1 = closed.clone();
+        assert_eq!(
+            admission_edit(true, false)(&mut c1, &c),
+            Err(crate::util::open_admission::OPEN_NOT_AVAILABLE.to_string())
+        );
+        assert!(c1.public_admission.is_none());
+        let mut c2 = closed.clone();
+        admission_edit(true, true)(&mut c2, &c).unwrap();
+        assert!(c2.public_admission.is_some());
+        // Open already: staying open and closing both go through without the switch.
+        let mut c3 = c2.clone();
+        admission_edit(true, false)(&mut c3, &c).unwrap();
+        assert_eq!(c3, c2);
+        admission_edit(false, false)(&mut c3, &c).unwrap();
+        assert!(c3.public_admission.is_none());
     }
 }

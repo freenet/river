@@ -65,7 +65,7 @@ pub enum MessageCommands {
     Edit {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// New message content
@@ -75,7 +75,7 @@ pub enum MessageCommands {
     Delete {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
     },
@@ -83,7 +83,7 @@ pub enum MessageCommands {
     React {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Emoji to react with (e.g., "👍", "❤️", "😂")
@@ -93,7 +93,7 @@ pub enum MessageCommands {
     Unreact {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Emoji to remove
@@ -105,7 +105,7 @@ pub enum MessageCommands {
     Reply {
         /// Room ID
         room_id: String,
-        /// Message ID of the message to reply to
+        /// Message ID of the message to reply to: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Reply text. Write `@nickname` to mention a member.

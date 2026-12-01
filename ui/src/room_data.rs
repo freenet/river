@@ -2625,6 +2625,20 @@ impl Rooms {
         nickname: String,
         is_private: bool,
     ) -> VerifyingKey {
+        self.create_new_room_with_options(self_sk, name, nickname, is_private, false)
+    }
+
+    /// As [`Self::create_new_room_with_name`]; `anyone_can_join` puts the
+    /// default open-admission policy in the room's first signed configuration
+    /// (ignored for a private room, where the policy is inert).
+    pub fn create_new_room_with_options(
+        &mut self,
+        self_sk: SigningKey,
+        name: String,
+        nickname: String,
+        is_private: bool,
+        anyone_can_join: bool,
+    ) -> VerifyingKey {
         use dioxus::logger::tracing::info;
         info!(
             "🟢 create_new_room_with_name called: name='{}', nickname='{}', is_private={}",
@@ -2703,6 +2717,16 @@ impl Rooms {
                 description: None,
             },
             ..Configuration::default()
+        };
+        // Checks the build's switch itself, so no caller can open a room in a
+        // release build (the create dialog also hides its checkbox).
+        let config = if anyone_can_join
+            && !is_private
+            && crate::util::open_admission::OPEN_ACTIONS_ENABLED
+        {
+            crate::util::open_admission::with_admission(config, true)
+        } else {
+            config
         };
         room_state.configuration = AuthorizedConfigurationV1::new(config, &self_sk);
 
