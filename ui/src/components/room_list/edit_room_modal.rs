@@ -838,34 +838,35 @@ fn confirm_withdrawn(confirming: Option<bool>, is_open: bool) -> bool {
 /// An open or close that was refused as "changed elsewhere" because the room
 /// changed while it was being signed: if the room now is as asked (a random
 /// epoch means two opens never look equal), that is success, not a refusal.
+/// `is_open_now` is `None` when the room's state could not be read (the room is
+/// gone, or the read failed): then the refusal stands.
 fn settle_admission_refusal(
     refusal: Option<String>,
     asked_on: bool,
-    is_open_now: bool,
+    is_open_now: Option<bool>,
 ) -> Option<String> {
     match refusal {
-        Some(r) if (r == CHANGED_ELSEWHERE || r == SECRET_CHANGED) && asked_on == is_open_now => {
+        Some(r)
+            if (r == CHANGED_ELSEWHERE || r == SECRET_CHANGED) && is_open_now == Some(asked_on) =>
+        {
             None
         }
         other => other,
     }
 }
 
-/// Whether the room the dialog shows has an open-admission policy right now.
-fn room_is_open() -> bool {
-    modal_room()
-        .and_then(|key| {
-            ROOMS.try_read().ok().and_then(|rooms| {
-                rooms.map.get(&key).map(|r| {
-                    r.room_state
-                        .configuration
-                        .configuration
-                        .public_admission
-                        .is_some()
-                })
-            })
-        })
-        .unwrap_or(false)
+/// Whether the room `owner_key` has an open-admission policy right now; `None`
+/// if it is not there or the read failed. It reads the room the edit was for,
+/// not whichever room the dialog shows by the time the edit finishes.
+fn room_open_state(owner_key: &VerifyingKey) -> Option<bool> {
+    let rooms = ROOMS.try_read().ok()?;
+    rooms.map.get(owner_key).map(|r| {
+        r.room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_some()
+    })
 }
 
 /// Owner control for open admission. Turning it on or off asks first: opening
@@ -906,7 +907,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
             "Anyone can join",
             admission_edit(on, crate::util::open_admission::OPEN_ACTIONS_ENABLED),
             move |refusal| {
-                let refusal = settle_admission_refusal(refusal, on, room_is_open());
+                let refusal = settle_admission_refusal(refusal, on, room_open_state(&owner_key));
                 report_edit_result(config_error, refusal)
             },
         );
@@ -2559,22 +2560,41 @@ mod config_signing_tests {
     #[test]
     fn a_refused_open_that_found_the_room_open_is_a_success() {
         let elsewhere = Some(CHANGED_ELSEWHERE.to_string());
+        let rotated = Some(SECRET_CHANGED.to_string());
         assert_eq!(
-            settle_admission_refusal(elsewhere.clone(), true, true),
+            settle_admission_refusal(elsewhere.clone(), true, Some(true)),
             None
         );
         assert_eq!(
-            settle_admission_refusal(elsewhere.clone(), false, false),
+            settle_admission_refusal(elsewhere.clone(), false, Some(false)),
             None
         );
-        // Not what was asked, or some other refusal: still reported.
+        assert_eq!(settle_admission_refusal(rotated, true, Some(true)), None);
+        // Not what was asked: still reported (a close that left the room open).
         assert_eq!(
-            settle_admission_refusal(elsewhere.clone(), true, false),
+            settle_admission_refusal(elsewhere.clone(), true, Some(false)),
             elsewhere
         );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, Some(true)),
+            elsewhere
+        );
+        // The room cannot be read (gone, or the read failed): the refusal stands.
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, None),
+            elsewhere
+        );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, None),
+            elsewhere
+        );
+        // Another refusal, or none.
         let other = Some("nope".to_string());
-        assert_eq!(settle_admission_refusal(other.clone(), true, true), other);
-        assert_eq!(settle_admission_refusal(None, true, true), None);
+        assert_eq!(
+            settle_admission_refusal(other.clone(), true, Some(true)),
+            other
+        );
+        assert_eq!(settle_admission_refusal(None, true, Some(true)), None);
     }
 
     /// A build that cannot open rooms refuses to open a closed one, whatever

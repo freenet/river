@@ -269,7 +269,7 @@ mod tests {
                 .nth(1)
                 .and_then(|rest| rest.split('"').nth(1))
                 .unwrap_or_else(|| panic!("cannot read UI_FEATURES from `{line}`"));
-            if value.split(',').any(|f| f == "open-admission-ui") {
+            if value.split(',').any(|f| f.trim() == "open-admission-ui") {
                 with_feature += 1;
                 assert!(
                     value.contains("example-data"),
@@ -278,6 +278,19 @@ mod tests {
             } else if !value.contains("example-data") {
                 release_shaped += 1;
             }
+        }
+        // Any other mention of the feature in a task (an `args` list, a script) must
+        // belong to an example build too; test runs (`cargo test ...`) are exempt.
+        for line in makefile.lines().filter(|l| {
+            l.contains("open-admission-ui")
+                && !l.contains("UI_FEATURES =")
+                && !l.trim_start().starts_with('#')
+                && !l.trim_start().starts_with("cargo test")
+        }) {
+            assert!(
+                line.contains("example-data"),
+                "only example builds may pass open-admission-ui: `{line}`"
+            );
         }
         assert!(release_shaped >= 2, "the scan saw the release-shaped tasks");
         assert!(with_feature >= 2, "the scan saw the example builds");
@@ -352,6 +365,14 @@ mod tests {
             )),
             "the room-details commit must refuse opening a closed room without OPEN_ACTIONS_ENABLED"
         );
+        // The decisions around the edit are made through their pure functions, at
+        // these call sites (the unit tests cover the functions themselves).
+        for call in [
+            "settle_admission_refusal(refusal,on,room_open_state(&owner_key))",
+            "confirm_withdrawn(confirming(),is_on)",
+        ] {
+            assert!(edit.contains(call), "edit_room_modal.rs must call `{call}`");
+        }
         assert!(
             create.contains(&format!("show_create_control({gate})")),
             "the create-room checkbox must be gated on OPEN_ACTIONS_ENABLED"

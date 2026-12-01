@@ -1,4 +1,4 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Page, Locator } from "@playwright/test";
 import { waitForApp, selectListedRoom } from "./example-room";
 import { callRiverTest } from "./river-test";
 
@@ -122,33 +122,47 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     expect(await callRiverTest(page, "currentRoomMaxUserBans")).toBe(100);
   });
 
-  test("the create confirm follows the footer's gates, and a double click makes one room", async ({ page }) => {
+  // Two clicks in one task, before the page can re-render: the second must be
+  // ignored by the handler itself (a disabled attribute is not there yet).
+  const clickTwice = (locator: Locator) =>
+    locator.evaluate((el) => {
+      (el as HTMLElement).click();
+      (el as HTMLElement).click();
+    });
+
+  test("the create confirm follows the footer's gates, and two clicks make one room", async ({ page }) => {
     await start(page);
     await needOpenUi(page);
     await openCreate(page);
-    await page.getByTestId("create-room-name-input").fill("Double Click Room");
-    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    const name = page.getByTestId("create-room-name-input");
+    const nickname = page.getByTestId("create-room-nickname-input");
+    await name.fill("Double Click Room");
+    await nickname.fill("Owner");
     await page.getByTestId("create-room-anyone-can-join-checkbox").check();
     await page.getByTestId("create-room-submit-button").click();
     const confirm = page.getByTestId("create-room-anyone-can-join-confirm-button");
     await expect(confirm).toBeEnabled();
-    // A nickname over the limit disables the confirm as it does the footer button.
-    await page.getByTestId("create-room-nickname-input").fill("N".repeat(51));
+    // Each of the footer's gates disables the confirm too.
+    await nickname.fill("N".repeat(51)); // over the nickname limit
     await expect(confirm).toBeDisabled();
-    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await nickname.fill("\u{1F600}"); // an emoji nickname
+    await expect(confirm).toBeDisabled();
+    await nickname.fill("Owner");
+    await name.fill(""); // no room name
+    await expect(confirm).toBeDisabled();
+    await name.fill("Double Click Room");
     await expect(confirm).toBeEnabled();
-    // A double click on the confirm makes one room.
-    await confirm.dblclick();
+    await clickTwice(confirm);
     await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
     await expect(page.getByTestId("room-list").getByRole("button", { name: "Double Click Room" })).toHaveCount(1);
   });
 
-  test("a double click on Create makes one room", async ({ page }) => {
+  test("two clicks on Create make one room", async ({ page }) => {
     await start(page);
     await openCreate(page);
     await page.getByTestId("create-room-name-input").fill("Twice Room");
     await page.getByTestId("create-room-nickname-input").fill("Owner");
-    await page.getByTestId("create-room-submit-button").dblclick();
+    await clickTwice(page.getByTestId("create-room-submit-button"));
     await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
     await expect(page.getByTestId("room-list").getByRole("button", { name: "Twice Room" })).toHaveCount(1);
   });

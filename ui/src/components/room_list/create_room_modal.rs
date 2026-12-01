@@ -11,10 +11,14 @@ pub fn CreateRoomModal() -> Element {
     let mut anyone_can_join = use_signal(|| false);
     // Asked once, with the warning, before a room that anyone can join is created.
     let mut confirming_open = use_signal(|| false);
-    // Set from the first accepted click until the room is made, so a double
-    // click makes one room.
+    // From the first accepted click until the room is made, so a double click
+    // makes one room. The guard is read and set synchronously (two clicks can
+    // arrive before anything re-renders); the signal only disables the buttons
+    // and is written deferred.
+    let creating_guard = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
     let mut creating = use_signal(|| false);
-    let mut create_room = move |_: ()| {
+    let guard = creating_guard.clone();
+    let create_room = use_callback(move |_: ()| {
         use dioxus::logger::tracing::info;
         info!("🔵 Create room button clicked");
 
@@ -33,11 +37,12 @@ pub fn CreateRoomModal() -> Element {
             info!("🔴 {reason} — room creation blocked");
             return;
         }
-        if *creating.peek() {
+        if guard.get() {
             info!("🔴 Already creating a room, ignoring");
             return;
         }
-        creating.set(true);
+        guard.set(true);
+        crate::util::defer(move || creating.set(true));
         info!("🔵 Room name: {}", name);
 
         // Generate key outside the borrow
@@ -55,6 +60,7 @@ pub fn CreateRoomModal() -> Element {
             nick
         );
 
+        let reset_guard = guard.clone();
         // Defer all signal mutations to a clean execution context to
         // prevent RefCell re-entrant borrow panics.
         crate::util::defer(move || {
@@ -135,6 +141,7 @@ pub fn CreateRoomModal() -> Element {
             is_private.set(false);
             anyone_can_join.set(false);
             confirming_open.set(false);
+            reset_guard.set(false);
             creating.set(false);
             info!("🔵 Closing modal...");
             CREATE_ROOM_MODAL.with_mut(|modal| {
@@ -143,7 +150,7 @@ pub fn CreateRoomModal() -> Element {
             info!("🔵 Modal closed");
             info!("🔵 Create room handler completed successfully");
         });
-    };
+    });
 
     // Create, or first ask about an open room.
     let mut submit = move |_| {
@@ -152,7 +159,7 @@ pub fn CreateRoomModal() -> Element {
         if open && !room_name.read().is_empty() {
             crate::util::defer(move || confirming_open.set(true));
         } else {
-            create_room(());
+            create_room.call(());
         }
     };
     // Closing the dialog drops the open-room choice with it.
@@ -335,7 +342,7 @@ pub fn CreateRoomModal() -> Element {
                                     || limit_blocked
                                     || room_name().is_empty()
                                     || creating(),
-                                onclick: move |_| create_room(()),
+                                onclick: move |_| create_room.call(()),
                                 "Create room anyone can join"
                             }
                             button {
