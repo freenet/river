@@ -53,6 +53,10 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await expect(page.getByRole("heading", { name })).toBeVisible({ timeout: 10_000 });
   }
 
+  // Lets work queued in the page run, so "nothing was written" is a real check
+  // (a write that is still on its way would pass an immediate snapshot).
+  const settle = (page: Page) => page.evaluate(() => new Promise((r) => setTimeout(r, 400)));
+
   const admission = async (page: Page) => JSON.parse(await callRiverTest(page, "currentRoomAdmission"));
 
   async function openEdit(page: Page) {
@@ -118,6 +122,37 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     expect(await callRiverTest(page, "currentRoomMaxUserBans")).toBe(100);
   });
 
+  test("the create confirm follows the footer's gates, and a double click makes one room", async ({ page }) => {
+    await start(page);
+    await needOpenUi(page);
+    await openCreate(page);
+    await page.getByTestId("create-room-name-input").fill("Double Click Room");
+    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await page.getByTestId("create-room-anyone-can-join-checkbox").check();
+    await page.getByTestId("create-room-submit-button").click();
+    const confirm = page.getByTestId("create-room-anyone-can-join-confirm-button");
+    await expect(confirm).toBeEnabled();
+    // A nickname over the limit disables the confirm as it does the footer button.
+    await page.getByTestId("create-room-nickname-input").fill("N".repeat(51));
+    await expect(confirm).toBeDisabled();
+    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await expect(confirm).toBeEnabled();
+    // A double click on the confirm makes one room.
+    await confirm.dblclick();
+    await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
+    await expect(page.getByTestId("room-list").getByRole("button", { name: "Double Click Room" })).toHaveCount(1);
+  });
+
+  test("a double click on Create makes one room", async ({ page }) => {
+    await start(page);
+    await openCreate(page);
+    await page.getByTestId("create-room-name-input").fill("Twice Room");
+    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await page.getByTestId("create-room-submit-button").dblclick();
+    await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
+    await expect(page.getByTestId("room-list").getByRole("button", { name: "Twice Room" })).toHaveCount(1);
+  });
+
   test("ticking it and then Private creates a room with no policy", async ({ page }) => {
     await start(page);
     await needOpenUi(page);
@@ -150,6 +185,7 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await page.getByTestId("edit-room-anyone-can-join-cancel-button").click();
     await expect(confirm).toHaveCount(0);
     await expect(box).not.toBeChecked();
+    await settle(page);
     expect(await admission(page)).toBeNull();
 
     await box.click();
@@ -165,10 +201,15 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     // Off: asked first; cancel keeps the policy.
     await box.click();
     await expect(confirm).toBeVisible();
+    // What closing does, as the room does it (provisional.rs P0): the open members,
+    // their messages and the provisional bans go; full members keep theirs.
+    await expect(confirm).toContainText("removes the open (provisional) members, their messages and their provisional bans");
+    await expect(confirm).toContainText("Full members keep their rights");
     expect((await admission(page))?.max_provisional).toBe(8);
     await page.getByTestId("edit-room-anyone-can-join-cancel-button").click();
     await expect(confirm).toHaveCount(0);
     await expect(box).toBeChecked();
+    await settle(page);
     expect((await admission(page))?.max_provisional).toBe(8);
 
     await box.click();
@@ -198,6 +239,8 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await start(page);
     await createRoom(page, "Secret Edit", { priv: true });
     await openEdit(page);
+    // Positive control: the details modal really rendered its contents.
+    await expect(page.getByTestId("room-public-key-input")).toBeVisible();
     await expect(page.getByTestId("edit-room-anyone-can-join-checkbox")).toHaveCount(0);
   });
 
@@ -205,6 +248,8 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await start(page);
     await selectListedRoom(page, "Team Chat Room");
     await openEdit(page);
+    // Positive control: the details modal really rendered its contents.
+    await expect(page.getByTestId("room-public-key-input")).toBeVisible();
     await expect(page.getByTestId("edit-room-anyone-can-join-checkbox")).toHaveCount(0);
   });
 

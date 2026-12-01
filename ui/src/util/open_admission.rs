@@ -22,9 +22,14 @@ proof-of-work puzzle. If nobody watches the room, someone can fill the newcomer 
 and keep real newcomers out until you turn this off. You moderate the room yourself: ban bad \
 members. No moderator is set up for you.";
 
-/// Asked before the policy is switched off.
-pub const TURN_OFF_CONFIRMATION: &str = "Turning this off clears the open (provisional) members \
-and their provisional bans. Full members keep their rights.";
+/// Asked before the policy is switched off. What the room does when the policy
+/// goes (`common/src/room_state/provisional.rs`, cleanup step P0): the open
+/// (provisional) members and the provisional bans are cleared, and an open
+/// member's messages go with their entry, since a provisional author's message
+/// is kept only while the room has a policy and the author an entry.
+pub const TURN_OFF_CONFIRMATION: &str =
+    "Turning this off removes the open (provisional) members, their messages and their \
+provisional bans. Full members keep their rights and their messages.";
 
 pub const DEFAULT_MAX_PROVISIONAL: u32 = 8;
 pub const DEFAULT_MAX_PROVISIONAL_BANS: u32 = 16;
@@ -94,6 +99,16 @@ pub fn apply_admission(config: &mut Configuration, on: bool) {
     if on {
         config.max_user_bans = config.max_user_bans.max(MIN_USER_BANS_WHEN_OPEN);
     }
+}
+
+/// Said when an open request is refused because this build cannot open rooms.
+pub const OPEN_NOT_AVAILABLE: &str = "Opening a room to anyone is not available in this version.";
+
+/// Whether an edit that asks for admission `on` may be made: turning it off is
+/// always allowed, as is keeping an open room open; opening a room that has no
+/// policy needs a build with the open actions (`enabled`).
+pub fn open_allowed(on: bool, has_policy: bool, enabled: bool) -> bool {
+    !on || has_policy || enabled
 }
 
 /// Whether the create-room checkbox is offered.
@@ -224,19 +239,59 @@ mod tests {
     #[test]
     fn the_release_defaults_leave_the_feature_off() {
         let cargo = include_str!("../../Cargo.toml");
-        let default = cargo
+        // The whole `default = [...]` array, however it is laid out.
+        let start = cargo
             .lines()
-            .find(|l| l.trim_start().starts_with("default ="))
+            .scan(0usize, |offset, line| {
+                let at = *offset;
+                *offset += line.len() + 1;
+                Some((at, line))
+            })
+            .find(|(_, l)| l.trim_start().starts_with("default ="))
+            .map(|(at, _)| at)
             .expect("ui/Cargo.toml has a `default =` line");
+        let end = cargo[start..]
+            .find(']')
+            .expect("the `default` array is closed")
+            + start;
+        let default = &cargo[start..=end];
         assert!(!default.contains("open-admission-ui"), "{default}");
+        // Every task in Makefile.toml that sets `UI_FEATURES` and is not an
+        // example/test build (no `example-data`) must leave the feature off; this
+        // covers the base value and each task's own `env`. A positive control
+        // checks that the example builds do turn it on, so the scan reads real lines.
         let makefile = include_str!("../../../Makefile.toml");
-        let base = makefile
-            .lines()
-            .find(|l| l.starts_with("UI_FEATURES"))
-            .expect("Makefile.toml has a base UI_FEATURES line");
-        assert!(!base.contains("open-admission-ui"), "{base}");
+        let mut release_shaped = 0;
+        let mut with_feature = 0;
+        for line in makefile.lines().filter(|l| l.contains("UI_FEATURES =")) {
+            let value = line
+                .split("UI_FEATURES =")
+                .nth(1)
+                .and_then(|rest| rest.split('"').nth(1))
+                .unwrap_or_else(|| panic!("cannot read UI_FEATURES from `{line}`"));
+            if value.split(',').any(|f| f == "open-admission-ui") {
+                with_feature += 1;
+                assert!(
+                    value.contains("example-data"),
+                    "only example builds may turn on open-admission-ui: `{line}`"
+                );
+            } else if !value.contains("example-data") {
+                release_shaped += 1;
+            }
+        }
+        assert!(release_shaped >= 2, "the scan saw the release-shaped tasks");
+        assert!(with_feature >= 2, "the scan saw the example builds");
         // Positive control: the feature exists, so the pins above scan something real.
         assert!(cargo.contains("open-admission-ui = []"));
+    }
+
+    #[test]
+    fn opening_needs_the_build_switch_but_closing_and_staying_open_do_not() {
+        assert!(!open_allowed(true, false, false));
+        assert!(open_allowed(true, false, true));
+        assert!(open_allowed(true, true, false));
+        assert!(open_allowed(false, true, false));
+        assert!(open_allowed(false, false, false));
     }
 
     /// The defaults here are riverctl's: read its constants from source.
@@ -290,6 +345,12 @@ mod tests {
                 "show_edit_control(&config.privacy_mode,*user_can_edit.read(),config.public_admission.is_some(),{gate},)"
             )),
             "the room-details control must be gated on OPEN_ACTIONS_ENABLED"
+        );
+        assert!(
+            edit.contains(&format!(
+                "admission_edit(on,{gate}),"
+            )),
+            "the room-details commit must refuse opening a closed room without OPEN_ACTIONS_ENABLED"
         );
         assert!(
             create.contains(&format!("show_create_control({gate})")),

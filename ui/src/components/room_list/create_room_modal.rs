@@ -11,7 +11,10 @@ pub fn CreateRoomModal() -> Element {
     let mut anyone_can_join = use_signal(|| false);
     // Asked once, with the warning, before a room that anyone can join is created.
     let mut confirming_open = use_signal(|| false);
-    let create_room = move |_: ()| {
+    // Set from the first accepted click until the room is made, so a double
+    // click makes one room.
+    let mut creating = use_signal(|| false);
+    let mut create_room = move |_: ()| {
         use dioxus::logger::tracing::info;
         info!("🔵 Create room button clicked");
 
@@ -30,6 +33,11 @@ pub fn CreateRoomModal() -> Element {
             info!("🔴 {reason} — room creation blocked");
             return;
         }
+        if *creating.peek() {
+            info!("🔴 Already creating a room, ignoring");
+            return;
+        }
+        creating.set(true);
         info!("🔵 Room name: {}", name);
 
         // Generate key outside the borrow
@@ -127,6 +135,7 @@ pub fn CreateRoomModal() -> Element {
             is_private.set(false);
             anyone_can_join.set(false);
             confirming_open.set(false);
+            creating.set(false);
             info!("🔵 Closing modal...");
             CREATE_ROOM_MODAL.with_mut(|modal| {
                 modal.show = false;
@@ -137,7 +146,7 @@ pub fn CreateRoomModal() -> Element {
     };
 
     // Create, or first ask about an open room.
-    let submit = move |_| {
+    let mut submit = move |_| {
         let open =
             crate::util::open_admission::OPEN_ACTIONS_ENABLED && anyone_can_join() && !is_private();
         if open && !room_name.read().is_empty() {
@@ -320,6 +329,12 @@ pub fn CreateRoomModal() -> Element {
                             button {
                                 "data-testid": "create-room-anyone-can-join-confirm-button",
                                 class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
+                                // The same gates as the footer button: a name that is
+                                // refused, or one being made, cannot be confirmed.
+                                disabled: nickname_has_emoji
+                                    || limit_blocked
+                                    || room_name().is_empty()
+                                    || creating(),
                                 onclick: move |_| create_room(()),
                                 "Create room anyone can join"
                             }
@@ -350,7 +365,7 @@ pub fn CreateRoomModal() -> Element {
                         class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                         // Disabled rather than silently no-op, matching the
                         // accept-invitation modal's nickname gate.
-                        disabled: nickname_has_emoji || limit_blocked,
+                        disabled: nickname_has_emoji || limit_blocked || creating(),
                         onclick: submit,
                         "Create Room"
                     }

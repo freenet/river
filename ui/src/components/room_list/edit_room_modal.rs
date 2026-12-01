@@ -809,6 +809,65 @@ fn NumericConfigField(
     }
 }
 
+/// The edit that turns open admission `on` or off. Made against the room as it
+/// is when it is signed: a closed room is not opened unless this build can open
+/// rooms (`open_enabled`), whatever asked, so a queued edit cannot get around it.
+fn admission_edit(
+    on: bool,
+    open_enabled: bool,
+) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
+    move |c, _| {
+        if !crate::util::open_admission::open_allowed(
+            on,
+            c.public_admission.is_some(),
+            open_enabled,
+        ) {
+            return Err(crate::util::open_admission::OPEN_NOT_AVAILABLE.to_string());
+        }
+        crate::util::open_admission::apply_admission(c, on);
+        Ok(())
+    }
+}
+
+/// Whether the question the owner was asked (`confirming`: true is "turn on")
+/// has already been answered by the room: its policy now is what was asked for.
+fn confirm_withdrawn(confirming: Option<bool>, is_open: bool) -> bool {
+    confirming == Some(is_open)
+}
+
+/// An open or close that was refused as "changed elsewhere" because the room
+/// changed while it was being signed: if the room now is as asked (a random
+/// epoch means two opens never look equal), that is success, not a refusal.
+fn settle_admission_refusal(
+    refusal: Option<String>,
+    asked_on: bool,
+    is_open_now: bool,
+) -> Option<String> {
+    match refusal {
+        Some(r) if (r == CHANGED_ELSEWHERE || r == SECRET_CHANGED) && asked_on == is_open_now => {
+            None
+        }
+        other => other,
+    }
+}
+
+/// Whether the room the dialog shows has an open-admission policy right now.
+fn room_is_open() -> bool {
+    modal_room()
+        .and_then(|key| {
+            ROOMS.try_read().ok().and_then(|rooms| {
+                rooms.map.get(&key).map(|r| {
+                    r.room_state
+                        .configuration
+                        .configuration
+                        .public_admission
+                        .is_some()
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Owner control for open admission. Turning it on or off asks first: opening
 /// shows what an unwatched open room risks, closing says it clears the open
 /// members and their provisional bans. Either way it then signs one config
@@ -816,7 +875,7 @@ fn NumericConfigField(
 #[component]
 fn AnyoneCanJoinField(config: Configuration) -> Element {
     use crate::util::open_admission::{
-        apply_admission, ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
+        ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
     };
     let config_error = use_signal(|| None::<String>);
     // What the owner was asked (true: turn on). The question is withdrawn when
@@ -827,7 +886,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
     let pending = confirming().filter(|on| *on != is_on);
     // A question the room has already answered (its policy changed elsewhere)
     // is cleared, so it cannot come back if the policy flips again.
-    if confirming() == Some(is_on) {
+    if confirm_withdrawn(confirming(), is_on) {
         crate::util::defer(move || {
             crate::util::try_set(confirming, None);
         });
@@ -845,11 +904,11 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
         submit_config_edit(
             owner_key,
             "Anyone can join",
-            move |c, _| {
-                apply_admission(c, on);
-                Ok(())
+            admission_edit(on, crate::util::open_admission::OPEN_ACTIONS_ENABLED),
+            move |refusal| {
+                let refusal = settle_admission_refusal(refusal, on, room_is_open());
+                report_edit_result(config_error, refusal)
             },
-            move |refusal| report_edit_result(config_error, refusal),
         );
     };
 
@@ -2485,5 +2544,59 @@ mod config_signing_tests {
             held.display.name.to_string_lossy(),
             "[Encrypted: the album]"
         );
+    }
+
+    #[test]
+    fn a_question_the_room_already_answered_is_withdrawn() {
+        assert!(confirm_withdrawn(Some(true), true)); // asked to open, now open
+        assert!(confirm_withdrawn(Some(false), false)); // asked to close, now closed
+        assert!(!confirm_withdrawn(Some(true), false)); // still to be answered
+        assert!(!confirm_withdrawn(Some(false), true));
+        assert!(!confirm_withdrawn(None, true));
+        assert!(!confirm_withdrawn(None, false));
+    }
+
+    #[test]
+    fn a_refused_open_that_found_the_room_open_is_a_success() {
+        let elsewhere = Some(CHANGED_ELSEWHERE.to_string());
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, true),
+            None
+        );
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), false, false),
+            None
+        );
+        // Not what was asked, or some other refusal: still reported.
+        assert_eq!(
+            settle_admission_refusal(elsewhere.clone(), true, false),
+            elsewhere
+        );
+        let other = Some("nope".to_string());
+        assert_eq!(settle_admission_refusal(other.clone(), true, true), other);
+        assert_eq!(settle_admission_refusal(None, true, true), None);
+    }
+
+    /// A build that cannot open rooms refuses to open a closed one, whatever
+    /// asked and however late; it still closes, and keeps an open room open.
+    #[test]
+    fn a_build_without_the_open_actions_never_opens_a_closed_room() {
+        let (closed, _) = owned();
+        let c = ctx(false, 0);
+        let mut c1 = closed.clone();
+        assert_eq!(
+            admission_edit(true, false)(&mut c1, &c),
+            Err(crate::util::open_admission::OPEN_NOT_AVAILABLE.to_string())
+        );
+        assert!(c1.public_admission.is_none());
+        let mut c2 = closed.clone();
+        admission_edit(true, true)(&mut c2, &c).unwrap();
+        assert!(c2.public_admission.is_some());
+        // Open already: staying open and closing both go through without the switch.
+        let mut c3 = c2.clone();
+        admission_edit(true, false)(&mut c3, &c).unwrap();
+        assert_eq!(c3, c2);
+        admission_edit(false, false)(&mut c3, &c).unwrap();
+        assert!(c3.public_admission.is_none());
     }
 }
