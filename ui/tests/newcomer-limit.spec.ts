@@ -104,3 +104,20 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
   // And the markers are forgotten, not just hidden.
   await expect.poll(() => callRiverTest(page, "newcomerMarkerCount")).toBe(0);
 });
+
+test("sending in a browser without the Notifications API raises no page error", async ({ page }) => {
+  // iOS Safari in a tab has no `Notification`: touching it raises a
+  // ReferenceError that aborts the WASM module, so every use is behind a check.
+  // Removing it here makes any engine behave like that one. panicsOf counts every
+  // page error.
+  await page.addInitScript(() => {
+    delete (window as any).Notification;
+  });
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "No notifications here");
+  await send(page, "Second without the API");
+  await send(page, "Third without the API");
+  await expect(page.getByTestId("newcomer-limit-note")).toBeVisible();
+  expect(await page.evaluate(() => typeof (window as any).Notification)).toBe("undefined");
+  expect(panics).toEqual([]);
+});
