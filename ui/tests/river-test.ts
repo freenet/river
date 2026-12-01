@@ -22,6 +22,25 @@ type RiverTestHooks = {
   // The seed is read (32 bytes of `fill`) but no salt is stored for the current room.
   setSeedReadUnstored(fill: number): void;
   makeRoomPrivateWithoutSecret(): void;
+  // The current (owned) room becomes private with its name sealed under a secret this device does not hold (its field shows the [Encrypted ...] placeholder); its description ("Some description", 16 bytes) is sealed the same way.
+  hideRoomSecret(): void;
+  // Another device of the owner renames the current (public) room.
+  renameRoomElsewhere(name: string): void;
+  // The secret hideRoomSecret hid reaches this device.
+  deliverRoomSecret(): void;
+  // A number from the config of the room with this shown name ("max_recent_messages" | "max_nickname_size" | "max_user_bans" | "max_members" | "configuration_version" | "description_len"), -1 if none.
+  roomConfigValue(name: string, field: string): Promise<number>;
+  // Shown name of the current room, "" without one.
+  currentRoomShownName(): Promise<string>;
+  // Hold room-configuration signing (a slow delegate) until releaseConfigSigning.
+  // Config edits handed to the edit queue so far (a no-op counts: it is decided when signed).
+  configEditsSubmitted(): number;
+  holdConfigSigning(): void;
+  // Configuration signings waiting at the hold (the queue keeps it at most 1).
+  heldConfigSignings(): number;
+  // The next n config signings each have the room's config changed by another device (max_nickname_size + 1) after the edit was prepared and before it is signed; bumpVersion false changes it at the SAME version.
+  raceConfigSignings(n: number, bumpVersion: boolean): void;
+  releaseConfigSigning(): void;
   // Base58 owner key of an example room a ?room= link can open: "public" or "private"; "member" is a room in the list; "open", "hard" and "full" are public rooms that admit by proof of work (full has its one open slot held); "missing" is a valid key no room has. Only "member" is in the room list.
   viewableRoomKey(kind: "public" | "private" | "missing" | "member" | "open" | "hard" | "full"): string;
   // Base58 short-link handle of a viewable example room; "missing" has no resolver entry, "mismatch" has an entry that points at another room's key.

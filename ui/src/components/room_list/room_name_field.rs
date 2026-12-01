@@ -1,10 +1,11 @@
-use super::edit_room_modal::{sign_and_apply_configuration, ConfigError};
-use crate::components::app::{CURRENT_ROOM, EDIT_ROOM_MODAL, ROOMS};
-use crate::util::ecies::{seal_for_room, unseal_text_or_placeholder};
+use super::edit_room_modal::{
+    modal_room, report_edit_result, set_name, submit_config_edit, ConfigError,
+};
+use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
+use crate::util::ecies::unseal_text_or_placeholder;
 use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use river_core::room_state::configuration::Configuration;
-use river_core::room_state::privacy::RoomDisplayMetadata;
 
 /// Whether a keydown in the room-name input should commit the value and close
 /// the edit-room dialog (freenet/river#21).
@@ -25,13 +26,12 @@ fn enter_commits_and_closes(key: &Key) -> bool {
 /// `edit_room_modal::stored_description`: it clones the room's whole secret set
 /// and runs an ECIES unseal, and `oninput` re-renders this field on every
 /// keystroke, so in the render body that is per-character work on the typing
-/// path. It is needed only to seed the editing signal at mount and to revert a
-/// save the privacy guard refuses.
+/// path. It is needed only to seed the editing signal at mount.
 ///
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
 fn stored_room_name(config: &Configuration) -> String {
-    let owner_key = CURRENT_ROOM.read().owner_key;
+    let owner_key = modal_room();
     let secrets = ROOMS
         .try_read()
         .ok()
@@ -51,7 +51,17 @@ fn stored_room_name(config: &Configuration) -> String {
 pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
     let mut room_name = use_signal(move || stored_room_name(&seed_config));
-    let mut config_error = use_signal(|| None::<String>);
+    // Whether the owner has typed in this field. The field shows the name the
+    // room had when the dialog opened, which may be out of date by now (renamed
+    // on another device) or a placeholder for a name this device cannot read;
+    // saving it untouched, as Enter does, would put that text over the room's
+    // real name. An untouched field is no edit.
+    let mut touched = use_signal(|| false);
+    // What the field showed when it opened. A `change` event carrying anything
+    // else is the owner's edit (a native `change` only fires after the value
+    // changed), so it counts as typing even where no `input` event came first.
+    let initial = use_hook(|| room_name.peek().clone());
+    let config_error = use_signal(|| None::<String>);
 
     // Save the room name. Takes the value as a `String` (rather than a raw
     // form event) so the same logic can be driven from both `onchange` (commit
@@ -61,9 +71,11 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     // the edit would be lost.
     //
     // Returns whether the edit was refused before signing (the reason is then
-    // shown under the field), so the Enter handler keeps the dialog open.
+    // shown under the field), so the Enter handler keeps the dialog open. An
+    // edit that waits behind others is refused, if at all, after the dialog
+    // may have closed: `report_edit_result` then shows the reason in a toast.
     let mut save_room_name = move |new_name: String| -> bool {
-        if !is_owner {
+        if !is_owner || !*touched.peek() {
             return false;
         }
 
@@ -71,51 +83,20 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
         if !new_name.is_empty() {
             room_name.set(new_name.clone());
 
-            // Get the owner key first
-            let owner_key = CURRENT_ROOM.read().owner_key.expect("No owner key");
-
-            let seal_data = ROOMS.with(|rooms| {
-                rooms.map.get(&owner_key).map(|room_data| {
-                    (
-                        room_data.is_private(),
-                        room_data.get_secret().map(|(s, v)| (*s, v)),
-                    )
-                })
-            });
-            let Some((is_private, room_secret_opt)) = seal_data else {
-                warn!("Cannot update the room name: room unavailable");
+            // The room the dialog shows, not the current room (which can move
+            // while the dialog is open).
+            let Some(owner_key) = modal_room() else {
                 return false;
             };
 
-            // Privacy guard for freenet/river#299: a private room with no
-            // locally-available secret MUST NOT publish a plaintext room name
-            // into the configuration. `seal_for_room` returns `None` in that
-            // case so we defer — the owner can retry once the secret has
-            // arrived. Revert the input so the UI doesn't silently lie about
-            // what was saved.
-            let room_secret_ref = room_secret_opt.as_ref().map(|(s, v)| (s, *v));
-            let Some(sealed_name) =
-                seal_for_room(is_private, room_secret_ref, new_name.clone().into_bytes())
-            else {
-                warn!(
-                    "Private room secret not yet available locally — \
-                     room name edit deferred to avoid leaking a plaintext \
-                     configuration delta (freenet/river#299)."
-                );
-                room_name.set(stored_room_name(&config));
-                return false;
-            };
-
-            let mut new_config = config.clone();
-            new_config.display = RoomDisplayMetadata {
-                name: sealed_name,
-                description: new_config.display.description.clone(),
-            };
-
-            let refusal = sign_and_apply_configuration(owner_key, new_config, "Room name").err();
-            let refused = refusal.is_some();
-            crate::util::defer(move || config_error.set(refusal));
-            refused
+            // Sealed when signed, with the room's secret as it is then (privacy
+            // guard for freenet/river#299). A refusal for a missing secret keeps
+            // what was typed and, when it is known at once, keeps the dialog
+            // open on Enter.
+            submit_config_edit(owner_key, "Room name", set_name(new_name), move |refusal| {
+                report_edit_result(config_error, refusal)
+            })
+            .is_some()
         } else {
             error!("Room name is empty");
             false
@@ -133,11 +114,19 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                 disabled: !is_owner,
                 // Track the live value so the Enter handler can commit it
                 // before the modal (and this input) unmount.
-                oninput: move |evt: dioxus_core::Event<FormData>| room_name.set(evt.value().to_string()),
+                oninput: move |evt: dioxus_core::Event<FormData>| {
+                    room_name.set(evt.value().to_string());
+                    touched.set(true);
+                },
                 onchange: {
                     let mut save_room_name = save_room_name.clone();
+                    let initial = initial.clone();
                     move |evt: dioxus_core::Event<FormData>| {
-                        save_room_name(evt.value().to_string());
+                        let value = evt.value().to_string();
+                        if value != initial {
+                            touched.set(true);
+                        }
+                        save_room_name(value);
                     }
                 },
                 onkeydown: move |evt: dioxus_core::Event<KeyboardData>| {

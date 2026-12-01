@@ -149,9 +149,70 @@ mod tests {
         let edit_room_src =
             strip_comments(include_str!("../components/room_list/edit_room_modal.rs"));
 
+        // The room name is sealed by `edit_room_modal::set_name` at signing time
+        // (so it uses the room's secret as it is then); the name field must go
+        // through it and never build a `SealedBytes` itself.
+        assert!(
+            room_name_src.contains("set_name("),
+            "room_name_field.rs: the room name must be set through `set_name`, \
+             which seals it with `seal_for_room` (freenet/river#299)"
+        );
+        for banned in ["SealedBytes::", "seal_for_room("] {
+            assert!(
+                !room_name_src.contains(banned),
+                "room_name_field.rs: must NOT use `{banned}` directly; go through `set_name`"
+            );
+        }
+        // `set_name` and `set_description` assign a sealed value only through
+        // `ctx.seal`, the one place that refuses plaintext for a private room.
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let edit = squash(&edit_room_src);
+        assert!(
+            edit.contains("c.display.name=ctx.seal(&name)?;"),
+            "set_name must assign the name through ctx.seal"
+        );
+        assert!(
+            edit.contains("Some(ctx.seal(&text)?)"),
+            "set_description must assign the description through ctx.seal"
+        );
+        assert_eq!(
+            edit.matches("seal_for_room(").count(),
+            1,
+            "seal_for_room is called in exactly one place (EditCtx::seal)"
+        );
+        // Those are the only assignments of a sealed display field in production
+        // code: a second one would be an unsealed (or differently sealed) path.
+        let prod = edit.split("#[cfg(test)]").next().unwrap();
+        // Assignments only, not `==` comparisons.
+        let assignments = |field: &str| {
+            let pat = format!("{field}=");
+            prod.match_indices(&pat)
+                .filter(|(i, _)| !prod[i + pat.len()..].starts_with('='))
+                .count()
+        };
+        assert_eq!(
+            assignments("display.name"),
+            1,
+            "exactly one assignment of display.name (in set_name)"
+        );
+        assert_eq!(
+            assignments("display.description"),
+            1,
+            "exactly one assignment of display.description (in set_description)"
+        );
+        // And no whole-struct replacement that could carry an unsealed field.
+        assert_eq!(
+            assignments(".display"),
+            0,
+            "no whole `display =` assignment"
+        );
+        assert!(
+            !prod.contains("RoomDisplayMetadata{"),
+            "no RoomDisplayMetadata built in production code"
+        );
+
         for (name, src) in [
             ("nickname_field.rs", &nickname_src),
-            ("room_name_field.rs", &room_name_src),
             ("edit_room_modal.rs", &edit_room_src),
         ] {
             assert!(
