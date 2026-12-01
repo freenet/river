@@ -220,6 +220,17 @@ pub fn EditRoomModal() -> Element {
                             }
                         }
 
+                        // Open admission: Public rooms, and only where this
+                        // device can sign the resulting config edit.
+                        if crate::util::open_admission::show_edit_control(
+                            &config.privacy_mode,
+                            *user_can_edit.read(),
+                            config.public_admission.is_some(),
+                            crate::util::open_admission::OPEN_ACTIONS_ENABLED,
+                        ) {
+                            AnyoneCanJoinField { config: config.clone() }
+                        }
+
                         // Read-only room info
                         if let Some(room_data) = editing_room.read().as_ref() {
                             // Room Public Key
@@ -794,6 +805,126 @@ fn NumericConfigField(
                 onchange: update_value,
             }
             ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// Owner control for open admission. Turning it on or off asks first: opening
+/// shows what an unwatched open room risks, closing says it clears the open
+/// members and their provisional bans. Either way it then signs one config
+/// edit, applied to the configuration the room holds at that moment.
+#[component]
+fn AnyoneCanJoinField(config: Configuration) -> Element {
+    use crate::util::open_admission::{
+        apply_admission, ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
+    };
+    let config_error = use_signal(|| None::<String>);
+    // What the owner was asked (true: turn on). The question is withdrawn when
+    // the room's policy already is what it asked for (changed from elsewhere),
+    // which also keeps an unrelated edit that lands meanwhile from dropping it.
+    let mut confirming = use_signal(|| None::<bool>);
+    let is_on = config.public_admission.is_some();
+    let pending = confirming().filter(|on| *on != is_on);
+    // A question the room has already answered (its policy changed elsewhere)
+    // is cleared, so it cannot come back if the policy flips again.
+    if confirming() == Some(is_on) {
+        crate::util::defer(move || {
+            crate::util::try_set(confirming, None);
+        });
+    }
+    let no_pow = config
+        .public_admission
+        .as_ref()
+        .is_some_and(|p| p.pow.is_none());
+
+    // Signs one config edit; the refusal (if any) shows under the checkbox.
+    let commit = move |on: bool| {
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            "Anyone can join",
+            move |c, _| {
+                apply_admission(c, on);
+                Ok(())
+            },
+            move |refusal| report_edit_result(config_error, refusal),
+        );
+    };
+
+    rsx! {
+        div { class: "mb-4",
+            label { class: "flex items-center gap-3 cursor-pointer",
+                AnyoneCanJoinBox {
+                    is_on,
+                    on_toggle: move |want_on: bool| {
+                        // Nothing is signed until the owner confirms.
+                        crate::util::defer(move || confirming.set(Some(want_on)));
+                    },
+                }
+                span { class: "text-sm font-medium text-text", "Anyone can join (needs moderation)" }
+            }
+            if is_on {
+                p { class: "mt-1 text-xs text-text-muted", "{ANYONE_CAN_JOIN_WARNING}" }
+            }
+            if no_pow {
+                p {
+                    "data-testid": "edit-room-anyone-can-join-no-pow",
+                    class: "mt-1 text-xs text-text-muted",
+                    "This room's policy has no proof-of-work set, so nobody can join by solving a puzzle."
+                }
+            }
+            if let Some(want_on) = pending {
+                div {
+                    "data-testid": "edit-room-anyone-can-join-confirm",
+                    class: "mt-2 p-3 bg-surface border border-border rounded-xl",
+                    p { class: "text-sm text-text mb-2",
+                        if want_on { "{TURN_ON_CONFIRMATION}" } else { "{TURN_OFF_CONFIRMATION}" }
+                    }
+                    div { class: "flex gap-2",
+                        button {
+                            "data-testid": "edit-room-anyone-can-join-confirm-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
+                            onclick: move |_| {
+                                crate::util::defer(move || {
+                                    confirming.set(None);
+                                    commit(want_on);
+                                });
+                            },
+                            if want_on { "Let anyone join" } else { "Turn off" }
+                        }
+                        button {
+                            "data-testid": "edit-room-anyone-can-join-cancel-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
+                            onclick: move |_| {
+                                crate::util::defer(move || confirming.set(None));
+                            },
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+            ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// The checkbox. The click's default (the browser flipping the box) is
+/// cancelled and the box re-renders from the room's actual policy, so a
+/// change that is cancelled or refused leaves it as it was.
+#[component]
+fn AnyoneCanJoinBox(is_on: bool, on_toggle: EventHandler<bool>) -> Element {
+    rsx! {
+        input {
+            "data-testid": "edit-room-anyone-can-join-checkbox",
+            r#type: "checkbox",
+            class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
+            checked: "{is_on}",
+            onclick: move |evt| {
+                evt.prevent_default();
+                on_toggle.call(!is_on);
+            }
         }
     }
 }

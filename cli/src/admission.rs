@@ -423,6 +423,11 @@ const DEFAULT_MAX_PROVISIONAL: u32 = 8;
 const DEFAULT_MAX_PROVISIONAL_BANS: u32 = 16;
 /// Proof-of-work difficulty (leading zero bits) a new public room starts with.
 const DEFAULT_DIFFICULTY_BITS: u8 = 20;
+/// Room-wide ban capacity an open room is raised to when admission is opened
+/// (never lowered): the owner moderates newcomers by banning them, and the
+/// default of a fresh room is too small. The web UI does the same
+/// (`ui/src/util/open_admission.rs`); keep the two in sync.
+const MIN_USER_BANS_WHEN_OPEN: usize = 100;
 /// Share of the room's message window open members may fill, in percent.
 const DEFAULT_MESSAGE_SHARE_PERCENT: usize = 10;
 
@@ -557,6 +562,8 @@ impl PolicyEdit {
                 // Editing a policy the room does not have is a no-op.
                 return;
             }
+            // An open room is moderated by banning, so it needs room for bans.
+            config.max_user_bans = config.max_user_bans.max(MIN_USER_BANS_WHEN_OPEN);
             // Conservative defaults for an ordinary room: 20 bits, 8 open
             // members, 10% of the message window for them, 16 bans. A higher
             // open-member count costs every member more per message (#982),
@@ -926,6 +933,33 @@ mod tests {
         let second = c.public_admission.unwrap().pow.unwrap().epoch;
         assert_eq!(second, 222, "enabling again takes a newly drawn epoch");
         assert_ne!(second, first);
+    }
+
+    #[test]
+    fn opening_admission_raises_max_user_bans_to_100_and_never_lowers_it() {
+        let mut on = edit();
+        on.enable = Some(true);
+
+        let mut fresh = Configuration::default();
+        assert!(fresh.max_user_bans < 100);
+        on.apply(&mut fresh);
+        assert_eq!(fresh.max_user_bans, 100);
+
+        let mut generous = Configuration {
+            max_user_bans: 250,
+            ..Configuration::default()
+        };
+        on.apply(&mut generous);
+        assert_eq!(generous.max_user_bans, 250);
+
+        // Tuning a room that is already open does not touch the ban capacity.
+        let mut open = Configuration::default();
+        on.apply(&mut open);
+        open.max_user_bans = 150;
+        let mut tune = edit();
+        tune.max_provisional = Some(4);
+        tune.apply(&mut open);
+        assert_eq!(open.max_user_bans, 150);
     }
 
     #[test]

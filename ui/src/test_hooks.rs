@@ -457,6 +457,96 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The current room's `max_user_bans`, or 0 without a room.
+    set_hook(
+        "currentRoomMaxUserBans",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            let Some(owner) = CURRENT_ROOM.read().owner_key else {
+                return 0;
+            };
+            ROOMS
+                .try_read()
+                .ok()
+                .and_then(|rooms| {
+                    rooms
+                        .map
+                        .get(&owner)
+                        .map(|r| r.room_state.configuration.configuration.max_user_bans as u32)
+                })
+                .unwrap_or(0)
+        })
+        .into_js_value(),
+    );
+
+    // Whether this build offers the actions that OPEN admission (`open-admission-ui`).
+    set_hook(
+        "openAdmissionUi",
+        Closure::<dyn FnMut() -> bool>::new(|| crate::util::open_admission::OPEN_ACTIONS_ENABLED)
+            .into_js_value(),
+    );
+
+    // Gives the current room (which this device owns) the default open-admission policy,
+    // as `riverctl` would have: for a build whose UI cannot open admission itself.
+    set_hook(
+        "openCurrentRoomAsOwner",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _reject| {
+                crate::util::defer(move || {
+                    let done = (|| {
+                        let owner = CURRENT_ROOM.peek().owner_key?;
+                        ROOMS.with_mut(|rooms| {
+                            let room = rooms.map.get_mut(&owner)?;
+                            let sk = room.signing_key().cloned()?;
+                            let held = room.room_state.configuration.configuration.clone();
+                            let mut config =
+                                crate::util::open_admission::with_admission(held.clone(), true);
+                            config.configuration_version = held.configuration_version + 1;
+                            room.room_state.configuration =
+                                AuthorizedConfigurationV1::new(config, &sk);
+                            Some(())
+                        })
+                    })()
+                    .is_some();
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // JSON of the current room's `public_admission` policy ("null" when it has none, "" without a room).
+    set_hook(
+        "currentRoomAdmission",
+        Closure::<dyn FnMut() -> String>::new(move || {
+            let Some(owner) = CURRENT_ROOM.read().owner_key else {
+                return String::new();
+            };
+            ROOMS
+                .try_read()
+                .ok()
+                .and_then(|rooms| {
+                    rooms.map.get(&owner).map(|room| {
+                        match &room.room_state.configuration.configuration.public_admission {
+                            None => "null".to_string(),
+                            Some(p) => {
+                                let (bits, epoch) =
+                                    p.pow.as_ref().map_or((0, 0), |w| (w.difficulty_bits, w.epoch));
+                                format!(
+                                    "{{\"listed\":{},\"max_provisional\":{},\"max_provisional_messages\":{},\"max_provisional_bans\":{},\"pow\":{{\"difficulty_bits\":{bits},\"epoch\":{epoch}}}}}",
+                                    p.listed,
+                                    p.max_provisional,
+                                    p.max_provisional_messages,
+                                    p.max_provisional_bans
+                                )
+                            }
+                        }
+                    })
+                })
+                .unwrap_or_default()
+        })
+        .into_js_value(),
+    );
+
     // The join's phase: idle, solving, ready, submitting or failed. Lets a
     // test wait for "the proof finished" instead of sleeping.
     set_hook(

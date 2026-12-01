@@ -276,7 +276,9 @@ jobs:
       # example-data feature, so the featureless run above never executes
       # them. Without this step a fixture regression that vacuates the
       # windowing Playwright specs would pass CI silently.
-      run: cargo test -p river-ui --bins --features example-data,no-sync
+      run: |
+        cargo test -p river-ui --bins --features example-data,no-sync
+        cargo test -p river-ui --bins --features example-data,no-sync,open-admission-ui
 
     - name: Test chat-delegate (delegate dispatch, CAS envelopes, room subscription)
       env:
@@ -472,6 +474,9 @@ jobs:
       working-directory: ./ui/tests
       env:
         PLAYWRIGHT_BASE_URL: http://127.0.0.1:8082
+        # The bundle above is built with `open-admission-ui`; the "Anyone can join"
+        # specs fail rather than skip if it is missing.
+        RIVER_EXPECT_OPEN_ADMISSION_UI: "1"
 
     # `always()`, not `failure()`: with `retries: 2` an intermittent test is
     # reported as "flaky" and the job still succeeds, so a `failure()` guard

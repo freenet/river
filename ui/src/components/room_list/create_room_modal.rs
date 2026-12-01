@@ -8,7 +8,10 @@ pub fn CreateRoomModal() -> Element {
     let mut room_name = use_signal(String::new);
     let mut nickname = use_signal(String::new);
     let mut is_private = use_signal(|| false);
-    let create_room = move |_| {
+    let mut anyone_can_join = use_signal(|| false);
+    // Asked once, with the warning, before a room that anyone can join is created.
+    let mut confirming_open = use_signal(|| false);
+    let create_room = move |_: ()| {
         use dioxus::logger::tracing::info;
         info!("🔵 Create room button clicked");
 
@@ -36,6 +39,8 @@ pub fn CreateRoomModal() -> Element {
         let sk_clone = self_sk.clone();
         let nick = nickname.read().clone();
         let private = *is_private.read();
+        // Inert in a private room, so never carried into one.
+        let open_admission = *anyone_can_join.read() && !private;
         info!(
             "🔵 Creating {} room with nickname: {}",
             if private { "private" } else { "public" },
@@ -47,8 +52,9 @@ pub fn CreateRoomModal() -> Element {
         crate::util::defer(move || {
             // Create room and get the key
             info!("🔵 About to call create_new_room_with_name...");
-            let new_room_key = ROOMS
-                .with_mut(|rooms| rooms.create_new_room_with_name(self_sk, name, nick, private));
+            let new_room_key = ROOMS.with_mut(|rooms| {
+                rooms.create_new_room_with_options(self_sk, name, nick, private, open_admission)
+            });
             info!("🔵 Room created with key: {:?}", new_room_key);
 
             // Snapshot data needed for subscription dispatch BEFORE entering
@@ -119,12 +125,35 @@ pub fn CreateRoomModal() -> Element {
             room_name.set(String::new());
             nickname.set(String::new());
             is_private.set(false);
+            anyone_can_join.set(false);
+            confirming_open.set(false);
             info!("🔵 Closing modal...");
             CREATE_ROOM_MODAL.with_mut(|modal| {
                 modal.show = false;
             });
             info!("🔵 Modal closed");
             info!("🔵 Create room handler completed successfully");
+        });
+    };
+
+    // Create, or first ask about an open room.
+    let submit = move |_| {
+        let open =
+            crate::util::open_admission::OPEN_ACTIONS_ENABLED && anyone_can_join() && !is_private();
+        if open && !room_name.read().is_empty() {
+            crate::util::defer(move || confirming_open.set(true));
+        } else {
+            create_room(());
+        }
+    };
+    // Closing the dialog drops the open-room choice with it.
+    let close_modal = move || {
+        crate::util::defer(move || {
+            anyone_can_join.set(false);
+            confirming_open.set(false);
+            CREATE_ROOM_MODAL.with_mut(|modal| {
+                modal.show = false;
+            });
         });
     };
 
@@ -148,13 +177,7 @@ pub fn CreateRoomModal() -> Element {
             // Signal mutation from an event handler must be deferred
             // (dioxus-signal-safety: direct writes here are the Firefox
             // mobile RefCell re-entrancy crash path).
-            onclick: move |_| {
-                crate::util::defer(move || {
-                    CREATE_ROOM_MODAL.with_mut(|modal| {
-                        modal.show = false;
-                    });
-                });
-            },
+            onclick: move |_| close_modal(),
             div {
                 "data-testid": "create-room-modal",
                 class: "bg-panel rounded-xl shadow-xl max-w-md w-full",
@@ -238,10 +261,76 @@ pub fn CreateRoomModal() -> Element {
                             r#type: "checkbox",
                             class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
                             checked: "{is_private}",
-                            onchange: move |evt| is_private.set(evt.value() == "true")
+                            onchange: move |evt| {
+                                let private = evt.value() == "true";
+                                crate::util::defer(move || {
+                                    is_private.set(private);
+                                    if private {
+                                        anyone_can_join.set(false);
+                                        confirming_open.set(false);
+                                    }
+                                });
+                            }
                         }
                         span { class: "text-[15px] text-text",
                             "Private room (messages will be encrypted)"
+                        }
+                    }
+
+                    // The policy is inert in a private room, so the control is not offered there.
+                    if !is_private() && crate::util::open_admission::show_create_control(crate::util::open_admission::OPEN_ACTIONS_ENABLED) {
+                        label { class: "flex items-center gap-3 cursor-pointer",
+                            input {
+                                "data-testid": "create-room-anyone-can-join-checkbox",
+                                r#type: "checkbox",
+                                class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
+                                checked: "{anyone_can_join}",
+                                onchange: move |evt| {
+                                    let on = evt.value() == "true";
+                                    crate::util::defer(move || {
+                                        anyone_can_join.set(on);
+                                        if !on {
+                                            confirming_open.set(false);
+                                        }
+                                    });
+                                }
+                            }
+                            span { class: "text-[15px] text-text",
+                                "Anyone can join (needs moderation)"
+                            }
+                        }
+                        if anyone_can_join() {
+                            p {
+                                "data-testid": "create-room-anyone-can-join-warning",
+                                class: "text-xs text-text-muted",
+                                "{crate::util::open_admission::ANYONE_CAN_JOIN_WARNING}"
+                            }
+                        }
+                    }
+                }
+
+                if confirming_open() && anyone_can_join() {
+                    div {
+                        "data-testid": "create-room-anyone-can-join-confirm",
+                        class: "mx-6 mb-4 p-3 bg-surface border border-border rounded-xl",
+                        p { class: "text-sm text-text mb-2",
+                            "{crate::util::open_admission::TURN_ON_CONFIRMATION}"
+                        }
+                        div { class: "flex gap-2",
+                            button {
+                                "data-testid": "create-room-anyone-can-join-confirm-button",
+                                class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
+                                onclick: move |_| create_room(()),
+                                "Create room anyone can join"
+                            }
+                            button {
+                                "data-testid": "create-room-anyone-can-join-back-button",
+                                class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
+                                onclick: move |_| {
+                                    crate::util::defer(move || confirming_open.set(false));
+                                },
+                                "Back"
+                            }
                         }
                     }
                 }
@@ -253,13 +342,7 @@ pub fn CreateRoomModal() -> Element {
                         class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                         // Deferred close — same signal-safety rule as the
                         // backdrop handler above.
-                        onclick: move |_| {
-                            crate::util::defer(move || {
-                                CREATE_ROOM_MODAL.with_mut(|modal| {
-                                    modal.show = false;
-                                });
-                            });
-                        },
+                        onclick: move |_| close_modal(),
                         "Cancel"
                     }
                     button {
@@ -268,7 +351,7 @@ pub fn CreateRoomModal() -> Element {
                         // Disabled rather than silently no-op, matching the
                         // accept-invitation modal's nickname gate.
                         disabled: nickname_has_emoji || limit_blocked,
-                        onclick: create_room,
+                        onclick: submit,
                         "Create Room"
                     }
                 }

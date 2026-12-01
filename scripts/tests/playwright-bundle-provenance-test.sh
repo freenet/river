@@ -365,10 +365,10 @@ if build_block="$(toml_task_block "$makefile" build-ui-example-no-sync)"; then
 
     if grep -qx 'command = "dx"' <<<"$build_block" &&
         grep -qx 'cwd = "./ui"' <<<"$build_block" &&
-        grep -q 'UI_FEATURES = "example-data,no-sync"' <<<"$build_block"; then
-        ok "build-ui-example-no-sync still runs dx from ui/ with example-data,no-sync"
+        grep -q 'UI_FEATURES = "example-data,no-sync,open-admission-ui"' <<<"$build_block"; then
+        ok "build-ui-example-no-sync still runs dx from ui/ with example-data,no-sync,open-admission-ui"
     else
-        fail "build-ui-example-no-sync still runs dx from ui/ with example-data,no-sync" \
+        fail "build-ui-example-no-sync still runs dx from ui/ with example-data,no-sync,open-admission-ui" \
             "$build_block"
     fi
 else

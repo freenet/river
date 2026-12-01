@@ -3,6 +3,7 @@
 pub mod confusable;
 pub mod display_name;
 pub mod ecies;
+pub mod open_admission;
 pub mod share_link;
 pub mod signal_guard;
 
