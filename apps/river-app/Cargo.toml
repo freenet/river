@@ -41,7 +41,7 @@ bs58 = "0.5"
 serde_json = "1"
 # Blocking HTTP (the app grant) and WebSocket (the client API), on worker threads.
 ureq = { version = "2", default-features = false }
-tungstenite = "0.27"
+tungstenite = "0.30"
 # Message times in the local time zone.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Reading River's pointer records (`pointer-records.toml`, and the records the network serves),
