@@ -1,6 +1,5 @@
 use super::edit_room_modal::{
-    modal_room, report_edit_result_now, set_name, submit_config_edit, ConfigError,
-    SECRET_UNAVAILABLE,
+    modal_room, report_edit_result, set_name, submit_config_edit, ConfigError,
 };
 use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
 use crate::util::ecies::unseal_text_or_placeholder;
@@ -82,19 +81,11 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
             };
 
             // Sealed when signed, with the room's secret as it is then (privacy
-            // guard for freenet/river#299). A refusal for a missing secret
-            // reverts the input and, when it is known at once, keeps the dialog
+            // guard for freenet/river#299). A refusal for a missing secret keeps
+            // what was typed and, when it is known at once, keeps the dialog
             // open on Enter.
-            let seed = config.clone();
             submit_config_edit(owner_key, "Room name", set_name(new_name), move |refusal| {
-                let revert = refusal.as_deref() == Some(SECRET_UNAVAILABLE);
-                let seed = seed.clone();
-                crate::util::defer(move || {
-                    if revert {
-                        crate::util::try_set(room_name, stored_room_name(&seed));
-                    }
-                    report_edit_result_now(config_error, refusal);
-                });
+                report_edit_result(config_error, refusal)
             })
             .is_some()
         } else {

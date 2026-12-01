@@ -58,6 +58,9 @@ thread_local! {
     /// changed by "another device" just before their result is applied
     /// (`raceConfigSignings`).
     static RACE_CONFIG_SIGNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Configuration edits handed to the edit queue since the page loaded
+    /// (`configEditsSubmitted`), whether or not they end up signing anything.
+    static CONFIG_EDITS_SUBMITTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Whether the raced change also moves the configuration's version on
     /// (otherwise it changes the content at the SAME version).
     static RACE_BUMPS_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -151,6 +154,11 @@ pub async fn config_sign_gate() {
     if let Some(rx) = waiting {
         let _ = rx.await;
     }
+}
+
+/// Counts one edit handed to the configuration edit queue.
+pub fn note_config_edit_submitted() {
+    CONFIG_EDITS_SUBMITTED.with(|n| n.set(n.get() + 1));
 }
 
 /// Another device of the owner publishes a new configuration of the room the
@@ -1296,6 +1304,12 @@ pub fn install_test_hooks() {
             crate::components::conversation::set_description_click_wait_ms(u64::from(ms));
         })
         .into_js_value(),
+    );
+
+    set_hook(
+        "configEditsSubmitted",
+        Closure::<dyn FnMut() -> u32>::new(move || CONFIG_EDITS_SUBMITTED.with(|n| n.get()))
+            .into_js_value(),
     );
 
     set_hook(

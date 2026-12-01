@@ -27,6 +27,8 @@ type RiverTestHooks = {
   // Shown name of the current room, "" without one.
   currentRoomShownName(): Promise<string>;
   // Hold room-configuration signing (a slow delegate) until releaseConfigSigning.
+  // Config edits handed to the edit queue so far (a no-op counts: it is decided when signed).
+  configEditsSubmitted(): number;
   holdConfigSigning(): void;
   // Configuration signings waiting at the hold (the queue keeps it at most 1).
   heldConfigSignings(): number;

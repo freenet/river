@@ -146,6 +146,7 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await field(page, "Max User Bans").fill("7"); // typing, not yet committed
     await callRiverTest(page, "releaseConfigSigning");
     await expect.poll(async () => await value(page, "Typing Survives", "max_user_bans")).toBe(50);
+    await settle(page); // the clear after a save, if it were to happen, has landed
     await expect(field(page, "Max User Bans")).toHaveValue("7");
   });
 
@@ -163,13 +164,18 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await expect(field(page, "Max Recent Messages")).toHaveValue("100");
   });
 
-  test("an edit that changes nothing signs no new version", async ({ page }) => {
+  test("an edit that changes nothing is submitted but signs no new version", async ({ page }) => {
     await start(page);
     await createRoom(page, "No Change");
     await openEdit(page);
     const version = await value(page, "No Change", "configuration_version");
     await callRiverTest(page, "holdConfigSigning");
-    await commit(page, "Max Recent Messages", "100"); // already 100
+    const submitted = await callRiverTest(page, "configEditsSubmitted");
+    // The value already shown, committed with a real change event.
+    const input = field(page, "Max Recent Messages");
+    await input.fill("100");
+    await input.evaluate((el) => el.dispatchEvent(new Event("change", { bubbles: true })));
+    await expect.poll(async () => await callRiverTest(page, "configEditsSubmitted")).toBe(submitted + 1);
     await settle(page);
     expect(await callRiverTest(page, "heldConfigSignings")).toBe(0); // nothing to sign
     expect(await value(page, "No Change", "configuration_version")).toBe(version);
@@ -208,14 +214,13 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await commit(page, "Max Recent Messages", "130");
     await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
     await commit(page, "Max Nickname Size", "1001"); // queued; refused when its turn comes
-    await commit(page, "Max Message Size", "5000"); // queued behind that
+    await commit(page, "Max User Bans", "20"); // queued behind that
     await callRiverTest(page, "releaseConfigSigning");
     await expect.poll(async () => await value(page, "Behind Refused", "max_recent_messages")).toBe(130);
     await expect(
       page.getByTestId("edit-room-modal").locator("div.mb-4", { hasText: "Max Nickname Size" }).getByTestId("config-error"),
     ).toBeVisible();
-    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(0);
-    await expect(field(page, "Max Message Size")).toHaveValue("5000");
+    await expect.poll(async () => await value(page, "Behind Refused", "max_user_bans")).toBe(20);
   });
 
   test("an edit queued behind one that ran out of retries still applies", async ({ page }) => {
@@ -226,14 +231,13 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await callRiverTest(page, "raceConfigSignings", 3, true);
     await commit(page, "Max Recent Messages", "170");
     await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
-    await commit(page, "Max Message Size", "6000"); // queued behind it
+    await commit(page, "Max User Bans", "21"); // queued behind it
     await callRiverTest(page, "releaseConfigSigning");
     await expect(
       page.getByTestId("edit-room-modal").locator("div.mb-4", { hasText: "Max Recent Messages" }).getByTestId("config-error"),
     ).toContainText("changed elsewhere");
+    await expect.poll(async () => await value(page, "Behind Exhausted", "max_user_bans")).toBe(21);
     expect(await value(page, "Behind Exhausted", "max_recent_messages")).toBe(100);
-    await expect(field(page, "Max Message Size")).toHaveValue("6000");
-    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(0);
   });
 
   for (const [title, edit, name, expected] of [
@@ -276,6 +280,39 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
     await callRiverTest(page, "releaseConfigSigning");
     await expect(page.getByTestId("toast-message")).toContainText("changed elsewhere");
+    expect(panics).toEqual([]);
+  });
+
+  test("Enter on a rename refused for a missing room secret keeps the dialog open", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Secret Missing");
+    await callRiverTest(page, "makeRoomPrivateWithoutSecret");
+    await openEdit(page);
+    const name = page.getByTestId("room-name-input");
+    await name.fill("Wanted Name");
+    await name.press("Enter");
+    await expect(page.getByTestId("edit-room-modal")).toBeVisible();
+    await expect(page.getByTestId("edit-room-modal").getByTestId("config-error")).toContainText("secret");
+    await expect(name).toHaveValue("Wanted Name"); // what was typed is kept for a retry
+  });
+
+  test("edits still waiting for a room the owner leaves are dropped without a message", async ({ page }) => {
+    const panics = panicsOf(page);
+    await start(page);
+    await createRoom(page, "Leaving Room");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "130");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    await commit(page, "Max User Bans", "20"); // queued
+    await page.getByTestId("edit-room-leave-button").click();
+    await page.getByRole("button", { name: "Confirm Leave" }).click();
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await callRiverTest(page, "releaseConfigSigning");
+    await settle(page);
+    await settle(page); // the edits have run by now; a message would be showing
+    // Not `toHaveCount(0)`: that retries until a short-lived toast has gone.
+    expect(await page.getByTestId("toast-message").count()).toBe(0);
     expect(panics).toEqual([]);
   });
 

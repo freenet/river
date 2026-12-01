@@ -157,9 +157,28 @@ mod tests {
             "room_name_field.rs: the room name must be set through `set_name`, \
              which seals it with `seal_for_room` (freenet/river#299)"
         );
+        for banned in ["SealedBytes::", "seal_for_room("] {
+            assert!(
+                !room_name_src.contains(banned),
+                "room_name_field.rs: must NOT use `{banned}` directly; go through `set_name`"
+            );
+        }
+        // `set_name` and `set_description` assign a sealed value only through
+        // `ctx.seal`, the one place that refuses plaintext for a private room.
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let edit = squash(&edit_room_src);
         assert!(
-            !room_name_src.contains("SealedBytes::public("),
-            "room_name_field.rs: must NOT call `SealedBytes::public(...)` directly"
+            edit.contains("c.display.name=ctx.seal(&name)?;"),
+            "set_name must assign the name through ctx.seal"
+        );
+        assert!(
+            edit.contains("Some(ctx.seal(&text)?)"),
+            "set_description must assign the description through ctx.seal"
+        );
+        assert_eq!(
+            edit.matches("seal_for_room(").count(),
+            1,
+            "seal_for_room is called in exactly one place (EditCtx::seal)"
         );
 
         for (name, src) in [
