@@ -37,7 +37,7 @@ directories = "6"
 # The tray icon's pixels, decoded from the packaging PNG.
 png = "0.18"
 # The single-instance token.
-getrandom = "0.3"
+getrandom = "0.4"
 # The graphics adapters in the diagnostics report (src/system_info.rs): the wgpu and pollster
 # rune already builds, so nothing new is compiled.
 wgpu = { version = "30.0.1", default-features = false }
