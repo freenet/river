@@ -12,6 +12,7 @@ use dioxus::logger::tracing::{error, info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use freenet_scaffold::ComposableState;
+use river_core::room_state::message::MessageId;
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
 
 /// Add an entry to `room`'s outbox and start signing it. Returns the entry's
@@ -214,10 +215,32 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     if ready.is_empty() {
         return;
     }
+    // Own messages a newcomer's cap dropped in these applies (#1119), noted for
+    // the composer; recorded below, outside the ROOMS write.
+    let mut cap_dropped_texts: Vec<String> = Vec::new();
     let outcomes: Option<Vec<Result<(), String>>> = ROOMS.with_mut(|rooms| {
         let room_data = rooms.map.get_mut(&room)?;
-        Some(ready.iter().map(|e| apply_entry(room_data, e)).collect())
+        Some(
+            ready
+                .iter()
+                .map(|e| {
+                    let before = matches!(e.kind, PendingKind::Send { .. })
+                        .then(|| own_text_messages(room_data))
+                        .filter(|_| room_data.is_self_provisional());
+                    let outcome = apply_entry(room_data, e);
+                    if let (Some(before), Ok(())) = (before, &outcome) {
+                        cap_dropped_texts.extend(super::newcomer_limit::cap_dropped(
+                            &before,
+                            &own_message_ids(room_data),
+                            river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR,
+                        ));
+                    }
+                    outcome
+                })
+                .collect(),
+        )
     });
+    super::newcomer_limit::record_dropped(room, cap_dropped_texts);
     let Some(outcomes) = outcomes else {
         // Unreachable: checked above, in the same synchronous call.
         warn!("Room left with {} unsent message(s); dropped", ready.len());
@@ -243,6 +266,37 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
         crate::util::debug_log("[send] delta applied OK, marking NEEDS_SYNC");
         crate::components::app::mark_needs_sync(room);
     }
+}
+
+/// The room's plain-text messages by this identity, with their text.
+fn own_text_messages(room_data: &RoomData) -> Vec<super::newcomer_limit::OwnMessage> {
+    let Some(me) = room_data.self_member_id() else {
+        return Vec::new();
+    };
+    room_data
+        .room_state
+        .recent_messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .filter_map(|m| Some((m.id(), m.message.content.as_public_string()?)))
+        .collect()
+}
+
+/// Every message id by this identity the room holds (actions included: the
+/// newcomer cap counts them).
+fn own_message_ids(room_data: &RoomData) -> std::collections::HashSet<MessageId> {
+    let Some(me) = room_data.self_member_id() else {
+        return Default::default();
+    };
+    room_data
+        .room_state
+        .recent_messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .map(|m| m.id())
+        .collect()
 }
 
 /// A failed edit, delete or reaction has no row to show it on: say so once and

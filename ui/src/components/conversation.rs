@@ -38,6 +38,7 @@ mod history_window;
 mod markdown;
 mod mention;
 mod message_input;
+mod newcomer_limit;
 mod not_member_notification;
 mod outbox;
 mod outbox_commit;
@@ -3419,6 +3420,10 @@ pub fn Conversation() -> Element {
                                 mention_members
                                     .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
                                 rsx! {
+                                    // Only for a newcomer in an open room: what the
+                                    // 2-message limit is, and which of their own
+                                    // messages it dropped (#1119).
+                                    newcomer_limit::NewcomerLimitNotice { room: room_data.owner_vk }
                                     MessageInput {
                                         handle_send_message: move |msg: (String, Option<ReplyContext>)| {
                                             let handle = handle_send_message.clone();
