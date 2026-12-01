@@ -3679,7 +3679,7 @@ dependencies = [
  "rune-kit",
  "serde",
  "serde_json",
- "toml 0.8.23",
+ "toml 1.2.1+spec-1.1.0",
  "tungstenite",
  "ureq",
  "zeroize",
@@ -3730,7 +3730,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "toml 0.8.23",
+ "toml 1.2.1+spec-1.1.0",
  "tray-icon",
  "ureq",
  "wgpu",
@@ -4467,8 +4467,8 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
 dependencies = [
- "foldhash 0.2.0",
- "hashbrown 0.17.1",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
