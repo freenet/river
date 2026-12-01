@@ -1533,9 +1533,20 @@ struct NewcomerRow {
     initials: String,
     hue: Option<u16>,
     is_self: bool,
-    /// Offer the Ban button: the reader is the owner or an owner deputy and
-    /// the contract would take the ban (`BanContext`).
+    /// The ⚠ impersonation warning, from the same check member rows and the
+    /// conversation's authors use: a newcomer may take any name.
+    warning: Option<ImpersonationWarning>,
+    /// Offer the Ban button: the reader is the owner or an owner deputy, this
+    /// device can sign the ban, and the contract would take it (`BanContext`).
     can_ban: bool,
+}
+
+/// The rows whose name contains the search text (already lowercased); all of
+/// them for an empty search.
+fn filter_newcomer_rows(rows: Vec<NewcomerRow>, needle: &str) -> Vec<NewcomerRow> {
+    rows.into_iter()
+        .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(needle))
+        .collect()
 }
 
 /// The newcomers of the room as panel rows: the reader's own row first, then
@@ -1549,9 +1560,30 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
         return Vec::new();
     }
     let me = room_data.self_member_id();
-    let ban =
-        newcomer_ban::BanContext::new(state, owner, room_data.self_verifying_key().as_ref()).ok();
+    // A device that holds only the public key cannot sign a ban, so it is not
+    // offered one.
+    let ban = newcomer_ban::BanContext::new(state, owner, room_data.self_verifying_key().as_ref())
+        .ok()
+        .filter(|_| room_data.signing_key().is_some());
     let salt = crate::avatar_salt::salt_for_render(&owner.to_bytes());
+    // The ⚠ checker, built ONCE before the rows, exactly as `MemberList` builds it.
+    let owner_id = MemberId::from(owner);
+    let deputy_badges = match me {
+        Some(me) => deputy_badges_for_viewer(
+            &state.members,
+            &state.member_info,
+            &room_data.secrets,
+            owner_id,
+            me,
+        ),
+        None => HashMap::new(),
+    };
+    let impersonation = impersonation_checker_for_viewer(
+        &state.member_info,
+        &room_data.secrets,
+        owner_id,
+        &deputy_badges,
+    );
     let mut rows: Vec<NewcomerRow> = newcomers
         .into_iter()
         .map(|n| {
@@ -1560,6 +1592,12 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                 .canonical(n.id)
                 .map(|mi| display_nickname(&mi.member_info.preferred_nickname, &room_data.secrets))
                 .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string());
+            let warning = impersonation_warning_for_display(
+                &impersonation,
+                n.id,
+                &name,
+                privilege_in_view(n.id, owner_id, &deputy_badges),
+            );
             NewcomerRow {
                 id: n.id,
                 initials: avatar::initials(&name),
@@ -1567,6 +1605,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                     .as_ref()
                     .map(|s| avatar::display_hue(s, &n.vk.to_bytes())),
                 is_self: Some(n.id) == me,
+                warning,
                 can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
                 name,
             }
@@ -1802,10 +1841,7 @@ pub fn MemberList() -> Element {
         Some((room, rows)) => (Some(room), rows),
         None => (None, Vec::new()),
     };
-    let newcomer_list: Vec<NewcomerRow> = newcomer_list
-        .into_iter()
-        .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(&needle))
-        .collect();
+    let newcomer_list = filter_newcomer_rows(newcomer_list, &needle);
     let members: Vec<_> = members
         .into_iter()
         .filter(|(parts, _)| needle.is_empty() || parts.nickname.to_lowercase().contains(&needle))
@@ -1822,7 +1858,9 @@ pub fn MemberList() -> Element {
     let search_open = *member_search_open.read();
     // Before the search filter: the room's member count, not the matches.
     let member_total = members_total;
-    let no_match = members_loaded && members.is_empty() && !needle.is_empty();
+    // A matching newcomer is a match: "No matching members" is for no row at all.
+    let no_match =
+        members_loaded && members.is_empty() && newcomer_list.is_empty() && !needle.is_empty();
 
     // Don't show members panel if no room is selected
     let has_room = CURRENT_ROOM.read().owner_key.is_some();
@@ -2024,6 +2062,15 @@ pub fn MemberList() -> Element {
                         }
                         span { "data-testid": "newcomer-name", class: "truncate min-w-0", "{row.name}" }
                         span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
+                            if let Some(warning) = row.warning.as_ref() {
+                                span {
+                                    "data-testid": "newcomer-impersonation-warning",
+                                    class: "member-icon flex-shrink-0 inline-flex items-center",
+                                    title: "{warning.tooltip()}",
+                                    "aria-label": "{warning.tooltip()}",
+                                    {member_marker(crate::util::confusable::WARNING_GLYPH)}
+                                }
+                            }
                             span {
                                 "data-testid": "newcomer-badge",
                                 class: "self-center inline-flex items-center px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
@@ -7694,6 +7741,45 @@ mod tests {
             &src[start..end]
         }
 
+        // --- Newcomer rows -----------------------------------------------
+        // The Newcomers group asks the same question for the same reason: a
+        // newcomer may take any name, so one named like the owner or a deputy
+        // must carry the warning. Scoped to `newcomer_rows`.
+        let newcomer_rows_src = between(
+            members_src,
+            "fn newcomer_rows(",
+            "#[component]\npub fn MemberList()",
+            "newcomer_rows",
+        );
+        assert!(
+            squashed(newcomer_rows_src).contains(
+                "impersonation_warning_for_display( &impersonation, n.id, &name, \
+                 privilege_in_view(n.id, owner_id, &deputy_badges), )"
+            ),
+            "newcomer rows no longer pass the newcomer's own id (and privilege) \
+             to `impersonation_warning_for_display`"
+        );
+        let checker_at = newcomer_rows_src
+            .find("impersonation_checker_for_viewer(")
+            .expect("newcomer_rows builds an impersonation checker");
+        assert!(
+            checker_at
+                < newcomer_rows_src
+                    .find(".map(|n|")
+                    .expect("the per-newcomer loop"),
+            "the checker must be built once, before the per-newcomer loop"
+        );
+        let render = between(
+            members_src,
+            "for row in newcomer_list {",
+            "// Action buttons - fixed at bottom",
+            "newcomer row render",
+        );
+        assert!(
+            render.contains("newcomer-impersonation-warning") && render.contains("row.warning"),
+            "the newcomer row no longer renders its impersonation warning"
+        );
+
         // --- Member list -------------------------------------------------
         let member_memo = between(
             members_src,
@@ -7909,5 +7995,141 @@ mod tests {
             body.matches("schedule_nudge();").count() >= 3,
             "every fallible read nudges"
         );
+    }
+
+    mod newcomer_rows_tests {
+        use super::super::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+
+        fn key(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+
+        fn id(n: u8) -> MemberId {
+            MemberId::from(&key(n).verifying_key())
+        }
+
+        fn entry(sk: &SigningKey) -> AuthorizedProvisionalMember {
+            AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: sk.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: sk.sign(b"test"),
+            }
+        }
+
+        /// A public room owned by key 1, nicknamed "Nick", with newcomers 5, 6 and
+        /// 7 in that order. Everyone is nameless except where a test names them.
+        fn room() -> (crate::room_data::RoomData, VerifyingKey) {
+            let owner = key(1);
+            let mut rooms = crate::room_data::Rooms {
+                map: HashMap::new(),
+                current_room_key: None,
+                removed_rooms: HashSet::new(),
+                notification_modes: HashMap::new(),
+                migrated_rooms: Vec::new(),
+                room_order: Vec::new(),
+            };
+            let vk =
+                rooms.create_new_room_with_name(owner.clone(), "R".into(), "Nick".into(), false);
+            let mut room = rooms.map.remove(&vk).expect("the room");
+            for n in [5, 6, 7] {
+                room.room_state.provisional.entries.push(entry(&key(n)));
+            }
+            (room, vk)
+        }
+
+        fn name(room: &mut crate::room_data::RoomData, n: u8, text: &str) {
+            room.room_state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new(
+                    MemberInfo::new_public(id(n), 1, text.into()),
+                    &key(n),
+                ));
+        }
+
+        /// `newcomer_rows` reads the avatar salt, a global signal.
+        fn in_runtime(f: impl FnOnce()) {
+            let dom = VirtualDom::new(|| rsx! {});
+            dom.in_scope(ScopeId::ROOT, f);
+        }
+
+        fn ids(rows: &[NewcomerRow]) -> Vec<MemberId> {
+            rows.iter().map(|r| r.id).collect()
+        }
+
+        /// The reader's own row first, the rest in the room's order, and a
+        /// newcomer who published no name reads as an unknown member.
+        #[test]
+        fn own_row_first_then_the_rooms_order_and_nameless_newcomers_are_unknown() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                room.self_sk = Some(key(7));
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(ids(&rows), vec![id(7), id(5), id(6)]);
+                assert!(rows[0].is_self && !rows[1].is_self && !rows[2].is_self);
+                assert!(rows
+                    .iter()
+                    .all(|r| r.name == crate::util::display_name::UNKNOWN_MEMBER));
+                // A newcomer is not offered a ban, on anyone.
+                assert!(rows.iter().all(|r| !r.can_ban));
+            });
+        }
+
+        /// Only the owner (or the owner's deputy) with a key to sign with is offered
+        /// the ban: a device that holds just the public key is not.
+        #[test]
+        fn the_ban_needs_the_owner_or_a_deputy_and_a_signing_key() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                room.self_sk = Some(key(1));
+                let rows = newcomer_rows(&room, &owner);
+                assert!(rows.iter().all(|r| r.can_ban && !r.is_self));
+                // The same owner, but this device holds only the public half.
+                room.self_sk = None;
+                room.self_vk = Some(key(1).verifying_key());
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(rows.len(), 3);
+                assert!(rows.iter().all(|r| !r.can_ban), "no key to sign with");
+            });
+        }
+
+        #[test]
+        fn the_search_keeps_the_newcomers_whose_name_matches() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                name(&mut room, 5, "Alice");
+                name(&mut room, 6, "Bob");
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "")), ids(&rows));
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "ali")), vec![id(5)]);
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "b")), vec![id(6)]);
+                assert!(filter_newcomer_rows(rows, "zzz").is_empty());
+            });
+        }
+
+        /// A newcomer named like the room owner is warned about, exactly as a member
+        /// or a conversation author would be; an honest name is not.
+        #[test]
+        fn a_newcomer_named_like_the_owner_carries_the_impersonation_warning() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                name(&mut room, 5, "Nick"); // the owner's own nickname
+                name(&mut room, 6, "Somebody Else");
+                room.self_sk = Some(key(7));
+                let rows = newcomer_rows(&room, &owner);
+                let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row");
+                assert!(by_id(5).warning.is_some(), "named like the owner");
+                assert!(by_id(6).warning.is_none());
+                assert!(by_id(7).warning.is_none());
+            });
+        }
     }
 }

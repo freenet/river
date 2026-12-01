@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, memberRows, panicsOf } from "./example-room";
+import { waitForApp, selectRoom, memberRows, panicsOf, committedRow, clickFooter } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1120: newcomers (provisional members, admitted with proof of
@@ -32,7 +32,10 @@ async function joinOpenRoom(page: Page, firstMessage: string) {
 // a phone.
 async function openMembers(page: Page) {
   const rail = page.getByTestId("members-rail");
-  if (!(await rail.isVisible())) await page.getByTestId("header-members-button").click();
+  const button = page.getByTestId("header-members-button");
+  // Wait for whichever way in is there: the rail itself, or the phone's button.
+  await expect(rail.or(button).filter({ visible: true }).first()).toBeVisible();
+  if (!(await rail.isVisible())) await button.click();
   await expect(rail).toBeVisible();
   // Positive control for every absence check below: the panel really rendered.
   await expect(memberRows(page).first()).toBeVisible();
@@ -57,7 +60,7 @@ test("a newcomer sees themselves in the Newcomers group, marked new", async ({ p
 
 test("the owner sees the group and can ban a newcomer from it", async ({ page }) => {
   await joinOpenRoom(page, "Watch me");
-  await callRiverTest(page, "actAsFixtureOwner");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   await openMembers(page);
   await expect(group(page)).toBeVisible();
   await expect(rows(page)).toHaveCount(1);
@@ -66,21 +69,75 @@ test("the owner sees the group and can ban a newcomer from it", async ({ page })
   await expect(ban).toBeVisible();
   await ban.click();
   // The same confirmation the message menu uses.
-  await expect(page.getByTestId("newcomer-ban-dialog")).toBeVisible();
+  const dialog = page.getByTestId("newcomer-ban-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAttribute("role", "dialog");
   await page.getByTestId("newcomer-ban-confirm").click();
-  // The newcomer is gone from the list, and with no newcomers left the group goes too.
+  await expect(dialog).toHaveCount(0);
+  // The room took the ban and says so; the newcomer is gone from the list, and with
+  // none left the group goes too.
+  await expect(page.getByTestId("toast-message")).toContainText("Banned newcomer");
   await expect(rows(page)).toHaveCount(0);
   await expect(group(page)).toHaveCount(0);
 });
 
+test("cancelling the ban, or pressing Escape, bans nobody", async ({ page }) => {
+  await joinOpenRoom(page, "Not banned");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  await openMembers(page);
+  const dialog = page.getByTestId("newcomer-ban-dialog");
+  await page.getByTestId("newcomer-ban-button").click();
+  await expect(dialog).toBeVisible();
+  await page.getByTestId("newcomer-ban-cancel").click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByTestId("newcomer-ban-button").click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  // Nothing happened: no toast, and the newcomer is still listed.
+  await expect(page.getByTestId("toast-message")).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(1);
+  await expect(page.getByTestId("newcomer-ban-button")).toBeVisible();
+});
+
+test("moving to another room closes the ban question", async ({ page }) => {
+  await joinOpenRoom(page, "Room switch");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  await openMembers(page);
+  await page.getByTestId("newcomer-ban-button").click();
+  const dialog = page.getByTestId("newcomer-ban-dialog");
+  await expect(dialog).toBeVisible();
+  await callRiverTest(page, "switchRoom", "Team Chat Room");
+  await expect(dialog).toHaveCount(0);
+});
+
+test("the owner can ban a newcomer from the message menu too, and the badge goes with them", async ({ page }) => {
+  await joinOpenRoom(page, "Menu ban");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  // The owner's view of the conversation: the newcomer's message carries the badge.
+  const row = committedRow(page, "Menu ban");
+  await expect(row).toBeVisible();
+  await expect(page.getByTestId("message-newcomer-badge").first()).toBeVisible();
+  // The footer's Ban on a wide screen, the message sheet's on a phone.
+  await clickFooter(page, row, "message-ban-newcomer-button");
+  const dialog = page.getByTestId("newcomer-ban-dialog");
+  await expect(dialog).toBeVisible();
+  await page.getByTestId("newcomer-ban-confirm").click();
+  await expect(page.getByTestId("toast-message")).toContainText("Banned newcomer");
+  await expect(page.getByTestId("message-newcomer-badge")).toHaveCount(0);
+});
+
 test("a full member sees the group but is offered no ban", async ({ page }) => {
   await joinOpenRoom(page, "Hello members");
-  await callRiverTest(page, "actAsInvitedMember");
+  expect(await callRiverTest(page, "actAsInvitedMember")).toBe(true);
   await openMembers(page);
   await expect(group(page)).toBeVisible();
-  // Positive control: the newcomer row is there, so the missing button is a decision.
+  // Proof the identity switch landed: the visitor's own row no longer says "you",
+  // so the reader is someone else (a member, not a newcomer).
   await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page).first()).not.toContainText("you");
   await expect(rows(page).first().getByTestId("newcomer-badge")).toBeVisible();
+  // So the missing button is a decision, not a page that has not caught up.
   await expect(page.getByTestId("newcomer-ban-button")).toHaveCount(0);
 });
 

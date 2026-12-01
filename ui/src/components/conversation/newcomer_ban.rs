@@ -12,7 +12,7 @@
 //! [`ban_verifies`] calls the contract's own signature check on the ban that
 //! was built, so the two cannot drift unnoticed.
 
-use crate::components::app::{mark_needs_sync, ROOMS};
+use crate::components::app::{mark_needs_sync, CURRENT_ROOM, ROOMS};
 use crate::components::toast::show_toast;
 use dioxus::logger::tracing::{error, info, warn};
 use dioxus::prelude::*;
@@ -322,25 +322,49 @@ fn execute(pending: PendingNewcomerBan) {
     });
 }
 
-/// The confirmation dialog for [`request_ban`], rendered once by the
-/// conversation.
+/// The confirmation dialog for [`request_ban`], rendered once, by the app root
+/// (the message menu and the members panel both open it; a pin keeps it to one
+/// mount).
 #[component]
 pub(crate) fn NewcomerBanDialog() -> Element {
     let pending = PENDING_NEWCOMER_BAN.read().clone();
     let Some(p) = pending else {
         return rsx! {};
     };
+    // The question is about a room: when the reader moves to another one, it no
+    // longer applies (its "from this room" would name the wrong room).
+    if CURRENT_ROOM
+        .try_read()
+        .is_ok_and(|c| c.owner_key != Some(p.room))
+    {
+        crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
+        return rsx! {};
+    }
     let name = p.name.clone();
     let cancel = move || crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
     rsx! {
         div {
             "data-testid": "newcomer-ban-dialog",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-labelledby": "newcomer-ban-title",
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
             onclick: move |_| cancel(),
+            // Escape closes it, wherever the focus is inside.
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape {
+                    e.prevent_default();
+                    cancel();
+                }
+            },
             div {
                 class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-[16px] font-semibold text-text mb-2", "Ban newcomer?" }
+                h3 {
+                    id: "newcomer-ban-title",
+                    class: "text-[16px] font-semibold text-text mb-2",
+                    "Ban newcomer?"
+                }
                 p { class: "text-text-muted text-[13px] mb-4",
                     "Ban "
                     span { class: "font-semibold", "{name}" }
@@ -349,6 +373,14 @@ pub(crate) fn NewcomerBanDialog() -> Element {
                 div { class: "flex gap-3 justify-end",
                     button {
                         "data-testid": "newcomer-ban-cancel",
+                        // Focus starts on the safe choice, so a key press does not
+                        // ban by accident and Escape reaches the dialog.
+                        onmounted: move |cx| {
+                            let element = cx.data();
+                            crate::util::safe_spawn_local(async move {
+                                let _ = element.set_focus(true).await;
+                            });
+                        },
                         class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                         onclick: move |_| cancel(),
                         "Cancel"
@@ -467,6 +499,40 @@ mod tests {
         assert_eq!(ids, vec![id(5)]);
         // The room with no entries has none.
         assert!(newcomers_of(&ChatRoomStateV1::default(), &owner).is_empty());
+    }
+
+    /// A deputy is a deputy of the OWNER. One appointed by an ordinary member is
+    /// not an issuer, whatever that member's own standing.
+    #[test]
+    fn a_deputy_of_an_ordinary_member_is_not_offered_the_ban() {
+        let mut s = state();
+        // Member 3 (ordinary) appoints member 4 as its deputy.
+        let mut info = MemberInfo::new_public(id(3), 1, "m".into());
+        info.deputies = vec![id(4)];
+        s.member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new(info, &key(3)));
+        assert!(can(&s, 2, 5), "the owner's deputy still can");
+        assert!(!can(&s, 4, 5), "a deputy of an ordinary member");
+        assert!(!can(&s, 3, 5), "the ordinary member who appointed it");
+    }
+
+    /// The confirmation dialog is mounted once, at the app root. A second mount
+    /// would open it twice for one request; one inside the conversation is hidden
+    /// on a phone while the members view is open.
+    #[test]
+    fn the_ban_dialog_is_mounted_exactly_once_at_the_app_root() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut mounts = Vec::new();
+        for path in crate::util::source_scan::rust_files(&src_dir) {
+            let source = std::fs::read_to_string(&path).expect("readable source");
+            let prod = crate::util::source_scan::production_only(&source);
+            for _ in prod.match_indices("NewcomerBanDialog {") {
+                mounts.push(path.clone());
+            }
+        }
+        assert_eq!(mounts.len(), 1, "mounts: {mounts:?}");
+        assert!(mounts[0].ends_with("components/app.rs"), "{:?}", mounts[0]);
     }
 
     #[test]
