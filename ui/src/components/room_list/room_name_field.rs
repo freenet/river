@@ -1,5 +1,5 @@
 use super::edit_room_modal::{
-    modal_room, report_edit_result, set_name, submit_config_edit, ConfigError,
+    modal_room, report_edit_result, set_name, stored_is_unreadable, submit_config_edit, ConfigError,
 };
 use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
 use crate::util::ecies::unseal_text_or_placeholder;
@@ -26,8 +26,7 @@ fn enter_commits_and_closes(key: &Key) -> bool {
 /// `edit_room_modal::stored_description`: it clones the room's whole secret set
 /// and runs an ECIES unseal, and `oninput` re-renders this field on every
 /// keystroke, so in the render body that is per-character work on the typing
-/// path. It is needed only to seed the editing signal at mount and to revert a
-/// save the privacy guard refuses.
+/// path. It is needed only to seed the editing signal at mount.
 ///
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
@@ -51,7 +50,13 @@ fn stored_room_name(config: &Configuration) -> String {
 #[component]
 pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
+    let seed_unreadable = config.clone();
     let mut room_name = use_signal(move || stored_room_name(&seed_config));
+    // The field shows a placeholder for a name this device could not decrypt;
+    // until the owner types, there is nothing to submit (a placeholder must
+    // never become the room's name if the secret arrives before it is signed).
+    let mut showing_placeholder =
+        use_signal(move || stored_is_unreadable(&seed_unreadable.display.name));
     let config_error = use_signal(|| None::<String>);
 
     // Save the room name. Takes the value as a `String` (rather than a raw
@@ -66,7 +71,7 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     // edit that waits behind others is refused, if at all, after the dialog
     // may have closed: `report_edit_result` then shows the reason in a toast.
     let mut save_room_name = move |new_name: String| -> bool {
-        if !is_owner {
+        if !is_owner || *showing_placeholder.peek() {
             return false;
         }
 
@@ -105,7 +110,10 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                 disabled: !is_owner,
                 // Track the live value so the Enter handler can commit it
                 // before the modal (and this input) unmount.
-                oninput: move |evt: dioxus_core::Event<FormData>| room_name.set(evt.value().to_string()),
+                oninput: move |evt: dioxus_core::Event<FormData>| {
+                    room_name.set(evt.value().to_string());
+                    showing_placeholder.set(false);
+                },
                 onchange: {
                     let mut save_room_name = save_room_name.clone();
                     move |evt: dioxus_core::Event<FormData>| {

@@ -22,6 +22,10 @@ type RiverTestHooks = {
   // The seed is read (32 bytes of `fill`) but no salt is stored for the current room.
   setSeedReadUnstored(fill: number): void;
   makeRoomPrivateWithoutSecret(): void;
+  // The current (owned) room becomes private with its name sealed under a secret this device does not hold (its field shows the [Encrypted ...] placeholder).
+  hideRoomSecret(): void;
+  // The secret hideRoomSecret hid reaches this device.
+  deliverRoomSecret(): void;
   // A number from the config of the room with this shown name ("max_recent_messages" | "max_nickname_size" | "max_user_bans" | "max_members" | "configuration_version" | "description_len"), -1 if none.
   roomConfigValue(name: string, field: string): Promise<number>;
   // Shown name of the current room, "" without one.

@@ -180,6 +180,19 @@ mod tests {
             1,
             "seal_for_room is called in exactly one place (EditCtx::seal)"
         );
+        // Those are the only assignments of a sealed display field in production
+        // code: a second one would be an unsealed (or differently sealed) path.
+        let prod = edit.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            prod.matches("display.name=").count(),
+            1,
+            "exactly one assignment of display.name (in set_name)"
+        );
+        assert_eq!(
+            prod.matches("display.description=").count(),
+            1,
+            "exactly one assignment of display.description (in set_description)"
+        );
 
         for (name, src) in [
             ("nickname_field.rs", &nickname_src),

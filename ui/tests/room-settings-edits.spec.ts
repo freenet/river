@@ -296,6 +296,29 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await expect(name).toHaveValue("Wanted Name"); // what was typed is kept for a retry
   });
 
+  test("a name this device cannot decrypt is never submitted, even if its secret arrives while an edit waits", async ({ page }) => {
+    const panics = panicsOf(page);
+    await start(page);
+    await createRoom(page, "Hidden Name");
+    await callRiverTest(page, "hideRoomSecret");
+    await openEdit(page);
+    const name = page.getByTestId("room-name-input");
+    await expect(name).toHaveValue(/^\[Encrypted/);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "130"); // being signed, held
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    const submitted = await callRiverTest(page, "configEditsSubmitted");
+    await name.press("Enter"); // the placeholder is not a name: nothing to submit
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await callRiverTest(page, "deliverRoomSecret");
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect.poll(async () => await value(page, "Hidden Name", "max_recent_messages")).toBe(130);
+    await settle(page);
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted);
+    expect(await callRiverTest(page, "currentRoomShownName")).toBe("Hidden Name");
+    expect(panics).toEqual([]);
+  });
+
   test("edits still waiting for a room the owner leaves are dropped without a message", async ({ page }) => {
     const panics = panicsOf(page);
     await start(page);

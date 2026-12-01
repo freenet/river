@@ -1052,6 +1052,54 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // Like `makeRoomPrivateWithoutSecret`, but the room's name is really sealed
+    // under a secret this device then does not hold, so its field shows the
+    // `[Encrypted ...]` placeholder. `deliverRoomSecret` brings the secret back.
+    set_hook(
+        "hideRoomSecret",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, room_key| {
+                    let Some(owner_sk) = room
+                        .signing_key()
+                        .filter(|sk| sk.verifying_key() == *room_key)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let secret = [5u8; 32];
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    let name = crate::util::ecies::unseal_text_or_placeholder(
+                        &config.display.name,
+                        &room.secrets,
+                    );
+                    config.privacy_mode = PrivacyMode::Private;
+                    config.display.name =
+                        river_core::ecies::seal_bytes(name.as_bytes(), &secret, 0);
+                    room.room_state.configuration =
+                        AuthorizedConfigurationV1::new(config, &owner_sk);
+                    room.secrets.clear();
+                    room.current_secret_version = None;
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // The secret `hideRoomSecret` hid reaches this device.
+    set_hook(
+        "deliverRoomSecret",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, _| {
+                    room.secrets.insert(0, [5u8; 32]);
+                    room.current_secret_version = Some(0);
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
     // Corrupt the signature of the next own message the composer sends, so
     // the room does not admit it and the send fails AFTER the composer has
     // handed it off: the failed-send case of the A06 specs.

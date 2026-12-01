@@ -573,7 +573,8 @@ pub(crate) fn CopyButton(value: String, testid: String, label: String) -> Elemen
 /// set and runs an ECIES unseal, and now that `oninput` re-renders the field on
 /// every keystroke (freenet/river#564) that would be per-character work on the
 /// typing path. It is only ever needed twice: to seed the editing signal when
-/// the field mounts, and to revert a save the privacy guard refuses.
+/// the field mounts, and (see `stored_is_unreadable`) to know whether the
+/// field is showing text it could not decrypt.
 ///
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
@@ -599,7 +600,18 @@ fn stored_description(config: &Configuration) -> String {
 #[component]
 fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
+    let seed_unreadable = config.clone();
     let mut description = use_signal(move || stored_description(&seed_config));
+    // The field shows text this device could not decrypt. Until the owner types
+    // something, there is nothing to submit: the placeholder is not the
+    // description.
+    let mut showing_placeholder = use_signal(move || {
+        seed_unreadable
+            .display
+            .description
+            .as_ref()
+            .is_some_and(stored_is_unreadable)
+    });
     let config_error = use_signal(|| None::<String>);
 
     let update_description = move |evt: Event<FormData>| {
@@ -609,6 +621,9 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
 
         let new_desc = evt.value().to_string();
         description.set(new_desc.clone());
+        if *showing_placeholder.peek() {
+            return;
+        }
 
         let Some(owner_key) = modal_room() else {
             return;
@@ -666,6 +681,7 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
                 oninput: move |evt: Event<FormData>| {
                     if is_owner {
                         description.set(evt.value().to_string());
+                        showing_placeholder.set(false);
                     }
                 },
                 onchange: update_description,
@@ -920,6 +936,11 @@ pub(super) fn modal_room() -> Option<VerifyingKey> {
 pub(super) const CHANGED_ELSEWHERE: &str =
     "This room's settings were changed elsewhere; please check and retry.";
 
+/// Shown when the room's secret kept changing while an edit was being saved,
+/// so the edit could not be sealed with a secret that stayed current.
+pub(super) const SECRET_CHANGED: &str =
+    "This room's secret changed while saving; please check and retry.";
+
 /// How many times an edit is re-made on top of a configuration that arrived
 /// while it was being signed.
 const RESIGN_ATTEMPTS: u8 = 2;
@@ -955,6 +976,11 @@ impl EditCtx {
             .ok_or_else(|| SECRET_UNAVAILABLE.to_string())
     }
 
+    /// Whether this device can read `sealed`.
+    fn can_read(&self, sealed: &river_core::room_state::privacy::SealedBytes) -> bool {
+        crate::util::ecies::unseal_bytes_with_secrets(sealed, &self.secrets).is_ok()
+    }
+
     /// A sealed field as the owner sees it, for no-op comparison.
     fn shown(&self, sealed: &river_core::room_state::privacy::SealedBytes) -> String {
         unseal_text_or_placeholder(sealed, &self.secrets)
@@ -965,11 +991,37 @@ impl EditCtx {
 /// it is signed.
 type Mutation = std::rc::Rc<dyn Fn(&mut Configuration, &EditCtx) -> Result<(), String>>;
 
+/// Text a field shows in place of a sealed value this device cannot decrypt
+/// (`SealedBytes::to_string_lossy`). Never to be submitted as a name or a
+/// description: if the secret arrived before it was signed, it would be sealed
+/// and published as the room's real text.
+pub(super) fn looks_like_undecryptable_placeholder(text: &str) -> bool {
+    text.starts_with("[Encrypted: ") && text.ends_with(']')
+}
+
+/// Whether the stored name is one this device cannot decrypt (so its field
+/// shows a placeholder). Not a hook; see [`stored_description`].
+pub(super) fn stored_is_unreadable(sealed: &river_core::room_state::privacy::SealedBytes) -> bool {
+    let secrets = ROOMS
+        .try_read()
+        .ok()
+        .and_then(|rooms| {
+            modal_room()
+                .and_then(|key| rooms.map.get(&key))
+                .map(|room_data| room_data.secrets.clone())
+        })
+        .unwrap_or_default();
+    crate::util::ecies::unseal_bytes_with_secrets(sealed, &secrets).is_err()
+}
+
 /// Set the room name (sealed at signing time).
 pub(super) fn set_name(
     name: String,
 ) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
     move |c, ctx| {
+        if looks_like_undecryptable_placeholder(&name) {
+            return Ok(());
+        }
         if ctx.shown(&c.display.name) != name {
             c.display.name = ctx.seal(&name)?;
         }
@@ -982,6 +1034,9 @@ pub(super) fn set_description(
     text: String,
 ) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
     move |c, ctx| {
+        if looks_like_undecryptable_placeholder(&text) {
+            return Ok(());
+        }
         let current = c
             .display
             .description
@@ -1039,17 +1094,26 @@ fn changed_fields(a: &Configuration, b: &Configuration, ctx: &EditCtx) -> Vec<&'
         max_direct_messages,
         public_admission,
     );
-    if ctx.shown(&a.display.name) != ctx.shown(&b.display.name) {
+    // Readable on both sides: compare the text. Otherwise the placeholders
+    // would make two different unreadable values (same length and version)
+    // look equal, so compare the sealed bytes.
+    let sealed_differ = |x: &river_core::room_state::privacy::SealedBytes,
+                         y: &river_core::room_state::privacy::SealedBytes| {
+        if ctx.can_read(x) && ctx.can_read(y) {
+            ctx.shown(x) != ctx.shown(y)
+        } else {
+            x != y
+        }
+    };
+    if sealed_differ(&a.display.name, &b.display.name) {
         changed.push("display.name");
     }
-    let description = |c: &Configuration| {
-        c.display
-            .description
-            .as_ref()
-            .map(|d| ctx.shown(d))
-            .unwrap_or_default()
+    let description_differs = match (&a.display.description, &b.display.description) {
+        (None, None) => false,
+        (Some(x), Some(y)) => sealed_differ(x, y),
+        _ => true,
     };
-    if description(a) != description(b) {
+    if description_differs {
         changed.push("display.description");
     }
     changed
@@ -1176,6 +1240,9 @@ struct SigningJob {
     /// public room. A rotation while the edit is being signed leaves the edit
     /// sealed under the old secret, so it is made again (see [`apply_to_room`]).
     secret_version: Option<u32>,
+    /// Whether the edit seals anything (a name or description change). An edit
+    /// that seals nothing does not care that the secret rotated.
+    seals: bool,
     new_config: Configuration,
 }
 
@@ -1239,8 +1306,15 @@ fn prepare_for(
         self_sk,
         room_state,
         secret_version: ctx.secret.map(|(_, v)| v),
+        seals: new_config.display != room_state_display(&room.room_state),
         new_config,
     }))
+}
+
+fn room_state_display(
+    state: &river_core::room_state::ChatRoomStateV1,
+) -> river_core::room_state::privacy::RoomDisplayMetadata {
+    state.configuration.configuration.display.clone()
 }
 
 /// What happened when a signed configuration met the room's state.
@@ -1250,9 +1324,11 @@ enum ApplyOutcome {
     Gone,
     /// The room's configuration moved on, or its secret rotated, while this one
     /// was being signed. `conflict`: the same setting was changed elsewhere to
-    /// something else than this edit sets.
+    /// something else than this edit sets. `secret_only`: only the secret
+    /// rotated; the configuration is as it was.
     Stale {
         conflict: bool,
+        secret_only: bool,
     },
     Failed,
 }
@@ -1272,12 +1348,14 @@ fn apply_to_room(
     // configuration (compare the content, not just the version: a same-version
     // change must not be overwritten), or the room's secret rotated, which would
     // leave a sealed field under the old secret that a just-banned member holds.
-    if room_data.room_state.configuration.configuration != *base || secret_now != job.secret_version
-    {
+    let config_moved = room_data.room_state.configuration.configuration != *base;
+    let secret_moved = job.seals && secret_now != job.secret_version;
+    if config_moved || secret_moved {
         let ctx = EditCtx::of(room_data);
         let held = &room_data.room_state.configuration.configuration;
         return ApplyOutcome::Stale {
             conflict: conflicts(base, &job.new_config, held, &ctx),
+            secret_only: !config_moved,
         };
     }
     let delta = ChatRoomStateV1Delta {
@@ -1305,6 +1383,64 @@ fn apply_to_room(
     }
 }
 
+/// What follows an edit's result: report it (`done`), make the edit again, and
+/// go on to the next queued edit. Every path ends in `done` and then either a
+/// new signing or `run_next_edit`, so the queue cannot stall.
+fn conclude(job: SigningJob, outcome: ApplyOutcome, done: Box<dyn FnOnce(Option<String>)>) {
+    let what = job.what;
+    match outcome {
+        ApplyOutcome::Applied => {
+            crate::components::app::mark_needs_sync(job.owner_key);
+            done(None);
+            run_next_edit();
+        }
+        ApplyOutcome::Gone => {
+            done(None);
+            run_next_edit();
+        }
+        ApplyOutcome::Stale {
+            conflict: false, ..
+        } if job.attempts_left > 0 => {
+            // Re-make the edit on what the room holds now (and re-seal it with
+            // the secret it holds now).
+            match prepare_signing_job(
+                job.owner_key,
+                what,
+                job.mutate.clone(),
+                job.attempts_left - 1,
+            ) {
+                Ok(Some(next)) => sign_and_apply(next, done),
+                Ok(None) => {
+                    done(None);
+                    run_next_edit();
+                }
+                Err(reason) => {
+                    done(Some(reason));
+                    run_next_edit();
+                }
+            }
+        }
+        ApplyOutcome::Stale {
+            conflict,
+            secret_only,
+        } => {
+            // Out of attempts, or the same setting was changed elsewhere to
+            // something else: never overwrite it.
+            let message = if !conflict && secret_only {
+                SECRET_CHANGED
+            } else {
+                CHANGED_ELSEWHERE
+            };
+            done(Some(message.to_string()));
+            run_next_edit();
+        }
+        ApplyOutcome::Failed => {
+            done(Some(format!("Could not save {what}.")));
+            run_next_edit();
+        }
+    }
+}
+
 fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
     spawn_local(async move {
         #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
@@ -1326,47 +1462,7 @@ fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
         crate::util::defer(move || {
             let outcome = ROOMS
                 .with_mut(|rooms| apply_to_room(rooms.map.get_mut(&job.owner_key), &job, signed));
-            match outcome {
-                ApplyOutcome::Applied => {
-                    crate::components::app::mark_needs_sync(job.owner_key);
-                    done(None);
-                    run_next_edit();
-                }
-                ApplyOutcome::Gone => {
-                    done(None);
-                    run_next_edit();
-                }
-                ApplyOutcome::Stale { conflict: false } if job.attempts_left > 0 => {
-                    // Re-make the edit on what the room holds now (and re-seal it
-                    // with the secret it holds now).
-                    match prepare_signing_job(
-                        job.owner_key,
-                        what,
-                        job.mutate.clone(),
-                        job.attempts_left - 1,
-                    ) {
-                        Ok(Some(next)) => sign_and_apply(next, done),
-                        Ok(None) => {
-                            done(None);
-                            run_next_edit();
-                        }
-                        Err(reason) => {
-                            done(Some(reason));
-                            run_next_edit();
-                        }
-                    }
-                }
-                ApplyOutcome::Stale { .. } => {
-                    // Out of attempts, or the same setting was changed elsewhere
-                    // to something else: never overwrite it.
-                    done(Some(CHANGED_ELSEWHERE.to_string()));
-                    run_next_edit();
-                }
-                ApplyOutcome::Failed => {
-                    done(Some(format!("Could not save {what}.")));
-                    run_next_edit();
-                }
-            }
+            conclude(job, outcome, done);
         });
     });
 }
@@ -1911,7 +2007,13 @@ mod config_signing_tests {
         let signed = AuthorizedConfigurationV1::new(job.new_config.clone(), &sk);
         let outcome = apply_to_room(Some(&mut *room), &job, signed);
         assert!(
-            matches!(outcome, ApplyOutcome::Stale { conflict: false }),
+            matches!(
+                outcome,
+                ApplyOutcome::Stale {
+                    conflict: false,
+                    secret_only: true
+                }
+            ),
             "an edit sealed under the old secret must not be applied"
         );
         assert_eq!(
@@ -2008,5 +2110,215 @@ mod config_signing_tests {
                 "{name}: positive control"
             );
         }
+    }
+
+    fn noop_edit(owner_key: VerifyingKey) -> PendingEdit {
+        PendingEdit {
+            owner_key,
+            what: "test",
+            mutate: std::rc::Rc::new(|_, _| Ok(())),
+            done: Box::new(|_| {}),
+        }
+    }
+
+    /// Edits waiting for a room the owner leaves are dropped from the queue; the
+    /// other rooms' edits stay.
+    #[test]
+    fn leaving_a_room_drops_exactly_its_queued_edits() {
+        let a = SigningKey::from_bytes(&[1u8; 32]).verifying_key();
+        let b = SigningKey::from_bytes(&[2u8; 32]).verifying_key();
+        EDIT_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.clear();
+            q.push_back(noop_edit(a));
+            q.push_back(noop_edit(b));
+            q.push_back(noop_edit(a));
+        });
+        drop_queued_edits(&a);
+        EDIT_QUEUE.with(|q| {
+            let owners: Vec<_> = q.borrow().iter().map(|e| e.owner_key).collect();
+            assert_eq!(owners, vec![b]);
+            q.borrow_mut().clear();
+        });
+    }
+
+    /// An edit is made again on a configuration that moved; here the new
+    /// preparation is refused (no signing key). The refusal is reported and the
+    /// next queued edit still runs: the queue does not stall.
+    #[test]
+    fn a_refused_remake_reports_and_the_next_edit_still_runs() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let (mut rooms, vk, _) = private_room();
+            let mutate: Mutation = Rc::new(|c, _| {
+                c.max_recent_messages = 150;
+                Ok(())
+            });
+            let job = prepare_for(rooms.map.get(&vk), vk, "Test", mutate, 2)
+                .unwrap()
+                .unwrap();
+            // The key is gone by the time the edit is made again.
+            rooms.map.get_mut(&vk).unwrap().self_sk = None;
+            *crate::components::app::ROOMS.write() = rooms;
+
+            let other = SigningKey::from_bytes(&[2u8; 32]).verifying_key(); // no such room
+            let next_ran = Rc::new(Cell::new(false));
+            let flag = next_ran.clone();
+            EDIT_QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.clear();
+                q.push_back(PendingEdit {
+                    owner_key: other,
+                    what: "Next",
+                    mutate: Rc::new(|_, _| Ok(())),
+                    done: Box::new(move |_| flag.set(true)),
+                });
+            });
+            EDIT_IN_FLIGHT.with(|f| f.set(true));
+
+            let reported = Rc::new(std::cell::RefCell::new(None));
+            let sink = reported.clone();
+            conclude(
+                job,
+                ApplyOutcome::Stale {
+                    conflict: false,
+                    secret_only: false,
+                },
+                Box::new(move |r| *sink.borrow_mut() = Some(r)),
+            );
+            assert!(
+                matches!(&*reported.borrow(), Some(Some(_))),
+                "refusal reported"
+            );
+            assert!(next_ran.get(), "the next queued edit must still run");
+            assert!(!EDIT_IN_FLIGHT.with(|f| f.get()), "the queue is idle again");
+        });
+    }
+
+    /// A room that is gone when the result arrives: nothing is applied, nothing
+    /// is said, and the next edit runs.
+    #[test]
+    fn a_result_for_a_room_that_is_gone_is_dropped_and_the_next_edit_runs() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let (rooms, vk, sk) = private_room();
+            let mutate: Mutation = Rc::new(|c, _| {
+                c.max_recent_messages = 150;
+                Ok(())
+            });
+            let job = prepare_for(rooms.map.get(&vk), vk, "Test", mutate, 2)
+                .unwrap()
+                .unwrap();
+            let signed = AuthorizedConfigurationV1::new(job.new_config.clone(), &sk);
+            assert!(matches!(
+                apply_to_room(None, &job, signed),
+                ApplyOutcome::Gone
+            ));
+
+            let next_ran = Rc::new(Cell::new(false));
+            let flag = next_ran.clone();
+            let other = SigningKey::from_bytes(&[2u8; 32]).verifying_key();
+            EDIT_QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.clear();
+                q.push_back(PendingEdit {
+                    owner_key: other,
+                    what: "Next",
+                    mutate: Rc::new(|_, _| Ok(())),
+                    done: Box::new(move |_| flag.set(true)),
+                });
+            });
+            EDIT_IN_FLIGHT.with(|f| f.set(true));
+            let said = Rc::new(std::cell::RefCell::new(None));
+            let sink = said.clone();
+            conclude(
+                job,
+                ApplyOutcome::Gone,
+                Box::new(move |r| *sink.borrow_mut() = Some(r)),
+            );
+            assert_eq!(*said.borrow(), Some(None), "no message");
+            assert!(next_ran.get());
+        });
+    }
+
+    /// When only the secret kept rotating, the owner is told that, not that the
+    /// settings were changed elsewhere; and an edit that seals nothing does not
+    /// care about a rotation at all.
+    #[test]
+    fn rotations_get_their_own_message_and_only_matter_to_sealing_edits() {
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let (mut rooms, vk, sk) = private_room();
+            let room = rooms.map.get_mut(&vk).unwrap();
+            let rename: Mutation = std::rc::Rc::new(set_name("Renamed".to_string()));
+            let mut job = prepare_for(Some(&*room), vk, "Room name", rename, 0)
+                .unwrap()
+                .unwrap();
+            assert!(job.seals);
+            let said = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let sink = said.clone();
+            conclude(
+                job,
+                ApplyOutcome::Stale {
+                    conflict: false,
+                    secret_only: true,
+                },
+                Box::new(move |r| *sink.borrow_mut() = Some(r)),
+            );
+            assert_eq!(*said.borrow(), Some(Some(SECRET_CHANGED.to_string())));
+
+            // A numeric edit seals nothing: a rotation does not make it stale.
+            let numeric: Mutation = std::rc::Rc::new(|c, _| {
+                c.max_recent_messages = 150;
+                Ok(())
+            });
+            job = prepare_for(Some(&*room), vk, "Max", numeric, 2)
+                .unwrap()
+                .unwrap();
+            assert!(!job.seals);
+            room.secrets.insert(1, [7u8; 32]);
+            room.current_secret_version = Some(1);
+            let signed = AuthorizedConfigurationV1::new(job.new_config.clone(), &sk);
+            assert!(matches!(
+                apply_to_room(Some(&mut *room), &job, signed),
+                ApplyOutcome::Applied
+            ));
+        });
+    }
+
+    /// Two different values this device cannot read look the same as text (the
+    /// placeholder has only the length and version), so they are compared as
+    /// sealed bytes.
+    #[test]
+    fn unreadable_values_are_compared_as_sealed_bytes() {
+        let (base, _) = owned();
+        let c = ctx(false, 0); // holds no secrets
+        let secret = [1u8; 32];
+        let mut x = base.clone();
+        x.display.name = river_core::ecies::seal_bytes(b"aaaa", &secret, 0);
+        let mut y = base.clone();
+        y.display.name = river_core::ecies::seal_bytes(b"bbbb", &secret, 0);
+        assert_eq!(c.shown(&x.display.name), c.shown(&y.display.name));
+        assert_eq!(changed_fields(&x, &y, &c), vec!["display.name"]);
+        assert!(changed_fields(&x, &x, &c).is_empty());
+    }
+
+    /// The text a field shows for a value it cannot decrypt is never submitted:
+    /// a placeholder is not a name, whatever the secret does meanwhile.
+    #[test]
+    fn a_placeholder_is_never_set_as_the_name_or_description() {
+        let (mut held, _) = owned();
+        let c = ctx(false, 0);
+        let before = held.clone();
+        let placeholder = "[Encrypted: 11 bytes, v0]".to_string();
+        assert!(looks_like_undecryptable_placeholder(&placeholder));
+        assert!(!looks_like_undecryptable_placeholder("A real name"));
+        set_name(placeholder.clone())(&mut held, &c).unwrap();
+        set_description(placeholder)(&mut held, &c).unwrap();
+        assert_eq!(held, before);
     }
 }
