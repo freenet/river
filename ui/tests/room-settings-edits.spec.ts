@@ -347,6 +347,32 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await settle(page);
     expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted);
     expect(await value(page, "Hidden Desc", "description_len")).toBe("Some description".length);
+    // Positive control: a description the owner really types is submitted, once.
+    await description.fill("Typed description");
+    await description.press("Tab");
+    await expect.poll(async () => await value(page, "Hidden Desc", "description_len")).toBe("Typed description".length);
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted + 1);
+  });
+
+  test("a change event carrying a different value is an edit even with no input event before it", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Change Rule");
+    await openEdit(page);
+    const submitted = await callRiverTest(page, "configEditsSubmitted");
+    await page.getByTestId("room-name-input").evaluate((el) => {
+      const input = el as HTMLInputElement;
+      input.value = "Renamed By Change";
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await expect.poll(async () => await shownName(page)).toBe("Renamed By Change");
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted + 1);
+    await page.getByTestId("room-description-input").evaluate((el) => {
+      const area = el as HTMLTextAreaElement;
+      area.value = "Described";
+      area.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await expect.poll(async () => await value(page, "Renamed By Change", "description_len")).toBe("Described".length);
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted + 2);
   });
 
   test("typing a name over an unreadable one saves it once the secret has arrived", async ({ page }) => {

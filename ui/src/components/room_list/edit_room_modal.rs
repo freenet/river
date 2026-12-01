@@ -572,8 +572,8 @@ pub(crate) fn CopyButton(value: String, testid: String, label: String) -> Elemen
 /// Kept out of the render body deliberately. It clones the room's whole secret
 /// set and runs an ECIES unseal, and now that `oninput` re-renders the field on
 /// every keystroke (freenet/river#564) that would be per-character work on the
-/// typing path. It is only ever needed twice: to seed the editing signal when
-/// the field mounts.
+/// typing path. It is only needed to seed the editing signal when the field
+/// mounts.
 ///
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
@@ -2086,10 +2086,9 @@ mod config_signing_tests {
     /// Leaving a room drops its queued edits before the room is removed.
     #[test]
     fn leaving_a_room_drops_its_queued_edits_first() {
-        let prod = include_str!("edit_room_modal.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        // Comments stripped, so commented-out code cannot satisfy the pin.
+        let code = crate::util::strip_comments(include_str!("edit_room_modal.rs"));
+        let prod = code.split("#[cfg(test)]").next().unwrap();
         let squashed: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
             squashed.contains("drop_queued_edits(&room_vk);ROOMS.write().leave_room(room_vk);"),
