@@ -242,6 +242,48 @@ pub fn install_test_hooks() {
         let _ = js_sys::Reflect::set(&hooks, &JsValue::from_str(name), &hook);
     };
 
+    // A member sponsors this visitor in the open fixture room the visitor joined:
+    // the newcomer entry goes and an invited member record takes its place.
+    set_hook(
+        "sponsorSelf",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, room_key| {
+                    let (Some(owner_sk), Some(vk)) = (
+                        crate::example_data::fixture_owner_sk("open"),
+                        room.self_verifying_key(),
+                    ) else {
+                        return;
+                    };
+                    room.room_state
+                        .provisional
+                        .entries
+                        .retain(|e| e.provisional.member_vk != vk);
+                    room.room_state.members.members.push(AuthorizedMember::new(
+                        river_core::room_state::member::Member {
+                            owner_member_id: (*room_key).into(),
+                            invited_by: (*room_key).into(),
+                            member_vk: vk,
+                        },
+                        &owner_sk,
+                    ));
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // How many dropped-message markers the newcomer note holds for the current room.
+    set_hook(
+        "newcomerMarkerCount",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            CURRENT_ROOM.peek().owner_key.map_or(0, |k| {
+                crate::components::conversation::newcomer_marker_count(&k) as u32
+            })
+        })
+        .into_js_value(),
+    );
+
     // The base58 owner key of an example room a `?room=` link can open
     // ("public" or "private"; "missing" is well formed but held by no room).
     // These rooms are not in `ROOMS`.

@@ -39,6 +39,12 @@ mod markdown;
 mod mention;
 mod message_input;
 mod newcomer_limit;
+
+/// How many dropped-message markers the newcomer note holds for `room` (a test hook reads it).
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub(crate) fn newcomer_marker_count(room: &ed25519_dalek::VerifyingKey) -> usize {
+    newcomer_limit::marker_count(room)
+}
 mod not_member_notification;
 mod outbox;
 mod outbox_commit;

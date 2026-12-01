@@ -94,6 +94,10 @@ type RiverTestHooks = {
   messageAuthorKey(text: string): string;
   // How many times this exact text is in the rooms the user holds (every room, every message).
   roomMessageCount(text: string): number;
+  // A member sponsors the visitor who joined the open fixture room (the newcomer entry becomes a member record).
+  sponsorSelf(): void;
+  // How many dropped-message markers the newcomer note holds for the current room.
+  newcomerMarkerCount(): number;
   // The current room under a new contract key, as a room-contract re-key leaves it.
   rekeyCurrentRoom(): void;
   // Show one mobile panel, as its buttons do, whatever covers them.

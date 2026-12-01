@@ -43,15 +43,18 @@ test("a message the cap drops is marked, not left to vanish, and never called de
   const panics = panicsOf(page);
   await joinOpenRoom(page, "My first message");
   await send(page, "My second message");
-  await expect(page.getByTestId("newcomer-dropped-message")).toHaveCount(0); // two fit
+  // The note is rendered (the same section holds any dropped line), and two fit.
+  await expect(page.getByTestId("newcomer-limit-note")).toBeVisible();
+  await expect(page.getByTestId("newcomer-dropped-message")).toHaveCount(0);
   await send(page, "My third message"); // the room keeps the newest two
-  expect(await callRiverTest(page, "roomMessageCount", "My first message")).toBe(0);
+  await expect.poll(() => callRiverTest(page, "roomMessageCount", "My first message")).toBe(0);
   const dropped = page.getByTestId("newcomer-dropped-message");
   await expect(dropped).toHaveCount(1);
   await expect(dropped).toContainText("My first message");
-  await expect(dropped).toContainText("Dropped for now");
+  await expect(dropped).toContainText("No longer kept in the room");
   await expect(dropped).toContainText("until a member sponsors them");
-  await expect(dropped).not.toContainText(/deleted|gone|lost|removed/i);
+  // No promise either way about the message.
+  await expect(dropped).not.toContainText(/deleted|gone|lost|removed|back|again|will/i);
   // The next one drops the next oldest.
   await send(page, "My fourth message");
   await expect(dropped).toHaveCount(2);
@@ -68,4 +71,33 @@ test("members the room invited, and owners, see no newcomer note", async ({ page
   await selectListedRoom(page, "Your Private Room"); // you are the owner
   await expect(page.getByTestId("message-input")).toBeVisible();
   await expect(page.getByTestId("newcomer-limit-note")).toHaveCount(0);
+});
+
+test("a full member who sends three or more messages is told nothing", async ({ page }) => {
+  await page.goto("/");
+  await waitForApp(page);
+  await selectListedRoom(page, "Team Chat Room"); // you are a member the room invited
+  for (const text of ["Member one", "Member two", "Member three", "Member four"]) {
+    await send(page, text);
+  }
+  // The four messages are all there: nothing was dropped, and nothing explains a drop.
+  for (const text of ["Member one", "Member two", "Member three", "Member four"]) {
+    expect(await callRiverTest(page, "roomMessageCount", text)).toBe(1);
+  }
+  await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
+  expect(await callRiverTest(page, "newcomerMarkerCount")).toBe(0);
+});
+
+test("a newcomer who is sponsored no longer sees the note or any marker", async ({ page }) => {
+  await joinOpenRoom(page, "First of mine");
+  await send(page, "Second of mine");
+  await send(page, "Third of mine");
+  await expect(page.getByTestId("newcomer-dropped-message")).toHaveCount(1);
+  expect(await callRiverTest(page, "newcomerMarkerCount")).toBe(1);
+  await callRiverTest(page, "sponsorSelf");
+  await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
+  // The composer is still there: the note is gone because the newcomer is, not the page.
+  await expect(page.getByTestId("message-input")).toBeVisible();
+  // And the markers are forgotten, not just hidden.
+  await expect.poll(() => callRiverTest(page, "newcomerMarkerCount")).toBe(0);
 });

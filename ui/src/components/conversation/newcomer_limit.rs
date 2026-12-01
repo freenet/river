@@ -1,125 +1,249 @@
 //! Explaining the newcomer message limit (freenet/river#1119).
 //!
 //! In an open-admission room a newcomer (a provisional member, no invitation)
-//! keeps at most their newest [`PROVISIONAL_MESSAGES_PER_AUTHOR`] messages until
-//! a member sponsors them. The room enforces that when it applies a new message,
-//! and the oldest one simply leaves the list. This module says so, in two places
-//! near the composer, to provisional members only:
+//! keeps at most their newest few messages (at most
+//! [`PROVISIONAL_MESSAGES_PER_AUTHOR`], fewer when the room's newcomer allowance
+//! is lower) until a member sponsors them. The room enforces that when it
+//! applies one of the newcomer's own actions, and the oldest message simply
+//! leaves the list. This module says so, in two places near the composer, to
+//! provisional members only:
 //!
 //! * a one-line note;
 //! * a line for each of this device's own messages the room dropped for that
 //!   reason, so it does not vanish unexplained.
 //!
-//! A dropped message is not necessarily gone for good: once the author is
-//! sponsored the cap no longer applies, and a message a peer still holds can
-//! come back (observed in the River Lobby, #1119). The wording never says it is
-//! deleted.
+//! The wording says what the room does now ("No longer kept in the room") and
+//! makes no promise either way about the message: observed in the River Lobby,
+//! a sponsored newcomer's dropped messages came back, but convergence normally
+//! keeps the capped set, so either can happen.
 //!
-//! Which messages were dropped is known exactly where this device applies its
-//! own message (`outbox_commit::apply_entry`): the author's own messages before
-//! and after that one apply, while the author is a provisional member and ends
-//! holding exactly the cap. Nothing else drops a message at that moment except a
-//! full history window, which does not leave the author at the cap; a message
-//! that dropped before this session, or on another device, is not shown.
+//! The cap counts every action the author makes (a message, an edit, a delete, a
+//! reaction), so any of them can push an older message out. Which messages left
+//! is known exactly where this device applies its own action
+//! (`outbox_commit::apply_entry`): the author's own live messages before and
+//! after that one apply, while the author is a provisional member and ends at or
+//! under their allowance. The one other thing that removes a message at that
+//! moment is a full history window rolling off the oldest, which can look the
+//! same for an author at or under the allowance; that is accepted. A message
+//! dropped before this session, or by an apply on another device, is not shown.
 
 use crate::components::app::ROOMS;
+use crate::public_join::queue_limit;
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
-use river_core::room_state::message::MessageId;
-use river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR;
+use river_core::room_state::configuration::Configuration;
+use river_core::room_state::member::MemberId;
+use river_core::room_state::message::{MessageId, MessagesV1};
 use std::collections::{HashMap, HashSet};
 
+/// How many messages a newcomer keeps under `config`, `None` when the room has
+/// no open-admission policy. The same clamp the visitor's queue uses.
+pub(crate) fn allowance(config: &Configuration) -> Option<usize> {
+    config
+        .public_admission
+        .as_ref()
+        .map(|p| queue_limit(p.max_provisional_messages))
+}
+
+fn messages_phrase(n: usize) -> String {
+    if n == 1 {
+        "latest message".to_string()
+    } else {
+        format!("{n} latest messages")
+    }
+}
+
 /// The note under which a newcomer writes.
-pub(crate) fn newcomer_note() -> String {
+pub(crate) fn newcomer_note(allowance: usize) -> String {
     format!(
-        "Newcomers keep their {PROVISIONAL_MESSAGES_PER_AUTHOR} latest messages until a member sponsors them."
+        "Newcomers keep their {} until a member sponsors them.",
+        messages_phrase(allowance)
     )
 }
 
-/// Shown beside a dropped message of the reader's own.
-pub(crate) fn dropped_line() -> String {
-    format!(
-        "Dropped for now: newcomers keep {PROVISIONAL_MESSAGES_PER_AUTHOR} messages until a member sponsors them."
-    )
+/// Shown beside a message of the reader's own that the room no longer keeps.
+pub(crate) fn dropped_line(allowance: usize) -> String {
+    let keep = if allowance == 1 {
+        "1 message".to_string()
+    } else {
+        format!("{allowance} messages")
+    };
+    format!("No longer kept in the room (newcomers keep {keep} until a member sponsors them).")
 }
 
 /// How many dropped messages are kept for a room (the newest).
-const KEEP_DROPPED: usize = 5;
+pub(crate) const KEEP_DROPPED: usize = 5;
+
+/// A message of the reader's own the room dropped, by id so the marker can go
+/// when the message is back.
+pub(crate) type OwnMessage = (MessageId, String);
 
 /// The reader's own messages the room dropped for the newcomer cap this
 /// session, per room, oldest first. Memory only.
-pub(crate) static NEWCOMER_DROPPED: GlobalSignal<HashMap<VerifyingKey, Vec<String>>> =
+pub(crate) static NEWCOMER_DROPPED: GlobalSignal<HashMap<VerifyingKey, Vec<OwnMessage>>> =
     Global::new(HashMap::new);
 
-/// An own plain-text message the room held: its id and text.
-pub(crate) type OwnMessage = (MessageId, String);
+/// The author's live text messages: not actions, not soft-deleted, with the
+/// text as it reads now (edits applied).
+pub(crate) fn own_live_messages(messages: &MessagesV1, me: MemberId) -> Vec<OwnMessage> {
+    messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .filter(|m| !m.message.content.is_action() && !messages.is_deleted(&m.id()))
+        .filter_map(|m| Some((m.id(), messages.effective_text(m)?)))
+        .collect()
+}
 
-/// The messages this apply dropped for the newcomer cap: those held `before`
-/// that are not held `after`, when the author now holds exactly the cap (so the
-/// cap, not the history window, is what removed them). `after_ids` are all the
-/// author's message ids held after the apply, actions included, which is what
-/// the cap counts.
-pub(crate) fn cap_dropped(
+/// Every message id by the author the room holds, actions and deleted
+/// messages included: that is what the newcomer cap counts.
+pub(crate) fn own_message_ids(messages: &MessagesV1, me: MemberId) -> HashSet<MessageId> {
+    messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .map(|m| m.id())
+        .collect()
+}
+
+/// The messages one of the author's own applies dropped for the cap: only for a
+/// provisional member, and only those held `before` that are not held `after`
+/// while the author holds no more than their `allowance` (so the author is at
+/// the cap, which is when the cap is what removes a message).
+pub(crate) fn tracked_drops(
+    is_provisional: bool,
+    allowance: Option<usize>,
     before: &[OwnMessage],
     after_ids: &HashSet<MessageId>,
-    cap: usize,
-) -> Vec<String> {
-    if after_ids.len() != cap {
+) -> Vec<OwnMessage> {
+    let Some(allowance) = allowance else {
+        return Vec::new();
+    };
+    if !is_provisional || after_ids.len() > allowance {
         return Vec::new();
     }
     before
         .iter()
         .filter(|(id, _)| !after_ids.contains(id))
-        .map(|(_, text)| text.clone())
+        .cloned()
         .collect()
 }
 
-/// Remember dropped messages for `room`, keeping the newest few.
-pub(crate) fn record_dropped(room: VerifyingKey, texts: Vec<String>) {
-    if texts.is_empty() {
+/// `list` with `new` added (each id once), keeping the newest [`KEEP_DROPPED`].
+pub(crate) fn push_capped(list: &mut Vec<OwnMessage>, new: Vec<OwnMessage>) {
+    for item in new {
+        if !list.iter().any(|(id, _)| *id == item.0) {
+            list.push(item);
+        }
+    }
+    let excess = list.len().saturating_sub(KEEP_DROPPED);
+    list.drain(..excess);
+}
+
+/// The markers still to show: those whose message is not back in the room.
+pub(crate) fn visible_markers<'a>(
+    markers: &'a [OwnMessage],
+    held: &HashSet<MessageId>,
+) -> Vec<&'a OwnMessage> {
+    markers
+        .iter()
+        .filter(|(id, _)| !held.contains(id))
+        .collect()
+}
+
+/// Remember dropped messages for `room`.
+pub(crate) fn record_dropped(room: VerifyingKey, dropped: Vec<OwnMessage>) {
+    if dropped.is_empty() {
         return;
     }
     crate::util::defer(move || {
-        NEWCOMER_DROPPED.with_mut(|all| {
-            let list = all.entry(room).or_default();
-            list.extend(texts);
-            let excess = list.len().saturating_sub(KEEP_DROPPED);
-            list.drain(..excess);
+        NEWCOMER_DROPPED.with_mut(|all| push_capped(all.entry(room).or_default(), dropped));
+    });
+}
+
+/// Forget markers for `room` (all of them, or only the ones for `ids`).
+fn forget_markers(room: VerifyingKey, ids: Option<Vec<MessageId>>) {
+    crate::util::defer(move || {
+        NEWCOMER_DROPPED.with_mut(|all| match ids {
+            None => {
+                all.remove(&room);
+            }
+            Some(ids) => {
+                if let Some(list) = all.get_mut(&room) {
+                    list.retain(|(id, _)| !ids.contains(id));
+                }
+            }
         });
     });
 }
 
+/// How many markers are held for `room` (a test hook reads it).
+pub(crate) fn marker_count(room: &VerifyingKey) -> usize {
+    NEWCOMER_DROPPED
+        .peek()
+        .get(room)
+        .map_or(0, |list| list.len())
+}
+
 /// The note and the dropped lines, for a provisional member of `room`. Nothing
-/// for anyone else (an invited member, the owner, a visitor).
+/// for anyone else (an invited member, the owner, a visitor, a newcomer who has
+/// since been sponsored).
 #[component]
 pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
     crate::util::signal_guard::anchor();
-    let provisional = match ROOMS.try_read() {
-        Ok(rooms) => rooms
-            .map
-            .get(&room)
-            .is_some_and(|r| r.is_self_provisional()),
+    let (allowance_now, held) = match ROOMS.try_read() {
+        Ok(rooms) => match rooms.map.get(&room) {
+            Some(r) if r.is_self_provisional() => (
+                allowance(&r.room_state.configuration.configuration),
+                r.room_state
+                    .recent_messages
+                    .messages
+                    .iter()
+                    .map(|m| m.id())
+                    .collect::<HashSet<_>>(),
+            ),
+            _ => (None, HashSet::new()),
+        },
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
             return rsx! {};
         }
     };
-    if !provisional {
+    let Some(allowance_now) = allowance_now else {
+        // Not a newcomer any more (sponsored, banned, the room closed): the
+        // markers belong to the time they were.
+        if marker_count(&room) > 0 {
+            forget_markers(room, None);
+        }
         return rsx! {};
+    };
+    let markers: Vec<OwnMessage> = match NEWCOMER_DROPPED.try_read() {
+        Ok(all) => all.get(&room).cloned().unwrap_or_default(),
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            Vec::new()
+        }
+    };
+    let returned: Vec<MessageId> = markers
+        .iter()
+        .filter(|(id, _)| held.contains(id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !returned.is_empty() {
+        forget_markers(room, Some(returned));
     }
-    let dropped: Vec<String> = NEWCOMER_DROPPED
-        .try_read()
-        .ok()
-        .and_then(|all| all.get(&room).cloned())
-        .unwrap_or_default();
-    let note = newcomer_note();
-    let line = dropped_line();
+    let shown: Vec<OwnMessage> = visible_markers(&markers, &held)
+        .into_iter()
+        .cloned()
+        .collect();
+    let note = newcomer_note(allowance_now);
+    let line = dropped_line(allowance_now);
     rsx! {
         div { class: "px-4 pb-1 text-xs text-text-muted",
             "data-testid": "newcomer-limit-section",
-            for (i , text) in dropped.iter().enumerate() {
+            for (id , text) in shown.iter() {
                 p {
-                    key: "{i}",
+                    key: "{id}",
                     class: "mb-1 [overflow-wrap:anywhere]",
                     "data-testid": "newcomer-dropped-message",
                     span { class: "font-medium", "{line}" }
@@ -134,7 +258,9 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use freenet_scaffold::util::FastHash;
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
 
     fn id(n: i64) -> MessageId {
         MessageId(FastHash(n))
@@ -148,33 +274,207 @@ mod tests {
         ids.iter().map(|n| id(*n)).collect()
     }
 
+    fn texts(v: Vec<OwnMessage>) -> Vec<String> {
+        v.into_iter().map(|(_, t)| t).collect()
+    }
+
     #[test]
-    fn the_third_message_drops_the_oldest() {
-        let before = own(&[1, 2]);
+    fn the_third_action_drops_the_oldest_message() {
         assert_eq!(
-            cap_dropped(&before, &held(&[2, 3]), 2),
-            vec!["m1".to_string()]
+            texts(tracked_drops(true, Some(2), &own(&[1, 2]), &held(&[2, 3]))),
+            vec!["m1"]
+        );
+    }
+
+    /// An edit, a delete or a reaction is an action by the author and counts
+    /// toward the cap, so it can push an older message out too.
+    #[test]
+    fn an_action_message_counts_toward_the_cap() {
+        // m1, m2 held; the author reacts (id 9): m1 leaves.
+        assert_eq!(
+            texts(tracked_drops(true, Some(2), &own(&[1, 2]), &held(&[2, 9]))),
+            vec!["m1"]
         );
     }
 
     #[test]
-    fn nothing_dropped_below_the_cap_or_when_the_author_does_not_end_at_it() {
-        // A second message: nothing left the list.
-        assert!(cap_dropped(&own(&[1]), &held(&[1, 2]), 2).is_empty());
-        // A message that left while the author holds fewer than the cap: the
-        // history window or something else removed it, not the cap.
-        assert!(cap_dropped(&own(&[1, 2]), &held(&[2]), 2).is_empty());
+    fn nothing_is_tracked_for_anyone_who_is_not_a_newcomer() {
+        // The same numbers as a drop, for a member the room invited.
+        assert!(tracked_drops(false, Some(2), &own(&[1, 2]), &held(&[2, 3])).is_empty());
+        // A room with no open-admission policy has no newcomers.
+        assert!(tracked_drops(true, None, &own(&[1, 2]), &held(&[2, 3])).is_empty());
     }
 
     #[test]
-    fn the_wording_names_the_cap_and_never_says_deleted() {
-        for text in [newcomer_note(), dropped_line()] {
-            assert!(text.contains('2'), "{text}");
-            assert!(text.contains("sponsors"), "{text}");
-            for banned in ["deleted", "gone", "removed", "lost"] {
-                assert!(!text.to_lowercase().contains(banned), "{text}");
+    fn nothing_is_dropped_while_the_author_is_over_the_allowance_or_loses_nothing() {
+        // Nothing left the list.
+        assert!(tracked_drops(true, Some(2), &own(&[1]), &held(&[1, 2])).is_empty());
+        // More held than the allowance: the cap did not act on them.
+        assert!(tracked_drops(true, Some(2), &own(&[1, 2]), &held(&[1, 2, 3])).is_empty());
+        // Under the allowance and one left (the history window, say): still marked,
+        // the accepted limit of the heuristic.
+        assert_eq!(
+            texts(tracked_drops(true, Some(2), &own(&[1, 2]), &held(&[2]))),
+            vec!["m1"]
+        );
+    }
+
+    #[test]
+    fn an_allowance_of_one_keeps_one() {
+        let config = |n: u32| Configuration {
+            public_admission: Some(river_core::room_state::provisional::PublicRoomPolicy {
+                listed: false,
+                max_provisional: 4,
+                max_provisional_messages: n,
+                max_provisional_bans: 4,
+                pow: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(allowance(&config(1)), Some(1));
+        assert_eq!(allowance(&config(2)), Some(2));
+        assert_eq!(allowance(&config(40)), Some(2)); // never more than one author keeps
+        assert_eq!(allowance(&Configuration::default()), None);
+        assert_eq!(
+            texts(tracked_drops(true, Some(1), &own(&[1]), &held(&[2]))),
+            vec!["m1"]
+        );
+        assert!(tracked_drops(true, Some(1), &own(&[1]), &held(&[1, 2])).is_empty());
+        assert_eq!(
+            newcomer_note(1),
+            "Newcomers keep their latest message until a member sponsors them."
+        );
+        assert_eq!(
+            newcomer_note(2),
+            "Newcomers keep their 2 latest messages until a member sponsors them."
+        );
+    }
+
+    #[test]
+    fn the_wording_promises_nothing_about_the_message() {
+        for n in [1, 2] {
+            for text in [newcomer_note(n), dropped_line(n)] {
+                for banned in [
+                    "deleted",
+                    "gone",
+                    "removed",
+                    "lost",
+                    "back",
+                    "again",
+                    "forever",
+                    "permanent",
+                    "return",
+                    "restore",
+                    "will",
+                ] {
+                    assert!(!text.to_lowercase().contains(banned), "{text}: {banned}");
+                }
             }
         }
-        assert_eq!(PROVISIONAL_MESSAGES_PER_AUTHOR, 2);
+        assert!(dropped_line(2).starts_with("No longer kept in the room"));
+    }
+
+    #[test]
+    fn a_marker_clears_when_its_message_is_back() {
+        let markers = own(&[1, 2]);
+        assert_eq!(visible_markers(&markers, &held(&[])).len(), 2);
+        let shown = visible_markers(&markers, &held(&[1]));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, id(2));
+    }
+
+    #[test]
+    fn at_most_five_markers_are_kept_and_an_id_is_noted_once() {
+        let mut list = Vec::new();
+        push_capped(&mut list, own(&[1, 2, 3, 4]));
+        push_capped(&mut list, own(&[4, 5, 6, 7]));
+        assert_eq!(texts(list.clone()), vec!["m3", "m4", "m5", "m6", "m7"]);
+        assert_eq!(list.len(), KEEP_DROPPED);
+    }
+
+    /// Every action is watched, and only while the author is a newcomer: the
+    /// snapshot before an apply is taken for any entry kind, behind the
+    /// provisional check.
+    #[test]
+    fn the_commit_path_watches_every_action_of_a_newcomer_only() {
+        let code = crate::util::strip_comments(include_str!("outbox_commit.rs"));
+        let prod: String = code
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            prod.contains("room_data.is_self_provisional().then(||"),
+            "the snapshot must be taken only for a provisional member"
+        );
+        assert!(
+            !prod.contains("matches!(e.kind,PendingKind::Send"),
+            "drops must be tracked for every action, not only sends"
+        );
+        assert!(prod.contains("super::newcomer_limit::tracked_drops("));
+    }
+
+    fn message_with(
+        sk: &SigningKey,
+        author: MemberId,
+        secs: i64,
+        content: RoomMessageBody,
+    ) -> AuthorizedMessageV1 {
+        AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId(FastHash(1)),
+                author,
+                time: river_core::SignedTime::new(secs as u64, 0).unwrap(),
+                content,
+            },
+            sk,
+        )
+    }
+
+    fn message(sk: &SigningKey, author: MemberId, secs: i64, text: &str) -> AuthorizedMessageV1 {
+        message_with(sk, author, secs, RoomMessageBody::public(text.to_string()))
+    }
+
+    /// Deleted messages are not offered as dropped; an edited one reads as it
+    /// does now; an action is not a text message but is counted by id.
+    #[test]
+    fn own_messages_skip_deleted_use_edited_text_and_count_actions() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let other = MemberId(FastHash(77));
+        let (a, b, c, theirs) = (
+            message(&sk, me, 1, "A original"),
+            message(&sk, me, 2, "B deleted"),
+            message(&sk, me, 3, "C"),
+            message(&sk, other, 4, "someone else"),
+        );
+        let mut messages = MessagesV1 {
+            messages: vec![a.clone(), b.clone(), c.clone(), theirs],
+            ..Default::default()
+        };
+        messages.actions_state.deleted.insert(b.id());
+        messages
+            .actions_state
+            .edited_content
+            .insert(a.id(), "A edited".to_string());
+        let live: Vec<String> = own_live_messages(&messages, me)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(live, vec!["A edited", "C"]);
+        // The cap counts all three of mine, the deleted one too.
+        assert_eq!(own_message_ids(&messages, me).len(), 3);
+        // A reaction and a delete are actions of mine: not text messages to mark,
+        // but counted by the cap.
+        let reaction = message_with(&sk, me, 5, RoomMessageBody::reaction(c.id(), "x".into()));
+        let delete = message_with(&sk, me, 6, RoomMessageBody::delete(b.id()));
+        messages.messages.push(reaction.clone());
+        messages.messages.push(delete.clone());
+        assert_eq!(own_live_messages(&messages, me).len(), 2);
+        let ids = own_message_ids(&messages, me);
+        assert_eq!(ids.len(), 5);
+        assert!(ids.contains(&reaction.id()) && ids.contains(&delete.id()));
     }
 }
