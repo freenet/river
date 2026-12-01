@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectListedRoom, panicsOf } from "./example-room";
+import { waitForApp, selectRoom, panicsOf } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1119: a newcomer (joined an open room with proof of work, no
@@ -65,10 +65,10 @@ test("a message the cap drops is marked, not left to vanish, and never called de
 test("members the room invited, and owners, see no newcomer note", async ({ page }) => {
   await page.goto("/");
   await waitForApp(page);
-  await selectListedRoom(page, "Team Chat Room"); // you are a member
+  await selectRoom(page, "Team Chat Room"); // you are a member
   await expect(page.getByTestId("message-input")).toBeVisible();
   await expect(page.getByTestId("newcomer-limit-note")).toHaveCount(0);
-  await selectListedRoom(page, "Your Private Room"); // you are the owner
+  await selectRoom(page, "Your Private Room"); // you are the owner
   await expect(page.getByTestId("message-input")).toBeVisible();
   await expect(page.getByTestId("newcomer-limit-note")).toHaveCount(0);
 });
