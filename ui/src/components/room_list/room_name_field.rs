@@ -1,10 +1,9 @@
-use super::edit_room_modal::{sign_and_apply_configuration, ConfigError};
-use crate::components::app::{CURRENT_ROOM, EDIT_ROOM_MODAL, ROOMS};
+use super::edit_room_modal::{modal_room, report_edit_result, submit_config_edit, ConfigError};
+use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
 use crate::util::ecies::{seal_for_room, unseal_text_or_placeholder};
 use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use river_core::room_state::configuration::Configuration;
-use river_core::room_state::privacy::RoomDisplayMetadata;
 
 /// Whether a keydown in the room-name input should commit the value and close
 /// the edit-room dialog (freenet/river#21).
@@ -31,7 +30,7 @@ fn enter_commits_and_closes(key: &Key) -> bool {
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
 fn stored_room_name(config: &Configuration) -> String {
-    let owner_key = CURRENT_ROOM.read().owner_key;
+    let owner_key = modal_room();
     let secrets = ROOMS
         .try_read()
         .ok()
@@ -51,7 +50,7 @@ fn stored_room_name(config: &Configuration) -> String {
 pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
     let mut room_name = use_signal(move || stored_room_name(&seed_config));
-    let mut config_error = use_signal(|| None::<String>);
+    let config_error = use_signal(|| None::<String>);
 
     // Save the room name. Takes the value as a `String` (rather than a raw
     // form event) so the same logic can be driven from both `onchange` (commit
@@ -61,7 +60,9 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     // the edit would be lost.
     //
     // Returns whether the edit was refused before signing (the reason is then
-    // shown under the field), so the Enter handler keeps the dialog open.
+    // shown under the field), so the Enter handler keeps the dialog open. An
+    // edit that waits behind others is refused, if at all, after the dialog
+    // may have closed: `report_edit_result` then shows the reason in a toast.
     let mut save_room_name = move |new_name: String| -> bool {
         if !is_owner {
             return false;
@@ -71,8 +72,11 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
         if !new_name.is_empty() {
             room_name.set(new_name.clone());
 
-            // Get the owner key first
-            let owner_key = CURRENT_ROOM.read().owner_key.expect("No owner key");
+            // The room the dialog shows, not the current room (which can move
+            // while the dialog is open).
+            let Some(owner_key) = modal_room() else {
+                return false;
+            };
 
             let seal_data = ROOMS.with(|rooms| {
                 rooms.map.get(&owner_key).map(|room_data| {
@@ -106,16 +110,13 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                 return false;
             };
 
-            let mut new_config = config.clone();
-            new_config.display = RoomDisplayMetadata {
-                name: sealed_name,
-                description: new_config.display.description.clone(),
-            };
-
-            let refusal = sign_and_apply_configuration(owner_key, new_config, "Room name").err();
-            let refused = refusal.is_some();
-            crate::util::defer(move || config_error.set(refusal));
-            refused
+            submit_config_edit(
+                owner_key,
+                "Room name",
+                move |c| c.display.name = sealed_name.clone(),
+                move |refusal| report_edit_result(config_error, refusal),
+            )
+            .is_some()
         } else {
             error!("Room name is empty");
             false

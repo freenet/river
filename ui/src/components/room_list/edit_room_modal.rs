@@ -10,7 +10,7 @@ use dioxus_free_icons::Icon;
 use ed25519_dalek::VerifyingKey;
 use freenet_scaffold::ComposableState;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
-use river_core::room_state::privacy::{PrivacyMode, RoomDisplayMetadata};
+use river_core::room_state::privacy::PrivacyMode;
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
 use std::ops::Deref;
 use wasm_bindgen_futures::spawn_local;
@@ -577,7 +577,7 @@ pub(crate) fn CopyButton(value: String, testid: String, label: String) -> Elemen
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
 fn stored_description(config: &Configuration) -> String {
-    let owner_key = CURRENT_ROOM.read().owner_key;
+    let owner_key = modal_room();
     let secrets = ROOMS
         .try_read()
         .ok()
@@ -599,7 +599,7 @@ fn stored_description(config: &Configuration) -> String {
 fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
     let mut description = use_signal(move || stored_description(&seed_config));
-    let mut config_error = use_signal(|| None::<String>);
+    let config_error = use_signal(|| None::<String>);
 
     let update_description = move |evt: Event<FormData>| {
         if !is_owner {
@@ -609,7 +609,9 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
         let new_desc = evt.value().to_string();
         description.set(new_desc.clone());
 
-        let owner_key = CURRENT_ROOM.read().owner_key.expect("No owner key");
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
 
         let seal_data = ROOMS.with(|rooms| {
             rooms.map.get(&owner_key).map(|room_data| {
@@ -649,14 +651,12 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
             Some(sealed)
         };
 
-        let mut new_config = config.clone();
-        new_config.display = RoomDisplayMetadata {
-            name: new_config.display.name.clone(),
-            description: sealed_desc,
-        };
-
-        let refusal = sign_and_apply_configuration(owner_key, new_config, "Room description").err();
-        crate::util::defer(move || config_error.set(refusal));
+        submit_config_edit(
+            owner_key,
+            "Room description",
+            move |c| c.display.description = sealed_desc.clone(),
+            move |refusal| report_edit_result(config_error, refusal),
+        );
     };
 
     rsx! {
@@ -750,31 +750,47 @@ fn NumericConfigField(
     config: Configuration,
     field: ConfigField,
 ) -> Element {
-    let mut input_value = use_signal(|| value.to_string());
+    // What the owner has typed and not yet had saved. None shows the stored value,
+    // so the field follows the room's state, not only what was last typed.
+    let mut typed = use_signal(|| None::<String>);
     let mut config_error = use_signal(|| None::<String>);
 
     let update_value = move |evt: Event<FormData>| {
         let new_val_str = evt.value().to_string();
-        input_value.set(new_val_str.clone());
+        typed.set(Some(new_val_str.clone()));
         crate::util::defer(move || config_error.set(None));
 
         let Ok(new_val) = new_val_str.parse::<usize>() else {
             return;
         };
         if new_val == 0 || new_val == field.get(&config) {
+            typed.set(None);
             return;
         }
 
         info!("Updating {label} to {new_val}");
 
-        let owner_key = CURRENT_ROOM.read().owner_key.expect("No owner key");
-
-        let mut new_config = config.clone();
-        field.set(&mut new_config, new_val);
-
-        let refusal = sign_and_apply_configuration(owner_key, new_config, label).err();
-        crate::util::defer(move || config_error.set(refusal));
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            label,
+            move |c| field.set(c, new_val),
+            move |refusal| {
+                crate::util::defer(move || {
+                    // Saved: show the stored value again. Refused: keep what was typed.
+                    // The field may be gone by now (the dialog closed).
+                    if refusal.is_none() {
+                        crate::util::try_set(typed, None);
+                    }
+                    report_edit_result_now(config_error, refusal);
+                })
+            },
+        );
     };
+
+    let shown = typed().unwrap_or_else(|| value.to_string());
 
     rsx! {
         div { class: "mb-4",
@@ -783,13 +799,13 @@ fn NumericConfigField(
                 r#type: "number",
                 min: "1",
                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text focus:outline-none focus:border-text-muted",
-                value: "{input_value}",
+                value: "{shown}",
                 // Track the live value so a re-render cannot reset the field
                 // mid-typing (freenet/river#564). See the RoomDescriptionField
                 // textarea above for the full mechanism: `value` is volatile,
                 // so it is re-written to the DOM on every re-render, and this
                 // field re-renders whenever its `config` prop changes.
-                oninput: move |evt: Event<FormData>| input_value.set(evt.value().to_string()),
+                oninput: move |evt: Event<FormData>| typed.set(Some(evt.value().to_string())),
                 onchange: update_value,
             }
             ConfigError { error: config_error() }
@@ -825,13 +841,15 @@ fn MaxMembersField(
 
         info!("Updating max_members to {new_max}");
 
-        let owner_key = CURRENT_ROOM.read().owner_key.expect("No owner key");
-
-        let mut new_config = config.clone();
-        new_config.max_members = new_max;
-
-        let refusal = sign_and_apply_configuration(owner_key, new_config, "Max members").err();
-        crate::util::defer(move || config_error.set(refusal));
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            "Max members",
+            move |c| c.max_members = new_max,
+            move |refusal| report_edit_result(config_error, refusal),
+        );
     };
 
     rsx! {
@@ -851,7 +869,7 @@ fn MaxMembersField(
                     min: "1",
                     class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text focus:outline-none focus:border-text-muted",
                     value: "{max_members_input}",
-                    // Track the live value so a re-render cannot reset the
+                        // Track the live value so a re-render cannot reset the
                     // field mid-typing (freenet/river#564). This one re-renders
                     // on its `member_count` prop too, so a member joining while
                     // the owner was editing the cap was enough to wipe it.
@@ -864,12 +882,6 @@ fn MaxMembersField(
     }
 }
 
-/// Bump `new_config`'s version, sign it with the room key, apply it locally and
-/// queue the sync. The room's state is snapshotted here, synchronously, as the
-/// parent for the delta.
-///
-/// Returns the reason when the change is refused before signing (see
-/// `Configuration::signing_refusal`), for the field to show the owner.
 /// `edited` (a copy of `held` with the owner's changes) as the room's next
 /// configuration, ready to sign, or the reason it must not be signed: the
 /// version advanced, then the normalization and check riverctl runs too
@@ -887,11 +899,146 @@ pub(super) fn prepare_config_for_signing(
     }
 }
 
-pub(super) fn sign_and_apply_configuration(
+/// `held` with `mutate` applied, as the room's next configuration ready to
+/// sign, or the reason it must not be signed; `None` when the edit changes
+/// nothing, so no new version is signed for it. A refusal leaves `held` as it
+/// was. Edits are mutations of the configuration the room holds when the edit
+/// is signed, never a whole configuration captured earlier, so two edits in a
+/// row cannot undo each other.
+pub(crate) fn held_after_edit(
+    held: &Configuration,
+    mutate: impl FnOnce(&mut Configuration),
+    params: &ChatRoomParametersV1,
+) -> Result<Option<Configuration>, String> {
+    let mut edited = held.clone();
+    mutate(&mut edited);
+    if edited == *held {
+        return Ok(None);
+    }
+    prepare_config_for_signing(held, edited, params).map(Some)
+}
+
+/// The room the modal shows, which is where every edit made in it goes.
+/// `CURRENT_ROOM` can move while the modal is open (a notification click, a
+/// completed invitation), so it must never decide where a configuration is
+/// signed.
+pub(super) fn modal_room() -> Option<VerifyingKey> {
+    EDIT_ROOM_MODAL.read().room
+}
+
+/// Shown when another device (or riverctl) published a configuration while an
+/// edit was being signed and the edit could not be re-made on top of it.
+///
+/// A complete fix needs compare-and-set in the room contract (accept a new
+/// configuration only if it names the version it replaces). Until then two
+/// owner devices that sign the same version at once are settled by signature
+/// digest, and this only narrows the window: it sees a change that reached
+/// this device before the edit was applied. A change that reaches it after
+/// (a remote close arriving once our edit is applied, at the same version)
+/// can still win the tie, and nothing here tells the owner their edit was
+/// dropped. Not done: noticing, when the next network state carries our
+/// version with different content, needs a hook in the state-merge path.
+pub(super) const CHANGED_ELSEWHERE: &str =
+    "This room's settings were changed elsewhere; please check and retry.";
+
+/// How many times an edit is re-made on top of a configuration that arrived
+/// while it was being signed.
+const RESIGN_ATTEMPTS: u8 = 2;
+
+type Mutation = std::rc::Rc<dyn Fn(&mut Configuration)>;
+
+struct PendingEdit {
     owner_key: VerifyingKey,
-    new_config: Configuration,
     what: &'static str,
-) -> Result<(), String> {
+    mutate: Mutation,
+    done: Box<dyn FnOnce(Option<String>)>,
+}
+
+thread_local! {
+    static EDIT_QUEUE: std::cell::RefCell<std::collections::VecDeque<PendingEdit>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static EDIT_IN_FLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Queue a change to the room's configuration. Edits are signed one at a
+/// time, each against the configuration the room holds once the one before
+/// has been applied. `done` gets the refusal, if any, once the edit has been
+/// signed and applied (or refused). It may run after the dialog that asked
+/// has closed, so it must only write signals through `crate::util::try_set`.
+///
+/// Returns the reason when this edit was refused right away (it was the one
+/// being signed, and could not be signed).
+pub(super) fn submit_config_edit(
+    owner_key: VerifyingKey,
+    what: &'static str,
+    mutate: impl Fn(&mut Configuration) + 'static,
+    done: impl FnOnce(Option<String>) + 'static,
+) -> Option<String> {
+    EDIT_QUEUE.with(|q| {
+        q.borrow_mut().push_back(PendingEdit {
+            owner_key,
+            what,
+            mutate: std::rc::Rc::new(mutate),
+            done: Box::new(done),
+        })
+    });
+    if EDIT_IN_FLIGHT.with(|f| f.get()) {
+        return None;
+    }
+    run_next_edit()
+}
+
+/// Sign the next queued edit, if any. Returns the refusal of the first edit
+/// taken if it could not be signed.
+fn run_next_edit() -> Option<String> {
+    let mut first_refusal = None;
+    let mut first = true;
+    loop {
+        let Some(edit) = EDIT_QUEUE.with(|q| q.borrow_mut().pop_front()) else {
+            EDIT_IN_FLIGHT.with(|f| f.set(false));
+            return first_refusal;
+        };
+        EDIT_IN_FLIGHT.with(|f| f.set(true));
+        let PendingEdit {
+            owner_key,
+            what,
+            mutate,
+            done,
+        } = edit;
+        match prepare_signing_job(owner_key, what, mutate, RESIGN_ATTEMPTS) {
+            Ok(Some(job)) => {
+                sign_and_apply(job, done);
+                return first_refusal;
+            }
+            Ok(None) => done(None),
+            Err(reason) => {
+                if first {
+                    first_refusal = Some(reason.clone());
+                }
+                done(Some(reason));
+            }
+        }
+        first = false;
+    }
+}
+
+struct SigningJob {
+    owner_key: VerifyingKey,
+    what: &'static str,
+    mutate: Mutation,
+    attempts_left: u8,
+    room_key: river_core::chat_delegate::RoomKey,
+    self_sk: ed25519_dalek::SigningKey,
+    room_state: river_core::room_state::ChatRoomStateV1,
+    new_config: Configuration,
+}
+
+fn prepare_signing_job(
+    owner_key: VerifyingKey,
+    what: &'static str,
+    mutate: Mutation,
+    attempts_left: u8,
+) -> Result<Option<SigningJob>, String> {
     let signing_data = ROOMS.with(|rooms| {
         rooms.map.get(&owner_key).and_then(|room_data| {
             room_data
@@ -905,39 +1052,84 @@ pub(super) fn sign_and_apply_configuration(
         // `user_can_edit`, so a key-less owner never gets an enabled field;
         // the modal explains the refusal up front instead (R4).
         warn!("Cannot update {what}: room or local signing key unavailable");
-        return Ok(());
+        return Err(
+            "This device does not hold the key for this room, so it cannot change it.".into(),
+        );
     };
-    let new_config = match prepare_config_for_signing(
+    let Some(new_config) = held_after_edit(
         &room_state.configuration.configuration,
-        new_config,
+        |c| mutate(c),
         &ChatRoomParametersV1 { owner: owner_key },
-    ) {
-        Ok(c) => c,
-        Err(reason) => {
-            error!("Not updating {what}: {reason}");
-            return Err(reason);
-        }
+    )
+    .inspect_err(|reason| error!("Not updating {what}: {reason}"))?
+    else {
+        // Already what the owner asked for (a duplicate edit, or the same
+        // change made elsewhere): nothing to sign.
+        return Ok(None);
     };
+    Ok(Some(SigningJob {
+        owner_key,
+        what,
+        mutate,
+        attempts_left,
+        room_key,
+        self_sk,
+        room_state,
+        new_config,
+    }))
+}
 
+/// What happened when a signed configuration met the room's state.
+enum ApplyOutcome {
+    Applied,
+    /// The room's configuration moved on while this one was being signed.
+    Stale,
+    Failed,
+}
+
+fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
+    let SigningJob {
+        owner_key,
+        what,
+        mutate,
+        attempts_left,
+        room_key,
+        self_sk,
+        room_state,
+        new_config,
+    } = job;
     spawn_local(async move {
+        #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+        crate::test_hooks::config_sign_gate().await;
         let mut config_bytes = Vec::new();
         if let Err(e) = ciborium::ser::into_writer(&new_config, &mut config_bytes) {
             error!("Failed to serialize {what} config for signing: {:?}", e);
+            crate::util::defer(move || {
+                done(Some(format!("Could not save {what}.")));
+                run_next_edit();
+            });
             return;
         }
         let signature =
             crate::signing::sign_config_with_fallback(room_key, config_bytes, &self_sk).await;
+        let signed = AuthorizedConfigurationV1::with_signature(new_config.clone(), signature);
         let delta = ChatRoomStateV1Delta {
-            configuration: Some(AuthorizedConfigurationV1::with_signature(
-                new_config, signature,
-            )),
+            configuration: Some(signed),
             ..Default::default()
         };
         crate::util::defer(move || {
-            let applied = ROOMS.with_mut(|rooms| {
+            let outcome = ROOMS.with_mut(|rooms| {
                 let Some(room_data) = rooms.map.get_mut(&owner_key) else {
-                    return false;
+                    return ApplyOutcome::Failed;
                 };
+                // Moved on while signing: another device or riverctl published a
+                // configuration. Compare the content, not just the version: a
+                // same-version change from elsewhere must not be overwritten.
+                if room_data.room_state.configuration.configuration
+                    != room_state.configuration.configuration
+                {
+                    return ApplyOutcome::Stale;
+                }
                 match ComposableState::apply_delta(
                     &mut room_data.room_state,
                     &room_state,
@@ -948,23 +1140,67 @@ pub(super) fn sign_and_apply_configuration(
                         info!("{what} updated successfully");
                         // #310: re-derive private edits/reactions after the public-only rebuild.
                         room_data.rebuild_private_actions_state();
-                        true
+                        ApplyOutcome::Applied
                     }
                     Err(e) => {
                         error!("Failed to apply {what} delta: {:?}", e);
-                        false
+                        ApplyOutcome::Failed
                     }
                 }
             });
-            if applied {
-                crate::components::app::mark_needs_sync(owner_key);
+            match outcome {
+                ApplyOutcome::Applied => {
+                    crate::components::app::mark_needs_sync(owner_key);
+                    done(None);
+                    run_next_edit();
+                }
+                ApplyOutcome::Stale if attempts_left > 0 => {
+                    // Re-make the edit on what the room holds now.
+                    match prepare_signing_job(owner_key, what, mutate, attempts_left - 1) {
+                        Ok(Some(job)) => sign_and_apply(job, done),
+                        Ok(None) => {
+                            done(None);
+                            run_next_edit();
+                        }
+                        Err(reason) => {
+                            done(Some(reason));
+                            run_next_edit();
+                        }
+                    }
+                }
+                ApplyOutcome::Stale => {
+                    done(Some(CHANGED_ELSEWHERE.to_string()));
+                    run_next_edit();
+                }
+                ApplyOutcome::Failed => {
+                    done(Some(format!("Could not save {what}.")));
+                    run_next_edit();
+                }
             }
         });
     });
-    Ok(())
 }
 
-/// The refusal from [`sign_and_apply_configuration`], under the field that
+/// Show the outcome of an edit under its field. The field may be gone (the
+/// dialog closed while the edit was being signed): then a refusal is shown in a
+/// toast instead, and nothing is written to the dead signal.
+pub(super) fn report_edit_result(config_error: Signal<Option<String>>, refusal: Option<String>) {
+    crate::util::defer(move || report_edit_result_now(config_error, refusal));
+}
+
+/// [`report_edit_result`] from inside `defer`.
+pub(super) fn report_edit_result_now(
+    config_error: Signal<Option<String>>,
+    refusal: Option<String>,
+) {
+    if !crate::util::try_set(config_error, refusal.clone()) {
+        if let Some(reason) = refusal {
+            crate::components::toast::show_toast(reason, None);
+        }
+    }
+}
+
+/// The refusal from [`submit_config_edit`], under the field that
 /// caused it.
 #[component]
 pub(super) fn ConfigError(error: Option<String>) -> Element {
@@ -1266,5 +1502,103 @@ mod config_signing_tests {
         assert!(prepare_config_for_signing(&held, zero, &params)
             .unwrap_err()
             .contains("max_user_bans"));
+    }
+
+    fn owned() -> (Configuration, ChatRoomParametersV1) {
+        let owner = SigningKey::from_bytes(&[3u8; 32]).verifying_key();
+        (
+            Configuration {
+                owner_member_id: owner.into(),
+                ..Configuration::default()
+            },
+            ChatRoomParametersV1 { owner },
+        )
+    }
+
+    /// An edit is a mutation of the held configuration: the next one sees the
+    /// first, so a field edit followed by another keeps both.
+    #[test]
+    fn a_second_edit_is_made_on_top_of_the_first() {
+        let (held, params) = owned();
+        let first = held_after_edit(&held, |c| c.max_message_size = 1234, &params)
+            .unwrap()
+            .unwrap();
+        let second = held_after_edit(&first, |c| c.max_nickname_size = 77, &params)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (second.max_message_size, second.max_nickname_size),
+            (1234, 77)
+        );
+        assert_eq!(second.configuration_version, held.configuration_version + 2);
+    }
+
+    /// A refused edit says why and leaves the held configuration as it was.
+    #[test]
+    fn a_refused_edit_is_an_error_and_the_held_config_is_untouched() {
+        let (held, params) = owned();
+        let before = held.clone();
+        assert!(held_after_edit(&held, |c| c.max_user_bans = 0, &params).is_err());
+        assert_eq!(held, before);
+    }
+
+    /// An edit that changes nothing signs nothing (no new version).
+    #[test]
+    fn an_edit_that_changes_nothing_is_not_signed() {
+        let (held, params) = owned();
+        let same = held.max_message_size;
+        assert_eq!(
+            held_after_edit(&held, |c| c.max_message_size = same, &params),
+            Ok(None)
+        );
+    }
+
+    /// Every write from the room-details dialog goes to the room it shows.
+    /// `CURRENT_ROOM` can move while it is open, and must not decide.
+    #[test]
+    fn the_dialog_writes_to_its_own_room_not_the_current_one() {
+        for (name, src) in [
+            ("edit_room_modal.rs", include_str!("edit_room_modal.rs")),
+            ("room_name_field.rs", include_str!("room_name_field.rs")),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(
+                prod.contains("submit_config_edit("),
+                "{name}: positive control"
+            );
+            for (n, line) in prod.lines().enumerate() {
+                let code = line.split("//").next().unwrap();
+                // The one legitimate read: clearing CURRENT_ROOM when the owner leaves.
+                if code.contains("CURRENT_ROOM")
+                    && !code.contains("owner_key == Some(room_vk)")
+                    && !code.contains("CURRENT_ROOM.write().owner_key = None")
+                    && !code.starts_with("use ")
+                {
+                    panic!("{name}:{}: `{}` reads CURRENT_ROOM", n + 1, line.trim());
+                }
+            }
+        }
+    }
+
+    /// Late results must not write a dead field's signal: every callback goes
+    /// through `report_edit_result` or `try_set`.
+    #[test]
+    fn edit_results_are_written_fallibly() {
+        for (name, src) in [
+            ("edit_room_modal.rs", include_str!("edit_room_modal.rs")),
+            ("room_name_field.rs", include_str!("room_name_field.rs")),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            // Clearing the error from a live handler is fine; a result that arrives
+            // after the dialog may have closed is not.
+            assert!(
+                !prod.contains("config_error.set(refusal"),
+                "{name}: a result written with a panicking set"
+            );
+            assert!(
+                prod.contains("report_edit_result"),
+                "{name}: positive control"
+            );
+        }
     }
 }

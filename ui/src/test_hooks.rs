@@ -50,6 +50,14 @@ thread_local! {
     /// sends are not held.
     static HELD_INVITE_SENDS: std::cell::RefCell<Option<Vec<futures::channel::oneshot::Sender<()>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Configuration signings waiting for `releaseConfigSigning`; `None` while
+    /// they are not held.
+    static HELD_CONFIG_SIGNS: std::cell::RefCell<Option<Vec<futures::channel::oneshot::Sender<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many more configuration signings are to find the room's configuration
+    /// changed by "another device" just before their result is applied
+    /// (`raceConfigSignings`).
+    static RACE_CONFIG_SIGNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Message signing requests waiting for `releaseMessageSign(s)`, in the
     /// order they arrived (a released slot is `None`); `None` while signing
     /// is not held.
@@ -112,6 +120,59 @@ pub async fn invite_send_gate() {
     if let Some(rx) = waiting {
         let _ = rx.await;
     }
+}
+
+/// Waits while `holdConfigSigning` holds room-configuration signing: the
+/// stand-in for a slow chat delegate. Called before each configuration is signed.
+pub async fn config_sign_gate() {
+    let race = RACE_CONFIG_SIGNS.with(|n| {
+        let left = n.get();
+        n.set(left.saturating_sub(1));
+        left > 0
+    });
+    if race {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        crate::util::defer(move || {
+            remote_config_edit();
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    let waiting = HELD_CONFIG_SIGNS.with(|held| {
+        held.borrow_mut().as_mut().map(|senders| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            senders.push(tx);
+            rx
+        })
+    });
+    if let Some(rx) = waiting {
+        let _ = rx.await;
+    }
+}
+
+/// Another device of the owner publishes a new configuration of the room the
+/// details dialog shows (or the current room once it has closed): the next version, with `max_nickname_size` one higher.
+fn remote_config_edit() {
+    // The dialog's room, or (once it has closed) the current room.
+    let Some(owner) = crate::components::app::EDIT_ROOM_MODAL
+        .peek()
+        .room
+        .or(CURRENT_ROOM.peek().owner_key)
+    else {
+        return;
+    };
+    ROOMS.with_mut(|rooms| {
+        let Some(room) = rooms.map.get_mut(&owner) else {
+            return;
+        };
+        let Some(sk) = room.signing_key().cloned() else {
+            return;
+        };
+        let mut config = room.room_state.configuration.configuration.clone();
+        config.configuration_version += 1;
+        config.max_nickname_size += 1;
+        room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+    });
 }
 
 /// Waits while `holdMessageSigning` holds message signing: the stand-in for a
@@ -1145,6 +1206,70 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // A number from the configuration of the room with this shown name
+    // (`max_recent_messages`, `max_nickname_size`, `max_user_bans`), or -1: lets a
+    // spec check which room an edit was signed into, and what a refused one left.
+    set_hook(
+        "roomConfigValue",
+        Closure::<dyn FnMut(String, String) -> js_sys::Promise>::new(
+            move |name: String, field: String| {
+                js_sys::Promise::new(&mut |resolve, _reject| {
+                    let (name, field) = (name.clone(), field.clone());
+                    crate::util::defer(move || {
+                        let found = ROOMS.peek().map.values().find_map(|room| {
+                            let cfg = &room.room_state.configuration.configuration;
+                            let shown = crate::util::ecies::unseal_bytes_with_secrets(
+                                &cfg.display.name,
+                                &room.secrets,
+                            )
+                            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                            .unwrap_or_else(|_| cfg.display.name.to_string_lossy());
+                            (shown == name).then_some(match field.as_str() {
+                                "max_recent_messages" => cfg.max_recent_messages as i32,
+                                "max_nickname_size" => cfg.max_nickname_size as i32,
+                                "max_user_bans" => cfg.max_user_bans as i32,
+                                _ => -1,
+                            })
+                        });
+                        let _ = resolve.call1(
+                            &JsValue::NULL,
+                            &JsValue::from_f64(found.unwrap_or(-1) as f64),
+                        );
+                    });
+                })
+            },
+        )
+        .into_js_value(),
+    );
+
+    // The shown name of the current room, "" without one.
+    set_hook(
+        "currentRoomShownName",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _reject| {
+                crate::util::defer(move || {
+                    let name = CURRENT_ROOM
+                        .peek()
+                        .owner_key
+                        .and_then(|key| {
+                            ROOMS.peek().map.get(&key).map(|room| {
+                                let cfg = &room.room_state.configuration.configuration;
+                                crate::util::ecies::unseal_bytes_with_secrets(
+                                    &cfg.display.name,
+                                    &room.secrets,
+                                )
+                                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                                .unwrap_or_else(|_| cfg.display.name.to_string_lossy())
+                            })
+                        })
+                        .unwrap_or_default();
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&name));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
     // How long a mouse click on the room description waits before it
     // toggles. A spec sets it long, so the wait cannot end while the steps
     // that must happen inside it run, however slow the runner.
@@ -1152,6 +1277,45 @@ pub fn install_test_hooks() {
         "setDescriptionClickWaitMs",
         Closure::<dyn FnMut(u32)>::new(move |ms: u32| {
             crate::components::conversation::set_description_click_wait_ms(u64::from(ms));
+        })
+        .into_js_value(),
+    );
+
+    set_hook(
+        "holdConfigSigning",
+        Closure::<dyn FnMut()>::new(move || {
+            HELD_CONFIG_SIGNS.with(|held| {
+                held.borrow_mut().get_or_insert_with(Vec::new);
+            });
+        })
+        .into_js_value(),
+    );
+
+    // How many configuration signings are waiting at the hold. The edit queue
+    // signs one at a time, so this is never above 1.
+    set_hook(
+        "heldConfigSignings",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            HELD_CONFIG_SIGNS.with(|held| held.borrow().as_ref().map_or(0, |v| v.len() as u32))
+        })
+        .into_js_value(),
+    );
+
+    // The next `n` configuration signings each find the configuration changed
+    // by another device (see `remote_config_edit`) just before their result is applied.
+    set_hook(
+        "raceConfigSignings",
+        Closure::<dyn FnMut(u32)>::new(move |n: u32| RACE_CONFIG_SIGNS.with(|c| c.set(n)))
+            .into_js_value(),
+    );
+
+    set_hook(
+        "releaseConfigSigning",
+        Closure::<dyn FnMut()>::new(move || {
+            let senders = HELD_CONFIG_SIGNS.with(|held| held.borrow_mut().take());
+            for tx in senders.into_iter().flatten() {
+                let _ = tx.send(());
+            }
         })
         .into_js_value(),
     );

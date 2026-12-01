@@ -45,7 +45,7 @@
 //!   other members' (it warns readers), and neither does this.
 //!
 //! - **The room's details.** A new signed `configuration` (`Action::SetRoomDetails`), as the web
-//!   UI's room details dialog builds it (`sign_and_apply_configuration`): the held configuration
+//!   UI's room details dialog builds it (`edit_room_modal::submit_config_edit`): the held configuration
 //!   with the owner's changes, its version one above the held one, normalized and checked the way
 //!   `riverctl` does (`Configuration::normalize_for_signing`, `signing_refusal`), and signed with
 //!   the owner's key. A private room's name and description are sealed under the room's current

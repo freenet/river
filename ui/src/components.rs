@@ -115,7 +115,7 @@ mod volatile_value_binding_audit {
         r#"components/members/member_info_modal/nickname_field.rs <input> "{temp_nickname}""#,
         r#"components/room_list/create_room_modal.rs <input> "{nickname}""#,
         r#"components/room_list/create_room_modal.rs <input> "{room_name}""#,
-        r#"components/room_list/edit_room_modal.rs <input> "{input_value}""#,
+        r#"components/room_list/edit_room_modal.rs <input> "{shown}""#,
         // Display-name prompt at a visitor's first message: `oninput` writes every keystroke.
         r#"components/viewed_room.rs <input> "{nickname}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{max_members_input}""#,

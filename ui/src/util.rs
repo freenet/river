@@ -5,8 +5,25 @@ pub mod display_name;
 pub mod ecies;
 pub mod share_link;
 pub mod signal_guard;
+
 #[cfg(test)]
 pub(crate) mod source_scan;
+
+/// Set a signal that may already be dropped. Results of work that outlives a
+/// dialog (a configuration edit being signed while the dialog closes) must
+/// not write a dead component's signal: `Signal::set` on one panics, and the
+/// release build aborts. A dropped signal is left alone. Returns whether the
+/// value was written.
+pub fn try_set<T: 'static>(mut signal: dioxus::prelude::Signal<T>, value: T) -> bool {
+    use dioxus::prelude::WritableExt;
+    match signal.try_write() {
+        Ok(mut slot) => {
+            *slot = value;
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// When this UI was built (ISO 8601), set by `ui/build.rs`.
 pub const BUILD_TIMESTAMP_ISO: &str = env!("BUILD_TIMESTAMP_ISO", "Build timestamp not set");
