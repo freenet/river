@@ -214,10 +214,54 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     if ready.is_empty() {
         return;
     }
+    // Own messages a newcomer's cap dropped in these applies (#1119), noted for
+    // the composer; recorded below, outside the ROOMS write. Every action counts
+    // toward the cap (a message, an edit, a delete, a reaction), so every one is
+    // watched, not only sends.
+    let mut cap_dropped: Vec<super::newcomer_limit::OwnMessage> = Vec::new();
     let outcomes: Option<Vec<Result<(), String>>> = ROOMS.with_mut(|rooms| {
         let room_data = rooms.map.get_mut(&room)?;
-        Some(ready.iter().map(|e| apply_entry(room_data, e)).collect())
+        Some(
+            ready
+                .iter()
+                .map(|e| {
+                    let before = room_data.is_self_provisional().then(|| {
+                        let live = room_data
+                            .self_member_id()
+                            .map(|me| {
+                                super::newcomer_limit::own_live_messages(
+                                    &room_data.room_state.recent_messages,
+                                    me,
+                                )
+                            })
+                            .unwrap_or_default();
+                        // What this entry itself deletes or edits is not offered as
+                        // it was: the user just changed it.
+                        let (deletes, edits) = entry_deletes_and_edits(e);
+                        super::newcomer_limit::adjust_for_entry(live, &deletes, &edits)
+                    });
+                    let outcome = apply_entry(room_data, e);
+                    if let (Some(before), Ok(()), Some(me)) =
+                        (before, &outcome, room_data.self_member_id())
+                    {
+                        cap_dropped.extend(super::newcomer_limit::tracked_drops(
+                            true,
+                            super::newcomer_limit::allowance(
+                                &room_data.room_state.configuration.configuration,
+                            ),
+                            &before,
+                            &super::newcomer_limit::own_message_ids(
+                                &room_data.room_state.recent_messages,
+                                me,
+                            ),
+                        ));
+                    }
+                    outcome
+                })
+                .collect(),
+        )
     });
+    super::newcomer_limit::record_dropped(room, cap_dropped);
     let Some(outcomes) = outcomes else {
         // Unreachable: checked above, in the same synchronous call.
         warn!("Room left with {} unsent message(s); dropped", ready.len());
@@ -242,6 +286,19 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     if any_applied {
         crate::util::debug_log("[send] delta applied OK, marking NEEDS_SYNC");
         crate::components::app::mark_needs_sync(room);
+    }
+}
+
+/// The messages an entry deletes, and the new text of those it edits.
+fn entry_deletes_and_edits(
+    entry: &PendingEntry,
+) -> (
+    std::collections::HashSet<river_core::room_state::message::MessageId>,
+    std::collections::HashMap<river_core::room_state::message::MessageId, String>,
+) {
+    match &entry.kind {
+        PendingKind::Action { effects, .. } => super::newcomer_limit::deletes_and_edits(effects),
+        PendingKind::Send { .. } => Default::default(),
     }
 }
 

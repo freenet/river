@@ -39,6 +39,12 @@ pub fn river_test_notification() {
         permission
     )));
 
+    if !notification_api_available() {
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(
+            "[River] This browser has no Notifications API",
+        ));
+        return;
+    }
     if permission == NotificationPermission::Granted {
         let options = NotificationOptions::new();
         options.set_body("If you see this, notifications are working!");
@@ -95,14 +101,26 @@ pub fn is_document_visible() -> bool {
     true
 }
 
-/// Get current notification permission status
+/// Get current notification permission status.
+///
+/// A browser without the Notifications API (iOS Safari, in a tab) is reported as
+/// `Denied`: nothing can be shown and nothing can be asked, which is what every
+/// caller does for `Denied`. The check comes first because reading `.permission`
+/// off an undefined `Notification` raises a `ReferenceError` that aborts the WASM
+/// module (see [`notification_api_available`]).
 pub fn get_permission() -> NotificationPermission {
+    if !notification_api_available() {
+        return NotificationPermission::Denied;
+    }
     Notification::permission()
 }
 
 /// Request notification permission from the user
 /// Returns true if permission was granted
 pub async fn request_permission() -> bool {
+    if !notification_api_available() {
+        return false;
+    }
     match Notification::request_permission() {
         Ok(promise) => match JsFuture::from(promise).await {
             Ok(result) => {
@@ -416,6 +434,10 @@ pub fn request_enable_now() {
 /// awaiting of the already-created promise is deferred, which is safe because
 /// the browser has already seen the gesture by then.
 fn request_permission_directly() {
+    if !notification_api_available() {
+        record_notification_status(NotificationStatus::Unsupported);
+        return;
+    }
     match Notification::request_permission() {
         Ok(promise) => {
             crate::util::safe_spawn_local(async move {
@@ -764,6 +786,9 @@ fn create_notification_internal(
     sender_name: &str,
     message_preview: &str,
 ) {
+    if !notification_api_available() {
+        return;
+    }
     let body = notification_body(sender_name, message_preview);
     info!(
         "Creating notification - title: '{}', body: '{}'",
@@ -2817,5 +2842,69 @@ mod active_room_tests {
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
         assert!(body.contains("open_room_key()"));
         assert!(!body.contains("CURRENT_ROOM.read()"));
+    }
+}
+
+#[cfg(test)]
+mod notification_api_guard_tests {
+    use std::path::Path;
+
+    /// Every use of the browser's `Notification` object in the UI sits behind
+    /// `notification_api_available()`: a browser without the API (iOS Safari in
+    /// a tab) raises a `ReferenceError` on touching it, which aborts the WASM
+    /// module. The only file that may touch it is `notifications.rs`, and there
+    /// each call is in a function that checks first.
+    #[test]
+    fn every_notification_api_use_is_behind_the_availability_check() {
+        const CALLS: [&str; 4] = [
+            "Notification::permission(",
+            "Notification::request_permission(",
+            "Notification::new_with_options(",
+            "Notification::new(",
+        ];
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut guarded_calls = 0;
+        for path in crate::util::source_scan::rust_files(&src_dir) {
+            let source = std::fs::read_to_string(&path).expect("readable source file");
+            let is_notifications = path.ends_with("components/app/notifications.rs");
+            let production = if is_notifications {
+                // The file's later test modules quote these names in strings.
+                let head = source
+                    .split_once("\nmod notify_gate_tests")
+                    .map_or(source.as_str(), |(h, _)| h);
+                crate::util::strip_comments(head)
+            } else {
+                crate::util::source_scan::production_only(&source)
+            };
+            for call in CALLS {
+                for (at, _) in production.match_indices(call) {
+                    // `web_sys::Notification::permission(` and `Notification::permission(`.
+                    assert!(
+                        is_notifications,
+                        "{}: `{call}` outside notifications.rs; go through get_permission, \
+                         request_permission or show_notification",
+                        path.display()
+                    );
+                    let fn_start = ["\nfn ", "\npub fn ", "\npub async fn ", "\nasync fn "]
+                        .iter()
+                        .filter_map(|h| production[..at].rfind(h))
+                        .max()
+                        .expect("the call is inside a function");
+                    let before_call = &production[fn_start..at];
+                    assert!(
+                        before_call.contains("notification_api_available()"),
+                        "`{call}` is used in a function that does not check \
+                         `notification_api_available()` first:\n{}",
+                        &production[fn_start..at.min(fn_start + 200)]
+                    );
+                    guarded_calls += 1;
+                }
+            }
+        }
+        // Positive control: the scan found the real call sites.
+        assert!(
+            guarded_calls >= 4,
+            "found {guarded_calls} guarded call sites"
+        );
     }
 }
