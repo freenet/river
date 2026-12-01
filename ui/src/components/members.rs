@@ -1525,6 +1525,58 @@ fn badge_for_target(
     })
 }
 
+/// One row of the members panel's Newcomers group.
+#[derive(Clone, PartialEq)]
+struct NewcomerRow {
+    id: MemberId,
+    name: String,
+    initials: String,
+    hue: Option<u16>,
+    is_self: bool,
+    /// Offer the Ban button: the reader is the owner or an owner deputy and
+    /// the contract would take the ban (`BanContext`).
+    can_ban: bool,
+}
+
+/// The newcomers of the room as panel rows: the reader's own row first, then
+/// the room's order. Names come from the member info the newcomer signed; a
+/// newcomer who has not published one reads as an unknown member.
+fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -> Vec<NewcomerRow> {
+    use crate::components::conversation::{avatar, newcomer_ban};
+    let state = &room_data.room_state;
+    let newcomers = newcomer_ban::newcomers_of(state, owner);
+    if newcomers.is_empty() {
+        return Vec::new();
+    }
+    let me = room_data.self_member_id();
+    let ban =
+        newcomer_ban::BanContext::new(state, owner, room_data.self_verifying_key().as_ref()).ok();
+    let salt = crate::avatar_salt::salt_for_render(&owner.to_bytes());
+    let mut rows: Vec<NewcomerRow> = newcomers
+        .into_iter()
+        .map(|n| {
+            let name = state
+                .member_info
+                .canonical(n.id)
+                .map(|mi| display_nickname(&mi.member_info.preferred_nickname, &room_data.secrets))
+                .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string());
+            NewcomerRow {
+                id: n.id,
+                initials: avatar::initials(&name),
+                hue: salt
+                    .as_ref()
+                    .map(|s| avatar::display_hue(s, &n.vk.to_bytes())),
+                is_self: Some(n.id) == me,
+                can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
+                name,
+            }
+        })
+        .collect();
+    // Stable: your own row first, the rest in the room's order.
+    rows.sort_by_key(|r| !r.is_self);
+    rows
+}
+
 #[component]
 pub fn MemberList() -> Element {
     let mut invite_modal_active = use_signal(|| false);
@@ -1726,6 +1778,19 @@ pub fn MemberList() -> Element {
 
         Some(all_members)
     })();
+    // The room's newcomers (provisional members, #1120): their own group after
+    // the members. A newcomer has no member record, so the rows above never
+    // include them.
+    let newcomers = use_memo(move || {
+        crate::util::signal_guard::anchor();
+        let room_owner = CURRENT_ROOM.read().owner_key?;
+        let Ok(rooms_read) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return None;
+        };
+        let room_data = rooms_read.map.get(&room_owner)?;
+        Some((room_owner, newcomer_rows(room_data, &room_owner)))
+    })();
     // `None` while the room's state is still loading (or a read was
     // contended). "No matching members" must not show then.
     let members_loaded = members.is_some();
@@ -1733,6 +1798,14 @@ pub fn MemberList() -> Element {
     let members_total = members.len();
 
     let needle = member_query.read().trim().to_lowercase();
+    let (newcomer_room, newcomer_list): (Option<VerifyingKey>, Vec<NewcomerRow>) = match newcomers {
+        Some((room, rows)) => (Some(room), rows),
+        None => (None, Vec::new()),
+    };
+    let newcomer_list: Vec<NewcomerRow> = newcomer_list
+        .into_iter()
+        .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(&needle))
+        .collect();
     let members: Vec<_> = members
         .into_iter()
         .filter(|(parts, _)| needle.is_empty() || parts.nickname.to_lowercase().contains(&needle))
@@ -1919,6 +1992,69 @@ pub fn MemberList() -> Element {
                                     {member_marker(tag.glyph)}
                                 }
                             }
+                            }
+                        }
+                    }
+                }
+                // Newcomers: joined without an invitation, limited until a member
+                // sponsors them. Hidden when there are none.
+                if !newcomer_list.is_empty() {
+                    li {
+                        "data-testid": "newcomers-group-heading",
+                        class: "px-3 pt-3 pb-1 text-xs font-semibold uppercase tracking-wide text-text-muted flex items-center gap-2",
+                        span { "Newcomers" }
+                        span { class: "font-medium tabular-nums", "{newcomer_list.len()}" }
+                    }
+                }
+                for row in newcomer_list {
+                    li {
+                        key: "newcomer-{row.id}",
+                        "data-testid": "newcomer-item-{row.id}",
+                        class: "w-full h-10 px-2 gap-2.5 rounded-lg text-[14px] text-text-secondary flex items-center min-w-0",
+                        title: "Member ID: {row.id}",
+                        span {
+                            "aria-hidden": "true",
+                            class: format!(
+                                "msg-avatar member-avatar{}{}",
+                                if row.hue.is_some() { " msg-avatar-hued" } else { "" },
+                                if row.is_self { " msg-avatar-self" } else { "" },
+                            ),
+                            style: crate::components::conversation::avatar::avatar_style(row.hue),
+                            "{row.initials}"
+                        }
+                        span { "data-testid": "newcomer-name", class: "truncate min-w-0", "{row.name}" }
+                        span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
+                            span {
+                                "data-testid": "newcomer-badge",
+                                class: "self-center inline-flex items-center px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
+                                title: "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
+                                "aria-label": "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
+                                "new"
+                            }
+                            if row.is_self {
+                                span { class: "text-[12.5px] text-text-muted", "you" }
+                            }
+                        }
+                        if row.can_ban {
+                            if let Some(room) = newcomer_room {
+                                button {
+                                    "data-testid": "newcomer-ban-button",
+                                    r#type: "button",
+                                    class: "ml-auto flex-shrink-0 px-2 py-1 text-xs font-medium text-danger hover:bg-surface rounded-lg",
+                                    title: "Ban newcomer",
+                                    "aria-label": "Ban newcomer {row.name}",
+                                    onclick: {
+                                        let (id, name) = (row.id, row.name.clone());
+                                        move |_| {
+                                            crate::components::conversation::newcomer_ban::request_ban(
+                                                room,
+                                                id,
+                                                name.clone(),
+                                            )
+                                        }
+                                    },
+                                    "Ban"
+                                }
                             }
                         }
                     }

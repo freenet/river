@@ -124,6 +124,38 @@ impl BanContext {
     }
 }
 
+/// A newcomer the room holds: who they are and the key they signed with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Newcomer {
+    pub(crate) id: MemberId,
+    pub(crate) vk: VerifyingKey,
+}
+
+/// The room's newcomers (provisional members), in the room's order: those with
+/// an entry and no member record, who are not the owner and not banned. The one
+/// list the members panel and the conversation's "new" badge both read, so they
+/// cannot disagree about who is a newcomer.
+pub(crate) fn newcomers_of(state: &ChatRoomStateV1, owner_vk: &VerifyingKey) -> Vec<Newcomer> {
+    let owner = MemberId::from(owner_vk);
+    let members = state.members.members_by_member_id();
+    let banned: std::collections::HashSet<MemberId> = state
+        .provisional
+        .bans
+        .iter()
+        .map(|b| b.ban.target)
+        .collect();
+    state
+        .provisional
+        .entries
+        .iter()
+        .map(|e| Newcomer {
+            id: MemberId::from(&e.provisional.member_vk),
+            vk: e.provisional.member_vk,
+        })
+        .filter(|n| n.id != owner && !members.contains_key(&n.id) && !banned.contains(&n.id))
+        .collect()
+}
+
 /// The reason the menu does not offer the ban on `author`, or `None`.
 pub(crate) fn ban_refusal(
     state: &ChatRoomStateV1,
@@ -412,6 +444,29 @@ mod tests {
             id(author),
         )
         .is_none()
+    }
+
+    /// The room's newcomers: an entry, no member record, not the owner, not
+    /// banned. Everything else is a member or nobody.
+    #[test]
+    fn newcomers_are_the_entries_without_a_member_record_who_are_not_banned() {
+        let owner = key(1).verifying_key();
+        let mut s = state();
+        // 6: another newcomer; 4: a full member who also has an entry (a shadow
+        // the room would drop); 1: an entry under the owner's key.
+        s.provisional.entries.push(entry(&key(6)));
+        s.provisional.entries.push(entry(&key(4)));
+        s.provisional.entries.push(entry(&key(1)));
+        let ids: Vec<MemberId> = newcomers_of(&s, &owner).into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![id(5), id(6)]);
+        // A banned newcomer is not listed.
+        s.provisional
+            .bans
+            .push(build_ban(&owner, &key(1), id(6), SystemTime::UNIX_EPOCH));
+        let ids: Vec<MemberId> = newcomers_of(&s, &owner).into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![id(5)]);
+        // The room with no entries has none.
+        assert!(newcomers_of(&ChatRoomStateV1::default(), &owner).is_empty());
     }
 
     #[test]
