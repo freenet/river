@@ -296,11 +296,14 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await expect(name).toHaveValue("Wanted Name"); // what was typed is kept for a retry
   });
 
-  test("a name this device cannot decrypt is never submitted, even if its secret arrives while an edit waits", async ({ page }) => {
+  const shownName = (page: Page) => callRiverTest(page, "currentRoomShownName");
+
+  test("an unedited name field submits nothing: the placeholder for an unreadable name is not saved, even if its secret arrives while an edit waits", async ({ page }) => {
     const panics = panicsOf(page);
     await start(page);
     await createRoom(page, "Hidden Name");
     await callRiverTest(page, "hideRoomSecret");
+    await expect.poll(async () => await shownName(page)).toMatch(/^\[Encrypted/);
     await openEdit(page);
     const name = page.getByTestId("room-name-input");
     await expect(name).toHaveValue(/^\[Encrypted/);
@@ -308,15 +311,70 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await commit(page, "Max Recent Messages", "130"); // being signed, held
     await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
     const submitted = await callRiverTest(page, "configEditsSubmitted");
-    await name.press("Enter"); // the placeholder is not a name: nothing to submit
+    await name.press("Enter"); // the field was never typed in: nothing to submit
     await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
     await callRiverTest(page, "deliverRoomSecret");
+    await expect.poll(async () => await shownName(page)).toBe("Hidden Name");
     await callRiverTest(page, "releaseConfigSigning");
     await expect.poll(async () => await value(page, "Hidden Name", "max_recent_messages")).toBe(130);
     await settle(page);
+    // The guard at the UI layer (the edit itself also refuses the placeholder):
+    // an untouched field must not even reach the queue.
     expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted);
-    expect(await callRiverTest(page, "currentRoomShownName")).toBe("Hidden Name");
+    expect(await shownName(page)).toBe("Hidden Name");
     expect(panics).toEqual([]);
+  });
+
+  test("an unedited description field submits nothing either", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Hidden Desc");
+    await callRiverTest(page, "hideRoomSecret");
+    await expect.poll(async () => await shownName(page)).toMatch(/^\[Encrypted/);
+    await openEdit(page);
+    const description = page.getByTestId("room-description-input");
+    await expect(description).toHaveValue(/^\[Encrypted/);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "130");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    const submitted = await callRiverTest(page, "configEditsSubmitted");
+    // A change event without typing (what a browser or an extension can send).
+    await description.evaluate((el) => el.dispatchEvent(new Event("change", { bubbles: true })));
+    await settle(page);
+    await callRiverTest(page, "deliverRoomSecret");
+    await expect.poll(async () => await shownName(page)).toBe("Hidden Desc");
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect.poll(async () => await value(page, "Hidden Desc", "max_recent_messages")).toBe(130);
+    await settle(page);
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted);
+    expect(await value(page, "Hidden Desc", "description_len")).toBe("Some description".length);
+  });
+
+  test("typing a name over an unreadable one saves it once the secret has arrived", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Hidden Typed");
+    await callRiverTest(page, "hideRoomSecret");
+    await expect.poll(async () => await shownName(page)).toMatch(/^\[Encrypted/);
+    await openEdit(page);
+    await callRiverTest(page, "deliverRoomSecret");
+    await expect.poll(async () => await shownName(page)).toBe("Hidden Typed");
+    const name = page.getByTestId("room-name-input");
+    await name.fill("New Name");
+    await name.press("Tab");
+    await expect.poll(async () => await shownName(page)).toBe("New Name");
+  });
+
+  test("Enter on a name field nobody typed in does not undo a rename made on another device", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Original Name");
+    await openEdit(page);
+    await callRiverTest(page, "renameRoomElsewhere", "Renamed Elsewhere");
+    await expect.poll(async () => await shownName(page)).toBe("Renamed Elsewhere");
+    const submitted = await callRiverTest(page, "configEditsSubmitted");
+    await page.getByTestId("room-name-input").press("Enter");
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await settle(page);
+    expect(await callRiverTest(page, "configEditsSubmitted")).toBe(submitted);
+    expect(await shownName(page)).toBe("Renamed Elsewhere");
   });
 
   test("edits still waiting for a room the owner leaves are dropped without a message", async ({ page }) => {

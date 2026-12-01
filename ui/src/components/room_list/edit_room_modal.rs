@@ -573,8 +573,7 @@ pub(crate) fn CopyButton(value: String, testid: String, label: String) -> Elemen
 /// set and runs an ECIES unseal, and now that `oninput` re-renders the field on
 /// every keystroke (freenet/river#564) that would be per-character work on the
 /// typing path. It is only ever needed twice: to seed the editing signal when
-/// the field mounts, and (see `stored_is_unreadable`) to know whether the
-/// field is showing text it could not decrypt.
+/// the field mounts.
 ///
 /// Must not call any hook: it runs inside `use_signal`'s initializer, which
 /// evaluates while the scope's hook list is mutably borrowed.
@@ -600,18 +599,16 @@ fn stored_description(config: &Configuration) -> String {
 #[component]
 fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
-    let seed_unreadable = config.clone();
     let mut description = use_signal(move || stored_description(&seed_config));
-    // The field shows text this device could not decrypt. Until the owner types
-    // something, there is nothing to submit: the placeholder is not the
-    // description.
-    let mut showing_placeholder = use_signal(move || {
-        seed_unreadable
-            .display
-            .description
-            .as_ref()
-            .is_some_and(stored_is_unreadable)
-    });
+    // Whether the owner has typed in this field. The field shows what the room
+    // held when it opened, which may be out of date by now (changed on another
+    // device) or a placeholder for text this device cannot read; submitting it
+    // untouched would put that text over the room's real one. An untouched field
+    // is no edit.
+    let mut touched = use_signal(|| false);
+    // What the field showed when it opened; a `change` carrying anything else
+    // is the owner's edit (see `RoomNameField`).
+    let initial = use_hook(|| description.peek().clone());
     let config_error = use_signal(|| None::<String>);
 
     let update_description = move |evt: Event<FormData>| {
@@ -621,7 +618,10 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
 
         let new_desc = evt.value().to_string();
         description.set(new_desc.clone());
-        if *showing_placeholder.peek() {
+        if new_desc != initial {
+            touched.set(true);
+        }
+        if !*touched.peek() {
             return;
         }
 
@@ -681,7 +681,7 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
                 oninput: move |evt: Event<FormData>| {
                     if is_owner {
                         description.set(evt.value().to_string());
-                        showing_placeholder.set(false);
+                        touched.set(true);
                     }
                 },
                 onchange: update_description,
@@ -991,28 +991,27 @@ impl EditCtx {
 /// it is signed.
 type Mutation = std::rc::Rc<dyn Fn(&mut Configuration, &EditCtx) -> Result<(), String>>;
 
-/// Text a field shows in place of a sealed value this device cannot decrypt
-/// (`SealedBytes::to_string_lossy`). Never to be submitted as a name or a
-/// description: if the secret arrived before it was signed, it would be sealed
-/// and published as the room's real text.
+/// Whether `text` is exactly what a field shows in place of a sealed value this
+/// device cannot decrypt (`SealedBytes::to_string_lossy`:
+/// `[Encrypted: <n> bytes, v<m>]`). Never to be saved as a name or a description:
+/// if the secret arrived before it was signed, it would be sealed and published
+/// as the room's real text.
 pub(super) fn looks_like_undecryptable_placeholder(text: &str) -> bool {
-    text.starts_with("[Encrypted: ") && text.ends_with(']')
+    let Some(inner) = text
+        .strip_prefix("[Encrypted: ")
+        .and_then(|t| t.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((len, version)) = inner.split_once(" bytes, v") else {
+        return false;
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    digits(len) && digits(version)
 }
 
-/// Whether the stored name is one this device cannot decrypt (so its field
-/// shows a placeholder). Not a hook; see [`stored_description`].
-pub(super) fn stored_is_unreadable(sealed: &river_core::room_state::privacy::SealedBytes) -> bool {
-    let secrets = ROOMS
-        .try_read()
-        .ok()
-        .and_then(|rooms| {
-            modal_room()
-                .and_then(|key| rooms.map.get(&key))
-                .map(|room_data| room_data.secrets.clone())
-        })
-        .unwrap_or_default();
-    crate::util::ecies::unseal_bytes_with_secrets(sealed, &secrets).is_err()
-}
+/// Said when an edit would save that placeholder text as a value.
+pub(super) const PLACEHOLDER_NOT_SAVED: &str = "That is the placeholder shown for text this device cannot read yet, so it was not saved. Type the text you want.";
 
 /// Set the room name (sealed at signing time).
 pub(super) fn set_name(
@@ -1020,7 +1019,7 @@ pub(super) fn set_name(
 ) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
     move |c, ctx| {
         if looks_like_undecryptable_placeholder(&name) {
-            return Ok(());
+            return Err(PLACEHOLDER_NOT_SAVED.to_string());
         }
         if ctx.shown(&c.display.name) != name {
             c.display.name = ctx.seal(&name)?;
@@ -1035,7 +1034,7 @@ pub(super) fn set_description(
 ) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
     move |c, ctx| {
         if looks_like_undecryptable_placeholder(&text) {
-            return Ok(());
+            return Err(PLACEHOLDER_NOT_SAVED.to_string());
         }
         let current = c
             .display
@@ -1306,15 +1305,9 @@ fn prepare_for(
         self_sk,
         room_state,
         secret_version: ctx.secret.map(|(_, v)| v),
-        seals: new_config.display != room_state_display(&room.room_state),
+        seals: new_config.display != room.room_state.configuration.configuration.display,
         new_config,
     }))
-}
-
-fn room_state_display(
-    state: &river_core::room_state::ChatRoomStateV1,
-) -> river_core::room_state::privacy::RoomDisplayMetadata {
-    state.configuration.configuration.display.clone()
 }
 
 /// What happened when a signed configuration met the room's state.
@@ -2090,6 +2083,20 @@ mod config_signing_tests {
         }
     }
 
+    /// Leaving a room drops its queued edits before the room is removed.
+    #[test]
+    fn leaving_a_room_drops_its_queued_edits_first() {
+        let prod = include_str!("edit_room_modal.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let squashed: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            squashed.contains("drop_queued_edits(&room_vk);ROOMS.write().leave_room(room_vk);"),
+            "the leave handler must drop the room's queued edits before leave_room"
+        );
+    }
+
     /// Late results must not write a dead field's signal: every callback goes
     /// through `report_edit_result` or `try_set`.
     #[test]
@@ -2307,18 +2314,46 @@ mod config_signing_tests {
         assert!(changed_fields(&x, &x, &c).is_empty());
     }
 
-    /// The text a field shows for a value it cannot decrypt is never submitted:
-    /// a placeholder is not a name, whatever the secret does meanwhile.
+    /// The text a field shows for a value this device cannot decrypt is never
+    /// saved as the name or description, and the owner is told. The placeholder
+    /// here is made from a real unreadable value, not typed by hand.
     #[test]
     fn a_placeholder_is_never_set_as_the_name_or_description() {
         let (mut held, _) = owned();
         let c = ctx(false, 0);
         let before = held.clone();
-        let placeholder = "[Encrypted: 11 bytes, v0]".to_string();
+        let unreadable = river_core::ecies::seal_bytes(b"Hello world", &[3u8; 32], 0);
+        let placeholder = c.shown(&unreadable);
         assert!(looks_like_undecryptable_placeholder(&placeholder));
-        assert!(!looks_like_undecryptable_placeholder("A real name"));
-        set_name(placeholder.clone())(&mut held, &c).unwrap();
-        set_description(placeholder)(&mut held, &c).unwrap();
+        assert_eq!(
+            set_name(placeholder.clone())(&mut held, &c),
+            Err(PLACEHOLDER_NOT_SAVED.to_string())
+        );
+        assert_eq!(
+            set_description(placeholder)(&mut held, &c),
+            Err(PLACEHOLDER_NOT_SAVED.to_string())
+        );
         assert_eq!(held, before);
+    }
+
+    /// Only the exact placeholder format is refused: a name that merely looks
+    /// similar is a name.
+    #[test]
+    fn look_alike_names_are_saved() {
+        for name in [
+            "[Encrypted: the album]",
+            "[Encrypted: 5 bytes]",
+            "[Encrypted: 5 bytes, vx]",
+            "[Encrypted: 5 bytes, v1] and more",
+            "Encrypted: 5 bytes, v1",
+        ] {
+            assert!(!looks_like_undecryptable_placeholder(name), "{name}");
+        }
+        let (mut held, _) = owned();
+        set_name("[Encrypted: the album]".to_string())(&mut held, &ctx(false, 0)).unwrap();
+        assert_eq!(
+            held.display.name.to_string_lossy(),
+            "[Encrypted: the album]"
+        );
     }
 }

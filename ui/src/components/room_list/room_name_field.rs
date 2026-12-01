@@ -1,5 +1,5 @@
 use super::edit_room_modal::{
-    modal_room, report_edit_result, set_name, stored_is_unreadable, submit_config_edit, ConfigError,
+    modal_room, report_edit_result, set_name, submit_config_edit, ConfigError,
 };
 use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
 use crate::util::ecies::unseal_text_or_placeholder;
@@ -50,13 +50,17 @@ fn stored_room_name(config: &Configuration) -> String {
 #[component]
 pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     let seed_config = config.clone();
-    let seed_unreadable = config.clone();
     let mut room_name = use_signal(move || stored_room_name(&seed_config));
-    // The field shows a placeholder for a name this device could not decrypt;
-    // until the owner types, there is nothing to submit (a placeholder must
-    // never become the room's name if the secret arrives before it is signed).
-    let mut showing_placeholder =
-        use_signal(move || stored_is_unreadable(&seed_unreadable.display.name));
+    // Whether the owner has typed in this field. The field shows the name the
+    // room had when the dialog opened, which may be out of date by now (renamed
+    // on another device) or a placeholder for a name this device cannot read;
+    // saving it untouched, as Enter does, would put that text over the room's
+    // real name. An untouched field is no edit.
+    let mut touched = use_signal(|| false);
+    // What the field showed when it opened. A `change` event carrying anything
+    // else is the owner's edit (a native `change` only fires after the value
+    // changed), so it counts as typing even where no `input` event came first.
+    let initial = use_hook(|| room_name.peek().clone());
     let config_error = use_signal(|| None::<String>);
 
     // Save the room name. Takes the value as a `String` (rather than a raw
@@ -71,7 +75,7 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
     // edit that waits behind others is refused, if at all, after the dialog
     // may have closed: `report_edit_result` then shows the reason in a toast.
     let mut save_room_name = move |new_name: String| -> bool {
-        if !is_owner || *showing_placeholder.peek() {
+        if !is_owner || !*touched.peek() {
             return false;
         }
 
@@ -112,12 +116,17 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                 // before the modal (and this input) unmount.
                 oninput: move |evt: dioxus_core::Event<FormData>| {
                     room_name.set(evt.value().to_string());
-                    showing_placeholder.set(false);
+                    touched.set(true);
                 },
                 onchange: {
                     let mut save_room_name = save_room_name.clone();
+                    let initial = initial.clone();
                     move |evt: dioxus_core::Event<FormData>| {
-                        save_room_name(evt.value().to_string());
+                        let value = evt.value().to_string();
+                        if value != initial {
+                            touched.set(true);
+                        }
+                        save_room_name(value);
                     }
                 },
                 onkeydown: move |evt: dioxus_core::Event<KeyboardData>| {

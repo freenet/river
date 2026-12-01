@@ -1076,10 +1076,39 @@ pub fn install_test_hooks() {
                     config.privacy_mode = PrivacyMode::Private;
                     config.display.name =
                         river_core::ecies::seal_bytes(name.as_bytes(), &secret, 0);
+                    config.display.description = Some(river_core::ecies::seal_bytes(
+                        b"Some description",
+                        &secret,
+                        0,
+                    ));
                     room.room_state.configuration =
                         AuthorizedConfigurationV1::new(config, &owner_sk);
                     room.secrets.clear();
                     room.current_secret_version = None;
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // Another device of the owner renames the current (public) room.
+    set_hook(
+        "renameRoomElsewhere",
+        Closure::<dyn FnMut(String)>::new(move |name: String| {
+            crate::util::defer(move || {
+                with_current_room_mut(|room, room_key| {
+                    let Some(owner_sk) = room
+                        .signing_key()
+                        .filter(|sk| sk.verifying_key() == *room_key)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    config.configuration_version += 1;
+                    config.display.name = SealedBytes::public(name.into_bytes());
+                    room.room_state.configuration =
+                        AuthorizedConfigurationV1::new(config, &owner_sk);
                 });
             });
         })

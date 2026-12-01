@@ -183,15 +183,32 @@ mod tests {
         // Those are the only assignments of a sealed display field in production
         // code: a second one would be an unsealed (or differently sealed) path.
         let prod = edit.split("#[cfg(test)]").next().unwrap();
+        // Assignments only, not `==` comparisons.
+        let assignments = |field: &str| {
+            let pat = format!("{field}=");
+            prod.match_indices(&pat)
+                .filter(|(i, _)| !prod[i + pat.len()..].starts_with('='))
+                .count()
+        };
         assert_eq!(
-            prod.matches("display.name=").count(),
+            assignments("display.name"),
             1,
             "exactly one assignment of display.name (in set_name)"
         );
         assert_eq!(
-            prod.matches("display.description=").count(),
+            assignments("display.description"),
             1,
             "exactly one assignment of display.description (in set_description)"
+        );
+        // And no whole-struct replacement that could carry an unsealed field.
+        assert_eq!(
+            assignments(".display"),
+            0,
+            "no whole `display =` assignment"
+        );
+        assert!(
+            !prod.contains("RoomDisplayMetadata{"),
+            "no RoomDisplayMetadata built in production code"
         );
 
         for (name, src) in [
