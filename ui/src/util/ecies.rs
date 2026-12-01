@@ -149,9 +149,21 @@ mod tests {
         let edit_room_src =
             strip_comments(include_str!("../components/room_list/edit_room_modal.rs"));
 
+        // The room name is sealed by `edit_room_modal::set_name` at signing time
+        // (so it uses the room's secret as it is then); the name field must go
+        // through it and never build a `SealedBytes` itself.
+        assert!(
+            room_name_src.contains("set_name("),
+            "room_name_field.rs: the room name must be set through `set_name`, \
+             which seals it with `seal_for_room` (freenet/river#299)"
+        );
+        assert!(
+            !room_name_src.contains("SealedBytes::public("),
+            "room_name_field.rs: must NOT call `SealedBytes::public(...)` directly"
+        );
+
         for (name, src) in [
             ("nickname_field.rs", &nickname_src),
-            ("room_name_field.rs", &room_name_src),
             ("edit_room_modal.rs", &edit_room_src),
         ] {
             assert!(

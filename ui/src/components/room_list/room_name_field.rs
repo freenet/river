@@ -1,6 +1,9 @@
-use super::edit_room_modal::{modal_room, report_edit_result, submit_config_edit, ConfigError};
+use super::edit_room_modal::{
+    modal_room, report_edit_result_now, set_name, submit_config_edit, ConfigError,
+    SECRET_UNAVAILABLE,
+};
 use crate::components::app::{EDIT_ROOM_MODAL, ROOMS};
-use crate::util::ecies::{seal_for_room, unseal_text_or_placeholder};
+use crate::util::ecies::unseal_text_or_placeholder;
 use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use river_core::room_state::configuration::Configuration;
@@ -78,44 +81,21 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                 return false;
             };
 
-            let seal_data = ROOMS.with(|rooms| {
-                rooms.map.get(&owner_key).map(|room_data| {
-                    (
-                        room_data.is_private(),
-                        room_data.get_secret().map(|(s, v)| (*s, v)),
-                    )
-                })
-            });
-            let Some((is_private, room_secret_opt)) = seal_data else {
-                warn!("Cannot update the room name: room unavailable");
-                return false;
-            };
-
-            // Privacy guard for freenet/river#299: a private room with no
-            // locally-available secret MUST NOT publish a plaintext room name
-            // into the configuration. `seal_for_room` returns `None` in that
-            // case so we defer — the owner can retry once the secret has
-            // arrived. Revert the input so the UI doesn't silently lie about
-            // what was saved.
-            let room_secret_ref = room_secret_opt.as_ref().map(|(s, v)| (s, *v));
-            let Some(sealed_name) =
-                seal_for_room(is_private, room_secret_ref, new_name.clone().into_bytes())
-            else {
-                warn!(
-                    "Private room secret not yet available locally — \
-                     room name edit deferred to avoid leaking a plaintext \
-                     configuration delta (freenet/river#299)."
-                );
-                room_name.set(stored_room_name(&config));
-                return false;
-            };
-
-            submit_config_edit(
-                owner_key,
-                "Room name",
-                move |c| c.display.name = sealed_name.clone(),
-                move |refusal| report_edit_result(config_error, refusal),
-            )
+            // Sealed when signed, with the room's secret as it is then (privacy
+            // guard for freenet/river#299). A refusal for a missing secret
+            // reverts the input and, when it is known at once, keeps the dialog
+            // open on Enter.
+            let seed = config.clone();
+            submit_config_edit(owner_key, "Room name", set_name(new_name), move |refusal| {
+                let revert = refusal.as_deref() == Some(SECRET_UNAVAILABLE);
+                let seed = seed.clone();
+                crate::util::defer(move || {
+                    if revert {
+                        crate::util::try_set(room_name, stored_room_name(&seed));
+                    }
+                    report_edit_result_now(config_error, refusal);
+                });
+            })
             .is_some()
         } else {
             error!("Room name is empty");

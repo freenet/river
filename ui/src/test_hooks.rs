@@ -58,6 +58,9 @@ thread_local! {
     /// changed by "another device" just before their result is applied
     /// (`raceConfigSignings`).
     static RACE_CONFIG_SIGNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the raced change also moves the configuration's version on
+    /// (otherwise it changes the content at the SAME version).
+    static RACE_BUMPS_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Message signing requests waiting for `releaseMessageSign(s)`, in the
     /// order they arrived (a released slot is `None`); `None` while signing
     /// is not held.
@@ -169,7 +172,9 @@ fn remote_config_edit() {
             return;
         };
         let mut config = room.room_state.configuration.configuration.clone();
-        config.configuration_version += 1;
+        if RACE_BUMPS_VERSION.with(|b| b.get()) {
+            config.configuration_version += 1;
+        }
         config.max_nickname_size += 1;
         room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
     });
@@ -1207,7 +1212,8 @@ pub fn install_test_hooks() {
     );
 
     // A number from the configuration of the room with this shown name
-    // (`max_recent_messages`, `max_nickname_size`, `max_user_bans`), or -1: lets a
+    // (`max_recent_messages`, `max_nickname_size`, `max_user_bans`, `max_members`,
+    // `configuration_version`, `description_len`), or -1: lets a
     // spec check which room an edit was signed into, and what a refused one left.
     set_hook(
         "roomConfigValue",
@@ -1228,6 +1234,17 @@ pub fn install_test_hooks() {
                                 "max_recent_messages" => cfg.max_recent_messages as i32,
                                 "max_nickname_size" => cfg.max_nickname_size as i32,
                                 "max_user_bans" => cfg.max_user_bans as i32,
+                                "max_members" => cfg.max_members as i32,
+                                "configuration_version" => cfg.configuration_version as i32,
+                                "description_len" => {
+                                    cfg.display.description.as_ref().map_or(0, |d| {
+                                        crate::util::ecies::unseal_text_or_placeholder(
+                                            d,
+                                            &room.secrets,
+                                        )
+                                        .len() as i32
+                                    })
+                                }
                                 _ => -1,
                             })
                         });
@@ -1301,12 +1318,17 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
-    // The next `n` configuration signings each find the configuration changed
-    // by another device (see `remote_config_edit`) just before their result is applied.
+    // The next `n` configuration signings each have the configuration changed
+    // by another device (see `remote_config_edit`) after the edit was prepared
+    // and before it is signed; `bump_version` says whether that change moves the
+    // version on, or changes the content at the same version.
     set_hook(
         "raceConfigSignings",
-        Closure::<dyn FnMut(u32)>::new(move |n: u32| RACE_CONFIG_SIGNS.with(|c| c.set(n)))
-            .into_js_value(),
+        Closure::<dyn FnMut(u32, bool)>::new(move |n: u32, bump_version: bool| {
+            RACE_CONFIG_SIGNS.with(|c| c.set(n));
+            RACE_BUMPS_VERSION.with(|b| b.set(bump_version));
+        })
+        .into_js_value(),
     );
 
     set_hook(

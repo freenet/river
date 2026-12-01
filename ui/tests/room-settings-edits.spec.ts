@@ -83,7 +83,7 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await createRoom(page, "Raced");
     await openEdit(page);
     const nick = await value(page, "Raced", "max_nickname_size");
-    await callRiverTest(page, "raceConfigSignings", 1);
+    await callRiverTest(page, "raceConfigSignings", 1, true);
     await commit(page, "Max Recent Messages", "160");
     await expect.poll(async () => await value(page, "Raced", "max_recent_messages")).toBe(160);
     // The other device's change survived: the edit was made again on top of it.
@@ -96,7 +96,7 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await createRoom(page, "Always Raced");
     await openEdit(page);
     const nick = await value(page, "Always Raced", "max_nickname_size");
-    await callRiverTest(page, "raceConfigSignings", 3); // the first signing and both retries
+    await callRiverTest(page, "raceConfigSignings", 3, true); // the first signing and both retries
     await commit(page, "Max Recent Messages", "170");
     const error = page.getByTestId("edit-room-modal").getByTestId("config-error");
     await expect(error).toContainText("changed elsewhere");
@@ -126,11 +126,154 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await createRoom(page, "Toast Room");
     await openEdit(page);
     await callRiverTest(page, "holdConfigSigning");
-    await callRiverTest(page, "raceConfigSignings", 3);
+    await callRiverTest(page, "raceConfigSignings", 3, true);
     await commit(page, "Max Recent Messages", "180");
     await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
     await page.mouse.click(5, 5);
     await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect(page.getByTestId("toast-message")).toContainText("changed elsewhere");
+    expect(panics).toEqual([]);
+  });
+
+  test("typing in a field while its earlier edit is saved is not wiped by the save", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Typing Survives");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max User Bans", "50");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    await field(page, "Max User Bans").fill("7"); // typing, not yet committed
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect.poll(async () => await value(page, "Typing Survives", "max_user_bans")).toBe(50);
+    await expect(field(page, "Max User Bans")).toHaveValue("7");
+  });
+
+  test("changing a value back while an earlier change is being saved is not dropped", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Back Again");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "50");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    await commit(page, "Max Recent Messages", "100"); // what the dialog showed all along
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect.poll(async () => await value(page, "Back Again", "configuration_version")).toBeGreaterThanOrEqual(2);
+    await expect.poll(async () => await value(page, "Back Again", "max_recent_messages")).toBe(100);
+    await expect(field(page, "Max Recent Messages")).toHaveValue("100");
+  });
+
+  test("an edit that changes nothing signs no new version", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "No Change");
+    await openEdit(page);
+    const version = await value(page, "No Change", "configuration_version");
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "100"); // already 100
+    await settle(page);
+    expect(await callRiverTest(page, "heldConfigSignings")).toBe(0); // nothing to sign
+    expect(await value(page, "No Change", "configuration_version")).toBe(version);
+    await callRiverTest(page, "releaseConfigSigning");
+  });
+
+  test("a content change at the same version is not overwritten", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Same Version");
+    await openEdit(page);
+    const nick = await value(page, "Same Version", "max_nickname_size");
+    const version = await value(page, "Same Version", "configuration_version");
+    await callRiverTest(page, "raceConfigSignings", 1, false);
+    await commit(page, "Max Recent Messages", "160");
+    await expect.poll(async () => await value(page, "Same Version", "max_recent_messages")).toBe(160);
+    expect(await value(page, "Same Version", "max_nickname_size")).toBe(nick + 1);
+    expect(await value(page, "Same Version", "configuration_version")).toBe(version + 1);
+  });
+
+  test("a setting changed elsewhere is not overwritten by the same setting here", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Same Setting");
+    await openEdit(page);
+    const nick = await value(page, "Same Setting", "max_nickname_size");
+    await callRiverTest(page, "raceConfigSignings", 1, true);
+    await commit(page, "Max Nickname Size", "77");
+    await expect(page.getByTestId("edit-room-modal").getByTestId("config-error")).toContainText("changed elsewhere");
+    expect(await value(page, "Same Setting", "max_nickname_size")).toBe(nick + 1);
+  });
+
+  test("an edit queued behind a refused one still applies", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Behind Refused");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await commit(page, "Max Recent Messages", "130");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    await commit(page, "Max Nickname Size", "1001"); // queued; refused when its turn comes
+    await commit(page, "Max Message Size", "5000"); // queued behind that
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect.poll(async () => await value(page, "Behind Refused", "max_recent_messages")).toBe(130);
+    await expect(
+      page.getByTestId("edit-room-modal").locator("div.mb-4", { hasText: "Max Nickname Size" }).getByTestId("config-error"),
+    ).toBeVisible();
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(0);
+    await expect(field(page, "Max Message Size")).toHaveValue("5000");
+  });
+
+  test("an edit queued behind one that ran out of retries still applies", async ({ page }) => {
+    await start(page);
+    await createRoom(page, "Behind Exhausted");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await callRiverTest(page, "raceConfigSignings", 3, true);
+    await commit(page, "Max Recent Messages", "170");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+    await commit(page, "Max Message Size", "6000"); // queued behind it
+    await callRiverTest(page, "releaseConfigSigning");
+    await expect(
+      page.getByTestId("edit-room-modal").locator("div.mb-4", { hasText: "Max Recent Messages" }).getByTestId("config-error"),
+    ).toContainText("changed elsewhere");
+    expect(await value(page, "Behind Exhausted", "max_recent_messages")).toBe(100);
+    await expect(field(page, "Max Message Size")).toHaveValue("6000");
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(0);
+  });
+
+  for (const [title, edit, name, expected] of [
+    ["description", async (page: Page) => {
+      await page.getByTestId("room-description-input").fill("hello");
+      await page.getByTestId("room-description-input").press("Tab");
+    }, "description_len", 5],
+    ["member limit", async (page: Page) => {
+      await page.getByTestId("max-members-input").fill("55");
+      await page.getByTestId("max-members-input").press("Tab");
+    }, "max_members", 55],
+  ] as const) {
+    test(`closing the dialog while the ${title} is being signed neither crashes nor loses it`, async ({ page }) => {
+      const panics = panicsOf(page);
+      await start(page);
+      await createRoom(page, `Closed ${title}`);
+      await openEdit(page);
+      await callRiverTest(page, "holdConfigSigning");
+      await edit(page);
+      await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+      await page.mouse.click(5, 5);
+      await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+      await callRiverTest(page, "releaseConfigSigning");
+      await expect.poll(async () => await value(page, `Closed ${title}`, name)).toBe(expected);
+      expect(panics).toEqual([]);
+    });
+  }
+
+  test("a rename that keeps losing the race tells the owner after the dialog closed", async ({ page }) => {
+    const panics = panicsOf(page);
+    await start(page);
+    await createRoom(page, "Rename Toast");
+    await openEdit(page);
+    await callRiverTest(page, "holdConfigSigning");
+    await callRiverTest(page, "raceConfigSignings", 3, true);
+    const name = page.getByTestId("room-name-input");
+    await name.fill("Renamed Late");
+    await name.press("Enter");
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
     await callRiverTest(page, "releaseConfigSigning");
     await expect(page.getByTestId("toast-message")).toContainText("changed elsewhere");
     expect(panics).toEqual([]);
@@ -146,7 +289,7 @@ test.describe("Room settings edits", { tag: "@chromium-only" }, () => {
     await name.fill("After Rename");
     await name.press("Enter");
     await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
-    expect(await callRiverTest(page, "heldConfigSignings")).toBe(1); // still being signed
+    await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1); // still being signed
     await callRiverTest(page, "releaseConfigSigning");
     await expect(page.getByRole("heading", { name: "After Rename" })).toBeVisible();
     expect(panics).toEqual([]);

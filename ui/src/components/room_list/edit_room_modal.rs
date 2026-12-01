@@ -439,6 +439,7 @@ pub fn EditRoomModal() -> Element {
                                                     // owner VK to `removed_rooms`. The tombstone
                                                     // is what makes leave survive across reloads /
                                                     // legacy-delegate merges (freenet/river#247).
+                                                    drop_queued_edits(&room_vk);
                                                     ROOMS.write().leave_room(room_vk);
                                                     // Unsent messages go with the room.
                                                     crate::components::conversation::clear_outbox_for_room_now(room_vk);
@@ -613,50 +614,27 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
             return;
         };
 
-        let seal_data = ROOMS.with(|rooms| {
-            rooms.map.get(&owner_key).map(|room_data| {
-                (
-                    room_data.is_private(),
-                    room_data.get_secret().map(|(s, v)| (*s, v)),
-                )
-            })
-        });
-        let Some((is_private, room_secret_opt)) = seal_data else {
-            warn!("Cannot update the room description: room unavailable");
-            return;
-        };
-
-        // Privacy guard for freenet/river#299: a private room with no
-        // locally-available secret MUST NOT publish a plaintext description
-        // into the configuration. `seal_for_room` returns `None` in that
-        // case so we defer — the owner can retry once the secret has
-        // arrived. Revert the input so the UI doesn't silently lie about
-        // what was saved. An empty description is published as `None`
-        // (clears the field) and is intentionally exempt from the guard:
-        // there's nothing to leak.
-        let sealed_desc = if new_desc.is_empty() {
-            None
-        } else {
-            let room_secret_ref = room_secret_opt.as_ref().map(|(s, v)| (s, *v));
-            let Some(sealed) = seal_for_room(is_private, room_secret_ref, new_desc.into_bytes())
-            else {
-                warn!(
-                    "Private room secret not yet available locally — \
-                     room description edit deferred to avoid leaking a \
-                     plaintext configuration delta (freenet/river#299)."
-                );
-                description.set(stored_description(&config));
-                return;
-            };
-            Some(sealed)
-        };
-
-        submit_config_edit(
+        // Sealed when signed, with the room's secret as it is THEN (privacy guard
+        // for freenet/river#299: a private room never publishes plaintext). A
+        // refusal for a missing secret reverts the input, so it does not claim
+        // what was not saved.
+        let seed = config.clone();
+        let refused = submit_config_edit(
             owner_key,
             "Room description",
-            move |c| c.display.description = sealed_desc.clone(),
-            move |refusal| report_edit_result(config_error, refusal),
+            set_description(new_desc),
+            move |refusal| {
+                let revert = refusal.as_deref() == Some(SECRET_UNAVAILABLE);
+                let seed = seed.clone();
+                crate::util::defer(move || {
+                    if revert {
+                        crate::util::try_set(description, stored_description(&seed));
+                    }
+                    report_edit_result_now(config_error, refusal);
+                });
+            },
         );
+        let _ = refused;
     };
 
     rsx! {
@@ -720,17 +698,6 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    fn get(self, cfg: &Configuration) -> usize {
-        match self {
-            Self::MaxRecentMessages => cfg.max_recent_messages,
-            Self::MaxMessageSize => cfg.max_message_size,
-            Self::MaxUserBans => cfg.max_user_bans,
-            Self::MaxNicknameSize => cfg.max_nickname_size,
-            Self::MaxRoomName => cfg.max_room_name,
-            Self::MaxRoomDescription => cfg.max_room_description,
-        }
-    }
-
     fn set(self, cfg: &mut Configuration, val: usize) {
         match self {
             Self::MaxRecentMessages => cfg.max_recent_messages = val,
@@ -763,8 +730,10 @@ fn NumericConfigField(
         let Ok(new_val) = new_val_str.parse::<usize>() else {
             return;
         };
-        if new_val == 0 || new_val == field.get(&config) {
-            typed.set(None);
+        // Not compared with the value on screen: that leaves out edits still
+        // waiting or being signed, so a change back to the shown value would be
+        // dropped. A real no-op is skipped when the edit is signed.
+        if new_val == 0 {
             return;
         }
 
@@ -776,13 +745,24 @@ fn NumericConfigField(
         submit_config_edit(
             owner_key,
             label,
-            move |c| field.set(c, new_val),
+            move |c, _| {
+                field.set(c, new_val);
+                Ok(())
+            },
             move |refusal| {
+                let submitted = new_val_str.clone();
                 crate::util::defer(move || {
-                    // Saved: show the stored value again. Refused: keep what was typed.
-                    // The field may be gone by now (the dialog closed).
+                    // Saved: show the stored value again, unless the owner has typed
+                    // something else since. Refused: keep what was typed. The field
+                    // may be gone by now (the dialog closed).
                     if refusal.is_none() {
-                        crate::util::try_set(typed, None);
+                        let unchanged = typed
+                            .try_peek()
+                            .map(|t| t.as_deref() == Some(submitted.as_str()))
+                            .unwrap_or(false);
+                        if unchanged {
+                            crate::util::try_set(typed, None);
+                        }
                     }
                     report_edit_result_now(config_error, refusal);
                 })
@@ -835,7 +815,8 @@ fn MaxMembersField(
         let Ok(new_max) = new_val_str.parse::<usize>() else {
             return;
         };
-        if new_max == 0 || new_max == config.max_members {
+        // Not compared with the shown value (see NumericConfigField).
+        if new_max == 0 {
             return;
         }
 
@@ -847,7 +828,10 @@ fn MaxMembersField(
         submit_config_edit(
             owner_key,
             "Max members",
-            move |c| c.max_members = new_max,
+            move |c, _| {
+                c.max_members = new_max;
+                Ok(())
+            },
             move |refusal| report_edit_result(config_error, refusal),
         );
     };
@@ -869,7 +853,7 @@ fn MaxMembersField(
                     min: "1",
                     class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text focus:outline-none focus:border-text-muted",
                     value: "{max_members_input}",
-                        // Track the live value so a re-render cannot reset the
+                    // Track the live value so a re-render cannot reset the
                     // field mid-typing (freenet/river#564). This one re-renders
                     // on its `member_count` prop too, so a member joining while
                     // the owner was editing the cap was enough to wipe it.
@@ -907,11 +891,11 @@ pub(super) fn prepare_config_for_signing(
 /// row cannot undo each other.
 pub(crate) fn held_after_edit(
     held: &Configuration,
-    mutate: impl FnOnce(&mut Configuration),
+    mutate: impl FnOnce(&mut Configuration) -> Result<(), String>,
     params: &ChatRoomParametersV1,
 ) -> Result<Option<Configuration>, String> {
     let mut edited = held.clone();
-    mutate(&mut edited);
+    mutate(&mut edited)?;
     if edited == *held {
         return Ok(None);
     }
@@ -938,6 +922,12 @@ pub(super) fn modal_room() -> Option<VerifyingKey> {
 /// can still win the tie, and nothing here tells the owner their edit was
 /// dropped. Not done: noticing, when the next network state carries our
 /// version with different content, needs a hook in the state-merge path.
+/// Contract-level compare-and-set: freenet/river#1133.
+///
+/// When the re-sign finds that the SAME setting the edit changes was also
+/// changed elsewhere, the edit is not re-made over it: this is reported at
+/// once (see [`conflicts`]). A change to a different setting is kept, and the
+/// edit is made again on top of it.
 pub(super) const CHANGED_ELSEWHERE: &str =
     "This room's settings were changed elsewhere; please check and retry.";
 
@@ -945,7 +935,136 @@ pub(super) const CHANGED_ELSEWHERE: &str =
 /// while it was being signed.
 const RESIGN_ATTEMPTS: u8 = 2;
 
-type Mutation = std::rc::Rc<dyn Fn(&mut Configuration)>;
+/// Shown when a private room's name or description cannot be sealed because
+/// this device does not hold the room's current secret (freenet/river#299).
+pub(super) const SECRET_UNAVAILABLE: &str = "This room's secret has not reached this device yet, so the change was not made. Try again in a moment.";
+
+/// What an edit sees of the room at the moment it is signed: whether the
+/// room is private and which secrets this device holds. Name and description
+/// are sealed with the secret current THEN, not the one current when the owner
+/// typed, because a secret can rotate while an edit waits.
+pub(super) struct EditCtx {
+    is_private: bool,
+    secret: Option<([u8; 32], u32)>,
+    secrets: std::collections::HashMap<u32, [u8; 32]>,
+}
+
+impl EditCtx {
+    fn of(room: &crate::room_data::RoomData) -> Self {
+        Self {
+            is_private: room.is_private(),
+            secret: room.get_secret().map(|(s, v)| (*s, v)),
+            secrets: room.secrets.clone(),
+        }
+    }
+
+    /// Seal `plain` for the room, or refuse when a private room's secret is
+    /// not held here (a private room must never publish plaintext).
+    fn seal(&self, plain: &str) -> Result<river_core::room_state::privacy::SealedBytes, String> {
+        let secret = self.secret.as_ref().map(|(s, v)| (s, *v));
+        seal_for_room(self.is_private, secret, plain.as_bytes().to_vec())
+            .ok_or_else(|| SECRET_UNAVAILABLE.to_string())
+    }
+
+    /// A sealed field as the owner sees it, for no-op comparison.
+    fn shown(&self, sealed: &river_core::room_state::privacy::SealedBytes) -> String {
+        unseal_text_or_placeholder(sealed, &self.secrets)
+    }
+}
+
+/// A change to the room's configuration, made on whatever the room holds when
+/// it is signed.
+type Mutation = std::rc::Rc<dyn Fn(&mut Configuration, &EditCtx) -> Result<(), String>>;
+
+/// Set the room name (sealed at signing time).
+pub(super) fn set_name(
+    name: String,
+) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
+    move |c, ctx| {
+        if ctx.shown(&c.display.name) != name {
+            c.display.name = ctx.seal(&name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Set the room description (sealed at signing time); empty clears it.
+pub(super) fn set_description(
+    text: String,
+) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
+    move |c, ctx| {
+        let current = c
+            .display
+            .description
+            .as_ref()
+            .map(|d| ctx.shown(d))
+            .unwrap_or_default();
+        if current != text {
+            c.display.description = if text.is_empty() {
+                None
+            } else {
+                Some(ctx.seal(&text)?)
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Which settings differ between two configurations (version excluded). Every
+/// field is named in the destructuring, so adding one to `Configuration`
+/// fails to compile here until it is listed.
+fn changed_fields(a: &Configuration, b: &Configuration) -> Vec<&'static str> {
+    let Configuration {
+        owner_member_id: _,
+        configuration_version: _,
+        privacy_mode: _,
+        display: _,
+        max_recent_messages: _,
+        max_user_bans: _,
+        max_message_size: _,
+        max_nickname_size: _,
+        max_members: _,
+        max_room_name: _,
+        max_room_description: _,
+        max_direct_messages: _,
+        public_admission: _,
+    } = a;
+    let mut changed = Vec::new();
+    macro_rules! differ {
+        ($($name:ident),* $(,)?) => {
+            $( if a.$name != b.$name { changed.push(stringify!($name)); } )*
+        };
+    }
+    differ!(
+        owner_member_id,
+        privacy_mode,
+        max_recent_messages,
+        max_user_bans,
+        max_message_size,
+        max_nickname_size,
+        max_members,
+        max_room_name,
+        max_room_description,
+        max_direct_messages,
+        public_admission,
+    );
+    if a.display.name != b.display.name {
+        changed.push("display.name");
+    }
+    if a.display.description != b.display.description {
+        changed.push("display.description");
+    }
+    changed
+}
+
+/// Whether the edit that turned `base` into `ours` touched a setting that
+/// `held` (what the room holds now) also changed from `base`.
+fn conflicts(base: &Configuration, ours: &Configuration, held: &Configuration) -> bool {
+    let theirs = changed_fields(base, held);
+    changed_fields(base, ours)
+        .iter()
+        .any(|f| theirs.contains(f))
+}
 
 struct PendingEdit {
     owner_key: VerifyingKey,
@@ -954,9 +1073,22 @@ struct PendingEdit {
     done: Box<dyn FnOnce(Option<String>)>,
 }
 
+/// Drop the edits still waiting for `room` (the owner left it). The one being
+/// signed finishes; its result is applied to nothing.
+pub(super) fn drop_queued_edits(room: &VerifyingKey) {
+    EDIT_QUEUE.with(|q| q.borrow_mut().retain(|e| e.owner_key != *room));
+}
+
 thread_local! {
     static EDIT_QUEUE: std::cell::RefCell<std::collections::VecDeque<PendingEdit>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// True from the moment an edit is taken from the queue until its result is
+    /// applied, so only one edit is ever being signed (for any room: the queue
+    /// is global). It MUST be cleared on every exit of `run_next_edit` and
+    /// `sign_and_apply` (each one runs `done` and the next edit), or edits
+    /// would queue forever. Signing cannot hang: the delegate round trip is
+    /// bounded at 10 s and then falls back to the local key
+    /// (`chat_delegate.rs`, `await_delegate_response_outcome`).
     static EDIT_IN_FLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -971,7 +1103,7 @@ thread_local! {
 pub(super) fn submit_config_edit(
     owner_key: VerifyingKey,
     what: &'static str,
-    mutate: impl Fn(&mut Configuration) + 'static,
+    mutate: impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> + 'static,
     done: impl FnOnce(Option<String>) + 'static,
 ) -> Option<String> {
     EDIT_QUEUE.with(|q| {
@@ -1041,13 +1173,17 @@ fn prepare_signing_job(
 ) -> Result<Option<SigningJob>, String> {
     let signing_data = ROOMS.with(|rooms| {
         rooms.map.get(&owner_key).and_then(|room_data| {
-            room_data
-                .signing_key()
-                .cloned()
-                .map(|self_sk| (room_data.room_key(), self_sk, room_data.room_state.clone()))
+            room_data.signing_key().cloned().map(|self_sk| {
+                (
+                    room_data.room_key(),
+                    self_sk,
+                    room_data.room_state.clone(),
+                    EditCtx::of(room_data),
+                )
+            })
         })
     });
-    let Some((room_key, self_sk, room_state)) = signing_data else {
+    let Some((room_key, self_sk, room_state, ctx)) = signing_data else {
         // Backstop only: every caller is reachable only through the key-gated
         // `user_can_edit`, so a key-less owner never gets an enabled field;
         // the modal explains the refusal up front instead (R4).
@@ -1058,7 +1194,7 @@ fn prepare_signing_job(
     };
     let Some(new_config) = held_after_edit(
         &room_state.configuration.configuration,
-        |c| mutate(c),
+        |c| mutate(c, &ctx),
         &ChatRoomParametersV1 { owner: owner_key },
     )
     .inspect_err(|reason| error!("Not updating {what}: {reason}"))?
@@ -1082,8 +1218,9 @@ fn prepare_signing_job(
 /// What happened when a signed configuration met the room's state.
 enum ApplyOutcome {
     Applied,
-    /// The room's configuration moved on while this one was being signed.
-    Stale,
+    /// The room's configuration moved on while this one was being signed;
+    /// holds what the room holds now.
+    Stale(Box<Configuration>),
     Failed,
 }
 
@@ -1128,7 +1265,9 @@ fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
                 if room_data.room_state.configuration.configuration
                     != room_state.configuration.configuration
                 {
-                    return ApplyOutcome::Stale;
+                    return ApplyOutcome::Stale(Box::new(
+                        room_data.room_state.configuration.configuration.clone(),
+                    ));
                 }
                 match ComposableState::apply_delta(
                     &mut room_data.room_state,
@@ -1154,7 +1293,14 @@ fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
                     done(None);
                     run_next_edit();
                 }
-                ApplyOutcome::Stale if attempts_left > 0 => {
+                ApplyOutcome::Stale(held_now)
+                    if attempts_left > 0
+                        && !conflicts(
+                            &room_state.configuration.configuration,
+                            &new_config,
+                            &held_now,
+                        ) =>
+                {
                     // Re-make the edit on what the room holds now.
                     match prepare_signing_job(owner_key, what, mutate, attempts_left - 1) {
                         Ok(Some(job)) => sign_and_apply(job, done),
@@ -1168,7 +1314,9 @@ fn sign_and_apply(job: SigningJob, done: Box<dyn FnOnce(Option<String>)>) {
                         }
                     }
                 }
-                ApplyOutcome::Stale => {
+                ApplyOutcome::Stale(_) => {
+                    // Out of attempts, or the same setting was changed elsewhere:
+                    // never overwrite it.
                     done(Some(CHANGED_ELSEWHERE.to_string()));
                     run_next_edit();
                 }
@@ -1520,12 +1668,26 @@ mod config_signing_tests {
     #[test]
     fn a_second_edit_is_made_on_top_of_the_first() {
         let (held, params) = owned();
-        let first = held_after_edit(&held, |c| c.max_message_size = 1234, &params)
-            .unwrap()
-            .unwrap();
-        let second = held_after_edit(&first, |c| c.max_nickname_size = 77, &params)
-            .unwrap()
-            .unwrap();
+        let first = held_after_edit(
+            &held,
+            |c| {
+                c.max_message_size = 1234;
+                Ok(())
+            },
+            &params,
+        )
+        .unwrap()
+        .unwrap();
+        let second = held_after_edit(
+            &first,
+            |c| {
+                c.max_nickname_size = 77;
+                Ok(())
+            },
+            &params,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             (second.max_message_size, second.max_nickname_size),
             (1234, 77)
@@ -1533,13 +1695,119 @@ mod config_signing_tests {
         assert_eq!(second.configuration_version, held.configuration_version + 2);
     }
 
-    /// A refused edit says why and leaves the held configuration as it was.
+    /// A refused edit says why: an invalid value, or a mutation that refuses.
+    /// (That the room's real configuration is left alone is checked in the
+    /// browser: `room-settings-edits.spec.ts`, "a refused edit".)
     #[test]
-    fn a_refused_edit_is_an_error_and_the_held_config_is_untouched() {
+    fn a_refused_edit_is_an_error() {
         let (held, params) = owned();
-        let before = held.clone();
-        assert!(held_after_edit(&held, |c| c.max_user_bans = 0, &params).is_err());
-        assert_eq!(held, before);
+        let invalid = held_after_edit(
+            &held,
+            |c| {
+                c.max_user_bans = 0;
+                Ok(())
+            },
+            &params,
+        );
+        assert!(invalid.unwrap_err().contains("max_user_bans"));
+        let refused = held_after_edit(&held, |_| Err("no".to_string()), &params);
+        assert_eq!(refused, Err("no".to_string()));
+    }
+
+    fn ctx(is_private: bool, version: u32) -> EditCtx {
+        EditCtx {
+            is_private,
+            secret: is_private.then_some(([version as u8 + 1; 32], version)),
+            secrets: std::collections::HashMap::new(),
+        }
+    }
+
+    fn sealed_version(c: &Configuration) -> Option<u32> {
+        match &c.display.name {
+            river_core::room_state::privacy::SealedBytes::Private { secret_version, .. } => {
+                Some(*secret_version)
+            }
+            _ => None,
+        }
+    }
+
+    /// A name is sealed with the secret held when it is SIGNED: the same queued
+    /// edit, applied after the room's secret rotated, uses the new version.
+    #[test]
+    fn a_private_name_is_sealed_with_the_secret_current_at_signing() {
+        let (held, _) = owned();
+        let edit = set_name("New name".to_string());
+        let mut before_rotation = held.clone();
+        edit(&mut before_rotation, &ctx(true, 0)).unwrap();
+        let mut after_rotation = held.clone();
+        edit(&mut after_rotation, &ctx(true, 1)).unwrap();
+        assert_eq!(sealed_version(&before_rotation), Some(0));
+        assert_eq!(sealed_version(&after_rotation), Some(1));
+    }
+
+    /// A private room never publishes plaintext: without its secret the edit
+    /// is refused with the retry message, for the name and the description.
+    #[test]
+    fn a_private_edit_without_the_secret_is_refused() {
+        let (mut held, _) = owned();
+        let mut none = ctx(true, 0);
+        none.secret = None;
+        assert_eq!(
+            set_name("x".to_string())(&mut held, &none),
+            Err(SECRET_UNAVAILABLE.to_string())
+        );
+        assert_eq!(
+            set_description("x".to_string())(&mut held, &none),
+            Err(SECRET_UNAVAILABLE.to_string())
+        );
+        // Clearing the description leaks nothing, so it needs no secret.
+        assert_eq!(set_description(String::new())(&mut held, &none), Ok(()));
+    }
+
+    /// Setting a public name or description to what it already is changes nothing.
+    #[test]
+    fn setting_the_same_text_is_a_no_op() {
+        let (held, params) = owned();
+        let c = ctx(false, 0);
+        let named = held_after_edit(&held, |c2| set_name("Same".into())(c2, &c), &params)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            held_after_edit(&named, |c2| set_name("Same".into())(c2, &c), &params),
+            Ok(None)
+        );
+        let described = held_after_edit(&named, |c2| set_description("D".into())(c2, &c), &params)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            held_after_edit(
+                &described,
+                |c2| set_description("D".into())(c2, &c),
+                &params
+            ),
+            Ok(None)
+        );
+    }
+
+    /// The same setting changed elsewhere is a conflict, a different one is not.
+    #[test]
+    fn a_conflict_is_the_same_setting_changed_elsewhere() {
+        let (base, _) = owned();
+        let mut ours = base.clone();
+        ours.max_recent_messages = 160;
+        let mut other_setting = base.clone();
+        other_setting.max_nickname_size += 1;
+        let mut same_setting = base.clone();
+        same_setting.max_recent_messages = 99;
+        assert!(!conflicts(&base, &ours, &other_setting));
+        assert!(conflicts(&base, &ours, &same_setting));
+        // Content changed at the SAME version is seen too.
+        let mut same_version = other_setting.clone();
+        same_version.configuration_version = base.configuration_version;
+        assert_eq!(
+            changed_fields(&base, &same_version),
+            vec!["max_nickname_size"]
+        );
     }
 
     /// An edit that changes nothing signs nothing (no new version).
@@ -1548,7 +1816,14 @@ mod config_signing_tests {
         let (held, params) = owned();
         let same = held.max_message_size;
         assert_eq!(
-            held_after_edit(&held, |c| c.max_message_size = same, &params),
+            held_after_edit(
+                &held,
+                |c| {
+                    c.max_message_size = same;
+                    Ok(())
+                },
+                &params
+            ),
             Ok(None)
         );
     }
