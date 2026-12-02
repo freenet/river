@@ -341,6 +341,64 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // As `actAsInvitedMember`, but the member is an owner DEPUTY (the owner's
+    // signed member info lists them): a reader who may ban newcomers and may not
+    // change the room's settings. Resolves as above.
+    set_hook(
+        "actAsFixtureDeputy",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, room_key| {
+                        use river_core::room_state::member::MemberId;
+                        use river_core::room_state::member_info::{
+                            AuthorizedMemberInfo, MemberInfo,
+                        };
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        let member_sk = SigningKey::from_bytes(&[0x78; 32]);
+                        room.room_state.members.members.push(AuthorizedMember::new(
+                            river_core::room_state::member::Member {
+                                owner_member_id: (*room_key).into(),
+                                invited_by: (*room_key).into(),
+                                member_vk: member_sk.verifying_key(),
+                            },
+                            &owner_sk,
+                        ));
+                        let owner_id = MemberId::from(room_key);
+                        let version = room
+                            .room_state
+                            .member_info
+                            .member_info
+                            .iter()
+                            .filter(|i| i.member_info.member_id == owner_id)
+                            .map(|i| i.member_info.version)
+                            .max()
+                            .map_or(1, |v| v + 1);
+                        let mut info = MemberInfo::new_public(owner_id, version, "Owner".into());
+                        info.deputies = vec![MemberId::from(&member_sk.verifying_key())];
+                        room.room_state
+                            .member_info
+                            .member_info
+                            .push(AuthorizedMemberInfo::new(info, &owner_sk));
+                        room.self_vk = Some(member_sk.verifying_key());
+                        room.self_sk = Some(member_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsFixtureDeputy: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
     // How many dropped-message markers the newcomer note holds for the current room.
     set_hook(
         "newcomerMarkerCount",

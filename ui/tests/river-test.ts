@@ -108,6 +108,8 @@ type RiverTestHooks = {
   actAsFixtureOwner(): Promise<boolean>;
   // The same, as a full member the owner invited (not a deputy).
   actAsInvitedMember(): Promise<boolean>;
+  // As actAsInvitedMember, but the member is an owner deputy: may ban newcomers, may not change the settings.
+  actAsFixtureDeputy(): Promise<boolean>;
   // How many dropped-message markers the newcomer note holds for the current room.
   newcomerMarkerCount(): number;
   // The current room under a new contract key, as a room-contract re-key leaves it.

@@ -21,6 +21,20 @@
 //! contract's own limits (`PublicRoomPolicy::pool_cap` and `::quota`) gates the
 //! question so a busy room does not pay for it on every render.
 //!
+//! What this does NOT cover, because the contract does not refuse there: a flood
+//! of newcomers whose messages are dated at the current time only displaces
+//! older ones (the contract answers `Pruned`, not `RoomFull`), so only the ban
+//! spike tells the owner about that; and slots held by MEMBERS' future-dated
+//! messages refuse newcomers (they are not newcomers' slots, but the quota is
+//! shared) without a notice here unless the counts of newcomers' own messages
+//! also reach the limits.
+//!
+//! The stand-in newcomer is a fresh random key each time (a fixed key could be
+//! held in the room or banned, and `admission_status` would then answer
+//! `Provisional` or `Banned` before it ever says `RoomFull`) and its message is
+//! dated [`BAN_SKEW`] ahead of now, so an owner whose clock runs a little slow
+//! does not see ordinary messages as future-dated.
+//!
 //! Bans are counted from the room's held provisional bans, by distinct target
 //! (two bans of one newcomer by the owner and a deputy are one newcomer), within
 //! the window and not dated after now plus [`BAN_SKEW`]. A room whose policy
@@ -81,8 +95,9 @@ pub(crate) struct SlotUse {
     pub(crate) pool_cap: usize,
     /// `PublicRoomPolicy::quota` for the room's window.
     pub(crate) quota: usize,
-    /// The newcomers in the pool, as one number (an order-free sum of their ids'
-    /// hashes): the instance of a full pool.
+    /// The newcomers in the pool and their newest message's time, as one number
+    /// (an order-free sum of their ids' hashes plus the time): the instance of a
+    /// full pool.
     pub(crate) who: u64,
 }
 
@@ -110,10 +125,16 @@ pub(crate) fn slot_use(
         .collect();
     let mut authors = HashSet::new();
     let mut messages = 0;
+    let mut newest = 0u64;
     for m in &state.recent_messages.messages {
         if newcomers.contains(&m.message.author) {
             authors.insert(m.message.author);
             messages += 1;
+            let at: SystemTime = m.message.time.into();
+            let nanos = at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            newest = newest.max(nanos);
         }
     }
     SlotUse {
@@ -121,9 +142,11 @@ pub(crate) fn slot_use(
         messages,
         pool_cap: policy.pool_cap(),
         quota: policy.quota(state.configuration.configuration.max_recent_messages),
+        // Who is in the pool and when the newest of their messages was sent: a
+        // pool that empties and refills with the same keys is a new instance.
         who: authors
             .iter()
-            .fold(0u64, |acc, id| acc.wrapping_add(hash_of(*id))),
+            .fold(newest, |acc, id| acc.wrapping_add(hash_of(*id))),
     }
 }
 
@@ -153,6 +176,23 @@ pub(crate) fn would_turn_away(
     owner_vk: &VerifyingKey,
     now: SystemTime,
 ) -> bool {
+    would_turn_away_as(
+        state,
+        owner_vk,
+        now,
+        &SigningKey::from_bytes(&rand::random()),
+    )
+}
+
+/// [`would_turn_away`] for a given stand-in key: a key the room already holds or
+/// has banned gets `Provisional` or `Banned` from the contract, not `RoomFull`,
+/// which is why the real thing never uses a fixed key.
+pub(crate) fn would_turn_away_as(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    now: SystemTime,
+    stand_in: &SigningKey,
+) -> bool {
     let mut copy = state.clone();
     match copy
         .configuration
@@ -164,11 +204,16 @@ pub(crate) fn would_turn_away(
         Some(pow) => pow.difficulty_bits = 0,
         None => return false,
     }
-    let stand_in = SigningKey::from_bytes(&[0xee; 32]);
-    let entry = crate::public_join::entry_for_nonce(owner_vk, &stand_in, 0);
+    let entry = crate::public_join::entry_for_nonce(owner_vk, stand_in, 0);
     let params = ChatRoomParametersV1 { owner: *owner_vk };
     matches!(
-        admission_status(&copy, &params, &stand_in.verifying_key(), Some(&entry), now),
+        admission_status(
+            &copy,
+            &params,
+            &stand_in.verifying_key(),
+            Some(&entry),
+            now + BAN_SKEW
+        ),
         AdmissionStatus::NeedsAdmission {
             reason: NeedsAdmissionReason::RoomFull,
             ..
@@ -176,10 +221,13 @@ pub(crate) fn would_turn_away(
     )
 }
 
-/// The newest of `bans` if [`BAN_SPIKE_COUNT`] or more DISTINCT newcomers were
-/// banned within the window ending `now` (a ban dated more than [`BAN_SKEW`]
-/// ahead is ignored): the instance of the spike.
-pub(crate) fn ban_spike(bans: &[AuthorizedProvisionalBan], now: SystemTime) -> Option<Instance> {
+/// The distinct newcomers banned within the window ending `now` (a ban dated
+/// more than [`BAN_SKEW`] ahead is ignored), each with the time of their newest
+/// ban in nanoseconds since the epoch.
+pub(crate) fn recent_bans(
+    bans: &[AuthorizedProvisionalBan],
+    now: SystemTime,
+) -> HashMap<MemberId, u128> {
     let mut newest: HashMap<MemberId, u128> = HashMap::new();
     for b in bans {
         let at: SystemTime = b.ban.banned_at.into();
@@ -196,19 +244,25 @@ pub(crate) fn ban_spike(bans: &[AuthorizedProvisionalBan], now: SystemTime) -> O
         let slot = newest.entry(b.ban.target).or_insert(0);
         *slot = (*slot).max(nanos);
     }
+    newest
+}
+
+/// The newest of the [`recent_bans`] if [`BAN_SPIKE_COUNT`] or more DISTINCT
+/// newcomers were banned in the window: the instance of the spike.
+pub(crate) fn ban_spike(bans: &[AuthorizedProvisionalBan], now: SystemTime) -> Option<Instance> {
+    let newest = recent_bans(bans, now);
     (newest.len() >= BAN_SPIKE_COUNT).then(|| newest.values().copied().max().unwrap_or(0))
 }
 
-/// Every condition that holds for an open room, with its instance;
-/// empty for a room that is not open (private, or without a policy).
-pub(crate) fn conditions(
+/// Every condition that holds for an open room, with its instance, and the
+/// newcomer slot use; `None` for a room that is not open (private, or without a
+/// policy).
+pub(crate) fn conditions_and_use(
     state: &ChatRoomStateV1,
     owner_vk: &VerifyingKey,
     now: SystemTime,
-) -> Vec<(Condition, Instance)> {
-    let Some(policy) = active_policy(&state.configuration.configuration) else {
-        return Vec::new();
-    };
+) -> Option<(Vec<(Condition, Instance)>, SlotUse)> {
+    let policy = active_policy(&state.configuration.configuration)?;
     let u = slot_use(state, owner_vk, policy);
     let mut out = Vec::new();
     let slots = slots_full(&u);
@@ -218,13 +272,40 @@ pub(crate) fn conditions(
     if let Some(instance) = ban_spike(&state.provisional.bans, now) {
         out.push((Condition::BanSpike, instance));
     }
-    out
+    Some((out, u))
+}
+
+/// [`conditions_and_use`] without the use; empty for a room that is not open.
+pub(crate) fn conditions(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    now: SystemTime,
+) -> Vec<(Condition, Instance)> {
+    conditions_and_use(state, owner_vk, now).map_or_else(Vec::new, |(c, _)| c)
 }
 
 /// The conditions dismissed per room, each with the instance dismissed, until it
 /// clears. Memory only.
 pub(crate) static DISMISSED: GlobalSignal<HashMap<VerifyingKey, HashMap<Condition, Instance>>> =
     Global::new(HashMap::new);
+
+/// What `all` holds dismissed for `room`.
+pub(crate) fn dismissed_for(
+    all: &HashMap<VerifyingKey, HashMap<Condition, Instance>>,
+    room: &VerifyingKey,
+) -> HashMap<Condition, Instance> {
+    all.get(room).cloned().unwrap_or_default()
+}
+
+/// Record that `condition`'s `instance` was dismissed in `room`.
+pub(crate) fn dismiss(
+    all: &mut HashMap<VerifyingKey, HashMap<Condition, Instance>>,
+    room: VerifyingKey,
+    condition: Condition,
+    instance: Instance,
+) {
+    all.entry(room).or_default().insert(condition, instance);
+}
 
 /// The conditions still to show: those that hold and whose current instance was
 /// not the one dismissed.
@@ -293,10 +374,9 @@ pub(crate) fn view_of(
     now: SystemTime,
 ) -> Option<NoticeView> {
     ban_context_for(room, owner_vk)?;
-    let policy = active_policy(&room.room_state.configuration.configuration)?;
-    let slots = slot_use(&room.room_state, owner_vk, policy);
+    let (active, slots) = conditions_and_use(&room.room_state, owner_vk, now)?;
     Some(NoticeView {
-        active: conditions(&room.room_state, owner_vk, now),
+        active,
         slots,
         is_owner: room.self_verifying_key().as_ref() == Some(owner_vk),
     })
@@ -352,7 +432,7 @@ pub(crate) fn OwnerNewcomerNotice() -> Element {
     // A dismissal that cannot be read is not guessed at: show nothing this
     // render and try again, rather than flash a dismissed notice.
     let dismissed = match DISMISSED.try_read() {
-        Ok(d) => d.get(&key).cloned().unwrap_or_default(),
+        Ok(d) => dismissed_for(&d, &key),
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
             return rsx! {};
@@ -373,6 +453,22 @@ pub(crate) fn OwnerNewcomerNotice() -> Element {
         }
     }
     let shown = to_show(&view.active, &dismissed);
+    let held_bans = ROOMS
+        .try_read()
+        .ok()
+        .and_then(|rooms| {
+            rooms.map.get(&key).map(|r| {
+                (
+                    recent_bans(&r.room_state.provisional.bans, now).len(),
+                    r.room_state.provisional.bans.len(),
+                )
+            })
+        })
+        .unwrap_or((0, 0));
+    let slot_numbers = format!(
+        "{}/{} {}/{}",
+        view.slots.authors, view.slots.pool_cap, view.slots.messages, view.slots.quota
+    );
     let active_names = view
         .active
         .iter()
@@ -390,6 +486,8 @@ pub(crate) fn OwnerNewcomerNotice() -> Element {
             hidden: true,
             "data-testid": "owner-notice-probe",
             "data-active": "{active_names}",
+            "data-slots": "{slot_numbers}",
+            "data-bans": "{held_bans.0}/{held_bans.1}",
         }
         if !shown.is_empty() {
             div {
@@ -409,7 +507,7 @@ pub(crate) fn OwnerNewcomerNotice() -> Element {
                                 move |_| {
                                     crate::util::defer(move || {
                                         DISMISSED.with_mut(|all| {
-                                            all.entry(key).or_default().insert(c, instance);
+                                            dismiss(all, key, c, instance);
                                         });
                                     });
                                 }
@@ -445,6 +543,7 @@ mod tests {
     use super::*;
     use crate::components::conversation::newcomer_ban::build_ban;
     use crate::public_join::{build_submission, check_admission_status};
+    use dioxus::dioxus_core::{ScopeId, VirtualDom};
     use river_core::room_state::admission::{PowSolver, PowStep};
     use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
     use river_core::room_state::member::{AuthorizedMember, Member};
@@ -779,6 +878,10 @@ mod tests {
         assert!(ban_spike(&bans(&[10, 60, -3600], now), now).is_none());
         // Within the skew allowance counts; beyond it does not.
         assert!(ban_spike(&bans(&[10, 60, -(skew - 1)], now), now).is_some());
+        assert!(
+            ban_spike(&bans(&[10, 60, -skew], now), now).is_some(),
+            "exactly the allowance is inside"
+        );
         assert!(ban_spike(&bans(&[10, 60, -(skew + 1)], now), now).is_none());
     }
 
@@ -841,17 +944,121 @@ mod tests {
         );
     }
 
-    /// Dismissals are kept per room: one room's does not hide another's.
+    /// Dismissals are kept per room: one room's does not hide another's. Through
+    /// the real `DISMISSED` signal and the helpers the component reads and writes
+    /// it with.
     #[test]
     fn dismissals_are_per_room() {
-        let a = owner().verifying_key();
-        let b = SigningKey::from_bytes(&[4u8; 32]).verifying_key();
-        let mut all: HashMap<VerifyingKey, HashMap<Condition, Instance>> = HashMap::new();
-        all.entry(a).or_default().insert(Condition::PoolFull, 1);
-        let active = [(Condition::PoolFull, 1)];
-        let for_room = |k: &VerifyingKey| all.get(k).cloned().unwrap_or_default();
-        assert!(to_show(&active, &for_room(&a)).is_empty());
-        assert_eq!(to_show(&active, &for_room(&b)), vec![Condition::PoolFull]);
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            DISMISSED.with_mut(|all| all.clear());
+            let a = owner().verifying_key();
+            let b = SigningKey::from_bytes(&[4u8; 32]).verifying_key();
+            DISMISSED.with_mut(|all| dismiss(all, a, Condition::PoolFull, 1));
+            let active = [(Condition::PoolFull, 1)];
+            let held = |k: &VerifyingKey| dismissed_for(&DISMISSED.read(), k);
+            assert!(to_show(&active, &held(&a)).is_empty());
+            assert_eq!(to_show(&active, &held(&b)), vec![Condition::PoolFull]);
+            DISMISSED.with_mut(|all| all.clear());
+        });
+    }
+
+    /// The pool's instance is who is in it AND when they last wrote: the same keys
+    /// refilling the pool later (while the room was off screen) is a new instance.
+    #[test]
+    fn a_full_pool_has_an_instance_that_changes_when_it_refills() {
+        let p = policy(1, 20);
+        let now = SystemTime::now();
+        let first = join(
+            room(PrivacyMode::Public, Some(p.clone()), 40),
+            0,
+            &["hi"],
+            now + Duration::from_secs(3600),
+        );
+        let again = use_of(&first, &p);
+        assert_ne!(again.who, 0, "an instance is recorded");
+        assert_eq!(use_of(&first, &p).who, again.who, "stable for one state");
+        // The same newcomer, a later message: a refilled pool.
+        let refilled = join(
+            room(PrivacyMode::Public, Some(p.clone()), 40),
+            0,
+            &["hi"],
+            now + Duration::from_secs(7200),
+        );
+        assert_ne!(use_of(&refilled, &p).who, again.who);
+        // Someone else in the pool: another instance too.
+        let other = join(
+            room(PrivacyMode::Public, Some(p.clone()), 40),
+            1,
+            &["hi"],
+            now + Duration::from_secs(3600),
+        );
+        assert_ne!(use_of(&other, &p).who, again.who);
+    }
+
+    /// A fixed stand-in key could be in the room or banned, and the contract then
+    /// says `Provisional` or `Banned`, never `RoomFull`: the notice would stay
+    /// hidden. The real check uses a fresh random key.
+    #[test]
+    fn a_stand_in_the_room_holds_or_has_banned_would_hide_the_notice() {
+        let owner_vk = owner().verifying_key();
+        let now = SystemTime::now();
+        let p = policy(1, 20);
+        let state = join(
+            room(PrivacyMode::Public, Some(p), 40),
+            0,
+            &["hi"],
+            now + Duration::from_secs(3600),
+        );
+        assert!(would_turn_away(&state, &owner_vk, now));
+        // A key already in the room, and another already banned.
+        let held = newcomer_key(0);
+        let banned = SigningKey::from_bytes(&[0xee; 32]);
+        let mut with_ban = state.clone();
+        with_ban.provisional.bans.push(build_ban(
+            &owner_vk,
+            &owner(),
+            MemberId::from(&banned.verifying_key()),
+            now,
+        ));
+        assert!(
+            !would_turn_away_as(&state, &owner_vk, now, &held),
+            "held: Provisional"
+        );
+        assert!(
+            !would_turn_away_as(&with_ban, &owner_vk, now, &banned),
+            "banned: Banned"
+        );
+        // So the real check, with its own fresh key, is not fooled by either.
+        assert!(would_turn_away(&with_ban, &owner_vk, now));
+    }
+
+    /// A slow clock puts ordinary messages a little ahead of "now": that is not a
+    /// flood. The stand-in is dated `BAN_SKEW` ahead, so only messages beyond that
+    /// turn a newcomer away.
+    #[test]
+    fn a_message_within_the_clock_skew_does_not_turn_a_newcomer_away() {
+        let owner_vk = owner().verifying_key();
+        let now = SystemTime::now();
+        let p = policy(1, 20);
+        let at = |ahead: Duration| {
+            join(
+                room(PrivacyMode::Public, Some(p.clone()), 40),
+                0,
+                &["hi"],
+                now + ahead,
+            )
+        };
+        assert!(!would_turn_away(
+            &at(BAN_SKEW - Duration::from_secs(30)),
+            &owner_vk,
+            now
+        ));
+        assert!(would_turn_away(
+            &at(BAN_SKEW + Duration::from_secs(30)),
+            &owner_vk,
+            now
+        ));
     }
 
     fn room_data_for(
@@ -937,11 +1144,9 @@ mod tests {
     /// the instance a dismissal records is the one on screen.
     #[test]
     fn the_notice_is_mounted_above_the_history_and_dismisses_the_instance_shown() {
-        let conv = include_str!("../conversation.rs");
+        let conv = crate::util::strip_comments(include_str!("../conversation.rs"));
         let at_notice = conv.find("OwnerNewcomerNotice {}").expect("mounted");
-        let at_history = conv
-            .find("Message area with constrained width")
-            .expect("history");
+        let at_history = conv.find("flex-1 min-h-0 relative").expect("history");
         assert!(at_notice < at_history, "above the message area");
         let src = include_str!("owner_notice.rs");
         let body = src
@@ -950,7 +1155,7 @@ mod tests {
             .unwrap();
         let body = body.split("#[cfg(test)]").next().unwrap();
         let squashed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(squashed.contains("all.entry(key).or_default().insert(c, instance);"));
+        assert!(squashed.contains("dismiss(all, key, c, instance);"));
         assert!(
             squashed.contains("CURRENT_ROOM.try_read()"),
             "signal-safe read"

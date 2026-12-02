@@ -60,7 +60,10 @@ test("a pool in ordinary use shows nothing; one the room cannot add to is told",
   await asOwner(page);
   // One newcomer, one slot, an ordinary message: a new newcomer would displace it.
   expect(await limits(page, 1, 20)).toBe(true);
-  await expect(probe(page)).toHaveAttribute("data-active", ""); // the notice rendered, nothing holds
+  // The notice has rendered the new limits (1 of 1 newcomers, 1 of 20 messages) ...
+  await expect(probe(page)).toHaveAttribute("data-slots", "1/1 1/20");
+  // ... and nothing holds.
+  await expect(probe(page)).toHaveAttribute("data-active", "");
   await expect(notice(page)).toHaveCount(0);
   // The slot held by a message dated ahead: the room would refuse the next newcomer.
   expect(await ahead(page, 1, 3600)).toBe(true);
@@ -100,6 +103,7 @@ test("dismissing a condition hides it until it clears and comes back", async ({ 
   await expect(probe(page)).toHaveAttribute("data-active", /owner-notice-pool-full/); // still holds, dismissed
   // It clears (room for more newcomers): the probe says so.
   expect(await limits(page, 5, 20)).toBe(true);
+  await expect(probe(page)).toHaveAttribute("data-slots", /^\d+\/5 /); // rendered with room for 5
   await expect(probe(page)).toHaveAttribute("data-active", "");
   await expect(notice(page)).toHaveCount(0);
   // ... and when it recurs the notice is back.
@@ -128,6 +132,15 @@ test("a dismissal is for one condition only", async ({ page }) => {
   await expect(spike(page)).toBeVisible(); // the other is still said
 });
 
+test("a deputy sees the notice but no settings link", async ({ page }) => {
+  await asOwnerOfFullRoom(page);
+  await expect(page.getByTestId("owner-notice-settings-link")).toBeVisible(); // the owner has the link
+  expect(await callRiverTest(page, "actAsFixtureDeputy")).toBe(true);
+  await expect(poolFull(page)).toBeVisible(); // a deputy is told ...
+  await expect(page.getByTestId("owner-notice-settings-link")).toHaveCount(0); // ... but cannot change the settings
+  await expect(notice(page)).toContainText("The room owner can make joining harder");
+});
+
 test("a member of the room sees no notice", async ({ page }) => {
   await asOwnerOfFullRoom(page);
   await expect(poolFull(page)).toBeVisible(); // the owner sees it ...
@@ -149,6 +162,7 @@ test("a ban spike is three newcomers banned in ten minutes", async ({ page }) =>
   await asOwner(page);
   // Two bans: one short. The probe shows the notice rendered with nothing holding.
   expect(await bans(page, 2, 0)).toBe(true);
+  await expect(probe(page)).toHaveAttribute("data-bans", "2/2"); // both rendered
   await expect(probe(page)).toHaveAttribute("data-active", "");
   await expect(spike(page)).toHaveCount(0);
   // The third, within the window: a spike.
@@ -161,19 +175,19 @@ test("bans older than ten minutes, or dated far ahead, are not a spike", async (
   await asOwnerOfFullRoom(page);
   await expect(poolFull(page)).toBeVisible(); // the notice is rendering
   expect(await bans(page, 3, 11 * 60)).toBe(true);
-  await expect(probe(page)).toHaveAttribute("data-active", /owner-notice-pool-full/);
+  await expect(probe(page)).toHaveAttribute("data-bans", "0/3"); // held, none in the window
   await expect(spike(page)).toHaveCount(0);
   // Two recent bans and one dated an hour ahead: not three newcomers in the window.
   expect(await bans(page, 2, 0)).toBe(true);
   expect(await bans(page, 1, -3600)).toBe(true);
-  await expect(probe(page)).toHaveAttribute("data-active", /owner-notice-pool-full/);
+  await expect(probe(page)).toHaveAttribute("data-bans", "2/6"); // six held, two count
   await expect(spike(page)).toHaveCount(0);
 });
 
 test("a spike that ages out of the window goes away by itself", async ({ page }) => {
   test.setTimeout(90_000);
   await asOwner(page);
-  expect(await bans(page, 3, 597)).toBe(true); // three seconds from leaving the window
+  expect(await bans(page, 3, 585)).toBe(true); // fifteen seconds from leaving the window
   await expect(spike(page)).toBeVisible();
   // The notice looks again every 15 s; nothing else changes in the room.
   await expect(probe(page)).toHaveAttribute("data-active", "", { timeout: 40_000 });
