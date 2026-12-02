@@ -146,18 +146,34 @@ test("a double click on the confirmation applies the step once", async ({ page }
   expect(panics).toEqual([]);
 });
 
-test("a confirmation left open while another device made it harder does not step it up again", async ({ page }) => {
+test("a confirmation left open while another device made it harder is withdrawn", async ({ page }) => {
   await start(page);
   await createRoom(page, "Stale Confirm", true);
   await openEdit(page);
   await harder(page).click(); // asks for 22
   await expect(confirm(page)).toContainText("from 20 to 22 bits");
+  const edits = await submitted(page);
   // Another device of the owner takes it to 24 (a new epoch) meanwhile.
   expect(await callRiverTest(page, "editCurrentRoomPolicyElsewhere", 24, 4242, false)).toBe(true);
-  await expect.poll(async () => (await pow(page)).bits).toBe(24);
+  // The question no longer applies: the box is gone rather than stating a false action.
+  await expect(confirm(page)).toHaveCount(0);
+  await expect(page.getByTestId("edit-room-raid-note")).toContainText("now 24 bits");
+  await expect(page.getByTestId("config-error")).toHaveCount(0);
+  expect(await submitted(page)).toBe(edits);
+  expect(await pow(page)).toEqual({ bits: 24, epoch: 4242 });
+});
+
+test("another device making it harder while the edit is being signed settles to success", async ({ page }) => {
+  await start(page);
+  await createRoom(page, "Raced Harder", true);
+  await openEdit(page);
+  await callRiverTest(page, "holdConfigSigning");
+  await harder(page).click(); // asks for 22
   await confirmButton(page).click();
-  // Already at least that hard: the owner is told so, it is not an error, and
-  // the room is not stepped past 24 nor given another epoch.
+  await expect.poll(async () => await callRiverTest(page, "heldConfigSignings")).toBe(1);
+  expect(await callRiverTest(page, "editCurrentRoomPolicyElsewhere", 24, 4242, false)).toBe(true);
+  await callRiverTest(page, "releaseConfigSigning");
+  // The room is already at least that hard: told so, not an error, not stepped again.
   await expect(page.getByTestId("edit-room-raid-note")).toContainText("already at least that hard");
   await expect(page.getByTestId("config-error")).toHaveCount(0);
   expect(await pow(page)).toEqual({ bits: 24, epoch: 4242 });
@@ -180,11 +196,12 @@ test("a new puzzle round keeps the difficulty, including at the top and above it
   await expect.poll(async () => (await pow(page)).bits).toBe(32);
   await expect(harder(page)).toHaveCount(0);
   await expect(page.getByTestId("edit-room-join-at-top")).toContainText("32 bits");
-  await expect(page.getByTestId("edit-room-join-at-top")).not.toContainText("hardest");
+  await expect(page.getByTestId("edit-room-join-at-top")).toContainText("above the 24 this app sets");
   await expect(page.getByTestId("edit-room-join-difficulty")).toContainText("32 bits");
   await newRound(page).click();
   await expect(confirm(page)).toContainText("starts over at 32 bits");
-  await expect(confirm(page)).toContainText("minutes"); // the phone wait at 32 bits
+  await expect(confirm(page)).toContainText("can take a long time on phones"); // no figure past the ceiling
+  await expect(confirm(page)).not.toContainText("minutes");
   await confirmButton(page).click();
   await expect.poll(async () => (await pow(page)).epoch).not.toBe(777);
   expect((await pow(page)).bits).toBe(32);
@@ -250,7 +267,7 @@ test("harder removes a real newcomer and their messages; easier leaves them", as
   const key = await callRiverTest(page, "viewableRoomKey", "open");
   await page.goto(`/?room=${key}`);
   await waitForApp(page);
-  // The room asks 21 bits (so that "easier" has somewhere to go), same epoch as the fixture.
+  // The room asks 21 bits (so that "easier" has somewhere to go), in epoch 9.
   expect(await callRiverTest(page, "retargetPolicy", "open", 21, 9)).toBe(true);
   await page.getByTestId("viewed-room-composer").fill("Newcomer words");
   await page.getByTestId("viewed-room-send").click();

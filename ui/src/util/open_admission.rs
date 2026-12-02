@@ -128,17 +128,27 @@ pub fn phone_median_seconds(bits: u8) -> f64 {
     2.6 * 2f64.powi(bits as i32 - 20)
 }
 
-/// A rough figure for the confirmation text: how long a phone typically takes.
+/// A rough figure for the confirmation text: how long a phone takes. Exact
+/// figures stop where they stop being believable (a hidden tab freezes, a phone
+/// can be several times slower than the proxy), and nothing past the ceiling is
+/// given a number.
 pub fn phone_wait_phrase(bits: u8) -> String {
     let secs = phone_median_seconds(bits);
-    let phrase = if secs < 10.0 {
-        format!("{} seconds", secs.round().max(1.0))
-    } else if secs < 90.0 {
-        format!("{} seconds", (secs / 5.0).round() * 5.0)
+    if bits > MAX_JOIN_DIFFICULTY_BITS {
+        "can take a long time on phones".to_string()
+    } else if secs < 10.0 {
+        format!(
+            "about {} seconds on a phone, and longer on a slow one",
+            secs.round().max(1.0)
+        )
+    } else if secs < 30.0 {
+        format!(
+            "about {} seconds on a phone, and longer on a slow one",
+            (secs / 5.0).round() * 5.0
+        )
     } else {
-        format!("{} minutes", (secs / 60.0).round().max(2.0))
-    };
-    format!("about {phrase} on a phone, and longer on a slow one")
+        "usually under a minute on a phone, sometimes a few minutes".to_string()
+    }
 }
 
 /// The difficulty "Make joining harder" would set from `current`, `None` when
@@ -380,12 +390,12 @@ mod tests {
         );
         assert_eq!(
             phone_wait_phrase(24),
-            "about 40 seconds on a phone, and longer on a slow one"
+            "usually under a minute on a phone, sometimes a few minutes"
         );
-        assert!(
-            phone_wait_phrase(28).contains("minutes"),
-            "28 bits is minutes"
-        );
+        // Past the ceiling there is no figure, however large the exponent.
+        for bits in [25, 28, 32] {
+            assert_eq!(phone_wait_phrase(bits), "can take a long time on phones");
+        }
     }
 
     #[test]

@@ -653,6 +653,8 @@ pub fn install_test_hooks() {
                     {
                         pow.difficulty_bits = bits as u8;
                         pow.epoch = epoch;
+                    } else {
+                        return false; // nothing to retarget: not a silent no-op
                     }
                     room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
                     true
