@@ -137,8 +137,16 @@ pub async fn execute(command: MemberCommands, api: ApiClient, format: OutputForm
             // rows whose nickname came from a losing record while the deputy
             // annotation came from the canonical one. `members_with_info` is
             // deduplicated and `party` reads the canonical record.
-            let members: Vec<_> = deputies
-                .members_with_info()
+            let member_ids: Vec<MemberId> = deputies.members_with_info().collect();
+            // Aligned with `member_ids`; looked up by the typed id, never by
+            // the 40-bit display label.
+            let inviter_rows: Vec<InviterFields> = member_ids
+                .iter()
+                .map(|id| inviter_fields(&room_state, &deputies, *id))
+                .collect();
+            let members: Vec<_> = member_ids
+                .iter()
+                .copied()
                 .map(|id| {
                     let party = deputies.party(id);
                     let granted_by: Vec<MemberId> =
@@ -186,14 +194,18 @@ pub async fn execute(command: MemberCommands, api: ApiClient, format: OutputForm
                 OutputFormat::Json => {
                     let mut json_members: Vec<_> = members
                         .into_iter()
-                        .map(|(party, own_deputies, granted_by, verifying_key)| {
-                            member_list_json(
-                                &party,
-                                &own_deputies,
-                                &granted_by,
-                                verifying_key.as_deref(),
-                            )
-                        })
+                        .zip(inviter_rows)
+                        .map(
+                            |((party, own_deputies, granted_by, verifying_key), inviter)| {
+                                member_list_json(
+                                    &party,
+                                    &own_deputies,
+                                    &granted_by,
+                                    verifying_key.as_deref(),
+                                    &inviter,
+                                )
+                            },
+                        )
                         .collect();
                     json_members.extend(provisional.iter().map(|(party, verifying_key)| {
                         provisional_member_json(party, verifying_key.as_deref())
@@ -533,7 +545,65 @@ fn ids_to_strings(ids: &[MemberId]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
+/// Who invited a member: the `invited_by` of the member's signed
+/// `AuthorizedMember` record, as the 8-character label AND as the inviter's
+/// full verifying key. Looked up by the typed `MemberId`, since two ids can
+/// share a label.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InviterFields {
+    id: Option<String>,
+    verifying_key: Option<String>,
+}
+
+/// The owner has no member record and so no inviter. The key is `None` when the
+/// inviter has no key in state (an unverified state; on verified state every
+/// non-owner inviter is a member record, and the owner's key is the room id). A
+/// consumer that cannot follow the chain to the member it is looking for must
+/// treat that member as NOT reached.
+fn inviter_fields(
+    room_state: &river_core::room_state::ChatRoomStateV1,
+    deputies: &RoomDeputies<'_>,
+    id: MemberId,
+) -> InviterFields {
+    // The LAST record for the id, like every other lookup of a member.
+    let Some(record) = room_state
+        .members
+        .members
+        .iter()
+        .rev()
+        .find(|m| m.member.id() == id)
+    else {
+        return InviterFields::default();
+    };
+    let inviter = record.member.invited_by;
+    // The inviter's key comes from the member records, or is the owner's. Never
+    // from a provisional (proof-of-work) entry, which can never invite anyone.
+    let key = room_state
+        .members
+        .members
+        .iter()
+        .rev()
+        .find(|m| m.member.id() == inviter)
+        .map(|m| m.member.member_vk)
+        .or_else(|| {
+            (inviter == record.member.owner_member_id)
+                .then(|| deputies.verifying_key(inviter))
+                .flatten()
+        });
+    InviterFields {
+        id: Some(inviter.to_string()),
+        verifying_key: key.map(|vk| bs58::encode(vk.as_bytes()).into_string()),
+    }
+}
+
 /// One row of `member list --format json`.
+///
+/// `invited_by` is the inviter's member id (a 40-bit label) and
+/// `invited_by_verifying_key` the inviter's full base58 key. Walk invite chains
+/// and make trust decisions with the KEY, never the label. Both are `null` for
+/// the owner (nobody invited them) and for provisional (open-admission) rows,
+/// which have no inviter until sponsored. `invited_by_verifying_key` is also
+/// `null` when the inviter has no key in state.
 ///
 /// A published output contract, so it lives in a testable helper rather than
 /// inline in the command: `member_id` and `nickname` predate the deputy
@@ -549,8 +619,11 @@ fn member_list_json(
     own_deputies: &[MemberId],
     granted_by: &[MemberId],
     verifying_key: Option<&str>,
+    inviter: &InviterFields,
 ) -> serde_json::Value {
     serde_json::json!({
+        "invited_by": inviter.id,
+        "invited_by_verifying_key": inviter.verifying_key,
         "member_id": party.member_id,
         // The base58 ed25519 public key — the collision-proof identity, matching
         // `identity whoami`'s `verifying_key` field. `null` (not "") when no key
@@ -636,7 +709,7 @@ fn member_list_human(
 /// `"provisional": true`. A provisional member has no deputy relationships.
 /// Member rows do not carry the `provisional` key at all.
 fn provisional_member_json(party: &DeputyParty, verifying_key: Option<&str>) -> serde_json::Value {
-    let mut row = member_list_json(party, &[], &[], verifying_key);
+    let mut row = member_list_json(party, &[], &[], verifying_key, &InviterFields::default());
     row["provisional"] = serde_json::Value::Bool(true);
     row
 }
@@ -818,7 +891,18 @@ mod tests {
             in_room: true,
             retains_ban_authority: false,
         };
-        let json = member_list_json(&party, &[b], &[], Some("SoMeBaSe58Key"));
+        let json = member_list_json(
+            &party,
+            &[b],
+            &[],
+            Some("SoMeBaSe58Key"),
+            &InviterFields {
+                id: Some("INVITER1".into()),
+                verifying_key: Some("InViTeRKey".into()),
+            },
+        );
+        assert_eq!(json["invited_by"], "INVITER1");
+        assert_eq!(json["invited_by_verifying_key"], "InViTeRKey");
         assert_eq!(json["member_id"], a.to_string());
         assert_eq!(json["nickname"], "Alice");
         assert_eq!(json["deputies"][0], b.to_string());
@@ -839,7 +923,9 @@ mod tests {
             in_room: true,
             retains_ban_authority: false,
         };
-        let json = member_list_json(&anonymous, &[], &[a], None);
+        let json = member_list_json(&anonymous, &[], &[a], None, &InviterFields::default());
+        assert!(json["invited_by"].is_null(), "null, present, for an owner");
+        assert!(json["invited_by_verifying_key"].is_null());
         assert_eq!(json["nickname"], "");
         assert!(!json["nickname"].is_null());
         assert_eq!(json["deputized_by"][0], a.to_string());
@@ -989,12 +1075,20 @@ mod tests {
         );
         assert!(row["deputies"].as_array().unwrap().is_empty());
         assert!(row["deputized_by"].as_array().unwrap().is_empty());
+        assert!(
+            row.get("invited_by").is_some() && row["invited_by"].is_null(),
+            "a provisional row has no inviter: null, present"
+        );
+        assert!(
+            row.get("invited_by_verifying_key").is_some()
+                && row["invited_by_verifying_key"].is_null()
+        );
         // Member rows do not carry the key at all.
         let (mparty, _, _, mkey) = members
             .iter()
             .find(|(p, ..)| p.nickname.as_deref() == Some("Alice"))
             .unwrap();
-        let mrow = member_list_json(mparty, &[], &[], mkey.as_deref());
+        let mrow = member_list_json(mparty, &[], &[], mkey.as_deref(), &InviterFields::default());
         assert!(mrow.get("provisional").is_none());
         let alice_id: MemberId = alice.verifying_key().into();
         assert_eq!(mrow["member_id"], alice_id.to_string());
@@ -1006,5 +1100,112 @@ mod tests {
         let id: MemberId = SigningKey::from_bytes(&[5u8; 32]).verifying_key().into();
         assert_eq!(ids_to_strings(&[id]), vec![id.to_string()]);
         assert!(ids_to_strings(&[]).is_empty());
+    }
+
+    /// Every member's row, assembled as `execute` does: typed ids, then the
+    /// inviter fields looked up by that id.
+    fn rows_json(
+        state: &river_core::room_state::ChatRoomStateV1,
+        owner: &ed25519_dalek::SigningKey,
+    ) -> std::collections::HashMap<String, serde_json::Value> {
+        let secrets = std::collections::HashMap::new();
+        let deputies = RoomDeputies::new(state, &owner.verifying_key(), &secrets);
+        deputies
+            .members_with_info()
+            .map(|id| {
+                let key = deputies
+                    .verifying_key(id)
+                    .map(|vk| bs58::encode(vk.as_bytes()).into_string());
+                let inviter = inviter_fields(state, &deputies, id);
+                let row = member_list_json(&deputies.party(id), &[], &[], key.as_deref(), &inviter);
+                (
+                    id.to_string(),
+                    serde_json::from_str(&row.to_string()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `invited_by` and its key come from each member's own signed record, one
+    /// level down as well as at the top: Bob, invited by Alice, reports ALICE,
+    /// not the owner. The owner has no inviter.
+    #[test]
+    fn invited_by_is_the_inviters_id_and_key_at_every_depth() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+        let (owner, mut state, alice, _spam) = room_with_provisional();
+        let bob = SigningKey::from_bytes(&[4u8; 32]);
+        let alice_id: MemberId = alice.verifying_key().into();
+        let bob_id: MemberId = bob.verifying_key().into();
+        let owner_id: MemberId = owner.verifying_key().into();
+        state.members.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: alice_id,
+                member_vk: bob.verifying_key(),
+            },
+            &alice,
+        ));
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(bob_id, 1, "Bob".to_string()),
+                &bob,
+            ));
+        // Give the owner a member_info record so the owner has a row.
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(owner_id, 1, "Owner".to_string()),
+                &owner,
+            ));
+        let key_of = |k: &SigningKey| bs58::encode(k.verifying_key().as_bytes()).into_string();
+        let rows = rows_json(&state, &owner);
+
+        let alice_row = &rows[&alice_id.to_string()];
+        assert_eq!(alice_row["invited_by"], owner_id.to_string());
+        let bob_row = &rows[&bob_id.to_string()];
+        assert_eq!(bob_row["invited_by"], alice_id.to_string());
+        assert_ne!(bob_row["invited_by"], owner_id.to_string());
+        assert_eq!(bob_row["invited_by_verifying_key"], key_of(&alice));
+        assert_ne!(bob_row["invited_by_verifying_key"], key_of(&owner));
+        // The owner has a row and no inviter. Alice's inviter key is the owner's.
+        let owner_row = rows
+            .get(&owner_id.to_string())
+            .expect("the owner has a row once it has a member_info record");
+        assert!(owner_row["invited_by"].is_null());
+        assert!(owner_row["invited_by_verifying_key"].is_null());
+        assert_eq!(alice_row["invited_by_verifying_key"], key_of(&owner));
+    }
+
+    /// An inviter who is not a member record (only possible in an unverified
+    /// state) shows as an id with a null key, so a walker knows to stop. A
+    /// provisional entry is never used as an inviter's key.
+    #[test]
+    fn an_inviter_with_no_member_record_reports_an_id_and_no_key() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        let (owner, mut state, _alice, _spam) = room_with_provisional();
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let ghost_id: MemberId = ghost.verifying_key().into();
+        let carol = SigningKey::from_bytes(&[8u8; 32]);
+        let owner_id: MemberId = owner.verifying_key().into();
+        state.members.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: ghost_id,
+                member_vk: carol.verifying_key(),
+            },
+            &ghost,
+        ));
+        let secrets = std::collections::HashMap::new();
+        let deputies = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let carol_id: MemberId = carol.verifying_key().into();
+        let fields = inviter_fields(&state, &deputies, carol_id);
+        assert_eq!(fields.id, Some(ghost_id.to_string()));
+        assert_eq!(fields.verifying_key, None);
     }
 }
