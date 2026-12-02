@@ -6,7 +6,7 @@
     "watch:css": "tailwindcss -i assets/tailwind.css -o assets/styles.css --watch"
   },
   "devDependencies": {
-    "@tailwindcss/cli": "^4.1.18",
-    "tailwindcss": "^4.1.18"
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
   }
 }

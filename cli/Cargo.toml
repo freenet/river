@@ -44,9 +44,9 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Terminal output
-colored = "2.1"
-indicatif = "0.17"
-dialoguer = "0.11"
+colored = "3.1"
+indicatif = "0.18"
+dialoguer = "0.12"
 atty = "0.2"
 
 # Internal dependencies
@@ -94,8 +94,8 @@ url = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
 
 # Configuration
-toml = "0.8"
-directories = "5.0"
+toml = "1.1"
+directories = "6.0"
 
 # Advisory file locking — serializes concurrent riverctl invocations'
 # load→mutate→save sequences against rooms.json / outbound_dms.json so a
