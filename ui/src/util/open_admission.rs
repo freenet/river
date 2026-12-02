@@ -111,6 +111,135 @@ pub fn open_allowed(on: bool, has_policy: bool, enabled: bool) -> bool {
     !on || has_policy || enabled
 }
 
+/// How many bits "Make joining harder" adds (each bit doubles the work).
+pub const DIFFICULTY_STEP_BITS: u8 = 2;
+
+/// The highest difficulty the UI sets. The contract allows 32 (riverctl too), but
+/// a browser solves a proof by hashing. Measured on a phone proxy
+/// (`pow-difficulty.md`): about 42 s median at 24 bits, ~11 minutes at 28, and a
+/// real phone can be slower. Past this an honest newcomer on a phone is locked
+/// out while a GPU still solves it in a blink; what stops a raid is the NEW
+/// EPOCH (see [`new_round`]), not more bits.
+pub const MAX_JOIN_DIFFICULTY_BITS: u8 = 24;
+
+/// Median seconds to solve `bits` of proof of work on the measured phone proxy
+/// (6x CPU throttle, the UI's solver loop): 2.6 s at 20 bits, doubling per bit.
+pub fn phone_median_seconds(bits: u8) -> f64 {
+    2.6 * 2f64.powi(bits as i32 - 20)
+}
+
+/// A rough figure for the confirmation text: how long a phone takes. Exact
+/// figures stop where they stop being believable (a hidden tab freezes, a phone
+/// can be several times slower than the proxy), and nothing past the ceiling is
+/// given a number.
+pub fn phone_wait_phrase(bits: u8) -> String {
+    let secs = phone_median_seconds(bits);
+    if bits > MAX_JOIN_DIFFICULTY_BITS {
+        "can take a long time on phones".to_string()
+    } else if secs < 10.0 {
+        format!(
+            "about {} seconds on a phone, and longer on a slow one",
+            secs.round().max(1.0)
+        )
+    } else if secs < 30.0 {
+        format!(
+            "about {} seconds on a phone, and longer on a slow one",
+            (secs / 5.0).round() * 5.0
+        )
+    } else {
+        "usually under a minute on a phone, sometimes a few minutes".to_string()
+    }
+}
+
+/// The difficulty "Make joining harder" would set from `current`, `None` when
+/// `current` is already at (or above) the top.
+pub fn harder_bits(current: u8) -> Option<u8> {
+    (current < MAX_JOIN_DIFFICULTY_BITS)
+        .then(|| (current + DIFFICULTY_STEP_BITS).min(MAX_JOIN_DIFFICULTY_BITS))
+}
+
+/// The room's policy was removed (the room was closed) or has no proof of work,
+/// so there is nothing to change.
+pub const NOT_OPEN: &str = "This room is no longer open to anyone, so there is nothing to change.";
+/// Joining was already at least as hard as asked (made harder elsewhere meanwhile).
+pub const ALREADY_THERE: &str = "Joining is already at least that hard, so nothing was changed.";
+/// Joining was already at the default or easier.
+pub const ALREADY_EASY: &str =
+    "Joining is already at the default difficulty or easier, so nothing was changed.";
+
+fn pow_of(
+    config: &mut Configuration,
+) -> Result<&mut river_core::room_state::provisional::PowPolicy, &'static str> {
+    config
+        .public_admission
+        .as_mut()
+        .and_then(|p| p.pow.as_mut())
+        .ok_or(NOT_OPEN)
+}
+
+fn fresh_epoch(held: u32, mut next_epoch: impl FnMut() -> u32) -> u32 {
+    let mut epoch = next_epoch();
+    while epoch == held {
+        epoch = next_epoch();
+    }
+    epoch
+}
+
+/// Make joining harder: `to` bits (never above the ceiling) and a NEW epoch, so a
+/// proof made earlier (stockpiled ahead of a raid) no longer counts. Every other
+/// setting is kept. Refuses when the room has no open policy (closed meanwhile);
+/// when it is already at least `to` (another device got there first) nothing
+/// changes and [`ALREADY_THERE`] says so, which callers treat as done, so a retry
+/// cannot step it up a second time. The epoch is drawn until it differs from the
+/// held one.
+pub fn make_harder_to(
+    config: &mut Configuration,
+    to: u8,
+    next_epoch: impl FnMut() -> u32,
+) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    let to = to.min(MAX_JOIN_DIFFICULTY_BITS);
+    if pow.difficulty_bits >= to {
+        return Err(ALREADY_THERE);
+    }
+    pow.epoch = fresh_epoch(pow.epoch, next_epoch);
+    pow.difficulty_bits = to;
+    Ok(())
+}
+
+/// A new puzzle round: a new epoch with the difficulty as it is. It is what
+/// stops stockpiled proofs, whatever the difficulty, so it is offered whenever the
+/// room is open, at or above the ceiling too (riverctl can set up to 32).
+pub fn new_round(
+    config: &mut Configuration,
+    next_epoch: impl FnMut() -> u32,
+) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    pow.epoch = fresh_epoch(pow.epoch, next_epoch);
+    Ok(())
+}
+
+/// Make joining easier again: down to `floor` bits (the UI passes riverctl's
+/// default). The epoch stays: nothing needs invalidating, and entries made at more
+/// bits still satisfy fewer. At or below `floor` nothing changes
+/// ([`ALREADY_EASY`]).
+pub fn make_easier_to(config: &mut Configuration, floor: u8) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    if pow.difficulty_bits <= floor {
+        return Err(ALREADY_EASY);
+    }
+    pow.difficulty_bits = floor;
+    Ok(())
+}
+
+/// Whether the raid control ("Make joining harder") is offered in the
+/// room-details modal: a Public room that HAS an open policy, to an owner whose
+/// device can sign. Deliberately not behind the build switch: like closing, it
+/// is a defensive control for a room that is already open.
+pub fn show_harder_control(privacy: &PrivacyMode, can_edit: bool, has_policy: bool) -> bool {
+    can_edit && *privacy == PrivacyMode::Public && has_policy
+}
+
 /// Whether the create-room checkbox is offered.
 pub fn show_create_control(enabled: bool) -> bool {
     enabled
@@ -132,6 +261,159 @@ pub fn show_edit_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_config(bits: u8, epoch: u32) -> Configuration {
+        let mut c = Configuration::default();
+        let mut p = default_policy(c.max_recent_messages, epoch);
+        p.pow.as_mut().unwrap().difficulty_bits = bits;
+        c.public_admission = Some(p);
+        c
+    }
+
+    fn pow(c: &Configuration) -> (u8, u32) {
+        let p = c.public_admission.as_ref().unwrap().pow.as_ref().unwrap();
+        (p.difficulty_bits, p.epoch)
+    }
+
+    #[test]
+    fn making_joining_harder_sets_the_target_bits_and_draws_a_new_epoch() {
+        let mut c = open_config(20, 7);
+        let before = c.clone();
+        let mut draws = vec![7, 7, 9].into_iter(); // the first two repeat the held epoch
+        assert_eq!(make_harder_to(&mut c, 22, || draws.next().unwrap()), Ok(()));
+        assert_eq!(pow(&c), (22, 9), "the target bits, an epoch that differs");
+        // Every other setting is as it was.
+        let (mut a, mut b) = (before, c);
+        a.public_admission.as_mut().unwrap().pow = None;
+        b.public_admission.as_mut().unwrap().pow = None;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn making_joining_harder_stops_at_the_ceiling() {
+        assert_eq!(harder_bits(20), Some(22));
+        assert_eq!(harder_bits(22), Some(24));
+        assert_eq!(harder_bits(23), Some(24)); // never past the ceiling
+        assert_eq!(harder_bits(24), None);
+        assert_eq!(harder_bits(32), None);
+        assert_eq!(
+            MAX_JOIN_DIFFICULTY_BITS, 24,
+            "28 locks phones out (~11 min median)"
+        );
+        // A target above the ceiling is clamped to it.
+        let mut c = open_config(20, 1);
+        assert_eq!(make_harder_to(&mut c, 30, || 2), Ok(()));
+        assert_eq!(pow(&c).0, 24);
+        // At the ceiling, or above it (riverctl sets up to 32), nothing changes.
+        for bits in [24, 28, 32] {
+            let mut c = open_config(bits, 1);
+            let before = c.clone();
+            assert_eq!(make_harder_to(&mut c, 24, || 2), Err(ALREADY_THERE));
+            assert_eq!(
+                c, before,
+                "{bits} bits: nothing changes, the epoch included"
+            );
+        }
+    }
+
+    /// Another device made it harder first: this edit does not step it up again.
+    #[test]
+    fn a_room_already_at_least_as_hard_is_left_alone() {
+        let mut c = open_config(22, 5);
+        let before = c.clone();
+        assert_eq!(make_harder_to(&mut c, 22, || 9), Err(ALREADY_THERE));
+        assert_eq!(make_harder_to(&mut c, 20, || 9), Err(ALREADY_THERE));
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn a_new_round_changes_only_the_epoch_at_any_difficulty() {
+        for bits in [20, 24, 29, 32] {
+            let mut c = open_config(bits, 3);
+            let before = c.clone();
+            let mut draws = vec![3, 4].into_iter();
+            assert_eq!(new_round(&mut c, || draws.next().unwrap()), Ok(()));
+            assert_eq!(pow(&c), (bits, 4), "{bits} bits kept, the epoch replaced");
+            let (mut a, mut b) = (before, c);
+            a.public_admission.as_mut().unwrap().pow = None;
+            b.public_admission.as_mut().unwrap().pow = None;
+            assert_eq!(a, b);
+        }
+    }
+
+    /// The room was closed while the edit waited: it refuses, and changes nothing.
+    #[test]
+    fn a_closed_room_cannot_be_changed_by_any_raid_edit() {
+        let mut closed = Configuration::default();
+        assert_eq!(make_harder_to(&mut closed, 22, || 5), Err(NOT_OPEN));
+        assert_eq!(new_round(&mut closed, || 5), Err(NOT_OPEN));
+        assert_eq!(
+            make_easier_to(&mut closed, DEFAULT_DIFFICULTY_BITS),
+            Err(NOT_OPEN)
+        );
+        assert!(closed.public_admission.is_none());
+        // An open policy with no proof of work admits nobody: nothing to tune.
+        let mut no_pow = open_config(20, 1);
+        no_pow.public_admission.as_mut().unwrap().pow = None;
+        assert_eq!(make_harder_to(&mut no_pow, 22, || 5), Err(NOT_OPEN));
+    }
+
+    #[test]
+    fn making_joining_easier_goes_to_the_floor_and_keeps_the_epoch() {
+        let mut c = open_config(24, 11);
+        assert_eq!(make_easier_to(&mut c, DEFAULT_DIFFICULTY_BITS), Ok(()));
+        assert_eq!(pow(&c), (DEFAULT_DIFFICULTY_BITS, 11));
+        assert_eq!(
+            make_easier_to(&mut c, DEFAULT_DIFFICULTY_BITS),
+            Err(ALREADY_EASY)
+        );
+        let mut below = open_config(10, 3);
+        assert_eq!(
+            make_easier_to(&mut below, DEFAULT_DIFFICULTY_BITS),
+            Err(ALREADY_EASY)
+        );
+        assert_eq!(pow(&below), (10, 3));
+    }
+
+    #[test]
+    fn the_phone_wait_follows_the_measurements() {
+        // pow-difficulty.md, phone proxy: 2.6 s median at 20 bits, 42 s at 24.
+        assert!((phone_median_seconds(20) - 2.6).abs() < 0.01);
+        assert!((phone_median_seconds(24) - 41.6).abs() < 0.1);
+        assert_eq!(
+            phone_wait_phrase(20),
+            "about 3 seconds on a phone, and longer on a slow one"
+        );
+        assert_eq!(
+            phone_wait_phrase(22),
+            "about 10 seconds on a phone, and longer on a slow one"
+        );
+        assert_eq!(
+            phone_wait_phrase(24),
+            "usually under a minute on a phone, sometimes a few minutes"
+        );
+        // Past the ceiling there is no figure, however large the exponent.
+        for bits in [25, 28, 32] {
+            assert_eq!(phone_wait_phrase(bits), "can take a long time on phones");
+        }
+    }
+
+    #[test]
+    fn the_raid_control_is_for_open_public_rooms_the_owner_can_sign_for() {
+        assert!(show_harder_control(&PrivacyMode::Public, true, true));
+        assert!(
+            !show_harder_control(&PrivacyMode::Public, true, false),
+            "closed"
+        );
+        assert!(
+            !show_harder_control(&PrivacyMode::Private, true, true),
+            "private"
+        );
+        assert!(
+            !show_harder_control(&PrivacyMode::Public, false, true),
+            "not the owner"
+        );
+    }
 
     #[test]
     fn defaults_match_riverctl() {
@@ -342,6 +624,22 @@ mod tests {
             value("MIN_USER_BANS_WHEN_OPEN"),
             MIN_USER_BANS_WHEN_OPEN as u64
         );
+    }
+
+    /// The raid control renders through `show_harder_control` with the room's own
+    /// policy and the owner gate, and never mentions the build switch: it must
+    /// stay available in a release build, for a room that is already open.
+    #[test]
+    fn the_raid_control_is_gated_on_an_open_room_and_the_owner_only() {
+        let edit: String =
+            crate::util::strip_comments(include_str!("../components/room_list/edit_room_modal.rs"))
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+        let call = "show_harder_control(&config.privacy_mode,*user_can_edit.read(),config.public_admission.is_some(),){MakeJoiningHarderField";
+        // Exactly the owner gate and the room's own policy: a build-switch term
+        // added to the condition would no longer match.
+        assert!(edit.contains(call), "the control's gate changed");
     }
 
     /// The call sites that decide whether the open actions are offered pass the

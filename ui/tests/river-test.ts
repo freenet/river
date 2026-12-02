@@ -62,6 +62,8 @@ type RiverTestHooks = {
   powSolverMode(): string;
   // As retargetPolicy, for the room the user is a member of (the current room). False if there is none.
   raiseMemberRoomPolicy(kind: "open" | "hard" | "full", bits: number, epoch: number): boolean;
+  // The current room's owner device signs a new open-admission policy as another device (or riverctl) would: `bits` in `epoch`, or none at all with `close`. False without such a room.
+  editCurrentRoomPolicyElsewhere(bits: number, epoch: number, close: boolean): boolean;
   // Nonces the join's solver reports tried so far (0 when not solving).
   powTried(): number;
   // Whether the last worker pool was handed the page's compiled wasm module (workers then neither fetch nor compile it).

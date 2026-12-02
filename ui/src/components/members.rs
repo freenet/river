@@ -1560,11 +1560,8 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
         return Vec::new();
     }
     let me = room_data.self_member_id();
-    // A device that holds only the public key cannot sign a ban, so it is not
-    // offered one.
-    let ban = newcomer_ban::BanContext::new(state, owner, room_data.self_verifying_key().as_ref())
-        .ok()
-        .filter(|_| room_data.signing_key().is_some());
+    // The same rule as the message menu: the owner or a deputy, with a key to sign.
+    let ban = newcomer_ban::ban_context_for(room_data, owner);
     let salt = crate::avatar_salt::salt_for_render(&owner.to_bytes());
     // The ⚠ checker, built ONCE before the rows, exactly as `MemberList` builds it.
     let owner_id = MemberId::from(owner);
