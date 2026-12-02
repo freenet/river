@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 /// The argument the login item passes: start in the tray, with no window.
 pub const BACKGROUND_FLAG: &str = "--background";
 
-/// The name of the autostart entry (the file's stem, the registry value).
+/// The name of the autostart entry (the file's stem, the registry value). Intentionally
+/// separate from the app id (org.freenet.River) that the menu entry and the window use: this
+/// file only launches River at login.
 const NAME: &str = "river";
 /// The LaunchAgent's label, River's bundle identifier.
 const LABEL: &str = "org.freenet.River";
@@ -119,6 +121,32 @@ impl LoginItem {
         if target.is_some_and(|t| is_gone(&t)) {
             let _ = self.set(true);
         }
+    }
+}
+
+/// Windows: if start at login is on, make it run the program at `exe`. For an install that
+/// moved River to its install folder, so the login item does not keep naming the copy it was
+/// installed from.
+#[cfg(windows)]
+pub fn repoint_login_item(exe: &Path) {
+    if registry::exists(registry::VALUE) {
+        let _ = registry::set(registry::VALUE, &run_command(exe));
+    }
+}
+
+/// Windows: turn start at login off, but only when it starts the program at `exe` (an install
+/// being removed must not take away a login item that starts some other copy).
+#[cfg(windows)]
+pub fn remove_login_item_naming(exe: &Path) {
+    let same = |a: &Path, b: &Path| {
+        let fold = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        fold(a) == fold(b)
+    };
+    let names_exe = registry::get(registry::VALUE)
+        .and_then(|c| command_target(&c))
+        .is_some_and(|target| same(&target, exe));
+    if names_exe {
+        let _ = registry::remove(registry::VALUE);
     }
 }
 

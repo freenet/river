@@ -16,9 +16,14 @@ mod node_ui_tests;
 pub mod notify;
 mod notify_actions;
 pub mod rooms;
+pub mod self_install;
 pub mod setup;
 pub mod signed_time;
+pub mod system_info;
+#[cfg(test)]
+mod tray_menu_tests;
 pub mod update;
+pub mod window_state;
 
 /// Where the web UI's code, copied verbatim into `chat/visual_fold.rs`, finds its neighbours.
 mod util {
@@ -37,7 +42,8 @@ pub use node::{InstallStep, MANUAL_INSTALL_URL, NodeHost, NodeProbe};
 pub use rooms::{Access, RoomsUpdate};
 pub use setup::{Controller, Setup};
 pub use update::{
-    UpdateCheck, UpdateController, UpdateEvent, UpdateHost, UpdateInfo, UpdateStatus, UpdateSupport,
+    KeyRecord, KeyRecordSource, UpdateCheck, UpdateController, UpdateEvent, UpdateHost, UpdateInfo,
+    UpdateStatus, UpdateSupport,
 };
 
 pub struct RiverApp {
@@ -69,6 +75,12 @@ pub struct RiverApp {
     /// Whether a focus event has arrived. Until one has, the title treats the window as
     /// focused, so a focused window never shows an unread prefix it should not.
     focus_known: bool,
+    /// Whether a window is on screen from the start. Only a windowed start counts as in front
+    /// before the first focus event ([`RiverApp::window_in_front`]); a windowless one (started
+    /// at login into the tray) does not.
+    window_shown: bool,
+    /// When the window last lost focus, for [`RiverApp::recently_in_front`].
+    blurred_at: Option<std::time::Instant>,
     /// Messages that arrived in the open room while the window was not focused. The room counts
     /// them as read the moment they land, so the title adds them back until the person returns.
     missed: (String, usize),
@@ -82,12 +94,19 @@ pub struct RiverApp {
     pending_notice: Option<(String, String)>,
     /// The unread count last given to the notifier, so it hears only changes.
     reported_unread: Option<usize>,
+    /// The connection state last given to the notifier, so it hears only changes.
+    reported_connection: Option<chat::node_status::Connection>,
+    /// The tray menu's contents last given to the notifier, so it hears only changes.
+    reported_menu: Option<notify::TrayMenu>,
     /// The number of the node in use ([`rooms::Link::generation`]). What a node the app has left
     /// still delivers carries an older number and is dropped.
     node_generation: u64,
     /// A node the person typed, kept until it has answered as Freenet: a typo must not become
     /// the saved choice.
     pending_save: Option<NodeChoice>,
+    /// Set in the window a Windows `river.exe` opens to offer installing itself, which shows
+    /// that screen instead of any other ([`self_install`]).
+    self_install: Option<self_install::SelfInstall>,
 }
 
 /// How often the running node's version is looked at, to notice that it updated itself.
@@ -202,13 +221,18 @@ impl RiverApp {
             notifier: Box::new(notify::Silent),
             focused: false,
             focus_known: false,
+            window_shown: false,
+            blurred_at: None,
             missed: Default::default(),
             reported_unread: None,
+            reported_connection: None,
+            reported_menu: None,
             limiter: Default::default(),
             dnd_persist: false,
             pending_notice: None,
             node_generation: 0,
             pending_save: None,
+            self_install: None,
         }
     }
 
@@ -253,6 +277,11 @@ impl RiverApp {
                 .get(chat::zoom::PREF)
                 .unwrap_or(i64::from(chat::zoom::DEFAULT)),
         );
+        chat.load_theme(
+            &prefs
+                .get::<String>(chat::style::MODE_PREF)
+                .unwrap_or_default(),
+        );
         chat.node.choice = node;
         chat.node.notice = startup.notice;
         chat.node.problem = startup.problem;
@@ -279,13 +308,18 @@ impl RiverApp {
             notifier: Box::new(notify::Silent),
             focused: false,
             focus_known: false,
+            window_shown: false,
+            blurred_at: None,
             missed: Default::default(),
             reported_unread: None,
+            reported_connection: None,
+            reported_menu: None,
             limiter: Default::default(),
             dnd_persist: true,
             pending_notice: None,
             node_generation: link_generation,
             pending_save: None,
+            self_install: None,
         }
     }
 
@@ -305,6 +339,11 @@ impl RiverApp {
         self.chat.update.support = host.support();
         self.chat.update.auto = auto;
         updates.set_auto(auto);
+        if let Some(link) = &self.link {
+            updates.set_record_source(std::sync::Arc::new(update::NodeRecordSource::new(
+                link.clone(),
+            )));
+        }
         updates.startup();
         updates.start_schedule();
         self.updates = Some(updates);
@@ -409,8 +448,12 @@ impl RiverApp {
         {
             link.resync();
         }
+        if self.focused && !focused {
+            self.blurred_at = Some(std::time::Instant::now());
+        }
         self.focused = focused;
         self.focus_known = true;
+        self.chat.set_window_front(focused);
         if focused {
             self.missed = Default::default();
             // The update block in front counts as told.
@@ -529,6 +572,11 @@ impl RiverApp {
         {
             save_pref(chat::zoom::PREF, &percent);
         }
+        if let Some(mode) = self.chat.take_theme_dirty()
+            && self.dnd_persist
+        {
+            save_pref(chat::style::MODE_PREF, mode);
+        }
         let d = &self.chat.dnd;
         // The switch on means the schedule changes nothing, so nothing to wake for.
         if d.settings.schedule.is_some() && !d.settings.manual && !d.pinned {
@@ -575,10 +623,50 @@ impl RiverApp {
         self.chat.unread_total() + self.missed.1 + self.chat.dm_unread_counted()
     }
 
-    /// Whether the window is in front, counting a window that never reported focus as in front
-    /// (as the title does): what decides whether an open thread is being read.
-    fn window_in_front(&self) -> bool {
-        self.focused || !self.focus_known
+    /// Whether the window is in front: what decides whether an open thread is being read. Focus
+    /// says so. Before any focus event, a window that was shown at start counts as in front (a
+    /// platform may never report focus when a window first appears); a windowless start (at
+    /// login, into the tray) has none, so what arrives still notifies.
+    pub fn window_in_front(&self) -> bool {
+        self.focused || (!self.focus_known && self.window_shown)
+    }
+
+    /// Whether a click on the tray icon found the window in front: it is, or it lost focus no
+    /// more than `grace` before `now`. Pressing a tray icon takes focus from the window on
+    /// Windows and some Linux panels before the click arrives, so the focus the app sees by
+    /// then is already the icon's.
+    pub fn recently_in_front(&self, now: std::time::Instant, grace: std::time::Duration) -> bool {
+        self.window_in_front()
+            || self
+                .blurred_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= grace)
+    }
+
+    /// The tray hid the window (not the close button, so the close policy did not run): it no
+    /// longer has focus, and a hidden window gets no focus-lost event to say so.
+    ///
+    /// A hidden window is never in front (read marking and notification suppression depend on
+    /// it). `focus_known` is left as it was, so a platform that never reports focus keeps the
+    /// shown-window fallback for the next time the tray shows the window.
+    pub fn hidden_by_tray(&mut self) {
+        let known = self.focus_known;
+        self.focus_changed(false);
+        self.focus_known = known;
+        self.window_shown = false;
+        self.blurred_at = None;
+    }
+
+    /// The tray showed the window. A platform that never reports focus when a window opens
+    /// then still has it count as in front (see [`RiverApp::window_in_front`]), so the next
+    /// click hides it.
+    pub fn shown_by_tray(&mut self) {
+        self.window_shown = true;
+    }
+
+    /// Say that a window is on screen from the start (see [`RiverApp::window_in_front`]).
+    pub fn with_window_shown(mut self, shown: bool) -> Self {
+        self.window_shown = shown;
+        self
     }
 
     /// Notify about the direct messages in `arrived`, as about mentions: the user is the one
@@ -656,8 +744,6 @@ impl RiverApp {
     fn sync_unread(&mut self, tx: &mut Tx) {
         self.sync_node_status(tx);
         self.sync_dnd(tx);
-        // An unknown focus counts as focused, as the title does: a window that never reports it
-        // must still let a thread be read.
         self.chat.dm_sync(self.window_in_front());
         // Both run every frame, so neither is short-circuited away.
         self.chat.close_search_under_dialog();
@@ -669,6 +755,15 @@ impl RiverApp {
         if revealing || flashing {
             tx.wake_after(std::time::Duration::from_millis(30));
         }
+        // Before the gate below: example rooms and the setup states are states the tray's tooltip
+        // should say too.
+        let connection =
+            chat::node_status::connection_of(&self.setup, &self.access, self.chat.source);
+        if self.reported_connection != Some(connection) {
+            self.reported_connection = Some(connection);
+            self.notifier.set_connection(connection);
+        }
+        self.sync_tray_menu();
         if !matches!(self.chat.source, chat::Source::Node(_)) {
             return;
         }
@@ -682,6 +777,97 @@ impl RiverApp {
         if self.reported_unread != Some(unread) {
             self.reported_unread = Some(unread);
             self.notifier.set_unread(unread);
+        }
+    }
+
+    /// What the tray menu lists besides the connection and the total: rows that add up to the
+    /// badge (the open room's missed messages on its row, direct messages on theirs), up to the
+    /// cap on rooms.
+    pub fn tray_menu(&self) -> notify::TrayMenu {
+        let listed = matches!(self.chat.source, chat::Source::Node(_));
+        notify::TrayMenu {
+            unread_rooms: if listed {
+                self.chat.unread_rooms(
+                    notify::TRAY_UNREAD_ROOMS,
+                    (self.missed.0.as_str(), self.missed.1),
+                )
+            } else {
+                Vec::new()
+            },
+            dnd: self.chat.dnd.active(),
+            dnd_switch: self.chat.dnd.settings.manual,
+            dm_unread: if listed {
+                self.chat.dm_unread_counted()
+            } else {
+                0
+            },
+            update_ready: self.chat.update.ready().is_some(),
+            start_at_login: self.chat.start_at_login(),
+        }
+    }
+
+    /// Tell the notifier the tray menu's contents when they changed.
+    fn sync_tray_menu(&mut self) {
+        let menu = self.tray_menu();
+        if self.reported_menu.as_ref() != Some(&menu) {
+            self.reported_menu = Some(menu.clone());
+            self.notifier.set_menu(menu);
+        }
+    }
+
+    /// Tell the notifier the tray menu's contents again even if they did not change: after a
+    /// check item was chosen, so a menu that flipped its own tick shows the real state.
+    pub fn resend_tray_menu(&mut self) {
+        let menu = self.tray_menu();
+        self.reported_menu = Some(menu.clone());
+        self.notifier.set_menu_forced(menu);
+    }
+
+    /// The tray's "Mark all as read": the rooms the tray lists (those that count) are marked
+    /// and reported to the node, and so are the direct messages.
+    pub fn tray_mark_all_read(&mut self) {
+        self.mark_everything_read();
+    }
+
+    /// The tray's "Do Not Disturb": flips the switch Settings has.
+    pub fn tray_toggle_dnd(&mut self) {
+        self.chat.toggle_dnd();
+    }
+
+    /// The tray's "Direct messages": open the first thread with unread messages. False if there
+    /// is none (read since the menu was drawn).
+    pub fn tray_open_direct_messages(&mut self) -> bool {
+        match self.chat.first_unread_dm() {
+            Some((room, peer)) => self.open_dm_thread(&room, &peer),
+            None => false,
+        }
+    }
+
+    /// The tray's "Update available - restart": what the update block's Restart does.
+    pub fn tray_restart_to_update(&mut self) {
+        self.restart_to_update();
+    }
+
+    /// The tray's "Start River when I log in": the Settings switch. A failure has no Settings
+    /// page open to show it on, so it is said as a notification.
+    pub fn tray_toggle_start_at_login(&mut self) {
+        self.chat.toggle_start_at_login();
+        self.say_login_error();
+    }
+
+    /// The first-run card's OK. A login item that could not be written is said on the card and
+    /// as a notification (the window may be on another desktop).
+    pub fn confirm_first_run(&mut self) {
+        self.chat.confirm_first_run();
+        self.say_login_error();
+    }
+
+    fn say_login_error(&mut self) {
+        if let Some(why) = self.chat.start_at_login_error().map(str::to_owned) {
+            self.send_notice(
+                "Couldn't change Start at login".into(),
+                format!("Couldn't change Start at login: {why}"),
+            );
         }
     }
 
@@ -970,6 +1156,7 @@ impl RiverApp {
             0,
         );
         chat.node.choice = choice;
+        chat.keep_device_settings(&mut self.chat);
         if let Some(link) = &self.link {
             let sink = link.clone();
             chat.set_sink(Box::new(move |command| sink.send(command)));
@@ -982,6 +1169,8 @@ impl RiverApp {
         self.missed = Default::default();
         self.limiter = Default::default();
         self.reported_unread = None;
+        self.reported_connection = None;
+        self.reported_menu = None;
         if let Some(ctl) = &self.ctl {
             ctl.check();
         }
@@ -1188,6 +1377,30 @@ impl chat::BackgroundHost for PreviewBackground {
     }
 }
 
+/// A shell on a first run: the setup screen offers "Start River when I log in", ticked.
+struct PreviewFirstRun;
+
+impl chat::BackgroundHost for PreviewFirstRun {
+    fn tray_available(&self) -> bool {
+        true
+    }
+    fn close_to_tray(&self) -> bool {
+        true
+    }
+    fn set_close_to_tray(&self, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn start_at_login(&self) -> bool {
+        false
+    }
+    fn set_start_at_login(&self, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn first_run(&self) -> bool {
+        true
+    }
+}
+
 /// The chat screen with "Node status" open, the link in `link`, after `edit` set what the node
 /// answered and what went wrong.
 fn node_status_scene(
@@ -1246,6 +1459,13 @@ fn diagnostics_scene(s: &mut RiverApp) {
     identity_scene(s, |c| {
         c.diagnostics = Some(chat::DiagnosticsUi::new(std::sync::Arc::new(PreviewLog)));
         c.settings.open_at(chat::settings::Section::Diagnostics)
+    });
+}
+
+fn about_scene(s: &mut RiverApp) {
+    identity_scene(s, |c| {
+        c.update.node_version = Some("0.2.160".into());
+        c.settings.open_at(chat::settings::Section::About)
     });
 }
 
@@ -1438,7 +1658,54 @@ pub type Scene = (&'static str, fn(&mut RiverApp));
 /// One scene per screen. CI renders every one of them.
 pub const SCENES: &[Scene] = &[
     ("checking", |s| s.setup = Setup::Checking),
+    ("chat-first-run", |s| {
+        connect(s);
+        s.chat.background = Some(chat::BackgroundUi::new(std::sync::Arc::new(
+            PreviewFirstRun,
+        )));
+    }),
     ("not-installed", |s| s.setup = Setup::NotInstalled),
+    ("self-install", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Offer,
+        ))
+    }),
+    ("self-install-update", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Update {
+                installed: "0.1.3".into(),
+            },
+            "0.1.4",
+            self_install::Stage::Offer,
+        ))
+    }),
+    ("self-install-working", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Working,
+        ))
+    }),
+    ("self-install-done", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Update {
+                installed: "0.1.3".into(),
+            },
+            "0.1.4",
+            self_install::Stage::Done(self_install::STILL_RUNNING.into()),
+        ))
+    }),
+    ("self-install-failed", |s| {
+        s.self_install = Some(self_install::SelfInstall::preview(
+            self_install::Kind::Fresh,
+            "0.1.4",
+            self_install::Stage::Failed(
+                "couldn't copy River to C:\\Users\\Ana\\AppData\\Local\\Programs\\River: access is denied".into(),
+            ),
+        ))
+    }),
     ("finding-release", |s| {
         s.setup = Setup::Installing(InstallStep::FindingRelease)
     }),
@@ -2030,6 +2297,39 @@ pub const SCENES: &[Scene] = &[
     // top, and a member whose inviter left, listed last), then searched: with matches, and
     // with none.
     ("chat-members-tree", |s| members_scene(s, None)),
+    // A member whose name imitates the owner's (a Cyrillic "а"), with a message: the warning
+    // beside their name in the list and on their author line.
+    ("chat-similar-name", |s| {
+        use chat::model::{Member, Message, Role};
+        connect(s);
+        s.chat.edit_rooms(|rooms| {
+            let room = &mut rooms[0];
+            let owner = room
+                .members
+                .iter()
+                .find(|m| m.role == Role::Owner)
+                .map(|m| m.id);
+            let mut m = Member::new(70, "M\u{0430}ya Chen", Role::Member);
+            m.invited_by = owner;
+            room.members.push(m);
+            let last = room.messages.last();
+            let (id, time) = (last.map_or(0, |m| m.id) + 1, last.map_or(0, |m| m.time));
+            room.messages.push(Message {
+                id,
+                key: format!("similar-{id}"),
+                author: 70,
+                time,
+                text: "Hi all, I just joined.".into(),
+                source: String::new(),
+                md: String::new(),
+                reply_to: None,
+                reply_gone: false,
+                reactions: Vec::new(),
+                edited: false,
+                pending: None,
+            });
+        });
+    }),
     ("chat-members-search", |s| members_scene(s, Some("an"))),
     ("chat-members-search-none", |s| {
         members_scene(s, Some("zzz"))
@@ -2570,6 +2870,8 @@ pub const SCENES: &[Scene] = &[
         })
     }),
     ("chat-settings-diagnostics", diagnostics_scene),
+    ("chat-settings-about", about_scene),
+    ("chat-settings-about-narrow", about_scene),
     ("chat-settings-background", |s| background_scene(s, true)),
     ("chat-settings-background-narrow", |s| {
         background_scene(s, true)
@@ -2692,6 +2994,18 @@ pub const SCENES: &[Scene] = &[
     ("chat-room-details-owner-full", |s| {
         details_scene(s, chat::example::EMPTY_ROOM, |_, _| {});
         fill_room(s, chat::example::EMPTY_ROOM);
+    }),
+    // The room list's menu: right-click a room to move it up or down, as the web UI's drag does.
+    ("chat-room-list-menu", |s| {
+        connect(s);
+        s.chat.source = chat::Source::Node(chat::LinkStatus::Live);
+        let rooms = chat::example::data().rooms;
+        s.chat
+            .show_node_rooms(rooms, None, chat::LinkStatus::Live, 29_000_000);
+        s.chat.room_menu = Some((
+            "rust-help".to_owned(),
+            rune::PointerPress { x: 120.0, y: 268.0 },
+        ));
     }),
     // Leave room: the question as a member and as the owner sees it.
     ("chat-room-leave-member", |s| {
@@ -3045,16 +3359,48 @@ pub fn app(make: impl FnOnce(AppHandle<RiverApp>) -> RiverApp + 'static) -> rune
     app.init(move || make(handle))
 }
 
+/// The window a Windows `river.exe` opens to offer installing itself, before (and instead of)
+/// the app. `kind` says what installing would do to what is already there.
+pub fn self_install_app(
+    host: std::sync::Arc<dyn self_install::SelfInstallHost>,
+    kind: self_install::Kind,
+    version: &str,
+) -> rune::App<RiverApp> {
+    let version = version.to_owned();
+    let spec = AppSpec {
+        size: SELF_INSTALL_SIZE,
+        min_size: Some(SELF_INSTALL_SIZE),
+        ..spec()
+    };
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    app.init(move || {
+        let mut s = RiverApp::detached();
+        s.self_install = Some(self_install::SelfInstall::live(
+            kind, &version, host, handle,
+        ));
+        s
+    })
+}
+
+/// The install window's size, in points: the card with room around it.
+pub const SELF_INSTALL_SIZE: (f32, f32) = (560.0, 520.0);
+
 pub fn view(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
+    // The theme of this frame: the Appearance setting, or the system's when it says so.
+    chat::style::set_dark(s.chat.theme().dark(cx.system_dark()));
     chat::zoom::apply(&s.chat, cx, |cx| screen(s, cx))
 }
 
 fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
-    // River is dark-only for now, like the chat screen; the setup screens match it.
+    // The setup screens use the chat screen's palette and theme.
     let palette = chat::style::palette();
-    let k = Kit::neutral(true);
+    let k = Kit::neutral(chat::style::is_dark());
     let logo = s.logo.as_ref().map(|l| l.image.pixels());
     let t = (&palette, logo);
+    if let Some(install) = &s.self_install {
+        return self_install_screen(install, t, &k, &palette);
+    }
     let node = &s.chat.node.choice;
     let existing = node.is_existing_node();
     let at = node.address.authority();
@@ -3204,6 +3550,83 @@ fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
                 .key("node-status-open"),
         ),
         layer,
+    )
+}
+
+/// The offer to install this `river.exe` for the user ([`self_install`]).
+fn self_install_screen(
+    i: &self_install::SelfInstall,
+    t: Look,
+    k: &Kit,
+    palette: &chat::style::Palette,
+) -> El {
+    use self_install::Stage;
+    let install_button = |label: &str| {
+        Button::new(label.to_owned())
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut RiverApp| {
+                if let Some(i) = s.self_install.as_mut() {
+                    i.start();
+                }
+            })
+            .build(k)
+            .key("self-install")
+    };
+    let run_button = Button::new("Run without installing")
+        .variant(ButtonVariant::Ghost)
+        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
+            if let Some(i) = s.self_install.as_mut() {
+                i.run_here(tx);
+            }
+        })
+        .build(k)
+        .key("self-install-run-here");
+    let body = match &i.stage {
+        Stage::Offer => panel(
+            t,
+            i.kind.title(),
+            &i.kind.body(&i.version),
+            None,
+            vec![install_button(i.kind.button()), run_button],
+        ),
+        Stage::Working => panel(
+            t,
+            "Installing River…",
+            "This takes a few seconds.",
+            None,
+            vec![],
+        ),
+        Stage::Done(words) => panel(
+            t,
+            "River is installed",
+            words,
+            None,
+            vec![
+                Button::new("Close")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press_tx(|_: &mut RiverApp, tx: &mut Tx| tx.quit())
+                    .build(k)
+                    .key("self-install-close"),
+            ],
+        ),
+        Stage::Failed(words) => panel(
+            t,
+            "River was not installed",
+            words,
+            None,
+            vec![install_button("Try again"), run_button],
+        ),
+    };
+    rune_kit::root(
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .center()
+            .padding(24.0)
+            .fill(palette.rail)
+            .child(body),
+        Vec::new(),
     )
 }
 
@@ -3514,6 +3937,52 @@ fn retry_button(k: &Kit) -> El {
 
 #[cfg(test)]
 mod tests {
+    /// The appearance choice is written when it changes and read back at start. Both calls are
+    /// in the code that runs in the app, not only in what tests drive (`dnd_persist` is off
+    /// in tests, so nothing here can write the real preferences file).
+    #[test]
+    fn the_appearance_choice_is_saved_and_read_back() {
+        let production = include_str!("lib.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the file's code");
+        assert!(
+            production.contains("save_pref(chat::style::MODE_PREF, mode)"),
+            "sync_dnd must save the appearance"
+        );
+        assert!(
+            production.contains(".get::<String>(chat::style::MODE_PREF)"),
+            "init must read the appearance back"
+        );
+        // What the save writes is what the load reads.
+        let dir = std::env::temp_dir().join(format!("river-theme-pref-{}", std::process::id()));
+        let path = dir.join("prefs.json");
+        let mut c = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        c.set_theme(chat::style::Mode::Dark);
+        let saved = c.take_theme_dirty().expect("a change is saved");
+        merge_pref(&path, chat::style::MODE_PREF, saved).expect("written");
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let stored = map[chat::style::MODE_PREF].as_str().expect("a string");
+        let mut fresh = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        fresh.load_theme(stored);
+        assert_eq!(fresh.theme(), chat::style::Mode::Dark);
+        assert_eq!(fresh.take_theme_dirty(), None, "loading is not a change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use rune::{Env, Runtime};
 
@@ -3692,6 +4161,9 @@ mod tests {
     #[test]
     fn every_screen_has_a_scene() {
         fn screen(app: &RiverApp) -> &'static str {
+            if app.self_install.is_some() {
+                return "self-install";
+            }
             match &app.setup {
                 Setup::Checking => "checking",
                 Setup::NotInstalled => "not-installed",
@@ -3731,7 +4203,7 @@ mod tests {
             .collect();
         covered.sort();
         covered.dedup();
-        assert_eq!(covered.len(), 18, "{covered:?}");
+        assert_eq!(covered.len(), 19, "{covered:?}");
     }
 
     /// The logo is a gradient SVG shared with the web UI; this fails if an edit there breaks
@@ -3959,12 +4431,18 @@ mod tests {
         rt.use_clipboard(board);
         rt.frame(0.0);
         let rooms = chat::example::data().rooms;
+        // Explicit `All`: these tests count every unread message, and a room with no entry is
+        // mentions and replies only.
+        let modes = rooms
+            .iter()
+            .map(|r| (r.key.clone(), rooms::modes::NotificationMode::All))
+            .collect();
         rt.update(move |s, tx| {
             s.apply_rooms(
                 RoomsUpdate::Rooms {
                     rooms,
                     open: None,
-                    modes: Default::default(),
+                    modes,
                     settled: Vec::new(),
                     status: chat::LinkStatus::Live,
                     now: 29_000_000,
@@ -5961,14 +6439,25 @@ mod tests {
                 r.messages = template;
             }
         }
+        // Every room an explicit `All` but Family, which is muted: a room with no entry is
+        // mentions and replies only, and the overview counts every unread message.
+        let modes = rooms
+            .iter()
+            .map(|r| {
+                let mode = if r.key == "family" {
+                    rooms::modes::NotificationMode::Muted
+                } else {
+                    rooms::modes::NotificationMode::All
+                };
+                (r.key.clone(), mode)
+            })
+            .collect();
         rt.update(move |s, tx| {
             s.apply_rooms(
                 RoomsUpdate::Rooms {
                     rooms,
                     open: None,
-                    modes: [("family".to_owned(), rooms::modes::NotificationMode::Muted)]
-                        .into_iter()
-                        .collect(),
+                    modes,
                     settled: Vec::new(),
                     status: chat::LinkStatus::Live,
                     now: 29_000_001,

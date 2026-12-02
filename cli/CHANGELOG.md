@@ -2,6 +2,55 @@
 
 All notable changes to riverctl will be documented in this file.
 
+## [0.2.32] - 2026-12-02
+
+### Added
+- `message list --format json` and `message stream` events carry a `mentions`
+  array: for each mention in `content`, `{start, end, member_id, verifying_key,
+  name_source}`. `start`/`end` are byte offsets into the rendered `content`
+  string (the `@` and the name); `verifying_key` is `null` when the member is
+  not known; `name_source` is `"nickname"` for the member's current public
+  nickname and `"snapshot"` for the name the message's author wrote into the
+  mention. Additive; existing fields are unchanged.
+- `member list --format json` reports `invited_by` (the inviter's member ID) and
+  `invited_by_verifying_key` (the inviter's full key) for each member. Both are
+  `null` for the owner and for provisional rows. Decide trust by the key, not the
+  8-character ID.
+
+## [0.2.31] - 2026-11-25
+
+Built against river-core 0.6.0 and the new room contract. Rooms migrate to the
+new contract automatically. (This file has no entries between 0.2.23 and this
+one.)
+
+### Changed
+- Times that a room signs (messages, bans) keep their exact signed value
+  (`SignedTime`) through encoding and decoding, instead of being rounded
+  (freenet/river#1018).
+- The room contract validates a delta incrementally rather than re-checking the
+  whole room state (freenet/river#1031), and opts in to `update_validates`, so
+  a host that supports it does not validate an update's result a second time.
+- Open (public) rooms: the provisional-member ceilings are raised, each author
+  has a cap on provisional messages, and when a room is over its provisional
+  ban cap the newest bans are kept (freenet/river#982, #1037, #1041).
+
+- Opening public admission with `room config --public-admission true` now
+  starts from conservative defaults: 8 open members (was 16) and 10% of the
+  room's message window for their messages (was half the window); difficulty
+  stays 20 bits and bans 16. It needs an acknowledgement that an unattended
+  open room can be spammed: a y/N on a terminal, or `--unattended-ok` in a
+  script (without a terminal and without the flag it refuses). This applies to
+  every re-open as well, since closing clears the policy; explicit flags still
+  win. Closing is never gated. (freenet/river#1052)
+
+### Fixed
+- The chat delegate reports a failed secret write during key rotation instead
+  of dropping it (freenet/river#1006, #1038).
+
+river-core 0.6.0: adds `SignedTime`, the room-state changes above, and the
+contract opt-in. Any river-core version change re-keys the room contract and
+the chat delegate; the outgoing generation is registered.
+
 ## [0.2.23] - Unreleased
 
 ### Added

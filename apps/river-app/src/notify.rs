@@ -87,6 +87,38 @@ pub struct Notification {
     pub reply: bool,
 }
 
+/// A room that counts toward the unread total, as the tray menu lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRoom {
+    pub key: String,
+    pub name: String,
+    /// What [`crate::chat::Chat::unread_of`] says: follows the room's notification mode.
+    pub count: usize,
+}
+
+/// What a tray menu shows besides the connection and the total: it is reported to the
+/// notifier whenever any of it changes ([`Notifier::set_menu`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayMenu {
+    /// Up to [`TRAY_UNREAD_ROOMS`] rooms with unread messages that count, the one with the
+    /// newest message first.
+    pub unread_rooms: Vec<UnreadRoom>,
+    /// Whether do not disturb is on now (the switch or the schedule).
+    pub dnd: bool,
+    /// Whether the switch is on (the item can be unticked); with `dnd` and no switch, only the
+    /// daily schedule has it on.
+    pub dnd_switch: bool,
+    /// Unread direct messages (the part of the badge the rooms do not account for).
+    pub dm_unread: usize,
+    /// Whether a downloaded update is waiting for a restart.
+    pub update_ready: bool,
+    /// Whether River starts at login; `None` where the shell has no such setting.
+    pub start_at_login: Option<bool>,
+}
+
+/// The most rooms the tray menu lists.
+pub const TRAY_UNREAD_ROOMS: usize = 5;
+
 /// How a shell shows notifications and the unread count. Called on the UI thread: an
 /// implementation must not block, so it hands the work to a thread of its own.
 pub trait Notifier {
@@ -97,6 +129,15 @@ pub trait Notifier {
     /// The number of unread messages across all rooms, for a dock badge or taskbar overlay.
     /// Called when the number changes, with 0 when everything is read.
     fn set_unread(&self, total: usize);
+    /// How the connection to the node stands, for a tray tooltip. Called when it changes.
+    fn set_connection(&self, _: crate::chat::node_status::Connection) {}
+    /// What the tray menu lists besides those. Called when it changes.
+    fn set_menu(&self, _: TrayMenu) {}
+    /// [`Notifier::set_menu`] for a menu that must be drawn again even if it is the one already
+    /// shown: a check item was chosen, and the menu may have flipped its own tick.
+    fn set_menu_forced(&self, menu: TrayMenu) {
+        self.set_menu(menu);
+    }
 }
 
 /// The notifier of a headless run or a shell without one: shows nothing.
@@ -734,6 +775,7 @@ mod tests {
     struct Recorder {
         shown: Rc<RefCell<Vec<Notification>>>,
         unread: Rc<RefCell<Vec<usize>>>,
+        connection: Rc<RefCell<Vec<crate::chat::node_status::Connection>>>,
         /// Refuse to queue, as a backed-up shell does.
         full: Rc<std::cell::Cell<bool>>,
     }
@@ -749,13 +791,25 @@ mod tests {
         fn set_unread(&self, total: usize) {
             self.unread.borrow_mut().push(total);
         }
+        fn set_connection(&self, c: crate::chat::node_status::Connection) {
+            self.connection.borrow_mut().push(c);
+        }
     }
 
     /// An app on the example rooms with the web UI's two rooms shown live, and a recorder.
     fn live() -> (RiverApp, Recorder, Vec<Room>) {
+        live_with(true)
+    }
+
+    /// `live`, with every room an explicit `All` when `all`. Most of these tests are about
+    /// every message notifying, and a room with no entry is mentions and replies only.
+    fn live_with(all: bool) -> (RiverApp, Recorder, Vec<Room>) {
         let rec = Recorder::default();
         let mut s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
         let rooms = example::data().rooms;
+        if all {
+            s.chat.notify_all_in(&rooms);
+        }
         s.chat
             .show_node_rooms(rooms.clone(), None, LinkStatus::Live, 1000);
         // A second live update, so the next is compared with something live.
@@ -1389,6 +1443,8 @@ mod tests {
         let rec = Recorder::default();
         let mut s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
         s.chat.source = crate::chat::Source::Node(LinkStatus::Live);
+        let all = example::data().rooms;
+        s.chat.notify_all_in(&all);
         s.chat.edit_rooms(|rooms| rooms[1].unread = 4);
         let mut rt = Runtime::new(
             s,
@@ -1409,6 +1465,174 @@ mod tests {
             vec![total],
             "told once, not every frame"
         );
+    }
+
+    /// One frame, as the window runs it; what the notifier last heard.
+    fn frame_of(rt: &mut Runtime<RiverApp>, rec: &Recorder) -> Option<usize> {
+        rt.frame(1.0 / 60.0);
+        rec.unread.borrow().last().copied()
+    }
+
+    /// The badge is told the number the title shows, and only when it changes.
+    #[test]
+    fn the_badge_count_is_the_title_count_through_every_change() {
+        let rec = Recorder::default();
+        let mut s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
+        s.chat.source = crate::chat::Source::Node(LinkStatus::Live);
+        // Explicit `All`: these tests count every unread message.
+        let all = s.chat.rooms().to_vec();
+        s.chat.notify_all_in(&all);
+        s.chat
+            .edit_rooms(|r| r.iter_mut().for_each(|r| r.unread = 0));
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (900.0, 700.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.poll = crate::spec().poll;
+        rt.frame(0.0);
+        // Nothing unread: the first frame still tells the badge, so a stale one is cleared.
+        assert_eq!(frame_of(&mut rt, &rec), Some(0));
+        let heard = rec.unread.borrow().len();
+        frame_of(&mut rt, &rec);
+        assert_eq!(
+            rec.unread.borrow().len(),
+            heard,
+            "an unchanged count sends nothing"
+        );
+
+        // New messages in a room that is not open.
+        let open = rt.state.chat.room().unwrap().key.clone();
+        let other = rt
+            .state
+            .chat
+            .rooms()
+            .iter()
+            .find(|r| r.key != open)
+            .unwrap()
+            .key
+            .clone();
+        rt.state.chat.edit_rooms(|r| {
+            r.iter_mut().find(|r| r.key == other).unwrap().unread = 3;
+        });
+        assert_eq!(frame_of(&mut rt, &rec), Some(3));
+        assert_eq!(rt.state.unread(), 3, "the title counts the same");
+
+        // Messages missed in the open room while the window is not focused.
+        rt.state.missed = (open.clone(), 2);
+        assert_eq!(frame_of(&mut rt, &rec), Some(5));
+        assert_eq!(rt.state.unread(), 5);
+
+        // Opening the other room clears its count; the missed ones stay until the person returns.
+        rt.state.open_room(&other);
+        assert_eq!(frame_of(&mut rt, &rec), Some(rt.state.unread()));
+        rt.state.missed = Default::default();
+        assert_eq!(frame_of(&mut rt, &rec), Some(0));
+        assert_eq!(rt.state.unread(), 0);
+    }
+
+    /// Resetting the reported count (as a node switch does) makes the badge hear it again.
+    #[test]
+    fn resetting_the_reported_count_makes_the_badge_hear_it_again() {
+        let rec = Recorder::default();
+        let mut s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
+        s.chat.source = crate::chat::Source::Node(LinkStatus::Live);
+        // Explicit `All`: these tests count every unread message.
+        let all = s.chat.rooms().to_vec();
+        s.chat.notify_all_in(&all);
+        s.chat
+            .edit_rooms(|r| r.iter_mut().for_each(|r| r.unread = 0));
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (900.0, 700.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.poll = crate::spec().poll;
+        rt.frame(0.0);
+        assert_eq!(frame_of(&mut rt, &rec), Some(0));
+        rt.state.reported_unread = None;
+        let heard = rec.unread.borrow().len();
+        frame_of(&mut rt, &rec);
+        assert_eq!(rec.unread.borrow().len(), heard + 1);
+    }
+
+    #[test]
+    fn the_notifier_hears_the_connection_state_once_per_change() {
+        use crate::chat::node_status::{Connection, connection_of};
+        let rec = Recorder::default();
+        // Example rooms (no node source): the gate that stops the count here must not stop this.
+        let s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
+        assert!(matches!(s.chat.source, crate::chat::Source::Example));
+        let first = connection_of(&s.setup, &s.access, s.chat.source);
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (900.0, 700.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.poll = crate::spec().poll;
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(*rec.connection.borrow(), vec![first]);
+        rt.state.setup = crate::Setup::Connected {
+            version: String::new(),
+        };
+        rt.state.access = crate::Access::Unreachable(String::new());
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            *rec.connection.borrow(),
+            vec![first, Connection::Unreachable]
+        );
+    }
+
+    #[test]
+    fn a_click_just_after_focus_was_lost_still_finds_the_window_in_front() {
+        use std::time::Duration;
+        let grace = Duration::from_millis(500);
+        let mut s = RiverApp::detached();
+        let now = Instant::now();
+        assert!(
+            !s.recently_in_front(now, grace),
+            "windowless start, no focus yet"
+        );
+        s.shown_by_tray();
+        assert!(
+            s.recently_in_front(now, grace),
+            "shown, and no focus event ever came"
+        );
+        let mut s = RiverApp::detached();
+        s.focus_changed(true);
+        s.focus_changed(false);
+        let lost = s.blurred_at.expect("the loss is stamped");
+        assert!(s.recently_in_front(lost + Duration::from_millis(100), grace));
+        assert!(!s.recently_in_front(lost + Duration::from_millis(900), grace));
+        s.focus_changed(true);
+        s.hidden_by_tray();
+        assert!(
+            !s.recently_in_front(Instant::now(), grace),
+            "hiding clears it"
+        );
+        // With no focus event ever, hiding still leaves the next show on the fallback.
+        let mut s = RiverApp::detached();
+        s.shown_by_tray();
+        s.hidden_by_tray();
+        assert!(!s.window_in_front());
+        s.shown_by_tray();
+        assert!(s.window_in_front(), "focus_known was not set by the hide");
+        s.hidden_by_tray();
+        assert!(!s.window_in_front());
     }
 
     #[test]
@@ -1611,6 +1835,7 @@ mod tests {
         at(&mut s, vec![], LinkStatus::Loading, 0);
         at(&mut s, vec![], LinkStatus::Live, 1);
         let base = example::data().rooms[0].clone();
+        s.chat.notify_all_in(std::slice::from_ref(&base));
         let mut joined = base.clone();
         joined.messages.clear();
         at(&mut s, vec![joined.clone()], LinkStatus::Live, 2);
@@ -1885,6 +2110,69 @@ mod tests {
         let n = shown(&rec);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].room_key, rooms[1].key);
+    }
+
+    /// A room nobody configured notifies only for what mentions or replies to you; an
+    /// explicit `All` notifies for everything.
+    #[test]
+    fn a_room_with_no_entry_notifies_only_for_mentions_and_replies() {
+        let (mut s, rec, rooms) = live_with(false);
+        deliver(
+            &mut s,
+            with(&rooms, 0, vec![from_other(&rooms[0], "p", "plain")]),
+        );
+        assert!(shown(&rec).is_empty(), "a plain message must not notify");
+        deliver(
+            &mut s,
+            with(
+                &rooms,
+                0,
+                vec![
+                    from_other(&rooms[0], "p", "plain"),
+                    mention_of_you(&rooms[0], "m"),
+                ],
+            ),
+        );
+        assert_eq!(shown(&rec).len(), 1, "the mention notifies");
+        set_mode(&mut s, &rooms[0], NotificationMode::All);
+        deliver(
+            &mut s,
+            with(
+                &rooms,
+                0,
+                vec![
+                    from_other(&rooms[0], "p", "plain"),
+                    mention_of_you(&rooms[0], "m"),
+                    from_other(&rooms[0], "q", "plain again"),
+                ],
+            ),
+        );
+        assert!(
+            shown(&rec).len() > 1,
+            "an explicit All notifies for plain messages"
+        );
+    }
+
+    /// The title count of a room with no entry counts only mentions and replies.
+    #[test]
+    fn the_unread_count_of_a_room_with_no_entry_is_mentions_and_replies() {
+        let (mut s, _rec, rooms) = live_with(false);
+        let room = &rooms[1];
+        let mut next = rooms.clone();
+        next[1].messages.extend([
+            from_other(room, "a", "noise"),
+            mention_of_you(room, "b"),
+            reply_to(room, "c", room.me),
+        ]);
+        next[1].unread = 3;
+        s.chat.select(&rooms[0].key);
+        s.chat.edit_rooms(|r| *r = next.clone());
+        let count = |s: &RiverApp| s.chat.unread_of(&s.chat.rooms()[1]);
+        assert_eq!(count(&s), 2);
+        set_mode(&mut s, room, NotificationMode::All);
+        assert_eq!(count(&s), 3);
+        set_mode(&mut s, room, NotificationMode::Muted);
+        assert_eq!(count(&s), 0);
     }
 
     #[test]

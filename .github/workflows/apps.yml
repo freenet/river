@@ -23,6 +23,8 @@ on:
       - 'Cargo.lock'
       - 'ui/assets/river_logo.svg'
       - 'ui/src/util/share_link.rs'
+      - 'ui/src/public_room.rs'
+      - 'published-contract/contract-id.txt'
       - 'ui/src/util/share-link-vectors.json'
       - 'ui/src/util/confusable.rs'
       - 'ui/src/util/display_name.rs'
@@ -47,6 +49,8 @@ on:
       - 'Cargo.lock'
       - 'ui/assets/river_logo.svg'
       - 'ui/src/util/share_link.rs'
+      - 'ui/src/public_room.rs'
+      - 'published-contract/contract-id.txt'
       - 'ui/src/util/share-link-vectors.json'
       - 'ui/src/util/confusable.rs'
       - 'ui/src/util/display_name.rs'
@@ -106,6 +110,9 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # The Authenticode test must find the release exe the Windows step fetches.
+      RIVER_REQUIRE_SIGNED_RELEASE_EXE: ${{ matrix.os == 'windows-latest' && '1' || '' }}
     defaults:
       run:
         working-directory: apps
@@ -122,6 +129,34 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+
+      # A real Azure-signed river.exe for the Authenticode test
+      # (src/update/authenticode.rs, a_river_release_is_signed_by_freenet), which fails on CI
+      # without it. Pinned to a published release so the test does not move under a PR.
+      - name: Fetch a signed River release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'signed-river'
+          gh release download river-desktop-v0.1.1 --repo $env:GITHUB_REPOSITORY -p 'River-0.1.1-windows-x86_64.zip' -D $d
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          $zip = Join-Path $d 'River-0.1.1-windows-x86_64.zip'
+          # The release's SHA256SUMS.txt entry, so a re-uploaded asset cannot move the test.
+          $want = '7d86ddc92d9c4fc58cd6ad2d0a5c6210f1a1c88dfc9581288dc3f9b649554929'
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower() -ne $want) { throw "the 0.1.1 Windows zip is not the released one" }
+          Expand-Archive -Path $zip -DestinationPath $d -Force
+          $exe = Join-Path $d 'River\river.exe'
+          if (-not (Test-Path $exe)) { throw "no river.exe in the release zip" }
+          # The same signer test release-desktop.yml's "Verify the signature inside the zip"
+          # applies, proved here on a real release (that step runs only on a tag).
+          $sig = Get-AuthenticodeSignature $exe
+          $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
+          if ($sig.Status -ne 'Valid' -or -not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
+            throw "release-desktop.yml's signer check would refuse $exe : $($sig.Status) / $($sig.SignerCertificate.Subject)"
+          }
+          "RIVER_SIGNED_RELEASE_EXE=$exe" >> $env:GITHUB_ENV
 
       - name: Tests
         run: cargo test --locked
@@ -223,6 +258,23 @@ jobs:
             test -s "snapshots/$scene.png"
           done
 
+          # The same app on a light system: a few screens that cover the chat
+          # screen, a dialog, a warning and a setup card, for review. Each must
+          # differ from its dark render.
+          for scene in chat chat-settings-appearance chat-settings-about chat-similar-name not-installed-node-warning; do
+            ./target/debug/river --snap "snapshots/light-$scene.png" --scene "$scene" --scale 2 --theme light
+            test -s "snapshots/light-$scene.png"
+            # rune treats any --theme other than "light" as dark, so a light render
+            # that is byte-identical to the dark one did not render light.
+            ./target/debug/river --snap "snapshots/dark-$scene.png" --scene "$scene" --scale 2 --theme dark
+            test -s "snapshots/dark-$scene.png"
+            # (`! cmp` would not fail the step: set -e ignores a negated command.)
+            if cmp -s "snapshots/light-$scene.png" "snapshots/dark-$scene.png"; then
+              echo "::error::light-$scene.png is identical to the dark render"
+              exit 1
+            fi
+          done
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -263,6 +315,21 @@ jobs:
       # refused with the installed binary unchanged (see the script's header).
       - name: Self-update checks
         run: scripts/update-ci.sh
+
+      # The daily manifest re-sign (scripts/resign-update-manifest.sh) against a local server,
+      # a local repository and stubbed gh and sendmail: it re-signs to the same release, never
+      # evaluates an unverified manifest, and mails on each refusal (see the script's header).
+      - name: Manifest re-sign checks
+        run: scripts/resign-ci.sh
+
+      # The Linux install script (desktop/packaging/install.sh, served from
+      # freenet.org/river/install.sh) against a local server: installs, upgrades in place,
+      # and refuses a bad SHA-256, disagreeing checksums and a wrong size.
+      - name: Install script checks
+        run: |
+          shellcheck -s sh desktop/packaging/install.sh
+          shellcheck scripts/install-sh-test.sh
+          scripts/install-sh-test.sh
 
   # The app on two Freenet nodes River never ran on (apps/scripts/fresh-node-e2e.sh):
   # it registers the chat delegate on each, creates a room and an invitation on one,

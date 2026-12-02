@@ -25,6 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ed25519-dalek = "2"
+# The update-key record (src/update/keyrecord.rs): the same versions river-app uses.
+freenet-migrate = "0.8"
+bs58 = "0.5"
+toml = "0.8"
 hex = "0.4"
 flate2 = "1"
 tar = "0.4"
@@ -34,6 +38,10 @@ directories = "6"
 png = "0.18"
 # The single-instance token.
 getrandom = "0.3"
+# The graphics adapters in the diagnostics report (src/system_info.rs): the wgpu and pollster
+# rune already builds, so nothing new is compiled.
+wgpu = { version = "30.0.1", default-features = false }
+pollster = "1.0"
 
 # The diagnostics log (src/log.rs) points fd 2 at a file with dup2. Already in the lockfile.
 [target.'cfg(unix)'.dependencies]
@@ -51,16 +59,24 @@ ksni = { version = "0.3", default-features = false, features = ["async-io", "blo
 # uses ksni above instead.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.26", default-features = false }
+# Self-update: reads river.exe out of the Windows release zip (src/update/windows.rs), and on
+# macOS checks the release zip's names and links before `ditto` unpacks it (src/update/
+# macos.rs). Deflate through flate2, which the Linux tarball path already uses; no other codecs.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 # macOS uses UNUserNotificationCenter (the default NSUserNotification backend is deprecated).
 [target.'cfg(target_os = "macos")'.dependencies]
 notify-rust = { version = "4.19", default-features = false, features = ["preview-macos-un"] }
 
-# Windows toasts, and the registry and shell calls that give them River's name and icon. The
-# same windows-sys version rune already uses.
+# Windows toasts, and the registry and shell calls that give them River's name and icon; and
+# the Authenticode check of a new river.exe (src/update/authenticode.rs). The same windows-sys
+# version rune already uses.
 [target.'cfg(windows)'.dependencies]
 notify-rust = { version = "4.19", default-features = false }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The Start menu shortcut (src/winstall/imp.rs): IShellLink is a COM interface, which windows-sys
+# does not wrap. Already in the lockfile, through the toast stack.
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # Icon and version resource for river.exe (build.rs). Windows only, so Linux and macOS builds
 # never compile it.

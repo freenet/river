@@ -617,6 +617,13 @@ struct World {
     key_stores: Vec<([u8; 32], [u8; 32], bool)>,
     /// Every `GetPublicKey` received.
     key_reads: Vec<[u8; 32]>,
+    /// Every `EnsureRoomSubscription` received: the room, the correlator, the contract id, and
+    /// whether the delegate held a key for the room when it arrived.
+    ensures: Vec<([u8; 32], u64, [u8; 32], bool)>,
+    /// The delegate refuses every `EnsureRoomSubscription`.
+    refuse_ensure: bool,
+    /// The delegate never answers `EnsureRoomSubscription`.
+    silent_ensure: bool,
     /// How the delegate answers the signing key requests.
     key_play: KeyPlay,
     /// The connection a key request was left unanswered on, until another connection.
@@ -1331,6 +1338,30 @@ fn answer(world: &Mutex<World>, n: usize, bytes: &[u8]) -> Vec<Vec<u8>> {
                                 room_key,
                                 result: Ok(()),
                             }
+                        }
+                    }
+                    // `handle_ensure_room_subscription`: refuses without the room's key.
+                    ChatDelegateRequestMsg::EnsureRoomSubscription {
+                        room_owner_vk,
+                        request_id,
+                        contract_id,
+                    } => {
+                        let held = w.signing_keys.contains_key(&room_owner_vk);
+                        w.ensures
+                            .push((room_owner_vk, request_id, contract_id, held));
+                        if w.silent_ensure {
+                            continue;
+                        }
+                        ChatDelegateResponseMsg::EnsureRoomSubscriptionResponse {
+                            room_owner_vk,
+                            request_id,
+                            result: if w.refuse_ensure {
+                                Err("refused".into())
+                            } else if held {
+                                Ok(())
+                            } else {
+                                Err("no signing key".into())
+                            },
                         }
                     }
                     other => panic!("the app sent a request it must not: {other:?}"),
@@ -4333,6 +4364,109 @@ fn a_created_rooms_signing_key_is_stored_once_under_the_owner_key() {
     });
 }
 
+/// A session whose watch has confirmed this build's room contract is current, with a created
+/// room beside "A", both the user's own.
+fn create_and_wait_confirmed(node: &FakeNode, label: &str) -> (Running, PathBuf) {
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let source = Arc::new(FakePointers::default());
+    let (session, dir) = following_watched(
+        node,
+        &[&a],
+        label,
+        Outbox::default(),
+        watched(&source, Some(1)),
+    );
+    session.list(Action::CreateRoom {
+        name: "Book club".into(),
+        nickname: "Ada".into(),
+        private: false,
+    });
+    session.wait_rooms("the new room is in the list", |r, _, _| {
+        r.iter().any(|r| r.name == "Book club")
+    });
+    (session, dir)
+}
+
+/// Both rooms here are the user's own (the created one, and "A", which holds its own key):
+/// once a room's key is stored and verified, and the watch has confirmed the build, the
+/// delegate is asked to follow it, once, with the room's contract id and the key already held.
+#[test]
+fn an_owned_room_is_registered_with_the_delegate_once_after_its_key() {
+    let node = fake_node(vec![]);
+    let (session, _dir) = create_and_wait_confirmed(&node, "key-ensure");
+    session.wait_until("both rooms were registered", || {
+        node.with(|w| w.ensures.len() >= 2)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    node.with(|w| {
+        assert_eq!(w.ensures.len(), 2, "{:?}", w.ensures);
+        assert_ne!(w.ensures[0].0, w.ensures[1].0, "one each");
+        for (room, _, contract, held) in &w.ensures {
+            assert!(held, "asked before the key was the delegate's");
+            let owner = VerifyingKey::from_bytes(room).unwrap();
+            assert_eq!(
+                *contract,
+                super::super::delegate::independent_contract_id(&owner)
+            );
+        }
+    });
+}
+
+/// With no confirmation that this build's room contract is current (a watch with nothing to
+/// watch, as an unreachable pointer leaves it), keys are stored and nothing is asked.
+#[test]
+fn nothing_is_registered_without_the_generation_watchs_confirmation() {
+    let node = fake_node(vec![]);
+    let (session, _dir) = create_and_wait(&node, "key-no-ensure");
+    session.wait_until("both keys are in the delegate", || {
+        node.with(|w| w.signing_keys.len() == 2)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(node.with(|w| w.ensures.is_empty()));
+}
+
+/// A refusal is taken quietly: asked once per room, no more, and the connection stays.
+#[test]
+fn a_refused_registration_is_not_repeated_and_does_not_reconnect() {
+    let node = fake_node(vec![]);
+    node.with(|w| w.refuse_ensure = true);
+    let (session, _dir) = create_and_wait_confirmed(&node, "key-ensure-refused");
+    session.wait_until("both rooms were asked", || {
+        node.with(|w| w.ensures.len() >= 2)
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    node.with(|w| {
+        assert_eq!(w.ensures.len(), 2, "{:?}", w.ensures);
+        assert_eq!(w.connections.len(), 1, "no reconnect for a refusal");
+    });
+}
+
+/// An ask the delegate never answers retires the connection once (a late error would name no
+/// request), and each room is asked once in all: the reconnect does not repeat it.
+#[test]
+fn an_unanswered_registration_retires_the_connection_once_and_is_not_repeated() {
+    let node = fake_node(vec![]);
+    node.with(|w| w.silent_ensure = true);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let source = Arc::new(FakePointers::default());
+    let (session, _dir) = following_watched(
+        &node,
+        &[&a],
+        "key-ensure-silent",
+        Outbox::default(),
+        watched(&source, Some(1)),
+    );
+    session.wait_until(
+        "the ask went unanswered and the connection was replaced",
+        || node.with(|w| !w.ensures.is_empty() && w.connections.len() >= 2),
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    node.with(|w| {
+        assert_eq!(w.ensures.len(), 1, "asked again: {:?}", w.ensures);
+        assert_eq!(w.connections.len(), 2, "a reconnect loop");
+    });
+}
+
 /// A join's key is the invitee's own key, under the room owner's key.
 #[test]
 fn a_joined_rooms_signing_key_is_the_members_under_the_owner_key() {
@@ -4359,6 +4493,12 @@ fn a_joined_rooms_signing_key_is_the_members_under_the_owner_key() {
     });
     std::thread::sleep(Duration::from_millis(300));
     node.with(|w| {
+        // The joined room is not the user's own: the delegate is never asked to follow it.
+        assert!(
+            w.ensures.iter().all(|(r, ..)| *r != room.vk().to_bytes()),
+            "{:?}",
+            w.ensures
+        );
         let joined = key_stores_besides(w, &other.vk());
         assert_eq!(
             joined,
@@ -11077,4 +11217,287 @@ fn leaving_a_room_removes_its_record_of_deletions() {
     });
     let after = PurgeRecord::open(&dir);
     assert!(after.for_room(&b.vk()).is_some(), "the other room's stays");
+}
+
+// Room order and read position ---------------------------------------------------------------------
+
+/// `a`'s room with `others` messages from other members after its own, oldest first.
+fn room_read_by_others(seed: u8, others: usize) -> (TestRoom, Vec<MessageId>) {
+    let mut room = TestRoom::new(seed, "A", 1, &["mine"]);
+    let stranger = SigningKey::from_bytes(&[200 + seed; 32]);
+    let base = SystemTime::now();
+    for i in 0..others {
+        room.state.recent_messages.messages.push(message(
+            &stranger,
+            base + Duration::from_secs(i as u64 + 1),
+            &format!("theirs {i}"),
+        ));
+    }
+    let ids = room
+        .state
+        .recent_messages
+        .messages
+        .iter()
+        .map(|m| m.id())
+        .collect();
+    (room, ids)
+}
+
+fn key_of(room: &TestRoom) -> String {
+    bs58::encode(room.vk().to_bytes()).into_string()
+}
+
+fn unread_of(rooms: &Rooms, room: &TestRoom) -> usize {
+    shown(rooms, room).view(&local_minutes).unread
+}
+
+#[test]
+fn a_move_is_shown_at_once_stored_beside_the_web_uis_order_and_kept_over_an_older_read() {
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let b = TestRoom::new(2, "B", 1, &["b1"]);
+    let c = TestRoom::new(3, "C", 1, &["c1"]);
+    let mut rooms = Rooms::default();
+    let mut first = loaded(vec![a.stored(), b.stored(), c.stored()]);
+    first.meta.room_order = vec![a.vk(), b.vk(), c.vk()];
+    rooms.replace(first);
+    let order = |rooms: &Rooms| -> Vec<VerifyingKey> {
+        rooms.list.iter().map(|r| r.stored.owner_vk).collect()
+    };
+    assert_eq!(order(&rooms), vec![a.vk(), b.vk(), c.vk()]);
+
+    // C before A: shown at once, and queued as one order write.
+    assert!(rooms.list_command(
+        &key_of(&c),
+        Action::MoveRoom {
+            before: Some(key_of(&a)),
+        }
+    ));
+    assert_eq!(order(&rooms), vec![c.vk(), a.vk(), b.vk()]);
+    assert_eq!(
+        rooms.outbox.work.pending_order(),
+        Some(vec![c.vk(), a.vk(), b.vk()])
+    );
+    // A read of the store made before the write landed still says the old order: the pick stays.
+    let mut stale = loaded(vec![a.stored(), b.stored(), c.stored()]);
+    stale.meta.room_order = vec![a.vk(), b.vk(), c.vk()];
+    rooms.replace(stale);
+    assert_eq!(order(&rooms), vec![c.vk(), a.vk(), b.vk()]);
+
+    // To the end. A move that changes nothing, or names a room not shown, queues nothing new,
+    // and says so (true): the screen already moved the room and is told the list as it is.
+    assert!(rooms.list_command(&key_of(&c), Action::MoveRoom { before: None }));
+    assert_eq!(order(&rooms), vec![a.vk(), b.vk(), c.vk()]);
+    let queued = rooms.outbox.work.pending_order();
+    assert!(rooms.list_command(&key_of(&c), Action::MoveRoom { before: None }));
+    assert!(rooms.list_command(
+        &key_of(&a),
+        Action::MoveRoom {
+            before: Some(key_of(&TestRoom::new(9, "Z", 1, &[]))),
+        }
+    ));
+    assert!(rooms.list_command(
+        &key_of(&TestRoom::new(9, "Z", 1, &[])),
+        Action::MoveRoom { before: None }
+    ));
+    assert_eq!(order(&rooms), vec![a.vk(), b.vk(), c.vk()]);
+    assert_eq!(rooms.outbox.work.pending_order(), queued);
+}
+
+#[test]
+fn a_move_reaches_the_store_without_losing_what_the_web_ui_wrote() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let b = TestRoom::new(2, "B", 2, &["b1"]);
+    let c = TestRoom::new(3, "C", 3, &["c1"]);
+    node.with(|w| {
+        w.slots.insert(
+            ROOMS_META_KEY.to_vec(),
+            web_ui_meta_with_modes(a.vk(), &[a.vk(), b.vk(), c.vk()]),
+        );
+    });
+    let (session, _dir) = following(&node, &[&a, &b, &c], "move-order", quick());
+    session.wait_rooms("in the web UI's order", |r, _, _| {
+        r.iter().map(|x| x.key.clone()).collect::<Vec<_>>()
+            == vec![key_of(&a), key_of(&b), key_of(&c)]
+    });
+    session.act(
+        &c,
+        Action::MoveRoom {
+            before: Some(key_of(&a)),
+        },
+    );
+    session.wait_until("the order is stored", || {
+        node.with(|w| {
+            crate::rooms::order::decode_order(w.slots.get(ROOMS_META_KEY).unwrap())
+                == vec![c.vk(), a.vk(), b.vk()]
+        })
+    });
+    node.with(|w| {
+        let meta = w.slots.get(ROOMS_META_KEY).unwrap();
+        // The web UI's mode and its unknown field are as it left them.
+        assert_eq!(
+            crate::rooms::modes::decode_modes(meta)[&a.vk()],
+            NotificationMode::Muted
+        );
+        assert_eq!(meta_marker(meta), Some(11));
+        assert_eq!(w.overlaps, 0);
+    });
+    session.wait_rooms("shown in the new order", |r, _, _| {
+        r.iter().map(|x| x.key.clone()).collect::<Vec<_>>()
+            == vec![key_of(&c), key_of(&a), key_of(&b)]
+    });
+    drop(session);
+    // A new run reads the order back from the store.
+    let again = Running::start(&node, &_dir, quick());
+    again.wait_rooms("the rooms are live in the stored order", |r, _, s| {
+        s == LinkStatus::Live
+            && r.iter().map(|x| x.key.clone()).collect::<Vec<_>>()
+                == vec![key_of(&c), key_of(&a), key_of(&b)]
+    });
+}
+
+#[test]
+fn leaving_still_takes_the_room_out_of_the_order_the_web_ui_and_a_move_wrote() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let b = TestRoom::new(2, "B", 2, &["b1"]);
+    node.with(|w| {
+        w.slots.insert(
+            ROOMS_META_KEY.to_vec(),
+            web_ui_meta_with_modes(b.vk(), &[a.vk(), b.vk()]),
+        );
+    });
+    let (session, _dir) = following(&node, &[&a, &b], "move-then-leave", quick());
+    session.act(
+        &b,
+        Action::MoveRoom {
+            before: Some(key_of(&a)),
+        },
+    );
+    session.wait_until("the move is stored", || {
+        node.with(|w| {
+            crate::rooms::order::decode_order(w.slots.get(ROOMS_META_KEY).unwrap())
+                == vec![b.vk(), a.vk()]
+        })
+    });
+    session.act(&b, Action::LeaveRoom);
+    session.wait_until("B is gone from the order", || {
+        node.with(|w| {
+            crate::rooms::order::decode_order(w.slots.get(ROOMS_META_KEY).unwrap()) == vec![a.vk()]
+        })
+    });
+}
+
+#[test]
+fn reading_a_room_stores_the_position_and_only_ever_moves_it_forward() {
+    let node = fake_node(vec![]);
+    let (a, ids) = room_read_by_others(1, 3);
+    let (session, _dir) = following(&node, &[&a], "mark-read", quick());
+    let stored_marker = |node: &FakeNode| -> Option<MessageId> {
+        node.with(|w| {
+            let bytes = w.slots.get(&room_storage_key(&a.vk())).unwrap().clone();
+            match decode_room_slot(&bytes).unwrap() {
+                StoredRoomSlot::Present(r) => r.last_read_message_id,
+                StoredRoomSlot::Tombstone => None,
+            }
+        })
+    };
+    assert_eq!(stored_marker(&node), None);
+    session.act(
+        &a,
+        Action::MarkRead {
+            up_to: message_key(&ids[2]),
+        },
+    );
+    session.wait_until("the position is stored", || {
+        stored_marker(&node) == Some(ids[2].clone())
+    });
+    // An older position, reported late, changes nothing.
+    session.act(
+        &a,
+        Action::MarkRead {
+            up_to: message_key(&ids[1]),
+        },
+    );
+    session.act(
+        &a,
+        Action::MarkRead {
+            up_to: message_key(&ids[3]),
+        },
+    );
+    // (The newer one is held for the write interval; the older one never was queued.)
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(stored_marker(&node), Some(ids[2].clone()));
+    node.with(|w| assert_eq!(w.overlaps, 0));
+}
+
+#[test]
+fn an_own_position_is_not_put_back_by_an_older_read_and_one_the_web_ui_wrote_is_taken() {
+    let (a, ids) = room_read_by_others(1, 3);
+    let mut rooms = Rooms::default();
+    rooms.replace(loaded(vec![a.stored()]));
+    // Nothing read yet: this app counts nothing unread without a position (as before).
+    assert_eq!(unread_of(&rooms, &a), 0);
+
+    // Read up to the second message here: two of theirs are after it.
+    assert!(rooms.list_command(
+        &key_of(&a),
+        Action::MarkRead {
+            up_to: message_key(&ids[1]),
+        }
+    ));
+    assert_eq!(unread_of(&rooms, &a), 2);
+
+    // A read of the store made before that was stored (no position) does not undo it.
+    rooms.replace(loaded(vec![a.stored()]));
+    assert_eq!(unread_of(&rooms, &a), 2);
+    assert_eq!(
+        shown(&rooms, &a).stored.last_read_message_id,
+        Some(ids[1].clone())
+    );
+
+    // The web UI, on the same node, read on to the third: the next read of the store takes it, and
+    // the unread count follows. Reading back to an older one is not taken.
+    let mut web = a.stored();
+    web.last_read_message_id = Some(ids[2].clone());
+    rooms.replace(loaded(vec![web]));
+    assert_eq!(unread_of(&rooms, &a), 1);
+    let mut older = a.stored();
+    older.last_read_message_id = Some(ids[0].clone());
+    rooms.replace(loaded(vec![older]));
+    assert_eq!(unread_of(&rooms, &a), 1);
+    // And a mark at or behind what is held asks for no write.
+    assert!(!rooms.list_command(
+        &key_of(&a),
+        Action::MarkRead {
+            up_to: message_key(&ids[1]),
+        }
+    ));
+}
+
+#[test]
+fn a_busy_room_read_by_the_user_causes_one_write_not_one_per_message() {
+    let (a, ids) = room_read_by_others(1, 40);
+    let mut rooms = Rooms::default();
+    rooms.replace(loaded(vec![a.stored()]));
+    let mut writes_before_the_interval = 0;
+    for id in &ids[1..] {
+        assert!(rooms.list_command(
+            &key_of(&a),
+            Action::MarkRead {
+                up_to: message_key(id),
+            }
+        ));
+        // Taking the request is what starts a write.
+        let started = rooms
+            .outbox
+            .work
+            .next_request(false, Instant::now())
+            .is_some();
+        if started {
+            writes_before_the_interval += 1;
+        }
+    }
+    assert_eq!(writes_before_the_interval, 1, "the first goes out at once");
+    assert!(rooms.outbox.work.read_held(&a.vk()), "the rest is one held");
 }

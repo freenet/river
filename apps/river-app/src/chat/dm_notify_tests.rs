@@ -733,7 +733,7 @@ fn the_thread_on_screen_in_a_window_in_front_is_not_announced() {
 }
 
 #[test]
-fn a_window_that_never_reported_focus_counts_as_in_front_for_the_open_thread() {
+fn a_window_that_never_reported_focus_still_notifies_for_the_open_thread() {
     let rec = Recorder::default();
     let mut w = world();
     w.s = RiverApp::detached().with_notifier(Box::new(rec.clone()));
@@ -744,8 +744,38 @@ fn a_window_that_never_reported_focus_counts_as_in_front_for_the_open_thread() {
         .show_node_rooms(rooms, None, LinkStatus::Live, 1000);
     w.give(snap(&[&w.room.clone()], vec![]));
     assert!(w.s.chat.open_dm(&w.room, &w.peer));
+    // Started at login there is no window, so no focus event ever comes: nobody is reading.
     w.arrive("m1", WORDS);
-    assert!(w.shown().is_empty(), "the same rule marks it read");
+    assert_eq!(w.shown().len(), 1, "a windowless app notifies");
+    w.s.focus_changed(true);
+    w.arrive("m2", WORDS);
+    assert_eq!(w.shown().len(), 1, "a window in front is reading it");
+}
+
+#[test]
+fn a_windowed_start_that_never_reports_focus_counts_as_in_front() {
+    let rec = Recorder::default();
+    let mut w = world();
+    w.s = RiverApp::detached()
+        .with_notifier(Box::new(rec.clone()))
+        .with_window_shown(true);
+    w.rec = rec;
+    let rooms = rooms_with_sentinels();
+    w.s.chat.source = Source::Node(LinkStatus::Live);
+    w.s.chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 1000);
+    w.give(snap(&[&w.room.clone()], vec![]));
+    assert!(w.s.chat.open_dm(&w.room, &w.peer));
+    // A window is on screen and no focus event has come: the open thread is being read.
+    w.arrive("m1", WORDS);
+    assert!(
+        w.shown().is_empty(),
+        "the thread on screen is not announced"
+    );
+    // Once focus is known, it decides.
+    w.s.focus_changed(false);
+    w.arrive("m2", WORDS);
+    assert_eq!(w.shown().len(), 1);
 }
 
 #[test]
@@ -1280,4 +1310,44 @@ fn targets_round_trip_and_ordinary_keys_are_not_targets() {
     ] {
         assert_eq!(parse_dm_target(bad), None, "{bad}");
     }
+}
+
+// The tray menu ---------------------------------------------------------------------------------
+
+#[test]
+fn the_tray_menu_rows_add_up_to_the_badge_and_mark_all_read_clears_direct_messages_too() {
+    let mut w = world();
+    let (room, peer) = (w.room.clone(), w.peer.clone());
+    let one = w.thread_with(&peer, vec![text("a", T0, "x")]);
+    w.give(one);
+    let two = w.thread_with(&peer, vec![text("a", T0, "x"), text("b", T0 + 5, WORDS)]);
+    w.give(two);
+    let menu = w.s.tray_menu();
+    assert!(menu.dm_unread > 0);
+    let rooms: usize = menu.unread_rooms.iter().map(|r| r.count).sum();
+    assert_eq!(
+        rooms + menu.dm_unread,
+        w.s.unread(),
+        "the rows are the badge"
+    );
+    assert_eq!(w.s.chat.first_unread_dm(), Some((room, peer)));
+    w.s.tray_mark_all_read();
+    assert_eq!(w.s.tray_menu().dm_unread, 0);
+    assert_eq!(w.s.unread(), 0);
+    assert_eq!(w.s.chat.first_unread_dm(), None);
+}
+
+#[test]
+fn the_direct_messages_row_opens_the_thread() {
+    let mut w = world();
+    let peer = w.peer.clone();
+    let one = w.thread_with(&peer, vec![text("a", T0, "x")]);
+    w.give(one);
+    let two = w.thread_with(&peer, vec![text("a", T0, "x"), text("b", T0 + 5, WORDS)]);
+    w.give(two);
+    assert!(w.s.tray_open_direct_messages());
+    assert_eq!(
+        w.s.chat.dm.open_key(),
+        Some((w.room.as_str(), peer.as_str()))
+    );
 }

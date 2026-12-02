@@ -22,12 +22,56 @@ type RiverTestHooks = {
   // The seed is read (32 bytes of `fill`) but no salt is stored for the current room.
   setSeedReadUnstored(fill: number): void;
   makeRoomPrivateWithoutSecret(): void;
+  // The current (owned) room becomes private with its name sealed under a secret this device does not hold (its field shows the [Encrypted ...] placeholder); its description ("Some description", 16 bytes) is sealed the same way.
+  hideRoomSecret(): void;
+  // Another device of the owner renames the current (public) room.
+  renameRoomElsewhere(name: string): void;
+  // The secret hideRoomSecret hid reaches this device.
+  deliverRoomSecret(): void;
+  // A number from the config of the room with this shown name ("max_recent_messages" | "max_nickname_size" | "max_user_bans" | "max_members" | "configuration_version" | "description_len"), -1 if none.
+  roomConfigValue(name: string, field: string): Promise<number>;
+  // Shown name of the current room, "" without one.
+  currentRoomShownName(): Promise<string>;
+  // Hold room-configuration signing (a slow delegate) until releaseConfigSigning.
+  // Config edits handed to the edit queue so far (a no-op counts: it is decided when signed).
+  configEditsSubmitted(): number;
+  holdConfigSigning(): void;
+  // Configuration signings waiting at the hold (the queue keeps it at most 1).
+  heldConfigSignings(): number;
+  // The next n config signings each have the room's config changed by another device (max_nickname_size + 1) after the edit was prepared and before it is signed; bumpVersion false changes it at the SAME version.
+  raceConfigSignings(n: number, bumpVersion: boolean): void;
+  releaseConfigSigning(): void;
+  currentRoomMaxUserBans(): number;
+  // Whether this build offers the actions that open admission (feature open-admission-ui).
+  openAdmissionUi(): boolean;
+  // Gives the current (owned) room the default open-admission policy, as riverctl would.
+  openCurrentRoomAsOwner(): Promise<boolean>;
+  // JSON of the current room's public_admission policy ("null" when none, "" without a room).
+  currentRoomAdmission(): string;
   // Base58 owner key of an example room a ?room= link can open: "public" or "private"; "member" is a room in the list; "open", "hard" and "full" are public rooms that admit by proof of work (full has its one open slot held); "missing" is a valid key no room has. Only "member" is in the room list.
   viewableRoomKey(kind: "public" | "private" | "missing" | "member" | "open" | "hard" | "full"): string;
+  // Base58 short-link handle of a viewable example room; "missing" has no resolver entry, "mismatch" has an entry that points at another room's key.
+  shortHandle(kind: "public" | "private" | "open" | "hard" | "full" | "missing" | "mismatch"): string;
+  // Make the fixture resolver hold the short-link entry of the room with this owner key (base58) and forget earlier existence checks.
+  publishShortEntry(ownerKey: string): boolean;
+  // Follow a short link (base58 handle) inside the page, as a link followed in place would, without closing the viewer.
+  viewShortLink(handle: string): void;
+  // Resolver GETs this page has actually sent (retries included); a full link sends none.
+  resolverLookups(): number;
   // Which solver the last join used: "workers" (Web Workers) or "main" (the fallback); "" before any join.
   powSolverMode(): string;
   // As retargetPolicy, for the room the user is a member of (the current room). False if there is none.
   raiseMemberRoomPolicy(kind: "open" | "hard" | "full", bits: number, epoch: number): boolean;
+  // The current room's owner device signs a new open-admission policy as another device (or riverctl) would: `bits` in `epoch`, or none at all with `close`. False without such a room.
+  editCurrentRoomPolicyElsewhere(bits: number, epoch: number, close: boolean): boolean;
+  // The current room's owner signs new newcomer limits (max_provisional, max_provisional_messages) into its open policy; nothing is cleaned up. False without an owner key or an open policy.
+  setCurrentRoomNewcomerLimits(slots: number, messages: number): boolean;
+  // `count` newcomers join the current room, each with a message dated `aheadSecs` ahead of now. False if one is refused.
+  addFutureNewcomers(count: number, aheadSecs: number): boolean;
+  // `count` provisional bans of distinct keys, signed by the owner and dated `agoSecs` ago (negative: ahead), are held by the current room. False without an owner key.
+  addProvisionalBans(count: number, agoSecs: number): boolean;
+  // One more newcomer (a key no earlier call used) joins the current room with a message dated now; a full pool pushes its oldest newcomer out.
+  addCurrentNewcomer(): boolean;
   // Nonces the join's solver reports tried so far (0 when not solving).
   powTried(): number;
   // Whether the last worker pool was handed the page's compiled wasm module (workers then neither fetch nor compile it).
@@ -60,6 +104,16 @@ type RiverTestHooks = {
   messageAuthorKey(text: string): string;
   // How many times this exact text is in the rooms the user holds (every room, every message).
   roomMessageCount(text: string): number;
+  // A member sponsors the visitor who joined the open fixture room (the newcomer entry becomes a member record).
+  sponsorSelf(): void;
+  // The visitor who joined the open fixture room now acts as its owner (the newcomer entry their key made stays).
+  actAsFixtureOwner(): Promise<boolean>;
+  // The same, as a full member the owner invited (not a deputy).
+  actAsInvitedMember(): Promise<boolean>;
+  // As actAsInvitedMember, but the member is an owner deputy: may ban newcomers, may not change the settings.
+  actAsFixtureDeputy(): Promise<boolean>;
+  // How many dropped-message markers the newcomer note holds for the current room.
+  newcomerMarkerCount(): number;
   // The current room under a new contract key, as a room-contract re-key leaves it.
   rekeyCurrentRoom(): void;
   // Show one mobile panel, as its buttons do, whatever covers them.
@@ -126,6 +180,11 @@ type RiverTestHooks = {
   setSyncStatus(status: SyncStatus): void;
   // A connection error report with one of the report labels.
   setSyncErrorReport(label: ReportLabel, summary: string, detail: string): void;
+  // The current room as still subscribing, with the sync pass having skipped its unsent
+  // changes; the room's current state is the last synced one, so later messages are unsent.
+  holdRoomUpdates(errored: boolean): void;
+  // The held changes go out: the room is subscribed and its state is the last synced one.
+  releaseRoomUpdates(): void;
   // The current room as a placeholder subscribing to receive its signed state.
   showRoomInitialSync(): void;
   // The current room as a placeholder awaiting its initial sync that ended in this error.

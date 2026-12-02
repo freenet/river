@@ -279,7 +279,7 @@ target/native/x86_64-unknown-linux-gnu/${BUILD_PROFILE}/web-container-tool sign 
 
 [tasks.build-ui-example]
 description = "Build the Dioxus UI with example data"
-env = { UI_FEATURES = "example-data" }
+env = { UI_FEATURES = "example-data,open-admission-ui" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 # build-tailwind is required because ui/assets/styles.css is gitignored (it is a
 # build product). Without it `dx build` fails on a clean tree with
@@ -309,7 +309,7 @@ args = ["scripts/clean-ui-example-output.sh"]
 
 [tasks.build-ui-example-no-sync]
 description = "Build the Dioxus UI with example data and no Freenet sync"
-env = { UI_FEATURES = "example-data,no-sync" }
+env = { UI_FEATURES = "example-data,no-sync,open-admission-ui" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 # build-tailwind is required — see the note on build-ui-example. This is the
 # task .claude/rules/ui-testing.md tells you to run before the Playwright suite, so it has to
@@ -358,11 +358,13 @@ args = ["test", "--package", "chat-delegate", "--target-dir", "target/native", "
 # gitignored ui/assets/styles.css ("Asset at /assets/styles.css doesn't
 # exist"). CI's build job generates it in its `cargo make build` step.
 [tasks.test-ui]
-description = "Run river-ui unit tests (featureless, then example-data,no-sync)"
+description = "Run river-ui unit tests (featureless, example-data,no-sync, then with open-admission-ui)"
 dependencies = ["build-tailwind"]
 script = '''
 cargo test -p river-ui --bins
 cargo test -p river-ui --bins --features example-data,no-sync
+cargo test -p river-ui --bins --features example-data,no-sync,open-admission-ui
+cargo test -p river-ui --bins --features open-admission-ui
 '''
 
 [tasks.test]
@@ -418,6 +420,12 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/code/scratch/legacy-delegate-
 scripts/legacy-delegate-gate.sh --core-rev "$rev"
 '''
 
+[tasks.no-git-stdlib-guard]
+description = "Refuse a build whose freenet-stdlib/macros come from git (their hash differs from the released crate)"
+script = '''
+./scripts/check-no-git-stdlib.sh
+'''
+
 [tasks.publish-river]
 # GUARDRAIL: any republish that regenerates the room-contract / chat-delegate
 # WASM MUST go through a PR that COMMITS the regenerated WASM (run `cargo make
@@ -437,7 +445,7 @@ scripts/legacy-delegate-gate.sh --core-rev "$rev"
 # Migration entries carry our users' DATA forward; the pointer carries their
 # open tabs and everyone else. Skipped, open tabs stay on the old keys.
 description = "Publish River to Freenet using the committed contract version"
-dependencies = ["legacy-delegate-gate", "sign-webapp"]
+dependencies = ["no-git-stdlib-guard", "legacy-delegate-gate", "sign-webapp"]
 script = '''
 if [ ! -f "published-contract/contract-id.txt" ]; then
     echo "No published contract found"
@@ -490,7 +498,7 @@ fi
 [tasks.publish-river-debug]
 description = "Publish River to Freenet in debug mode"
 env = { BUILD_PROFILE = "dev" }
-dependencies = ["legacy-delegate-gate", "sign-webapp"]
+dependencies = ["no-git-stdlib-guard", "legacy-delegate-gate", "sign-webapp"]
 script = '''
 if [ ! -f "published-contract/contract-id.txt" ]; then
     echo "No published contract found"
@@ -948,7 +956,7 @@ dependencies = ["build-ui-with-cleanup", "build-web-container"]
 
 [tasks.dev-example]
 description = "Development build with example data"
-env = { UI_FEATURES = "example-data", BUILD_PROFILE = "dev" }
+env = { UI_FEATURES = "example-data,open-admission-ui", BUILD_PROFILE = "dev" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 dependencies = ["check-dx-version", "build-chat-delegate", "build-tailwind"]
 command = "dx"

@@ -562,6 +562,18 @@ pub(crate) fn merge_converging(
     Ok(())
 }
 
+/// What a room is called while it is shown. Pure, so it is unit-tested.
+pub(crate) fn select_display_name(
+    awaiting_state: bool,
+    decrypted: Option<String>,
+    raw: impl FnOnce() -> String,
+) -> String {
+    if awaiting_state {
+        return "Loading room\u{2026}".to_string();
+    }
+    decrypted.unwrap_or_else(raw)
+}
+
 impl RoomData {
     /// Apply this member's purge `envelope` (signed on this device, purging
     /// `tokens`) to the room, and record the tokens as this device's own, so
@@ -784,9 +796,20 @@ impl RoomData {
             .filter(|name| !name.is_empty())
     }
 
-    /// The room name, or the encrypted placeholder until its secret is available.
+    /// Whether this room still holds the stand-in state (a default
+    /// configuration, whose owner id is not the owner's). A field comparison,
+    /// not `is_awaiting_initial_sync`'s serialize-and-verify, because the name
+    /// is read in render paths.
+    pub fn has_placeholder_state(&self) -> bool {
+        self.room_state.configuration.configuration.owner_member_id
+            != river_core::room_state::member::MemberId::from(self.owner_vk)
+    }
+
+    /// The room name; "Loading room…" until the room's state has arrived (its
+    /// stand-in state would otherwise show the `Default` name, "Default Room
+    /// Name"); or the encrypted placeholder until its secret is available.
     pub fn display_name(&self) -> String {
-        self.decrypted_name().unwrap_or_else(|| {
+        select_display_name(self.has_placeholder_state(), self.decrypted_name(), || {
             self.room_state
                 .configuration
                 .configuration
@@ -794,6 +817,24 @@ impl RoomData {
                 .name
                 .to_string_lossy()
         })
+    }
+
+    /// The room's name for text that leaves the screen or labels something
+    /// other than the room itself (an invitation message, a direct-message
+    /// title or card, the invite picker). Until the room's state has arrived
+    /// `display_name` says "Loading room…", which belongs on a rail row but
+    /// not in a message someone else will read: use the owner key's prefix.
+    pub fn display_name_for_text(&self) -> String {
+        if self.is_awaiting_initial_sync() {
+            let prefix: String = bs58::encode(self.owner_vk.as_bytes())
+                .into_string()
+                .chars()
+                .take(8)
+                .collect();
+            format!("Room {prefix}")
+        } else {
+            self.display_name()
+        }
     }
 
     /// Get the current (latest) secret for encryption/decryption
@@ -2077,14 +2118,26 @@ impl PartialEq for CurrentRoom {
 /// browser notification fires for new messages in a room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum NotificationMode {
-    /// Notify for every message from another member (the historical default).
-    #[default]
+    /// Notify for every message from another member. Only in effect when the
+    /// user picked it: it is stored as an entry, since it is not the default.
     All,
     /// Notify only for messages that @mention the local user or reply to one
-    /// of their messages.
+    /// of their messages. The default for a room with no stored entry.
+    #[default]
     MentionsAndReplies,
     /// Never notify for this room.
     Muted,
+}
+
+/// The mode `room` notifies under: its entry in `modes`, or the default
+/// ([`NotificationMode::MentionsAndReplies`]) when it has none. Every reader of
+/// `notification_modes` goes through this or [`Rooms::notification_mode`], so
+/// the fallback lives in one place.
+pub fn notification_mode_in(
+    modes: &HashMap<VerifyingKey, NotificationMode>,
+    room: &VerifyingKey,
+) -> NotificationMode {
+    modes.get(room).copied().unwrap_or_default()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2120,7 +2173,10 @@ pub struct Rooms {
     #[serde(default)]
     pub removed_rooms: std::collections::HashSet<VerifyingKey>,
     /// Per-room notification preference (a local user setting), keyed by room
-    /// owner key. An absent entry means [`NotificationMode::All`]. Persisted
+    /// owner key. An absent entry means [`NotificationMode::default`]
+    /// (`MentionsAndReplies`); read it through [`Rooms::notification_mode`] or
+    /// [`notification_mode_in`]. Nothing writes an entry except the user's pick
+    /// in the notification dialog, so an explicit `All` stays `All`. Persisted
     /// alongside `map` inside the `rooms_data` delegate blob — the same
     /// local-per-room-state pattern as `removed_rooms`, so it needs no new
     /// delegate storage key and survives delegate migration. A stale entry for
@@ -2307,6 +2363,11 @@ pub fn lower_identity_ranks(
 }
 
 impl Rooms {
+    /// The notification mode of `room` ([`notification_mode_in`]).
+    pub fn notification_mode(&self, room: &VerifyingKey) -> NotificationMode {
+        notification_mode_in(&self.notification_modes, room)
+    }
+
     /// Project the list-level view preferences into a [`RoomsMeta`] for the
     /// `rooms_meta` delegate key. (`identity_sources` is filled by the save,
     /// which holds the rank registry.)
@@ -2564,6 +2625,20 @@ impl Rooms {
         nickname: String,
         is_private: bool,
     ) -> VerifyingKey {
+        self.create_new_room_with_options(self_sk, name, nickname, is_private, false)
+    }
+
+    /// As [`Self::create_new_room_with_name`]; `anyone_can_join` puts the
+    /// default open-admission policy in the room's first signed configuration
+    /// (ignored for a private room, where the policy is inert).
+    pub fn create_new_room_with_options(
+        &mut self,
+        self_sk: SigningKey,
+        name: String,
+        nickname: String,
+        is_private: bool,
+        anyone_can_join: bool,
+    ) -> VerifyingKey {
         use dioxus::logger::tracing::info;
         info!(
             "🟢 create_new_room_with_name called: name='{}', nickname='{}', is_private={}",
@@ -2642,6 +2717,16 @@ impl Rooms {
                 description: None,
             },
             ..Configuration::default()
+        };
+        // Checks the build's switch itself, so no caller can open a room in a
+        // release build (the create dialog also hides its checkbox).
+        let config = if anyone_can_join
+            && !is_private
+            && crate::util::open_admission::OPEN_ACTIONS_ENABLED
+        {
+            crate::util::open_admission::with_admission(config, true)
+        } else {
+            config
         };
         room_state.configuration = AuthorizedConfigurationV1::new(config, &self_sk);
 
@@ -3559,8 +3644,31 @@ mod tests {
     }
 
     #[test]
-    fn notification_mode_defaults_to_all() {
-        assert_eq!(NotificationMode::default(), NotificationMode::All);
+    fn notification_mode_defaults_to_mentions_and_replies() {
+        assert_eq!(
+            NotificationMode::default(),
+            NotificationMode::MentionsAndReplies
+        );
+    }
+
+    #[test]
+    fn a_room_with_no_entry_is_mentions_and_replies_and_explicit_picks_stay() {
+        let all = SigningKey::from_bytes(&[31u8; 32]).verifying_key();
+        let muted = SigningKey::from_bytes(&[32u8; 32]).verifying_key();
+        let none = SigningKey::from_bytes(&[33u8; 32]).verifying_key();
+        let modes = HashMap::from([
+            (all, NotificationMode::All),
+            (muted, NotificationMode::Muted),
+        ]);
+        assert_eq!(notification_mode_in(&modes, &all), NotificationMode::All);
+        assert_eq!(
+            notification_mode_in(&modes, &muted),
+            NotificationMode::Muted
+        );
+        assert_eq!(
+            notification_mode_in(&modes, &none),
+            NotificationMode::MentionsAndReplies
+        );
     }
 
     #[test]
@@ -6626,10 +6734,68 @@ mod tests {
     }
 
     #[test]
+    fn text_that_leaves_the_screen_never_says_loading_room() {
+        let mut rng = rand::thread_rng();
+        let vk = SigningKey::generate(&mut rng).verifying_key();
+        let waiting = test_minimal_room_data(vk);
+        assert_eq!(waiting.display_name(), "Loading room\u{2026}");
+        let text = waiting.display_name_for_text();
+        assert!(text.starts_with("Room "), "{text}");
+        assert!(!text.contains("Loading"), "{text}");
+        assert_eq!(text.chars().count(), "Room ".len() + 8);
+    }
+
+    /// The callers whose output leaves the screen or is not a rail row must
+    /// use the text form, so a room still awaiting its state is never named
+    /// "Loading room…" in an invitation or a direct-message label.
+    #[test]
+    fn invitation_and_dm_callers_use_the_text_name() {
+        for (file, src) in [
+            (
+                "members/invite_member_modal.rs",
+                include_str!("components/members/invite_member_modal.rs"),
+            ),
+            (
+                "direct_messages/dm_thread_modal.rs",
+                include_str!("components/direct_messages/dm_thread_modal.rs"),
+            ),
+            (
+                "direct_messages/invite_via_dm_picker_modal.rs",
+                include_str!("components/direct_messages/invite_via_dm_picker_modal.rs"),
+            ),
+            (
+                "room_list/dm_rail_section.rs",
+                include_str!("components/room_list/dm_rail_section.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(
+                prod.contains("display_name_for_text()"),
+                "{file} must use display_name_for_text"
+            );
+            assert!(
+                !prod.contains(".display_name()"),
+                "{file} still calls display_name() for text"
+            );
+        }
+    }
+
+    #[test]
     fn display_name_covers_public_private_and_missing_secret() {
         let mut rng = rand::thread_rng();
         let public_room = test_minimal_room_data(SigningKey::generate(&mut rng).verifying_key());
-        assert_eq!(public_room.display_name(), "Default Room Name");
+        // A stand-in state (no state from the network yet) is not named
+        // "Default Room Name".
+        assert_eq!(public_room.display_name(), "Loading room\u{2026}");
+        assert_eq!(
+            select_display_name(true, Some("Real".into()), || "raw".into()),
+            "Loading room\u{2026}"
+        );
+        assert_eq!(
+            select_display_name(false, Some("Real".into()), || "raw".into()),
+            "Real"
+        );
+        assert_eq!(select_display_name(false, None, || "raw".into()), "raw");
 
         let owner_sk = SigningKey::generate(&mut rng);
         let member_sk = SigningKey::generate(&mut rng);
@@ -6638,8 +6804,13 @@ mod tests {
             .get_secret()
             .map(|(s, v)| (*s, v))
             .expect("fixture seeds a secret");
-        room.room_state.configuration.configuration.display.name =
-            seal_bytes(b"Secret Room", &secret, version);
+        let mut config = room.room_state.configuration.configuration.clone();
+        config.display.name = seal_bytes(b"Secret Room", &secret, version);
+        // Signed by the owner, as real state from the network is.
+        room.room_state.configuration =
+            river_core::room_state::configuration::AuthorizedConfigurationV1::new(
+                config, &owner_sk,
+            );
         assert_eq!(room.display_name(), "Secret Room");
 
         room.secrets.clear();

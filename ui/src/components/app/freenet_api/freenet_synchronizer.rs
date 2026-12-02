@@ -843,22 +843,8 @@ impl FreenetSynchronizer {
                                             // Subscriptions were initiated - schedule a timeout check
                                             info!("Scheduling subscription timeout check (waiting {}ms)",
                                                   super::constants::REPUT_DELAY_MS);
-                                            let tx = message_tx.clone();
-                                            spawn_local(async move {
-                                                sleep(Duration::from_millis(
-                                                    super::constants::REPUT_DELAY_MS + 1000, // Add 1s buffer
-                                                ))
-                                                .await;
-                                                info!("Subscription timeout check triggered");
-                                                if let Err(e) = tx.unbounded_send(
-                                                    SynchronizerMessage::ProcessRooms,
-                                                ) {
-                                                    error!(
-                                                        "Failed to schedule timeout check: {}",
-                                                        e
-                                                    );
-                                                }
-                                            });
+                                            // One shared timer, not one per response.
+                                            super::response_handler::schedule_subscription_timeout_check();
                                         }
                                     }
                                     Err(e) => {
@@ -869,6 +855,8 @@ impl FreenetSynchronizer {
                             }
                             Err(e) => {
                                 error!("Received error in API response: {}", e);
+                                crate::public_room::deliver_error(&e.to_string());
+                                crate::short_resolve::deliver_error(&e.to_string());
                                 crate::components::app::chat_delegate::note_sweep_error(
                                     &e.to_string(),
                                 );
@@ -887,6 +875,9 @@ impl FreenetSynchronizer {
                                 if let Some(key) = legacy_not_installed_key(&e) {
                                     info!("A legacy delegate is not installed on this node; noted for the migration journal");
                                     note_legacy_delegate_not_installed(key);
+                                    crate::components::app::legacy_sweep_marker::note_legacy_absent(
+                                        key.bytes(),
+                                    );
                                 } else if names_current_missing(&e, &current) {
                                     warn!("The CURRENT chat delegate was reported missing; registering it (freenet/river#707, #757)");
                                     on_current_delegate_missing();
@@ -1182,7 +1173,7 @@ mod tests {
         let arm = production
             .find("Received error in API response")
             .expect("the error arm must exist");
-        let arm_text = production.get(arm..arm + 700).unwrap();
+        let arm_text = production.get(arm..arm + 800).unwrap();
         assert!(arm_text.contains("note_register_error_for_register_ack(key)"));
         assert!(
             arm_text.contains("names_current_register_error(&e.to_string(), &current)"),

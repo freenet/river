@@ -14,6 +14,15 @@ fn connected() -> RiverApp {
     s
 }
 
+/// `connected`, with every example room an explicit `All`, for tests that count every unread
+/// message (a room with no entry is mentions and replies only).
+fn connected_all() -> RiverApp {
+    let mut s = connected();
+    let rooms = s.chat.rooms().to_vec();
+    s.chat.notify_all_in(&rooms);
+    s
+}
+
 fn render(state: RiverApp, size: (f32, f32)) -> Runtime<RiverApp> {
     let env = Env {
         system_dark: true,
@@ -141,7 +150,7 @@ fn selecting_a_room_opens_its_conversation() {
 
 #[test]
 fn only_the_open_room_loses_its_unread_badge() {
-    let mut rt = render(connected(), WINDOW_SIZE);
+    let mut rt = render(connected_all(), WINDOW_SIZE);
     let badge = |room: &str| format!("room-{room}/unread");
     assert!(rt.find(&badge(PRIVATE_ROOM)).is_some());
     assert!(rt.find(&badge("rust-help")).is_some());
@@ -530,8 +539,13 @@ fn node_chat() -> RiverApp {
 
 fn node_rooms(edit: impl FnOnce(&mut Vec<super::Room>)) -> Runtime<RiverApp> {
     let mut s = node_chat();
+    // A window the shell has reported in front, as most tests mean.
+    s.chat.set_window_front(true);
     let mut rooms = super::example::data().rooms;
     edit(&mut rooms);
+    // Explicit `All`: a room with no entry is mentions and replies only, and these tests
+    // look at unread badges and counts of every message.
+    s.chat.notify_all_in(&rooms);
     s.chat
         .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
     render(s, WINDOW_SIZE)
@@ -1079,6 +1093,61 @@ fn a_message_that_stops_being_cheap_after_its_line_breaks_is_plain_text() {
     assert!(shows(&rt, "](https://evil.example/)"), "{:?}", texts(&rt));
 }
 
+/// Images are not displayed in messages or room descriptions: every way of writing one is
+/// drawn as words, never as an image (nothing is fetched, and no placeholder stands in).
+#[test]
+fn no_image_is_drawn_in_a_message_or_description() {
+    for src in super::markdown::IMAGE_VARIANTS {
+        let mut rt = node_rooms(|rooms| {
+            rooms[0].description = (*src).to_owned();
+            let m = rooms[0].messages.last_mut().unwrap();
+            m.text = (*src).to_owned();
+            m.md = (*src).to_owned();
+        });
+        // The room details dialog draws the whole description.
+        rt.update(|s, _| s.chat.open_details());
+        rt.frame(0.5);
+        assert!(rt.state.chat.details.is_some(), "details open");
+        let images: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "image")
+            .map(|e| e.label)
+            .collect();
+        assert!(images.is_empty(), "{src:?} drew {images:?}");
+        // The message alone, so its words cannot come from the description: it is on screen,
+        // as words.
+        let rt = node_rooms(|rooms| {
+            let m = rooms[0].messages.last_mut().unwrap();
+            m.text = (*src).to_owned();
+            m.md = (*src).to_owned();
+        });
+        assert!(
+            !rt.elements().iter().any(|e| e.role == "image"),
+            "{src:?} drew an image in the message"
+        );
+        if src.contains("[alt text]") && !src.contains("<![") {
+            assert!(shows(&rt, "alt text"), "{src:?}: {:?}", texts(&rt));
+        }
+    }
+    let rt = node_rooms(|rooms| {
+        let m = rooms[0].messages.last_mut().unwrap();
+        m.text = "see ![a cat](https://example.com/cat.png) here".into();
+        m.md = m.text.clone();
+    });
+    // The address is drawn isolated from the text around it, as any URL in prose is.
+    let drawn: Vec<String> = texts(&rt)
+        .iter()
+        .map(|t| t.replace(['\u{2066}', '\u{2069}'], ""))
+        .collect();
+    assert!(
+        drawn
+            .iter()
+            .any(|t| t == "see a cat (https://example.com/cat.png) here"),
+        "{drawn:?}"
+    );
+}
+
 #[test]
 fn dragging_over_a_message_selects_it_and_copy_takes_the_text() {
     let board = rune::clipboard::memory();
@@ -1579,6 +1648,120 @@ fn a_name_that_imitates_the_owner_is_warned_about() {
     // The real owner is not accused of imitating themselves.
     open_member(&mut rt, "Maya Chen");
     assert!(rt.find("member-tag-impersonation").is_none());
+}
+
+/// The web UI's `member-list-impersonation-warning` and `message-author-impersonation-warning`:
+/// the member list row and the author line of a member whose name imitates the owner's.
+#[test]
+fn a_look_alike_name_is_warned_about_in_the_list_and_on_their_messages() {
+    let mut state = connected();
+    let mut impostor = 0;
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let owner = room
+            .members
+            .iter()
+            .find(|m| m.role == super::model::Role::Owner)
+            .unwrap()
+            .id;
+        // Cyrillic "а" for the first "a".
+        let mut m = super::model::Member::new(91, "M\u{0430}ya Chen", super::model::Role::Member);
+        m.invited_by = Some(owner);
+        impostor = m.id;
+        room.members.push(m);
+        let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+        room.messages.push(super::model::Message {
+            id: mid,
+            key: "impostor-msg".into(),
+            author: impostor,
+            time: room.messages.last().map_or(0, |m| m.time) + 1,
+            text: "hello".into(),
+            source: String::new(),
+            md: String::new(),
+            reply_to: None,
+            reply_gone: false,
+            reactions: Vec::new(),
+            edited: false,
+            pending: None,
+        });
+    });
+    let rt = render(state, WINDOW_SIZE);
+    let info = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is not drawn"))
+    };
+    // The list row and the author line carry the web UI's sentence as tooltip and as the sign's
+    // accessible label.
+    for key in [
+        format!("member-impersonation-{impostor}"),
+        "author-impersonation-sign-impostor-msg".to_owned(),
+    ] {
+        let e = info(&rt, &key);
+        assert_eq!(e.help.as_deref(), Some(super::member_modal::IMPERSONATION));
+        assert_eq!(e.label.as_deref(), Some(super::member_modal::IMPERSONATION));
+    }
+    // A screen reader reads the row's label, so the warning is in it.
+    let row = info(&rt, &format!("member-{impostor}"));
+    assert_eq!(
+        row.label.as_deref(),
+        Some("Member info: M\u{0430}ya Chen, Impersonation warning")
+    );
+    assert!(shows(&rt, "Similar name"));
+    // Nobody else is accused: not the real owner, not their other members.
+    let room = rt.state.chat.room().unwrap();
+    for m in room.members.iter().filter(|m| m.id != impostor) {
+        assert!(
+            rt.find(&format!("member-impersonation-{}", m.id)).is_none(),
+            "{}",
+            m.nickname
+        );
+    }
+    let warned = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("author-impersonation-sign-"))
+        })
+        .count();
+    assert_eq!(warned, 1, "only the impostor's message group");
+}
+
+/// A member imitating a deputy gets the deputy sentence on the row, and the deputy is not
+/// accused. `Role::Deputy` is only set for a member with a badge (`rooms/room.rs`), the set the
+/// web UI protects.
+#[test]
+fn a_name_that_imitates_a_deputy_is_warned_about_in_the_list() {
+    use super::model::{Appointer, Member, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let mut d = Member::new(91, "Zed", Role::Deputy);
+        d.invited_by = Some(12);
+        d.deputized_by = vec![Appointer::Owner];
+        d.can_ban_you = Some(true);
+        room.members.push(d);
+        let mut imp = Member::new(92, "Z\u{0435}d", Role::Member);
+        imp.invited_by = Some(12);
+        room.members.push(imp);
+    });
+    let rt = render(state, WINDOW_SIZE);
+    let tip = |id: u32| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(format!("member-impersonation-{id}").as_str()))
+            .and_then(|e| e.help)
+    };
+    assert_eq!(
+        tip(92).as_deref(),
+        Some(super::member_modal::IMPERSONATION_DEPUTY)
+    );
+    // The deputy and the imitator are both Zed to the fold, but a deputy is not the imitator of
+    // a plain member.
+    assert_eq!(tip(91).as_deref(), None);
 }
 
 #[test]
@@ -2156,7 +2339,7 @@ fn the_bell_opens_the_dialog_with_the_three_modes_and_the_current_one_checked() 
         &rt,
         "Applies to this room and syncs across your devices."
     ));
-    // The default is checked: exactly the first radio.
+    // The default, mentions and replies only, is checked: exactly the second radio.
     let checked: Vec<bool> = (0..3)
         .map(|i| {
             rt.elements()
@@ -2166,7 +2349,7 @@ fn the_bell_opens_the_dialog_with_the_three_modes_and_the_current_one_checked() 
                 .expect("a radio row")
         })
         .collect();
-    assert_eq!(checked, [true, false, false]);
+    assert_eq!(checked, [false, true, false]);
 }
 
 #[test]
@@ -2265,7 +2448,7 @@ fn the_dialog_has_no_master_switch_note() {
 
 #[test]
 fn a_muted_room_shows_no_unread_count_in_the_list() {
-    let mut rt = render(connected(), WINDOW_SIZE);
+    let mut rt = render(connected_all(), WINDOW_SIZE);
     // Design Crew and Rust Help each have two unread.
     assert!(rt.find("room-rust-help").is_some());
     let badges = |rt: &Runtime<RiverApp>| {
@@ -2307,14 +2490,14 @@ fn a_mode_picked_here_survives_an_older_update_until_the_node_echoes_it() {
 fn a_failed_or_dismissed_save_reverts_the_display_and_a_stored_one_follows_the_store() {
     let room = "rust-help".to_owned();
     let settled = [room.clone()];
-    // Failed: the node settles it with the mode the store still holds (none: All).
+    // Failed: the node settles it with the mode the store still holds (none: the default).
     let mut s = node_chat();
     s.chat.set_mode(&room, NotificationMode::Muted);
     s.chat.apply_modes(Default::default(), &settled);
-    assert_eq!(s.chat.mode_of(&room), NotificationMode::All);
+    assert_eq!(s.chat.mode_of(&room), NotificationMode::default());
     // It does not come back with a later update either.
     s.chat.apply_modes(Default::default(), &[]);
-    assert_eq!(s.chat.mode_of(&room), NotificationMode::All);
+    assert_eq!(s.chat.mode_of(&room), NotificationMode::default());
 
     // Stored, then a web tab reverts the store: the display follows the store.
     s.chat.set_mode(&room, NotificationMode::Muted);
@@ -2322,12 +2505,12 @@ fn a_failed_or_dismissed_save_reverts_the_display_and_a_stored_one_follows_the_s
         .apply_modes([(room.clone(), NotificationMode::Muted)].into(), &settled);
     assert_eq!(s.chat.mode_of(&room), NotificationMode::Muted);
     s.chat.apply_modes(Default::default(), &[]);
-    assert_eq!(s.chat.mode_of(&room), NotificationMode::All);
+    assert_eq!(s.chat.mode_of(&room), NotificationMode::default());
 
     // Stored, and the update that settles it still carries the old mode: the node's word wins.
     s.chat.set_mode(&room, NotificationMode::Muted);
     s.chat.apply_modes(Default::default(), &settled);
-    assert_eq!(s.chat.mode_of(&room), NotificationMode::All);
+    assert_eq!(s.chat.mode_of(&room), NotificationMode::default());
 }
 
 // The room details dialog ----------------------------------------------------------------------
@@ -2442,9 +2625,9 @@ fn a_link_in_the_header_description_opens_the_page_not_the_dialog() {
 #[test]
 fn the_room_name_opens_the_details_from_the_keyboard() {
     let mut rt = render(connected(), WINDOW_SIZE);
-    // Tab reaches the name (after the Do not disturb row and the connection dot in the room
-    // list); Space presses it, as it does any button.
-    for _ in 0..4 {
+    // Tab reaches the name (after the Do not disturb row, the connection dot and the room
+    // list's one stop); Space presses it, as it does any button.
+    for _ in 0..5 {
         key(&mut rt, Key::Tab);
         if rt
             .elements()
@@ -2509,6 +2692,57 @@ fn a_private_room_says_so() {
     press(&mut rt, "room-title");
     assert!(rt.find("details-private").is_some());
     assert!(rt.find("details-secret").is_some());
+}
+
+/// The text of the element keyed `key`.
+fn text_of(rt: &Runtime<RiverApp>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .and_then(|e| e.text)
+}
+
+#[test]
+fn a_public_rooms_details_show_the_web_uis_link_and_a_private_room_shows_none() {
+    // The id the web UI's link opens, read from the file the web UI includes.
+    let id = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../published-contract/contract-id.txt"
+    ))
+    .unwrap();
+    for room in ["town-square", super::example::EMPTY_ROOM] {
+        let mut rt = render(from_node(room), WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        let owner = rt.state.chat.room().unwrap().details.owner_key.clone();
+        let want = format!("https://freenet.org/open#{}/?room={owner}", id.trim());
+        assert_eq!(
+            text_of(&rt, "details-public-link-value").as_deref(),
+            Some(want.as_str()),
+            "{room}"
+        );
+        assert!(rt.find("details-public-link-copy").is_some(), "{room}");
+        assert!(shows(&rt, "Anyone with this link can read the room."));
+    }
+    let mut rt = render(from_node(PRIVATE_ROOM), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(rt.find("details-public-link").is_none());
+    assert!(rt.find("details-public-link-copy").is_none());
+}
+
+/// The link is built as the web UI builds it. If the web format changes, this fails.
+#[test]
+fn the_public_link_format_is_the_web_uis() {
+    let web = include_str!("../../../../ui/src/public_room.rs");
+    assert!(
+        web.contains(r#""https://freenet.org/open#{}/?{ROOM_PARAM}={room_param}""#),
+        "ui/src/public_room.rs builds the link differently"
+    );
+    assert!(web.contains(r#"pub const ROOM_PARAM: &str = "room";"#));
+    let id = include_str!("../../../../published-contract/contract-id.txt").trim();
+    assert_eq!(
+        super::details::public_room_link("KEY"),
+        format!("https://freenet.org/open#{id}/?room=KEY")
+    );
 }
 
 /// The top edge of the element keyed `key`.
@@ -5808,6 +6042,167 @@ fn scene_runtime(scene: &str) -> Runtime<RiverApp> {
     render(state, scene_size(scene))
 }
 
+/// Rune bounds a dialog by the window (less a 16 pt margin). A room-details footer that grows
+/// (the owner's leave warning, the warning before lowering a limit) takes its height from the
+/// scrolling fields, so the buttons stay inside the window instead of being cut off at its
+/// bottom edge.
+#[test]
+fn the_room_details_buttons_stay_inside_the_window_when_the_footer_grows() {
+    for (scene, keys) in [
+        (
+            "chat-room-leave-owner",
+            ["details-leave-cancel", "details-leave-confirm"],
+        ),
+        (
+            "chat-room-leave-member",
+            ["details-leave-cancel", "details-leave-confirm"],
+        ),
+        (
+            "chat-room-details-confirm",
+            ["details-back", "details-confirm-save"],
+        ),
+        (
+            "chat-room-details-editing",
+            ["details-cancel", "details-save"],
+        ),
+    ] {
+        // The scene window, the narrow layout and a short one.
+        for size in [scene_size(scene), NARROW_SCENE_SIZE, (1280.0, 600.0)] {
+            let (_, apply) = SCENES
+                .iter()
+                .find(|(name, _)| *name == scene)
+                .expect("scene");
+            let mut state = RiverApp::detached();
+            apply(&mut state);
+            let rt = render(state, size);
+            let win_h = size.1;
+            for key in keys {
+                let [_, y, _, h] = rect_of(&rt, key);
+                assert!(
+                    y >= 0.0 && y + h <= win_h,
+                    "{scene} at {size:?}: {key} spans {y}..{}",
+                    y + h
+                );
+            }
+        }
+    }
+}
+
+/// The window sizes every dialog must fit: the scene window, the narrow layout and the app's
+/// minimum size (`min_size` in `lib.rs`).
+const DIALOG_FIT_SIZES: [(f32, f32); 3] = [WINDOW_SIZE, NARROW_SCENE_SIZE, (640.0, 480.0)];
+
+fn button_spans_outside(
+    rt: &Runtime<RiverApp>,
+    what: &str,
+    size: (f32, f32),
+    keys: &[&str],
+    bad: &mut Vec<String>,
+) {
+    for key in keys {
+        let [_, y, _, h] = rect_of(rt, key);
+        if !(y >= 0.0 && y + h <= size.1) {
+            bad.push(format!("{what} at {size:?}: {key} spans {y}..{}", y + h));
+        }
+    }
+}
+
+/// The footer buttons of the dialogs whose scenes are listed in `FIT_SCENE_PREFIXES`.
+const FIT_BUTTON_KEYS: &[&str] = &[
+    "ns-close",
+    "ns-copy",
+    "node-cancel",
+    "node-back",
+    "node-connect",
+    "node-confirm",
+    "member-ban-cancel",
+    "member-ban-confirm-yes",
+    "member-deputy-cancel",
+    "member-deputy-confirm",
+    "dm-purge-cancel",
+    "dm-purge-confirm",
+    "dm-invite-cancel",
+    "dm-invite-send",
+];
+
+/// Scenes (by name prefix) showing dialogs that hold variable-length content.
+const FIT_SCENE_PREFIXES: &[&str] = &[
+    "chat-node-status",
+    "chat-node-change",
+    "chat-dm-purge",
+    "chat-dm-invite-picker",
+    "chat-ban",
+    "chat-deputy",
+    "chat-revoke-deputy",
+    "chat-member-modal",
+    "not-installed-node",
+];
+
+/// Rune bounds a dialog by the window, so a dialog whose variable-length part is not in a
+/// shrinking scroll view loses its footer buttons off the bottom. Every scaffold dialog's
+/// buttons stay inside the window at the three sizes.
+#[test]
+fn every_scaffold_dialog_keeps_its_buttons_inside_the_window() {
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    let scenes = SCENES
+        .iter()
+        .filter(|(name, _)| FIT_SCENE_PREFIXES.iter().any(|p| name.starts_with(p)));
+    for (scene, apply) in scenes {
+        for size in DIALOG_FIT_SIZES {
+            let mut state = RiverApp::detached();
+            apply(&mut state);
+            let rt = render(state, size);
+            let present: Vec<&str> = FIT_BUTTON_KEYS
+                .iter()
+                .copied()
+                .filter(|k| {
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some(k) && !e.exiting)
+                })
+                .collect();
+            checked += present.len();
+            button_spans_outside(&rt, scene, size, &present, &mut bad);
+        }
+    }
+    assert!(checked > 100, "only {checked} buttons found");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The invite picker lists one row per candidate room; with 20 of them the note field and the
+/// buttons must still be inside the window.
+#[test]
+fn the_dm_picker_with_many_rooms_keeps_its_buttons_inside_the_window() {
+    let mut bad = Vec::new();
+    for size in DIALOG_FIT_SIZES {
+        let (_, apply) = SCENES
+            .iter()
+            .find(|(name, _)| *name == "chat-dm-invite-picker")
+            .expect("scene");
+        let mut state = RiverApp::detached();
+        apply(&mut state);
+        state.chat.edit_rooms(|rooms| {
+            let template = rooms[0].clone();
+            for i in 0..20 {
+                let mut r = template.clone();
+                r.key = format!("extra-room-{i}");
+                r.name = format!("Extra room number {i}");
+                rooms.push(r);
+            }
+        });
+        let rt = render(state, size);
+        button_spans_outside(
+            &rt,
+            "dm picker with 20 rooms",
+            size,
+            &["dm-invite-cancel", "dm-invite-send"],
+            &mut bad,
+        );
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 fn focused_key(rt: &Runtime<RiverApp>) -> Option<String> {
     rt.elements()
         .into_iter()
@@ -6057,7 +6452,7 @@ fn enter_on_ban_user_asks_once_and_the_opener_goes() {
 // the ratchet for the next bump: a changed line means Rune changed, so read its changelog.
 mod rune_bump {
     use super::*;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     use rune::{PhysicalInput, PhysicalKeyCode};
 
     /// The key of the element Rune says has the keyboard (`Tx::focused`), not River's mirror
@@ -6124,19 +6519,23 @@ mod rune_bump {
         rt
     }
 
-    // ---- word motion (UAX #29) ---------------------------------------------------------------
+    // ---- word motion (Chromium) -----------------------------------------------------------------
 
-    /// Words are Unicode's: `maya.chen` and `x.org` are one word each, `@`, `://` and `/` are
-    /// not. Backwards is the same on every platform: to the word's start.
+    /// Word stops are Chromium's (Rune since 2026-11-22, anomalyco/rune#1423): letters and
+    /// digits make a word, a run of punctuation is a stop of its own (`maya.chen` is `maya`, `.`,
+    /// `chen`; `://` is one stop), and spaces are stepped over. Backwards is the same on every
+    /// platform: to the start of the word or punctuation before the caret.
+    const BACK_STOPS: [usize; 12] = [28, 27, 24, 23, 22, 19, 15, 10, 9, 5, 4, 0];
+
     #[test]
-    fn word_left_and_word_backspace_stop_at_unicode_word_starts() {
+    fn word_left_and_word_backspace_stop_at_chromiums_word_starts() {
         let mut rt = typed_line();
         let mut stops = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..BACK_STOPS.len() {
             word_key(&mut rt, Key::Left, false);
             stops.push(composer(&rt).2);
         }
-        assert_eq!(stops, [28, 22, 15, 5, 0]);
+        assert_eq!(stops, BACK_STOPS);
         let mut rt = typed_line();
         let mut left = Vec::new();
         for _ in 0..3 {
@@ -6147,23 +6546,23 @@ mod rune_bump {
             left,
             [
                 "see @maya.chen http://x.org/",
-                "see @maya.chen http://",
-                "see @maya.chen "
+                "see @maya.chen http://x.org",
+                "see @maya.chen http://x."
             ]
         );
     }
 
-    /// Forward word keys: off macOS (Windows and Linux alike, for now) the start of the next
-    /// word, Rune's rule since 2026-11-12; on macOS the end of the word. Backwards is the start
-    /// of the word everywhere. Ian wants end-of-word on Linux too (GTK, Qt, Chromium); that
+    /// Forward word keys: off macOS (Windows and Linux alike, for now) the end of the word or
+    /// punctuation run plus the spaces after it (Rune since 2026-11-12, stops since 2026-11-22); on macOS the end
+    /// of the next word or punctuation run. Backwards is the start everywhere. Ian wants end-of-word on Linux too (GTK, Qt, Chromium); that
     /// lands in a follow-up change, which will give Linux its own block here.
     #[cfg(target_os = "macos")]
-    const FORWARD_STOPS: [usize; 5] = [3, 14, 19, 27, 29];
+    const FORWARD_STOPS: [usize; 12] = [3, 5, 9, 10, 14, 19, 22, 23, 24, 27, 28, 29];
     #[cfg(not(target_os = "macos"))]
-    const FORWARD_STOPS: [usize; 5] = [5, 15, 22, 28, 29];
+    const FORWARD_STOPS: [usize; 12] = [4, 5, 9, 10, 15, 19, 22, 23, 24, 27, 28, 29];
 
     fn to_start(rt: &mut Runtime<RiverApp>) {
-        for _ in 0..5 {
+        for _ in 0..BACK_STOPS.len() {
             word_key(rt, Key::Left, false);
         }
         assert_eq!(composer(rt).2, 0);
@@ -6174,7 +6573,7 @@ mod rune_bump {
         let mut rt = typed_line();
         to_start(&mut rt);
         let mut stops = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..FORWARD_STOPS.len() {
             word_key(&mut rt, Key::Right, false);
             stops.push(composer(&rt).2);
         }
@@ -6186,7 +6585,7 @@ mod rune_bump {
         let mut rt = typed_line();
         to_start(&mut rt);
         let mut ends = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..FORWARD_STOPS.len() {
             word_key(&mut rt, Key::Right, true);
             ends.push(composer(&rt).2);
         }
@@ -6205,7 +6604,7 @@ mod rune_bump {
         #[cfg(target_os = "macos")]
         assert_eq!(composer(&rt), (" @maya.chen http://x.org/a", 0, 0));
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(composer(&rt), ("maya.chen http://x.org/a", 0, 0));
+        assert_eq!(composer(&rt), ("@maya.chen http://x.org/a", 0, 0));
     }
 
     /// With a selection, Ctrl+Delete deletes the selection and nothing more.
@@ -6218,7 +6617,7 @@ mod rune_bump {
         #[cfg(target_os = "macos")]
         assert_eq!(composer(&rt), (" @maya.chen http://x.org/a", 0, 0));
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(composer(&rt), ("maya.chen http://x.org/a", 0, 0));
+        assert_eq!(composer(&rt), ("@maya.chen http://x.org/a", 0, 0));
     }
 
     /// A word key edits through the field's own change hook, so a warning about the text before
@@ -6518,7 +6917,7 @@ mod rune_bump {
 
     // ---- Ctrl+Shift sets a field's direction ----------------------------------------------------
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn chord(rt: &mut Runtime<RiverApp>, shift: PhysicalKeyCode) {
         let mods = |ctrl: bool, shift: bool| rune::Mods {
             ctrl,
@@ -6541,13 +6940,31 @@ mod rune_bump {
         phys(PhysicalKeyCode::ControlLeft, mods(true, false), false);
     }
 
-    /// Characterisation, not a wish: Rune (2026-11-12, Windows and Linux) makes Ctrl+Left Shift
-    /// and Ctrl+Right Shift, pressed together and released with no key between, set the focused
-    /// field's direction. That is also a common keyboard-layout switch chord, and River cannot
-    /// opt out. The direction stays after a send. Tracked in freenet/river#955.
-    #[cfg(not(target_os = "macos"))]
+    /// A direction Ctrl+Shift forced on the composer (Windows with a right-to-left layout
+    /// installed) goes with the sent message: the next draft starts in its natural direction.
+    /// freenet/river#955.
     #[test]
-    fn the_ctrl_shift_chord_sets_the_composers_direction_and_it_survives_a_send() {
+    fn a_send_drops_a_forced_direction_from_the_composer() {
+        let mut rt = render(connected(), WINDOW_SIZE);
+        type_text(&mut rt, "abc");
+        rt.update(|s, _| s.chat.composer.force_dir(rune::text::Flow::Rtl));
+        let dir = |rt: &Runtime<RiverApp>| format!("{:?}", rt.state.chat.composer.forced_dir());
+        assert_eq!(dir(&rt), "Some(Rtl)");
+        key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.chat.composer.text, "", "sent");
+        assert_eq!(dir(&rt), "None");
+    }
+
+    /// Rune (2026-11-24, anomalyco/rune#1804) runs the Ctrl+Left Shift / Ctrl+Right Shift
+    /// direction chord only on Windows with a right-to-left keyboard layout installed, so on
+    /// Linux and macOS it does nothing: the composer keeps its natural direction and no text is
+    /// typed, and the OS layout-switch chord is left alone (freenet/river#955). Pinned on
+    /// Linux only. On Windows the answer depends on an OS query of the installed layouts, which a
+    /// River test cannot control (Rune's override is `cfg(test)` inside Rune). macOS was never
+    /// pinned.
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn the_ctrl_shift_chord_does_not_set_the_composers_direction_on_linux() {
         let mut rt = render(connected(), WINDOW_SIZE);
         type_text(&mut rt, "abc");
         // The direction's type is Rune's internal one, so it is compared by its name.
@@ -6556,19 +6973,469 @@ mod rune_bump {
         chord(&mut rt, PhysicalKeyCode::ShiftRight);
         assert_eq!(
             dir(&rt),
-            "Some(Rtl)",
-            "Ctrl+Right Shift flips the composer to right to left"
+            "None",
+            "Ctrl+Right Shift leaves the direction alone"
         );
         assert_eq!(rt.state.chat.composer.text, "abc", "no text is typed");
         chord(&mut rt, PhysicalKeyCode::ShiftLeft);
-        assert_eq!(dir(&rt), "Some(Ltr)");
-        chord(&mut rt, PhysicalKeyCode::ShiftRight);
+        assert_eq!(
+            dir(&rt),
+            "None",
+            "Ctrl+Left Shift leaves the direction alone"
+        );
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.chat.composer.text, "", "sent");
         assert_eq!(
             dir(&rt),
-            "Some(Rtl)",
-            "the next draft is still right to left"
+            "None",
+            "the next draft keeps its natural direction"
         );
     }
+}
+
+// Room order and read position -----------------------------------------------------------------
+
+fn keys_in_order(rt: &Runtime<RiverApp>) -> Vec<String> {
+    rt.state
+        .chat
+        .rooms()
+        .iter()
+        .map(|r| r.key.clone())
+        .collect()
+}
+
+fn open_room_menu(rt: &mut Runtime<RiverApp>, key: &str) {
+    let key = key.to_owned();
+    rt.update(move |s, _| {
+        s.chat
+            .open_room_menu(&key, rune::PointerPress { x: 100.0, y: 200.0 })
+    });
+    settle(rt);
+}
+
+#[test]
+fn the_room_menu_moves_a_room_up_or_down_and_sends_where_to() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    assert!(keys.len() >= 3, "the example has rooms to move");
+    // Down from the top: before the room two below the top one (the room after the next).
+    open_room_menu(&mut rt, &keys[0]);
+    press(&mut rt, "room-menu-item1");
+    let mut want = keys.clone();
+    want.swap(0, 1);
+    assert_eq!(keys_in_order(&rt), want, "shown at once");
+    assert_eq!(
+        sent(&mut rt),
+        [Action::MoveRoom {
+            before: Some(keys[2].clone())
+        }]
+    );
+    assert!(rt.state.chat.room_menu.is_none(), "the menu closes");
+
+    // Up from the third: before the one above it.
+    open_room_menu(&mut rt, &keys[2]);
+    press(&mut rt, "room-menu-item0");
+    assert_eq!(
+        sent(&mut rt),
+        [Action::MoveRoom {
+            before: Some(keys[0].clone())
+        }]
+    );
+    assert_eq!(keys_in_order(&rt)[1], keys[2]);
+
+    // Down from the last goes to the end: there is no room below it, so the item is disabled and
+    // pressing it changes nothing.
+    let last = keys_in_order(&rt).last().unwrap().clone();
+    let before = keys_in_order(&rt);
+    rt.update({
+        let last = last.clone();
+        move |s, _| s.chat.move_room(&last, 1)
+    });
+    assert_eq!(keys_in_order(&rt), before);
+    assert!(sent(&mut rt).is_empty());
+    assert_eq!(rt.state.chat.can_move(&last), (true, false));
+    assert_eq!(rt.state.chat.can_move(&before[0]), (false, true));
+}
+
+/// The room menu's two items as drawn: whether each can be reached (a disabled item cannot).
+fn menu_items_reachable(rt: &Runtime<RiverApp>) -> (bool, bool) {
+    let reachable = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element {key}"))
+            .focusable
+    };
+    (reachable("room-menu-item0"), reachable("room-menu-item1"))
+}
+
+#[test]
+fn the_drawn_menu_disables_move_up_on_the_first_room_and_move_down_on_the_last() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    open_room_menu(&mut rt, &keys[0]);
+    assert_eq!(menu_items_reachable(&rt), (false, true), "first room");
+    open_room_menu(&mut rt, &keys[1]);
+    assert_eq!(menu_items_reachable(&rt), (true, true), "a room between");
+    open_room_menu(&mut rt, keys.last().unwrap());
+    assert_eq!(menu_items_reachable(&rt), (true, false), "last room");
+}
+
+#[test]
+fn the_menu_items_name_their_room_for_a_screen_reader() {
+    let mut rt = node_rooms(|_| {});
+    let room = rt.state.chat.rooms()[1].clone();
+    open_room_menu(&mut rt, &room.key);
+    let tree = rt.accessibility_json().to_string();
+    let named = tree
+        .matches(&format!("\"description\":\"{}\"", room.name))
+        .count();
+    assert!(named >= 2, "both items name {}: {tree}", room.name);
+}
+
+#[test]
+fn moving_a_room_down_to_the_end_names_no_room() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    let n = keys.len();
+    rt.update({
+        let k = keys[n - 2].clone();
+        move |s, _| s.chat.move_room(&k, 1)
+    });
+    assert_eq!(sent(&mut rt), [Action::MoveRoom { before: None }]);
+    assert_eq!(keys_in_order(&rt)[n - 1], keys[n - 2]);
+}
+
+#[test]
+fn example_rooms_move_on_the_screen_and_send_nothing() {
+    let mut rt = render(connected(), WINDOW_SIZE);
+    let keys = keys_in_order(&rt);
+    rt.update({
+        let k = keys[0].clone();
+        move |s, _| s.chat.move_room(&k, 1)
+    });
+    assert_eq!(keys_in_order(&rt)[1], keys[0]);
+    assert!(sent(&mut rt).is_empty());
+}
+
+fn read_reports(rt: &mut Runtime<RiverApp>) -> Vec<String> {
+    std::mem::take(&mut rt.state.chat.reported)
+        .into_iter()
+        .map(|c| c.action)
+        .filter_map(|a| match a {
+            Action::MarkRead { up_to } => Some(up_to),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_open_room_is_reported_read_up_to_its_newest_message_once() {
+    let mut rt = node_rooms(|_| {});
+    let newest = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .key
+        .clone();
+    assert_eq!(read_reports(&mut rt), [newest]);
+    // The same newest message is not reported again, whatever redraws or refreshes the list.
+    let rooms = rt.state.chat.rooms().to_vec();
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_001);
+    });
+    assert!(read_reports(&mut rt).is_empty());
+    // A newer message that arrives while the history is at its end is reported.
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut next = room.messages.last().unwrap().clone();
+    next.key = "424242".into();
+    next.pending = None;
+    room.messages.push(next);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
+    });
+    assert_eq!(read_reports(&mut rt), ["424242".to_owned()]);
+}
+
+#[test]
+fn an_open_room_other_than_the_first_is_the_only_one_reported_on_the_first_load() {
+    let mut s = node_chat();
+    s.chat.set_window_front(true);
+    let rooms = super::example::data().rooms;
+    let (first, open) = (rooms[0].key.clone(), rooms[1].key.clone());
+    s.chat
+        .show_node_rooms(rooms, Some(&open), super::LinkStatus::Live, 29_000_000);
+    let reported: Vec<String> = s.chat.reported.iter().map(|c| c.room.clone()).collect();
+    assert_eq!(
+        reported,
+        std::slice::from_ref(&open),
+        "only the room finally shown, not {first}"
+    );
+    assert_eq!(s.chat.room().unwrap().key, open);
+}
+
+#[test]
+fn nothing_is_reported_read_before_the_window_has_reported_focus() {
+    // Started at login there is no window, so no focus event ever arrives: whatever arrives in
+    // the open room is not read.
+    let mut s = node_chat();
+    s.chat.show_node_rooms(
+        super::example::data().rooms,
+        None,
+        super::LinkStatus::Live,
+        29_000_000,
+    );
+    let mut rt = render(s, WINDOW_SIZE);
+    assert!(read_reports(&mut rt).is_empty(), "opening the room");
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut next = room.messages.last().unwrap().clone();
+    next.key = "555".into();
+    next.pending = None;
+    room.messages.push(next);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_001);
+    });
+    assert!(read_reports(&mut rt).is_empty(), "an arrival");
+    // The window opens and is focused: now it is read.
+    rt.update(|s, _| s.focus_changed(true));
+    assert_eq!(read_reports(&mut rt), ["555".to_owned()]);
+}
+
+#[test]
+fn nothing_is_reported_read_while_the_newest_message_is_not_on_screen() {
+    let mut rt = node_rooms(|_| {});
+    read_reports(&mut rt);
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut next = room.messages.last().unwrap().clone();
+    next.key = "777".into();
+    room.messages.push(next);
+    // Scrolled up, or the window away: the arrival is not read.
+    rt.update(|s, _| s.chat.set_at_bottom(false));
+    rt.update({
+        let rooms = rooms.clone();
+        move |s, _| {
+            s.chat
+                .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_001);
+        }
+    });
+    assert!(read_reports(&mut rt).is_empty(), "scrolled up");
+    rt.update(|s, _| s.chat.set_window_front(false));
+    rt.update(|s, _| s.chat.set_at_bottom(true));
+    assert!(read_reports(&mut rt).is_empty(), "window away");
+    // Back in front with the newest message on screen: read.
+    rt.update(|s, _| s.chat.set_window_front(true));
+    assert_eq!(read_reports(&mut rt), ["777".to_owned()]);
+}
+
+#[test]
+fn the_window_going_away_asks_for_held_read_positions_to_be_stored() {
+    let mut rt = node_rooms(|_| {});
+    read_reports(&mut rt);
+    let flushes = |rt: &mut Runtime<RiverApp>| {
+        std::mem::take(&mut rt.state.chat.reported)
+            .into_iter()
+            .filter(|c| matches!(c.action, Action::FlushReads))
+            .count()
+    };
+    rt.update(|s, _| s.chat.set_window_front(false));
+    assert_eq!(flushes(&mut rt), 1, "away");
+    rt.update(|s, _| s.chat.set_window_front(false));
+    assert_eq!(flushes(&mut rt), 0, "already away");
+    rt.update(|s, _| s.chat.set_window_front(true));
+    assert_eq!(flushes(&mut rt), 0, "coming back asks for nothing");
+}
+
+#[test]
+fn a_message_of_yours_still_on_its_way_and_example_rooms_are_not_reported() {
+    let mut rt = node_rooms(|_| {});
+    read_reports(&mut rt);
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let before = rooms
+        .iter()
+        .find(|r| r.key == open)
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .key
+        .clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut mine = room.messages.last().unwrap().clone();
+    mine.key = "999".into();
+    mine.pending = Some(super::model::Pending {
+        entry: 1,
+        failed: None,
+        retry: false,
+    });
+    room.messages.push(mine);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_001);
+    });
+    assert!(
+        read_reports(&mut rt).is_empty(),
+        "not yet on the node: {before}"
+    );
+    let mut ex = render(connected(), WINDOW_SIZE);
+    ex.update(|s, _| s.chat.set_at_bottom(true));
+    assert!(read_reports(&mut ex).is_empty());
+}
+
+// Room rows by keyboard ------------------------------------------------------------------------
+
+fn row_key(room: &str) -> String {
+    format!("room-{room}")
+}
+
+fn key_with(rt: &mut Runtime<RiverApp>, key: Key, mods: rune::Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(0.3);
+}
+
+/// Tab to the room list's one stop (the open room), then arrow to `want`.
+fn focus_room(rt: &mut Runtime<RiverApp>, keys: &[String], want: &str) {
+    let at = keys
+        .iter()
+        .position(|k| *k == rt.state.chat.selected)
+        .unwrap();
+    let to = keys.iter().position(|k| k == want).unwrap();
+    assert!(tab_to(rt, &row_key(&keys[at])));
+    for _ in 0..at.abs_diff(to) {
+        key(rt, if to > at { Key::Down } else { Key::Up });
+    }
+    assert_eq!(focused_key(rt), Some(row_key(want)));
+}
+
+#[test]
+fn tab_reaches_a_room_row_and_enter_or_space_opens_it() {
+    for open in [Key::Enter, Key::Text(" ".into())] {
+        let mut rt = node_rooms(|_| {});
+        let keys = keys_in_order(&rt);
+        // The list's one Tab stop is the open room, wherever it is.
+        press(&mut rt, &row_key(&keys[2]));
+        let at = keys
+            .iter()
+            .position(|k| *k == rt.state.chat.selected)
+            .unwrap();
+        assert_eq!(at, 2);
+        assert!(
+            tab_to(&mut rt, &row_key(&keys[at])),
+            "Tab reaches the open room"
+        );
+        key(&mut rt, Key::Down);
+        let target = &keys[at + 1];
+        assert_eq!(focused_key(&rt), Some(row_key(target)));
+        key(&mut rt, open.clone());
+        assert_eq!(&rt.state.chat.selected, target, "{open:?} selects the row");
+    }
+}
+
+#[test]
+fn shift_f10_and_the_menu_key_open_the_menu_of_the_focused_room() {
+    for (k, shift) in [(Key::Function(10), true), (Key::ContextMenu, false)] {
+        let mut rt = node_rooms(|_| {});
+        let keys = keys_in_order(&rt);
+        focus_room(&mut rt, &keys, &keys[2]);
+        key_with(
+            &mut rt,
+            k.clone(),
+            rune::Mods {
+                shift,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rt.state.chat.room_menu.as_ref().map(|(r, _)| r.clone()),
+            Some(keys[2].clone()),
+            "{k:?} opens the menu for the focused room"
+        );
+        press(&mut rt, "room-menu-item0");
+        assert_eq!(keys_in_order(&rt)[1], keys[2], "Move up works from it");
+    }
+}
+
+#[test]
+fn clicking_a_room_leaves_focus_where_it_was() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    let before = focused_key(&rt);
+    press(&mut rt, &row_key(&keys[1]));
+    assert_eq!(rt.state.chat.selected, keys[1]);
+    let after = focused_key(&rt);
+    assert!(
+        after.as_deref().is_none_or(|k| !k.starts_with("room-")),
+        "a click did not focus the row: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn a_global_shortcut_still_works_with_a_room_row_focused() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    focus_room(&mut rt, &keys, &keys[1]);
+    key(&mut rt, Key::Command('k'));
+    assert!(
+        rt.state.chat.switcher.is_some(),
+        "Ctrl+K opens the switcher"
+    );
+}
+
+#[test]
+fn arrows_on_a_focused_room_row_move_focus_without_selecting() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    let selected = rt.state.chat.selected.clone();
+    let at = keys.iter().position(|k| *k == selected).unwrap();
+    assert!(tab_to(&mut rt, &row_key(&selected)));
+    key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt), Some(row_key(&keys[at + 1])));
+    key(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt), Some(row_key(&keys[at])));
+    assert_eq!(rt.state.chat.selected, selected, "arrows do not select");
+}
+
+#[test]
+fn the_room_menu_opened_by_keyboard_works_by_keyboard_and_returns_focus_to_the_row() {
+    let mut rt = node_rooms(|_| {});
+    let keys = keys_in_order(&rt);
+    focus_room(&mut rt, &keys, &keys[2]);
+    key_with(
+        &mut rt,
+        Key::Function(10),
+        rune::Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert!(rt.state.chat.room_menu.is_some());
+    key(&mut rt, Key::Escape);
+    assert!(rt.state.chat.room_menu.is_none(), "Escape closes the menu");
+    assert_eq!(
+        focused_key(&rt),
+        Some(row_key(&keys[2])),
+        "focus returns to the row"
+    );
+
+    focus_room(&mut rt, &keys, &keys[2]);
+    key_with(&mut rt, Key::ContextMenu, Default::default());
+    key(&mut rt, Key::Enter);
+    assert_eq!(
+        keys_in_order(&rt)[1],
+        keys[2],
+        "Enter picks the first item, Move up"
+    );
 }

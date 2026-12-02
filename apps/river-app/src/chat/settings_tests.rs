@@ -21,9 +21,21 @@ struct Shell {
     tray: bool,
     close_to_tray: std::sync::Mutex<bool>,
     login: std::sync::Mutex<bool>,
+    /// `None`: the shell has no "Draw on the CPU" choice.
+    cpu: std::sync::Mutex<Option<super::GraphicsChoice>>,
 }
 
 impl super::BackgroundHost for Shell {
+    fn graphics_choice(&self) -> Option<super::GraphicsChoice> {
+        *self.cpu.lock().unwrap()
+    }
+    fn set_graphics_choice(&self, choice: super::GraphicsChoice) -> Result<(), String> {
+        *self.cpu.lock().unwrap() = Some(choice);
+        Ok(())
+    }
+    fn graphics_status(&self) -> String {
+        "Drawing on the GPU".into()
+    }
     fn tray_available(&self) -> bool {
         self.tray
     }
@@ -48,6 +60,7 @@ fn shell(tray: bool) -> std::sync::Arc<Shell> {
         tray,
         close_to_tray: std::sync::Mutex::new(true),
         login: std::sync::Mutex::new(false),
+        cpu: std::sync::Mutex::new(None),
     })
 }
 
@@ -186,6 +199,31 @@ fn the_gear_opens_settings_and_the_x_closes_it() {
 }
 
 #[test]
+fn a_press_outside_closes_settings_in_the_wide_and_the_narrow_layout() {
+    for size in [WINDOW_SIZE, NARROW_SCENE_SIZE] {
+        let mut rt = open(size);
+        assert!(is_open(&rt));
+        // Negative control: a press inside the dialog (on its title) leaves it open.
+        let inside = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-dialog"))
+            .expect("the dialog")
+            .rect;
+        let (x, y) = (inside[0] + inside[2] / 2.0, inside[1] + inside[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(is_open(&rt), "{size:?}: a press inside does not close it");
+        // The window's corner is the scrim, outside the dialog.
+        rt.pointer_down(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        settle(&mut rt);
+        assert!(!is_open(&rt), "{size:?}: a press outside closes Settings");
+    }
+}
+
+#[test]
 fn escape_closes_settings_from_every_section() {
     for section in Section::ALL {
         let (s, _) = with_shell(true);
@@ -273,8 +311,10 @@ fn the_arrow_keys_choose_sections_and_move_the_keyboard_with_them() {
     key(&mut rt, Key::Down);
     assert_eq!(rt.state.chat.settings.section, Section::Appearance);
     key(&mut rt, Key::Down);
-    assert_eq!(rt.state.chat.settings.section, Section::Appearance);
-    for _ in 0..4 {
+    assert_eq!(rt.state.chat.settings.section, Section::About);
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.chat.settings.section, Section::About);
+    for _ in 0..5 {
         key(&mut rt, Key::Up);
     }
     assert_eq!(rt.state.chat.settings.section, Section::Updates);
@@ -282,7 +322,7 @@ fn the_arrow_keys_choose_sections_and_move_the_keyboard_with_them() {
     key(&mut rt, Key::Up);
     assert_eq!(rt.state.chat.settings.section, Section::Updates);
     key(&mut rt, Key::End);
-    assert_eq!(rt.state.chat.settings.section, Section::Appearance);
+    assert_eq!(rt.state.chat.settings.section, Section::About);
     key(&mut rt, Key::Home);
     assert_eq!(rt.state.chat.settings.section, Section::Updates);
     assert!(is_open(&rt), "arrows never close it");
@@ -958,6 +998,46 @@ fn background_and_startup_is_listed_only_where_the_shell_offers_it() {
 }
 
 #[test]
+fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shell() {
+    use super::GraphicsChoice::*;
+    let (s, _) = with_shell(true);
+    let mut rt = render(s, WINDOW_SIZE);
+    press(&mut rt, "settings");
+    press(&mut rt, "settings-section-appearance");
+    assert!(
+        rt.find("settings-graphics-cpu").is_none(),
+        "no choice, no row"
+    );
+
+    let (mut s, host) = with_shell(true);
+    *host.cpu.lock().unwrap() = Some(Automatic);
+    s.chat.background = Some(super::BackgroundUi::new(host.clone()));
+    let mut rt = render(s, WINDOW_SIZE);
+    press(&mut rt, "settings");
+    press(&mut rt, "settings-section-appearance");
+    for key in [
+        "settings-graphics-auto",
+        "settings-graphics-cpu",
+        "settings-graphics-gpu",
+    ] {
+        find(&rt, key);
+    }
+    let note = find(&rt, "settings-graphics-note").text.unwrap();
+    assert!(note.contains("next time River starts") && note.contains("slower"));
+    assert_eq!(
+        find(&rt, "settings-graphics-status").text.as_deref(),
+        Some("Drawing on the GPU")
+    );
+    press(&mut rt, "settings-graphics-cpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Cpu));
+    assert_eq!(rt.state.chat.graphics(), Some(Cpu));
+    press(&mut rt, "settings-graphics-gpu");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Gpu));
+    press(&mut rt, "settings-graphics-auto");
+    assert_eq!(*host.cpu.lock().unwrap(), Some(Automatic));
+}
+
+#[test]
 fn the_background_switches_reach_the_shell_and_quit_is_set_apart_as_danger() {
     let (s, host) = with_shell(true);
     let mut rt = render(s, WINDOW_SIZE);
@@ -1138,6 +1218,8 @@ fn every_scene_of_these_sections_exists() {
         "chat-settings-appearance",
         "chat-settings-appearance-narrow",
         "chat-settings-diagnostics",
+        "chat-settings-about",
+        "chat-settings-about-narrow",
         "chat-dnd-on",
     ] {
         assert!(names.contains(&want), "{want}");
@@ -1487,4 +1569,201 @@ fn the_new_sections_are_listed_and_reachable_in_a_narrow_window() {
     press(&mut rt, "settings-back");
     press(&mut rt, "settings-section-identity");
     assert!(rt.find("settings-import-id").is_some());
+}
+
+// ---- Light and dark themes, and the About section ----
+
+fn render_in(state: RiverApp, system_dark: bool) -> Runtime<RiverApp> {
+    let env = Env {
+        system_dark,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(state, view, WINDOW_SIZE, env);
+    rt.on_key = crate::spec().on_key;
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+#[test]
+fn the_appearance_mode_resolves_against_the_system() {
+    use super::style::Mode;
+    assert!(Mode::System.dark(true));
+    assert!(!Mode::System.dark(false));
+    assert!(!Mode::Light.dark(true));
+    assert!(Mode::Dark.dark(false));
+    assert_eq!(Mode::default(), Mode::System);
+    for m in Mode::ALL {
+        assert_eq!(Mode::from_name(m.name()), m);
+    }
+    assert_eq!(Mode::from_name("nonsense"), Mode::System);
+    assert_eq!(Mode::from_name(""), Mode::System);
+}
+
+#[test]
+fn the_screen_follows_the_systems_appearance() {
+    let want = |dark: bool| super::style::palette_for(dark).bg;
+    let light = render_in(connected(), false);
+    assert_eq!(find(&light, "chat").fill, want(false), "light system");
+    let dark = render_in(connected(), true);
+    assert_eq!(find(&dark, "chat").fill, want(true), "dark system");
+}
+
+#[test]
+fn the_screen_changes_theme_when_the_system_does() {
+    let mut rt = render_in(connected(), true);
+    assert_eq!(find(&rt, "chat").fill, super::style::palette_for(true).bg);
+    rt.set_system_dark(false);
+    settle(&mut rt);
+    assert_eq!(find(&rt, "chat").fill, super::style::palette_for(false).bg);
+    rt.set_system_dark(true);
+    settle(&mut rt);
+    assert_eq!(find(&rt, "chat").fill, super::style::palette_for(true).bg);
+}
+
+#[test]
+fn a_chosen_theme_overrides_the_system() {
+    use super::style::{Mode, palette_for};
+    let mut s = connected();
+    s.chat.load_theme("light");
+    let rt = render_in(s, true);
+    assert_eq!(find(&rt, "chat").fill, palette_for(false).bg);
+    let mut s = connected();
+    s.chat.load_theme("dark");
+    let rt = render_in(s, false);
+    assert_eq!(find(&rt, "chat").fill, palette_for(true).bg);
+    assert_eq!(Mode::from_name("light"), Mode::Light);
+}
+
+#[test]
+fn the_theme_buttons_set_and_save_the_choice() {
+    use super::style::Mode;
+    let mut s = connected();
+    s.chat.settings.open_at(Section::Appearance);
+    let mut rt = render_in(s, true);
+    assert_eq!(rt.state.chat.theme(), Mode::System, "system is the default");
+    assert_eq!(rt.state.chat.take_theme_dirty(), None);
+    press(&mut rt, "settings-theme-light");
+    assert_eq!(rt.state.chat.theme(), Mode::Light);
+    assert_eq!(
+        find(&rt, "chat").fill,
+        super::style::palette_for(false).bg,
+        "light on a dark system"
+    );
+    assert_eq!(rt.state.chat.take_theme_dirty(), Some("light"));
+    assert_eq!(rt.state.chat.take_theme_dirty(), None);
+    press(&mut rt, "settings-theme-system");
+    assert_eq!(rt.state.chat.take_theme_dirty(), Some("system"));
+    assert_eq!(find(&rt, "chat").fill, super::style::palette_for(true).bg);
+    press(&mut rt, "settings-theme-light");
+    // Choosing what is already chosen saves nothing.
+    rt.state.chat.take_theme_dirty();
+    press(&mut rt, "settings-theme-light");
+    assert_eq!(rt.state.chat.take_theme_dirty(), None);
+}
+
+#[test]
+fn the_dialog_is_light_on_a_light_system() {
+    let mut s = connected();
+    s.chat.settings.open_at(Section::Appearance);
+    let rt = render_in(s, false);
+    let p = super::style::palette_for(false);
+    assert_eq!(
+        find(&rt, "settings-theme-note").text_color,
+        Some(p.text_muted)
+    );
+}
+
+#[test]
+fn the_about_section_shows_the_versions_the_source_and_the_licence() {
+    let mut s = connected();
+    s.chat.update.node_version = Some("0.2.156".into());
+    s.chat.settings.open_at(Section::About);
+    let rt = render(s, WINDOW_SIZE);
+    assert_eq!(
+        find(&rt, "settings-about-version").text.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        find(&rt, "settings-about-node-version").text.as_deref(),
+        Some("0.2.156")
+    );
+    assert_eq!(
+        find(&rt, "settings-about-source-url").text.as_deref(),
+        Some("https://github.com/freenet/river")
+    );
+    assert!(super::settings::SOURCE_URL.starts_with("https://"));
+    assert_eq!(find(&rt, "settings-about-source").role, "button");
+    assert_eq!(
+        find(&rt, "settings-about-licence").text.as_deref(),
+        Some("LGPL-3.0-only")
+    );
+}
+
+#[test]
+fn the_about_section_shows_the_version_the_node_last_answered() {
+    use super::node_status::{Reach, StatusEvent};
+    let mut s = connected();
+    // What River learned when it connected, then what the node says after updating itself.
+    s.chat.update.node_version = Some("0.2.155".into());
+    let at = s.chat.status.address.clone();
+    s.chat.status.apply(
+        &at,
+        StatusEvent::Reach {
+            authority: at.clone(),
+            reach: Reach::Answered {
+                version: "0.2.158".into(),
+            },
+        },
+        std::time::Instant::now(),
+    );
+    s.chat.settings.open_at(Section::About);
+    let rt = render(s, WINDOW_SIZE);
+    assert_eq!(
+        find(&rt, "settings-about-node-version").text.as_deref(),
+        Some("0.2.158")
+    );
+    // Connection shows the same.
+    let mut s = connected();
+    s.chat.update.node_version = Some("0.2.155".into());
+    s.chat.status.apply(
+        &at,
+        StatusEvent::Reach {
+            authority: at.clone(),
+            reach: Reach::Answered {
+                version: "0.2.158".into(),
+            },
+        },
+        std::time::Instant::now(),
+    );
+    s.chat.settings.open_at(Section::Connection);
+    let rt = render(s, WINDOW_SIZE);
+    assert_eq!(
+        find(&rt, "settings-node-version").text.as_deref(),
+        Some("0.2.158")
+    );
+}
+
+#[test]
+fn the_about_section_says_when_no_version_is_known() {
+    let mut s = connected();
+    s.chat.update.node_version = None;
+    s.chat.settings.open_at(Section::About);
+    let rt = render(s, WINDOW_SIZE);
+    assert_eq!(
+        find(&rt, "settings-about-node-version").text.as_deref(),
+        Some("Not connected")
+    );
+}
+
+#[test]
+fn the_source_button_opens_the_repository_in_the_browser() {
+    let mut s = connected();
+    s.chat.settings.open_at(Section::About);
+    let mut rt = render(s, WINDOW_SIZE);
+    press(&mut rt, "settings-about-source");
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["https://github.com/freenet/river".to_owned()]
+    );
 }

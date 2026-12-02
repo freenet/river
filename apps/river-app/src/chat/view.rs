@@ -9,6 +9,7 @@ use rune_kit::{Button, ButtonVariant, Checkbox, Kit, ScrollBar, ScrollBarStyle, 
 use super::conversation::{avatar, conversation, mention_overlay, picker_overlay};
 use super::dialog_kit::{self as dk, DialogSpec};
 use super::icons;
+use super::member_modal::Imitations;
 use super::model::{self, Member, Role, Room};
 use super::style::{self as st, Palette};
 use super::visual_fold;
@@ -31,7 +32,7 @@ pub(super) const NOT_YET: &str = "Not available yet";
 
 pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let p = st::palette();
-    let k = Kit::neutral(true);
+    let k = Kit::neutral(st::is_dark());
     let narrow = cx
         .layout_with("chat", |r| r[2] < NARROW_WIDTH)
         .unwrap_or(false);
@@ -68,6 +69,7 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
         super::shortcuts::shortcuts_dialog(chat, win_h, &k, &mut layer);
     }
     screen = screen.child(link_menu(chat, &k, &mut layer));
+    screen = screen.child(room_menu(chat, &k, &mut layer));
     let Some(room) = chat.room() else {
         return rune_kit::root(screen.child(no_rooms(chat, &p)), layer);
     };
@@ -145,6 +147,43 @@ fn link_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
         },
     ))
     .on_close(|s: &mut RiverApp| s.chat.link_menu = None)
+    .build(k, layer)
+}
+
+/// The menu a right-click on a room in the list opens: move it up or down, as the web UI's drag
+/// does. The returned element is the zero-size trigger the menu hangs from.
+fn room_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
+    let (key, press) = match &chat.room_menu {
+        Some((key, press)) => (key.clone(), Some(*press)),
+        None => (String::new(), None),
+    };
+    let (can_up, can_down) = chat.can_move(&key);
+    // Each item names its room, so the target is said as well as the move.
+    let name = chat
+        .rooms()
+        .iter()
+        .find(|r| r.key == key)
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    let (up_key, down_key) = (key.clone(), key);
+    rune_kit::context_menu(
+        "room-menu",
+        el().key("room-menu-anchor").size(0.0, 0.0),
+        press,
+    )
+    .item(
+        rune_kit::MenuItem::new("Move up")
+            .description(name.clone())
+            .disabled(!can_up)
+            .on_select(move |s: &mut RiverApp| s.chat.move_room(&up_key, -1)),
+    )
+    .item(
+        rune_kit::MenuItem::new("Move down")
+            .description(name)
+            .disabled(!can_down)
+            .on_select(move |s: &mut RiverApp| s.chat.move_room(&down_key, 1)),
+    )
+    .on_close(|s: &mut RiverApp| s.chat.room_menu = None)
     .build(k, layer)
 }
 
@@ -505,11 +544,19 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
     if !chat.rooms().is_empty() {
         list = list.child(super::overview::entry(chat, p));
     }
+    // One Tab stop for the rooms, on the open one; Up and Down move among them without opening.
+    let mut rooms = col()
+        .key("room-rows")
+        .role("list")
+        .focus_group()
+        .w_full()
+        .gap(2.0);
     for room in chat.rooms() {
         // While a direct-message thread is open, no room is the one in front.
         let selected = chat.visible_room().is_some_and(|r| r.key == room.key);
-        list = list.child(room_row(room, chat.unread_of(room), selected, width, p));
+        rooms = rooms.child(room_row(room, chat.unread_of(room), selected, width, p));
     }
+    list = list.child(rooms);
     list = list.children(super::dm_view::rail(chat, p));
     let enter = outlined("enter-invite", "Enter invite code", &icons::INVITE, 34.0, p);
     let mut footer = col()
@@ -532,6 +579,9 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
     footer = footer.child(dnd_entry(chat, p));
     for w in &chat.work {
         footer = footer.child(work_row(w, p, k));
+    }
+    if let Some(card) = super::background::first_run_card(chat, p, k) {
+        footer = footer.child(card);
     }
     if let Some(block) = super::update_view::update_block(&chat.update, chat.settings.open, p, k) {
         footer = footer.child(block);
@@ -815,8 +865,11 @@ fn preview_chars(row_width: f32, badge: bool) -> usize {
     (text_w / 6.4).max(8.0) as usize
 }
 
+/// A row in the room list: keyboard focusable, Enter or Space opens the room, and Shift+F10 or the
+/// Menu key open its menu, as a right-click does.
 fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Palette) -> El {
     let key = room.key.clone();
+    let menu_key = room.key.clone();
     let unread = unread_count > 0 && !selected;
     let strong = unread || selected;
     let preview = room.last_message().map_or_else(
@@ -855,7 +908,23 @@ fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Pa
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut RiverApp| s.chat.select(&key))
+        .focusable(true)
+        .focus_selected(selected)
+        // A press must not focus the row (rune focuses a focusable element on press): focus ends
+        // where it does for a click on any other list row, i.e. dropped. A keyboard activation
+        // keeps the row focused.
+        .keeps_text_selection()
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            s.chat.select(&key);
+            if !tx.focus_visible() {
+                tx.blur();
+            }
+        })
+        .on_secondary_press(
+            move |s: &mut RiverApp, press: rune::PointerPress, _: &mut rune::Tx| {
+                s.chat.open_room_menu(&menu_key, press)
+            },
+        )
         .child(
             col()
                 .grow(1.0)
@@ -931,10 +1000,11 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     // The web UI's order: you first, then the invite tree from the owner down with deputies
     // under who appointed them, narrowed by the search box (see `member_list`).
     let rows = chat.member_rows();
+    let imitations = chat.imitations();
     let searching = chat.member_search.open;
     let mut list = col().key("member-list").gap(2.0).px(8.0).pt(8.0);
     for &i in rows.iter() {
-        list = list.child(member_row(room, &room.members[i], p));
+        list = list.child(member_row(room, &room.members[i], &imitations, p));
     }
     if rows.is_empty() && searching && !chat.member_search.query.text.trim().is_empty() {
         list = list.child(
@@ -1130,8 +1200,9 @@ fn member_search_box(chat: &Chat, p: &Palette, k: &Kit) -> Option<El> {
     )
 }
 
-fn member_row(room: &Room, m: &Member, p: &Palette) -> El {
+fn member_row(room: &Room, m: &Member, imitations: &Imitations, p: &Palette) -> El {
     let uid = m.full_id;
+    let imitated = imitations.get(room, m.id);
     let mut r = row()
         .key(format!("member-{}", m.id))
         .h(40.0)
@@ -1140,7 +1211,11 @@ fn member_row(room: &Room, m: &Member, p: &Palette) -> El {
         .radius(8.0)
         .center_y()
         .role("button")
-        .label(format!("Member info: {}", m.nickname))
+        // A screen reader reads the row's label, not its children, so the warning is in it.
+        .label(match &imitated {
+            Some(i) => format!("Member info: {}, {}", m.nickname, i.label()),
+            None => format!("Member info: {}", m.nickname),
+        })
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid))
@@ -1155,6 +1230,16 @@ fn member_row(room: &Room, m: &Member, p: &Palette) -> El {
     // for each; the Member ID in their dialog is what tells them apart, so it is offered here.
     if m.nickname == visual_fold::UNNAMED {
         r = r.help(format!("Member ID {}", m.uid));
+    }
+    // The web UI's `member-list-impersonation-warning`: the warning sign straight after the
+    // name, before the other marks, its tooltip the full sentence.
+    if let Some(i) = imitated {
+        r = r.child(
+            label("\u{26a0}".to_owned(), st::BODY, p.warning_text)
+                .key(format!("member-impersonation-{}", m.id))
+                .label(i.text)
+                .help(i.text),
+        );
     }
     if m.id == room.me {
         r = r.child(label("you", st::SMALL, p.text_muted));

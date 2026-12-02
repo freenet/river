@@ -56,7 +56,10 @@ For a faster build while you experiment, leave out `--release` (`cargo run -p ri
 binary is then `apps/target/debug/river`, and it runs slower.
 
 `apps` is its own Cargo workspace with its own `Cargo.lock`, so run these commands from the `apps`
-directory, not from the top of the repository.
+directory, not from the top of the repository. The top-level workspace has no compiler pin and
+uses your default stable toolchain, while `apps/rust-toolchain.toml` pins the 1.98.1 that Rune
+needs. A stable older than 1.98.1 therefore fails to build `apps` from the top level with syntax
+errors; run it from `apps` and rustup installs the right compiler.
 
 On Windows, the release build has no console. `river.exe` returns your prompt immediately and
 prints nothing; use `--node-check` from a debug build if you need console output.
@@ -98,6 +101,10 @@ messages and identity are not stored there.
 **Settings** is the gear in the room list header, or Ctrl+, (Cmd+, on a Mac). Press Ctrl+/ (Cmd+/)
 to see every keyboard shortcut.
 
+River follows your system's light or dark appearance and changes with it. **Settings > Appearance**
+can fix it to light or dark instead. **Settings > About** shows the River and Freenet versions, the
+source code address and the licence.
+
 ### Closing the window and quitting
 
 When the system has a tray, closing the window hides it and River keeps running, so notifications
@@ -106,6 +113,11 @@ where you can also have River start when you log in (it then starts hidden). To 
 **Quit River** in that section, **Quit** in the tray menu, or Ctrl+Q. Without a tray, closing the
 window quits. The first time closing hides River, it shows a notification saying so and how to
 quit; it is not shown again.
+
+The tray icon shows the number of unread messages (the same number as in the window title) in a
+red badge, "9+" from 10 up, and its tooltip says the exact count and, when River is not connected,
+the connection state. On Windows and Linux a left click on the icon hides the window if it is in
+front and shows it otherwise; on macOS the click opens the menu.
 
 On Windows the tray icon may be in the hidden icons area (the `^` by the clock), where new icons
 start.
@@ -217,4 +229,3 @@ The design rules, what the app writes to the node, and how Rune is updated are i
   have had much less use.
 - On Windows, a River started from PowerShell does not stop with Ctrl+C
   ([#966](https://github.com/freenet/river/issues/966)).
-- There is no light theme yet.

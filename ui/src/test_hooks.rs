@@ -50,6 +50,20 @@ thread_local! {
     /// sends are not held.
     static HELD_INVITE_SENDS: std::cell::RefCell<Option<Vec<futures::channel::oneshot::Sender<()>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Configuration signings waiting for `releaseConfigSigning`; `None` while
+    /// they are not held.
+    static HELD_CONFIG_SIGNS: std::cell::RefCell<Option<Vec<futures::channel::oneshot::Sender<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many more configuration signings are to find the room's configuration
+    /// changed by "another device" just before their result is applied
+    /// (`raceConfigSignings`).
+    static RACE_CONFIG_SIGNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Configuration edits handed to the edit queue since the page loaded
+    /// (`configEditsSubmitted`), whether or not they end up signing anything.
+    static CONFIG_EDITS_SUBMITTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the raced change also moves the configuration's version on
+    /// (otherwise it changes the content at the SAME version).
+    static RACE_BUMPS_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Message signing requests waiting for `releaseMessageSign(s)`, in the
     /// order they arrived (a released slot is `None`); `None` while signing
     /// is not held.
@@ -114,6 +128,66 @@ pub async fn invite_send_gate() {
     }
 }
 
+/// Waits while `holdConfigSigning` holds room-configuration signing: the
+/// stand-in for a slow chat delegate. Called before each configuration is signed.
+pub async fn config_sign_gate() {
+    let race = RACE_CONFIG_SIGNS.with(|n| {
+        let left = n.get();
+        n.set(left.saturating_sub(1));
+        left > 0
+    });
+    if race {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        crate::util::defer(move || {
+            remote_config_edit();
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    let waiting = HELD_CONFIG_SIGNS.with(|held| {
+        held.borrow_mut().as_mut().map(|senders| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            senders.push(tx);
+            rx
+        })
+    });
+    if let Some(rx) = waiting {
+        let _ = rx.await;
+    }
+}
+
+/// Counts one edit handed to the configuration edit queue.
+pub fn note_config_edit_submitted() {
+    CONFIG_EDITS_SUBMITTED.with(|n| n.set(n.get() + 1));
+}
+
+/// Another device of the owner publishes a new configuration of the room the
+/// details dialog shows (or the current room once it has closed): the next version, with `max_nickname_size` one higher.
+fn remote_config_edit() {
+    // The dialog's room, or (once it has closed) the current room.
+    let Some(owner) = crate::components::app::EDIT_ROOM_MODAL
+        .peek()
+        .room
+        .or(CURRENT_ROOM.peek().owner_key)
+    else {
+        return;
+    };
+    ROOMS.with_mut(|rooms| {
+        let Some(room) = rooms.map.get_mut(&owner) else {
+            return;
+        };
+        let Some(sk) = room.signing_key().cloned() else {
+            return;
+        };
+        let mut config = room.room_state.configuration.configuration.clone();
+        if RACE_BUMPS_VERSION.with(|b| b.get()) {
+            config.configuration_version += 1;
+        }
+        config.max_nickname_size += 1;
+        room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+    });
+}
+
 /// Waits while `holdMessageSigning` holds message signing: the stand-in for a
 /// slow chat delegate. Called by the outbox before each signing request.
 pub async fn message_sign_gate() {
@@ -167,6 +241,174 @@ pub fn install_test_hooks() {
     let set_hook = |name: &str, hook: JsValue| {
         let _ = js_sys::Reflect::set(&hooks, &JsValue::from_str(name), &hook);
     };
+
+    // A member sponsors this visitor in the open fixture room the visitor joined:
+    // the newcomer entry goes and an invited member record takes its place.
+    set_hook(
+        "sponsorSelf",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, room_key| {
+                    let (Some(owner_sk), Some(vk)) = (
+                        crate::example_data::fixture_owner_sk("open"),
+                        room.self_verifying_key(),
+                    ) else {
+                        return;
+                    };
+                    room.room_state
+                        .provisional
+                        .entries
+                        .retain(|e| e.provisional.member_vk != vk);
+                    room.room_state.members.members.push(AuthorizedMember::new(
+                        river_core::room_state::member::Member {
+                            owner_member_id: (*room_key).into(),
+                            invited_by: (*room_key).into(),
+                            member_vk: vk,
+                        },
+                        &owner_sk,
+                    ));
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // The visitor who joined the open fixture room now acts as that room's OWNER
+    // (the newcomer entry their key made stays): the reader who may ban newcomers.
+    // Resolves true once it has landed; false (and an error in the console) when
+    // there is no such room or fixture, so a spec does not go on as someone else.
+    set_hook(
+        "actAsFixtureOwner",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, _| {
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        room.self_vk = Some(owner_sk.verifying_key());
+                        room.self_sk = Some(owner_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsFixtureOwner: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // The same, but as a full member the owner invited (not a deputy): a reader who
+    // sees the room's newcomers and may not ban them. Resolves as above.
+    set_hook(
+        "actAsInvitedMember",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, room_key| {
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        let member_sk = SigningKey::from_bytes(&[0x77; 32]);
+                        let record = AuthorizedMember::new(
+                            river_core::room_state::member::Member {
+                                owner_member_id: (*room_key).into(),
+                                invited_by: (*room_key).into(),
+                                member_vk: member_sk.verifying_key(),
+                            },
+                            &owner_sk,
+                        );
+                        room.room_state.members.members.push(record);
+                        room.self_vk = Some(member_sk.verifying_key());
+                        room.self_sk = Some(member_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsInvitedMember: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // As `actAsInvitedMember`, but the member is an owner DEPUTY (the owner's
+    // signed member info lists them): a reader who may ban newcomers and may not
+    // change the room's settings. Resolves as above.
+    set_hook(
+        "actAsFixtureDeputy",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, room_key| {
+                        use river_core::room_state::member::MemberId;
+                        use river_core::room_state::member_info::{
+                            AuthorizedMemberInfo, MemberInfo,
+                        };
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        let member_sk = SigningKey::from_bytes(&[0x78; 32]);
+                        room.room_state.members.members.push(AuthorizedMember::new(
+                            river_core::room_state::member::Member {
+                                owner_member_id: (*room_key).into(),
+                                invited_by: (*room_key).into(),
+                                member_vk: member_sk.verifying_key(),
+                            },
+                            &owner_sk,
+                        ));
+                        let owner_id = MemberId::from(room_key);
+                        let version = room
+                            .room_state
+                            .member_info
+                            .member_info
+                            .iter()
+                            .filter(|i| i.member_info.member_id == owner_id)
+                            .map(|i| i.member_info.version)
+                            .max()
+                            .map_or(1, |v| v + 1);
+                        let mut info = MemberInfo::new_public(owner_id, version, "Owner".into());
+                        info.deputies = vec![MemberId::from(&member_sk.verifying_key())];
+                        room.room_state
+                            .member_info
+                            .member_info
+                            .push(AuthorizedMemberInfo::new(info, &owner_sk));
+                        room.self_vk = Some(member_sk.verifying_key());
+                        room.self_sk = Some(member_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsFixtureDeputy: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // How many dropped-message markers the newcomer note holds for the current room.
+    set_hook(
+        "newcomerMarkerCount",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            CURRENT_ROOM.peek().owner_key.map_or(0, |k| {
+                crate::components::conversation::newcomer_marker_count(&k) as u32
+            })
+        })
+        .into_js_value(),
+    );
 
     // The base58 owner key of an example room a `?room=` link can open
     // ("public" or "private"; "missing" is well formed but held by no room).
@@ -231,11 +473,52 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // `count` messages "<text> NN" from the fixture room's owner arrive in the
+    // viewed room's state, as if learned from the network.
+    set_hook(
+        "appendViewedMessages",
+        Closure::<dyn FnMut(String, String, u32) -> bool>::new(
+            move |kind: String, text: String, count: u32| {
+                let Some(owner_sk) = crate::example_data::fixture_owner_sk(&kind) else {
+                    return false;
+                };
+                let owner_vk = owner_sk.verifying_key();
+                crate::public_room::edit_viewed_state(move |state| {
+                    let now = crate::util::get_current_system_time();
+                    for i in 0..count {
+                        state.recent_messages.messages.push(signed_message(
+                            &owner_vk,
+                            &owner_sk,
+                            RoomMessageBody::public(format!("{text} {i:02}")),
+                            now + std::time::Duration::from_millis(u64::from(i)),
+                        ));
+                    }
+                    // A full window drops its oldest messages as new ones arrive.
+                    let max = state.configuration.configuration.max_recent_messages;
+                    let extra = state.recent_messages.messages.len().saturating_sub(max);
+                    state.recent_messages.messages.drain(..extra);
+                })
+            },
+        )
+        .into_js_value(),
+    );
+
     // Pin or release the join's solver (see `public_join::HOLD_SOLVER`).
     set_hook(
         "holdSolver",
         Closure::<dyn FnMut(bool)>::new(move |hold: bool| {
             crate::public_join::HOLD_SOLVER.store(hold, std::sync::atomic::Ordering::Relaxed);
+        })
+        .into_js_value(),
+    );
+
+    // Make the user's rooms look as if their load failed (the example build
+    // never loads any), to check that a join then refuses to start.
+    set_hook(
+        "failRoomsLoad",
+        Closure::<dyn FnMut()>::new(move || {
+            *crate::components::app::chat_delegate::ROOMS_LOAD_STATE.write() =
+                crate::components::app::chat_delegate::RoomsLoadState::LoadFailed;
         })
         .into_js_value(),
     );
@@ -342,6 +625,318 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The current room's `max_user_bans`, or 0 without a room.
+    set_hook(
+        "currentRoomMaxUserBans",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            let Some(owner) = CURRENT_ROOM.read().owner_key else {
+                return 0;
+            };
+            ROOMS
+                .try_read()
+                .ok()
+                .and_then(|rooms| {
+                    rooms
+                        .map
+                        .get(&owner)
+                        .map(|r| r.room_state.configuration.configuration.max_user_bans as u32)
+                })
+                .unwrap_or(0)
+        })
+        .into_js_value(),
+    );
+
+    // Whether this build offers the actions that OPEN admission (`open-admission-ui`).
+    set_hook(
+        "openAdmissionUi",
+        Closure::<dyn FnMut() -> bool>::new(|| crate::util::open_admission::OPEN_ACTIONS_ENABLED)
+            .into_js_value(),
+    );
+
+    // Gives the current room (which this device owns) the default open-admission policy,
+    // as `riverctl` would have: for a build whose UI cannot open admission itself.
+    set_hook(
+        "openCurrentRoomAsOwner",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _reject| {
+                crate::util::defer(move || {
+                    let done = (|| {
+                        let owner = CURRENT_ROOM.peek().owner_key?;
+                        ROOMS.with_mut(|rooms| {
+                            let room = rooms.map.get_mut(&owner)?;
+                            let sk = room.signing_key().cloned()?;
+                            let held = room.room_state.configuration.configuration.clone();
+                            let mut config =
+                                crate::util::open_admission::with_admission(held.clone(), true);
+                            config.configuration_version = held.configuration_version + 1;
+                            room.room_state.configuration =
+                                AuthorizedConfigurationV1::new(config, &sk);
+                            Some(())
+                        })
+                    })()
+                    .is_some();
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // The owner device of the current room signs a new open-admission policy,
+    // as another device of the owner (or riverctl) would: `bits` in `epoch`, or,
+    // with `close`, no policy at all. Moves the configuration version on. False
+    // without such a room.
+    set_hook(
+        "editCurrentRoomPolicyElsewhere",
+        Closure::<dyn FnMut(u32, u32, bool) -> bool>::new(
+            move |bits: u32, epoch: u32, close: bool| {
+                let Some(owner) = CURRENT_ROOM.peek().owner_key else {
+                    return false;
+                };
+                ROOMS.with_mut(|rooms| {
+                    let Some(room) = rooms.map.get_mut(&owner) else {
+                        return false;
+                    };
+                    let Some(sk) = room.signing_key().cloned() else {
+                        return false;
+                    };
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    config.configuration_version += 1;
+                    if close {
+                        config.public_admission = None;
+                    } else if let Some(pow) = config
+                        .public_admission
+                        .as_mut()
+                        .and_then(|p| p.pow.as_mut())
+                    {
+                        pow.difficulty_bits = bits as u8;
+                        pow.epoch = epoch;
+                    } else {
+                        return false; // nothing to retarget: not a silent no-op
+                    }
+                    room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                    true
+                })
+            },
+        )
+        .into_js_value(),
+    );
+
+    // The current room's owner signs new newcomer limits (`max_provisional`,
+    // `max_provisional_messages`) into its open policy, as the owner would with
+    // riverctl. Nothing is cleaned up, so the newcomers the room holds stay.
+    // False without an owner key or an open policy.
+    set_hook(
+        "setCurrentRoomNewcomerLimits",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |slots: u32, messages: u32| {
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let mut config = room.room_state.configuration.configuration.clone();
+                let Some(policy) = config.public_admission.as_mut() else {
+                    return;
+                };
+                policy.max_provisional = slots;
+                policy.max_provisional_messages = messages;
+                config.configuration_version += 1;
+                room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // `count` newcomers join the current room, each with a message dated
+    // `ahead_secs` seconds AHEAD of now (a clock ahead of ours), through the join
+    // path the UI uses. Messages newer than any a newcomer sends now are what makes
+    // the room turn the next newcomer away. False if one is refused.
+    set_hook(
+        "addFutureNewcomers",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |count: u32, ahead_secs: u32| {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            let mut done = false;
+            with_current_room_mut(|room, owner_vk| {
+                let now = crate::util::get_current_system_time();
+                let at = now + std::time::Duration::from_secs(ahead_secs as u64);
+                let mut state = room.room_state.clone();
+                for i in 0..count {
+                    let sk = SigningKey::from_bytes(&[(0xd0 + i) as u8; 32]);
+                    let Ok(req) =
+                        check_admission_status(&state, owner_vk, &sk.verifying_key(), None, now)
+                    else {
+                        return;
+                    };
+                    let mut solver =
+                        PowSolver::new(owner_vk, &sk.verifying_key(), &req, req.difficulty_bits);
+                    let entry = loop {
+                        if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                            break entry_for_nonce(owner_vk, &sk, nonce);
+                        }
+                    };
+                    let Ok(sub) =
+                        build_submission(&state, owner_vk, &sk, &entry, "ahead", "Ahead", at)
+                    else {
+                        return;
+                    };
+                    state = sub.state_after;
+                }
+                room.room_state = state;
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // One more newcomer joins the current room with a message dated now, through
+    // the join path the UI uses, under a key no earlier call used. When the
+    // newcomer slots are full, the newcomer whose newest message is oldest is
+    // pushed out. One newcomer per call, so the owner notice can take a snapshot
+    // between them as it does between network updates. False if refused.
+    set_hook(
+        "addCurrentNewcomer",
+        Closure::<dyn FnMut() -> bool>::new(move || {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            thread_local! {
+                static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let n = NEXT.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            });
+            let mut done = false;
+            with_current_room_mut(|room, owner_vk| {
+                // A millisecond per call keeps the messages in call order.
+                let now = crate::util::get_current_system_time()
+                    + std::time::Duration::from_millis(n as u64);
+                let mut seed = [0x5c; 32];
+                seed[..4].copy_from_slice(&n.to_le_bytes());
+                let sk = SigningKey::from_bytes(&seed);
+                let Ok(req) = check_admission_status(
+                    &room.room_state,
+                    owner_vk,
+                    &sk.verifying_key(),
+                    None,
+                    now,
+                ) else {
+                    return;
+                };
+                let mut solver =
+                    PowSolver::new(owner_vk, &sk.verifying_key(), &req, req.difficulty_bits);
+                let entry = loop {
+                    if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                        break entry_for_nonce(owner_vk, &sk, nonce);
+                    }
+                };
+                let Ok(sub) = build_submission(
+                    &room.room_state,
+                    owner_vk,
+                    &sk,
+                    &entry,
+                    "hello",
+                    "Visitor",
+                    now,
+                ) else {
+                    return;
+                };
+                room.room_state = sub.state_after;
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // `count` provisional bans of distinct keys, signed by the current room's
+    // owner, dated `ago_secs` seconds ago (negative: ahead), are held by the room (as if learned from
+    // the network). False without an owner key.
+    set_hook(
+        "addProvisionalBans",
+        Closure::<dyn FnMut(u32, i32) -> bool>::new(move |count: u32, ago_secs: i32| {
+            use river_core::room_state::member::MemberId;
+            use river_core::room_state::provisional::{AuthorizedProvisionalBan, ProvisionalBan};
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let owner_vk = sk.verifying_key();
+                let now = crate::util::get_current_system_time();
+                let secs = std::time::Duration::from_secs(ago_secs.unsigned_abs() as u64);
+                let at = if ago_secs >= 0 {
+                    now - secs
+                } else {
+                    now + secs
+                };
+                let held = room.room_state.provisional.bans.len() as u32;
+                for i in 0..count {
+                    let target = SigningKey::from_bytes(&[(0xc0 + held + i) as u8; 32]);
+                    room.room_state
+                        .provisional
+                        .bans
+                        .push(AuthorizedProvisionalBan::new(
+                            &owner_vk,
+                            ProvisionalBan {
+                                banned_by: MemberId::from(&owner_vk),
+                                banned_at: at.into(),
+                                target: MemberId::from(&target.verifying_key()),
+                            },
+                            &sk,
+                        ));
+                }
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // JSON of the current room's `public_admission` policy ("null" when it has none, "" without a room).
+    set_hook(
+        "currentRoomAdmission",
+        Closure::<dyn FnMut() -> String>::new(move || {
+            let Some(owner) = CURRENT_ROOM.read().owner_key else {
+                return String::new();
+            };
+            ROOMS
+                .try_read()
+                .ok()
+                .and_then(|rooms| {
+                    rooms.map.get(&owner).map(|room| {
+                        match &room.room_state.configuration.configuration.public_admission {
+                            None => "null".to_string(),
+                            Some(p) => {
+                                let (bits, epoch) =
+                                    p.pow.as_ref().map_or((0, 0), |w| (w.difficulty_bits, w.epoch));
+                                format!(
+                                    "{{\"listed\":{},\"max_provisional\":{},\"max_provisional_messages\":{},\"max_provisional_bans\":{},\"pow\":{{\"difficulty_bits\":{bits},\"epoch\":{epoch}}}}}",
+                                    p.listed,
+                                    p.max_provisional,
+                                    p.max_provisional_messages,
+                                    p.max_provisional_bans
+                                )
+                            }
+                        }
+                    })
+                })
+                .unwrap_or_default()
+        })
+        .into_js_value(),
+    );
+
+    // The join's phase: idle, solving, ready, submitting or failed. Lets a
+    // test wait for "the proof finished" instead of sleeping.
+    set_hook(
+        "joinPhase",
+        Closure::<dyn FnMut() -> String>::new(crate::public_join::phase_name).into_js_value(),
+    );
+
     // Base58 of the verifying key the join in progress holds, "" when none:
     // empty after a cancel, ban or failure means no key was kept.
     set_hook(
@@ -401,6 +996,62 @@ pub fn install_test_hooks() {
                         .count() as u32
                 })
                 .unwrap_or(0)
+        })
+        .into_js_value(),
+    );
+
+    // The short-link handle (base58) of a viewable example room, "missing" (a key no
+    // resolver entry exists for) or "mismatch" (an entry that points at another room's key).
+    set_hook(
+        "shortHandle",
+        Closure::<dyn FnMut(String) -> String>::new(move |kind: String| {
+            use crate::short_handle::ShortHandle;
+            if kind == "mismatch" {
+                return ShortHandle(crate::example_data::MISMATCH_HANDLE).to_base58();
+            }
+            if kind == "missing" {
+                let vk = SigningKey::from_bytes(&[0x53; 32]).verifying_key();
+                return ShortHandle::derive(vk.as_bytes()).to_base58();
+            }
+            crate::example_data::viewable_fixtures()
+                .iter()
+                .find(|(k, _, _)| *k == kind)
+                .map(|(_, vk, _)| ShortHandle::derive(vk.as_bytes()).to_base58())
+                .unwrap_or_default()
+        })
+        .into_js_value(),
+    );
+    // Make the fixture resolver hold the short-link entry of the room with this owner key
+    // (base58), and forget earlier existence checks, as a publish would. False for a bad key.
+    set_hook(
+        "publishShortEntry",
+        Closure::<dyn FnMut(String) -> bool>::new(move |owner: String| {
+            let Ok(crate::public_room::RoomLink::Key(vk)) =
+                crate::public_room::parse_room_link(&owner)
+            else {
+                return false;
+            };
+            crate::example_data::PUBLISHED_ENTRIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(vk);
+            crate::short_resolve::forget_checks();
+            true
+        })
+        .into_js_value(),
+    );
+    // How many resolver lookups this page has sent (a full link sends none).
+    set_hook(
+        "resolverLookups",
+        Closure::<dyn FnMut() -> u32>::new(move || crate::short_resolve::lookups_sent())
+            .into_js_value(),
+    );
+
+    // Follow a short link (base58 handle) inside the page, without closing the current viewer.
+    set_hook(
+        "viewShortLink",
+        Closure::<dyn FnMut(String)>::new(move |handle: String| {
+            crate::util::defer(move || crate::public_room::view_for_test(&handle));
         })
         .into_js_value(),
     );
@@ -874,6 +1525,83 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // Like `makeRoomPrivateWithoutSecret`, but the room's name is really sealed
+    // under a secret this device then does not hold, so its field shows the
+    // `[Encrypted ...]` placeholder. `deliverRoomSecret` brings the secret back.
+    set_hook(
+        "hideRoomSecret",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, room_key| {
+                    let Some(owner_sk) = room
+                        .signing_key()
+                        .filter(|sk| sk.verifying_key() == *room_key)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let secret = [5u8; 32];
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    let name = crate::util::ecies::unseal_text_or_placeholder(
+                        &config.display.name,
+                        &room.secrets,
+                    );
+                    config.privacy_mode = PrivacyMode::Private;
+                    config.display.name =
+                        river_core::ecies::seal_bytes(name.as_bytes(), &secret, 0);
+                    config.display.description = Some(river_core::ecies::seal_bytes(
+                        b"Some description",
+                        &secret,
+                        0,
+                    ));
+                    room.room_state.configuration =
+                        AuthorizedConfigurationV1::new(config, &owner_sk);
+                    room.secrets.clear();
+                    room.current_secret_version = None;
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // Another device of the owner renames the current (public) room.
+    set_hook(
+        "renameRoomElsewhere",
+        Closure::<dyn FnMut(String)>::new(move |name: String| {
+            crate::util::defer(move || {
+                with_current_room_mut(|room, room_key| {
+                    let Some(owner_sk) = room
+                        .signing_key()
+                        .filter(|sk| sk.verifying_key() == *room_key)
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    config.configuration_version += 1;
+                    config.display.name = SealedBytes::public(name.into_bytes());
+                    room.room_state.configuration =
+                        AuthorizedConfigurationV1::new(config, &owner_sk);
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // The secret `hideRoomSecret` hid reaches this device.
+    set_hook(
+        "deliverRoomSecret",
+        Closure::<dyn FnMut()>::new(move || {
+            crate::util::defer(|| {
+                with_current_room_mut(|room, _| {
+                    room.secrets.insert(0, [5u8; 32]);
+                    room.current_secret_version = Some(0);
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
     // Corrupt the signature of the next own message the composer sends, so
     // the room does not admit it and the send fails AFTER the composer has
     // handed it off: the failed-send case of the A06 specs.
@@ -1041,6 +1769,82 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // A number from the configuration of the room with this shown name
+    // (`max_recent_messages`, `max_nickname_size`, `max_user_bans`, `max_members`,
+    // `configuration_version`, `description_len`), or -1: lets a
+    // spec check which room an edit was signed into, and what a refused one left.
+    set_hook(
+        "roomConfigValue",
+        Closure::<dyn FnMut(String, String) -> js_sys::Promise>::new(
+            move |name: String, field: String| {
+                js_sys::Promise::new(&mut |resolve, _reject| {
+                    let (name, field) = (name.clone(), field.clone());
+                    crate::util::defer(move || {
+                        let found = ROOMS.peek().map.values().find_map(|room| {
+                            let cfg = &room.room_state.configuration.configuration;
+                            let shown = crate::util::ecies::unseal_bytes_with_secrets(
+                                &cfg.display.name,
+                                &room.secrets,
+                            )
+                            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                            .unwrap_or_else(|_| cfg.display.name.to_string_lossy());
+                            (shown == name).then_some(match field.as_str() {
+                                "max_recent_messages" => cfg.max_recent_messages as i32,
+                                "max_nickname_size" => cfg.max_nickname_size as i32,
+                                "max_user_bans" => cfg.max_user_bans as i32,
+                                "max_members" => cfg.max_members as i32,
+                                "configuration_version" => cfg.configuration_version as i32,
+                                "description_len" => {
+                                    cfg.display.description.as_ref().map_or(0, |d| {
+                                        crate::util::ecies::unseal_text_or_placeholder(
+                                            d,
+                                            &room.secrets,
+                                        )
+                                        .len() as i32
+                                    })
+                                }
+                                _ => -1,
+                            })
+                        });
+                        let _ = resolve.call1(
+                            &JsValue::NULL,
+                            &JsValue::from_f64(found.unwrap_or(-1) as f64),
+                        );
+                    });
+                })
+            },
+        )
+        .into_js_value(),
+    );
+
+    // The shown name of the current room, "" without one.
+    set_hook(
+        "currentRoomShownName",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _reject| {
+                crate::util::defer(move || {
+                    let name = CURRENT_ROOM
+                        .peek()
+                        .owner_key
+                        .and_then(|key| {
+                            ROOMS.peek().map.get(&key).map(|room| {
+                                let cfg = &room.room_state.configuration.configuration;
+                                crate::util::ecies::unseal_bytes_with_secrets(
+                                    &cfg.display.name,
+                                    &room.secrets,
+                                )
+                                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                                .unwrap_or_else(|_| cfg.display.name.to_string_lossy())
+                            })
+                        })
+                        .unwrap_or_default();
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&name));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
     // How long a mouse click on the room description waits before it
     // toggles. A spec sets it long, so the wait cannot end while the steps
     // that must happen inside it run, however slow the runner.
@@ -1048,6 +1852,56 @@ pub fn install_test_hooks() {
         "setDescriptionClickWaitMs",
         Closure::<dyn FnMut(u32)>::new(move |ms: u32| {
             crate::components::conversation::set_description_click_wait_ms(u64::from(ms));
+        })
+        .into_js_value(),
+    );
+
+    set_hook(
+        "configEditsSubmitted",
+        Closure::<dyn FnMut() -> u32>::new(move || CONFIG_EDITS_SUBMITTED.with(|n| n.get()))
+            .into_js_value(),
+    );
+
+    set_hook(
+        "holdConfigSigning",
+        Closure::<dyn FnMut()>::new(move || {
+            HELD_CONFIG_SIGNS.with(|held| {
+                held.borrow_mut().get_or_insert_with(Vec::new);
+            });
+        })
+        .into_js_value(),
+    );
+
+    // How many configuration signings are waiting at the hold. The edit queue
+    // signs one at a time, so this is never above 1.
+    set_hook(
+        "heldConfigSignings",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            HELD_CONFIG_SIGNS.with(|held| held.borrow().as_ref().map_or(0, |v| v.len() as u32))
+        })
+        .into_js_value(),
+    );
+
+    // The next `n` configuration signings each have the configuration changed
+    // by another device (see `remote_config_edit`) after the edit was prepared
+    // and before it is signed; `bump_version` says whether that change moves the
+    // version on, or changes the content at the same version.
+    set_hook(
+        "raceConfigSignings",
+        Closure::<dyn FnMut(u32, bool)>::new(move |n: u32, bump_version: bool| {
+            RACE_CONFIG_SIGNS.with(|c| c.set(n));
+            RACE_BUMPS_VERSION.with(|b| b.set(bump_version));
+        })
+        .into_js_value(),
+    );
+
+    set_hook(
+        "releaseConfigSigning",
+        Closure::<dyn FnMut()>::new(move || {
+            let senders = HELD_CONFIG_SIGNS.with(|held| held.borrow_mut().take());
+            for tx in senders.into_iter().flatten() {
+                let _ = tx.send(());
+            }
         })
         .into_js_value(),
     );
@@ -1289,6 +2143,66 @@ pub fn install_test_hooks() {
                 set_sync_status(SynchronizerStatus::Error(report), StatusOrigin::Test);
             },
         )
+        .into_js_value(),
+    );
+
+    // The current room as still subscribing with the sync pass having skipped
+    // its unsent changes: the state a message posted before the subscription
+    // is confirmed is in. The room's current state becomes the last synced
+    // baseline, so every message posted afterwards is one that was not sent.
+    set_hook(
+        "holdRoomUpdates",
+        Closure::<dyn FnMut(bool)>::new(move |errored: bool| {
+            crate::util::defer(move || {
+                let Some(key) = CURRENT_ROOM.peek().owner_key else {
+                    return;
+                };
+                let Some(state) = ROOMS.peek().map.get(&key).map(|r| r.room_state.clone()) else {
+                    return;
+                };
+                // An invited room: registered with no baseline, then its PUT
+                // goes out carrying the current state (as the invite path
+                // does), and a pass holds what is posted afterwards.
+                SYNC_INFO.with_mut(|sync_info| {
+                    sync_info.register_new_room(key);
+                    sync_info.update_sync_status(&key, RoomSyncStatus::Subscribing);
+                    crate::components::app::sync_info::invite_put_sent_in(sync_info, key, &state);
+                    if errored {
+                        sync_info.update_sync_status(
+                            &key,
+                            RoomSyncStatus::Error(ErrorReport::new(
+                                report_label("Disconnected"),
+                                "publish failed",
+                                "test",
+                            )),
+                        );
+                    }
+                    sync_info.hold_update_for_test(&key);
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // The held changes go out, as `mark_room_subscribed` and the pass it
+    // requests do: the room is subscribed and its current state is the last
+    // synced one.
+    set_hook(
+        "releaseRoomUpdates",
+        Closure::<dyn FnMut()>::new(|| {
+            crate::util::defer(|| {
+                let Some(key) = CURRENT_ROOM.peek().owner_key else {
+                    return;
+                };
+                let Some(state) = ROOMS.peek().map.get(&key).map(|r| r.room_state.clone()) else {
+                    return;
+                };
+                SYNC_INFO.with_mut(|sync_info| {
+                    sync_info.mark_subscribed(&key);
+                    sync_info.state_updated(&key, state);
+                });
+            });
+        })
         .into_js_value(),
     );
 

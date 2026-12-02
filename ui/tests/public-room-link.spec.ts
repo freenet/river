@@ -1,11 +1,24 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, panicsOf } from "./example-room";
+import { closeViewer, waitForApp, selectRoom, panicsOf } from "./example-room";
 import { callRiverTest } from "./river-test";
 import { captureClipboardWrites, clipboardWrites } from "./clipboard";
 
 // freenet/river#513: `?room=<owner key>` opens a room read-only, without
 // membership. The example build has no network, so it resolves the key from
 // two fixture rooms that are NOT in the room list (one public, one private).
+
+// Base58 of `n` bytes of 5, built with the page's alphabet rules (no node needed).
+function bs58Of(n: number): string {
+  const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let x = 0n;
+  for (let i = 0; i < n; i++) x = x * 256n + 5n;
+  let out = "";
+  while (x > 0n) {
+    out = A[Number(x % 58n)] + out;
+    x /= 58n;
+  }
+  return out;
+}
 
 async function keyOf(page: Page, kind: "public" | "private" | "missing" | "member") {
   await page.goto("/");
@@ -35,7 +48,8 @@ test("a public room opens read-only, with messages and a disabled composer", asy
   await expect(page.getByTestId("viewed-room-message").first()).toBeVisible();
   expect(await page.getByTestId("viewed-room-message").count()).toBeGreaterThan(3);
   await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
-  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("read-only");
+  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("invitation");
+  await expect(page.getByTestId("viewed-room-composer-note")).not.toContainText("read-only");
   // No member identity was needed: nothing offers to send.
   await expect(page.getByTestId("send-message-button")).toHaveCount(0);
   expect(panics).toEqual([]);
@@ -60,9 +74,9 @@ test("an invalid key is refused with a clear error", async ({ page }) => {
   await expect(page.getByTestId("viewed-room-invalid")).toContainText("not valid");
   await expect(page.getByTestId("viewed-room-message")).toHaveCount(0);
 
-  // A 16-byte short handle is recognised, and not supported yet.
-  await openLink(page, "XNbNWgRwN1puAJWaaxGEgc");
-  await expect(page.getByTestId("viewed-room-invalid")).toContainText("Short room links are not supported yet");
+  // A 17-byte value is neither a key nor a short handle (short links: short-handle-link.spec.ts).
+  await openLink(page, bs58Of(17));
+  await expect(page.getByTestId("viewed-room-invalid")).toContainText("not valid");
   expect(panics).toEqual([]);
 });
 
@@ -86,16 +100,13 @@ test("the copy link round-trips: copied from a public room, it opens that room",
   expect(copied).toMatch(/^https:\/\/freenet\.org\/open#[1-9A-HJ-NP-Za-km-z]{43,44}\/\?room=[1-9A-HJ-NP-Za-km-z]{43,44}$/);
   await expect(page.getByTestId("room-public-link-text")).toHaveText(copied);
 
-  // The same builder serves a viewer: copy from the read-only pane and open it.
+  // The opened view has no Copy link of its own (it looks like a joined room),
+  // so links are shared from room settings. Open a link of that shape for a
+  // viewable room. freenet.org/open sends the reader to
+  // `/v1/contract/web/<id>/?room=...` on their own node; here that is the
+  // local build.
   const key = await callRiverTest(page, "viewableRoomKey", "public");
-  await openLink(page, key);
-  await captureClipboardWrites(page);
-  await page.getByTestId("viewed-room-copy-link").click();
-  const [viewerLink] = await clipboardWrites(page);
-  expect(viewerLink).toContain(`?room=${key}`);
-  // freenet.org/open sends the reader to `/v1/contract/web/<id>/?room=...` on
-  // their own node; here that is the local build.
-  await page.goto("/?room=" + viewerLink.split("?room=")[1]);
+  await page.goto("/?room=" + key);
   await waitForApp(page);
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
 });
@@ -103,7 +114,7 @@ test("the copy link round-trips: copied from a public room, it opens that room",
 test("closing the viewer returns to the user's own rooms", async ({ page }) => {
   const key = await keyOf(page, "public");
   await openLink(page, key);
-  await page.getByTestId("viewed-room-close").click();
+  await closeViewer(page);
   await expect(page.getByTestId("viewed-room")).toHaveCount(0);
   // The user's own rooms are untouched and open normally.
   await selectRoom(page, "Team Chat Room");

@@ -31,6 +31,7 @@ use crate::util::{
     date_separator_labels, format_utc_as_full_datetime, format_utc_as_local_time,
     get_current_system_time, local_message_date, local_today,
 };
+use owner_notice::OwnerNewcomerNotice;
 pub(crate) mod avatar;
 mod emoji_picker;
 mod history_scroll;
@@ -38,6 +39,14 @@ mod history_window;
 mod markdown;
 mod mention;
 mod message_input;
+mod newcomer_limit;
+mod owner_notice;
+
+/// How many dropped-message markers the newcomer note holds for `room` (a test hook reads it).
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub(crate) fn newcomer_marker_count(room: &ed25519_dalek::VerifyingKey) -> usize {
+    newcomer_limit::marker_count(room)
+}
 mod not_member_notification;
 mod outbox;
 mod outbox_commit;
@@ -70,11 +79,11 @@ use self::history_scroll::{
 };
 use self::history_scroll::{remember_reading_position, resolve_rendered_range, ReaderPosition};
 use self::history_window::{grown_window, BACKFILL_LEAD_PX, INITIAL_WINDOW_ITEMS};
-pub(crate) use self::markdown::message_to_html;
 use self::markdown::{
     clean_reply_preview, description_to_html, member_names_fingerprint, prune_message_html_cache,
     render_message_html_cached, running_behind_freenet_gateway,
 };
+pub(crate) use self::markdown::{message_to_html, room_description_to_html};
 use self::mobile_message_actions::{MobileActionsEntry, RowTarget};
 use self::mobile_message_sheet::{MobileAction, MobileMessageSheet};
 use self::mobile_surface::MobileSurfaceGuard;
@@ -284,6 +293,9 @@ struct MessageGroup {
     /// The menu offers "Ban newcomer" for this author (set after grouping, from
     /// the room: [`newcomer_ban::can_ban_newcomer`]).
     can_ban_newcomer: bool,
+    /// The author is a newcomer (a provisional member): shown with a "new"
+    /// badge, the same one the members panel's Newcomers group carries.
+    is_newcomer: bool,
     /// The first message's time, for the day separators. The header's time is
     /// NOT this: it describes the first message still rendered, which a
     /// pending delete can change (see [`header_time_labels`]).
@@ -316,6 +328,14 @@ struct GroupedMessage {
     reply_strip: ReplyStrip,
     /// Propagation delay in seconds (send → receive), if known.
     receive_delay_secs: Option<i64>,
+}
+
+/// Own messages held back from the network (see `held_marks`).
+#[derive(Clone, PartialEq, Default)]
+struct HeldMarks {
+    ids: HashSet<MessageId>,
+    /// The room is in error: they will not go out by themselves.
+    not_sent: bool,
 }
 
 /// An item in the conversation display — either a message group or an event summary
@@ -865,6 +885,7 @@ fn group_messages(
                 author_impersonation,
                 is_self,
                 can_ban_newcomer: false,
+                is_newcomer: false,
                 first_time: message_time,
                 messages: vec![grouped_message],
             }));
@@ -1209,7 +1230,7 @@ fn NoRoomFooter() -> Element {
 /// font size and fits. Expanded wraps and scrolls
 /// so a long description stays in the header instead of pushing the messages
 /// off the screen (freenet/river#718).
-fn room_description_class(expanded: bool, interactive: bool) -> &'static str {
+pub(crate) fn room_description_class(expanded: bool, interactive: bool) -> &'static str {
     match (expanded, interactive) {
         (true, _) => {
             "prose prose-sm dark:prose-invert max-w-none text-xs text-text-muted [&>p]:m-0 break-words cursor-pointer max-h-48 overflow-y-auto"
@@ -1232,7 +1253,7 @@ fn header_description_element() -> Option<web_sys::Element> {
         .get_element_by_id("room-header-description")
 }
 
-fn header_column_element() -> Option<web_sys::Element> {
+pub(crate) fn header_column_element() -> Option<web_sys::Element> {
     web_sys::window()?
         .document()?
         .get_element_by_id("room-header-column")
@@ -1386,7 +1407,7 @@ fn mark_description_click(armed: u64, outcome: Option<&str>) {
     }
 }
 
-fn note_description_overflow(description_overflows: &mut Signal<bool>) {
+pub(crate) fn note_description_overflow(description_overflows: &mut Signal<bool>) {
     if header_description_is_expanded() {
         return;
     }
@@ -1599,6 +1620,38 @@ pub fn Conversation() -> Element {
         }
     });
 
+    // The current room's own messages that are in the room but have not been
+    // sent: a sync pass held them because the room is not subscribed yet. They
+    // are marked on the message itself until the change goes out.
+    let held_marks = use_memo(move || {
+        // freenet/river#555: anchor before the fallible reads.
+        crate::util::signal_guard::anchor();
+        let none = Rc::new(HeldMarks::default());
+        let Some(key) = CURRENT_ROOM.read().owner_key else {
+            return none;
+        };
+        let Ok(sync_info) = SYNC_INFO.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return none;
+        };
+        // Nothing held (the usual case): do not read, or subscribe to, ROOMS.
+        if !sync_info.has_held_update(&key) {
+            return none;
+        }
+        let Ok(rooms) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return none;
+        };
+        let Some(room_data) = rooms.map.get(&key) else {
+            return none;
+        };
+        let Some(author) = room_data.self_member_id() else {
+            return none;
+        };
+        let (ids, not_sent) = sync_info.held_messages(&key, &room_data.room_state, author);
+        Rc::new(HeldMarks { ids, not_sent })
+    });
+
     // Unread activity waiting behind the mobile rooms panel: rooms OTHER
     // than the current one, plus inbound DMs (the DM rail lives in that
     // panel). Drives the badge on the mobile hamburger buttons below so a
@@ -1608,20 +1661,16 @@ pub fn Conversation() -> Element {
     let panel_unread = use_memo(count_unread_behind_rooms_panel);
 
     // The current room's notification mode, for the header bell icon + tooltip.
-    // Absent entry means the default (`All`).
+    // Absent entry means the default (`MentionsAndReplies`).
     let current_notification_mode = use_memo(move || {
         // freenet/river#555: anchor before the fallible ROOMS read.
         crate::util::signal_guard::anchor();
         let current_room = CURRENT_ROOM.read();
         let Some(key) = current_room.owner_key else {
-            return NotificationMode::All;
+            return NotificationMode::default();
         };
         match ROOMS.try_read() {
-            Ok(rooms) => rooms
-                .notification_modes
-                .get(&key)
-                .copied()
-                .unwrap_or_default(),
+            Ok(rooms) => rooms.notification_mode(&key),
             Err(_) => {
                 crate::util::signal_guard::schedule_nudge();
                 NotificationMode::default()
@@ -1887,13 +1936,22 @@ pub fn Conversation() -> Element {
                         fallback_now: Utc::now(),
                     },
                 );
+                // Who is a newcomer, for every reader (the "new" badge).
+                let newcomer_ids: std::collections::HashSet<MemberId> =
+                    newcomer_ban::newcomers_of(room_state, &key)
+                        .into_iter()
+                        .map(|n| n.id)
+                        .collect();
+                if !newcomer_ids.is_empty() {
+                    for item in groups.iter_mut() {
+                        if let DisplayItem::Messages(group) = item {
+                            group.is_newcomer = newcomer_ids.contains(&group.author_id);
+                        }
+                    }
+                }
                 // Which authors the reader may ban as newcomers. One context
                 // per pass; a reader who may not ban builds nothing per group.
-                if let Ok(ctx) = newcomer_ban::BanContext::new(
-                    room_state,
-                    &key,
-                    room_data.self_verifying_key().as_ref(),
-                ) {
+                if let Some(ctx) = newcomer_ban::ban_context_for(room_data, &key) {
                     for item in groups.iter_mut() {
                         if let DisplayItem::Messages(group) = item {
                             group.can_ban_newcomer = ctx.can_ban(group.author_id);
@@ -2807,6 +2865,9 @@ pub fn Conversation() -> Element {
                 })
             }
 
+            // Launch gate 2: owner notice for an open room under pressure.
+            OwnerNewcomerNotice {}
+
             // Message area with constrained width
             // Outer div handles flex sizing; inner div handles scrolling.
             // Combining flex-1 with overflow on the same element causes the
@@ -3124,6 +3185,7 @@ pub fn Conversation() -> Element {
                                                                 on_reply: on_group_reply,
                                                                 author_hue: author_hue,
                                                                 reactions: reaction_surfaces,
+                                                                held: held_marks.read().clone(),
                                                                 }
                                                             }
                                                         }
@@ -3382,6 +3444,10 @@ pub fn Conversation() -> Element {
                                 mention_members
                                     .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
                                 rsx! {
+                                    // Only for a newcomer in an open room: what the
+                                    // 2-message limit is, and which of their own
+                                    // messages it dropped (#1119).
+                                    newcomer_limit::NewcomerLimitNotice { room: room_data.owner_vk }
                                     MessageInput {
                                         handle_send_message: move |msg: (String, Option<ReplyContext>)| {
                                             let handle = handle_send_message.clone();
@@ -3556,7 +3622,6 @@ pub fn Conversation() -> Element {
                 }
             }
 
-            newcomer_ban::NewcomerBanDialog {}
             // Delete confirmation modal
             if pending_delete.read().is_some() {
                 div {
@@ -3946,6 +4011,10 @@ fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str
     }
 }
 
+/// What the "new" badge says it is, on hover and to a screen reader.
+pub(crate) const NEWCOMER_BADGE_TOOLTIP: &str =
+    "New: joined without an invitation, limited until a member sponsors them";
+
 /// A role tag after an author's name ("OWNER", "DEPUTY"): small outlined
 /// caps, an optional line icon, its tooltip also its accessible label.
 fn name_tag(
@@ -4112,6 +4181,8 @@ fn MessageGroupComponent(
     /// to the footers and never read here, so the picker opening or closing
     /// renders no group (#830).
     reactions: ReactionSurfaces,
+    /// Own messages not sent yet (`held_marks`); empty almost always.
+    held: Rc<HeldMarks>,
 ) -> Element {
     #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
     crate::test_hooks::note_message_group_render();
@@ -4295,6 +4366,11 @@ fn MessageGroupComponent(
                         // (`mobile_message_actions.rs`); a row being edited
                         // has the form instead.
                         let row_editing = editing_message.read().as_ref() == Some(&msg.id);
+                        // Not sent yet: marked on the message, like a pending send.
+                        let held_state: Option<&'static str> = held
+                            .ids
+                            .contains(&msg.message_id)
+                            .then_some(if held.not_sent { "failed" } else { "held" });
                         let press_row = msg.id.clone();
                         // Its reactions and who made them, once per render,
                         // as the chips show them.
@@ -4335,6 +4411,7 @@ fn MessageGroupComponent(
                                 "data-anchor-key": "{msg.id}",
                                 "data-testid": "message-row",
                                 "data-message-self": "{is_self}",
+                                "data-pending-state": held_state,
                                 // For main.css: on a desktop with a mouse, a row with no
                                 // reactions puts its controls at the end of its last line
                                 // instead of on a footer line of their own.
@@ -4412,6 +4489,11 @@ fn MessageGroupComponent(
                                             // nicknames are stripped of emoji by
                                             // `crate::util::display_name`.
                                             {group.author_badge.as_ref().map(|badge| name_tag("message-author-deputy-badge", badge.tooltip(), Some(SHIELD_ICON_PATH), "Deputy"))}
+                                            // Newcomer tag: joined without an invitation, so
+                                            // limited until a member sponsors them.
+                                            if group.is_newcomer {
+                                                {name_tag("message-newcomer-badge", NEWCOMER_BADGE_TOOLTIP.to_string(), None, "new")}
+                                            }
                                             // Impersonation warning, after the tags.
                                             // The tag and the warning are NOT mutually
                                             // exclusive — two deputies whose names
@@ -4720,13 +4802,27 @@ fn MessageGroupComponent(
                                                 // breaks a long URL only where it would overflow the column.
                                                 div {
                                                     "data-testid": "message-body",
-                                                    class: "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]",
+                                                    class: if held_state.is_some() {
+                                                        "msg-body text-[15px] leading-[22px] text-text-muted max-w-[76ch]"
+                                                    } else {
+                                                        "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]"
+                                                    },
                                                     div {
                                                         class: "prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere]",
                                                         dangerous_inner_html: "{msg.content_html}"
                                                     }
                                                     if msg.edited {
                                                         span { class: "text-xs ml-2 text-text-muted", "(edited)" }
+                                                    }
+                                                    // Held back from the network: "Sending" while it
+                                                    // will go out by itself, "Not sent" when it will not.
+                                                    if let Some(state) = held_state {
+                                                        span {
+                                                            "data-testid": "held-message-status",
+                                                            role: "status",
+                                                            class: if state == "failed" { "text-xs ml-2 text-danger" } else { "text-xs ml-2 text-text-muted" },
+                                                            if state == "failed" { "Not sent" } else { "Sending" }
+                                                        }
                                                     }
                                                 }
                                             }

@@ -52,6 +52,9 @@ pub mod overview;
 mod quick_reply;
 #[cfg(test)]
 mod reply_jump_tests;
+mod scroll_memory;
+#[cfg(test)]
+mod scroll_memory_tests;
 #[cfg(test)]
 mod scroll_tests;
 pub mod search;
@@ -74,7 +77,7 @@ mod view;
 pub(crate) mod visual_fold;
 pub mod zoom;
 
-pub use background::{BackgroundHost, BackgroundUi};
+pub use background::{BackgroundHost, BackgroundUi, GraphicsChoice};
 pub use diagnostics::{DiagnosticsUi, LogHost, LogState};
 pub use dm_model::DmArrival;
 /// The preference key of [`Chat::private_previews`], unchanged from before it had a switch.
@@ -285,6 +288,9 @@ pub struct Chat {
     selected: String,
     /// The room that was open when the list last went empty, to reopen when it comes back.
     last_open: String,
+    /// Set while a room snapshot settles which room is open: nothing is reported read until the
+    /// room finally shown is known, so a room opened only on the way to it keeps its marker.
+    reads_held: bool,
     /// What is typed in the open room's composer.
     pub composer: TextEdit,
     /// Unsent text in the other rooms' composers, by room key, so switching rooms never carries
@@ -298,6 +304,18 @@ pub struct Chat {
     /// The link a right-click landed on, and where: the link menu (Open, Copy link) is open
     /// there. Cleared when the menu closes.
     pub link_menu: Option<(String, rune::PointerPress)>,
+    /// The room a right-click on the room list landed on, and where: its menu (Move up, Move
+    /// down) is open there. Cleared when the menu closes.
+    pub room_menu: Option<(String, rune::PointerPress)>,
+    /// Whether the window is known to be in front: what the user is reading. False until the
+    /// shell reports a focus event, so a window that was never shown (started at login, in the
+    /// tray) does not mark what arrives as read.
+    window_front: bool,
+    /// The newest message (`Message::key`) reported read for each room, so each is reported once.
+    read_sent: HashMap<String, String>,
+    /// Read positions reported with no sink to take them (tests): kept apart from `outgoing`,
+    /// which holds what the user asked for.
+    pub reported: Vec<Command>,
     /// The composer's emoji picker is open, and on which category.
     pub emoji_open: bool,
     pub emoji_category: usize,
@@ -395,7 +413,7 @@ pub struct Chat {
     /// one while reconnecting.
     full_list: bool,
     /// Each room's notification mode by room key, shared with the web UI; a room not named is
-    /// [`NotificationMode::All`].
+    /// [`NotificationMode::default`] (`MentionsAndReplies`).
     modes: HashMap<String, NotificationMode>,
     /// Modes picked here that the node's updates have not echoed yet, so an update sent before
     /// the pick was taken does not put the old mode back on screen.
@@ -412,6 +430,8 @@ pub struct Chat {
     pub search: Option<search::Search>,
     /// The members panel's search box ([`member_list`]); closed and cleared when the room changes.
     pub member_search: member_list::MemberSearch,
+    /// Who imitates whom in the open room, with what it was computed for ([`Chat::imitations`]).
+    imitation_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<member_modal::Imitations>)>>,
     /// Whether the window was last laid out narrow (set by the screen's layout hook), which
     /// decides which members flag shows the panel.
     pub(crate) narrow: bool,
@@ -423,6 +443,8 @@ pub struct Chat {
     pub overview: bool,
     /// A message to scroll to once the room it is in is on screen.
     reveal: Option<overview::Reveal>,
+    /// Each room's scroll offset when it was left away from its end, and the one being restored.
+    scroll_memory: scroll_memory::ScrollMemory,
     /// Why a reply typed into a notification was not sent, shown above the composer.
     reply_notices: std::collections::BTreeMap<String, String>,
     /// When the switcher's chord last arrived, for [`switcher::chord_gate`].
@@ -431,6 +453,9 @@ pub struct Chat {
     shortcode: shortcodes::State,
     /// The window's zoom level, kept per device ([`zoom`]).
     pub zoom: zoom::Zoom,
+    /// Light, dark or the system's appearance, kept per device ([`style::Mode`]).
+    theme: style::Mode,
+    theme_dirty: bool,
     /// Whether the keyboard shortcuts page is open ([`shortcuts`]).
     pub shortcuts_open: bool,
     /// Direct messages: the rail's threads, the open thread and what has been read
@@ -446,6 +471,8 @@ pub struct HistoryPos {
     offset: f32,
     /// The furthest offset the view reports it can scroll to.
     max: f32,
+    /// How many reports the history has made, so a wait can tell a new one from an old one.
+    reports: u64,
     pending: Option<f32>,
 }
 
@@ -473,6 +500,41 @@ impl HistoryPos {
 }
 
 impl Chat {
+    /// The appearance setting.
+    pub fn theme(&self) -> style::Mode {
+        self.theme
+    }
+
+    /// Take the stored appearance. Not marked to save.
+    pub fn load_theme(&mut self, stored: &str) {
+        self.theme = style::Mode::from_name(stored);
+    }
+
+    /// Choose the appearance, saved like the zoom.
+    pub fn set_theme(&mut self, theme: style::Mode) {
+        if theme != self.theme {
+            self.theme = theme;
+            self.theme_dirty = true;
+        }
+    }
+
+    /// Take this device's settings (appearance, size, do not disturb, private previews) from
+    /// `old`, the chat being replaced for another node: they belong to the device, not to the
+    /// node. A change `old` had not saved yet is still saved.
+    pub fn keep_device_settings(&mut self, old: &mut Chat) {
+        std::mem::swap(&mut self.theme, &mut old.theme);
+        std::mem::swap(&mut self.theme_dirty, &mut old.theme_dirty);
+        std::mem::swap(&mut self.zoom, &mut old.zoom);
+        std::mem::swap(&mut self.dnd, &mut old.dnd);
+        std::mem::swap(&mut self.private_previews, &mut old.private_previews);
+        std::mem::swap(&mut self.previews_dirty, &mut old.previews_dirty);
+    }
+
+    /// The appearance to save, once, if it changed since the last call.
+    pub fn take_theme_dirty(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.theme_dirty).then_some(self.theme.name())
+    }
+
     /// The notification mode of the room keyed `room`.
     pub fn mode_of(&self, room: &str) -> NotificationMode {
         self.modes.get(room).copied().unwrap_or_default()
@@ -502,6 +564,122 @@ impl Chat {
         if matches!(self.source, Source::Node(_)) {
             self.picked.insert(room.to_owned(), mode);
             self.emit(room.to_owned(), Action::SetNotificationMode { mode });
+        }
+    }
+
+    /// Open the menu of the room keyed `key` at `press`.
+    pub fn open_room_menu(&mut self, key: &str, press: rune::PointerPress) {
+        if self.rooms.iter().any(|r| r.key == key) {
+            self.room_menu = Some((key.to_owned(), press));
+        }
+    }
+
+    /// Move the room keyed `key` one place up (`delta` -1) or down (1) in the list, as the web
+    /// UI's drag does: shown at once, and for rooms from the node stored beside the web UI's
+    /// order ([`Action::MoveRoom`]). A room at the end of the list stays.
+    pub fn move_room(&mut self, key: &str, delta: i32) {
+        self.room_menu = None;
+        let Some(at) = self.rooms.iter().position(|r| r.key == key) else {
+            return;
+        };
+        let to = at as i64 + i64::from(delta);
+        if to < 0 || to >= self.rooms.len() as i64 {
+            return;
+        }
+        // Moving up goes before the room above; moving down goes before the room two below, or to
+        // the end when there is none.
+        let before = if delta < 0 {
+            Some(self.rooms[at - 1].key.clone())
+        } else {
+            self.rooms.get(at + 2).map(|r| r.key.clone())
+        };
+        let room = self.rooms.remove(at);
+        self.rooms.insert(to as usize, room);
+        if matches!(self.source, Source::Node(_)) {
+            self.emit(key.to_owned(), Action::MoveRoom { before });
+        }
+    }
+
+    /// Whether the room keyed `key` can move one place up or down in the list.
+    pub fn can_move(&self, key: &str) -> (bool, bool) {
+        let Some(at) = self.rooms.iter().position(|r| r.key == key) else {
+            return (false, false);
+        };
+        (at > 0, at + 1 < self.rooms.len())
+    }
+
+    /// The window came to the front or went away.
+    pub fn set_window_front(&mut self, front: bool) {
+        let was = std::mem::replace(&mut self.window_front, front);
+        self.report_read();
+        // Away (or into the tray): what was held back for pacing is stored now.
+        if was && !front && matches!(self.source, Source::Node(_)) {
+            self.report(Command {
+                room: String::new(),
+                action: Action::FlushReads,
+            });
+        }
+    }
+
+    /// The open history now shows its newest message, or does not.
+    pub fn set_at_bottom(&mut self, at: bool) {
+        self.at_bottom = at;
+        self.report_read();
+    }
+
+    /// Tell the node the open room is read up to its newest message, as the web UI does when the
+    /// newest message is on screen in a window in front: only a room from the node, only with the
+    /// history at its end, and not under a direct-message thread. Each newest message is reported
+    /// once; the writer decides how often it is stored ([`crate::rooms::work`]), and never moves
+    /// the position back.
+    fn report_read(&mut self) {
+        if !matches!(self.source, Source::Node(_))
+            || self.reads_held
+            || !self.window_front
+            || !self.at_bottom
+            || self.dm.is_open()
+        {
+            return;
+        }
+        let Some(room) = self.room() else {
+            return;
+        };
+        let key = room.key.clone();
+        self.report_room_read(&key);
+    }
+
+    /// Tell the node the room keyed `room_key` is read up to its newest message, once per newest
+    /// message. What [`Chat::report_read`] does for the open room once the window is in front;
+    /// "Mark all as read" does it for each room it marks, whatever the window shows.
+    pub(crate) fn report_room_read(&mut self, room_key: &str) {
+        if !matches!(self.source, Source::Node(_)) || self.reads_held {
+            return;
+        }
+        let Some(room) = self.rooms.iter().find(|r| r.key == room_key) else {
+            return;
+        };
+        // Not a message of yours still on its way: the node does not have it yet.
+        let Some(newest) = room.messages.iter().rev().find(|m| m.pending.is_none()) else {
+            return;
+        };
+        if self.read_sent.get(&room.key) == Some(&newest.key) {
+            return;
+        }
+        let (room_key, up_to) = (room.key.clone(), newest.key.clone());
+        self.read_sent.insert(room_key.clone(), up_to.clone());
+        // Not something the user asked for: it goes beside `outgoing`, not in it.
+        let command = Command {
+            room: room_key,
+            action: Action::MarkRead { up_to },
+        };
+        self.report(command);
+    }
+
+    /// Hand a command that is not the user's doing to the sink, beside `outgoing`.
+    fn report(&mut self, command: Command) {
+        match &self.sink {
+            Some(sink) => sink(command),
+            None => self.reported.push(command),
         }
     }
 
@@ -541,11 +719,16 @@ impl Chat {
             rooms: Vec::new(),
             selected: String::new(),
             last_open: String::new(),
+            reads_held: false,
             composer: TextEdit::new(""),
             drafts: HashMap::new(),
             members_open: true,
             members_overlay: false,
             link_menu: None,
+            room_menu: None,
+            window_front: false,
+            read_sent: HashMap::new(),
+            reported: Vec::new(),
             emoji_open: false,
             emoji_category: 0,
             mention_sel: (String::new(), 0),
@@ -588,6 +771,8 @@ impl Chat {
             previews_dirty: false,
             shortcode: Default::default(),
             zoom: Default::default(),
+            theme: Default::default(),
+            theme_dirty: false,
             shortcuts_open: false,
             dm: Default::default(),
             catching_up: true,
@@ -598,11 +783,13 @@ impl Chat {
             switcher: None,
             search: None,
             member_search: Default::default(),
+            imitation_cache: Default::default(),
             narrow: false,
             flash: None,
             reply_dragged: false,
             overview: false,
             reveal: None,
+            scroll_memory: Default::default(),
             reply_notices: Default::default(),
             chord_at: None,
             node: Default::default(),
@@ -688,6 +875,16 @@ impl Chat {
         &self.rooms
     }
 
+    /// Give every room in `rooms` an explicit `All` mode, as if the user had picked it, so a
+    /// fixture that counts every message still does now that a room with no entry is
+    /// [`NotificationMode::MentionsAndReplies`]. Nothing is sent to be stored.
+    #[cfg(test)]
+    pub fn notify_all_in(&mut self, rooms: &[Room]) {
+        for r in rooms {
+            self.modes.insert(r.key.clone(), NotificationMode::All);
+        }
+    }
+
     /// Replace the rooms. The open room stays open if it is still there. Otherwise the room
     /// that was open before the list last went empty opens, if it is back, and else the first
     /// room; either way through [`Chat::select`], so it is marked read and its draft comes back.
@@ -697,6 +894,9 @@ impl Chat {
     /// bytes, and losing typed text costs the user.
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
         self.rooms = rooms;
+        if self.full_list {
+            self.scroll_memory.retain_rooms(&self.rooms);
+        }
         // An export dialog is about one room: when that room leaves the list, the dialog and its
         // token go with it. Only a FULL list says so: a partial one while reconnecting or
         // catching up (see `show_node_rooms`) lacks rooms that are still there.
@@ -801,6 +1001,7 @@ impl Chat {
             }
         }
         let first = !self.node_rooms_shown && !rooms.is_empty();
+        self.reads_held = true;
         self.set_rooms(rooms);
         if first {
             self.node_rooms_shown = true;
@@ -828,6 +1029,8 @@ impl Chat {
                 self.read.insert(room.key.clone(), mark);
             }
         }
+        self.reads_held = false;
+        self.report_read();
         arrived
     }
 
@@ -848,6 +1051,36 @@ impl Chat {
     /// Unread messages across all rooms.
     pub fn unread_total(&self) -> usize {
         self.rooms.iter().map(|r| self.unread_of(r)).sum()
+    }
+
+    /// Up to `cap` rooms that count toward [`Chat::unread_total`], the one with the newest
+    /// message first (rooms with no message last, then by key). A room [`Chat::unread_of`]
+    /// gives nothing for (read, muted, or mentions-only with no mention) is not listed.
+    ///
+    /// `extra` is the open room's messages the window missed while away, `(room key, count)`:
+    /// they are on the badge, so they are on that room's row.
+    pub fn unread_rooms(&self, cap: usize, extra: (&str, usize)) -> Vec<crate::notify::UnreadRoom> {
+        let mut v: Vec<(&Room, usize)> = self
+            .rooms
+            .iter()
+            .map(|r| {
+                let more = if r.key == extra.0 { extra.1 } else { 0 };
+                (r, self.unread_of(r) + more)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        v.sort_by(|(a, _), (b, _)| {
+            let newest = |r: &Room| r.messages.iter().map(|m| m.time).max();
+            newest(b).cmp(&newest(a)).then_with(|| a.key.cmp(&b.key))
+        });
+        v.into_iter()
+            .take(cap)
+            .map(|(r, count)| crate::notify::UnreadRoom {
+                key: r.key.clone(),
+                name: r.name.clone(),
+                count,
+            })
+            .collect()
     }
 
     /// Mark the room keyed `key` read, without opening it.
@@ -892,6 +1125,14 @@ impl Chat {
     /// Open the room keyed `key`, marking it read. The composer's text stays with the room it
     /// was typed in. Unknown keys are ignored.
     pub fn select(&mut self, key: &str) {
+        self.select_room(key);
+        self.report_read();
+    }
+
+    fn select_room(&mut self, key: &str) {
+        if key != self.selected {
+            self.remember_scroll();
+        }
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return;
         };
@@ -930,6 +1171,7 @@ impl Chat {
                 self.composer = draft;
             }
             self.selected = key.to_owned();
+            self.stage_restore();
             self.opened_room();
             return;
         }
@@ -938,6 +1180,7 @@ impl Chat {
         outgoing.focused = false;
         self.park_draft(self.selected.clone(), outgoing);
         self.selected = key.to_owned();
+        self.stage_restore();
         self.opened_room();
     }
     /// Send what the composer holds to the open room. Blank text sends nothing; otherwise the
@@ -996,7 +1239,7 @@ impl Chat {
                 },
             ),
         }
-        self.composer.clear();
+        clear_sent(&mut self.composer);
         true
     }
 
@@ -1274,6 +1517,7 @@ impl Chat {
             }
             pos.offset = offset;
             pos.max = p.max[1];
+            pos.reports += 1;
         }
     }
 
@@ -2003,6 +2247,14 @@ impl Chat {
             self.members_open
         }
     }
+}
+
+/// Empties a box whose text was just sent, and drops a direction Ctrl+Shift forced on it (Rune
+/// runs that chord on Windows when a right-to-left layout is installed), so the next message
+/// starts in its natural direction. freenet/river#955.
+pub(crate) fn clear_sent(edit: &mut rune::TextEdit) {
+    edit.clear();
+    edit.clear_dir();
 }
 
 #[cfg(test)]

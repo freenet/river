@@ -6,7 +6,8 @@
 //! uses a Freenet node somewhere else instead of the one on this computer. `-- --node-check`
 //! prints the node the arguments and environment name and exits (2 if the address is not valid).
 //! `-- --self-update` checks for, installs and starts a newer signed River once, without a
-//! window (see `update/`). `-- --background` starts hidden in the tray (what start at login
+//! window (see `update/`). On Windows, `-- --cpu-render` draws on the CPU for one run (see
+//! `cpu_render`). `-- --background` starts hidden in the tray (what start at login
 //! runs). Where nothing reads stderr (a Windows release build, a launcher with no output) the
 //! app's stderr goes to a log file instead (see `log`).
 //!
@@ -20,6 +21,7 @@ mod autostart;
 mod background;
 #[cfg(windows)]
 mod console;
+mod cpu_render;
 mod diagnostics;
 mod host;
 mod install;
@@ -27,8 +29,11 @@ mod log;
 mod notify;
 mod release;
 mod single;
+mod system_info;
 mod tray;
 mod update;
+mod window_place;
+mod winstall;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -43,6 +48,24 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // The OS build and graphics adapters, printed by a child process the app starts for its
+    // diagnostics (system_info.rs), so a driver crash while probing never takes the app down.
+    if matches!(std::env::args().nth(1).as_deref(), Some(system_info::FLAG)) {
+        system_info::print();
+        return;
+    }
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some(cpu_render::PROBE_FLAG)
+    ) {
+        cpu_render::print_probe();
+        return;
+    }
+    // `--uninstall`: remove River's install (Windows).
+    #[cfg(windows)]
+    if let Some(code) = winstall::uninstall_command() {
+        std::process::exit(code);
+    }
     if std::env::args_os().any(|a| a == "--node-check") {
         node_check();
     }
@@ -56,6 +79,12 @@ fn main() {
     // it, so rendering a screen never probes for a node or installs anything.
     if rune::is_headless() {
         rune::run(river_app::spec());
+        return;
+    }
+    // A Windows river.exe started from outside its install folder offers to install itself
+    // (see `winstall`) instead of starting.
+    #[cfg(windows)]
+    if winstall::maybe_offer() {
         return;
     }
     #[cfg(windows)]
@@ -93,6 +122,9 @@ fn main() {
             Ok(single::Start::First(guard)) => {
                 let guard = Arc::new(guard);
                 single::register(&guard);
+                // The installed copy keeps Apps & features' version current (winstall).
+                #[cfg(windows)]
+                winstall::refresh_registration();
                 Some(guard)
             }
             Ok(single::Start::Running { asked }) => {
@@ -119,6 +151,12 @@ fn main() {
             }
         }
     });
+    // Only the River that stays decides how to draw: a launch that just shows the first one
+    // has left above without probing. This is after the lock is taken and before Rune starts
+    // (it picks its renderer when the window opens), and before this River answers a second
+    // launch (`serve`, below), whose wait covers the probe (`single::TRIES`). Draws on the CPU
+    // when the setting, `--cpu-render` or the only adapter being a software one says so.
+    early.extend(cpu_render::apply_at_startup(host.config_dir().as_deref()));
     // Diagnostics go to a file when nobody is reading stderr (see `log`).
     river_app::diag::on_failure(log::on_write_failure);
     let log_state = log::start(host.config_dir().as_deref());
@@ -127,6 +165,11 @@ fn main() {
     }
     let for_app = updater.clone();
     let for_settings = settings.clone();
+    // Whether the start has no window (decided below, before `init` runs).
+    let windowless = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let windowless_in = windowless.clone();
+    let badge = notify::Badge::default();
+    let badge_in = badge.clone();
     let app = river_app::app(move |handle| {
         // The tray icon is made here on Windows and macOS: init runs on the thread that handles
         // the window system's events, which they need. A failure leaves the window up.
@@ -134,6 +177,9 @@ fn main() {
         if !tray::start(&handle) {
             handle.open();
         }
+        // The OS build and graphics adapters for "Copy diagnostics", gathered once Rune has made
+        // its own GPU (see system_info for why the wait matters).
+        system_info::spawn_after(update::CONFIRM_AFTER);
         // An updater waiting on this process (and probation after a swap) hears that this
         // version works once it has connected to the node (the app reports that itself) or,
         // failing that, after it has run for a while with its event loop turning.
@@ -148,7 +194,7 @@ fn main() {
                 report.update(move |s, _| s.apply_update(event))
             })
         });
-        let notifier = notify::DesktopNotifier::new(handle.clone());
+        let notifier = notify::DesktopNotifier::new(handle.clone(), badge_in.clone());
         let rooms = handle.clone();
         let node = startup.choice.clone();
         let link = river_app::rooms::Link::for_node(
@@ -165,7 +211,8 @@ fn main() {
             startup,
         )
         .with_notifier(Box::new(notifier))
-        .with_background(for_settings);
+        .with_background(for_settings)
+        .with_window_shown(!windowless_in.load(std::sync::atomic::Ordering::Acquire));
         let app = app.with_log(Arc::new(diagnostics::DesktopLog::new(log_state)));
         match updates {
             Some(updates) => app.with_updates(updates),
@@ -205,11 +252,43 @@ fn main() {
     let tray_expected = true;
     // Closing the window hides it; `on_close` quits when there is no tray or the person asked
     // for closing to quit. Started at login, there is no window until the tray asks for one.
-    let mut app = app.keep_running().on_close(background::on_close);
+    let mut app = app
+        .keep_running()
+        .on_close(background::on_close)
+        .on_window(move |window| {
+            badge.attach(window);
+            window_place::attach(window);
+        })
+        .on_quit(|_, _| {
+            window_place::save_now();
+            // Before Rune destroys its windows: the icon's message window is one of them, and
+            // removing the icon needs it alive. `fast_exit` below is the backstop.
+            #[cfg(any(windows, target_os = "macos"))]
+            tray::stop();
+        });
     if background_start && tray_expected {
+        windowless.store(true, std::sync::atomic::Ordering::Release);
         app = app.windowless();
     }
-    app.run();
+    // The id panels match the window to its .desktop entry by (Wayland app_id, X11 WM_CLASS).
+    // The same id the notifications use; the entry is packaging/linux/org.freenet.River.desktop.
+    #[cfg(target_os = "linux")]
+    rune::set_app_id("org.freenet.River");
+    // The window opens where it was last, on a display that is still there. Rune lists the
+    // displays only to a window factory, so the app is started through one.
+    let saved = river_app::window_state::load();
+    // Rune ends a quit with the process, running no destructors and nothing after
+    // `run_windows_with` returns, so the tray icon is taken off the bar in its last step.
+    #[cfg(any(windows, target_os = "macos"))]
+    rune::fast_exit(tray::stop);
+    rune::run_windows_with(rune::RunOptions::default(), move |displays| {
+        let spec = rune::WindowSpec::from_app("river", app);
+        let (options, maximized) =
+            window_place::open_options(spec.options.clone(), saved, displays);
+        let mut spec = spec;
+        spec.options = options;
+        [spec.maximized(maximized)]
+    });
     // The window closed normally: this start was not a failed one.
     if let Some(u) = on_exit {
         u.clean_exit(started.elapsed());

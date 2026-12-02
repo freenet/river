@@ -39,6 +39,12 @@ pub fn river_test_notification() {
         permission
     )));
 
+    if !notification_api_available() {
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(
+            "[River] This browser has no Notifications API",
+        ));
+        return;
+    }
     if permission == NotificationPermission::Granted {
         let options = NotificationOptions::new();
         options.set_body("If you see this, notifications are working!");
@@ -95,14 +101,26 @@ pub fn is_document_visible() -> bool {
     true
 }
 
-/// Get current notification permission status
+/// Get current notification permission status.
+///
+/// A browser without the Notifications API (iOS Safari, in a tab) is reported as
+/// `Denied`: nothing can be shown and nothing can be asked, which is what every
+/// caller does for `Denied`. The check comes first because reading `.permission`
+/// off an undefined `Notification` raises a `ReferenceError` that aborts the WASM
+/// module (see [`notification_api_available`]).
 pub fn get_permission() -> NotificationPermission {
+    if !notification_api_available() {
+        return NotificationPermission::Denied;
+    }
     Notification::permission()
 }
 
 /// Request notification permission from the user
 /// Returns true if permission was granted
 pub async fn request_permission() -> bool {
+    if !notification_api_available() {
+        return false;
+    }
     match Notification::request_permission() {
         Ok(promise) => match JsFuture::from(promise).await {
             Ok(result) => {
@@ -416,6 +434,10 @@ pub fn request_enable_now() {
 /// awaiting of the already-created promise is deferred, which is safe because
 /// the browser has already seen the gesture by then.
 fn request_permission_directly() {
+    if !notification_api_available() {
+        record_notification_status(NotificationStatus::Unsupported);
+        return;
+    }
     match Notification::request_permission() {
         Ok(promise) => {
             crate::util::safe_spawn_local(async move {
@@ -764,6 +786,9 @@ fn create_notification_internal(
     sender_name: &str,
     message_preview: &str,
 ) {
+    if !notification_api_available() {
+        return;
+    }
     let body = notification_body(sender_name, message_preview);
     info!(
         "Creating notification - title: '{}', body: '{}'",
@@ -1203,8 +1228,11 @@ pub fn notify_new_messages(
     // (user is looking at this room right now)
     let doc_visible = is_document_visible();
     if doc_visible {
-        if let Some(current_key) = CURRENT_ROOM.read().owner_key {
-            if current_key == *room_key {
+        // The open room: the selected one, or none while a room opened from a
+        // link is shown (the selected room is hidden behind it, so a message
+        // there is not being looked at).
+        if let Some(current_key) = super::document_title::open_room_key() {
+            if is_active_room(&current_key, room_key) {
                 info!(
                     "Room {:?} is currently active and visible, skipping notification",
                     MemberId::from(*room_key)
@@ -1251,8 +1279,8 @@ pub fn notify_new_messages(
     //
     // Read ONCE, and fallibly: `.read()` panics on a re-entrant borrow
     // (`.claude/rules/dioxus-signal-safety.md`), and this runs from
-    // `apply_delta`. The fallback is `return`, NOT `unwrap_or_default()` — the
-    // default is `All`, so defaulting here would notify a MUTED room, which is
+    // `apply_delta`. The fallback is `return`, NOT `unwrap_or_default()`: a
+    // default mode would notify a MUTED room if the read failed, which is
     // exactly the setting the user chose to prevent. A missed notification on
     // an unreadable signal is the safe direction.
     //
@@ -1263,11 +1291,7 @@ pub fn notify_new_messages(
         warn!("ROOMS unreadable while deciding notifications; skipping");
         return;
     };
-    let mode = rooms
-        .notification_modes
-        .get(room_key)
-        .copied()
-        .unwrap_or_default();
+    let mode = rooms.notification_mode(room_key);
     if mode == crate::room_data::NotificationMode::Muted {
         drop(rooms);
         info!(
@@ -2399,15 +2423,32 @@ mod notify_gate_tests {
              target, so NO reaction would notify (#598)"
         );
         // The gate must run for EVERY mode, not just inside the
-        // MentionsAndReplies arm — `All` is the default, and it is where the
-        // reported symptom occurred.
+        // MentionsAndReplies arm — `All` is where the reported symptom
+        // occurred.
         let mode_match = body
             .find("matchmode{")
             .expect("the per-room NotificationMode filter is a `match mode`");
         assert!(
             gate < mode_match,
             "the action gate moved to or below the mode match, so rooms left \
-             on the default `All` mode notify on every reaction again (#598)"
+             on `All` mode notify on every reaction again (#598)"
+        );
+    }
+
+    /// The notification decision must take the room's mode from
+    /// `Rooms::notification_mode`, which falls back to the default
+    /// (`MentionsAndReplies`) for a room with no entry. Reading the map
+    /// directly with its own fallback would let the two drift.
+    #[test]
+    fn notify_new_messages_reads_the_mode_through_the_default_fallback() {
+        let body = notify_new_messages_body();
+        assert!(
+            body.contains("rooms.notification_mode(room_key)"),
+            "the decision no longer reads the mode through `Rooms::notification_mode`"
+        );
+        assert!(
+            !body.contains(".notification_modes"),
+            "the decision reads `notification_modes` directly"
         );
     }
 
@@ -2761,5 +2802,109 @@ mod notify_gate_tests {
             &secrets,
             &[]
         ));
+    }
+}
+
+/// Whether `room_key` is the room the reader has open.
+fn is_active_room(
+    open: &ed25519_dalek::VerifyingKey,
+    room_key: &ed25519_dalek::VerifyingKey,
+) -> bool {
+    open == room_key
+}
+
+#[cfg(test)]
+mod active_room_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_open_room_is_active() {
+        let a = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let b = ed25519_dalek::SigningKey::from_bytes(&[2; 32]).verifying_key();
+        assert!(is_active_room(&a, &a));
+        assert!(!is_active_room(&a, &b));
+    }
+
+    /// A message in the room selected before a link room opened is not being
+    /// looked at, so notification suppression must use the same "open room"
+    /// as the title and the unread counts, never `CURRENT_ROOM` directly.
+    #[test]
+    fn suppression_uses_the_open_room_not_the_selected_one() {
+        let src = include_str!("notifications.rs");
+        let prod = src
+            .rsplit_once("#[cfg(test)]\nmod active_room_tests")
+            .unwrap()
+            .0;
+        let at = prod
+            .find("pub fn notify_new_messages(")
+            .expect("notify_new_messages");
+        let body = &prod[at..at + 4000.min(prod.len() - at)];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        assert!(body.contains("open_room_key()"));
+        assert!(!body.contains("CURRENT_ROOM.read()"));
+    }
+}
+
+#[cfg(test)]
+mod notification_api_guard_tests {
+    use std::path::Path;
+
+    /// Every use of the browser's `Notification` object in the UI sits behind
+    /// `notification_api_available()`: a browser without the API (iOS Safari in
+    /// a tab) raises a `ReferenceError` on touching it, which aborts the WASM
+    /// module. The only file that may touch it is `notifications.rs`, and there
+    /// each call is in a function that checks first.
+    #[test]
+    fn every_notification_api_use_is_behind_the_availability_check() {
+        const CALLS: [&str; 4] = [
+            "Notification::permission(",
+            "Notification::request_permission(",
+            "Notification::new_with_options(",
+            "Notification::new(",
+        ];
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut guarded_calls = 0;
+        for path in crate::util::source_scan::rust_files(&src_dir) {
+            let source = std::fs::read_to_string(&path).expect("readable source file");
+            let is_notifications = path.ends_with("components/app/notifications.rs");
+            let production = if is_notifications {
+                // The file's later test modules quote these names in strings.
+                let head = source
+                    .split_once("\nmod notify_gate_tests")
+                    .map_or(source.as_str(), |(h, _)| h);
+                crate::util::strip_comments(head)
+            } else {
+                crate::util::source_scan::production_only(&source)
+            };
+            for call in CALLS {
+                for (at, _) in production.match_indices(call) {
+                    // `web_sys::Notification::permission(` and `Notification::permission(`.
+                    assert!(
+                        is_notifications,
+                        "{}: `{call}` outside notifications.rs; go through get_permission, \
+                         request_permission or show_notification",
+                        path.display()
+                    );
+                    let fn_start = ["\nfn ", "\npub fn ", "\npub async fn ", "\nasync fn "]
+                        .iter()
+                        .filter_map(|h| production[..at].rfind(h))
+                        .max()
+                        .expect("the call is inside a function");
+                    let before_call = &production[fn_start..at];
+                    assert!(
+                        before_call.contains("notification_api_available()"),
+                        "`{call}` is used in a function that does not check \
+                         `notification_api_available()` first:\n{}",
+                        &production[fn_start..at.min(fn_start + 200)]
+                    );
+                    guarded_calls += 1;
+                }
+            }
+        }
+        // Positive control: the scan found the real call sites.
+        assert!(
+            guarded_calls >= 4,
+            "found {guarded_calls} guarded call sites"
+        );
     }
 }

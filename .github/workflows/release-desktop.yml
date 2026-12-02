@@ -189,8 +189,8 @@ jobs:
             echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
             exit 1
           fi
-      - name: Validate river.desktop
-        run: desktop-file-validate desktop/packaging/linux/river.desktop
+      - name: Validate org.freenet.River.desktop
+        run: desktop-file-validate desktop/packaging/linux/org.freenet.River.desktop
       - name: Package
         run: desktop/packaging/package-linux.sh target/release/river "$VERSION" ../dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -271,6 +271,15 @@ jobs:
           cp -R ../dist/River.app "$RUNNER_TEMP/River.app"
           codesign --force --options runtime --sign - "$RUNNER_TEMP/River.app"
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/River.app"
+      # Rehearses the DMG on pull requests and dry runs, unsigned, from the unsigned bundle.
+      # Checks its contents; the uploaded copy is only for inspecting a dry run.
+      - name: Build River.dmg (unsigned)
+        run: desktop/packaging/make-dmg.sh ../dist/River.app "$VERSION" ../dist/unsigned-dmg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-macos-dmg
+          path: dist/unsigned-dmg/River-*.dmg
+          if-no-files-found: error
       # upload-artifact drops file modes; a tarball keeps the executable bit.
       - name: Archive River.app
         run: tar -czf ../dist/River-unsigned.app.tar.gz -C ../dist River.app
@@ -349,6 +358,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      VERSION: ${{ needs.verify.outputs.version }}
       WEBAPP_VERSION: ${{ needs.verify.outputs.webapp_version }}
       DELEGATE_HASH: ${{ needs.verify.outputs.delegate_hash }}
       CONTRACT_HASH: ${{ needs.verify.outputs.contract_hash }}
@@ -363,7 +373,9 @@ jobs:
           cat > notes/header.md <<EOF
           Preview release of River for the desktop: Linux x86_64, macOS (Apple silicon and Intel; signed and notarized) and Windows x86_64 (signed). \`SHA256SUMS.txt\` lists the SHA-256 of each download.
 
-          This preview creates rooms, joins them from invitations, makes invitations, and sends and receives messages, replies, edits, deletions and reactions. New users do not need River in the browser first: the app sets up River's storage on your Freenet node itself. The first time, the app asks Freenet for permission: press the button in the app to open a page in your browser, on your Freenet node's own address (not River), and choose Allow there. Not in the app yet: direct messages, moderation (bans and room settings), changing your nickname, and room upgrades. Use River in your web browser for those. If you already used River in your web browser, rooms from an earlier version show up here after you open River in the browser once. When a newer River is published, this version stops sending and creating and asks you to update from https://github.com/freenet/river/releases; it still shows your rooms.
+          macOS: open \`River-${VERSION}.dmg\` and drag River into Applications.
+
+          This preview can create and join rooms, make invitations, send and receive messages, replies, edits, deletions and reactions, direct messages, moderation (bans, deputies and room settings), and changing your nickname. It also stays in the system tray, shows notifications and an unread badge, and can start when you log in. New users do not need River in the browser first: the app sets up River's storage on your Freenet node itself, and offers to install Freenet if none is running. The first time, the app asks Freenet for permission: press the button in the app to open a page in your browser, on your Freenet node's own address (not River), and choose Allow there. If you already used River in your web browser, rooms from an earlier version show up here after you open River in the browser once. When a newer River is published, this version stops sending and creating and asks you to update from https://github.com/freenet/river/releases; it still shows your rooms.
 
           Built from ${GITHUB_SHA}. It carries the same chat delegate and room contract as the River web app published as version **${WEBAPP_VERSION}**:
 
@@ -385,10 +397,18 @@ jobs:
     needs: [verify, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: macos-latest
-    timeout-minutes: 45
+    # App notarization (up to ~25 min when Apple is slow) plus the optional DMG step (bounded
+    # at 20 min, continue-on-error) must both fit, or a slow DMG would cancel the required job.
+    timeout-minutes: 75
     environment: release
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      # Pinned on purpose: the same Developer ID freenet-core signs with. sign-macos.sh and
+      # make-dmg.sh require signatures to name exactly this identity and team. If a renewed
+      # certificate changes the name or team, change both here together with the
+      # APPLE_DEVELOPER_ID_P12_* secrets.
+      CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
+      EXPECTED_TEAM_ID: R55ZESJCXG
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -451,26 +471,46 @@ jobs:
           echo "ASC_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Sign, notarize, staple and verify
         env:
-          # Pinned on purpose: the same Developer ID freenet-core signs with.
-          # sign-macos.sh requires the signature to name exactly this identity
-          # and team. If a renewed certificate changes the name or team, change
-          # both here together with the APPLE_DEVELOPER_ID_P12_* secrets.
-          CODESIGN_IDENTITY: "Developer ID Application: Ian CLARKE (R55ZESJCXG)"
-          EXPECTED_TEAM_ID: R55ZESJCXG
           ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
           ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
         run: |
           apps/desktop/packaging/sign-macos.sh dist/River.app \
             "release/River-$VERSION-macos-universal.zip"
+      # The zip is uploaded first, so a slow or hung DMG step can never cost the release.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          path: release/River-*-macos-universal.zip
+          if-no-files-found: error
+      # dist/River.app is now signed, notarized and stapled. The DMG holds that bundle; the
+      # zip above stays the self-update artifact.
+      # The DMG has its own step and artifact, and its failure does not fail this job or the
+      # release: the zip above is what self-update needs. A failed DMG writes to a scratch
+      # directory that is never uploaded, and the release goes ahead without it, with a warning.
+      - name: Build, sign, notarize, staple and verify River.dmg
+        id: dmg
+        continue-on-error: true
+        # Bounds a queued notarization; a job-level timeout would skip the later steps.
+        timeout-minutes: 20
+        env:
+          ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_KEY_ISSUER_ID }}
+        run: apps/desktop/packaging/make-dmg.sh dist/River.app "$VERSION" dmg-out
+      - name: Warn that the DMG failed
+        if: steps.dmg.outcome != 'success'
+        run: |
+          echo "::warning::River-$VERSION.dmg failed to build, sign, notarize or verify; the release will not include it."
+          echo "River-$VERSION.dmg FAILED in sign-macos; the release has no DMG." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove signing material
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12" || true
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.dmg.outcome == 'success'
         with:
-          name: release-macos
-          path: release/River-*-macos-universal.zip
+          name: release-macos-dmg
+          path: dmg-out/River-*.dmg
           if-no-files-found: error
 
   sign-windows:
@@ -540,8 +580,8 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       # The gate: fail rather than ship an unsigned exe or one signed by
-      # someone else. Matches the CN substring only, as freenet-core does:
-      # PowerShell and osslsigncode render the rest of the subject differently.
+      # someone else. O and CN exactly, as installed copies compare them
+      # (apps/desktop/src/update/authenticode.rs).
       - name: Verify signature
         shell: pwsh
         run: |
@@ -550,8 +590,9 @@ jobs:
           Write-Host "$f => $($sig.Status) / $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid: $f" }
           if (-not $sig.TimeStamperCertificate) { throw "Missing timestamp: $f" }
-          if ($sig.SignerCertificate.Subject -notlike '*CN=Freenet Project Inc*') {
-            throw "Unexpected signer for ${f}: expected a subject containing 'CN=Freenet Project Inc', got '$($sig.SignerCertificate.Subject)'. Do NOT delete this check to unblock a release."
+          $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
+          if (-not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
+            throw "Unexpected signer for ${f}: expected O=Freenet Project Inc and CN=Freenet Project Inc, got '$($sig.SignerCertificate.Subject)'. Installed copies refuse an update from any other signer. Do NOT delete this check to unblock a release."
           }
       - name: Package
         shell: pwsh
@@ -568,13 +609,46 @@ jobs:
           Write-Host "$f => $($sig.Status) / $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid inside the zip: $f" }
           if (-not $sig.TimeStamperCertificate) { throw "Missing timestamp inside the zip: $f" }
-          if ($sig.SignerCertificate.Subject -notlike '*CN=Freenet Project Inc*') {
+          # Installed copies refuse an update whose O or CN differs from their own
+          # (apps/desktop/src/update/authenticode.rs), so both must be exactly these (case-sensitive, as there).
+          $names = $sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n"
+          if (-not ($names -ccontains 'O=Freenet Project Inc') -or -not ($names -ccontains 'CN=Freenet Project Inc')) {
             throw "Unexpected signer inside the zip: '$($sig.SignerCertificate.Subject)'"
           }
+      # The install's own signature check, run by the signed exe on itself, so the Rust path
+      # (a plain path given to WinVerifyTrust, Freenet's O and CN) is proved on a real signed
+      # file every release. Start-Process -Wait: river.exe is a GUI-subsystem program, which a
+      # plain call does not wait for.
+      - name: Run the install's signer check on the signed exe
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'zipcheck\River\river.exe'
+          $txt = Join-Path $env:RUNNER_TEMP 'signer-check.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--check-install-signer' -Wait -PassThru -RedirectStandardOutput $txt
+          $said = Get-Content $txt -Raw
+          Write-Host "exit $($p.ExitCode): $said"
+          if ($p.ExitCode -ne 0 -or $said -notmatch 'Freenet Project Inc') { throw "river.exe --check-install-signer refused the signed exe: $said" }
+      # The bare download: the same signed river.exe that is in the zip, which installs itself
+      # when run (apps/desktop/src/winstall.rs). The zip stays the self-update artifact.
+      - name: Add the bare river.exe download
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem release\River-*-windows-x86_64.zip | Select-Object -First 1
+          $out = Join-Path $env:RUNNER_TEMP 'zipcompare'
+          Expand-Archive -Path $zip.FullName -DestinationPath $out -Force
+          $bare = "release\River-$env:VERSION-windows-x86_64.exe"
+          Copy-Item signing\river.exe $bare
+          $a = (Get-FileHash -Algorithm SHA256 $bare).Hash
+          $b = (Get-FileHash -Algorithm SHA256 (Join-Path $out 'River\river.exe')).Hash
+          if ($a -ne $b) { throw "the bare river.exe ($a) is not the exe inside the zip ($b)" }
+          $sig = Get-AuthenticodeSignature $bare
+          if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid: $bare" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-windows
-          path: release/River-*-windows-x86_64.zip
+          path: |
+            release/River-*-windows-x86_64.zip
+            release/River-*-windows-x86_64.exe
           if-no-files-found: error
 
   github-release:
@@ -608,10 +682,21 @@ jobs:
           cd dist
           for f in "River-$VERSION-linux-x86_64.tar.gz" \
                    "River-$VERSION-macos-universal.zip" \
-                   "River-$VERSION-windows-x86_64.zip"; do
+                   "River-$VERSION-windows-x86_64.zip" \
+                   "River-$VERSION-windows-x86_64.exe"; do
             test -s "$f" || { echo "::error::missing release asset $f"; exit 1; }
           done
-          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne 3 ]; then
+          # The DMG is optional: it is built by a step allowed to fail (sign-macos).
+          expected=4
+          if [ -s "River-$VERSION.dmg" ]; then
+            expected=5
+            echo "HAVE_DMG=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::River-$VERSION.dmg is missing; releasing without it."
+            echo "River-$VERSION.dmg is missing from this release (the DMG step in sign-macos failed). Re-run it or release without it." >> "$GITHUB_STEP_SUMMARY"
+            echo "HAVE_DMG=false" >> "$GITHUB_ENV"
+          fi
+          if [ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne "$expected" ]; then
             echo "::error::unexpected files in dist:"; ls -l; exit 1
           fi
           sha256sum River-* > SHA256SUMS.txt
@@ -632,6 +717,10 @@ jobs:
           prev="$(scripts/previous-tag.sh river-desktop-v "$TAG")"
           notes="$RUNNER_TEMP/notes.md"
           cp "$RUNNER_TEMP/notes/header.md" "$notes"
+          # The header tells Mac users to open the DMG; drop that line when there is none.
+          if [ "$HAVE_DMG" != true ]; then
+            sed -i '/^macOS: open /d' "$notes"
+          fi
           if [ -n "$prev" ]; then
             echo "Notes start at $prev"
             gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
@@ -660,6 +749,14 @@ jobs:
               # A re-run: bring the existing draft up to date. (gh finds drafts
               # by tag: its release lookup queries drafts as well.)
               echo "Draft $TAG exists; replacing its assets, notes and flags"
+              # No DMG this run: remove one an earlier run left in the draft, since the
+              # checksums and notes written now no longer cover it.
+              if [ "$HAVE_DMG" != true ]; then
+                for name in $(gh release view "$TAG" --json assets --jq '.assets[].name | select(test("^River-.*\\.dmg$"))'); do
+                  echo "Removing stale $name from the draft"
+                  gh release delete-asset "$TAG" "$name" --yes
+                done
+              fi
               gh release upload "$TAG" dist/* --clobber
               gh release edit "$TAG" --draft=true --title "$title" --notes-file "$notes" \
                 --prerelease="$prerelease" --latest=false ;;

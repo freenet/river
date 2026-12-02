@@ -18,6 +18,35 @@ use super::style::{self as st, Palette};
 use super::view::label;
 use crate::RiverApp;
 
+/// How the window is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsChoice {
+    /// River decides: the CPU where the only graphics adapter is a software one.
+    Automatic,
+    Cpu,
+    Gpu,
+}
+
+impl GraphicsChoice {
+    pub const ALL: [GraphicsChoice; 3] = [Self::Automatic, Self::Cpu, Self::Gpu];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Cpu => "Use the CPU",
+            Self::Gpu => "Use the GPU",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
 /// What the shell offers for running in the background. Every call is a small file or registry
 /// access, made on the UI thread.
 pub trait BackgroundHost: Send + Sync + 'static {
@@ -35,6 +64,35 @@ pub trait BackgroundHost: Send + Sync + 'static {
 
     /// Turn the login item on or off, for this user only.
     fn set_start_at_login(&self, on: bool) -> Result<(), String>;
+
+    /// Whether this is River's first run on this computer: the setup screen then offers to
+    /// start River at login, ticked. False for anyone who has run River before, so their login
+    /// item is never written for them.
+    fn first_run(&self) -> bool {
+        false
+    }
+
+    /// The first run's setup is over: [`first_run`](BackgroundHost::first_run) is false from
+    /// now on, in this run and the next.
+    fn first_run_done(&self) {}
+
+    /// The person's choice of how to draw, or `None` where the shell has no such choice (it
+    /// draws one way only). Shown in Appearance.
+    fn graphics_choice(&self) -> Option<GraphicsChoice> {
+        None
+    }
+
+    /// Keep a new [`graphics_choice`](BackgroundHost::graphics_choice). It applies at the next
+    /// start: the renderer is chosen before the window opens.
+    fn set_graphics_choice(&self, _choice: GraphicsChoice) -> Result<(), String> {
+        Err("This app has no such setting.".into())
+    }
+
+    /// What River is doing now and why, for the line under the choice
+    /// ("Drawing on the CPU: only a software graphics adapter was found").
+    fn graphics_status(&self) -> String {
+        String::new()
+    }
 }
 
 /// The section and what it shows.
@@ -46,8 +104,17 @@ pub struct BackgroundUi {
     pub tray: bool,
     pub close_to_tray: bool,
     pub start_at_login: bool,
+    /// `Some` when the shell offers the choice of how to draw; what it last said.
+    pub graphics: Option<GraphicsChoice>,
+    /// What River is doing now and why.
+    pub graphics_status: String,
+    /// Why the last change of the graphics choice did not happen.
+    pub cpu_error: Option<String>,
     /// Why the last change did not happen.
     pub error: Option<String>,
+    /// During the first run's setup, whether "Start River when I log in" is ticked on the setup
+    /// screen: `Some(true)` at first, `None` once setup is over or when it is not a first run.
+    pub first_run_login: Option<bool>,
 }
 
 impl BackgroundUi {
@@ -58,8 +125,13 @@ impl BackgroundUi {
             tray: false,
             close_to_tray: false,
             start_at_login: false,
+            graphics: None,
+            graphics_status: String::new(),
+            cpu_error: None,
             error: None,
+            first_run_login: None,
         };
+        ui.first_run_login = ui.host.first_run().then_some(true);
         ui.refresh();
         ui
     }
@@ -75,6 +147,8 @@ impl BackgroundUi {
         self.tray = self.host.tray_available();
         self.close_to_tray = self.host.close_to_tray();
         self.start_at_login = self.host.start_at_login();
+        self.graphics = self.host.graphics_choice();
+        self.graphics_status = self.host.graphics_status();
     }
 }
 
@@ -102,14 +176,127 @@ impl super::Chat {
         }
     }
 
+    /// Choose how to draw. Takes effect at the next start.
+    pub fn set_graphics(&mut self, choice: GraphicsChoice) {
+        if let Some(b) = &mut self.background
+            && b.graphics.is_some()
+        {
+            b.cpu_error = b.host.set_graphics_choice(choice).err();
+            b.refresh();
+        }
+    }
+
+    /// The graphics choice, as last read; `None` where the shell has none.
+    pub fn graphics(&self) -> Option<GraphicsChoice> {
+        self.background.as_ref().and_then(|b| b.graphics)
+    }
+
+    /// Why the last change of the graphics choice failed, if it did.
+    pub fn graphics_error(&self) -> Option<&str> {
+        self.background
+            .as_ref()
+            .and_then(|b| b.cpu_error.as_deref())
+    }
+
+    /// Flip the setup screen's "Start River when I log in" box. Writes nothing yet.
+    pub fn toggle_first_run_login(&mut self) {
+        if let Some(b) = &mut self.background
+            && let Some(on) = &mut b.first_run_login
+        {
+            *on = !*on;
+        }
+    }
+
+    /// The first-run card's OK: write the login item if its box is still ticked, and never show
+    /// the card again. Does nothing when there is no card.
+    pub fn confirm_first_run(&mut self) {
+        if let Some(b) = &mut self.background
+            && let Some(on) = b.first_run_login
+        {
+            if on && let Err(e) = b.host.set_start_at_login(true) {
+                // Not answered: the card stays, says why, and OK tries again.
+                b.error = Some(e);
+                b.refresh();
+                return;
+            }
+            b.error = None;
+            b.first_run_login = None;
+            b.host.first_run_done();
+            b.refresh();
+        }
+    }
+
+    /// Why the last change of the login item failed, if it did.
+    pub fn start_at_login_error(&self) -> Option<&str> {
+        self.background.as_ref().and_then(|b| b.error.as_deref())
+    }
+
+    /// Whether River starts at login, as last read; `None` without a shell that offers it.
+    pub fn start_at_login(&self) -> Option<bool> {
+        self.background.as_ref().map(|b| b.start_at_login)
+    }
+
     /// Flip "Start River when I log in".
     pub fn toggle_start_at_login(&mut self) {
         if let Some(b) = &mut self.background {
             let want = !b.start_at_login;
             b.error = b.host.set_start_at_login(want).err();
             b.refresh();
+            // Choosing it here, in Settings or in the tray, is the answer the card asks for,
+            // unless it failed: then the card stays.
+            if b.error.is_none() && b.first_run_login.take().is_some() {
+                b.host.first_run_done();
+            }
         }
     }
+}
+
+/// The one-time card in the room list on a first run: "Start River when I log in", ticked,
+/// applied only when OK is pressed. `None` when there is nothing to ask.
+pub(super) fn first_run_card(chat: &super::Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let on = chat.background.as_ref()?.first_run_login?;
+    Some(
+        col()
+            .key("first-run-card")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(8.0)
+            .fill(p.surface)
+            .border(1.0, p.line)
+            .child(
+                rune_kit::Checkbox::new(on)
+                    .label("Start River when I log in")
+                    .on_toggle(|s: &mut RiverApp| s.chat.toggle_first_run_login())
+                    .build(k)
+                    .key("first-run-login"),
+            )
+            .child(
+                label(
+                    "River starts in the tray. You can change this in Settings.",
+                    st::SMALL,
+                    p.text_muted,
+                )
+                .wrap()
+                .w_full()
+                .key("first-run-note"),
+            )
+            .children(chat.start_at_login_error().map(|e| {
+                label(format!("Couldn't change it: {e}"), st::SMALL, p.danger)
+                    .wrap()
+                    .w_full()
+                    .key("first-run-error")
+            }))
+            .child(
+                rune::row().child(
+                    rune_kit::Button::new("OK")
+                        .variant(rune_kit::ButtonVariant::Contrast)
+                        .on_press(|s: &mut RiverApp| s.confirm_first_run())
+                        .build(k)
+                        .key("first-run-ok"),
+                ),
+            ),
+    )
 }
 
 /// The section's body. Empty without a shell that offers it (the list does not show it then).
@@ -203,6 +390,60 @@ pub(super) fn background_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El
                 |_: &mut RiverApp, tx: &mut rune::Tx| tx.quit(),
             ))),
     )
+}
+
+/// The graphics rows of Appearance, when the shell offers the choice.
+pub(super) fn graphics_row(chat: &super::Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let now = chat.graphics()?;
+    let status = chat
+        .background
+        .as_ref()
+        .map(|b| b.graphics_status.clone())
+        .unwrap_or_default();
+    let mut options = rune::row()
+        .key("settings-graphics-options")
+        .gap(6.0)
+        .flex_wrap();
+    for choice in GraphicsChoice::ALL {
+        options = options.child(
+            rune_kit::Button::new(choice.title())
+                .variant(if choice == now {
+                    rune_kit::ButtonVariant::Contrast
+                } else {
+                    rune_kit::ButtonVariant::Outline
+                })
+                .on_press(move |s: &mut RiverApp| s.chat.set_graphics(choice))
+                .build(k)
+                .checked(choice == now)
+                .key(format!("settings-graphics-{}", choice.key())),
+        );
+    }
+    let mut group = col()
+        .key("settings-graphics-group")
+        .w_full()
+        .gap(8.0)
+        .child(label("Graphics", st::BODY, p.text))
+        .child(note(
+            "How River draws its window. Use the CPU if the window shows garbage or goes blank \
+             on an old graphics card; it is slower than the GPU. A change applies the next time \
+             River starts. Automatic uses the CPU only when the computer's only graphics \
+             adapter is a software one.",
+            "settings-graphics-note",
+            p,
+        ))
+        .child(options);
+    if !status.is_empty() {
+        group = group.child(note(&status, "settings-graphics-status", p));
+    }
+    if let Some(e) = chat.graphics_error() {
+        group = group.child(
+            label(e.to_owned(), st::SMALL, p.danger)
+                .wrap()
+                .w_full()
+                .key("settings-graphics-error"),
+        );
+    }
+    Some(group)
 }
 
 fn note(text: &str, key: &'static str, p: &Palette) -> El {

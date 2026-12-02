@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use river_app::RiverApp;
-use river_app::chat::BackgroundHost;
+use river_app::chat::{BackgroundHost, GraphicsChoice};
 use rune::Tx;
 
 use crate::autostart::LoginItem;
 
 const FILE: &str = "background";
+/// Exists from the first start on a computer (one with no config directory yet) until its setup
+/// ends, so a first run interrupted before that is offered the login choice again.
+const FIRST_RUN_FILE: &str = "first-run";
 const KEY: &str = "close-to-tray";
 /// Set once River has told the person that closing the window leaves it running.
 const TOLD_KEY: &str = "close-to-tray-told";
@@ -81,6 +84,9 @@ pub fn should_tell(action: Close, told: bool) -> bool {
 /// `App::on_close`: the window is closing. River keeps running (the app is built to) unless
 /// there is no tray to bring it back from, or the person asked for closing to quit.
 pub fn on_close(s: &mut RiverApp, tx: &mut Tx) {
+    // Where the window is now, for the next start (hiding it to the tray keeps River running,
+    // but a restart or a crash should still find it here).
+    crate::window_place::save_now();
     match close_action(tray_up(), CLOSE_TO_TRAY.load(Ordering::Acquire)) {
         // A hidden window gets no focus-lost event, and a River that still thinks it has focus
         // would show no notification for a message that arrives.
@@ -179,6 +185,25 @@ fn save(dir: &Path, on: bool, told: bool) -> Result<(), String> {
         })
 }
 
+/// Decide whether this start is River's first on this computer, before anything else writes to
+/// the config directory: a missing or empty directory is, and gets the marker that says so
+/// until the person answers the first-run card (OK, or the login switch). A directory with anything in it (the lock file every earlier start left,
+/// the settings) is not, whatever else it lacks, so nobody who has run River gets a login item
+/// written for them.
+fn note_first_run(dir: &Path) {
+    let new = match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if new
+        && let Err(e) = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(dir.join(FIRST_RUN_FILE), "setup has not finished\n"))
+    {
+        // Not a first run then, as far as anyone can tell: nothing is written for the person.
+        river_app::diag!("river: couldn't note the first run: {e}");
+    }
+}
+
 /// The desktop's answer to the settings dialog.
 pub struct DesktopBackground {
     dir: Option<PathBuf>,
@@ -189,6 +214,7 @@ impl DesktopBackground {
     /// Read the saved choice into the running app's.
     pub fn new(dir: Option<PathBuf>) -> Self {
         if let Some(d) = &dir {
+            note_first_run(d);
             CLOSE_TO_TRAY.store(load(d), Ordering::Release);
             TOLD.store(load_told(d), Ordering::Release);
             let _ = CONFIG_DIR.set(d.clone());
@@ -239,6 +265,43 @@ impl BackgroundHost for DesktopBackground {
             None => Err("This computer has no place for River's login item.".into()),
         }
     }
+
+    fn graphics_choice(&self) -> Option<GraphicsChoice> {
+        // Only Windows has a CPU window to fall back to (see `cpu_render`).
+        crate::cpu_render::available().then(|| {
+            self.dir.as_deref().map_or(GraphicsChoice::Automatic, |d| {
+                crate::cpu_render::Prefs::load(d).choice
+            })
+        })
+    }
+
+    fn set_graphics_choice(&self, choice: GraphicsChoice) -> Result<(), String> {
+        match &self.dir {
+            Some(d) => crate::cpu_render::save_choice(d, choice),
+            None => Err("River has no place to keep settings.".into()),
+        }
+    }
+
+    fn graphics_status(&self) -> String {
+        crate::cpu_render::status_line(self.dir.as_deref())
+    }
+
+    fn first_run(&self) -> bool {
+        self.login.is_some()
+            && self
+                .dir
+                .as_ref()
+                .is_some_and(|d| d.join(FIRST_RUN_FILE).exists())
+    }
+
+    fn first_run_done(&self) {
+        if let Some(d) = &self.dir
+            && let Err(e) = std::fs::remove_file(d.join(FIRST_RUN_FILE))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            river_app::diag!("river: couldn't clear the first-run note: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +320,45 @@ mod tests {
         assert!(hide < quit);
         assert!(body[hide..quit].contains("s.focus_changed(false)"));
         assert!(body[quit..].starts_with("Close::Quit => tx.quit()"));
+    }
+
+    #[test]
+    fn only_a_missing_or_empty_config_directory_is_a_first_run() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("new");
+        note_first_run(&missing);
+        assert!(missing.join(FIRST_RUN_FILE).exists(), "a missing directory");
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        note_first_run(&empty);
+        assert!(empty.join(FIRST_RUN_FILE).exists(), "an empty directory");
+        // An earlier run left its lock file: not a first run, whatever else is missing.
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("river.lock"), "").unwrap();
+        note_first_run(&old);
+        assert!(!old.join(FIRST_RUN_FILE).exists());
+    }
+
+    #[test]
+    fn a_first_run_that_did_not_finish_is_offered_again_and_a_finished_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("river");
+        let host = DesktopBackground {
+            dir: Some(d.clone()),
+            login: LoginItem::for_this_user(),
+        };
+        note_first_run(&d);
+        assert_eq!(host.first_run(), host.login.is_some());
+        // Started again before setup ended: the marker is the only thing in the directory.
+        note_first_run(&d);
+        assert_eq!(host.first_run(), host.login.is_some());
+        host.first_run_done();
+        assert!(!host.first_run());
+        // The directory now has a file in it from the next start on, but the marker is gone.
+        std::fs::write(d.join("river.lock"), "").unwrap();
+        note_first_run(&d);
+        assert!(!host.first_run());
     }
 
     #[test]
@@ -390,5 +492,28 @@ mod tests {
         assert!(body.contains("still running"));
         assert!(body.contains(QUIT_CHORD));
         assert!(body.contains("Settings > Background and startup"));
+    }
+
+    #[test]
+    fn the_graphics_choice_is_kept_in_the_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DesktopBackground {
+            dir: Some(dir.path().to_owned()),
+            login: None,
+        };
+        let nowhere = DesktopBackground {
+            dir: None,
+            login: None,
+        };
+        if !crate::cpu_render::available() {
+            assert_eq!(host.graphics_choice(), None, "no CPU window, no choice");
+            return;
+        }
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Automatic));
+        host.set_graphics_choice(GraphicsChoice::Cpu).unwrap();
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Cpu));
+        host.set_graphics_choice(GraphicsChoice::Gpu).unwrap();
+        assert_eq!(host.graphics_choice(), Some(GraphicsChoice::Gpu));
+        assert!(nowhere.set_graphics_choice(GraphicsChoice::Cpu).is_err());
     }
 }

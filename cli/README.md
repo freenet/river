@@ -270,7 +270,15 @@ faithful nickname.
 `member list --format json` carries `member_id`, `nickname`, `verifying_key`
 (the member's full base58 ed25519 key, or `null` when unknown), and the deputy
 fields `deputies` (who this member deputized) and `deputized_by` (who deputized
-them). `debug room-state` gains `deputy_grant_count` and `deputy_grants`.
+them). It also carries `invited_by` (the inviter's member ID, from the member's
+signed record) and `invited_by_verifying_key` (the inviter's full base58 key).
+Both are `null` for the owner and for provisional (proof-of-work) rows, which
+have no inviter until sponsored; the key is also `null` when the inviter has no
+key in state. Walk invite chains and decide whom to trust with the KEY, not the
+8-character ID, which can be ground to collide. A member row exists only for a member with a `member_info` record, so an inviter
+(or an owner) without one has a key but no row, and an upward walk cannot
+continue past them. Stop there, and treat a walk that did not reach the member
+you are looking for as NOT reaching them. `debug room-state` gains `deputy_grant_count` and `deputy_grants`.
 
 Caveats:
 
@@ -311,7 +319,17 @@ A public room can let newcomers in by proof of work instead of an invitation.
   `--max-provisional-messages` (the slots open members share; each holds
   at most its newest 2, so the room holds at most half that many of them),
   `--max-provisional-bans` and
-  `--admission-listed`. `--public-admission false` turns it off and clears
+  `--admission-listed`. Every time admission is opened (a new room, or a
+  re-open: closing clears the policy, and `listed` goes back to false) it starts
+  at 20 bits, 8 open members, 10% of the message window for their messages and
+  16 bans. A window under 20 messages gets 1 slot, and since the contract caps
+  the slots at half the window, a window of 1 message leaves no usable slot.
+  Opening needs an acknowledgement: anyone can post after a few seconds
+  of computing, and if nobody watches the room someone can fill the newcomer
+  slots with spam and keep real newcomers out until you turn this off. A
+  terminal asks y/N; a script must pass `--unattended-ok`. Explicit flags
+  win over every default, so pass them again on a re-open to keep earlier
+  settings. `--public-admission false` turns it off and clears
   the room's open members and bans.
 
 ## Short room handles
@@ -362,7 +380,7 @@ Run `riverctl <group> --help` or `riverctl <group> <cmd> --help` for full flags.
 
 | `type` | Meaning | Fields |
 |--------|---------|--------|
-| `message` | A new message | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `content`, `timestamp`, `edited`, `reply_to`, `reactions` |
+| `message` | A new message | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `content`, `mentions`, `timestamp`, `edited`, `reply_to`, `reactions` |
 | `edit` | A previously-streamed message's content changed | same as `message` (with the new `content` and `edited: true`) |
 | `delete` | A previously-streamed message was deleted | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp` (no `content`) |
 | `reaction` | A surfaced message's reactions changed | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp`, `reactions` (emoji → count), `reactors` (emoji → member IDs) |
@@ -382,6 +400,31 @@ treating one as an identity. Do not substitute the event's
 `author_verifying_key`: on a reaction event it names an uninvolved party.
 
 `edit`/`delete` events are emitted only for messages the stream actually surfaced. Bridges should key off `type` and tolerate unknown future types **and unknown fields**. New fields are added to these events (this table has grown twice), so a strict schema that rejects them will break on an ordinary riverctl upgrade.
+
+#### `mentions`
+
+`message list --format json` and `message stream` carry `mentions` on every
+message: one entry per `@[name](rv:id)` token in the message, in order. Each
+token is rendered into `content` as `@<name>`, and the entry says where:
+
+| Field | Meaning |
+|---|---|
+| `start`, `end` | Byte offsets into `content` covering the `@` and the name |
+| `member_id` | The member's id label, in the same format as `author` and `member list`'s `member_id` |
+| `verifying_key` | The member's full base58 key, or `null` if the member is not known |
+| `name_source` | `"nickname"`: the name is the member's current public nickname. `"snapshot"`: the name is the text the message's **author** wrote into the token (the member is unknown, or the room is private and nicknames are not decrypted). |
+
+A `"nickname"` span's text belongs to the mentioned member, who may be another
+account of the message's author: compare `verifying_key` with the author's
+(`author_verifying_key`) before deciding whose words it is. `verifying_key` can
+be `null` on a nickname span (a nickname record for a member who has since left);
+treat `null` as "not the author". In a private room riverctl does not decrypt
+nicknames, so every span is `"snapshot"`.
+
+Snapshot text was written by the message author, is not length-limited and is
+not sanitised, so treat it as author text. The array is empty when the message
+has no mentions. `reply_to.preview` carries no spans: mentions inside a reply
+preview are rendered to plain text without any.
 
 #### `reply_to`
 

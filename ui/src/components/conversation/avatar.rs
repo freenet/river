@@ -108,8 +108,10 @@ fn is_pictographic(c: char) -> bool {
 }
 
 /// The verifying-key bytes of `member`, the input the hue is keyed on: the
-/// room owner's key, or the member record's. `None` for an author the room no
-/// longer lists (a removed or banned member), whose avatar stays neutral.
+/// room owner's key, the member record's, or a newcomer's own key (so a newcomer
+/// has the same colour in the members panel and in the conversation). `None` for
+/// an author the room no longer lists (a removed or banned member), whose
+/// avatar stays neutral.
 pub(crate) fn member_vk_bytes(
     state: &ChatRoomStateV1,
     owner_vk: &ed25519_dalek::VerifyingKey,
@@ -123,6 +125,13 @@ pub(crate) fn member_vk_bytes(
         .members
         .iter()
         .map(|m| &m.member.member_vk)
+        .chain(
+            state
+                .provisional
+                .entries
+                .iter()
+                .map(|e| &e.provisional.member_vk),
+        )
         .find(|vk| MemberId::from(*vk) == member)
         .map(|vk| vk.to_bytes())
 }
@@ -143,6 +152,40 @@ pub(crate) fn avatar_style(hue: Option<u16>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The colour is keyed on the author's key: the owner's, a member record's, or
+    /// a newcomer's own (so the members panel and the conversation agree), and
+    /// nobody else's.
+    #[test]
+    fn a_newcomers_key_is_found_so_their_colour_matches_everywhere() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+        let owner = SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let newcomer = SigningKey::from_bytes(&[2; 32]);
+        let stranger = SigningKey::from_bytes(&[3; 32]).verifying_key();
+        let mut state = ChatRoomStateV1::default();
+        state.provisional.entries.push(AuthorizedProvisionalMember {
+            provisional: ProvisionalMember {
+                member_vk: newcomer.verifying_key(),
+                evidence: AdmissionEvidence::Pow { nonce: 0 },
+            },
+            signature: newcomer.sign(b"test"),
+        });
+        assert_eq!(
+            member_vk_bytes(&state, &owner, MemberId::from(&newcomer.verifying_key())),
+            Some(newcomer.verifying_key().to_bytes())
+        );
+        assert_eq!(
+            member_vk_bytes(&state, &owner, MemberId::from(&owner)),
+            Some(owner.to_bytes())
+        );
+        assert_eq!(
+            member_vk_bytes(&state, &owner, MemberId::from(&stranger)),
+            None
+        );
+    }
 
     #[test]
     fn two_words_give_two_initials() {

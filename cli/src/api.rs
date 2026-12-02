@@ -1323,6 +1323,129 @@ fn resolve_mention_nickname(
         .map(|bytes| String::from_utf8_lossy(bytes).to_string())
 }
 
+/// One mention as rendered: where it sits in the rendered string and what it
+/// resolved to.
+pub(crate) struct RenderedMention {
+    /// Byte offsets into the rendered string, covering the `@` and the name.
+    pub start: usize,
+    pub end: usize,
+    /// The member's id label, in the same format as a message's `author` and
+    /// `member list`'s `member_id`.
+    pub member_id: String,
+    /// The mention token's member reference.
+    pub member_ref: river_core::mention::MemberRef,
+    /// The member the token names, when found among the nickname records (a
+    /// short label that matches no record stays `None`; a legacy full id is
+    /// always `Some`). [`mentions_json`] also looks among the room's members and
+    /// its owner for the verifying key.
+    pub resolved: Option<MemberId>,
+    /// Whether the rendered name is the member's current public nickname
+    /// (`true`) or the snapshot name the message's author wrote into the token.
+    pub from_nickname: bool,
+}
+
+/// Renders `text` like [`render_mentions_raw`] and reports each mention, from
+/// ONE pass, so the string and the spans cannot disagree.
+pub(crate) fn render_mentions_with_spans(
+    room_state: &ChatRoomStateV1,
+    text: &str,
+) -> (String, Vec<RenderedMention>) {
+    use river_core::mention::{MemberRef, MentionSegment};
+    let mut out = String::with_capacity(text.len());
+    let mut mentions = Vec::new();
+    for segment in river_core::mention::parse_segments(text) {
+        match segment {
+            MentionSegment::Text(plain) => out.push_str(&plain),
+            MentionSegment::Mention(mention) => {
+                let nickname = resolve_mention_nickname(room_state, &mention.member_ref);
+                let from_nickname = nickname.is_some();
+                let name = nickname.unwrap_or(mention.display_name);
+                let start = out.len();
+                out.push('@');
+                out.push_str(&name);
+                let resolved = room_state
+                    .member_info
+                    .member_info
+                    .iter()
+                    .find(|info| mention.member_ref.matches(info.member_info.member_id))
+                    .map(|info| info.member_info.member_id)
+                    .or(match &mention.member_ref {
+                        MemberRef::Legacy(id) => Some(*id),
+                        MemberRef::Short(_) => None,
+                    });
+                let member_id = match &mention.member_ref {
+                    MemberRef::Short(label) => label.clone(),
+                    MemberRef::Legacy(id) => id.to_string(),
+                };
+                mentions.push(RenderedMention {
+                    start,
+                    end: out.len(),
+                    member_id,
+                    member_ref: mention.member_ref.clone(),
+                    resolved,
+                    from_nickname,
+                });
+            }
+        }
+    }
+    (out, mentions)
+}
+
+/// The JSON `mentions` entries for [`render_mentions_with_spans`] output.
+///
+/// `name_source` is `"nickname"` when the rendered name is the member's current
+/// public nickname and `"snapshot"` when it is the name written into the
+/// mention token by the message's author (an unresolved member, or a private
+/// room whose nicknames riverctl does not decrypt). Snapshot text is the
+/// message author's own and is not length-limited or sanitised.
+pub(crate) fn mentions_json(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    mentions: &[RenderedMention],
+) -> Vec<serde_json::Value> {
+    mentions
+        .iter()
+        .map(|m| {
+            // A member with no nickname record is still a member (or the owner):
+            // look there too, so short and legacy references of one member give
+            // the same key.
+            let resolved = m.resolved.or_else(|| {
+                let owner = MemberId::from(room_owner_key);
+                let candidates = room_state
+                    .members
+                    .members
+                    .iter()
+                    .map(|member| member.member.id())
+                    .chain(std::iter::once(owner));
+                m.member_ref.resolve(candidates)
+            });
+            json!({
+                "start": m.start,
+                "end": m.end,
+                "member_id": m.member_id,
+                "verifying_key": resolved
+                    .and_then(|id| author_verifying_key_b58(room_state, room_owner_key, id)),
+                "name_source": if m.from_nickname { "nickname" } else { "snapshot" },
+            })
+        })
+        .collect()
+}
+
+/// A message's display text and its mentions' spans in that text, from one
+/// decryption and one render. The text equals
+/// [`message_display_text_with_secrets`].
+pub(crate) fn message_display_with_mentions(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> (String, Vec<serde_json::Value>) {
+    let (content, rendered) =
+        render_mentions_with_spans(room_state, &raw_message_body_text(room_state, msg, secrets));
+    let mentions = mentions_json(room_state, room_owner_key, &rendered);
+    (content, mentions)
+}
+
 /// Replace `@[name](rv:id)` mention tokens with `@<name>`. Prefers each
 /// member's *current* public nickname (so the rendered name follows
 /// renames); falls back to the token's snapshot name when the member is
@@ -1336,7 +1459,7 @@ fn resolve_mention_nickname(
 /// display", this is NOT safe to print directly: for a human/terminal-only
 /// println, use [`render_mentions_for_terminal_escaped`] instead.
 pub(crate) fn render_mentions_raw(room_state: &ChatRoomStateV1, text: &str) -> String {
-    river_core::mention::render_plaintext(text, |r| resolve_mention_nickname(room_state, r))
+    render_mentions_with_spans(room_state, text).0
 }
 
 /// Like [`render_mentions_raw`], but escapes the substituted name —
@@ -1996,7 +2119,8 @@ pub(crate) fn message_event_json(
     // is unavailable renders as "<encrypted>"). Computed here, not shared with
     // the human path: that path uses its own `content_for_terminal`, so hoisting
     // this would decrypt and mention-render the body a second time for nothing.
-    let content = message_display_text_with_secrets(room_state, msg, secrets);
+    let (content, mentions) =
+        message_display_with_mentions(room_state, room_owner_key, msg, secrets);
 
     let reactions_map: std::collections::HashMap<String, usize> = room_state
         .recent_messages
@@ -2023,6 +2147,7 @@ pub(crate) fn message_event_json(
         ),
         "nickname": nickname,
         "content": content,
+        "mentions": mentions,
         "timestamp": datetime.to_rfc3339(),
         "edited": room_state.recent_messages.is_edited(&msg_id),
         "reply_to": reply_to,
@@ -3424,7 +3549,8 @@ impl ApiClient {
         // locally (Codex review on PR #358).
         let room_state = match self.heal_member_info(room_owner_key, room_state).await {
             Ok(healed) => healed,
-            Err((unhealed, e)) => {
+            Err(err) => {
+                let (unhealed, e) = *err;
                 warn!("member_info self-heal (issue #304) did not complete: {e}");
                 unhealed
             }
@@ -3473,7 +3599,7 @@ impl ApiClient {
     /// one. On the success path the returned state already carries the healed
     /// `member_info` entry.
     ///
-    /// On error returns `Err((state, error))` — handing the original state back
+    /// On error returns `Err(Box::new((state, error)))` — handing the original state back
     /// so the caller can still use it (the heal is best-effort). A network-send
     /// failure is NOT an error here: the local state was already repaired and
     /// stored, so it is logged and the healed state is returned as `Ok`.
@@ -3481,12 +3607,12 @@ impl ApiClient {
         &self,
         room_owner_key: &VerifyingKey,
         state: ChatRoomStateV1,
-    ) -> std::result::Result<ChatRoomStateV1, (ChatRoomStateV1, anyhow::Error)> {
+    ) -> std::result::Result<ChatRoomStateV1, Box<(ChatRoomStateV1, anyhow::Error)>> {
         // Load this room's stored identity + nickname + invitation secrets.
         // If the room isn't stored locally we have nothing to heal with.
         let storage = match self.storage.load_rooms() {
             Ok(s) => s,
-            Err(e) => return Err((state, e)),
+            Err(e) => return Err(Box::new((state, e))),
         };
         let key_str = bs58::encode(room_owner_key.as_bytes()).into_string();
         let Some(info) = storage.rooms.get(&key_str) else {
@@ -3555,7 +3681,7 @@ impl ApiClient {
             .storage
             .update_room_state(room_owner_key, healed_state.clone())
         {
-            return Err((state, e));
+            return Err(Box::new((state, e)));
         }
 
         // The network publish is best-effort: the local state is already
@@ -11772,7 +11898,7 @@ mod monitor_tests {
             let mut expected: Vec<&str> = common.to_vec();
             match label {
                 "message" | "edit" => {
-                    expected.extend(["content", "edited", "reply_to", "reactions"])
+                    expected.extend(["content", "mentions", "edited", "reply_to", "reactions"])
                 }
                 "reaction" => expected.extend(["reactions", "reactors"]),
                 "delete" => {}
@@ -12405,6 +12531,237 @@ mod mention_cli_tests {
         let msg = msg_with_text(format!("hi {}", encode_mention(member_id(&alice), "Alice")));
         // The full display path wraps render_mentions_raw.
         assert_eq!(message_display_text(&state, &msg), "hi @Alice");
+    }
+
+    // --- mentions (JSON `mentions`) ---
+
+    fn owner_vk() -> VerifyingKey {
+        SigningKey::from_bytes(&[0u8; 32]).verifying_key()
+    }
+
+    fn spans_of(state: &ChatRoomStateV1, text: &str) -> Vec<serde_json::Value> {
+        let (_, rendered) = render_mentions_with_spans(state, text);
+        mentions_json(state, &owner_vk(), &rendered)
+    }
+
+    /// Every span must cover exactly `@` plus the name the render produced, at
+    /// the offsets the rendered string really has, and the string must equal
+    /// what the plain renderer returns.
+    fn assert_spans_cover_rendered_names(
+        state: &ChatRoomStateV1,
+        text: &str,
+        expected_names: &[&str],
+    ) {
+        let (rendered, _) = render_mentions_with_spans(state, text);
+        assert_eq!(rendered, render_mentions_raw(state, text));
+        let spans = spans_of(state, text);
+        assert_eq!(spans.len(), expected_names.len(), "{spans:?}");
+        for (span, name) in spans.iter().zip(expected_names) {
+            let start = span["start"].as_u64().unwrap() as usize;
+            let end = span["end"].as_u64().unwrap() as usize;
+            assert_eq!(&rendered[start..end], format!("@{name}"), "{span}");
+        }
+    }
+
+    #[test]
+    fn mention_spans_cover_the_rendered_names_with_multibyte_text() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let bob = SigningKey::from_bytes(&[2u8; 32]);
+        let state = state_with_members(&[
+            (
+                alice.clone(),
+                SealedBytes::public("Zo\u{eb} \u{1f600}".as_bytes().to_vec()),
+            ),
+            (bob.clone(), SealedBytes::public(b"Bob".to_vec())),
+        ]);
+        let text = format!(
+            "\u{e9}t\u{e9} {} and {} then {}",
+            encode_mention(member_id(&alice), "old"),
+            encode_mention(member_id(&bob), "old"),
+            encode_mention(member_id(&alice), "old"),
+        );
+        assert_spans_cover_rendered_names(
+            &state,
+            &text,
+            &["Zo\u{eb} \u{1f600}", "Bob", "Zo\u{eb} \u{1f600}"],
+        );
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["member_id"], member_id(&alice).to_string());
+        assert_eq!(spans[0]["name_source"], "nickname");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(alice.verifying_key().as_bytes()).into_string()
+        );
+    }
+
+    #[test]
+    fn unresolved_members_report_the_snapshot_name_source() {
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[]);
+        let text = format!("hey {} bye", encode_mention(member_id(&ghost), "Ghost"));
+        assert_spans_cover_rendered_names(&state, &text, &["Ghost"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["member_id"], member_id(&ghost).to_string());
+        assert!(spans[0]["verifying_key"].is_null());
+        assert_eq!(spans[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_private_room_nickname_is_not_decrypted_so_the_snapshot_is_reported() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state = state_with_members(&[(
+            alice.clone(),
+            SealedBytes::private(vec![0xDE, 0xAD], [0u8; 12], 0, 5),
+        )]);
+        let text = format!("hi {}", encode_mention(member_id(&alice), "Snap"));
+        assert_spans_cover_rendered_names(&state, &text, &["Snap"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(alice.verifying_key().as_bytes()).into_string(),
+            "the member is known even though the nickname is not readable"
+        );
+    }
+
+    #[test]
+    fn short_and_legacy_references_resolve_the_same_way() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[(alice.clone(), SealedBytes::public(b"Alice".to_vec()))]);
+        let legacy = |sk: &SigningKey, name: &str| {
+            format!(
+                "@[{name}](rv:{})",
+                river_core::mention::member_id_to_hex(member_id(sk))
+            )
+        };
+        let short = spans_of(&state, &encode_mention(member_id(&alice), "old"));
+        let long = spans_of(&state, &legacy(&alice, "old"));
+        assert_eq!(short[0]["verifying_key"], long[0]["verifying_key"]);
+        assert_eq!(short[0]["name_source"], long[0]["name_source"]);
+        assert_eq!(long[0]["name_source"], "nickname");
+        // A member who is not in the room: the legacy id still names a member,
+        // the short label does not, and both render the snapshot.
+        let long = spans_of(&state, &legacy(&ghost, "Ghost"));
+        assert_eq!(long[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_member_without_a_nickname_record_gets_the_same_key_for_both_reference_forms() {
+        let carol = SigningKey::from_bytes(&[5u8; 32]);
+        // A member of the room with no `member_info` record.
+        let mut state =
+            state_with_members(&[(carol.clone(), SealedBytes::public(b"Carol".to_vec()))]);
+        state.member_info.member_info.clear();
+        let legacy = format!(
+            "@[Carol](rv:{})",
+            river_core::mention::member_id_to_hex(member_id(&carol))
+        );
+        let short = spans_of(&state, &encode_mention(member_id(&carol), "Carol"));
+        let long = spans_of(&state, &legacy);
+        let expected = bs58::encode(carol.verifying_key().as_bytes()).into_string();
+        assert_eq!(short[0]["verifying_key"], expected);
+        assert_eq!(long[0]["verifying_key"], expected);
+        assert_eq!(short[0]["name_source"], "snapshot");
+        assert_eq!(long[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_mention_of_the_room_owner() {
+        let owner_sk = SigningKey::from_bytes(&[0u8; 32]);
+        // With a public nickname record the owner's name is a nickname and the key
+        // is the owner's, though the owner is never among `members`.
+        let mut state =
+            state_with_members(&[(owner_sk.clone(), SealedBytes::public(b"Owner".to_vec()))]);
+        state.members.members.clear();
+        let text = encode_mention(member_id(&owner_sk), "old");
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "nickname");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(owner_vk().as_bytes()).into_string()
+        );
+        // Without one, it is the snapshot, still with the owner's key.
+        state.member_info.member_info.clear();
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(owner_vk().as_bytes()).into_string()
+        );
+    }
+
+    #[test]
+    fn a_hostile_snapshot_is_reported_as_the_snapshot() {
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[]);
+        let hostile = format!("https://evil.example/{}\n![x](y)", "a".repeat(500));
+        let text = format!("hi {}!", encode_mention(member_id(&ghost), &hostile));
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        let (rendered, _) = render_mentions_with_spans(&state, &text);
+        let end = spans[0]["end"].as_u64().unwrap() as usize;
+        assert_eq!(&rendered[end..], "!");
+    }
+
+    #[test]
+    fn adjacent_tokens_malformed_tokens_and_typed_at_signs() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let bob = SigningKey::from_bytes(&[2u8; 32]);
+        let state = state_with_members(&[
+            (alice.clone(), SealedBytes::public(b"Alice".to_vec())),
+            (bob.clone(), SealedBytes::public(b"Bob".to_vec())),
+        ]);
+        // Adjacent tokens.
+        let text = format!(
+            "{}{}",
+            encode_mention(member_id(&alice), "a"),
+            encode_mention(member_id(&bob), "b")
+        );
+        assert_spans_cover_rendered_names(&state, &text, &["Alice", "Bob"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["end"], spans[1]["start"]);
+        // A malformed token stays plain text and reports nothing.
+        assert!(spans_of(&state, "see @[Alice](rv:nothing and @[Bob").is_empty());
+        // A typed `@Alice` beside a real token: only the token is a mention.
+        let text = format!("@Alice and {}", encode_mention(member_id(&bob), "b"));
+        assert_spans_cover_rendered_names(&state, &text, &["Bob"]);
+        assert_eq!(spans_of(&state, &text)[0]["start"], 11);
+    }
+
+    #[test]
+    fn mention_spans_follow_a_renamed_member_not_the_snapshot() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state =
+            state_with_members(&[(alice.clone(), SealedBytes::public(b"NewName".to_vec()))]);
+        let text = format!("{} hi", encode_mention(member_id(&alice), "OldName"));
+        assert_spans_cover_rendered_names(&state, &text, &["NewName"]);
+    }
+
+    #[test]
+    fn message_json_carries_mentions_and_an_empty_array_without_any() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state = state_with_members(&[(alice.clone(), SealedBytes::public(b"Alice".to_vec()))]);
+        let msg = msg_with_text(format!("hi {}", encode_mention(member_id(&alice), "Alice")));
+        let event = message_event_json(&state, &msg, &owner_vk(), false, &HashMap::new());
+        assert_eq!(event["content"], "hi @Alice");
+        // The current nickname equals the snapshot here; it is still a nickname.
+        assert_eq!(event["mentions"][0]["name_source"], "nickname");
+        assert_eq!(event["mentions"][0]["start"], 3);
+        assert_eq!(event["mentions"][0]["end"], 9);
+        let plain = message_event_json(
+            &state,
+            &msg_with_text("hello".into()),
+            &owner_vk(),
+            false,
+            &HashMap::new(),
+        );
+        assert_eq!(plain["mentions"], json!([]));
+        // The list path builds content and spans through the same function.
+        let (content, mentions) =
+            message_display_with_mentions(&state, &owner_vk(), &msg, &HashMap::new());
+        assert_eq!(content, event["content"]);
+        assert_eq!(serde_json::Value::Array(mentions), event["mentions"]);
     }
 
     // --- render_mentions_for_terminal_escaped (freenet/river#474) ---
