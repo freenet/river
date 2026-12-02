@@ -226,7 +226,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
             }
 
             // Sort by time (newest first) and limit
-            messages.sort_by(|a, b| b.message.time.cmp(&a.message.time));
+            messages.sort_by_key(|m| std::cmp::Reverse(m.message.time));
             messages.truncate(limit);
 
             // Reverse to show oldest first (chronological order)

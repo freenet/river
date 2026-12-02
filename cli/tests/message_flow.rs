@@ -298,18 +298,15 @@ async fn run_riverctl(config_dir: &Path, node_url: &str, args: &[&str]) -> Resul
                     line_ws_only = false;
                 }
                 '}' | ']' => {
-                    if let Some(expected) = stack.pop() {
-                        if ch != expected {
-                            // malformed JSON, abort
-                            return None;
-                        }
-                        if stack.is_empty() {
-                            end_idx = Some(idx);
-                            break;
-                        }
-                    } else {
-                        // unmatched closing brace
+                    // An unmatched closing brace aborts.
+                    let expected = stack.pop()?;
+                    if ch != expected {
+                        // malformed JSON, abort
                         return None;
+                    }
+                    if stack.is_empty() {
+                        end_idx = Some(idx);
+                        break;
                     }
                     line_ws_only = false;
                 }

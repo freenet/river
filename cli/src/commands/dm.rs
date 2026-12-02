@@ -737,15 +737,13 @@ async fn execute_list(
                     .map(|n| crate::deputies::display_nickname(&n))
                     .unwrap_or_else(|| short_member_id(&peer));
                 println!("--- DM thread with {} ({}) ---", nickname, peer);
-                let mut idx = 1usize;
-                for dm in by_peer.get(&peer).unwrap() {
+                for (idx, dm) in (1usize..).zip(by_peer.get(&peer).unwrap()) {
                     let local_time = format_unix_local(dm.timestamp);
                     let direction = if dm.outgoing { "->" } else { "<-" };
                     println!("[{:>3}] {} [{}] {}", idx, direction, local_time, dm.body);
                     if !dm.outgoing {
                         println!("        purge token: {}", hex_token(&dm.token));
                     }
-                    idx += 1;
                 }
                 println!();
             }
