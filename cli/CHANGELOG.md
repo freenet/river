@@ -18,10 +18,12 @@ one.)
 
 ### Added
 - `message list --format json` and `message stream` events carry a `mentions`
-  array: for each mention in `content`, `{start, end, member_id, verifying_key}`,
-  where `start`/`end` are byte offsets into the rendered `content` string (the
-  `@` and the substituted name) and `verifying_key` is `null` when the member
-  does not resolve. Additive; existing fields are unchanged.
+  array: for each mention in `content`, `{start, end, member_id, verifying_key,
+  name_source}`. `start`/`end` are byte offsets into the rendered `content`
+  string (the `@` and the name); `verifying_key` is `null` when the member is
+  not known; `name_source` is `"nickname"` for the member's current public
+  nickname and `"snapshot"` for the name the message's author wrote into the
+  mention. Additive; existing fields are unchanged.
 
 ### Changed
 - Times that a room signs (messages, bans) keep their exact signed value

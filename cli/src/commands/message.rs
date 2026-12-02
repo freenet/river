@@ -373,8 +373,9 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                             // `secrets` — decrypted private-room bodies; only a
                             // body whose secret is unavailable renders as
                             // "<encrypted>")
-                            let content = crate::api::message_display_text_with_secrets(
+                            let (content, mentions) = crate::api::message_display_with_mentions(
                                 &room_state,
+                                &room_owner_key,
                                 msg,
                                 &secrets,
                             );
@@ -428,6 +429,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                                 "author_verifying_key": author_verifying_key(msg.message.author),
                                 "nickname": nickname,
                                 "content": content,
+                                "mentions": mentions,
                                 "timestamp": datetime.to_rfc3339(),
                                 "edited": edited,
                                 "reply_to": reply_to,
@@ -670,6 +672,12 @@ mod tests {
                 && !human_region.contains("render_mentions_raw("),
             "the message list HUMAN branch must not call a raw content/\
              mention helper directly; use `message_display_text_for_terminal`"
+        );
+        assert!(
+            json_and_after.contains("message_display_with_mentions(")
+                && json_and_after.contains("\"mentions\": mentions"),
+            "the message list JSON branch must emit `mentions`, from the same \
+             function `message stream` uses"
         );
         assert!(
             json_and_after.contains("unseal_nickname_display("),
