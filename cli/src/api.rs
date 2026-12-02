@@ -3505,7 +3505,8 @@ impl ApiClient {
         // locally (Codex review on PR #358).
         let room_state = match self.heal_member_info(room_owner_key, room_state).await {
             Ok(healed) => healed,
-            Err((unhealed, e)) => {
+            Err(err) => {
+                let (unhealed, e) = *err;
                 warn!("member_info self-heal (issue #304) did not complete: {e}");
                 unhealed
             }
@@ -3554,7 +3555,7 @@ impl ApiClient {
     /// one. On the success path the returned state already carries the healed
     /// `member_info` entry.
     ///
-    /// On error returns `Err((state, error))` — handing the original state back
+    /// On error returns `Err(Box::new((state, error)))` — handing the original state back
     /// so the caller can still use it (the heal is best-effort). A network-send
     /// failure is NOT an error here: the local state was already repaired and
     /// stored, so it is logged and the healed state is returned as `Ok`.
@@ -3562,12 +3563,12 @@ impl ApiClient {
         &self,
         room_owner_key: &VerifyingKey,
         state: ChatRoomStateV1,
-    ) -> std::result::Result<ChatRoomStateV1, (ChatRoomStateV1, anyhow::Error)> {
+    ) -> std::result::Result<ChatRoomStateV1, Box<(ChatRoomStateV1, anyhow::Error)>> {
         // Load this room's stored identity + nickname + invitation secrets.
         // If the room isn't stored locally we have nothing to heal with.
         let storage = match self.storage.load_rooms() {
             Ok(s) => s,
-            Err(e) => return Err((state, e)),
+            Err(e) => return Err(Box::new((state, e))),
         };
         let key_str = bs58::encode(room_owner_key.as_bytes()).into_string();
         let Some(info) = storage.rooms.get(&key_str) else {
@@ -3636,7 +3637,7 @@ impl ApiClient {
             .storage
             .update_room_state(room_owner_key, healed_state.clone())
         {
-            return Err((state, e));
+            return Err(Box::new((state, e)));
         }
 
         // The network publish is best-effort: the local state is already
