@@ -382,9 +382,16 @@ token is rendered into `content` as `@<name>`, and the entry says where:
 | Field | Meaning |
 |---|---|
 | `start`, `end` | Byte offsets into `content` covering the `@` and the name |
-| `member_id` | The member id as it appears in the token |
+| `member_id` | The member's id label, in the same format as `author` and `member list`'s `member_id` |
 | `verifying_key` | The member's full base58 key, or `null` if the member is not known |
 | `name_source` | `"nickname"`: the name is the member's current public nickname. `"snapshot"`: the name is the text the message's **author** wrote into the token (the member is unknown, or the room is private and nicknames are not decrypted). |
+
+A `"nickname"` span's text belongs to the mentioned member, who may be another
+account of the message's author: compare `verifying_key` with the author's
+(`author_verifying_key`) before deciding whose words it is. `verifying_key` can
+be `null` on a nickname span (a nickname record for a member who has since left);
+treat `null` as "not the author". In a private room riverctl does not decrypt
+nicknames, so every span is `"snapshot"`.
 
 Snapshot text was written by the message author, is not length-limited and is
 not sanitised, so treat it as author text. The array is empty when the message
