@@ -13,7 +13,7 @@ on:
 # repo and nothing else. Without this block they inherit the org default,
 # which is `write` (see /orgs/freenet/actions/permissions/workflow), so every
 # job gets a GITHUB_TOKEN able to push contents, packages and deployments.
-# That blast radius is worth closing now the jobs run on a third-party runner.
+# That blast radius is worth closing whatever runner the jobs use.
 # Same idiom as release-riverctl.yml: set a read-only floor here and elevate
 # per-job where a job genuinely needs more (see `claude-ci-analysis` below,
 # which declares its own block and is unaffected by this floor).
@@ -34,16 +34,12 @@ concurrency:
 
 jobs:
   build:
-    # Ubicloud, NOT a GitHub-hosted larger runner. GitHub bills larger
-    # runners (`freenet-default-runner`, an 8-core/32GB org runner) at
-    # $0.022/min even on PUBLIC repos -- the free-minutes discount that zeroes
-    # every other line on our bill never applies to them. In July 2026 that one
-    # label was the ONLY billed item on the whole org invoice: $221.25 of a
-    # $1,767.51 gross usage figure, all of it from this repo, while
-    # freenet-core's $1,525.77 of gross usage billed $0 because it runs on
-    # Ubicloud. Same 8-core class of machine, off GitHub's meter.
-    # Do not move these jobs back to a larger-runner label.
-    runs-on: ubicloud-standard-8
+    # The free standard runner (public repo). NOT a GitHub "larger" runner:
+    # larger runners (e.g. the org's `freenet-default-runner`) are billed at
+    # $0.022/min even on public repos, which in July 2026 was $221.25 and the
+    # only billed item on the org invoice. Do not move these jobs to a
+    # larger-runner label. They ran on ubicloud-standard-8 until Dec 2026.
+    runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v3
@@ -112,8 +108,8 @@ jobs:
       # left by an earlier step, so after a dioxus bump a file-existence check
       # would skip the install and use the stale CLI. A cache-key miss must
       # always (re)install. This held on `freenet-default-runner` and still
-      # holds on Ubicloud; it was never a consequence of the runner being
-      # self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
+      # holds on a fresh hosted runner; it was never a consequence of the runner
+      # being self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
       # runner, and believing otherwise is what let a billed 8-core machine
       # sit in this file unnoticed. See the runs-on comment above.
       #
@@ -349,9 +345,15 @@ jobs:
       # --notes-start-tag for the riverctl and desktop releases; also tag-only.
       run: ./scripts/tests/previous-tag-test.sh
 
+    # The free runner has far less disk than the 8-core one had; keep the
+    # headroom visible in every log.
+    - name: Disk usage
+      if: always()
+      run: df -h . && du -sh target ~/.cargo 2>/dev/null || true
+
   ui-playwright-tests:
-    # Ubicloud, NOT a GitHub-hosted larger runner -- see the `build` job above.
-    runs-on: ubicloud-standard-8
+    # Free standard runner, not a larger runner -- see the `build` job above.
+    runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v3
@@ -425,8 +427,8 @@ jobs:
       # left by an earlier step, so after a dioxus bump a file-existence check
       # would skip the install and use the stale CLI. A cache-key miss must
       # always (re)install. This held on `freenet-default-runner` and still
-      # holds on Ubicloud; it was never a consequence of the runner being
-      # self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
+      # holds on a fresh hosted runner; it was never a consequence of the runner
+      # being self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
       # runner, and believing otherwise is what let a billed 8-core machine
       # sit in this file unnoticed. See the runs-on comment above.
       #
@@ -492,6 +494,10 @@ jobs:
         name: playwright-report
         path: ui/tests/test-results/
         if-no-files-found: ignore
+
+    - name: Disk usage
+      if: always()
+      run: df -h . && du -sh target ~/.cargo 2>/dev/null || true
 
   claude-ci-analysis:
     name: Claude CI Analysis
