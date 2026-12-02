@@ -352,7 +352,7 @@ Run `riverctl <group> --help` or `riverctl <group> <cmd> --help` for full flags.
 
 | `type` | Meaning | Fields |
 |--------|---------|--------|
-| `message` | A new message | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `content`, `timestamp`, `edited`, `reply_to`, `reactions` |
+| `message` | A new message | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `content`, `mentions`, `timestamp`, `edited`, `reply_to`, `reactions` |
 | `edit` | A previously-streamed message's content changed | same as `message` (with the new `content` and `edited: true`) |
 | `delete` | A previously-streamed message was deleted | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp` (no `content`) |
 | `reaction` | A surfaced message's reactions changed | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp`, `reactions` (emoji → count), `reactors` (emoji → member IDs) |
@@ -372,6 +372,31 @@ treating one as an identity. Do not substitute the event's
 `author_verifying_key`: on a reaction event it names an uninvolved party.
 
 `edit`/`delete` events are emitted only for messages the stream actually surfaced. Bridges should key off `type` and tolerate unknown future types **and unknown fields**. New fields are added to these events (this table has grown twice), so a strict schema that rejects them will break on an ordinary riverctl upgrade.
+
+#### `mentions`
+
+`message list --format json` and `message stream` carry `mentions` on every
+message: one entry per `@[name](rv:id)` token in the message, in order. Each
+token is rendered into `content` as `@<name>`, and the entry says where:
+
+| Field | Meaning |
+|---|---|
+| `start`, `end` | Byte offsets into `content` covering the `@` and the name |
+| `member_id` | The member's id label, in the same format as `author` and `member list`'s `member_id` |
+| `verifying_key` | The member's full base58 key, or `null` if the member is not known |
+| `name_source` | `"nickname"`: the name is the member's current public nickname. `"snapshot"`: the name is the text the message's **author** wrote into the token (the member is unknown, or the room is private and nicknames are not decrypted). |
+
+A `"nickname"` span's text belongs to the mentioned member, who may be another
+account of the message's author: compare `verifying_key` with the author's
+(`author_verifying_key`) before deciding whose words it is. `verifying_key` can
+be `null` on a nickname span (a nickname record for a member who has since left);
+treat `null` as "not the author". In a private room riverctl does not decrypt
+nicknames, so every span is `"snapshot"`.
+
+Snapshot text was written by the message author, is not length-limited and is
+not sanitised, so treat it as author text. The array is empty when the message
+has no mentions. `reply_to.preview` carries no spans: mentions inside a reply
+preview are rendered to plain text without any.
 
 #### `reply_to`
 

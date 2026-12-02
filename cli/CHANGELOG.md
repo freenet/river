@@ -5,6 +5,13 @@ All notable changes to riverctl will be documented in this file.
 ## [0.2.32] - Unreleased
 
 ### Added
+- `message list --format json` and `message stream` events carry a `mentions`
+  array: for each mention in `content`, `{start, end, member_id, verifying_key,
+  name_source}`. `start`/`end` are byte offsets into the rendered `content`
+  string (the `@` and the name); `verifying_key` is `null` when the member is
+  not known; `name_source` is `"nickname"` for the member's current public
+  nickname and `"snapshot"` for the name the message's author wrote into the
+  mention. Additive; existing fields are unchanged.
 - `member list --format json` reports `invited_by` (the inviter's member ID) and
   `invited_by_verifying_key` (the inviter's full key) for each member. Both are
   `null` for the owner and for provisional rows. Decide trust by the key, not the
