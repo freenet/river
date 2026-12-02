@@ -345,7 +345,10 @@ The handle is not a name and cannot be chosen.
   (`https://freenet.org/open#<River>/?room=<handle>`, which the published River
   UI resolves) and whether the resolver entry exists yet.
   `--publish` creates the entry if it is missing; running it again does
-  nothing. Anyone can publish it, since the contract only accepts a key that
+  nothing. With `--format json`, `publish_result` is `created`,
+  `already_published`, `present` (the PUT was accepted after a lookup that
+  timed out or failed, so it may have existed already) or `null` without
+  `--publish`. Anyone can publish it, since the contract only accepts a key that
   hashes to the handle. Use this for rooms that already exist.
 - `room config --public-admission true` does not publish anything. Short links
   are optional, so publishing is always an explicit `room short-link --publish`.

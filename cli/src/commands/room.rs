@@ -808,6 +808,9 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
             // Without --publish, look the entry up so the output says whether it works yet.
             // A failed lookup does not hide the links: they need no resolver.
             let mut lookup_error: Option<String> = None;
+            // An entry that fails verification should be impossible (the contract
+            // refuses such a state), so after printing the links it fails the command.
+            let mut verify_error: Option<crate::shortkey::ShortError> = None;
             let exists = match published {
                 Some(_) => Some(true),
                 None => match api.short_handle_lookup(&handle).await {
@@ -816,6 +819,7 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                             Ok(_) => Some(true),
                             Err(e) => {
                                 lookup_error = Some(e.to_string());
+                                verify_error = Some(e);
                                 None
                             }
                         }
@@ -880,17 +884,25 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                             "lookup_error": lookup_error,
                             // true: this PUT created it; false: it was already there;
                             // null: not published, or the PUT was accepted after an
-                            // inconclusive lookup (`Published::Present`).
+                            // inconclusive lookup. `publish_result` tells these apart.
                             "published": published.and_then(|p| match p {
                                 crate::shortkey::Published::Created => Some(true),
                                 crate::shortkey::Published::AlreadyPublished => Some(false),
                                 crate::shortkey::Published::Present => None,
                             }),
+                            "publish_result": published.map(|p| match p {
+                                crate::shortkey::Published::Created => "created",
+                                crate::shortkey::Published::AlreadyPublished => "already_published",
+                                crate::shortkey::Published::Present => "present",
+                            }),
                         })
                     );
                 }
             }
-            Ok(())
+            match verify_error {
+                Some(e) => Err(e.into()),
+                None => Ok(()),
+            }
         }
         RoomCommands::ResolveHandle { handle } => {
             let parsed = crate::shortkey::ShortHandle::from_base58(&handle)?;
