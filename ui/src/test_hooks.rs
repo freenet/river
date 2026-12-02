@@ -792,6 +792,67 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // One more newcomer joins the current room with a message dated now, through
+    // the join path the UI uses, under a key no earlier call used. When the
+    // newcomer slots are full, the newcomer whose newest message is oldest is
+    // pushed out. One newcomer per call, so the owner notice can take a snapshot
+    // between them as it does between network updates. False if refused.
+    set_hook(
+        "addCurrentNewcomer",
+        Closure::<dyn FnMut() -> bool>::new(move || {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            thread_local! {
+                static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let n = NEXT.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            });
+            let mut done = false;
+            with_current_room_mut(|room, owner_vk| {
+                // A millisecond per call keeps the messages in call order.
+                let now = crate::util::get_current_system_time()
+                    + std::time::Duration::from_millis(n as u64);
+                let mut seed = [0x5c; 32];
+                seed[..4].copy_from_slice(&n.to_le_bytes());
+                let sk = SigningKey::from_bytes(&seed);
+                let Ok(req) = check_admission_status(
+                    &room.room_state,
+                    owner_vk,
+                    &sk.verifying_key(),
+                    None,
+                    now,
+                ) else {
+                    return;
+                };
+                let mut solver =
+                    PowSolver::new(owner_vk, &sk.verifying_key(), &req, req.difficulty_bits);
+                let entry = loop {
+                    if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                        break entry_for_nonce(owner_vk, &sk, nonce);
+                    }
+                };
+                let Ok(sub) = build_submission(
+                    &room.room_state,
+                    owner_vk,
+                    &sk,
+                    &entry,
+                    "hello",
+                    "Visitor",
+                    now,
+                ) else {
+                    return;
+                };
+                room.room_state = sub.state_after;
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
     // `count` provisional bans of distinct keys, signed by the current room's
     // owner, dated `ago_secs` seconds ago (negative: ahead), are held by the room (as if learned from
     // the network). False without an owner key.
