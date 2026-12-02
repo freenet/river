@@ -21,6 +21,11 @@
 //! contract's own limits (`PublicRoomPolicy::pool_cap` and `::quota`) gates the
 //! question so a busy room does not pay for it on every render.
 //!
+//! A dismissal is for one instance of a condition: a full pool is identified by
+//! its newcomers and the time of their OLDEST message (a pool that refills has a
+//! newer oldest message; more messages from the same newcomers do not change it,
+//! so a flood cannot keep bringing the notice back), a spike by its newest ban.
+//!
 //! What this does NOT cover, because the contract does not refuse there: a flood
 //! of newcomers whose messages are dated at the current time only displaces
 //! older ones (the contract answers `Pruned`, not `RoomFull`), so only the ban
@@ -95,7 +100,7 @@ pub(crate) struct SlotUse {
     pub(crate) pool_cap: usize,
     /// `PublicRoomPolicy::quota` for the room's window.
     pub(crate) quota: usize,
-    /// The newcomers in the pool and their newest message's time, as one number
+    /// The newcomers in the pool and their OLDEST message's time, as one number
     /// (an order-free sum of their ids' hashes plus the time): the instance of a
     /// full pool.
     pub(crate) who: u64,
@@ -125,7 +130,7 @@ pub(crate) fn slot_use(
         .collect();
     let mut authors = HashSet::new();
     let mut messages = 0;
-    let mut newest = 0u64;
+    let mut oldest = u64::MAX;
     for m in &state.recent_messages.messages {
         if newcomers.contains(&m.message.author) {
             authors.insert(m.message.author);
@@ -134,7 +139,7 @@ pub(crate) fn slot_use(
             let nanos = at
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as u64);
-            newest = newest.max(nanos);
+            oldest = oldest.min(nanos);
         }
     }
     SlotUse {
@@ -142,11 +147,15 @@ pub(crate) fn slot_use(
         messages,
         pool_cap: policy.pool_cap(),
         quota: policy.quota(state.configuration.configuration.max_recent_messages),
-        // Who is in the pool and when the newest of their messages was sent: a
-        // pool that empties and refills with the same keys is a new instance.
+        // Who is in the pool and when the OLDEST of their messages was sent: a
+        // pool that empties and refills with the same keys is a new instance (its
+        // oldest message is newer), while more messages from the same newcomers
+        // do not change it, so a flood cannot keep un-dismissing the notice.
         who: authors
             .iter()
-            .fold(newest, |acc, id| acc.wrapping_add(hash_of(*id))),
+            .fold(if oldest == u64::MAX { 0 } else { oldest }, |acc, id| {
+                acc.wrapping_add(hash_of(*id))
+            }),
     }
 }
 
@@ -986,6 +995,21 @@ mod tests {
             now + Duration::from_secs(7200),
         );
         assert_ne!(use_of(&refilled, &p).who, again.who);
+        // More messages from the same newcomer (a flood): the SAME instance, so it
+        // cannot keep un-dismissing the notice.
+        let flooded = join(
+            room(PrivacyMode::Public, Some(p.clone()), 40),
+            0,
+            &["hi", "and again"],
+            now + Duration::from_secs(3600),
+        );
+        let single = join(
+            room(PrivacyMode::Public, Some(p.clone()), 40),
+            0,
+            &["hi"],
+            now + Duration::from_secs(3600),
+        );
+        assert_eq!(use_of(&flooded, &p).who, use_of(&single, &p).who);
         // Someone else in the pool: another instance too.
         let other = join(
             room(PrivacyMode::Public, Some(p.clone()), 40),
@@ -1148,7 +1172,7 @@ mod tests {
         let at_notice = conv.find("OwnerNewcomerNotice {}").expect("mounted");
         let at_history = conv.find("flex-1 min-h-0 relative").expect("history");
         assert!(at_notice < at_history, "above the message area");
-        let src = include_str!("owner_notice.rs");
+        let src = crate::util::strip_comments(include_str!("owner_notice.rs"));
         let body = src
             .split("pub(crate) fn OwnerNewcomerNotice")
             .nth(1)

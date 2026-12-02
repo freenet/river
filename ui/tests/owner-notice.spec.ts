@@ -136,9 +136,10 @@ test("a deputy sees the notice but no settings link", async ({ page }) => {
   await asOwnerOfFullRoom(page);
   await expect(page.getByTestId("owner-notice-settings-link")).toBeVisible(); // the owner has the link
   expect(await callRiverTest(page, "actAsFixtureDeputy")).toBe(true);
+  // Only the deputy's view says this, so it is the positive signal the link is meant to be absent from.
+  await expect(notice(page)).toContainText("The room owner can make joining harder");
   await expect(poolFull(page)).toBeVisible(); // a deputy is told ...
   await expect(page.getByTestId("owner-notice-settings-link")).toHaveCount(0); // ... but cannot change the settings
-  await expect(notice(page)).toContainText("The room owner can make joining harder");
 });
 
 test("a member of the room sees no notice", async ({ page }) => {
