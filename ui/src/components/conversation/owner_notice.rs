@@ -39,29 +39,45 @@
 //! **Turnover.** The UI only sees snapshots of the room, so it counts what it
 //! observes change between them ([`TurnoverLog`]): a newcomer who was in the
 //! slots at one snapshot and is gone at the next, and was neither banned nor
-//! made a member, was pushed out. Those departures are kept per room, in memory,
-//! for [`TURNOVER_WINDOW`]. The condition starts when the count exceeds
-//! [`turnover_limit`] (twice the room's newcomer capacity, at least
-//! [`TURNOVER_FLOOR`]) and lasts until the count falls to half the limit, so a
-//! flood hovering at the limit does not keep starting new instances. Its
-//! instance is the time it started. With the defaults (8 newcomer slots, 10
-//! newcomer message slots in a 100-message window) the capacity is 8 and the
-//! notice needs 17 newcomers pushed out in 10 minutes: 17 newcomers, each
-//! solving the puzzle, arriving within 10 minutes in a room that holds 8. A
-//! newcomer also leaves when members' messages push their last message out of
-//! the room's message window, but each newcomer does that once per message they
-//! send, so ordinary traffic stays far below the limit.
+//! made a member, was pushed out. What is counted is DISTINCT newcomers pushed
+//! out within [`TURNOVER_WINDOW`], per room, in memory, not departures: a
+//! pushed-out newcomer rejoins with the entry it already holds, without a new
+//! puzzle, so a few newcomers chatting in turn leave and rejoin many times, and
+//! counting each departure would call six chatting newcomers a flood. Each new
+//! key in a flood costs a solved puzzle; a rejoin does not.
 //!
-//! The count is a lower bound: a newcomer who joins and is pushed out between
-//! two snapshots is not seen, and snapshots are only taken while some room is
-//! open on screen (every room is observed then, not just the one shown). A
-//! change to the room's configuration (a new puzzle round, new limits) removes
-//! newcomers by the owner's choice, so departures across it are not counted. One
-//! snapshot can show at most the room's capacity of departures, which is half
-//! the limit, so a device returning from sleep to a changed pool does not see a
-//! flood on its own. A flood that holds the slots with the SAME keys, each
-//! posting again before it is pushed out, only pushes out the real newcomers it
-//! displaces, and is seen only through them.
+//! The condition starts when the count exceeds [`turnover_limit`] (twice the
+//! room's newcomer capacity, at least [`TURNOVER_FLOOR`]) and lasts until the
+//! count falls to half the limit, so a flood hovering at the limit does not keep
+//! starting new instances. Its instance is the time it started. The capacity
+//! ([`turnover_capacity`]) is the most newcomers the room can hold at once, each
+//! with one message: `min(pool cap, message quota)`. Newcomers who each post
+//! the two messages the contract lets one newcomer hold
+//! (`PROVISIONAL_MESSAGES_PER_AUTHOR`) fill the quota at half that many, so the
+//! room may hold fewer; taking the larger figure makes the limit higher, never
+//! lower. With the defaults (8 newcomer slots, 10 newcomer message slots in a
+//! 100-message window) the capacity is 8 (5 when each posts twice) and the
+//! notice needs 17 different newcomers pushed out in 10 minutes: 17 keys, each
+//! solving the puzzle, arriving within 10 minutes in a room that holds 5 to 8.
+//! A newcomer also leaves when members' messages push their last message out of
+//! the room's message window; that is still one newcomer, however often it
+//! happens, so ordinary traffic stays far below the limit.
+//!
+//! The count is a lower bound. A newcomer who joins and is pushed out between
+//! two snapshots is not seen. Snapshots are only taken while the notice renders,
+//! that is while a conversation is on screen (every room is observed then, not
+//! just the one shown): a hidden tab, a closed app or a screen with no room open
+//! takes none, and what changed meanwhile arrives as one jump. Phantom
+//! departures from such jumps are held down two ways: the first change after a
+//! room's log starts (usually the network replacing the locally stored state at
+//! startup) only sets the baseline, and one snapshot adds at most
+//! [`MAX_PER_SNAPSHOT`] newcomers, so a tab returning from the background to a
+//! changed pool does not see a flood on its own. A change to the room's
+//! configuration (a new puzzle round, new limits) removes newcomers by the
+//! owner's choice, so departures across it are not counted either. A flood that
+//! holds the slots with the SAME keys, each posting again before it is pushed
+//! out, only pushes out the real newcomers it displaces, and is seen only
+//! through them.
 //!
 //! The stand-in newcomer is a fresh random key each time (a fixed key could be
 //! held in the room or banned, and `admission_status` would then answer
@@ -88,7 +104,7 @@ use river_core::room_state::provisional::{
 };
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, SystemTime};
 
@@ -331,9 +347,13 @@ pub(crate) const TURNOVER_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The least [`turnover_limit`]: a room with one or two newcomer slots would
 /// otherwise call three or five ordinary newcomers in ten minutes a flood.
 pub(crate) const TURNOVER_FLOOR: usize = 8;
-/// Departures kept per room: more than the largest limit (a capacity of
-/// [`MAX_PROVISIONAL_CEILING`]), so the count can always pass it.
+/// Pushed-out newcomers kept per room: more than the largest limit (a capacity
+/// of [`MAX_PROVISIONAL_CEILING`]), so the count can always pass it.
 const MAX_DEPARTURES: usize = 64;
+/// The most newcomers one snapshot may add to the count. A real flood arrives
+/// one join per network update; a jump of several at once is a returning tab or
+/// a state replaced by the network, not evidence of a flood.
+pub(crate) const MAX_PER_SNAPSHOT: usize = 2;
 /// Newcomers remembered per room as in the slots. The contract holds at most
 /// [`MAX_PROVISIONAL_CEILING`]; this only bounds memory if a state holds more.
 const MAX_PRESENT: usize = 64;
@@ -341,7 +361,9 @@ const _: () = assert!(MAX_DEPARTURES > 2 * MAX_PROVISIONAL_CEILING as usize);
 const _: () = assert!(MAX_PRESENT >= MAX_PROVISIONAL_CEILING as usize);
 
 /// Newcomers the room can hold at once: the pool cap, and no more than the
-/// message quota (each newcomer holds at least one message), at least 1.
+/// message quota (each newcomer holds at least one message), at least 1. An
+/// upper figure: newcomers who each hold the two messages one newcomer may hold
+/// fill the quota at half as many (see the module docs).
 pub(crate) fn turnover_capacity(state: &ChatRoomStateV1, policy: &PublicRoomPolicy) -> usize {
     policy
         .pool_cap()
@@ -349,8 +371,8 @@ pub(crate) fn turnover_capacity(state: &ChatRoomStateV1, policy: &PublicRoomPoli
         .max(1)
 }
 
-/// Newcomers pushed out within [`TURNOVER_WINDOW`] that the room may see before
-/// the notice: twice its capacity, at least [`TURNOVER_FLOOR`]. The notice needs
+/// Distinct newcomers pushed out within [`TURNOVER_WINDOW`] that the room may
+/// see before the notice: twice its capacity, at least [`TURNOVER_FLOOR`]. The notice needs
 /// MORE than this. Twice the capacity means the slots were emptied and refilled
 /// by newcomers more than twice over in ten minutes.
 pub(crate) fn turnover_limit(capacity: usize) -> usize {
@@ -360,7 +382,7 @@ pub(crate) fn turnover_limit(capacity: usize) -> usize {
 /// What [`TurnoverLog`] found at its last snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TurnoverStatus {
-    /// Newcomers seen pushed out within the window.
+    /// Distinct newcomers seen pushed out within the window.
     pub(crate) pushed_out: usize,
     /// [`turnover_limit`] for the room.
     pub(crate) limit: usize,
@@ -377,16 +399,20 @@ pub(crate) struct TurnoverLog {
     present: HashSet<MemberId>,
     /// The configuration version of the last snapshot; `None` before the first.
     config_version: Option<u32>,
-    /// When each departure was seen, oldest first.
-    departures: VecDeque<SystemTime>,
+    /// Each newcomer pushed out, with when its latest departure was seen.
+    departures: HashMap<MemberId, SystemTime>,
+    /// Whether the present set has changed once since the log started: that
+    /// first change only sets the baseline.
+    settled: bool,
     status: TurnoverStatus,
 }
 
 impl TurnoverLog {
     /// Take a snapshot of `state` at `now`. A newcomer in the last snapshot who
-    /// is not in this one, and is not banned and not a member, was pushed out.
-    /// The first snapshot, and one under a different configuration version, only
-    /// sets the baseline.
+    /// is not in this one, and is not banned and not a member, was pushed out;
+    /// at most [`MAX_PER_SNAPSHOT`] are counted per snapshot. The first
+    /// snapshot, the first change after it, and a snapshot under a different
+    /// configuration version only set the baseline.
     pub(crate) fn observe(
         &mut self,
         state: &ChatRoomStateV1,
@@ -408,7 +434,12 @@ impl TurnoverLog {
             .filter(|id| *id != owner && !members.contains_key(id))
             .take(MAX_PRESENT)
             .collect();
-        if self.config_version == Some(config.configuration_version) {
+        if self.config_version == Some(config.configuration_version)
+            && present != self.present
+            && !std::mem::replace(&mut self.settled, true)
+        {
+            // The first change since the log started: a baseline, not departures.
+        } else if self.config_version == Some(config.configuration_version) {
             let banned: HashSet<MemberId> = state
                 .provisional
                 .bans
@@ -416,20 +447,35 @@ impl TurnoverLog {
                 .map(|b| b.ban.target)
                 .chain(state.bans.0.iter().map(|b| b.ban.banned_user))
                 .collect();
-            for id in &self.present {
-                if !present.contains(id) && !banned.contains(id) && !members.contains_key(id) {
-                    self.departures.push_back(now);
-                }
+            let mut gone: Vec<MemberId> = self
+                .present
+                .iter()
+                .filter(|id| {
+                    !present.contains(id) && !banned.contains(id) && !members.contains_key(id)
+                })
+                .copied()
+                .collect();
+            gone.sort_unstable();
+            for id in gone.into_iter().take(MAX_PER_SNAPSHOT) {
+                self.departures.insert(id, now);
             }
         }
         self.present = present;
         self.config_version = Some(config.configuration_version);
-        self.departures.retain(|at| {
+        self.departures.retain(|_, at| {
             now.duration_since(*at)
                 .is_ok_and(|age| age <= TURNOVER_WINDOW)
         });
         while self.departures.len() > MAX_DEPARTURES {
-            self.departures.pop_front();
+            let oldest = self
+                .departures
+                .iter()
+                .min_by_key(|(id, at)| (**at, **id))
+                .map(|(id, _)| *id);
+            match oldest {
+                Some(id) => self.departures.remove(&id),
+                None => break,
+            };
         }
         let capacity = turnover_capacity(state, policy);
         let limit = turnover_limit(capacity);
@@ -549,8 +595,8 @@ fn line(c: Condition, u: &SlotUse, t: &TurnoverStatus) -> String {
             BAN_SPIKE_WINDOW.as_secs() / 60
         ),
         Condition::Turnover => format!(
-            "At least {} newcomers were pushed out of the room's {} newcomer slots by newer \
-             messages in the last {} minutes. A flood of newcomers may be pushing real \
+            "At least {} different newcomers were pushed out of the room's {} newcomer slots \
+             by newer messages in the last {} minutes. A flood of newcomers may be pushing real \
              newcomers out before anyone reads them.",
             t.pushed_out,
             t.capacity,
@@ -1470,6 +1516,10 @@ mod tests {
         let q = policy(8, 3);
         let state = room(PrivacyMode::Public, Some(q.clone()), 100);
         assert_eq!(turnover_capacity(&state, &q), 3);
+        // No message slots at all (a window of 1): still a capacity of 1.
+        let state = room(PrivacyMode::Public, Some(q.clone()), 1);
+        assert_eq!(q.quota(1), 0);
+        assert_eq!(turnover_capacity(&state, &q), 1);
     }
 
     /// Two slots, so a limit of 8 (the floor): eight pushed out is not the
@@ -1624,43 +1674,165 @@ mod tests {
         let now = SystemTime::now();
         let (state, mut log) = open_room(4);
         let state = flood(&mut log, state, 0, 3, now);
+        let bump = |s: &ChatRoomStateV1| {
+            let mut s = s.clone();
+            let mut config = s.configuration.configuration.clone();
+            config.configuration_version += 1;
+            s.configuration = AuthorizedConfigurationV1::new(config, &owner);
+            s
+        };
         let mut emptied = state.clone();
         emptied.provisional.entries.clear();
-        // Control: the same emptying, same configuration.
+        // Control: the same emptying, same configuration (two of three: the
+        // per-snapshot cap).
         let mut control = log.clone();
         control.observe(&emptied, &owner_vk, now + secs(5));
-        assert_eq!(control.status().pushed_out, 3);
-        let mut config = emptied.configuration.configuration.clone();
-        config.configuration_version += 1;
-        emptied.configuration = AuthorizedConfigurationV1::new(config, &owner);
-        log.observe(&emptied, &owner_vk, now + secs(5));
-        assert_eq!(log.status().pushed_out, 0);
+        assert_eq!(control.status().pushed_out, 2);
+        let mut l = log.clone();
+        l.observe(&bump(&emptied), &owner_vk, now + secs(5));
+        assert_eq!(l.status().pushed_out, 0);
+        // Counting resumes under the new version: the same snapshot again adds
+        // nothing, and a newcomer leaving afterwards counts.
+        let bumped = bump(&state);
+        log.observe(&bumped, &owner_vk, now + secs(5));
+        log.observe(&bumped, &owner_vk, now + secs(6));
+        assert_eq!(log.status().pushed_out, 0, "a second same-version snapshot");
+        let mut one_gone = bumped.clone();
+        one_gone.provisional.entries.pop();
+        log.observe(&one_gone, &owner_vk, now + secs(7));
+        assert_eq!(log.status().pushed_out, 1, "counting resumed");
     }
 
-    /// One room's log holds at most `MAX_PRESENT` newcomers and
-    /// `MAX_DEPARTURES` departures, whatever a state holds.
+    /// The owner's raid controls, as the room settings apply them: the edited
+    /// configuration signed at the next version and merged with the contract's
+    /// own `apply_delta`. Whatever newcomers that removes, none counts.
+    #[test]
+    fn the_raid_controls_push_nobody_out() {
+        use crate::util::open_admission::{make_harder_to, new_round};
+        use freenet_scaffold::ComposableState;
+        use river_core::room_state::ChatRoomStateV1Delta;
+        let owner = owner();
+        let owner_vk = owner.verifying_key();
+        let now = SystemTime::now();
+        type Edit = fn(&mut Configuration) -> Result<(), &'static str>;
+        let edits: [(&str, Edit); 2] = [
+            ("new round", |c| new_round(c, || 77)),
+            ("make harder", |c| make_harder_to(c, 12, || 78)),
+        ];
+        for (name, edit) in edits {
+            let (state, mut log) = open_room(4);
+            let state = flood(&mut log, state, 0, 4, now);
+            let mut config = state.configuration.configuration.clone();
+            edit(&mut config).expect(name);
+            config.configuration_version += 1;
+            let mut after = state.clone();
+            ComposableState::apply_delta(
+                &mut after,
+                &state,
+                &ChatRoomParametersV1 { owner: owner_vk },
+                &Some(ChatRoomStateV1Delta {
+                    configuration: Some(AuthorizedConfigurationV1::new(config, &owner)),
+                    ..Default::default()
+                }),
+            )
+            .expect(name);
+            assert!(
+                after.provisional.entries.len() < state.provisional.entries.len(),
+                "{name} removed newcomers (else this test shows nothing)"
+            );
+            log.observe(&after, &owner_vk, now + secs(10));
+            assert_eq!(log.status().pushed_out, 0, "{name}");
+        }
+    }
+
+    /// One snapshot adds at most `MAX_PER_SNAPSHOT`, and the log holds at most
+    /// `MAX_PRESENT` newcomers and `MAX_DEPARTURES` pushed out, whatever a
+    /// state holds.
     #[test]
     fn a_log_is_bounded() {
         let owner_vk = owner().verifying_key();
         let now = SystemTime::now();
-        let (mut state, mut log) = open_room(4);
-        for i in 0..200u8 {
-            let sk = SigningKey::from_bytes(&[i; 32]);
-            state
-                .provisional
-                .entries
-                .push(crate::public_join::entry_for_nonce(&owner_vk, &sk, 0));
-        }
-        log.observe(&state, &owner_vk, now);
+        let entry = |n: u32| {
+            let mut seed = [0x91; 32];
+            seed[..4].copy_from_slice(&n.to_le_bytes());
+            crate::public_join::entry_for_nonce(&owner_vk, &SigningKey::from_bytes(&seed), 0)
+        };
+        let (base, mut log) = open_room(4);
+        let mut big = base.clone();
+        big.provisional.entries = (0..200).map(entry).collect();
+        log.observe(&big, &owner_vk, now);
         assert_eq!(log.present.len(), MAX_PRESENT);
-        let mut empty = state.clone();
-        empty.provisional.entries.clear();
-        for round in 0..3 {
-            log.observe(&state, &owner_vk, now + secs(2 * round));
-            log.observe(&empty, &owner_vk, now + secs(2 * round + 1));
+        assert_eq!(log.status().pushed_out, 0, "the first change only settles");
+        log.observe(&base, &owner_vk, now);
+        assert_eq!(
+            log.status().pushed_out,
+            MAX_PER_SNAPSHOT,
+            "64 gone, 2 counted"
+        );
+        // Many distinct newcomers, two at a time.
+        for r in 0..60u32 {
+            let mut pair = base.clone();
+            pair.provisional.entries = vec![entry(1000 + 2 * r), entry(1001 + 2 * r)];
+            log.observe(&pair, &owner_vk, now + secs(1));
+            log.observe(&base, &owner_vk, now + secs(1));
             assert!(log.departures.len() <= MAX_DEPARTURES);
         }
         assert_eq!(log.departures.len(), MAX_DEPARTURES, "reached the bound");
+    }
+
+    /// At startup the first snapshot is often the locally stored room, which
+    /// the network then replaces: that first change is a baseline, not newcomers
+    /// pushed out. Counting starts with the change after it.
+    #[test]
+    fn the_first_change_after_start_is_a_baseline() {
+        let owner_vk = owner().verifying_key();
+        let now = SystemTime::now();
+        let stored = with_newcomers(room(PrivacyMode::Public, Some(policy(4, 40)), 100), 3, 0);
+        let drop = |s: &ChatRoomStateV1, n: usize| {
+            let mut s = s.clone();
+            s.provisional
+                .entries
+                .truncate(s.provisional.entries.len() - n);
+            s
+        };
+        let mut log = TurnoverLog::default();
+        log.observe(&stored, &owner_vk, now);
+        log.observe(&drop(&stored, 1), &owner_vk, now + secs(1));
+        assert_eq!(
+            log.status().pushed_out,
+            0,
+            "the network's copy replaced ours"
+        );
+        log.observe(&drop(&stored, 2), &owner_vk, now + secs(2));
+        assert_eq!(log.status().pushed_out, 1, "then counting starts");
+    }
+
+    /// The review's case: six newcomers chatting in turn, each posting the two
+    /// messages one newcomer may hold, so five fit and each post pushes the
+    /// oldest out, and it rejoins on its next post without a new puzzle. Many
+    /// departures, six newcomers: not a flood.
+    #[test]
+    fn newcomers_chatting_in_turn_are_not_a_flood() {
+        let owner_vk = owner().verifying_key();
+        let p = policy(8, 10); // the default slots: 8 newcomers, 10 messages
+        let mut state = room(PrivacyMode::Public, Some(p.clone()), 100);
+        assert_eq!(turnover_capacity(&state, &p), 8);
+        let mut log = TurnoverLog::default();
+        let t0 = SystemTime::now();
+        log.observe(&state, &owner_vk, t0);
+        let mut left = 0;
+        for r in 0..30u8 {
+            let at = t0 + secs(r as u64);
+            let before = log.present.len();
+            state = join(state, r % 6, &["a", "b"], at);
+            log.observe(&state, &owner_vk, at);
+            if log.present.len() <= before {
+                left += 1;
+            }
+        }
+        assert!(left >= 20, "they kept leaving and rejoining: {left}");
+        assert_eq!(log.status().pushed_out, 6, "six newcomers");
+        assert_eq!(log.status().onset, None);
     }
 
     /// Logs are per room; a room that closes or leaves the list is forgotten.
@@ -1757,6 +1929,8 @@ mod tests {
             &use_of(&state, &policy(2, 40)),
             &flooding
         )
-        .starts_with("At least 9 newcomers were pushed out of the room's 2 newcomer slots"));
+        .starts_with(
+            "At least 9 different newcomers were pushed out of the room's 2 newcomer slots"
+        ));
     }
 }

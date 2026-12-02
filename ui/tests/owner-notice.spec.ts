@@ -226,7 +226,7 @@ test("newcomer turnover is told when more than twice the slots are pushed out", 
   await expect(notice(page)).toHaveCount(0);
   await pushOut(9);
   await expect(turnover(page)).toBeVisible();
-  await expect(turnover(page)).toContainText("At least 9 newcomers were pushed out of the room's 4 newcomer slots");
+  await expect(turnover(page)).toContainText("At least 9 different newcomers were pushed out of the room's 4 newcomer slots");
   await expect(page.getByTestId("owner-notice-settings-link")).toBeVisible();
   expect(panics).toEqual([]);
 });
