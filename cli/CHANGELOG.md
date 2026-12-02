@@ -2,7 +2,15 @@
 
 All notable changes to riverctl will be documented in this file.
 
-## [0.2.31] - Unreleased
+## [0.2.32] - Unreleased
+
+### Added
+- `member list --format json` reports `invited_by` (the inviter's member ID) and
+  `invited_by_verifying_key` (the inviter's full key) for each member. Both are
+  `null` for the owner and for provisional rows. Decide trust by the key, not the
+  8-character ID.
+
+## [0.2.31] - 2026-11-25
 
 Built against river-core 0.6.0 and the new room contract. Rooms migrate to the
 new contract automatically. (This file has no entries between 0.2.23 and this
