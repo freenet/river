@@ -334,7 +334,7 @@ A public room can let newcomers in by proof of work instead of an invitation.
 
 ## Short room handles
 
-A room's share link normally carries the owner's 43-character key. A short
+A room's share link normally carries the owner's 43- or 44-character key. A short
 handle (21 or 22 characters) stands for the same key: it is the first 16 bytes
 of `BLAKE3("freenet-shortkey/v1" || owner key)` in base58. A small resolver
 contract (`freenet/freenet-shortkey`, generation 1) maps a handle to the key.
@@ -356,9 +356,11 @@ The handle is not a name and cannot be chosen.
   A handle is a 128-bit truncation of the key hash; the full key printed is what
   to trust.
 
-All three use `--node-url`. A handle has 128 bits, so a deliberate collision
-costs about 2^64 work; for a room whose full key you already know (the Official
-room), compare the resolved key with it.
+Both commands use `--node-url`. A handle has 128 bits: pointing someone else's
+handle at another key needs a second preimage (about 2^128 work), while a
+collision (about 2^64 work) only lets someone make two keys of their own share a
+handle. For a room whose full key you already know (the Official room), compare
+the resolved key with it.
 
 ## Command reference
 

@@ -806,20 +806,27 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                 None
             };
             // Without --publish, look the entry up so the output says whether it works yet.
+            // A failed lookup does not hide the links: they need no resolver.
+            let mut lookup_error: Option<String> = None;
             let exists = match published {
                 Some(_) => Some(true),
                 None => match api.short_handle_lookup(&handle).await {
                     crate::shortkey::Lookup::Found(state) => {
-                        crate::shortkey::resolve_state(&handle, &state)?;
-                        Some(true)
+                        match crate::shortkey::resolve_state(&handle, &state) {
+                            Ok(_) => Some(true),
+                            Err(e) => {
+                                lookup_error = Some(e.to_string());
+                                None
+                            }
+                        }
                     }
                     crate::shortkey::Lookup::NotFound(_) => Some(false),
                     crate::shortkey::Lookup::TimedOut => None,
                     crate::shortkey::Lookup::Error(why) => {
-                        anyhow::bail!(
-                            "could not look up the resolver entry: {why}. Check the node \
-                             connection (--node-url) and retry"
-                        )
+                        lookup_error = Some(format!(
+                            "{why}. Check the node connection (--node-url) and retry"
+                        ));
+                        None
                     }
                 },
             };
@@ -843,13 +850,20 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                         (Some(crate::shortkey::Published::AlreadyPublished), _) => {
                             println!("Resolver entry: already published")
                         }
+                        (Some(crate::shortkey::Published::Present), _) => println!(
+                            "Resolver entry: present (PUT accepted; the earlier lookup was \
+                             inconclusive, so it may have existed already)"
+                        ),
                         (None, Some(true)) => println!("Resolver entry: exists"),
                         (None, Some(false)) => println!(
                             "Resolver entry: not found; run with --publish so the short link works"
                         ),
-                        (None, None) => println!(
-                            "Resolver entry: unknown (the lookup timed out); run with --publish to make sure"
-                        ),
+                        (None, None) => match &lookup_error {
+                            Some(why) => println!("Resolver entry: unknown (lookup failed: {why})"),
+                            None => println!(
+                                "Resolver entry: unknown (the lookup timed out); run with --publish to make sure"
+                            ),
+                        },
                     }
                 }
                 OutputFormat::Json => {
@@ -863,7 +877,15 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                             "long_link": long,
                             "short_link_opens_in_current_ui": crate::shortkey::UI_RESOLVES_SHORT_LINKS,
                             "entry_exists": exists,
-                            "published": published.map(|p| p == crate::shortkey::Published::Created),
+                            "lookup_error": lookup_error,
+                            // true: this PUT created it; false: it was already there;
+                            // null: not published, or the PUT was accepted after an
+                            // inconclusive lookup (`Published::Present`).
+                            "published": published.and_then(|p| match p {
+                                crate::shortkey::Published::Created => Some(true),
+                                crate::shortkey::Published::AlreadyPublished => Some(false),
+                                crate::shortkey::Published::Present => None,
+                            }),
                         })
                     );
                 }

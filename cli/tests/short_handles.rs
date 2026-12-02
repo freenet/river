@@ -103,9 +103,13 @@ fn publish_then_resolve_round_trip() {
     // A full key is not a handle.
     let out = run(&node_url, &dir, &["room", "resolve-handle", &owner]);
     assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid short handle"), "{err}");
 
     // A handle nobody published: a clear failure, not a wrong key.
     let missing = bs58::encode([9u8; 16]).into_string();
     let out = run(&node_url, &dir, &["room", "resolve-handle", &missing]);
     assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no resolver entry"), "{err}");
 }

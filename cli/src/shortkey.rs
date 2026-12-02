@@ -7,8 +7,10 @@
 //! parameterised by those 16 bytes, so its address is computable from the handle
 //! alone, and its state holds the owner key. The contract rejects a state whose key
 //! does not hash to the handle, and every reader repeats that check, so a
-//! resolver can never point a handle at a different key (short of a 2^64-work
-//! collision, which is why the Official room's UI also compares the full key).
+//! resolver can never point an existing handle at a different key (that needs a
+//! second preimage, about 2^128 work). A collision, about 2^64 work, only lets
+//! someone make two keys of their own share a handle, which is why the Official
+//! room's UI also compares the full key.
 //!
 //! The pure parts (derive, encode, verify, state bytes, links) are free of I/O and
 //! of freenet-stdlib, so the UI can lift them unchanged. Only the node access at
@@ -83,6 +85,8 @@ pub enum ShortError {
     BadState(&'static str),
     /// The key does not hash to the handle.
     Mismatch,
+    /// A full owner key that is not valid base58 or not 32 bytes.
+    BadOwnerKey(String),
     /// Not an acceptable Ed25519 owner key (non-canonical, small-order or mixed-order),
     /// which the resolver contract refuses.
     BadKey,
@@ -93,6 +97,7 @@ impl fmt::Display for ShortError {
         match self {
             ShortError::BadHandle(s) => write!(f, "invalid short handle: {s}"),
             ShortError::BadState(s) => write!(f, "malformed resolver state: {s}"),
+            ShortError::BadOwnerKey(s) => write!(f, "invalid owner key: {s}"),
             ShortError::BadKey => write!(
                 f,
                 "not an acceptable Ed25519 owner key (non-canonical, small-order or mixed-order); \
@@ -170,9 +175,9 @@ pub fn owner_key_b58(vk: &[u8; KEY_LEN]) -> String {
 pub fn parse_owner_key(s: &str) -> Result<[u8; KEY_LEN], ShortError> {
     let bytes = bs58::decode(s)
         .into_vec()
-        .map_err(|e| ShortError::BadHandle(e.to_string()))?;
+        .map_err(|e| ShortError::BadOwnerKey(e.to_string()))?;
     bytes.as_slice().try_into().map_err(|_| {
-        ShortError::BadHandle(format!("decodes to {} bytes, expected 32", bytes.len()))
+        ShortError::BadOwnerKey(format!("decodes to {} bytes, expected 32", bytes.len()))
     })
 }
 
@@ -304,10 +309,47 @@ pub enum Lookup {
 /// What publishing did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Published {
-    /// The entry was already there; nothing was sent.
+    /// The entry was already there (found by the lookup, or the node merged the PUT).
     AlreadyPublished,
-    /// The entry was created.
+    /// The lookup found no entry and the PUT stored one.
     Created,
+    /// The PUT was accepted, but the lookup before it was inconclusive (timeout or
+    /// error), so whether this PUT created the entry or found it is unknown. A
+    /// network node answers a re-PUT of an existing contract like a first one.
+    Present,
+}
+
+/// What to do before a resolver PUT, from the lookup that precedes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforePut {
+    /// The entry is there and verified: send nothing.
+    Skip,
+    /// PUT. `known_absent` is true only when the node said there is no entry.
+    Put { known_absent: bool },
+}
+
+/// Decide whether to PUT from the preceding lookup. A found state is verified
+/// against the handle first, so an entry for another key is an error, never a skip.
+pub fn before_put(
+    handle: &ShortHandle,
+    vk: &[u8; KEY_LEN],
+    lookup: &Lookup,
+) -> Result<BeforePut, ShortError> {
+    match lookup {
+        Lookup::Found(state) => {
+            // The contract rejects a key that does not hash to the handle, so a found
+            // state for another key cannot exist; error rather than silently skip.
+            if resolve_state(handle, state)? == *vk {
+                Ok(BeforePut::Skip)
+            } else {
+                Err(ShortError::Mismatch)
+            }
+        }
+        Lookup::NotFound(_) => Ok(BeforePut::Put { known_absent: true }),
+        Lookup::TimedOut | Lookup::Error(_) => Ok(BeforePut::Put {
+            known_absent: false,
+        }),
+    }
 }
 
 /// A request the resolver flow may send: a GET or a PUT, by construction. `ApiClient::send_and_await`
@@ -337,23 +379,50 @@ impl ResolverRequest {
     }
 }
 
-/// How a resolver PUT answer counts: `Merged` means the entry already existed.
-pub(crate) fn published_from_ack(ack: PutAck) -> Option<Published> {
+/// How a resolver PUT answer counts: `Merged` means the entry already existed. A
+/// stored PUT counts as `Created` only when the lookup before it said the entry was
+/// absent; otherwise it is `Present`.
+pub(crate) fn published_from_ack(ack: PutAck, known_absent: bool) -> Option<Published> {
     match ack {
         PutAck::NotYet => None,
-        PutAck::Stored | PutAck::Acknowledged => Some(Published::Created),
+        PutAck::Stored | PutAck::Acknowledged if known_absent => Some(Published::Created),
+        PutAck::Stored | PutAck::Acknowledged => Some(Published::Present),
         PutAck::Merged => Some(Published::AlreadyPublished),
     }
 }
 
-/// Classify the error from a failed wait into a [`Lookup`].
-pub fn lookup_from_error(e: &anyhow::Error) -> Lookup {
+/// Classify a host response to the resolver GET for `id`: `None` when the response
+/// belongs to some other request.
+pub(crate) fn classify_get_response(
+    id: &ContractInstanceId,
+    response: &HostResponse,
+) -> Option<Lookup> {
+    match response {
+        HostResponse::ContractResponse(ContractResponse::GetResponse { key, state, .. })
+            if key.id() == id =>
+        {
+            Some(Lookup::Found(state.to_vec()))
+        }
+        HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })
+            if instance_id == id =>
+        {
+            Some(Lookup::NotFound("the node could not find it".into()))
+        }
+        _ => None,
+    }
+}
+
+/// Classify the error from a failed wait for the GET of `id` into a [`Lookup`].
+/// Only `MissingContract` for this very id means "not found". `ContractError::Get`
+/// is any GET failure (routing, a network timeout), so it says nothing about
+/// whether the entry exists.
+pub fn lookup_from_error(id: &ContractInstanceId, e: &anyhow::Error) -> Lookup {
     match e.downcast_ref::<WaitError>() {
         Some(WaitError::Timeout(_)) => Lookup::TimedOut,
         Some(WaitError::Recv(client)) => match client.kind() {
             ErrorKind::RequestError(RequestError::ContractError(
-                ContractError::MissingContract { .. } | ContractError::Get { .. },
-            )) => Lookup::NotFound(e.to_string()),
+                ContractError::MissingContract { key },
+            )) if key == id => Lookup::NotFound(e.to_string()),
             _ => Lookup::Error(e.to_string()),
         },
         None => Lookup::Error(e.to_string()),
@@ -401,22 +470,10 @@ impl ApiClient {
                 ResolverRequest::Get(id),
                 GET_TIMEOUT,
                 "short handle GET response",
-                |response| match response {
-                    HostResponse::ContractResponse(ContractResponse::GetResponse {
-                        key,
-                        state,
-                        ..
-                    }) if *key.id() == id => Some(Ok(Lookup::Found(state.to_vec()))),
-                    HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })
-                        if *instance_id == id =>
-                    {
-                        Some(Ok(Lookup::NotFound("the node could not find it".into())))
-                    }
-                    _ => None,
-                },
+                |response| classify_get_response(&id, response).map(Ok),
             )
             .await;
-        answer.unwrap_or_else(|e| lookup_from_error(&e))
+        answer.unwrap_or_else(|e| lookup_from_error(&id, &e))
     }
 
     /// PUT the minimal resolver entry for `vk`, unless it is already there.
@@ -424,19 +481,20 @@ impl ApiClient {
         check_embedded_resolver()?;
         validate_owner_key(vk)?;
         let handle = ShortHandle::derive(vk);
-        if let Lookup::Found(state) = self.short_handle_lookup(&handle).await {
-            // The contract rejects a key that does not hash to the handle, so a found state
-            // for another key cannot exist; error rather than silently skip.
-            if resolve_state(&handle, &state)? == *vk {
-                return Ok(Published::AlreadyPublished);
-            }
-        }
+        let lookup = self.short_handle_lookup(&handle).await;
+        let known_absent = match before_put(&handle, vk, &lookup)? {
+            BeforePut::Skip => return Ok(Published::AlreadyPublished),
+            BeforePut::Put { known_absent } => known_absent,
+        };
         let contract_key = resolver_contract_key(&handle);
         self.send_and_await(
             ResolverRequest::Put(handle, *vk),
             PUT_TIMEOUT,
             "short handle PUT response",
-            |response| published_from_ack(classify_put_response(&contract_key, response)).map(Ok),
+            |response| {
+                published_from_ack(classify_put_response(&contract_key, response), known_absent)
+                    .map(Ok)
+            },
         )
         .await
     }
@@ -607,10 +665,32 @@ mod tests {
         assert_eq!(a.code_hash().to_string(), RESOLVER_CODE_HASH_B58);
     }
 
+    /// The resolver address for a known handle, the same golden value the UI pins
+    /// (`ui/src/short_handle.rs`), so riverctl and the UI GET the same contract.
+    /// Also checks that the PUT container and state are for that address and key.
     #[test]
-    fn short_links_are_marked_as_opening_in_the_published_ui() {
-        // Flipped once the UI resolve (#1054) was published (webapp 30000441).
-        assert!(UI_RESOLVES_SHORT_LINKS);
+    fn resolver_address_matches_the_ui_golden_value() {
+        let handle = ShortHandle::from_base58("JKCi2BXwJLh46QKm3Sf46p").unwrap();
+        let key = resolver_contract_key(&handle);
+        assert_eq!(
+            key.id().to_string(),
+            "2zqex5TMenbwzbK91c73XFqw3qZTmcurdBPb5nSAbdra"
+        );
+        assert_eq!(resolver_container(&handle).key().id(), key.id());
+        let vk = [1u8; 32];
+        match ResolverRequest::Put(ShortHandle::derive(&vk), vk).into_request() {
+            ContractRequest::Put {
+                contract, state, ..
+            } => {
+                assert_eq!(contract.key().id(), key.id());
+                assert_eq!(state.as_ref(), minimal_state(&vk).as_slice());
+            }
+            _ => panic!("a Put request must build a ContractRequest::Put"),
+        }
+        match ResolverRequest::Get(*key.id()).into_request() {
+            ContractRequest::Get { key: got, .. } => assert_eq!(&got, key.id()),
+            _ => panic!("a Get request must build a ContractRequest::Get"),
+        }
     }
 
     // ---- review fixes (river#1043) ----
@@ -649,14 +729,36 @@ mod tests {
 
     #[test]
     fn lookup_errors_are_told_apart() {
-        let timeout = anyhow::Error::new(WaitError::Timeout("Timeout waiting for x".into()));
-        assert_eq!(lookup_from_error(&timeout), Lookup::TimedOut);
-
         let id = *resolver_contract_key(&ShortHandle::derive(&[1u8; 32])).id();
+        let timeout = anyhow::Error::new(WaitError::Timeout("Timeout waiting for x".into()));
+        assert_eq!(lookup_from_error(&id, &timeout), Lookup::TimedOut);
+
         let missing = client_error(ErrorKind::RequestError(RequestError::ContractError(
             ContractError::MissingContract { key: id },
         )));
-        assert!(matches!(lookup_from_error(&missing), Lookup::NotFound(_)));
+        assert!(matches!(
+            lookup_from_error(&id, &missing),
+            Lookup::NotFound(_)
+        ));
+
+        // MissingContract for some other contract says nothing about ours.
+        let other = resolver_contract_key(&ShortHandle::derive(&[2u8; 32]));
+        let foreign = client_error(ErrorKind::RequestError(RequestError::ContractError(
+            ContractError::MissingContract { key: *other.id() },
+        )));
+        assert!(matches!(lookup_from_error(&id, &foreign), Lookup::Error(_)));
+
+        // `ContractError::Get` is any GET failure (routing, network timeout): not "not found".
+        let get_failed = client_error(ErrorKind::RequestError(RequestError::ContractError(
+            ContractError::Get {
+                key: resolver_contract_key(&ShortHandle::derive(&[1u8; 32])),
+                cause: "routing failed".into(),
+            },
+        )));
+        assert!(matches!(
+            lookup_from_error(&id, &get_failed),
+            Lookup::Error(_)
+        ));
 
         // A dead connection is NOT "not found".
         for dead in [
@@ -665,12 +767,12 @@ mod tests {
             ErrorKind::NodeUnavailable,
         ] {
             assert!(matches!(
-                lookup_from_error(&client_error(dead)),
+                lookup_from_error(&id, &client_error(dead)),
                 Lookup::Error(_)
             ));
         }
         assert!(matches!(
-            lookup_from_error(&anyhow!("Failed to send the x request: closed")),
+            lookup_from_error(&id, &anyhow!("Failed to send the x request: closed")),
             Lookup::Error(_)
         ));
     }
@@ -707,12 +809,109 @@ mod tests {
 
     #[test]
     fn an_existing_entry_is_not_reported_as_created() {
-        assert_eq!(published_from_ack(PutAck::Stored), Some(Published::Created));
         assert_eq!(
-            published_from_ack(PutAck::Merged),
-            Some(Published::AlreadyPublished)
+            published_from_ack(PutAck::Stored, true),
+            Some(Published::Created)
         );
-        assert_eq!(published_from_ack(PutAck::NotYet), None);
+        assert_eq!(
+            published_from_ack(PutAck::Acknowledged, true),
+            Some(Published::Created)
+        );
+        // A network node answers a re-PUT like a first one, so after an inconclusive
+        // lookup a stored PUT may have found the entry: not "created".
+        assert_eq!(
+            published_from_ack(PutAck::Stored, false),
+            Some(Published::Present)
+        );
+        assert_eq!(
+            published_from_ack(PutAck::Acknowledged, false),
+            Some(Published::Present)
+        );
+        for known_absent in [true, false] {
+            assert_eq!(
+                published_from_ack(PutAck::Merged, known_absent),
+                Some(Published::AlreadyPublished)
+            );
+            assert_eq!(published_from_ack(PutAck::NotYet, known_absent), None);
+        }
+    }
+
+    #[test]
+    fn publish_skips_only_a_verified_entry_for_this_key() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let vk = *sk.verifying_key().as_bytes();
+        let handle = ShortHandle::derive(&vk);
+        assert_eq!(
+            before_put(&handle, &vk, &Lookup::Found(minimal_state(&vk))),
+            Ok(BeforePut::Skip)
+        );
+        assert_eq!(
+            before_put(&handle, &vk, &Lookup::NotFound("x".into())),
+            Ok(BeforePut::Put { known_absent: true })
+        );
+        for inconclusive in [Lookup::TimedOut, Lookup::Error("closed".into())] {
+            assert_eq!(
+                before_put(&handle, &vk, &inconclusive),
+                Ok(BeforePut::Put {
+                    known_absent: false
+                })
+            );
+        }
+        // A found state that does not verify is an error, never a skip or a blind PUT.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+        assert_eq!(
+            before_put(
+                &handle,
+                &vk,
+                &Lookup::Found(minimal_state(other.verifying_key().as_bytes()))
+            ),
+            Err(ShortError::Mismatch)
+        );
+        assert!(matches!(
+            before_put(&handle, &vk, &Lookup::Found(b"\x02junk".to_vec())),
+            Err(ShortError::BadState(_))
+        ));
+    }
+
+    #[test]
+    fn get_responses_for_other_contracts_are_stepped_over() {
+        let ours = resolver_contract_key(&ShortHandle::derive(&[1u8; 32]));
+        let theirs = resolver_contract_key(&ShortHandle::derive(&[2u8; 32]));
+        let get = |key: ContractKey| {
+            HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                contract: None,
+                state: WrappedState::new(vec![7]),
+            })
+        };
+        let not_found = |instance_id: ContractInstanceId| {
+            HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })
+        };
+        assert_eq!(
+            classify_get_response(ours.id(), &get(ours)),
+            Some(Lookup::Found(vec![7]))
+        );
+        assert!(matches!(
+            classify_get_response(ours.id(), &not_found(*ours.id())),
+            Some(Lookup::NotFound(_))
+        ));
+        assert_eq!(classify_get_response(ours.id(), &get(theirs)), None);
+        assert_eq!(
+            classify_get_response(ours.id(), &not_found(*theirs.id())),
+            None
+        );
+        assert_eq!(classify_get_response(ours.id(), &HostResponse::Ok), None);
+    }
+
+    #[test]
+    fn a_bad_owner_key_is_not_reported_as_a_bad_handle() {
+        let err = parse_owner_key("JKCi2BXwJLh46QKm3Sf46p").unwrap_err();
+        assert!(matches!(err, ShortError::BadOwnerKey(_)));
+        assert!(err.to_string().starts_with("invalid owner key"));
+        assert!(matches!(
+            parse_owner_key("0OIl"),
+            Err(ShortError::BadOwnerKey(_))
+        ));
     }
 
     /// The resolver seam in `api.rs` is outside that file's response-multiplexing pin, so pin
@@ -750,6 +949,15 @@ mod tests {
         let squashed: String = body.split_whitespace().collect();
         assert!(squashed.contains("classify_put_response(&contract_key,response)"));
         assert!(squashed.contains("published_from_ack("));
+        assert!(squashed.contains("before_put(&handle,vk,&lookup)?"));
         assert!(squashed.contains("ResolverRequest::Put("));
+        let lookup = src
+            .split("pub async fn short_handle_lookup")
+            .nth(1)
+            .and_then(|b| b.split("pub async fn short_handle_publish").next())
+            .expect("short_handle_lookup exists");
+        let squashed: String = lookup.split_whitespace().collect();
+        assert!(squashed.contains("classify_get_response(&id,response)"));
+        assert!(squashed.contains("lookup_from_error(&id,&e)"));
     }
 }
