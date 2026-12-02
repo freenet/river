@@ -111,6 +111,85 @@ pub fn open_allowed(on: bool, has_policy: bool, enabled: bool) -> bool {
     !on || has_policy || enabled
 }
 
+/// How many bits "Make joining harder" adds (each bit doubles the work).
+pub const DIFFICULTY_STEP_BITS: u8 = 2;
+
+/// The highest difficulty the UI sets. The contract allows 32 (riverctl too), but
+/// a browser solves a proof by hashing, and past this a newcomer on a phone waits
+/// for minutes or never gets in, which is a lockout, not a speed bump.
+pub const MAX_JOIN_DIFFICULTY_BITS: u8 = 28;
+
+/// The difficulty "Make joining harder" would set from `current`, `None` when
+/// `current` is already at the top.
+pub fn harder_bits(current: u8) -> Option<u8> {
+    (current < MAX_JOIN_DIFFICULTY_BITS)
+        .then(|| (current + DIFFICULTY_STEP_BITS).min(MAX_JOIN_DIFFICULTY_BITS))
+}
+
+/// Why a raid-control edit made no change to the policy.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HarderOutcome {
+    Changed,
+    /// Already at the highest difficulty the UI sets.
+    AtTheTop,
+    /// Already at the default difficulty (for "easier").
+    AtTheDefault,
+}
+
+/// The room's policy was removed (the room was closed) or has no proof of work,
+/// so there is nothing to make harder.
+pub const NOT_OPEN: &str = "This room is no longer open to anyone, so there is nothing to change.";
+
+/// Make joining harder: one step more difficulty and a NEW epoch, so a proof
+/// made earlier (stockpiled ahead of a raid) no longer counts. Every other
+/// setting is kept. Refuses when the room has no open policy (it was closed
+/// meanwhile); a no-op at the top. `next_epoch` is drawn until it differs from
+/// the held one.
+pub fn make_harder(
+    config: &mut Configuration,
+    mut next_epoch: impl FnMut() -> u32,
+) -> Result<HarderOutcome, &'static str> {
+    let pow = config
+        .public_admission
+        .as_mut()
+        .and_then(|p| p.pow.as_mut())
+        .ok_or(NOT_OPEN)?;
+    let Some(bits) = harder_bits(pow.difficulty_bits) else {
+        return Ok(HarderOutcome::AtTheTop);
+    };
+    let mut epoch = next_epoch();
+    while epoch == pow.epoch {
+        epoch = next_epoch();
+    }
+    pow.difficulty_bits = bits;
+    pow.epoch = epoch;
+    Ok(HarderOutcome::Changed)
+}
+
+/// Make joining easier again: back to riverctl's default difficulty. The epoch
+/// stays (nothing needs invalidating, and entries made under the harder setting
+/// still satisfy the easier one). A no-op at or below the default.
+pub fn make_easier(config: &mut Configuration) -> Result<HarderOutcome, &'static str> {
+    let pow = config
+        .public_admission
+        .as_mut()
+        .and_then(|p| p.pow.as_mut())
+        .ok_or(NOT_OPEN)?;
+    if pow.difficulty_bits <= DEFAULT_DIFFICULTY_BITS {
+        return Ok(HarderOutcome::AtTheDefault);
+    }
+    pow.difficulty_bits = DEFAULT_DIFFICULTY_BITS;
+    Ok(HarderOutcome::Changed)
+}
+
+/// Whether the raid control ("Make joining harder") is offered in the
+/// room-details modal: a Public room that HAS an open policy, to an owner whose
+/// device can sign. Deliberately not behind the build switch: like closing, it
+/// is a defensive control for a room that is already open.
+pub fn show_harder_control(privacy: &PrivacyMode, can_edit: bool, has_policy: bool) -> bool {
+    can_edit && *privacy == PrivacyMode::Public && has_policy
+}
+
 /// Whether the create-room checkbox is offered.
 pub fn show_create_control(enabled: bool) -> bool {
     enabled
@@ -132,6 +211,95 @@ pub fn show_edit_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_config(bits: u8, epoch: u32) -> Configuration {
+        let mut c = Configuration::default();
+        let mut p = default_policy(c.max_recent_messages, epoch);
+        p.pow.as_mut().unwrap().difficulty_bits = bits;
+        c.public_admission = Some(p);
+        c
+    }
+
+    fn pow(c: &Configuration) -> (u8, u32) {
+        let p = c.public_admission.as_ref().unwrap().pow.as_ref().unwrap();
+        (p.difficulty_bits, p.epoch)
+    }
+
+    #[test]
+    fn making_joining_harder_steps_two_bits_and_draws_a_new_epoch() {
+        let mut c = open_config(20, 7);
+        let before = c.clone();
+        let mut draws = vec![7, 7, 9].into_iter(); // the first two repeat the held epoch
+        assert_eq!(
+            make_harder(&mut c, || draws.next().unwrap()),
+            Ok(HarderOutcome::Changed)
+        );
+        assert_eq!(pow(&c), (22, 9), "two more bits, an epoch that differs");
+        // Every other setting is as it was.
+        let (mut a, mut b) = (before, c);
+        a.public_admission.as_mut().unwrap().pow = None;
+        b.public_admission.as_mut().unwrap().pow = None;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn making_joining_harder_stops_at_the_ceiling() {
+        assert_eq!(harder_bits(20), Some(22));
+        assert_eq!(harder_bits(26), Some(28));
+        assert_eq!(harder_bits(27), Some(28)); // never past the ceiling
+        assert_eq!(harder_bits(28), None);
+        assert_eq!(harder_bits(32), None);
+        const {
+            assert!(
+                MAX_JOIN_DIFFICULTY_BITS < river_core::room_state::provisional::MAX_DIFFICULTY_BITS
+            )
+        };
+        let mut c = open_config(28, 1);
+        let before = c.clone();
+        assert_eq!(make_harder(&mut c, || 2), Ok(HarderOutcome::AtTheTop));
+        assert_eq!(c, before, "nothing changes at the top, the epoch included");
+    }
+
+    /// The room was closed while the edit waited: it refuses, and changes nothing.
+    #[test]
+    fn a_closed_room_cannot_be_made_harder_or_easier() {
+        let mut closed = Configuration::default();
+        assert_eq!(make_harder(&mut closed, || 5), Err(NOT_OPEN));
+        assert_eq!(make_easier(&mut closed), Err(NOT_OPEN));
+        assert!(closed.public_admission.is_none());
+        // An open policy with no proof of work admits nobody: nothing to tune.
+        let mut no_pow = open_config(20, 1);
+        no_pow.public_admission.as_mut().unwrap().pow = None;
+        assert_eq!(make_harder(&mut no_pow, || 5), Err(NOT_OPEN));
+    }
+
+    #[test]
+    fn making_joining_easier_goes_back_to_the_default_and_keeps_the_epoch() {
+        let mut c = open_config(26, 11);
+        assert_eq!(make_easier(&mut c), Ok(HarderOutcome::Changed));
+        assert_eq!(pow(&c), (DEFAULT_DIFFICULTY_BITS, 11));
+        assert_eq!(make_easier(&mut c), Ok(HarderOutcome::AtTheDefault));
+        let mut below = open_config(10, 3);
+        assert_eq!(make_easier(&mut below), Ok(HarderOutcome::AtTheDefault));
+        assert_eq!(pow(&below), (10, 3));
+    }
+
+    #[test]
+    fn the_raid_control_is_for_open_public_rooms_the_owner_can_sign_for() {
+        assert!(show_harder_control(&PrivacyMode::Public, true, true));
+        assert!(
+            !show_harder_control(&PrivacyMode::Public, true, false),
+            "closed"
+        );
+        assert!(
+            !show_harder_control(&PrivacyMode::Private, true, true),
+            "private"
+        );
+        assert!(
+            !show_harder_control(&PrivacyMode::Public, false, true),
+            "not the owner"
+        );
+    }
 
     #[test]
     fn defaults_match_riverctl() {
@@ -342,6 +510,22 @@ mod tests {
             value("MIN_USER_BANS_WHEN_OPEN"),
             MIN_USER_BANS_WHEN_OPEN as u64
         );
+    }
+
+    /// The raid control renders through `show_harder_control` with the room's own
+    /// policy and the owner gate, and never mentions the build switch: it must
+    /// stay available in a release build, for a room that is already open.
+    #[test]
+    fn the_raid_control_is_gated_on_an_open_room_and_the_owner_only() {
+        let edit: String =
+            crate::util::strip_comments(include_str!("../components/room_list/edit_room_modal.rs"))
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+        let call = "show_harder_control(&config.privacy_mode,*user_can_edit.read(),config.public_admission.is_some(),){MakeJoiningHarderField";
+        // Exactly the owner gate and the room's own policy: a build-switch term
+        // added to the condition would no longer match.
+        assert!(edit.contains(call), "the control's gate changed");
     }
 
     /// The call sites that decide whether the open actions are offered pass the

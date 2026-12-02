@@ -1949,11 +1949,7 @@ pub fn Conversation() -> Element {
                 }
                 // Which authors the reader may ban as newcomers. One context
                 // per pass; a reader who may not ban builds nothing per group.
-                if let Ok(ctx) = newcomer_ban::BanContext::new(
-                    room_state,
-                    &key,
-                    room_data.self_verifying_key().as_ref(),
-                ) {
+                if let Some(ctx) = newcomer_ban::ban_context_for(room_data, &key) {
                     for item in groups.iter_mut() {
                         if let DisplayItem::Messages(group) = item {
                             group.can_ban_newcomer = ctx.can_ban(group.author_id);

@@ -156,6 +156,38 @@ pub(crate) fn newcomers_of(state: &ChatRoomStateV1, owner_vk: &VerifyingKey) -> 
         .collect()
 }
 
+/// The context for offering the ban to this reader in this room, or `None` when
+/// it is not offered at all: the reader must be the owner or an owner deputy AND
+/// this device must hold a key to sign it with (a device with only the public key
+/// would offer a ban that always fails). The one rule both the message menu and
+/// the members panel use.
+pub(crate) fn ban_context_for(
+    room_data: &crate::room_data::RoomData,
+    owner_vk: &VerifyingKey,
+) -> Option<BanContext> {
+    BanContext::new(
+        &room_data.room_state,
+        owner_vk,
+        room_data.self_verifying_key().as_ref(),
+    )
+    .ok()
+    .filter(|_| room_data.signing_key().is_some())
+}
+
+/// The pending request, taken (cleared) only when it is still exactly `expected`:
+/// a confirm click is handled in a deferred closure, and by then the question may
+/// have been cancelled, answered, replaced by another, or closed by a room switch.
+pub(crate) fn take_matching(
+    pending: &mut Option<PendingNewcomerBan>,
+    expected: &PendingNewcomerBan,
+) -> Option<PendingNewcomerBan> {
+    if pending.as_ref() == Some(expected) {
+        pending.take()
+    } else {
+        None
+    }
+}
+
 /// The reason the menu does not offer the ban on `author`, or `None`.
 pub(crate) fn ban_refusal(
     state: &ChatRoomStateV1,
@@ -391,8 +423,13 @@ pub(crate) fn NewcomerBanDialog() -> Element {
                         onclick: move |_| {
                             let p = p.clone();
                             crate::util::defer(move || {
-                                *PENDING_NEWCOMER_BAN.write() = None;
-                                execute(p);
+                                // Still the question that was asked, or nothing: a
+                                // closed or replaced request must not ban.
+                                let taken = PENDING_NEWCOMER_BAN
+                                    .with_mut(|current| take_matching(current, &p));
+                                if let Some(p) = taken {
+                                    execute(p);
+                                }
                             });
                         },
                         "Ban newcomer"
@@ -533,6 +570,81 @@ mod tests {
         }
         assert_eq!(mounts.len(), 1, "mounts: {mounts:?}");
         assert!(mounts[0].ends_with("components/app.rs"), "{:?}", mounts[0]);
+    }
+
+    fn pending(target: u8) -> PendingNewcomerBan {
+        PendingNewcomerBan {
+            room: key(1).verifying_key(),
+            target: id(target),
+            name: format!("n{target}"),
+        }
+    }
+
+    /// A confirm click bans only if the question is still the one that was asked.
+    #[test]
+    fn a_confirm_bans_only_the_question_still_pending() {
+        let asked = pending(5);
+        let mut cur = Some(asked.clone());
+        assert_eq!(take_matching(&mut cur, &asked), Some(asked.clone()));
+        assert!(cur.is_none(), "the question is cleared by the take");
+        // Already answered or cancelled: nothing to take, nothing to ban.
+        assert_eq!(take_matching(&mut cur, &asked), None);
+        // Replaced by a question about someone else: the old click bans nobody.
+        let mut cur = Some(pending(6));
+        assert_eq!(take_matching(&mut cur, &asked), None);
+        assert_eq!(cur, Some(pending(6)), "the new question is left alone");
+    }
+
+    fn room_with_newcomer() -> crate::room_data::RoomData {
+        let owner = key(1);
+        let mut rooms = crate::room_data::Rooms {
+            map: std::collections::HashMap::new(),
+            current_room_key: None,
+            removed_rooms: std::collections::HashSet::new(),
+            notification_modes: std::collections::HashMap::new(),
+            migrated_rooms: Vec::new(),
+            room_order: Vec::new(),
+        };
+        let vk = rooms.create_new_room_with_name(owner, "R".into(), "Nick".into(), false);
+        let mut room = rooms.map.remove(&vk).expect("the room");
+        room.room_state.provisional.entries.push(entry(&key(5)));
+        room
+    }
+
+    /// Both the menu and the panel go through this: the owner with a key is
+    /// offered the ban; the same owner on a device with only the public half is not.
+    #[test]
+    fn the_ban_needs_a_signing_key_wherever_it_is_offered() {
+        let owner_vk = key(1).verifying_key();
+        let mut room = room_with_newcomer();
+        let ctx = ban_context_for(&room, &owner_vk).expect("the owner with a key");
+        assert!(ctx.can_ban(id(5)));
+        room.self_sk = None;
+        room.self_vk = Some(owner_vk);
+        assert!(
+            ban_context_for(&room, &owner_vk).is_none(),
+            "no key to sign with"
+        );
+    }
+
+    /// Neither surface builds the context itself, so neither can skip the key check.
+    #[test]
+    fn the_menu_and_the_panel_both_use_the_one_rule() {
+        for (name, src) in [
+            ("conversation.rs", include_str!("../conversation.rs")),
+            ("members.rs", include_str!("../members.rs")),
+        ] {
+            let prod = crate::util::strip_comments(src);
+            let prod = prod.split("\nmod tests").next().unwrap();
+            assert!(
+                prod.contains("ban_context_for("),
+                "{name} must use ban_context_for"
+            );
+            assert!(
+                !prod.contains("BanContext::new("),
+                "{name} builds a BanContext itself, so it could skip the key check"
+            );
+        }
     }
 
     #[test]

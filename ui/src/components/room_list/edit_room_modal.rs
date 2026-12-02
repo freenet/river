@@ -230,6 +230,15 @@ pub fn EditRoomModal() -> Element {
                         ) {
                             AnyoneCanJoinField { config: config.clone() }
                         }
+                        // The raid control: for a room that is already open, even in a
+                        // release build (it is defensive, like closing).
+                        if crate::util::open_admission::show_harder_control(
+                            &config.privacy_mode,
+                            *user_can_edit.read(),
+                            config.public_admission.is_some(),
+                        ) {
+                            MakeJoiningHarderField { config: config.clone() }
+                        }
 
                         // Read-only room info
                         if let Some(room_data) = editing_room.read().as_ref() {
@@ -956,6 +965,144 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
                         }
                         button {
                             "data-testid": "edit-room-anyone-can-join-cancel-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
+                            onclick: move |_| {
+                                crate::util::defer(move || confirming.set(None));
+                            },
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+            ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// What the owner was asked in the raid control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RaidStep {
+    Harder,
+    Easier,
+}
+
+/// "Make joining harder" / "Make easier again" for an open room: the current
+/// difficulty, and each step behind a confirmation that says what it does.
+/// Harder is one step more proof-of-work AND a new epoch, so every newcomer in
+/// the room is removed (their entries stop satisfying the policy) with their
+/// messages, and a proof made earlier no longer counts. Applied through the
+/// settings-edit queue, to the configuration held when it is signed: a room
+/// closed meanwhile refuses, and a room already at the top does nothing.
+#[component]
+fn MakeJoiningHarderField(config: Configuration) -> Element {
+    use crate::util::open_admission::{
+        harder_bits, make_easier, make_harder, DEFAULT_DIFFICULTY_BITS, MAX_JOIN_DIFFICULTY_BITS,
+    };
+    let config_error = use_signal(|| None::<String>);
+    let mut confirming = use_signal(|| None::<RaidStep>);
+    let Some(current) = config
+        .public_admission
+        .as_ref()
+        .and_then(|p| p.pow.as_ref())
+        .map(|p| p.difficulty_bits)
+    else {
+        return rsx! {};
+    };
+    let next = harder_bits(current);
+    let can_ease = current > DEFAULT_DIFFICULTY_BITS;
+
+    let commit = move |step: RaidStep| {
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            "Joining difficulty",
+            move |c, _| {
+                match step {
+                    RaidStep::Harder => make_harder(c, rand::random::<u32>),
+                    RaidStep::Easier => make_easier(c),
+                }
+                .map(|_| ())
+                .map_err(str::to_string)
+            },
+            move |refusal| report_edit_result(config_error, refusal),
+        );
+    };
+
+    rsx! {
+        div { class: "mb-4",
+            p { class: "block text-sm font-medium text-text-muted mb-1", "Joining difficulty" }
+            p {
+                "data-testid": "edit-room-join-difficulty",
+                class: "text-sm text-text mb-2",
+                "Newcomers solve a puzzle of {current} bits to join."
+            }
+            div { class: "flex flex-wrap gap-2",
+                if let Some(next) = next {
+                    button {
+                        "data-testid": "edit-room-make-harder-button",
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg text-sm font-semibold border border-border-hover text-text hover:bg-surface",
+                        onclick: move |_| {
+                            crate::util::defer(move || confirming.set(Some(RaidStep::Harder)))
+                        },
+                        "Make joining harder ({current} to {next} bits)"
+                    }
+                } else {
+                    p { class: "text-xs text-text-muted",
+                        "This is the hardest setting available here ({MAX_JOIN_DIFFICULTY_BITS} bits)."
+                    }
+                }
+                if can_ease {
+                    button {
+                        "data-testid": "edit-room-make-easier-button",
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface",
+                        onclick: move |_| {
+                            crate::util::defer(move || confirming.set(Some(RaidStep::Easier)))
+                        },
+                        "Make easier again ({current} to {DEFAULT_DIFFICULTY_BITS} bits)"
+                    }
+                }
+            }
+            if let Some(step) = confirming() {
+                div {
+                    "data-testid": "edit-room-raid-confirm",
+                    class: "mt-2 p-3 bg-surface border border-border rounded-xl",
+                    p { class: "text-sm text-text mb-2",
+                        match step {
+                            RaidStep::Harder => format!(
+                                "Joining goes from {current} to {} bits, and the puzzle starts over. \
+                                 Everyone who joined without an invitation is removed from the room now, \
+                                 together with their messages, and a proof solved earlier no longer works: \
+                                 they have to solve the new, harder puzzle to come back. Invited members \
+                                 and their messages are not touched.",
+                                next.unwrap_or(current)
+                            ),
+                            RaidStep::Easier => format!(
+                                "Joining goes from {current} back to {DEFAULT_DIFFICULTY_BITS} bits, \
+                                 the default. Nobody is removed."
+                            ),
+                        }
+                    }
+                    div { class: "flex gap-2",
+                        button {
+                            "data-testid": "edit-room-raid-confirm-button",
+                            class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
+                            onclick: move |_| {
+                                crate::util::defer(move || {
+                                    confirming.set(None);
+                                    commit(step);
+                                });
+                            },
+                            match step {
+                                RaidStep::Harder => "Make joining harder",
+                                RaidStep::Easier => "Make joining easier",
+                            }
+                        }
+                        button {
+                            "data-testid": "edit-room-raid-cancel-button",
                             class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
                             onclick: move |_| {
                                 crate::util::defer(move || confirming.set(None));
