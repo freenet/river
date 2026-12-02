@@ -2,7 +2,7 @@
 
 All notable changes to riverctl will be documented in this file.
 
-## [0.2.32] - Unreleased
+## [0.2.32] - 2026-12-02
 
 ### Added
 - `message list --format json` and `message stream` events carry a `mentions`
