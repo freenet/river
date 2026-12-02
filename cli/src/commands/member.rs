@@ -556,27 +556,43 @@ struct InviterFields {
 }
 
 /// The owner has no member record and so no inviter. The key is `None` when the
-/// inviter has no key in state (pruned, or an owner without a `member_info`
-/// record).
+/// inviter has no key in state (an unverified state; on verified state every
+/// non-owner inviter is a member record, and the owner's key is the room id). A
+/// consumer that cannot follow the chain to the member it is looking for must
+/// treat that member as NOT reached.
 fn inviter_fields(
     room_state: &river_core::room_state::ChatRoomStateV1,
     deputies: &RoomDeputies<'_>,
     id: MemberId,
 ) -> InviterFields {
-    let Some(inviter) = room_state
+    // The LAST record for the id, like every other lookup of a member.
+    let Some(record) = room_state
         .members
         .members
         .iter()
+        .rev()
         .find(|m| m.member.id() == id)
-        .map(|m| m.member.invited_by)
     else {
         return InviterFields::default();
     };
+    let inviter = record.member.invited_by;
+    // The inviter's key comes from the member records, or is the owner's. Never
+    // from a provisional (proof-of-work) entry, which can never invite anyone.
+    let key = room_state
+        .members
+        .members
+        .iter()
+        .rev()
+        .find(|m| m.member.id() == inviter)
+        .map(|m| m.member.member_vk)
+        .or_else(|| {
+            (inviter == record.member.owner_member_id)
+                .then(|| deputies.verifying_key(inviter))
+                .flatten()
+        });
     InviterFields {
         id: Some(inviter.to_string()),
-        verifying_key: deputies
-            .verifying_key(inviter)
-            .map(|vk| bs58::encode(vk.as_bytes()).into_string()),
+        verifying_key: key.map(|vk| bs58::encode(vk.as_bytes()).into_string()),
     }
 }
 
@@ -1138,6 +1154,14 @@ mod tests {
                 MemberInfo::new_public(bob_id, 1, "Bob".to_string()),
                 &bob,
             ));
+        // Give the owner a member_info record so the owner has a row.
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(owner_id, 1, "Owner".to_string()),
+                &owner,
+            ));
         let key_of = |k: &SigningKey| bs58::encode(k.verifying_key().as_bytes()).into_string();
         let rows = rows_json(&state, &owner);
 
@@ -1148,17 +1172,20 @@ mod tests {
         assert_ne!(bob_row["invited_by"], owner_id.to_string());
         assert_eq!(bob_row["invited_by_verifying_key"], key_of(&alice));
         assert_ne!(bob_row["invited_by_verifying_key"], key_of(&owner));
-        // The owner, if listed, has no inviter.
-        if let Some(owner_row) = rows.get(&owner_id.to_string()) {
-            assert!(owner_row["invited_by"].is_null());
-            assert!(owner_row["invited_by_verifying_key"].is_null());
-        }
+        // The owner has a row and no inviter. Alice's inviter key is the owner's.
+        let owner_row = rows
+            .get(&owner_id.to_string())
+            .expect("the owner has a row once it has a member_info record");
+        assert!(owner_row["invited_by"].is_null());
+        assert!(owner_row["invited_by_verifying_key"].is_null());
+        assert_eq!(alice_row["invited_by_verifying_key"], key_of(&owner));
     }
 
-    /// An inviter who has no key in state (pruned) still shows as an id, with a
-    /// null key, so a walker knows to stop.
+    /// An inviter who is not a member record (only possible in an unverified
+    /// state) shows as an id with a null key, so a walker knows to stop. A
+    /// provisional entry is never used as an inviter's key.
     #[test]
-    fn a_pruned_inviter_reports_an_id_and_no_key() {
+    fn an_inviter_with_no_member_record_reports_an_id_and_no_key() {
         use ed25519_dalek::SigningKey;
         use river_core::room_state::member::{AuthorizedMember, Member};
         let (owner, mut state, _alice, _spam) = room_with_provisional();

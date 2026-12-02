@@ -275,9 +275,10 @@ signed record) and `invited_by_verifying_key` (the inviter's full base58 key).
 Both are `null` for the owner and for provisional (proof-of-work) rows, which
 have no inviter until sponsored; the key is also `null` when the inviter has no
 key in state. Walk invite chains and decide whom to trust with the KEY, not the
-8-character ID, which can be ground to collide. An upward walk can end at an
-inviter with no row of their own (a pruned inviter, or an owner without a
-`member_info` record): stop there. `debug room-state` gains `deputy_grant_count` and `deputy_grants`.
+8-character ID, which can be ground to collide. A member row exists only for a member with a `member_info` record, so an inviter
+(or an owner) without one has a key but no row, and an upward walk cannot
+continue past them. Stop there, and treat a walk that did not reach the member
+you are looking for as NOT reaching them. `debug room-state` gains `deputy_grant_count` and `deputy_grants`.
 
 Caveats:
 
