@@ -691,12 +691,55 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // `count` newcomers join the current room, each with a message dated
+    // `ahead_secs` seconds AHEAD of now (a clock ahead of ours), through the join
+    // path the UI uses. Messages newer than any a newcomer sends now are what makes
+    // the room turn the next newcomer away. False if one is refused.
+    set_hook(
+        "addFutureNewcomers",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |count: u32, ahead_secs: u32| {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            let mut done = false;
+            with_current_room_mut(|room, owner_vk| {
+                let now = crate::util::get_current_system_time();
+                let at = now + std::time::Duration::from_secs(ahead_secs as u64);
+                let mut state = room.room_state.clone();
+                for i in 0..count {
+                    let sk = SigningKey::from_bytes(&[(0xd0 + i) as u8; 32]);
+                    let Ok(req) =
+                        check_admission_status(&state, owner_vk, &sk.verifying_key(), None, now)
+                    else {
+                        return;
+                    };
+                    let mut solver =
+                        PowSolver::new(owner_vk, &sk.verifying_key(), &req, req.difficulty_bits);
+                    let entry = loop {
+                        if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                            break entry_for_nonce(owner_vk, &sk, nonce);
+                        }
+                    };
+                    let Ok(sub) =
+                        build_submission(&state, owner_vk, &sk, &entry, "ahead", "Ahead", at)
+                    else {
+                        return;
+                    };
+                    state = sub.state_after;
+                }
+                room.room_state = state;
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
     // `count` provisional bans of distinct keys, signed by the current room's
-    // owner, dated `ago_secs` seconds ago, are held by the room (as if learned from
+    // owner, dated `ago_secs` seconds ago (negative: ahead), are held by the room (as if learned from
     // the network). False without an owner key.
     set_hook(
         "addProvisionalBans",
-        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |count: u32, ago_secs: u32| {
+        Closure::<dyn FnMut(u32, i32) -> bool>::new(move |count: u32, ago_secs: i32| {
             use river_core::room_state::member::MemberId;
             use river_core::room_state::provisional::{AuthorizedProvisionalBan, ProvisionalBan};
             let mut done = false;
@@ -705,8 +748,13 @@ pub fn install_test_hooks() {
                     return;
                 };
                 let owner_vk = sk.verifying_key();
-                let at = crate::util::get_current_system_time()
-                    - std::time::Duration::from_secs(ago_secs as u64);
+                let now = crate::util::get_current_system_time();
+                let secs = std::time::Duration::from_secs(ago_secs.unsigned_abs() as u64);
+                let at = if ago_secs >= 0 {
+                    now - secs
+                } else {
+                    now + secs
+                };
                 let held = room.room_state.provisional.bans.len() as u32;
                 for i in 0..count {
                     let target = SigningKey::from_bytes(&[(0xc0 + held + i) as u8; 32]);
