@@ -664,6 +664,72 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The current room's owner signs new newcomer limits (`max_provisional`,
+    // `max_provisional_messages`) into its open policy, as the owner would with
+    // riverctl. Nothing is cleaned up, so the newcomers the room holds stay.
+    // False without an owner key or an open policy.
+    set_hook(
+        "setCurrentRoomNewcomerLimits",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |slots: u32, messages: u32| {
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let mut config = room.room_state.configuration.configuration.clone();
+                let Some(policy) = config.public_admission.as_mut() else {
+                    return;
+                };
+                policy.max_provisional = slots;
+                policy.max_provisional_messages = messages;
+                config.configuration_version += 1;
+                room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // `count` provisional bans of distinct keys, signed by the current room's
+    // owner, dated `ago_secs` seconds ago, are held by the room (as if learned from
+    // the network). False without an owner key.
+    set_hook(
+        "addProvisionalBans",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |count: u32, ago_secs: u32| {
+            use river_core::room_state::member::MemberId;
+            use river_core::room_state::provisional::{AuthorizedProvisionalBan, ProvisionalBan};
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let owner_vk = sk.verifying_key();
+                let at = crate::util::get_current_system_time()
+                    - std::time::Duration::from_secs(ago_secs as u64);
+                let held = room.room_state.provisional.bans.len() as u32;
+                for i in 0..count {
+                    let target = SigningKey::from_bytes(&[(0xc0 + held + i) as u8; 32]);
+                    room.room_state
+                        .provisional
+                        .bans
+                        .push(AuthorizedProvisionalBan::new(
+                            &owner_vk,
+                            ProvisionalBan {
+                                banned_by: MemberId::from(&owner_vk),
+                                banned_at: at.into(),
+                                target: MemberId::from(&target.verifying_key()),
+                            },
+                            &sk,
+                        ));
+                }
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
     // JSON of the current room's `public_admission` policy ("null" when it has none, "" without a room).
     set_hook(
         "currentRoomAdmission",
