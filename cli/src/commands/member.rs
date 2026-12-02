@@ -130,6 +130,7 @@ pub async fn execute(command: MemberCommands, api: ApiClient, format: OutputForm
             // UI's badge is viewer-scoped and routinely misread as room-wide).
             let deputies = RoomDeputies::new(&room_state, &owner_vk, &secrets);
             let deputized_by = deputies.deputizers_by_deputy();
+            let inviters = inviter_map(&room_state);
 
             // One row per MEMBER, not per `member_info` record: `verify`
             // deliberately accepts several records for the same member
@@ -192,6 +193,7 @@ pub async fn execute(command: MemberCommands, api: ApiClient, format: OutputForm
                                 &own_deputies,
                                 &granted_by,
                                 verifying_key.as_deref(),
+                                inviters.get(&party.member_id).map(String::as_str),
                             )
                         })
                         .collect();
@@ -533,7 +535,25 @@ fn ids_to_strings(ids: &[MemberId]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
+/// Who invited each member, by member id: the `invited_by` of each member's
+/// `AuthorizedMember` record. The owner is not a member record, so has no entry.
+fn inviter_map(
+    room_state: &river_core::room_state::ChatRoomStateV1,
+) -> std::collections::HashMap<String, String> {
+    room_state
+        .members
+        .members
+        .iter()
+        .map(|m| (m.member.id().to_string(), m.member.invited_by.to_string()))
+        .collect()
+}
+
 /// One row of `member list --format json`.
+///
+/// `invited_by` is the inviter's member id. It is `null` for the owner (nobody
+/// invited them) and for provisional (open-admission) rows, which have no
+/// inviter: they entered by proof of work, and become invited by their sponsor
+/// only once sponsored.
 ///
 /// A published output contract, so it lives in a testable helper rather than
 /// inline in the command: `member_id` and `nickname` predate the deputy
@@ -549,8 +569,10 @@ fn member_list_json(
     own_deputies: &[MemberId],
     granted_by: &[MemberId],
     verifying_key: Option<&str>,
+    invited_by: Option<&str>,
 ) -> serde_json::Value {
     serde_json::json!({
+        "invited_by": invited_by,
         "member_id": party.member_id,
         // The base58 ed25519 public key — the collision-proof identity, matching
         // `identity whoami`'s `verifying_key` field. `null` (not "") when no key
@@ -636,7 +658,7 @@ fn member_list_human(
 /// `"provisional": true`. A provisional member has no deputy relationships.
 /// Member rows do not carry the `provisional` key at all.
 fn provisional_member_json(party: &DeputyParty, verifying_key: Option<&str>) -> serde_json::Value {
-    let mut row = member_list_json(party, &[], &[], verifying_key);
+    let mut row = member_list_json(party, &[], &[], verifying_key, None);
     row["provisional"] = serde_json::Value::Bool(true);
     row
 }
@@ -818,7 +840,8 @@ mod tests {
             in_room: true,
             retains_ban_authority: false,
         };
-        let json = member_list_json(&party, &[b], &[], Some("SoMeBaSe58Key"));
+        let json = member_list_json(&party, &[b], &[], Some("SoMeBaSe58Key"), Some("INVITER1"));
+        assert_eq!(json["invited_by"], "INVITER1");
         assert_eq!(json["member_id"], a.to_string());
         assert_eq!(json["nickname"], "Alice");
         assert_eq!(json["deputies"][0], b.to_string());
@@ -839,7 +862,8 @@ mod tests {
             in_room: true,
             retains_ban_authority: false,
         };
-        let json = member_list_json(&anonymous, &[], &[a], None);
+        let json = member_list_json(&anonymous, &[], &[a], None, None);
+        assert!(json["invited_by"].is_null(), "null, present, for an owner");
         assert_eq!(json["nickname"], "");
         assert!(!json["nickname"].is_null());
         assert_eq!(json["deputized_by"][0], a.to_string());
@@ -989,12 +1013,16 @@ mod tests {
         );
         assert!(row["deputies"].as_array().unwrap().is_empty());
         assert!(row["deputized_by"].as_array().unwrap().is_empty());
+        assert!(
+            row.get("invited_by").is_some() && row["invited_by"].is_null(),
+            "a provisional row has no inviter: null, present"
+        );
         // Member rows do not carry the key at all.
         let (mparty, _, _, mkey) = members
             .iter()
             .find(|(p, ..)| p.nickname.as_deref() == Some("Alice"))
             .unwrap();
-        let mrow = member_list_json(mparty, &[], &[], mkey.as_deref());
+        let mrow = member_list_json(mparty, &[], &[], mkey.as_deref(), None);
         assert!(mrow.get("provisional").is_none());
         let alice_id: MemberId = alice.verifying_key().into();
         assert_eq!(mrow["member_id"], alice_id.to_string());
@@ -1006,5 +1034,36 @@ mod tests {
         let id: MemberId = SigningKey::from_bytes(&[5u8; 32]).verifying_key().into();
         assert_eq!(ids_to_strings(&[id]), vec![id.to_string()]);
         assert!(ids_to_strings(&[]).is_empty());
+    }
+
+    /// `invited_by` comes from each member's own record, and survives a JSON
+    /// round trip as the inviter's member id.
+    #[test]
+    fn inviter_map_reads_the_member_records_and_round_trips() {
+        let (owner, state, alice, _spam) = room_with_provisional();
+        let map = inviter_map(&state);
+        let alice_id: MemberId = alice.verifying_key().into();
+        let owner_id: MemberId = owner.verifying_key().into();
+        assert_eq!(map.get(&alice_id.to_string()), Some(&owner_id.to_string()));
+        assert!(
+            !map.contains_key(&owner_id.to_string()),
+            "the owner has no member record, so no inviter"
+        );
+        let party = DeputyParty {
+            member_id: alice_id.to_string(),
+            nickname: Some("Alice".into()),
+            is_owner: false,
+            in_room: true,
+            retains_ban_authority: false,
+        };
+        let row = member_list_json(
+            &party,
+            &[],
+            &[],
+            None,
+            map.get(&alice_id.to_string()).map(String::as_str),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&row.to_string()).unwrap();
+        assert_eq!(parsed["invited_by"], owner_id.to_string());
     }
 }
