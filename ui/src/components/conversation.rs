@@ -31,6 +31,7 @@ use crate::util::{
     date_separator_labels, format_utc_as_full_datetime, format_utc_as_local_time,
     get_current_system_time, local_message_date, local_today,
 };
+use owner_notice::OwnerNewcomerNotice;
 pub(crate) mod avatar;
 mod emoji_picker;
 mod history_scroll;
@@ -39,6 +40,7 @@ mod markdown;
 mod mention;
 mod message_input;
 mod newcomer_limit;
+mod owner_notice;
 
 /// How many dropped-message markers the newcomer note holds for `room` (a test hook reads it).
 #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
@@ -2862,6 +2864,9 @@ pub fn Conversation() -> Element {
                     }
                 })
             }
+
+            // Launch gate 2: owner notice for an open room under pressure.
+            OwnerNewcomerNotice {}
 
             // Message area with constrained width
             // Outer div handles flex sizing; inner div handles scrolling.

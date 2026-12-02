@@ -64,6 +64,12 @@ type RiverTestHooks = {
   raiseMemberRoomPolicy(kind: "open" | "hard" | "full", bits: number, epoch: number): boolean;
   // The current room's owner device signs a new open-admission policy as another device (or riverctl) would: `bits` in `epoch`, or none at all with `close`. False without such a room.
   editCurrentRoomPolicyElsewhere(bits: number, epoch: number, close: boolean): boolean;
+  // The current room's owner signs new newcomer limits (max_provisional, max_provisional_messages) into its open policy; nothing is cleaned up. False without an owner key or an open policy.
+  setCurrentRoomNewcomerLimits(slots: number, messages: number): boolean;
+  // `count` newcomers join the current room, each with a message dated `aheadSecs` ahead of now. False if one is refused.
+  addFutureNewcomers(count: number, aheadSecs: number): boolean;
+  // `count` provisional bans of distinct keys, signed by the owner and dated `agoSecs` ago (negative: ahead), are held by the current room. False without an owner key.
+  addProvisionalBans(count: number, agoSecs: number): boolean;
   // Nonces the join's solver reports tried so far (0 when not solving).
   powTried(): number;
   // Whether the last worker pool was handed the page's compiled wasm module (workers then neither fetch nor compile it).
@@ -102,6 +108,8 @@ type RiverTestHooks = {
   actAsFixtureOwner(): Promise<boolean>;
   // The same, as a full member the owner invited (not a deputy).
   actAsInvitedMember(): Promise<boolean>;
+  // As actAsInvitedMember, but the member is an owner deputy: may ban newcomers, may not change the settings.
+  actAsFixtureDeputy(): Promise<boolean>;
   // How many dropped-message markers the newcomer note holds for the current room.
   newcomerMarkerCount(): number;
   // The current room under a new contract key, as a room-contract re-key leaves it.

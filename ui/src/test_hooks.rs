@@ -341,6 +341,64 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // As `actAsInvitedMember`, but the member is an owner DEPUTY (the owner's
+    // signed member info lists them): a reader who may ban newcomers and may not
+    // change the room's settings. Resolves as above.
+    set_hook(
+        "actAsFixtureDeputy",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, room_key| {
+                        use river_core::room_state::member::MemberId;
+                        use river_core::room_state::member_info::{
+                            AuthorizedMemberInfo, MemberInfo,
+                        };
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        let member_sk = SigningKey::from_bytes(&[0x78; 32]);
+                        room.room_state.members.members.push(AuthorizedMember::new(
+                            river_core::room_state::member::Member {
+                                owner_member_id: (*room_key).into(),
+                                invited_by: (*room_key).into(),
+                                member_vk: member_sk.verifying_key(),
+                            },
+                            &owner_sk,
+                        ));
+                        let owner_id = MemberId::from(room_key);
+                        let version = room
+                            .room_state
+                            .member_info
+                            .member_info
+                            .iter()
+                            .filter(|i| i.member_info.member_id == owner_id)
+                            .map(|i| i.member_info.version)
+                            .max()
+                            .map_or(1, |v| v + 1);
+                        let mut info = MemberInfo::new_public(owner_id, version, "Owner".into());
+                        info.deputies = vec![MemberId::from(&member_sk.verifying_key())];
+                        room.room_state
+                            .member_info
+                            .member_info
+                            .push(AuthorizedMemberInfo::new(info, &owner_sk));
+                        room.self_vk = Some(member_sk.verifying_key());
+                        room.self_sk = Some(member_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsFixtureDeputy: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
     // How many dropped-message markers the newcomer note holds for the current room.
     set_hook(
         "newcomerMarkerCount",
@@ -661,6 +719,120 @@ pub fn install_test_hooks() {
                 })
             },
         )
+        .into_js_value(),
+    );
+
+    // The current room's owner signs new newcomer limits (`max_provisional`,
+    // `max_provisional_messages`) into its open policy, as the owner would with
+    // riverctl. Nothing is cleaned up, so the newcomers the room holds stay.
+    // False without an owner key or an open policy.
+    set_hook(
+        "setCurrentRoomNewcomerLimits",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |slots: u32, messages: u32| {
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let mut config = room.room_state.configuration.configuration.clone();
+                let Some(policy) = config.public_admission.as_mut() else {
+                    return;
+                };
+                policy.max_provisional = slots;
+                policy.max_provisional_messages = messages;
+                config.configuration_version += 1;
+                room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // `count` newcomers join the current room, each with a message dated
+    // `ahead_secs` seconds AHEAD of now (a clock ahead of ours), through the join
+    // path the UI uses. Messages newer than any a newcomer sends now are what makes
+    // the room turn the next newcomer away. False if one is refused.
+    set_hook(
+        "addFutureNewcomers",
+        Closure::<dyn FnMut(u32, u32) -> bool>::new(move |count: u32, ahead_secs: u32| {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            let mut done = false;
+            with_current_room_mut(|room, owner_vk| {
+                let now = crate::util::get_current_system_time();
+                let at = now + std::time::Duration::from_secs(ahead_secs as u64);
+                let mut state = room.room_state.clone();
+                for i in 0..count {
+                    let sk = SigningKey::from_bytes(&[(0xd0 + i) as u8; 32]);
+                    let Ok(req) =
+                        check_admission_status(&state, owner_vk, &sk.verifying_key(), None, now)
+                    else {
+                        return;
+                    };
+                    let mut solver =
+                        PowSolver::new(owner_vk, &sk.verifying_key(), &req, req.difficulty_bits);
+                    let entry = loop {
+                        if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                            break entry_for_nonce(owner_vk, &sk, nonce);
+                        }
+                    };
+                    let Ok(sub) =
+                        build_submission(&state, owner_vk, &sk, &entry, "ahead", "Ahead", at)
+                    else {
+                        return;
+                    };
+                    state = sub.state_after;
+                }
+                room.room_state = state;
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // `count` provisional bans of distinct keys, signed by the current room's
+    // owner, dated `ago_secs` seconds ago (negative: ahead), are held by the room (as if learned from
+    // the network). False without an owner key.
+    set_hook(
+        "addProvisionalBans",
+        Closure::<dyn FnMut(u32, i32) -> bool>::new(move |count: u32, ago_secs: i32| {
+            use river_core::room_state::member::MemberId;
+            use river_core::room_state::provisional::{AuthorizedProvisionalBan, ProvisionalBan};
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = room.signing_key().cloned() else {
+                    return;
+                };
+                let owner_vk = sk.verifying_key();
+                let now = crate::util::get_current_system_time();
+                let secs = std::time::Duration::from_secs(ago_secs.unsigned_abs() as u64);
+                let at = if ago_secs >= 0 {
+                    now - secs
+                } else {
+                    now + secs
+                };
+                let held = room.room_state.provisional.bans.len() as u32;
+                for i in 0..count {
+                    let target = SigningKey::from_bytes(&[(0xc0 + held + i) as u8; 32]);
+                    room.room_state
+                        .provisional
+                        .bans
+                        .push(AuthorizedProvisionalBan::new(
+                            &owner_vk,
+                            ProvisionalBan {
+                                banned_by: MemberId::from(&owner_vk),
+                                banned_at: at.into(),
+                                target: MemberId::from(&target.verifying_key()),
+                            },
+                            &sk,
+                        ));
+                }
+                done = true;
+            });
+            done
+        })
         .into_js_value(),
     );
 
