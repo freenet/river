@@ -984,22 +984,62 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
 enum RaidStep {
     Harder,
     Easier,
+    NewRound,
 }
 
-/// "Make joining harder" / "Make easier again" for an open room: the current
-/// difficulty, and each step behind a confirmation that says what it does.
-/// Harder is one step more proof-of-work AND a new epoch, so every newcomer in
-/// the room is removed (their entries stop satisfying the policy) with their
-/// messages, and a proof made earlier no longer counts. Applied through the
-/// settings-edit queue, to the configuration held when it is signed: a room
-/// closed meanwhile refuses, and a room already at the top does nothing.
+/// A question put to the owner: the step and the difficulty it was asked FOR,
+/// captured when the button was clicked. Confirming applies exactly this, so a
+/// confirm made after the room moved on does not step further.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RaidQuestion {
+    step: RaidStep,
+    bits: u8,
+}
+
+/// What the confirmation says. Exact: under a new epoch every newcomer's entry
+/// stops satisfying the policy and their messages go with them (a provisional
+/// author's message is kept only while its author's entry stands), and a proof
+/// made earlier passes again only by chance, about once in 2^bits.
+fn raid_confirmation(q: RaidQuestion, current: u8) -> String {
+    use crate::util::open_admission::phone_wait_phrase;
+    let wait = phone_wait_phrase(q.bits);
+    let bits = q.bits;
+    let removal = format!(
+        "Everyone who joined without an invitation is removed from the room now, \
+         together with their messages, and a proof solved earlier no longer works \
+         (it would pass only by chance, about once in 2^{bits}): they have to solve the new \
+         puzzle to come back. Invited members and their messages are not touched."
+    );
+    match q.step {
+        RaidStep::Harder => {
+            format!("Joining goes from {current} to {bits} bits ({wait}), and the puzzle starts over. {removal}")
+        }
+        RaidStep::NewRound => {
+            format!("The puzzle starts over at {bits} bits ({wait}). {removal}")
+        }
+        RaidStep::Easier => format!(
+            "Joining goes from {current} back to {bits} bits ({wait}), the default. Nobody is removed."
+        ),
+    }
+}
+
+/// "Make joining harder", "New puzzle round" and "Make easier again" for an open
+/// room: the current difficulty, and each step behind a confirmation that says
+/// what it does. A new epoch (with or without more bits) removes every newcomer
+/// with their messages and invalidates proofs made earlier; harder is capped at
+/// the highest difficulty a phone can still solve, so the new round is the control
+/// that works at any difficulty. Applied through the settings-edit queue, to the
+/// configuration held when it is signed: a room closed meanwhile refuses, and a
+/// room already as hard as asked is left alone and says so.
 #[component]
 fn MakeJoiningHarderField(config: Configuration) -> Element {
     use crate::util::open_admission::{
-        harder_bits, make_easier, make_harder, DEFAULT_DIFFICULTY_BITS, MAX_JOIN_DIFFICULTY_BITS,
+        harder_bits, make_easier_to, make_harder_to, new_round, ALREADY_EASY, ALREADY_THERE,
+        DEFAULT_DIFFICULTY_BITS, MAX_JOIN_DIFFICULTY_BITS,
     };
     let config_error = use_signal(|| None::<String>);
-    let mut confirming = use_signal(|| None::<RaidStep>);
+    let mut note = use_signal(|| None::<String>);
+    let mut confirming = use_signal(|| None::<RaidQuestion>);
     let Some(current) = config
         .public_admission
         .as_ref()
@@ -1011,7 +1051,7 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
     let next = harder_bits(current);
     let can_ease = current > DEFAULT_DIFFICULTY_BITS;
 
-    let commit = move |step: RaidStep| {
+    let commit = move |q: RaidQuestion| {
         let Some(owner_key) = modal_room() else {
             return;
         };
@@ -1019,15 +1059,38 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
             owner_key,
             "Joining difficulty",
             move |c, _| {
-                match step {
-                    RaidStep::Harder => make_harder(c, rand::random::<u32>),
-                    RaidStep::Easier => make_easier(c),
+                match q.step {
+                    RaidStep::Harder => make_harder_to(c, q.bits, rand::random::<u32>),
+                    RaidStep::Easier => make_easier_to(c, q.bits),
+                    RaidStep::NewRound => new_round(c, rand::random::<u32>),
                 }
-                .map(|_| ())
                 .map_err(str::to_string)
             },
-            move |refusal| report_edit_result(config_error, refusal),
+            move |refusal| {
+                // Already as hard (or as easy) as asked: another device got
+                // there first. That is the result the owner wanted, so say so
+                // instead of showing a failure.
+                let settled = matches!(
+                    refusal.as_deref(),
+                    Some(r) if r == ALREADY_THERE || r == ALREADY_EASY
+                );
+                if settled {
+                    crate::util::defer(move || {
+                        crate::util::try_set(note, refusal);
+                    });
+                    report_edit_result(config_error, None);
+                } else {
+                    report_edit_result(config_error, refusal);
+                }
+            },
         );
+    };
+
+    let ask = move |q: RaidQuestion| {
+        crate::util::defer(move || {
+            note.set(None);
+            confirming.set(Some(q));
+        })
     };
 
     rsx! {
@@ -1044,15 +1107,22 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
                         "data-testid": "edit-room-make-harder-button",
                         r#type: "button",
                         class: "px-3 py-1.5 rounded-lg text-sm font-semibold border border-border-hover text-text hover:bg-surface",
-                        onclick: move |_| {
-                            crate::util::defer(move || confirming.set(Some(RaidStep::Harder)))
-                        },
+                        onclick: move |_| ask(RaidQuestion { step: RaidStep::Harder, bits: next }),
                         "Make joining harder ({current} to {next} bits)"
                     }
                 } else {
-                    p { class: "text-xs text-text-muted",
-                        "This is the hardest setting available here ({MAX_JOIN_DIFFICULTY_BITS} bits)."
+                    p {
+                        "data-testid": "edit-room-join-at-top",
+                        class: "text-xs text-text-muted",
+                        "{current} bits is as hard as joining is made from here (the highest is {MAX_JOIN_DIFFICULTY_BITS}): harder puzzles lock phones out. A new puzzle round still removes the newcomers and stockpiled proofs."
                     }
+                }
+                button {
+                    "data-testid": "edit-room-new-round-button",
+                    r#type: "button",
+                    class: "px-3 py-1.5 rounded-lg text-sm font-semibold border border-border-hover text-text hover:bg-surface",
+                    onclick: move |_| ask(RaidQuestion { step: RaidStep::NewRound, bits: current }),
+                    "New puzzle round (same {current} bits)"
                 }
                 if can_ease {
                     button {
@@ -1060,45 +1130,37 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
                         r#type: "button",
                         class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface",
                         onclick: move |_| {
-                            crate::util::defer(move || confirming.set(Some(RaidStep::Easier)))
+                            ask(RaidQuestion { step: RaidStep::Easier, bits: DEFAULT_DIFFICULTY_BITS })
                         },
                         "Make easier again ({current} to {DEFAULT_DIFFICULTY_BITS} bits)"
                     }
                 }
             }
-            if let Some(step) = confirming() {
+            if let Some(q) = confirming() {
                 div {
                     "data-testid": "edit-room-raid-confirm",
                     class: "mt-2 p-3 bg-surface border border-border rounded-xl",
-                    p { class: "text-sm text-text mb-2",
-                        match step {
-                            RaidStep::Harder => format!(
-                                "Joining goes from {current} to {} bits, and the puzzle starts over. \
-                                 Everyone who joined without an invitation is removed from the room now, \
-                                 together with their messages, and a proof solved earlier no longer works: \
-                                 they have to solve the new, harder puzzle to come back. Invited members \
-                                 and their messages are not touched.",
-                                next.unwrap_or(current)
-                            ),
-                            RaidStep::Easier => format!(
-                                "Joining goes from {current} back to {DEFAULT_DIFFICULTY_BITS} bits, \
-                                 the default. Nobody is removed."
-                            ),
-                        }
-                    }
+                    p { class: "text-sm text-text mb-2", {raid_confirmation(q, current)} }
                     div { class: "flex gap-2",
                         button {
                             "data-testid": "edit-room-raid-confirm-button",
                             class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
                             onclick: move |_| {
                                 crate::util::defer(move || {
+                                    // Check and clear: only the question still
+                                    // pending is applied, and only once, so a
+                                    // double click or a stale confirm does nothing.
+                                    if confirming.try_peek().ok().map(|g| *g) != Some(Some(q)) {
+                                        return;
+                                    }
                                     confirming.set(None);
-                                    commit(step);
+                                    commit(q);
                                 });
                             },
-                            match step {
+                            match q.step {
                                 RaidStep::Harder => "Make joining harder",
                                 RaidStep::Easier => "Make joining easier",
+                                RaidStep::NewRound => "Start a new round",
                             }
                         }
                         button {
@@ -1111,6 +1173,9 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
                         }
                     }
                 }
+            }
+            if let Some(n) = note() {
+                p { "data-testid": "edit-room-raid-note", class: "text-xs text-text-muted mt-1", "{n}" }
             }
             ConfigError { error: config_error() }
         }
@@ -1872,6 +1937,74 @@ fn ShortLinkCopy(owner_vk: VerifyingKey) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_raid_confirmation_states_the_bits_the_wait_and_the_removal() {
+        let harder = raid_confirmation(
+            RaidQuestion {
+                step: RaidStep::Harder,
+                bits: 24,
+            },
+            22,
+        );
+        assert!(
+            harder.starts_with("Joining goes from 22 to 24 bits (about 40 seconds on a phone"),
+            "{harder}"
+        );
+        assert!(
+            harder.contains("removed from the room now, together with their messages"),
+            "{harder}"
+        );
+        assert!(harder.contains("about once in 2^24"), "{harder}");
+        let round = raid_confirmation(
+            RaidQuestion {
+                step: RaidStep::NewRound,
+                bits: 32,
+            },
+            32,
+        );
+        assert!(
+            round.starts_with("The puzzle starts over at 32 bits (about "),
+            "{round}"
+        );
+        assert!(round.contains("minutes"), "{round}");
+        assert!(round.contains("together with their messages"), "{round}");
+        let easier = raid_confirmation(
+            RaidQuestion {
+                step: RaidStep::Easier,
+                bits: 20,
+            },
+            24,
+        );
+        assert!(
+            easier.starts_with("Joining goes from 24 back to 20 bits ("),
+            "{easier}"
+        );
+        assert!(easier.ends_with("Nobody is removed."), "{easier}");
+    }
+
+    /// Confirming applies the question asked (check and clear), and the edit it
+    /// queues carries the bits captured at click time, never recomputed.
+    #[test]
+    fn the_raid_confirm_is_check_and_clear_and_carries_the_clicked_bits() {
+        let src = include_str!("edit_room_modal.rs");
+        let body = src
+            .split("fn MakeJoiningHarderField")
+            .nth(1)
+            .and_then(|r| r.split("/// The checkbox. The click's default").next())
+            .expect("the component");
+        let squashed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            squashed.contains(
+                "if confirming.try_peek().ok().map(|g| *g) != Some(Some(q)) { return; } confirming.set(None); commit(q);"
+            ),
+            "the confirm must check the question is still pending, clear it, then apply it"
+        );
+        assert!(
+            squashed.contains("RaidStep::Harder => make_harder_to(c, q.bits, rand::random::<u32>)"),
+            "harder applies the bits asked for"
+        );
+    }
     use crate::room_data::test_minimal_room_data;
     use ed25519_dalek::SigningKey;
 

@@ -115,71 +115,111 @@ pub fn open_allowed(on: bool, has_policy: bool, enabled: bool) -> bool {
 pub const DIFFICULTY_STEP_BITS: u8 = 2;
 
 /// The highest difficulty the UI sets. The contract allows 32 (riverctl too), but
-/// a browser solves a proof by hashing, and past this a newcomer on a phone waits
-/// for minutes or never gets in, which is a lockout, not a speed bump.
-pub const MAX_JOIN_DIFFICULTY_BITS: u8 = 28;
+/// a browser solves a proof by hashing. Measured on a phone proxy
+/// (`pow-difficulty.md`): about 42 s median at 24 bits, ~11 minutes at 28, and a
+/// real phone can be slower. Past this an honest newcomer on a phone is locked
+/// out while a GPU still solves it in a blink; what stops a raid is the NEW
+/// EPOCH (see [`new_round`]), not more bits.
+pub const MAX_JOIN_DIFFICULTY_BITS: u8 = 24;
+
+/// Median seconds to solve `bits` of proof of work on the measured phone proxy
+/// (6x CPU throttle, the UI's solver loop): 2.6 s at 20 bits, doubling per bit.
+pub fn phone_median_seconds(bits: u8) -> f64 {
+    2.6 * 2f64.powi(bits as i32 - 20)
+}
+
+/// A rough figure for the confirmation text: how long a phone typically takes.
+pub fn phone_wait_phrase(bits: u8) -> String {
+    let secs = phone_median_seconds(bits);
+    let phrase = if secs < 10.0 {
+        format!("{} seconds", secs.round().max(1.0))
+    } else if secs < 90.0 {
+        format!("{} seconds", (secs / 5.0).round() * 5.0)
+    } else {
+        format!("{} minutes", (secs / 60.0).round().max(2.0))
+    };
+    format!("about {phrase} on a phone, and longer on a slow one")
+}
 
 /// The difficulty "Make joining harder" would set from `current`, `None` when
-/// `current` is already at the top.
+/// `current` is already at (or above) the top.
 pub fn harder_bits(current: u8) -> Option<u8> {
     (current < MAX_JOIN_DIFFICULTY_BITS)
         .then(|| (current + DIFFICULTY_STEP_BITS).min(MAX_JOIN_DIFFICULTY_BITS))
 }
 
-/// Why a raid-control edit made no change to the policy.
-#[derive(Debug, PartialEq, Eq)]
-pub enum HarderOutcome {
-    Changed,
-    /// Already at the highest difficulty the UI sets.
-    AtTheTop,
-    /// Already at the default difficulty (for "easier").
-    AtTheDefault,
-}
-
 /// The room's policy was removed (the room was closed) or has no proof of work,
-/// so there is nothing to make harder.
+/// so there is nothing to change.
 pub const NOT_OPEN: &str = "This room is no longer open to anyone, so there is nothing to change.";
+/// Joining was already at least as hard as asked (made harder elsewhere meanwhile).
+pub const ALREADY_THERE: &str = "Joining is already at least that hard, so nothing was changed.";
+/// Joining was already at the default or easier.
+pub const ALREADY_EASY: &str =
+    "Joining is already at the default difficulty or easier, so nothing was changed.";
 
-/// Make joining harder: one step more difficulty and a NEW epoch, so a proof
-/// made earlier (stockpiled ahead of a raid) no longer counts. Every other
-/// setting is kept. Refuses when the room has no open policy (it was closed
-/// meanwhile); a no-op at the top. `next_epoch` is drawn until it differs from
-/// the held one.
-pub fn make_harder(
+fn pow_of(
     config: &mut Configuration,
-    mut next_epoch: impl FnMut() -> u32,
-) -> Result<HarderOutcome, &'static str> {
-    let pow = config
+) -> Result<&mut river_core::room_state::provisional::PowPolicy, &'static str> {
+    config
         .public_admission
         .as_mut()
         .and_then(|p| p.pow.as_mut())
-        .ok_or(NOT_OPEN)?;
-    let Some(bits) = harder_bits(pow.difficulty_bits) else {
-        return Ok(HarderOutcome::AtTheTop);
-    };
+        .ok_or(NOT_OPEN)
+}
+
+fn fresh_epoch(held: u32, mut next_epoch: impl FnMut() -> u32) -> u32 {
     let mut epoch = next_epoch();
-    while epoch == pow.epoch {
+    while epoch == held {
         epoch = next_epoch();
     }
-    pow.difficulty_bits = bits;
-    pow.epoch = epoch;
-    Ok(HarderOutcome::Changed)
+    epoch
 }
 
-/// Make joining easier again: back to riverctl's default difficulty. The epoch
-/// stays (nothing needs invalidating, and entries made under the harder setting
-/// still satisfy the easier one). A no-op at or below the default.
-pub fn make_easier(config: &mut Configuration) -> Result<HarderOutcome, &'static str> {
-    let pow = config
-        .public_admission
-        .as_mut()
-        .and_then(|p| p.pow.as_mut())
-        .ok_or(NOT_OPEN)?;
-    if pow.difficulty_bits <= DEFAULT_DIFFICULTY_BITS {
-        return Ok(HarderOutcome::AtTheDefault);
+/// Make joining harder: `to` bits (never above the ceiling) and a NEW epoch, so a
+/// proof made earlier (stockpiled ahead of a raid) no longer counts. Every other
+/// setting is kept. Refuses when the room has no open policy (closed meanwhile);
+/// when it is already at least `to` (another device got there first) nothing
+/// changes and [`ALREADY_THERE`] says so, which callers treat as done, so a retry
+/// cannot step it up a second time. The epoch is drawn until it differs from the
+/// held one.
+pub fn make_harder_to(
+    config: &mut Configuration,
+    to: u8,
+    next_epoch: impl FnMut() -> u32,
+) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    let to = to.min(MAX_JOIN_DIFFICULTY_BITS);
+    if pow.difficulty_bits >= to {
+        return Err(ALREADY_THERE);
     }
-    pow.difficulty_bits = DEFAULT_DIFFICULTY_BITS;
-    Ok(HarderOutcome::Changed)
+    pow.epoch = fresh_epoch(pow.epoch, next_epoch);
+    pow.difficulty_bits = to;
+    Ok(())
+}
+
+/// A new puzzle round: a new epoch with the difficulty as it is. It is what
+/// stops stockpiled proofs, whatever the difficulty, so it is offered whenever the
+/// room is open, at or above the ceiling too (riverctl can set up to 32).
+pub fn new_round(
+    config: &mut Configuration,
+    next_epoch: impl FnMut() -> u32,
+) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    pow.epoch = fresh_epoch(pow.epoch, next_epoch);
+    Ok(())
+}
+
+/// Make joining easier again: down to `floor` bits (the UI passes riverctl's
+/// default). The epoch stays: nothing needs invalidating, and entries made at more
+/// bits still satisfy fewer. At or below `floor` nothing changes
+/// ([`ALREADY_EASY`]).
+pub fn make_easier_to(config: &mut Configuration, floor: u8) -> Result<(), &'static str> {
+    let pow = pow_of(config)?;
+    if pow.difficulty_bits <= floor {
+        return Err(ALREADY_EASY);
+    }
+    pow.difficulty_bits = floor;
+    Ok(())
 }
 
 /// Whether the raid control ("Make joining harder") is offered in the
@@ -226,15 +266,12 @@ mod tests {
     }
 
     #[test]
-    fn making_joining_harder_steps_two_bits_and_draws_a_new_epoch() {
+    fn making_joining_harder_sets_the_target_bits_and_draws_a_new_epoch() {
         let mut c = open_config(20, 7);
         let before = c.clone();
         let mut draws = vec![7, 7, 9].into_iter(); // the first two repeat the held epoch
-        assert_eq!(
-            make_harder(&mut c, || draws.next().unwrap()),
-            Ok(HarderOutcome::Changed)
-        );
-        assert_eq!(pow(&c), (22, 9), "two more bits, an epoch that differs");
+        assert_eq!(make_harder_to(&mut c, 22, || draws.next().unwrap()), Ok(()));
+        assert_eq!(pow(&c), (22, 9), "the target bits, an epoch that differs");
         // Every other setting is as it was.
         let (mut a, mut b) = (before, c);
         a.public_admission.as_mut().unwrap().pow = None;
@@ -245,43 +282,110 @@ mod tests {
     #[test]
     fn making_joining_harder_stops_at_the_ceiling() {
         assert_eq!(harder_bits(20), Some(22));
-        assert_eq!(harder_bits(26), Some(28));
-        assert_eq!(harder_bits(27), Some(28)); // never past the ceiling
-        assert_eq!(harder_bits(28), None);
+        assert_eq!(harder_bits(22), Some(24));
+        assert_eq!(harder_bits(23), Some(24)); // never past the ceiling
+        assert_eq!(harder_bits(24), None);
         assert_eq!(harder_bits(32), None);
-        const {
-            assert!(
-                MAX_JOIN_DIFFICULTY_BITS < river_core::room_state::provisional::MAX_DIFFICULTY_BITS
-            )
-        };
-        let mut c = open_config(28, 1);
+        assert_eq!(
+            MAX_JOIN_DIFFICULTY_BITS, 24,
+            "28 locks phones out (~11 min median)"
+        );
+        // A target above the ceiling is clamped to it.
+        let mut c = open_config(20, 1);
+        assert_eq!(make_harder_to(&mut c, 30, || 2), Ok(()));
+        assert_eq!(pow(&c).0, 24);
+        // At the ceiling, or above it (riverctl sets up to 32), nothing changes.
+        for bits in [24, 28, 32] {
+            let mut c = open_config(bits, 1);
+            let before = c.clone();
+            assert_eq!(make_harder_to(&mut c, 24, || 2), Err(ALREADY_THERE));
+            assert_eq!(
+                c, before,
+                "{bits} bits: nothing changes, the epoch included"
+            );
+        }
+    }
+
+    /// Another device made it harder first: this edit does not step it up again.
+    #[test]
+    fn a_room_already_at_least_as_hard_is_left_alone() {
+        let mut c = open_config(22, 5);
         let before = c.clone();
-        assert_eq!(make_harder(&mut c, || 2), Ok(HarderOutcome::AtTheTop));
-        assert_eq!(c, before, "nothing changes at the top, the epoch included");
+        assert_eq!(make_harder_to(&mut c, 22, || 9), Err(ALREADY_THERE));
+        assert_eq!(make_harder_to(&mut c, 20, || 9), Err(ALREADY_THERE));
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn a_new_round_changes_only_the_epoch_at_any_difficulty() {
+        for bits in [20, 24, 29, 32] {
+            let mut c = open_config(bits, 3);
+            let before = c.clone();
+            let mut draws = vec![3, 4].into_iter();
+            assert_eq!(new_round(&mut c, || draws.next().unwrap()), Ok(()));
+            assert_eq!(pow(&c), (bits, 4), "{bits} bits kept, the epoch replaced");
+            let (mut a, mut b) = (before, c);
+            a.public_admission.as_mut().unwrap().pow = None;
+            b.public_admission.as_mut().unwrap().pow = None;
+            assert_eq!(a, b);
+        }
     }
 
     /// The room was closed while the edit waited: it refuses, and changes nothing.
     #[test]
-    fn a_closed_room_cannot_be_made_harder_or_easier() {
+    fn a_closed_room_cannot_be_changed_by_any_raid_edit() {
         let mut closed = Configuration::default();
-        assert_eq!(make_harder(&mut closed, || 5), Err(NOT_OPEN));
-        assert_eq!(make_easier(&mut closed), Err(NOT_OPEN));
+        assert_eq!(make_harder_to(&mut closed, 22, || 5), Err(NOT_OPEN));
+        assert_eq!(new_round(&mut closed, || 5), Err(NOT_OPEN));
+        assert_eq!(
+            make_easier_to(&mut closed, DEFAULT_DIFFICULTY_BITS),
+            Err(NOT_OPEN)
+        );
         assert!(closed.public_admission.is_none());
         // An open policy with no proof of work admits nobody: nothing to tune.
         let mut no_pow = open_config(20, 1);
         no_pow.public_admission.as_mut().unwrap().pow = None;
-        assert_eq!(make_harder(&mut no_pow, || 5), Err(NOT_OPEN));
+        assert_eq!(make_harder_to(&mut no_pow, 22, || 5), Err(NOT_OPEN));
     }
 
     #[test]
-    fn making_joining_easier_goes_back_to_the_default_and_keeps_the_epoch() {
-        let mut c = open_config(26, 11);
-        assert_eq!(make_easier(&mut c), Ok(HarderOutcome::Changed));
+    fn making_joining_easier_goes_to_the_floor_and_keeps_the_epoch() {
+        let mut c = open_config(24, 11);
+        assert_eq!(make_easier_to(&mut c, DEFAULT_DIFFICULTY_BITS), Ok(()));
         assert_eq!(pow(&c), (DEFAULT_DIFFICULTY_BITS, 11));
-        assert_eq!(make_easier(&mut c), Ok(HarderOutcome::AtTheDefault));
+        assert_eq!(
+            make_easier_to(&mut c, DEFAULT_DIFFICULTY_BITS),
+            Err(ALREADY_EASY)
+        );
         let mut below = open_config(10, 3);
-        assert_eq!(make_easier(&mut below), Ok(HarderOutcome::AtTheDefault));
+        assert_eq!(
+            make_easier_to(&mut below, DEFAULT_DIFFICULTY_BITS),
+            Err(ALREADY_EASY)
+        );
         assert_eq!(pow(&below), (10, 3));
+    }
+
+    #[test]
+    fn the_phone_wait_follows_the_measurements() {
+        // pow-difficulty.md, phone proxy: 2.6 s median at 20 bits, 42 s at 24.
+        assert!((phone_median_seconds(20) - 2.6).abs() < 0.01);
+        assert!((phone_median_seconds(24) - 41.6).abs() < 0.1);
+        assert_eq!(
+            phone_wait_phrase(20),
+            "about 3 seconds on a phone, and longer on a slow one"
+        );
+        assert_eq!(
+            phone_wait_phrase(22),
+            "about 10 seconds on a phone, and longer on a slow one"
+        );
+        assert_eq!(
+            phone_wait_phrase(24),
+            "about 40 seconds on a phone, and longer on a slow one"
+        );
+        assert!(
+            phone_wait_phrase(28).contains("minutes"),
+            "28 bits is minutes"
+        );
     }
 
     #[test]

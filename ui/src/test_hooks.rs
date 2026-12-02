@@ -624,6 +624,44 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The owner device of the current room signs a new open-admission policy,
+    // as another device of the owner (or riverctl) would: `bits` in `epoch`, or,
+    // with `close`, no policy at all. Moves the configuration version on. False
+    // without such a room.
+    set_hook(
+        "editCurrentRoomPolicyElsewhere",
+        Closure::<dyn FnMut(u32, u32, bool) -> bool>::new(
+            move |bits: u32, epoch: u32, close: bool| {
+                let Some(owner) = CURRENT_ROOM.peek().owner_key else {
+                    return false;
+                };
+                ROOMS.with_mut(|rooms| {
+                    let Some(room) = rooms.map.get_mut(&owner) else {
+                        return false;
+                    };
+                    let Some(sk) = room.signing_key().cloned() else {
+                        return false;
+                    };
+                    let mut config = room.room_state.configuration.configuration.clone();
+                    config.configuration_version += 1;
+                    if close {
+                        config.public_admission = None;
+                    } else if let Some(pow) = config
+                        .public_admission
+                        .as_mut()
+                        .and_then(|p| p.pow.as_mut())
+                    {
+                        pow.difficulty_bits = bits as u8;
+                        pow.epoch = epoch;
+                    }
+                    room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                    true
+                })
+            },
+        )
+        .into_js_value(),
+    );
+
     // JSON of the current room's `public_admission` policy ("null" when it has none, "" without a room).
     set_hook(
         "currentRoomAdmission",
