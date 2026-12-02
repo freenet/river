@@ -96,6 +96,10 @@ type RiverTestHooks = {
   roomMessageCount(text: string): number;
   // A member sponsors the visitor who joined the open fixture room (the newcomer entry becomes a member record).
   sponsorSelf(): void;
+  // The visitor who joined the open fixture room now acts as its owner (the newcomer entry their key made stays).
+  actAsFixtureOwner(): Promise<boolean>;
+  // The same, as a full member the owner invited (not a deputy).
+  actAsInvitedMember(): Promise<boolean>;
   // How many dropped-message markers the newcomer note holds for the current room.
   newcomerMarkerCount(): number;
   // The current room under a new contract key, as a room-contract re-key leaves it.

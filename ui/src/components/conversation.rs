@@ -291,6 +291,9 @@ struct MessageGroup {
     /// The menu offers "Ban newcomer" for this author (set after grouping, from
     /// the room: [`newcomer_ban::can_ban_newcomer`]).
     can_ban_newcomer: bool,
+    /// The author is a newcomer (a provisional member): shown with a "new"
+    /// badge, the same one the members panel's Newcomers group carries.
+    is_newcomer: bool,
     /// The first message's time, for the day separators. The header's time is
     /// NOT this: it describes the first message still rendered, which a
     /// pending delete can change (see [`header_time_labels`]).
@@ -880,6 +883,7 @@ fn group_messages(
                 author_impersonation,
                 is_self,
                 can_ban_newcomer: false,
+                is_newcomer: false,
                 first_time: message_time,
                 messages: vec![grouped_message],
             }));
@@ -1930,6 +1934,19 @@ pub fn Conversation() -> Element {
                         fallback_now: Utc::now(),
                     },
                 );
+                // Who is a newcomer, for every reader (the "new" badge).
+                let newcomer_ids: std::collections::HashSet<MemberId> =
+                    newcomer_ban::newcomers_of(room_state, &key)
+                        .into_iter()
+                        .map(|n| n.id)
+                        .collect();
+                if !newcomer_ids.is_empty() {
+                    for item in groups.iter_mut() {
+                        if let DisplayItem::Messages(group) = item {
+                            group.is_newcomer = newcomer_ids.contains(&group.author_id);
+                        }
+                    }
+                }
                 // Which authors the reader may ban as newcomers. One context
                 // per pass; a reader who may not ban builds nothing per group.
                 if let Ok(ctx) = newcomer_ban::BanContext::new(
@@ -3604,7 +3621,6 @@ pub fn Conversation() -> Element {
                 }
             }
 
-            newcomer_ban::NewcomerBanDialog {}
             // Delete confirmation modal
             if pending_delete.read().is_some() {
                 div {
@@ -3993,6 +4009,10 @@ fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str
         }
     }
 }
+
+/// What the "new" badge says it is, on hover and to a screen reader.
+pub(crate) const NEWCOMER_BADGE_TOOLTIP: &str =
+    "New: joined without an invitation, limited until a member sponsors them";
 
 /// A role tag after an author's name ("OWNER", "DEPUTY"): small outlined
 /// caps, an optional line icon, its tooltip also its accessible label.
@@ -4468,6 +4488,11 @@ fn MessageGroupComponent(
                                             // nicknames are stripped of emoji by
                                             // `crate::util::display_name`.
                                             {group.author_badge.as_ref().map(|badge| name_tag("message-author-deputy-badge", badge.tooltip(), Some(SHIELD_ICON_PATH), "Deputy"))}
+                                            // Newcomer tag: joined without an invitation, so
+                                            // limited until a member sponsors them.
+                                            if group.is_newcomer {
+                                                {name_tag("message-newcomer-badge", NEWCOMER_BADGE_TOOLTIP.to_string(), None, "new")}
+                                            }
                                             // Impersonation warning, after the tags.
                                             // The tag and the warning are NOT mutually
                                             // exclusive — two deputies whose names

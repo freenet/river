@@ -783,6 +783,9 @@ pub fn App() -> Element {
         EditRoomModal {}
         NotificationModal {}
         MemberInfoModal {}
+        // Mounted here, not in the conversation: the Ban button of the members panel
+        // opens it too, and on a phone the conversation is not on screen then.
+        crate::components::conversation::newcomer_ban::NewcomerBanDialog {}
         CreateRoomModal {}
         DmThreadModal {}
         InviteViaDmPickerModal {}

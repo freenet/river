@@ -382,6 +382,7 @@ const SHEET_ACTIONS: Record<string, string> = {
   "message-reply-button": "mobile-message-action-reply",
   "message-edit-button": "mobile-message-action-edit",
   "message-delete-button": "mobile-message-action-delete",
+  "message-ban-newcomer-button": "mobile-message-action-ban-newcomer",
 };
 
 /// Click one of `row`'s footer controls by its test id, revealing it first.

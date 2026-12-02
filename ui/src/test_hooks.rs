@@ -273,6 +273,74 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The visitor who joined the open fixture room now acts as that room's OWNER
+    // (the newcomer entry their key made stays): the reader who may ban newcomers.
+    // Resolves true once it has landed; false (and an error in the console) when
+    // there is no such room or fixture, so a spec does not go on as someone else.
+    set_hook(
+        "actAsFixtureOwner",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, _| {
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        room.self_vk = Some(owner_sk.verifying_key());
+                        room.self_sk = Some(owner_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsFixtureOwner: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
+    // The same, but as a full member the owner invited (not a deputy): a reader who
+    // sees the room's newcomers and may not ban them. Resolves as above.
+    set_hook(
+        "actAsInvitedMember",
+        Closure::<dyn FnMut() -> js_sys::Promise>::new(move || {
+            js_sys::Promise::new(&mut |resolve, _| {
+                crate::util::defer(move || {
+                    let mut done = false;
+                    with_current_room_mut(|room, room_key| {
+                        let Some(owner_sk) = crate::example_data::fixture_owner_sk("open") else {
+                            return;
+                        };
+                        let member_sk = SigningKey::from_bytes(&[0x77; 32]);
+                        let record = AuthorizedMember::new(
+                            river_core::room_state::member::Member {
+                                owner_member_id: (*room_key).into(),
+                                invited_by: (*room_key).into(),
+                                member_vk: member_sk.verifying_key(),
+                            },
+                            &owner_sk,
+                        );
+                        room.room_state.members.members.push(record);
+                        room.self_vk = Some(member_sk.verifying_key());
+                        room.self_sk = Some(member_sk);
+                        done = true;
+                    });
+                    if !done {
+                        web_sys::console::error_1(
+                            &"__riverTest.actAsInvitedMember: no current room".into(),
+                        );
+                    }
+                    let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(done));
+                });
+            })
+        })
+        .into_js_value(),
+    );
+
     // How many dropped-message markers the newcomer note holds for the current room.
     set_hook(
         "newcomerMarkerCount",
