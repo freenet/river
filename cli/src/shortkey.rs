@@ -66,9 +66,9 @@ pub const WEB_APP_ID: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
 
 /// Whether the shipped River UI opens `?room=<handle>` links. While this is false, `room
 /// short-link` says such links open only in a River release with short-link support. The full
-/// link is always the canonical one to share; a short link is an optional extra, shown only when
-/// this is true and its entry resolves. The UI resolve PR (freenet/river#973) flips it.
-pub const UI_RESOLVES_SHORT_LINKS: bool = false;
+/// link is always the canonical one to share; a short link is an optional extra. True since the
+/// UI resolve (freenet/river#1054) was published in webapp contract version 30000441.
+pub const UI_RESOLVES_SHORT_LINKS: bool = true;
 
 /// How long to wait for the node to answer a resolver GET.
 pub const GET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -608,9 +608,9 @@ mod tests {
     }
 
     #[test]
-    fn short_links_stay_unadvertised_until_the_ui_resolves_them() {
-        // The UI resolve PR flips the constant and this test.
-        assert!(!UI_RESOLVES_SHORT_LINKS);
+    fn short_links_are_marked_as_opening_in_the_published_ui() {
+        // Flipped once the UI resolve (#1054) was published (webapp 30000441).
+        assert!(UI_RESOLVES_SHORT_LINKS);
     }
 
     // ---- review fixes (river#1043) ----

@@ -342,8 +342,8 @@ The handle is not a name and cannot be chosen.
 
 - `riverctl room short-link <room>` prints the full link (the canonical one to
   share; it needs no resolver), the handle, the optional short link
-  (`https://freenet.org/open#<River>/?room=<handle>`, which opens only in a River
-  release with short-link support) and whether the resolver entry exists yet.
+  (`https://freenet.org/open#<River>/?room=<handle>`, which the published River
+  UI resolves) and whether the resolver entry exists yet.
   `--publish` creates the entry if it is missing; running it again does
   nothing. Anyone can publish it, since the contract only accepts a key that
   hashes to the handle. Use this for rooms that already exist.
