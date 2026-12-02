@@ -194,3 +194,72 @@ test("a spike that ages out of the window goes away by itself", async ({ page })
   await expect(probe(page)).toHaveAttribute("data-active", "", { timeout: 40_000 });
   await expect(notice(page)).toHaveCount(0);
 });
+
+// Newcomer turnover: newcomers whose messages are dated now are never refused;
+// each one pushes the oldest newcomer out. The "open" fixture room holds 4
+// newcomers (4 slots, 4 message slots), so the limit is 8 (twice 4) and the
+// notice needs 9 pushed out within 10 minutes. The owner's visitor entry is the
+// first of the 4, so the first 3 joins push nobody out.
+const turnover = (page: Page) => page.getByTestId("owner-notice-turnover");
+
+// Newcomers join one at a time until `n` have been pushed out in all, waiting
+// after each for the notice to have counted it (the client counts what it sees
+// between room updates). Start from a fresh `asOwner` room.
+function flooder(page: Page) {
+  let joined = 0;
+  return async (n: number) => {
+    while (Math.max(0, joined - 3) < n) {
+      expect(await callRiverTest(page, "addCurrentNewcomer")).toBe(true);
+      joined += 1;
+      await expect(probe(page)).toHaveAttribute("data-turnover", `${Math.max(0, joined - 3)}/8`);
+    }
+  };
+}
+
+test("newcomer turnover is told when more than twice the slots are pushed out", async ({ page }) => {
+  const panics = panicsOf(page);
+  await asOwner(page);
+  const pushOut = flooder(page);
+  await expect(probe(page)).toHaveAttribute("data-turnover", "0/8");
+  await pushOut(8); // the limit itself: not yet
+  await expect(probe(page)).toHaveAttribute("data-active", "");
+  await expect(notice(page)).toHaveCount(0);
+  await pushOut(9);
+  await expect(turnover(page)).toBeVisible();
+  await expect(turnover(page)).toContainText("At least 9 newcomers were pushed out of the room's 4 newcomer slots");
+  await expect(page.getByTestId("owner-notice-settings-link")).toBeVisible();
+  expect(panics).toEqual([]);
+});
+
+test("a dismissed turnover notice stays hidden while the same flood goes on", async ({ page }) => {
+  await asOwner(page);
+  const pushOut = flooder(page);
+  await pushOut(9);
+  await expect(turnover(page)).toBeVisible();
+  await dismissOf(turnover(page)).click();
+  await expect(notice(page)).toHaveCount(0);
+  await pushOut(13); // the flood goes on
+  await expect(probe(page)).toHaveAttribute("data-active", /owner-notice-turnover/); // still holds, dismissed
+  await expect(notice(page)).toHaveCount(0);
+});
+
+test("a deputy is told of newcomer turnover, without the settings link", async ({ page }) => {
+  await asOwner(page);
+  const pushOut = flooder(page);
+  await pushOut(9);
+  await expect(turnover(page)).toBeVisible();
+  expect(await callRiverTest(page, "actAsFixtureDeputy")).toBe(true);
+  await expect(notice(page)).toContainText("The room owner can make joining harder");
+  await expect(turnover(page)).toBeVisible();
+  await expect(page.getByTestId("owner-notice-settings-link")).toHaveCount(0);
+});
+
+test("a member is not told of newcomer turnover", async ({ page }) => {
+  await asOwner(page);
+  const pushOut = flooder(page);
+  await pushOut(9);
+  await expect(turnover(page)).toBeVisible(); // the owner sees it ...
+  expect(await callRiverTest(page, "actAsInvitedMember")).toBe(true);
+  await expect(notice(page)).toHaveCount(0); // ... a member, in the same room, does not
+  await expect(probe(page)).toHaveCount(0);
+});

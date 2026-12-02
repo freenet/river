@@ -70,6 +70,8 @@ type RiverTestHooks = {
   addFutureNewcomers(count: number, aheadSecs: number): boolean;
   // `count` provisional bans of distinct keys, signed by the owner and dated `agoSecs` ago (negative: ahead), are held by the current room. False without an owner key.
   addProvisionalBans(count: number, agoSecs: number): boolean;
+  // One more newcomer (a key no earlier call used) joins the current room with a message dated now; a full pool pushes its oldest newcomer out.
+  addCurrentNewcomer(): boolean;
   // Nonces the join's solver reports tried so far (0 when not solving).
   powTried(): number;
   // Whether the last worker pool was handed the page's compiled wasm module (workers then neither fetch nor compile it).
