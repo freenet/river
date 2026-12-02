@@ -16,6 +16,13 @@ Built against river-core 0.6.0 and the new room contract. Rooms migrate to the
 new contract automatically. (This file has no entries between 0.2.23 and this
 one.)
 
+### Added
+- `message list --format json` and `message stream` events carry a `mentions`
+  array: for each mention in `content`, `{start, end, member_id, verifying_key}`,
+  where `start`/`end` are byte offsets into the rendered `content` string (the
+  `@` and the substituted name) and `verifying_key` is `null` when the member
+  does not resolve. Additive; existing fields are unchanged.
+
 ### Changed
 - Times that a room signs (messages, bans) keep their exact signed value
   (`SignedTime`) through encoding and decoding, instead of being rounded
