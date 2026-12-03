@@ -89,6 +89,7 @@ impl World {
                     SealedBytes::public(name.as_bytes().to_vec())
                 },
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             who,
         )

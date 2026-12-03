@@ -3312,6 +3312,7 @@ mod tests {
                 nickname.as_bytes().to_vec(),
             ),
             deputies,
+            kem_public_key: None,
         };
         AuthorizedMemberInfo::new_with_member_key(mi, sk)
     }
@@ -3560,6 +3561,7 @@ mod tests {
                 b"nick".to_vec(),
             ),
             deputies: vec![],
+            kem_public_key: None,
         };
         AuthorizedMemberInfo::new_with_member_key(mi, sk)
     }
@@ -4401,6 +4403,7 @@ mod tests {
                     b"nick".to_vec(),
                 ),
                 deputies,
+                kem_public_key: None,
             };
             AuthorizedMemberInfo::new_with_member_key(mi, sk)
         };
@@ -5613,6 +5616,7 @@ mod tests {
                     b"n".to_vec(),
                 ),
                 deputies,
+                kem_public_key: None,
             };
             AuthorizedMemberInfo::new_with_member_key(mi, sk)
         };
@@ -6227,6 +6231,7 @@ mod tests {
                     version: 0,
                     preferred_nickname: nickname,
                     deputies: vec![],
+                    kem_public_key: None,
                 },
                 sk,
             )
@@ -6252,6 +6257,7 @@ mod tests {
                             version: 0,
                             preferred_nickname: sealed(12, 0),
                             deputies: vec![id(&mod_sk)],
+                            kem_public_key: None,
                         },
                         &owner_sk,
                     )

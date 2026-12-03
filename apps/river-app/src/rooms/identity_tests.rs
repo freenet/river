@@ -57,6 +57,7 @@ fn info(w: &World, version: u32, name: &str) -> AuthorizedMemberInfo {
             version,
             preferred_nickname: SealedBytes::public(name.as_bytes().to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &w.member,
     )

@@ -172,6 +172,7 @@ mod tests {
                 version,
                 preferred_nickname: SealedBytes::public(name.as_bytes().to_vec()),
                 deputies: deputies.iter().map(|d| id(d)).collect(),
+                kem_public_key: None,
             },
             who,
         )

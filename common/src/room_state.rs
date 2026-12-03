@@ -3185,6 +3185,7 @@ mod tests {
             version: 0,
             preferred_nickname: SealedBytes::public("NewUser".to_string().into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let authorized_info = AuthorizedMemberInfo::new_with_member_key(member_info, &joiner_sk);
 

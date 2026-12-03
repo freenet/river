@@ -14,8 +14,8 @@
 //!   delegate, which has no RNG, derives them (see `room_state::secret`).
 
 pub use freenet_crypto::{
-    encapsulate, AlgId, Error as CryptoError, KemCiphertext, KemPublicKey, KemSecretKey,
-    SharedKey, ENCAPS_COINS_LEN,
+    encapsulate, AlgId, Error as CryptoError, KemCiphertext, KemPublicKey, KemSecretKey, SharedKey,
+    ENCAPS_COINS_LEN,
 };
 
 use ed25519_dalek::SigningKey;
@@ -112,5 +112,6 @@ mod tests {
         let pk = member_kem_public(&sk(0x42)).to_bytes();
         assert_eq!(blake3::hash(&pk).to_hex().as_str(), KAT_MEMBER_PK_DIGEST);
     }
-    const KAT_MEMBER_PK_DIGEST: &str = "fcb2aa0ab33ffaefbc2c12d732c20d97c4c4f3720e9de6665f902cd179134f8a";
+    const KAT_MEMBER_PK_DIGEST: &str =
+        "fcb2aa0ab33ffaefbc2c12d732c20d97c4c4f3720e9de6665f902cd179134f8a";
 }

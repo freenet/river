@@ -124,6 +124,7 @@ async fn main() -> Result<()> {
         version: 0,
         preferred_nickname: SealedBytes::public("GitHub Bot".to_string().into_bytes()),
         deputies: Vec::new(),
+        kem_public_key: None,
     };
     let authorized_member_info = AuthorizedMemberInfo::new(member_info, &github_bot_sk);
 

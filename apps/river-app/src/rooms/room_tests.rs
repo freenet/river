@@ -89,6 +89,7 @@ impl Fixture {
                 version: 0,
                 preferred_nickname: self.seal(name),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             who,
         )
@@ -497,6 +498,7 @@ fn a_public_room_reads_without_secrets() {
                 version: 0,
                 preferred_nickname: SealedBytes::public(b"Olive".to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &f.owner,
         ));
