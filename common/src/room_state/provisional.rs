@@ -241,6 +241,9 @@ pub enum AdmissionEvidence {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedProvisionalMember {
     pub provisional: ProvisionalMember,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub signature: Signature,
 }
 
@@ -258,6 +261,9 @@ pub struct ProvisionalBan {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedProvisionalBan {
     pub ban: ProvisionalBan,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub signature: Signature,
 }
 
@@ -1354,7 +1360,7 @@ mod tests {
             "a0d09126e99f1c1e6b07c8f19f16cbe403775ccbe2210ea5a73ee5fd07036aa7a1c9a9fee43e007852b269b346acf274d500e29155fd0c426570d037112d400c"
         );
         let digest = entry_digest(&e);
-        assert_eq!(hex(&digest.0), "b095e5cac73faaaa073a64caa80c4a16");
+        assert_eq!(hex(&digest.0), "65af293e0b21e9d9986e46e4219dc037");
         let mut reversed = digest.0;
         reversed.reverse();
         assert_ne!(digest.0, reversed, "the vector must distinguish byte order");
@@ -1392,11 +1398,11 @@ mod tests {
             "e6e6c777684f72e655b39c49fa5173410197e79b984625f6121ac21acbb76745aa3a666fbbd9305a9ca8815fbb9724366cb2e01efa0c06196473fdaff40d4305"
         );
         let digest = ban_digest(&b);
-        assert_eq!(hex(&digest.0), "248e18100990133c9a202767898d327e");
+        assert_eq!(hex(&digest.0), "e33a11a7c2f02d25041a7347144beba2");
         let mut reversed = digest.0;
         reversed.reverse();
         assert_ne!(digest.0, reversed);
-        assert_eq!(hex(&cbor(&digest)), "50248e18100990133c9a202767898d327e");
+        assert_eq!(hex(&cbor(&digest)), "50e33a11a7c2f02d25041a7347144beba2");
         assert!(b.verify_signature(&o, &o).is_ok());
         // Not replayable as a `UserBan`, nor an entry's signature as a ban's:
         // the signed bytes start with different tags.

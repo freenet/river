@@ -30,9 +30,14 @@ use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::{RoomCipherSpec, SecretVersion};
+use river_core::room_state::provisional::{
+    AdmissionEvidence, AuthorizedProvisionalBan, AuthorizedProvisionalMember, ProvisionalBan,
+    ProvisionalMember,
+};
 use river_core::room_state::secret::{
-    AuthorizedEncryptedSecretForMember, AuthorizedSecretVersionRecord, EncryptedSecretForMemberV1,
-    SecretVersionRecordV1,
+    AuthorizedEncryptedSecretForMember, AuthorizedEncryptedSecretForMemberV2,
+    AuthorizedMemberKeyWrap, AuthorizedSecretVersionRecord, EncryptedSecretForMemberV1,
+    EncryptedSecretForMemberV2, MemberKeyWrapV1, SecretVersionRecordV1,
 };
 use river_core::room_state::upgrade::{AuthorizedUpgradeV1, UpgradeV1};
 use serde::Serialize;
@@ -327,7 +332,7 @@ fn all_cases() -> Vec<Case> {
         let msg = MessageV1 {
             room_owner: MemberId::from(&vk(1)),
             author: MemberId::from(&vk(3)),
-            time: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            time: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).into(),
             content: RoomMessageBody::public("hello river".to_string()),
         };
         let v = AuthorizedMessageV1::new(msg, &invitee);
@@ -375,7 +380,8 @@ fn all_cases() -> Vec<Case> {
         }
         let ban = UserBan {
             owner_member_id: MemberId::from(&vk(1)),
-            banned_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001),
+            banned_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001))
+                .into(),
             banned_user: MemberId::from(&vk(3)),
         };
         let v = AuthorizedUserBan::new(ban, MemberId::from(&vk(1)), &owner);
@@ -425,7 +431,8 @@ fn all_cases() -> Vec<Case> {
         let record = SecretVersionRecordV1 {
             version: 0 as SecretVersion,
             cipher_spec: RoomCipherSpec::Aes256Gcm,
-            created_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002),
+            created_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002))
+                .into(),
         };
         let v = AuthorizedSecretVersionRecord::new(record, &owner);
         cases.push(Case {
@@ -523,6 +530,113 @@ fn all_cases() -> Vec<Case> {
         });
     }
 
+    // 11. AuthorizedProvisionalMember (provisional.rs)
+    {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            provisional: &'a ProvisionalMember,
+            signature: &'a Signature,
+        }
+        let v = AuthorizedProvisionalMember::new(
+            &vk(1),
+            ProvisionalMember {
+                member_vk: vk(4),
+                evidence: AdmissionEvidence::Pow { nonce: 42 },
+            },
+            &sk(4),
+        );
+        cases.push(Case {
+            name: "AuthorizedProvisionalMember",
+            new_bytes: cbor(&v),
+            legacy_bytes: cbor(&Legacy {
+                provisional: &v.provisional,
+                signature: &v.signature,
+            }),
+            signatures: vec![v.signature],
+        });
+    }
+
+    // 12. AuthorizedProvisionalBan (provisional.rs)
+    {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            ban: &'a ProvisionalBan,
+            signature: &'a Signature,
+        }
+        let v = AuthorizedProvisionalBan::new(
+            &vk(1),
+            ProvisionalBan {
+                banned_by: MemberId::from(&vk(1)),
+                banned_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_004))
+                    .into(),
+                target: MemberId::from(&vk(4)),
+            },
+            &owner,
+        );
+        cases.push(Case {
+            name: "AuthorizedProvisionalBan",
+            new_bytes: cbor(&v),
+            legacy_bytes: cbor(&Legacy {
+                ban: &v.ban,
+                signature: &v.signature,
+            }),
+            signatures: vec![v.signature],
+        });
+    }
+
+    // 13. AuthorizedMemberKeyWrap (secret.rs, freenet/river#43)
+    {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            wrap: &'a MemberKeyWrapV1,
+            owner_signature: &'a Signature,
+        }
+        let v = AuthorizedMemberKeyWrap::new(
+            MemberKeyWrapV1 {
+                member_id: MemberId::from(&vk(3)),
+                recipient_key_digest: river_core::pq_wire::kem_public_key_digest(&[5u8; 40]),
+                kem_ciphertext: vec![0xCD; 64],
+            },
+            &owner,
+        );
+        cases.push(Case {
+            name: "AuthorizedMemberKeyWrap",
+            new_bytes: cbor(&v),
+            legacy_bytes: cbor(&Legacy {
+                wrap: &v.wrap,
+                owner_signature: &v.owner_signature,
+            }),
+            signatures: vec![v.owner_signature],
+        });
+    }
+
+    // 14. AuthorizedEncryptedSecretForMemberV2 (secret.rs, freenet/river#43)
+    {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            secret: &'a EncryptedSecretForMemberV2,
+            owner_signature: &'a Signature,
+        }
+        let v = AuthorizedEncryptedSecretForMemberV2::new(
+            EncryptedSecretForMemberV2 {
+                member_id: MemberId::from(&vk(3)),
+                secret_version: 0 as SecretVersion,
+                recipient_key_digest: river_core::pq_wire::kem_public_key_digest(&[5u8; 40]),
+                ciphertext: vec![0xEF; 60],
+            },
+            &owner,
+        );
+        cases.push(Case {
+            name: "AuthorizedEncryptedSecretForMemberV2",
+            new_bytes: cbor(&v),
+            legacy_bytes: cbor(&Legacy {
+                secret: &v.secret,
+                owner_signature: &v.owner_signature,
+            }),
+            signatures: vec![v.owner_signature],
+        });
+    }
+
     cases
 }
 
@@ -533,7 +647,11 @@ fn all_cases() -> Vec<Case> {
 #[test]
 fn every_case_has_a_genuinely_distinct_legacy_encoding() {
     let cases = all_cases();
-    assert_eq!(cases.len(), 10, "all ten changed fields must be covered");
+    assert_eq!(
+        cases.len(),
+        14,
+        "all fourteen changed fields must be covered"
+    );
     for case in &cases {
         assert_ne!(
             case.new_bytes, case.legacy_bytes,
@@ -594,6 +712,13 @@ fn every_changed_type_round_trips_and_accepts_the_legacy_form() {
     }
 
     check!("AuthorizedMember", AuthorizedMember);
+    check!("AuthorizedProvisionalMember", AuthorizedProvisionalMember);
+    check!("AuthorizedProvisionalBan", AuthorizedProvisionalBan);
+    check!("AuthorizedMemberKeyWrap", AuthorizedMemberKeyWrap);
+    check!(
+        "AuthorizedEncryptedSecretForMemberV2",
+        AuthorizedEncryptedSecretForMemberV2
+    );
     check!("AuthorizedMemberInfo", AuthorizedMemberInfo);
     check!("AuthorizedMessageV1", AuthorizedMessageV1);
     check!("AuthorizedConfigurationV1", AuthorizedConfigurationV1);
@@ -800,5 +925,42 @@ fn state_size_saving_matches_the_signature_population() {
     assert!(
         saved > 22_000,
         "expected >22 KB saved across 400 signatures, got {saved}"
+    );
+}
+
+/// Every `Signature` field in room state carries `sig_serde`. The #575 branch
+/// predated the provisional and post-quantum records, and none of the tests
+/// above could see that four signed types had been added without it: a case
+/// table only covers the types someone remembered to list. The web
+/// container's signature is excluded on purpose (see `web_container.rs`).
+#[test]
+fn every_room_state_signature_field_uses_sig_serde() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/room_state");
+    let mut scanned = 0;
+    let mut missing = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.starts_with("pub ") && t.ends_with(": Signature,") {
+                scanned += 1;
+                if i == 0 || lines[i - 1].trim() != r#"#[serde(with = "crate::util::sig_serde")]"# {
+                    missing.push(format!("{}:{}", path.display(), i + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        scanned >= 14,
+        "the scan found only {scanned} signature fields"
+    );
+    assert!(
+        missing.is_empty(),
+        "signature fields without sig_serde: {missing:?}"
     );
 }

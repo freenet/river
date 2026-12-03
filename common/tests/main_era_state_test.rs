@@ -46,10 +46,28 @@ fn main_era_states_verify_and_reserialize_identically() {
         s.verify(s, &params)
             .expect("verify accepts a main-era state");
         assert!(!s.ban_evidence.members.is_empty(), "premise: ban evidence");
-        let hex: String = ser(s).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex, line,
-            "a main-era state must re-serialize byte for byte"
+        // Since freenet/river#575 (shipped in the freenet/river#43 re-key)
+        // signatures encode as CBOR byte strings, so a main-era state no
+        // longer re-serializes byte for byte. What must hold instead: the
+        // re-encoding decodes to the same state and is smaller, the new
+        // contract accepts the re-encoded state, and it refuses the raw old
+        // bytes. That last point is why every whole-state write to the new
+        // key must be re-encoded by new code (`normalized`, never raw old
+        // bytes; `.claude/rules/contract-upgrade.md`).
+        let old: Vec<u8> = (0..line.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+            .collect();
+        let new = ser(s);
+        let back: ChatRoomStateV1 = ciborium::de::from_reader(new.as_slice()).unwrap();
+        assert!(ser(&back) == new, "the re-encoding is stable");
+        assert!(back == *s, "the re-encoding is the same state");
+        assert!(new.len() < old.len(), "byte-string signatures are smaller");
+        s.validate_whole_state(&params, &new)
+            .expect("the re-encoded main-era state is valid");
+        assert!(
+            s.validate_whole_state(&params, &old).is_err(),
+            "the raw main-era bytes are not canonical under the new encoding"
         );
     }
 }

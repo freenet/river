@@ -689,6 +689,7 @@ mod tests {
                 version: 1,
                 preferred_nickname: SealedBytes::public(b"legacy-nick".to_vec()),
                 deputies: vec![],
+                kem_public_key: None,
             },
             &owner_sk,
         );

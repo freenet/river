@@ -612,6 +612,9 @@ pub struct MemberKeyWrapV1 {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct AuthorizedMemberKeyWrap {
     pub wrap: MemberKeyWrapV1,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub owner_signature: Signature,
 }
 
@@ -659,6 +662,9 @@ pub struct EncryptedSecretForMemberV2 {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct AuthorizedEncryptedSecretForMemberV2 {
     pub secret: EncryptedSecretForMemberV2,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub owner_signature: Signature,
 }
 
