@@ -538,15 +538,47 @@ mod tests {
             + start;
         let default = &cargo[start..=end];
         assert!(default.contains("\"open-admission-ui\""), "{default}");
-        // No build task may drop the defaults. `cargo test` lines are exempt: the
-        // tests build the gated-off shape on purpose.
         let makefile = include_str!("../../../Makefile.toml");
-        for line in makefile.lines().filter(|l| {
-            l.contains("no-default-features")
-                && !l.trim_start().starts_with('#')
-                && !l.trim_start().starts_with("cargo test")
-        }) {
-            panic!("a Makefile.toml task drops the default features: `{line}`");
+        // The publish build takes its features from the base `UI_FEATURES`; it must
+        // stay empty, so the default feature is what turns the control on.
+        assert!(
+            makefile.lines().any(|l| l.trim() == "UI_FEATURES = \"\""),
+            "the base UI_FEATURES in Makefile.toml is no longer empty"
+        );
+        // No build may drop the defaults, in the Makefile, scripts or workflows.
+        // `cargo test` lines and lines marked `gated-off` are exempt: they build
+        // the gated-off shape on purpose.
+        for (name, text) in [
+            ("Makefile.toml", makefile),
+            (
+                "build.yml",
+                include_str!("../../../.github/workflows/build.yml"),
+            ),
+            (
+                "serve-playwright-ui.sh",
+                include_str!("../../../scripts/serve-playwright-ui.sh"),
+            ),
+            (
+                "check-release-bundle-open-admission.sh",
+                include_str!("../../../scripts/check-release-bundle-open-admission.sh"),
+            ),
+            (
+                "publish-readback.sh",
+                include_str!("../../../scripts/publish-readback.sh"),
+            ),
+            (
+                "local-republish.sh",
+                include_str!("../../../scripts/local-republish.sh"),
+            ),
+        ] {
+            for line in text.lines().filter(|l| {
+                l.contains("no-default-features")
+                    && !l.trim_start().starts_with('#')
+                    && !l.trim_start().starts_with("cargo test")
+                    && !l.contains("gated-off")
+            }) {
+                panic!("{name} drops the default features: `{line}`");
+            }
         }
         // Positive control: the feature exists, so the pins above scan something real.
         assert!(cargo.contains("open-admission-ui = []"));
