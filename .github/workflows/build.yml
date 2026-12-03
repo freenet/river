@@ -59,7 +59,7 @@ jobs:
     - name: Cache cargo
       uses: Swatinem/rust-cache@v2
       with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        save-if: true # TEMPORARY: warm-cache timing runs
         cache-bin: "false"
     
     # Prebuilt binary rather than `cargo install`: compiling cargo-make from
@@ -385,7 +385,7 @@ jobs:
     - name: Cache cargo
       uses: Swatinem/rust-cache@v2
       with:
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        save-if: true # TEMPORARY: warm-cache timing runs
         cache-bin: "false"
 
     # Prebuilt binary rather than `cargo install`: compiling cargo-make from
