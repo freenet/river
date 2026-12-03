@@ -551,6 +551,12 @@ jobs:
         # specs fail rather than skip if it is missing.
         RIVER_EXPECT_OPEN_ADMISSION_UI: "1"
 
+    # The Playwright bundle has example-data and no-sync; `publish-river` builds
+    # with neither. Build that shape (replacing the output served above, which
+    # the tests no longer need) and check the open-room control is in it.
+    - name: Check the publish-shaped bundle has Anyone can join
+      run: ./scripts/check-release-bundle-open-admission.sh
+
     # `always()`, not `failure()`: with `retries: 2` an intermittent test is
     # reported as "flaky" and the job still succeeds, so a `failure()` guard
     # threw away the one artifact that could explain it (see freenet/river#538,
