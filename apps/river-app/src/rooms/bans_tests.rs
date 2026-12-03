@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
-use river_core::ecies::{encrypt_secret_for_member, try_decrypt_secret_from_member_blob_raw};
+use river_core::ecies::encrypt_secret_for_member;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
@@ -89,7 +89,7 @@ impl World {
                     SealedBytes::public(name.as_bytes().to_vec())
                 },
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(who),
             },
             who,
         )
@@ -241,26 +241,16 @@ pub(super) fn member_ids(state: &ChatRoomStateV1) -> Vec<MemberId> {
         .collect()
 }
 
-/// Whether `who` can read secret `version` from `state` with their own key.
+/// Whether `who` can read secret `version` from `state` with their own key (the owner is key 1),
+/// through the hybrid records and the older blobs, as the app reads them.
 pub(super) fn secret_for(
     state: &ChatRoomStateV1,
     who: &SigningKey,
     version: u32,
 ) -> Option<[u8; 32]> {
-    state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .filter(|b| b.secret.member_id == id(who) && b.secret.secret_version == version)
-        .find_map(|b| {
-            try_decrypt_secret_from_member_blob_raw(
-                &b.secret.ciphertext,
-                &b.secret.nonce,
-                &b.secret.sender_ephemeral_public_key,
-                who,
-            )
-            .ok()
-        })
+    river_core::pq_secrets::secrets_for_member(who, &k(1).verifying_key(), &state.secrets)
+        .get(&version)
+        .copied()
 }
 
 #[test]
@@ -355,6 +345,13 @@ fn a_ban_in_a_private_room_rotates_the_secret_in_the_same_update() {
                 .encrypted_secrets
                 .iter()
                 .all(|b| b.secret.member_id != id(who))
+        );
+        assert!(
+            next.secrets
+                .encrypted_secrets_v2
+                .iter()
+                .all(|b| b.secret.member_id != id(who)),
+            "no version 2 record for a removed member"
         );
     }
     // What the banned member held before cannot give them version 1.

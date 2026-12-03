@@ -226,10 +226,10 @@ Measured again 2026-11-10 (freenet/river#879): river-core 0.4.0 -> 0.4.1 alone
 changed BOTH `room_contract.wasm` and `chat_delegate.wasm`. When riverctl needs
 only a small river-core helper, it can avoid the bump by carrying a local copy
 pinned to river-core by a test, as #879 did for the non-panicking member-secret
-decrypt (`cli/src/private_room.rs::try_decrypt_member_secret`). Each such copy
-names the river-core function that replaces it at the next river-core release
-that re-keys anyway (#880 for this one); check `cli/src` for them when making
-that release.
+decrypt (`cli/src/private_room.rs::try_decrypt_member_secret`, removed by the
+freenet/river#43 re-key, as #880 asked). Each such copy names the
+river-core function that replaces it at the next river-core release that
+re-keys anyway; check `cli/src` for them when making that release.
 
 Note the measurement must use the co-build: building `-p room-contract` alone
 resolves river-core with different features and gives a different hash even

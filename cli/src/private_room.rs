@@ -18,7 +18,6 @@ use river_core::room_state::message::{MessageId, RoomMessageBody};
 use river_core::room_state::privacy::{PrivacyMode, SealedBytes};
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
 use std::collections::HashMap;
-use tracing::warn;
 
 /// Collect every room secret this CLI holds for a private room, keyed by
 /// `secret_version`. Returns an empty map for a public room.
@@ -45,6 +44,7 @@ use tracing::warn;
 ///    mirrors `RoomData::repopulate_secrets_from_state` in the UI.
 pub fn collect_secrets_for_room(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
 ) -> HashMap<u32, [u8; 32]> {
@@ -59,31 +59,8 @@ pub fn collect_secrets_for_room(
     // a silent swallow: a decrypt failure at this branch means the
     // sender_ephemeral / member_id pairing didn't match `self_sk`, which
     // would indicate a real key-mismatch bug or contract-state corruption.
-    let self_id = MemberId::from(&self_sk.verifying_key());
-    for blob in state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .filter(|s| s.secret.member_id == self_id)
-    {
-        match try_decrypt_member_secret(
-            &blob.secret.ciphertext,
-            &blob.secret.nonce,
-            &blob.secret.sender_ephemeral_public_key,
-            self_sk,
-        ) {
-            Ok(secret) => {
-                secrets.insert(blob.secret.secret_version, secret);
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to decrypt owner-signed secret for self at v{}: {} \
-                     (likely a key-mismatch bug — the blob is addressed to this \
-                     member but the ECIES envelope did not decrypt under self_sk)",
-                    blob.secret.secret_version, e
-                );
-            }
-        }
+    for (version, secret) in member_secrets(state, owner_vk, self_sk) {
+        secrets.insert(version, secret);
     }
 
     for (&version, secret) in invitation_secrets {
@@ -93,56 +70,16 @@ pub fn collect_secrets_for_room(
     secrets
 }
 
-/// Decrypt a room secret from an `EncryptedSecretForMemberV1` blob, returning
-/// an error where river-core's `decrypt_secret_from_member_blob_raw` panics:
-/// when the ciphertext does not decrypt under the member's key (a damaged or
-/// foreign blob), and when the result is not 32 bytes. riverctl reads these
-/// blobs from room state it did not write, and its release build is
-/// `panic = "abort"`, so a blob that does not decrypt must be skipped (#874).
-///
-/// The same construction as river-core's `ecies::decrypt` (X25519 from the
-/// Ed25519 seed, SHA-256 of the shared secret, AES-256-GCM), and the same as
-/// river-core's client-only `try_decrypt_secret_from_member_blob_raw`. It is
-/// copied here because riverctl pins the published river-core 0.4.0, which
-/// does not have that function, and bumping river-core's version re-keys the
-/// room contract and chat delegate (`.claude/rules/delegate-migration.md`).
-/// Switch to the river-core function at the next river-core release that
-/// re-keys anyway (#880). `try_decrypt_matches_river_core_decrypt` pins the two
-/// constructions together.
-fn try_decrypt_member_secret(
-    ciphertext: &[u8],
-    nonce: &[u8; 12],
-    ephemeral_sender_key_bytes: &[u8; 32],
-    member_private_key: &SigningKey,
-) -> Result<[u8; 32], String> {
-    use aes_gcm::aead::{Aead, KeyInit};
-    use aes_gcm::{Aes256Gcm, Nonce};
-    use sha2::{Digest, Sha256, Sha512};
-
-    // Ed25519 seed to X25519 private key, as river-core's
-    // `ed25519_to_x25519_private_key` does (clamped there; x25519-dalek
-    // clamps on use, so the two agree).
-    let h = Sha512::digest(member_private_key.to_bytes());
-    let mut scalar = [0u8; 32];
-    scalar.copy_from_slice(&h[..32]);
-    scalar[0] &= 248;
-    scalar[31] &= 127;
-    scalar[31] |= 64;
-    let private = x25519_dalek::StaticSecret::from(scalar);
-    let ephemeral = x25519_dalek::PublicKey::from(*ephemeral_sender_key_bytes);
-    let shared_secret = private.diffie_hellman(&ephemeral);
-    let symmetric_key = Sha256::digest(shared_secret.as_bytes());
-    let cipher = Aes256Gcm::new_from_slice(&symmetric_key)
-        .map_err(|e| format!("Failed to create cipher: {e}"))?;
-    let decrypted = cipher
-        .decrypt(&Nonce::from(*nonce), ciphertext)
-        .map_err(|e| format!("Decryption failed: {e}"))?;
-    <[u8; 32]>::try_from(decrypted.as_slice()).map_err(|_| {
-        format!(
-            "Decrypted secret has invalid length: {} (expected 32)",
-            decrypted.len()
-        )
-    })
+/// Every room secret `self_sk` can read from `state`, through river-core's
+/// `secrets_for_member` (v2 records first, then v1 blobs for older versions).
+/// A record that does not open (damaged, or sealed to another key) is skipped,
+/// never a panic: riverctl's release build is `panic = "abort"` (#874).
+fn member_secrets(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    self_sk: &SigningKey,
+) -> std::collections::BTreeMap<u32, [u8; 32]> {
+    river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets)
 }
 
 /// Seal a room display / identity field (room name, description, or member
@@ -230,6 +167,7 @@ pub fn merge_invitation_secrets(
 /// room. Mirrors the UI's `seal_invitee_nickname` in `ui/src/room_data.rs`.
 pub fn seal_invitee_nickname(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     preferred_nickname: &str,
@@ -237,7 +175,7 @@ pub fn seal_invitee_nickname(
     if state.configuration.configuration.privacy_mode != PrivacyMode::Private {
         return Some(SealedBytes::public(preferred_nickname.as_bytes().to_vec()));
     }
-    let (secret, version) = current_secret_from_state(state, self_sk).or_else(|| {
+    let (secret, version) = current_secret_from_state(state, owner_vk, self_sk).or_else(|| {
         let version = state.secrets.current_version;
         invitation_secrets
             .get(&version)
@@ -386,7 +324,7 @@ pub fn build_member_info_heal(
     // Seal (public bytes for a public room; AES-256-GCM under the current
     // secret for a private room). `None` for a private room with no secret →
     // defer the heal rather than leak a plaintext nickname.
-    let sealed = seal_invitee_nickname(state, self_sk, invitation_secrets, nickname)?;
+    let sealed = seal_invitee_nickname(state, owner_vk, self_sk, invitation_secrets, nickname)?;
 
     // version: 0 is safe — the heal only fires when no `member_info` entry
     // exists in `state` (the `has_member_info` check above), so this is never
@@ -408,22 +346,11 @@ pub fn build_member_info_heal(
 /// `current_secret_from_state` in `ui/src/room_data.rs`.
 fn current_secret_from_state(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
 ) -> Option<([u8; 32], u32)> {
-    let member_id = MemberId::from(&self_sk.verifying_key());
     let version = state.secrets.current_version;
-    let blob = state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .find(|s| s.secret.member_id == member_id && s.secret.secret_version == version)?;
-    let secret = try_decrypt_member_secret(
-        &blob.secret.ciphertext,
-        &blob.secret.nonce,
-        &blob.secret.sender_ephemeral_public_key,
-        self_sk,
-    )
-    .ok()?;
+    let secret = member_secrets(state, owner_vk, self_sk).remove(&version)?;
     Some((secret, version))
 }
 
@@ -445,6 +372,7 @@ fn current_secret_from_state(
 /// body exceeds the room's `max_message_size` — see [`guard_message_size`].
 pub fn build_message_body(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     text: String,
@@ -452,7 +380,8 @@ pub fn build_message_body(
     let content = if state.configuration.configuration.privacy_mode != PrivacyMode::Private {
         RoomMessageBody::public(text)
     } else {
-        let (secret, version) = resolve_current_secret(state, self_sk, invitation_secrets)?;
+        let (secret, version) =
+            resolve_current_secret(state, owner_vk, self_sk, invitation_secrets)?;
         // Mirror the UI: CBOR-encode the text content, then AES-256-GCM seal
         // it under the current room secret with a fresh random nonce.
         let content_bytes = TextContentV1::new(text).encode();
@@ -482,6 +411,7 @@ pub fn build_message_body(
 /// every action call site routes through the same privacy logic.
 pub fn build_action_body(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     action: ActionContentV1,
@@ -493,7 +423,8 @@ pub fn build_action_body(
         use river_core::room_state::content::{ACTION_CONTENT_VERSION, CONTENT_TYPE_ACTION};
         RoomMessageBody::public_raw(CONTENT_TYPE_ACTION, ACTION_CONTENT_VERSION, action.encode())
     } else {
-        let (secret, version) = resolve_current_secret(state, self_sk, invitation_secrets)?;
+        let (secret, version) =
+            resolve_current_secret(state, owner_vk, self_sk, invitation_secrets)?;
         let content_bytes = action.encode();
         let (ciphertext, nonce) = encrypt_with_symmetric_key(&secret, &content_bytes);
         RoomMessageBody::private_action(ciphertext, nonce, version)
@@ -518,6 +449,7 @@ pub fn build_action_body(
 #[allow(clippy::too_many_arguments)]
 pub fn build_reply_body(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     text: String,
@@ -533,7 +465,8 @@ pub fn build_reply_body(
             target_content_preview,
         )
     } else {
-        let (secret, version) = resolve_current_secret(state, self_sk, invitation_secrets)?;
+        let (secret, version) =
+            resolve_current_secret(state, owner_vk, self_sk, invitation_secrets)?;
         let reply = ReplyContentV1::new(
             text,
             target_message_id,
@@ -572,11 +505,12 @@ pub fn build_reply_body(
 /// kind of private content as an unsealed public body.
 fn resolve_current_secret(
     state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     self_sk: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
 ) -> Result<([u8; 32], u32), String> {
     let version = state.secrets.current_version;
-    let secrets = collect_secrets_for_room(state, self_sk, invitation_secrets);
+    let secrets = collect_secrets_for_room(state, owner_vk, self_sk, invitation_secrets);
     let secret = secrets.get(&version).copied().ok_or_else(|| {
         format!(
             "private room: no secret available for the current version (v{version}). \
@@ -679,7 +613,8 @@ mod tests {
     fn collect_secrets_public_room_is_empty() {
         let owner = fresh_signing_key();
         let state = state_with_privacy(&owner, PrivacyMode::Public);
-        let secrets = collect_secrets_for_room(&state, &owner, &HashMap::new());
+        let secrets =
+            collect_secrets_for_room(&state, &owner.verifying_key(), &owner, &HashMap::new());
         assert!(secrets.is_empty(), "public room should yield no secrets");
     }
 
@@ -750,7 +685,8 @@ mod tests {
         ));
         state.secrets.current_version = 0;
 
-        let secrets = collect_secrets_for_room(&state, &owner, &HashMap::new());
+        let secrets =
+            collect_secrets_for_room(&state, &owner.verifying_key(), &owner, &HashMap::new());
         assert_eq!(
             secrets.get(&0),
             Some(&actual_v0),
@@ -785,7 +721,8 @@ mod tests {
         ));
         state.secrets.current_version = 0;
 
-        let secrets = collect_secrets_for_room(&state, &non_owner, &HashMap::new());
+        let secrets =
+            collect_secrets_for_room(&state, &owner.verifying_key(), &non_owner, &HashMap::new());
         assert_eq!(
             secrets.get(&0),
             Some(&secret_v0),
@@ -819,7 +756,7 @@ mod tests {
         // shadowed by the owner-signed blob.
         let mut inv = HashMap::new();
         inv.insert(0u32, [0xDEu8; 32]);
-        let secrets = collect_secrets_for_room(&state, &owner, &inv);
+        let secrets = collect_secrets_for_room(&state, &owner.verifying_key(), &owner, &inv);
         assert_eq!(
             secrets.get(&0),
             Some(&authoritative_v0),
@@ -835,7 +772,8 @@ mod tests {
         let state = state_with_privacy(&owner, PrivacyMode::Private);
         let mut inv_secrets = HashMap::new();
         inv_secrets.insert(7, [0xABu8; 32]);
-        let secrets = collect_secrets_for_room(&state, &owner, &inv_secrets);
+        let secrets =
+            collect_secrets_for_room(&state, &owner.verifying_key(), &owner, &inv_secrets);
         assert_eq!(secrets.get(&7), Some(&[0xABu8; 32]));
     }
 
@@ -843,8 +781,14 @@ mod tests {
     fn seal_invitee_nickname_public_room_returns_public_bytes() {
         let owner = fresh_signing_key();
         let state = state_with_privacy(&owner, PrivacyMode::Public);
-        let sealed = seal_invitee_nickname(&state, &owner, &HashMap::new(), "alice")
-            .expect("public room always seals");
+        let sealed = seal_invitee_nickname(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "alice",
+        )
+        .expect("public room always seals");
         assert!(sealed.is_public());
         assert_eq!(sealed.as_public_bytes(), Some(b"alice".as_ref()));
     }
@@ -855,7 +799,7 @@ mod tests {
         let state = state_with_privacy(&owner, PrivacyMode::Private);
         let mut inv = HashMap::new();
         inv.insert(0u32, [0x42u8; 32]);
-        let sealed = seal_invitee_nickname(&state, &owner, &inv, "alice")
+        let sealed = seal_invitee_nickname(&state, &owner.verifying_key(), &owner, &inv, "alice")
             .expect("invitation-carried secret seals the nickname");
         assert!(sealed.is_private());
         assert_eq!(sealed.secret_version(), Some(0));
@@ -867,7 +811,13 @@ mod tests {
         let owner = fresh_signing_key();
         let state = state_with_privacy(&owner, PrivacyMode::Private);
         // Empty invitation_secrets AND no contract blob for self → defer.
-        let sealed = seal_invitee_nickname(&state, &fresh_signing_key(), &HashMap::new(), "alice");
+        let sealed = seal_invitee_nickname(
+            &state,
+            &owner.verifying_key(),
+            &fresh_signing_key(),
+            &HashMap::new(),
+            "alice",
+        );
         assert!(
             sealed.is_none(),
             "private room with no secret must defer rather than leak plaintext"
@@ -888,7 +838,13 @@ mod tests {
         state.secrets.current_version = 1; // Room rotated to v1
         let mut inv = HashMap::new();
         inv.insert(0u32, [0x42u8; 32]); // Invitation carries v0 only
-        let sealed = seal_invitee_nickname(&state, &fresh_signing_key(), &inv, "alice");
+        let sealed = seal_invitee_nickname(
+            &state,
+            &owner.verifying_key(),
+            &fresh_signing_key(),
+            &inv,
+            "alice",
+        );
         assert!(
             sealed.is_none(),
             "must defer when invitation_secrets lacks current_version — \
@@ -1397,8 +1353,14 @@ mod tests {
     fn build_message_body_public_room_is_plaintext() {
         let owner = fresh_signing_key();
         let state = state_with_privacy(&owner, PrivacyMode::Public);
-        let body = build_message_body(&state, &owner, &HashMap::new(), "hello".to_string())
-            .expect("public room always builds a body");
+        let body = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "hello".to_string(),
+        )
+        .expect("public room always builds a body");
         match body {
             RoomMessageBody::Public { data, .. } => {
                 let decoded = TextContentV1::decode(&data).expect("valid text content");
@@ -1416,8 +1378,14 @@ mod tests {
         let mut inv = HashMap::new();
         inv.insert(0u32, secret);
 
-        let body = build_message_body(&state, &owner, &inv, "secret hi".to_string())
-            .expect("invitation-carried secret seals the body");
+        let body = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &inv,
+            "secret hi".to_string(),
+        )
+        .expect("invitation-carried secret seals the body");
 
         match body {
             RoomMessageBody::Private {
@@ -1448,8 +1416,14 @@ mod tests {
             .encrypted_secrets
             .push(owner_blob(&owner, &owner.verifying_key(), 0, secret));
 
-        let body = build_message_body(&state, &owner, &HashMap::new(), "from blob".to_string())
-            .expect("contract-blob secret seals the body");
+        let body = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "from blob".to_string(),
+        )
+        .expect("contract-blob secret seals the body");
 
         match body {
             RoomMessageBody::Private {
@@ -1476,6 +1450,7 @@ mod tests {
         // the private room would not admit.
         let err = build_message_body(
             &state,
+            &owner.verifying_key(),
             &fresh_signing_key(),
             &HashMap::new(),
             "nope".to_string(),
@@ -1497,8 +1472,14 @@ mod tests {
         state.secrets.current_version = 1;
         let mut inv = HashMap::new();
         inv.insert(0u32, [0x42u8; 32]);
-        let err = build_message_body(&state, &fresh_signing_key(), &inv, "stale".to_string())
-            .expect_err("must refuse to seal under a non-current version");
+        let err = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &fresh_signing_key(),
+            &inv,
+            "stale".to_string(),
+        )
+        .expect_err("must refuse to seal under a non-current version");
         assert!(
             err.contains("v1"),
             "error should name the current version: {err}"
@@ -1521,6 +1502,7 @@ mod tests {
 
         let err = build_message_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &inv,
             "this is definitely longer than four bytes".to_string(),
@@ -1572,8 +1554,14 @@ mod tests {
             member_key_wraps: Default::default(),
         };
 
-        let content = build_message_body(&state, &owner, &HashMap::new(), "ci ping".to_string())
-            .expect("seals under v0");
+        let content = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "ci ping".to_string(),
+        )
+        .expect("seals under v0");
 
         // The owner is always an accepted author, so no member entry is needed.
         let message = MessageV1 {
@@ -1636,6 +1624,7 @@ mod tests {
 
         let via_helper = build_action_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &HashMap::new(),
             ActionContentV1::edit(tgt.clone(), "new text".to_string()),
@@ -1671,7 +1660,7 @@ mod tests {
 
         for action in cases {
             let expected = action.clone();
-            let body = build_action_body(&state, &owner, &inv, action)
+            let body = build_action_body(&state, &owner.verifying_key(), &owner, &inv, action)
                 .expect("invitation-carried secret seals the action body");
             match body {
                 RoomMessageBody::Private {
@@ -1719,6 +1708,7 @@ mod tests {
 
         let body = build_action_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &HashMap::new(),
             ActionContentV1::reaction(tgt, "🎉".to_string()),
@@ -1751,6 +1741,7 @@ mod tests {
         let tgt = target_id();
         let err = build_action_body(
             &state,
+            &owner.verifying_key(),
             &fresh_signing_key(),
             &HashMap::new(),
             ActionContentV1::delete(tgt),
@@ -1774,6 +1765,7 @@ mod tests {
         let tgt = target_id();
         let err = build_action_body(
             &state,
+            &owner.verifying_key(),
             &fresh_signing_key(),
             &inv,
             ActionContentV1::edit(tgt, "stale".to_string()),
@@ -1799,6 +1791,7 @@ mod tests {
 
         let err = build_action_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &inv,
             ActionContentV1::edit(tgt, "this is definitely longer than four bytes".to_string()),
@@ -1824,6 +1817,7 @@ mod tests {
 
         let via_helper = build_reply_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &HashMap::new(),
             "my reply".to_string(),
@@ -1858,6 +1852,7 @@ mod tests {
 
         let body = build_reply_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &inv,
             "secret reply".to_string(),
@@ -1906,6 +1901,7 @@ mod tests {
         let tgt = target_id();
         let err = build_reply_body(
             &state,
+            &owner.verifying_key(),
             &fresh_signing_key(),
             &HashMap::new(),
             "nope".to_string(),
@@ -1931,6 +1927,7 @@ mod tests {
         let tgt = target_id();
         let err = build_reply_body(
             &state,
+            &owner.verifying_key(),
             &fresh_signing_key(),
             &inv,
             "stale".to_string(),
@@ -1959,6 +1956,7 @@ mod tests {
 
         let err = build_reply_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &inv,
             "this is definitely longer than four bytes".to_string(),
@@ -2015,8 +2013,14 @@ mod tests {
 
         // First seal & apply a plain text message so it exists as a reply/edit
         // target inside the recent window.
-        let text_body = build_message_body(&state, &owner, &HashMap::new(), "original".to_string())
-            .expect("seals the text body under v0");
+        let text_body = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "original".to_string(),
+        )
+        .expect("seals the text body under v0");
         let text_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
@@ -2042,6 +2046,7 @@ mod tests {
         // confirm both are accepted and retained as private bodies.
         let action_body = build_action_body(
             &applied,
+            &owner.verifying_key(),
             &owner,
             &HashMap::new(),
             ActionContentV1::reaction(target_msg_id.clone(), "👍".to_string()),
@@ -2049,6 +2054,7 @@ mod tests {
         .expect("seals the action body under v0");
         let reply_body = build_reply_body(
             &applied,
+            &owner.verifying_key(),
             &owner,
             &HashMap::new(),
             "a sealed reply".to_string(),
@@ -2235,7 +2241,8 @@ mod tests {
         state.secrets.encrypted_secrets.push(bad);
         state.secrets.current_version = 1;
 
-        let secrets = collect_secrets_for_room(&state, &owner, &HashMap::new());
+        let secrets =
+            collect_secrets_for_room(&state, &owner.verifying_key(), &owner, &HashMap::new());
         assert_eq!(
             secrets.get(&0),
             Some(&good_v0),
@@ -2244,13 +2251,14 @@ mod tests {
         assert!(!secrets.contains_key(&1), "the damaged v1 blob is skipped");
 
         assert_eq!(
-            current_secret_from_state(&state, &owner),
+            current_secret_from_state(&state, &owner.verifying_key(), &owner),
             None,
             "a current-version blob that does not decrypt yields None"
         );
     }
 
-    /// riverctl's copy decrypts exactly what river-core's (panicking)
+    /// river-core's non-panicking decrypt (riverctl's reader since #880)
+    /// decrypts exactly what its panicking
     /// `decrypt_secret_from_member_blob_raw` decrypts, for blobs made by the
     /// same `encrypt_secret_for_member` the UI and the delegate use.
     #[test]
@@ -2261,7 +2269,12 @@ mod tests {
             let (ciphertext, nonce, ephemeral) =
                 encrypt_secret_for_member(&secret, &member.verifying_key());
             let ephemeral = ephemeral.to_bytes();
-            let ours = try_decrypt_member_secret(&ciphertext, &nonce, &ephemeral, &member);
+            let ours = river_core::ecies::try_decrypt_secret_from_member_blob_raw(
+                &ciphertext,
+                &nonce,
+                &ephemeral,
+                &member,
+            );
             let core = river_core::ecies::decrypt_secret_from_member_blob_raw(
                 &ciphertext,
                 &nonce,
@@ -2275,7 +2288,7 @@ mod tests {
         let member = fresh_signing_key();
         let (ciphertext, nonce, ephemeral) =
             encrypt_secret_for_member(&generate_room_secret(), &member.verifying_key());
-        assert!(try_decrypt_member_secret(
+        assert!(river_core::ecies::try_decrypt_secret_from_member_blob_raw(
             &ciphertext,
             &nonce,
             &ephemeral.to_bytes(),
@@ -2304,7 +2317,7 @@ mod tests {
         let state = state_with_damaged_current_blob(&owner);
         let invitation_secret = generate_room_secret();
         let inv = HashMap::from([(0u32, invitation_secret)]);
-        let sealed = seal_invitee_nickname(&state, &owner, &inv, "alice")
+        let sealed = seal_invitee_nickname(&state, &owner.verifying_key(), &owner, &inv, "alice")
             .expect("the invitation secret seals the nickname");
         let secrets = HashMap::from([(0u32, invitation_secret)]);
         assert_eq!(
@@ -2312,7 +2325,13 @@ mod tests {
             b"alice"
         );
         assert_eq!(
-            seal_invitee_nickname(&state, &owner, &HashMap::new(), "alice"),
+            seal_invitee_nickname(
+                &state,
+                &owner.verifying_key(),
+                &owner,
+                &HashMap::new(),
+                "alice"
+            ),
             None,
             "without an invitation secret there is nothing to seal under"
         );
@@ -2326,14 +2345,26 @@ mod tests {
         let owner = fresh_signing_key();
         let state = state_with_damaged_current_blob(&owner);
 
-        let err = build_message_body(&state, &owner, &HashMap::new(), "hi".to_string())
-            .expect_err("no usable secret, so the send is refused");
+        let err = build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+            "hi".to_string(),
+        )
+        .expect_err("no usable secret, so the send is refused");
         assert!(err.contains("no secret available"), "got: {err}");
 
         let invitation_secret = generate_room_secret();
         let inv = HashMap::from([(0u32, invitation_secret)]);
-        match build_message_body(&state, &owner, &inv, "hi".to_string())
-            .expect("the invitation secret seals the body")
+        match build_message_body(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &inv,
+            "hi".to_string(),
+        )
+        .expect("the invitation secret seals the body")
         {
             RoomMessageBody::Private {
                 ciphertext, nonce, ..
@@ -2370,9 +2401,13 @@ mod tests {
             let ciphertext = cipher
                 .encrypt(&Nonce::from(nonce), vec![0x5au8; len].as_slice())
                 .unwrap();
-            let err =
-                try_decrypt_member_secret(&ciphertext, &nonce, &ephemeral_pk.to_bytes(), &member)
-                    .expect_err("a non-32-byte secret is rejected");
+            let err = river_core::ecies::try_decrypt_secret_from_member_blob_raw(
+                &ciphertext,
+                &nonce,
+                &ephemeral_pk.to_bytes(),
+                &member,
+            )
+            .expect_err("a non-32-byte secret is rejected");
             assert!(err.contains("invalid length"), "got: {err}");
         }
     }

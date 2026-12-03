@@ -34,8 +34,7 @@ use river_core::key_derivation::derive_room_secret;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::privacy::{PrivacyMode, RoomCipherSpec};
 use river_core::room_state::secret::{
-    AuthorizedEncryptedSecretForMember, AuthorizedSecretVersionRecord, SecretVersionRecordV1,
-    SecretsDelta,
+    AuthorizedSecretVersionRecord, SecretVersionRecordV1, SecretsDelta,
 };
 use river_core::ChatRoomStateV1;
 use serde::{Deserialize, Serialize};
@@ -380,10 +379,12 @@ pub(crate) fn handle_contract_notification(
         .get_secret(&secret_keys::member_set(&room_b58))
         .and_then(|b| cbor_decode(&b).ok());
 
-    if previous_members.as_ref() == Some(&current_members) {
-        logging::info("Member set unchanged — no rotation");
-        return Ok(vec![]);
-    }
+    // An unchanged member set needs no rotation, but may still need a
+    // back-fill: a member who has just published a post-quantum key (every
+    // member who joined before freenet/river#43 does, on their next load)
+    // gets their wrap and a v2 blob for every version, without a new
+    // version. Decided below, once the owner's key is loaded.
+    let membership_unchanged = previous_members.as_ref() == Some(&current_members);
 
     // ----- From here on every early-return represents a rotation failure;
     // the member-set cache is NOT updated until we've successfully built
@@ -421,6 +422,12 @@ pub(crate) fn handle_contract_notification(
     if owner_vk.to_bytes() != sub_ctx.room_owner_vk {
         logging::info("Stored signing key does not match room owner_vk — refusing to rotate");
         return Ok(vec![]);
+    }
+
+    if membership_unchanged {
+        return Ok(backfill(&signing_key, &new_state, &room_b58, &notification)
+            .into_iter()
+            .collect());
     }
 
     // Determine the new version. We always derive from the notification's
@@ -487,29 +494,17 @@ pub(crate) fn handle_contract_notification(
     // owner's signing key, so it can ECIES-decrypt the owner's blob at
     // any prior version and recover the actual secret bytes the room is
     // really using.
-    let owner_id = MemberId::from(&owner_vk);
-    let current_with_vks: Vec<(MemberId, VerifyingKey)> = new_state
-        .members
-        .members
-        .iter()
-        .map(|m| (MemberId::from(&m.member.member_vk), m.member.member_vk))
-        .collect();
-
-    let new_encrypted_secrets = match build_rotation_encrypted_secrets(
+    // Wraps and v2 blobs for the owner and every member with a published
+    // key, through the builder the UI's rotation uses (byte-identical
+    // records). No X25519-only blob for a member without a key (Ian,
+    // 2026-12-03): they are back-filled once they publish one.
+    let distribution = river_core::pq_secrets::owner_distribution(
         &signing_key,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &secret,
-        &current_with_vks,
-        &new_state.secrets.encrypted_secrets,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            logging::info(&format!("Failed to build rotation secrets: {e}"));
-            return Ok(vec![]);
-        }
-    };
+        &new_state,
+        Some((new_version, &secret)),
+        &std::collections::BTreeSet::new(),
+    );
+    log_withheld(&room_b58, &distribution);
     // Touch `previous_members` so the unused-variable lint stays quiet —
     // the cache is still useful for the early-return "no change → skip"
     // check above, just not for the per-member decision below.
@@ -534,9 +529,9 @@ pub(crate) fn handle_contract_notification(
         secrets: Some(SecretsDelta {
             current_version: Some(new_version),
             new_versions: vec![authorized_record],
-            new_encrypted_secrets,
-            new_encrypted_secrets_v2: Default::default(),
-            new_member_key_wraps: Default::default(),
+            new_encrypted_secrets: Vec::new(),
+            new_encrypted_secrets_v2: distribution.blobs,
+            new_member_key_wraps: distribution.wraps,
         }),
         recent_messages: None,
         direct_messages: None,
@@ -557,7 +552,7 @@ pub(crate) fn handle_contract_notification(
         delta
             .secrets
             .as_ref()
-            .map(|s| s.new_encrypted_secrets.len())
+            .map(|s| s.new_encrypted_secrets_v2.len())
             .unwrap_or(0)
     ));
 
@@ -679,68 +674,66 @@ fn ok_response(
     Ok(vec![create_app_response(&response)?])
 }
 
-/// Build the list of `AuthorizedEncryptedSecretForMember` records to emit
-/// in a rotation update.
-///
-/// For each current member (owner + each in `current_members_with_vks`),
-/// for each version `v` in `[0..=new_version]`:
-/// * If `(member, v)` is already in `existing_encrypted_secrets`, skip —
-///   the room state already has that pair, and a second blob for it would
-///   replace the held one whenever its signature digest is greater
-///   (`RoomSecretsV1::apply_delta` keeps one blob per pair).
-/// * Otherwise, emit a fresh `AuthorizedEncryptedSecretForMember` that
-///   encrypts the per-version secret for the member's VK.
-///
-/// Per-version secrets are sourced as follows:
-/// * `new_version` → `new_secret` (the value the caller just derived).
-/// * Any prior `v < new_version` → RECOVERED by ECIES-decrypting the
-///   owner's existing `encrypted_secret`-at-v using the owner's signing
-///   key. The delegate has the owner's signing seed, so it can decrypt
-///   the blob the owner originally produced for themselves and recover
-///   the actual secret bytes the room is really using. We do NOT
-///   re-derive via `derive_room_secret`: River's UI generates v0
-///   randomly at room creation
-///   (`ui/src/room_data.rs:create_new_room_with_name`), so a derived v0
-///   would not match what `room_state.configuration.display.name` and
-///   similar were sealed under — i.e. the very bug we're trying to fix
-///   (see PR #245 skeptical-review finding).
-///
-/// If a prior version's secret can't be recovered (no owner blob at
-/// that version, or decrypt fails), entries at that version are
-/// skipped. The newly-joined member won't decrypt content sealed at
-/// that version, but nobody else can either — the data is irrecoverable.
-///
-/// Determining continuing-vs-newly-joined per `(member, version)`
-/// directly from `existing_encrypted_secrets` (rather than from a
-/// delegate-local cache) is deliberate: the local cache can be missing
-/// (fresh delegate, restart, webapp reinstall), and using it as the
-/// dedup source would produce second blobs for `(member, version)` pairs
-/// the room already holds, which could replace blobs members already have
-/// (Codex review of PR #245).
-///
-/// Pure function, no I/O — delegates to the shared
-/// [`river_core::room_state::secret::build_rotation_encrypted_secrets`]
-/// helper so the delegate and UI paths produce byte-identical blob sets
-/// for the same inputs. See Bug #3 PR B (Ivvor 2026-05-17).
-#[allow(clippy::too_many_arguments)]
-fn build_rotation_encrypted_secrets(
+/// Count, never name, who a distribution left out: members are not logged.
+fn log_withheld(room_b58: &str, d: &river_core::pq_secrets::PqDistribution) {
+    if !d.missing_key.is_empty() || !d.invalid_key.is_empty() {
+        logging::info(&format!(
+            "Room {room_b58}: secrets withheld from {} member(s) with no post-quantum key \
+             and {} with an invalid one",
+            d.missing_key.len(),
+            d.invalid_key.len()
+        ));
+    }
+}
+
+/// The update that gives every member with a published key whatever wraps
+/// and v2 blobs they lack, at the existing versions. `None` when nothing is
+/// missing, which is the common case: `owner_distribution` checks that
+/// without opening any secret, so this is cheap on every notification.
+fn backfill(
     signing_key: &SigningKey,
-    owner_vk: &VerifyingKey,
-    owner_id: MemberId,
-    new_version: u32,
-    new_secret: &[u8; 32],
-    current_members_with_vks: &[(MemberId, VerifyingKey)],
-    existing_encrypted_secrets: &[AuthorizedEncryptedSecretForMember],
-) -> Result<Vec<AuthorizedEncryptedSecretForMember>, String> {
-    river_core::room_state::secret::build_rotation_encrypted_secrets(
+    state: &ChatRoomStateV1,
+    room_b58: &str,
+    notification: &ContractNotification,
+) -> Option<OutboundDelegateMsg> {
+    let d = river_core::pq_secrets::owner_distribution(
         signing_key,
-        owner_vk,
-        owner_id,
-        new_version,
-        new_secret,
-        current_members_with_vks,
-        existing_encrypted_secrets,
-    )
+        state,
+        None,
+        &std::collections::BTreeSet::new(),
+    );
+    log_withheld(room_b58, &d);
+    if d.is_empty() {
+        return None;
+    }
+    logging::info(&format!(
+        "Back-filling room {room_b58}: {} wrap(s), {} blob(s)",
+        d.wraps.len(),
+        d.blobs.len()
+    ));
+    let delta = river_core::room_state::ChatRoomStateV1Delta {
+        secrets: Some(SecretsDelta {
+            current_version: None,
+            new_versions: vec![],
+            new_encrypted_secrets: Vec::new(),
+            new_encrypted_secrets_v2: d.blobs,
+            new_member_key_wraps: d.wraps,
+        }),
+        ..Default::default()
+    };
+    let delta_bytes = match cbor_encode(&delta) {
+        Ok(b) => b,
+        Err(e) => {
+            logging::info(&format!("Failed to encode back-fill delta: {e}"));
+            return None;
+        }
+    };
+    let mut update_req = UpdateContractRequest::new(
+        notification.contract_id,
+        UpdateData::Delta(StateDelta::from(delta_bytes)),
+    );
+    update_req.context = DelegateContext::default();
+    Some(OutboundDelegateMsg::UpdateContractRequest(update_req))
 }
 
 #[cfg(test)]

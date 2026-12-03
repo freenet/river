@@ -19,7 +19,7 @@ use river_core::room_state::secret::{
     RoomSecretsV1, SecretVersionRecordV1,
 };
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 fn sk(b: u8) -> SigningKey {
@@ -341,4 +341,106 @@ fn a_room_without_pq_records_encodes_as_before() {
     ciborium::ser::into_writer(&r.base.secrets, &mut enc).unwrap();
     // A three-field map: the two new fields are not written when empty.
     assert_eq!(enc[0], 0xa3);
+}
+
+/// The owner's rotation from a room that holds only v1 blobs: every member
+/// with a published key gets a wrap and a v2 blob for each version the owner
+/// can read, a member without a key gets nothing until it publishes one, and
+/// a second pass has nothing left to send.
+#[test]
+fn owner_distribution_upgrades_a_v1_room_and_skips_members_without_a_key() {
+    use river_core::pq_secrets::owner_distribution;
+    const NEXT: [u8; 32] = [0x6b; 32];
+    let r = room();
+    let y = sk(3);
+    let mut state = r.base.clone();
+    state.secrets.encrypted_secrets = vec![v1_blob(&r, &r.o), v1_blob(&r, &r.x)];
+    state.members.members.push(AuthorizedMember::new(
+        Member {
+            owner_member_id: id(&r.o),
+            invited_by: id(&r.o),
+            member_vk: y.verifying_key(),
+        },
+        &r.o,
+    ));
+    state.member_info.member_info.push(info(&y, 1, None));
+    state
+        .secrets
+        .versions
+        .push(AuthorizedSecretVersionRecord::new(
+            SecretVersionRecordV1 {
+                version: 1,
+                cipher_spec: RoomCipherSpec::Aes256Gcm,
+                created_at: (SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100)).into(),
+            },
+            &r.o,
+        ));
+    state.secrets.current_version = 1;
+
+    let d = owner_distribution(&r.o, &state, Some((1, &NEXT)), &BTreeSet::new());
+    let banning_x = owner_distribution(&r.o, &state, Some((1, &NEXT)), &BTreeSet::from([id(&r.x)]));
+    assert!(banning_x.wraps.iter().all(|w| w.wrap.member_id == id(&r.o)));
+    assert!(banning_x
+        .blobs
+        .iter()
+        .all(|b| b.secret.member_id == id(&r.o)));
+    assert_eq!(d.missing_key, vec![id(&y)]);
+    assert_eq!(
+        (d.wraps.len(), d.blobs.len()),
+        (2, 4),
+        "O and X, versions 0 and 1"
+    );
+    assert!(d.blobs.iter().all(|b| b.secret.member_id != id(&y)));
+    let s = settled(&r, &state, &with(state.clone(), &d));
+    for m in [&r.o, &r.x] {
+        let got = secrets_for_member(m, &r.o.verifying_key(), &s.secrets);
+        assert_eq!(got, BTreeMap::from([(0, SECRET), (1, NEXT)]));
+    }
+    assert!(
+        s.secrets.encrypted_secrets.is_empty(),
+        "v2 covers every v1 blob"
+    );
+    assert!(owner_distribution(&r.o, &s, None, &BTreeSet::new()).is_empty());
+
+    // With no blob at the current version and no messages, Y is pruned for
+    // inactivity, as an invitee without a blob always was.
+    assert!(s.members.members.iter().all(|m| m.member.id() != id(&y)));
+
+    // Y comes back (as a rejoin bundle does) with its key published: the
+    // next pass back-fills Y alone, and Y's blob at the current version then
+    // keeps it in the room.
+    let mut s2 = s.clone();
+    s2.members.members.push(AuthorizedMember::new(
+        Member {
+            owner_member_id: id(&r.o),
+            invited_by: id(&r.o),
+            member_vk: y.verifying_key(),
+        },
+        &r.o,
+    ));
+    s2.member_info
+        .member_info
+        .push(info(&y, 2, Some(member_kem_public(&y).to_bytes())));
+    let d2 = owner_distribution(&r.o, &s2, None, &BTreeSet::new());
+    assert!(d2.missing_key.is_empty());
+    assert_eq!((d2.wraps.len(), d2.blobs.len()), (1, 2));
+    let s3 = settled(&r, &s2, &with(s2.clone(), &d2));
+    assert!(s3.members.members.iter().any(|m| m.member.id() == id(&y)));
+    assert_eq!(
+        secrets_for_member(&y, &r.o.verifying_key(), &s3.secrets),
+        BTreeMap::from([(0, SECRET), (1, NEXT)])
+    );
+}
+
+/// A v1 blob that does not decrypt under the member's key (damaged, or
+/// sealed to another key) is skipped: reading secrets never panics on room
+/// state the member did not write.
+#[test]
+fn a_damaged_v1_blob_is_skipped_not_fatal() {
+    let r = room();
+    let mut blob = v1_blob(&r, &r.x);
+    blob.secret.ciphertext.iter_mut().for_each(|b| *b ^= 0xff);
+    let mut secrets = r.base.secrets.clone();
+    secrets.encrypted_secrets = vec![blob];
+    assert!(secrets_for_member(&r.x, &r.o.verifying_key(), &secrets).is_empty());
 }

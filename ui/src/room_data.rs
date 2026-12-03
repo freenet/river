@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use crate::util::ecies::{
-    encrypt_secret_for_member, seal_bytes, try_decrypt_secret_from_member_blob_raw,
-};
+#[cfg(test)]
+use crate::util::ecies::encrypt_secret_for_member;
+use crate::util::ecies::seal_bytes;
 use crate::util::get_current_system_time;
 use crate::{constants::ROOM_CONTRACT_WASM, util::to_cbor_vec};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -17,10 +17,11 @@ use river_core::room_state::message::MessageId;
 use river_core::room_state::privacy::{
     PrivacyMode, RoomCipherSpec, RoomDisplayMetadata, SealedBytes,
 };
+#[cfg(test)]
 use river_core::room_state::secret::{
-    AuthorizedEncryptedSecretForMember, AuthorizedSecretVersionRecord, EncryptedSecretForMemberV1,
-    SecretVersionRecordV1,
+    AuthorizedEncryptedSecretForMember, EncryptedSecretForMemberV1,
 };
+use river_core::room_state::secret::{AuthorizedSecretVersionRecord, SecretVersionRecordV1};
 use river_core::room_state::ChatRoomParametersV1;
 use river_core::ChatRoomStateV1;
 use serde::{Deserialize, Serialize};
@@ -467,6 +468,7 @@ pub struct RoomData {
 pub(crate) fn seal_invitee_nickname(
     state: &ChatRoomStateV1,
     self_sk: &SigningKey,
+    owner_vk: &VerifyingKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     preferred_nickname: &str,
 ) -> Option<SealedBytes> {
@@ -478,7 +480,7 @@ pub(crate) fn seal_invitee_nickname(
     // invitation created before a rotation has no entry at the new
     // `current_version`, so this correctly yields `None` and the caller
     // defers `member_info` to the self-heal path.
-    let (secret, version) = current_secret_from_state(state, self_sk).or_else(|| {
+    let (secret, version) = current_secret_from_state(state, self_sk, owner_vk).or_else(|| {
         let version = state.secrets.current_version;
         invitation_secrets
             .get(&version)
@@ -501,21 +503,12 @@ pub(crate) fn seal_invitee_nickname(
 pub(crate) fn current_secret_from_state(
     state: &ChatRoomStateV1,
     self_sk: &SigningKey,
+    owner_vk: &VerifyingKey,
 ) -> Option<([u8; 32], u32)> {
-    let member_id = MemberId::from(&self_sk.verifying_key());
     let version = state.secrets.current_version;
-    let blob = state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .find(|s| s.secret.member_id == member_id && s.secret.secret_version == version)?;
-    let secret = try_decrypt_secret_from_member_blob_raw(
-        &blob.secret.ciphertext,
-        &blob.secret.nonce,
-        &blob.secret.sender_ephemeral_public_key,
-        self_sk,
-    )
-    .ok()?;
+    // The member's wrap and v2 blob, or (history) a v1 blob.
+    let secret = *river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets)
+        .get(&version)?;
     Some((secret, version))
 }
 
@@ -962,8 +955,6 @@ impl RoomData {
         }
 
         // (secret_version, ciphertext, nonce, sender_ephemeral_x25519_pk_bytes)
-        type PendingBlob = (u32, Vec<u8>, [u8; 12], [u8; 32]);
-
         let mut decrypted_count = 0usize;
 
         // ONLY the owner-signed `encrypted_secrets` blobs need the private key
@@ -981,10 +972,8 @@ impl RoomData {
         // `current_secret_version` is never set, so `get_secret()` returns
         // `None`. That is the freenet/river#251 symptom, reintroduced.
         if let Some(self_sk) = self.signing_key().cloned() {
-            let member_id = MemberId::from(&self_sk.verifying_key());
-
-            // Snapshot the member's encrypted_secrets blobs so we can release
-            // the borrow on `room_state` before the `&mut self` calls below.
+            // Collect the member's readable secrets first, releasing the
+            // borrow on `room_state` before the `&mut self` calls below.
             //
             // We deliberately do NOT filter out versions already in `secrets`:
             // the owner-signed contract blob is authoritative and MUST be able
@@ -993,49 +982,25 @@ impl RoomData {
             // inviter who supplied a wrong secret would permanently shadow the
             // authentic blob for the rest of the session. Re-decrypting the
             // handful of own-member blobs on each ingestion is negligible.
-            let pending: Vec<PendingBlob> = self
-                .room_state
-                .secrets
-                .encrypted_secrets
-                .iter()
-                .filter(|s| s.secret.member_id == member_id)
-                .map(|s| {
-                    (
-                        s.secret.secret_version,
-                        s.secret.ciphertext.clone(),
-                        s.secret.nonce,
-                        s.secret.sender_ephemeral_public_key,
-                    )
-                })
-                .collect();
-
-            for (version, ciphertext, nonce, ephemeral_key_bytes) in pending {
-                match try_decrypt_secret_from_member_blob_raw(
-                    &ciphertext,
-                    &nonce,
-                    &ephemeral_key_bytes,
-                    &self_sk,
-                ) {
-                    Ok(secret) => {
-                        let is_new = !self.secrets.contains_key(&version);
-                        // `set_secret` inserts/overwrites — the owner-signed
-                        // contract secret is authoritative.
-                        self.set_secret(secret, version);
-                        // It supersedes any invitation-carried copy at this
-                        // version: drop it so a stale/garbage invitation secret
-                        // cannot resurface and is not re-persisted in
-                        // `rooms_data`.
-                        self.invitation_secrets.remove(&version);
-                        if is_new {
-                            decrypted_count += 1;
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "repopulate_secrets_from_state: failed to decrypt v{} for member {:?}: {}",
-                            version, member_id, e
-                        );
-                    }
+            // Wraps and v2 blobs first, v1 blobs for versions without one
+            // (history); a blob that does not open is skipped.
+            let readable = river_core::pq_secrets::secrets_for_member(
+                &self_sk,
+                &self.owner_vk,
+                &self.room_state.secrets,
+            );
+            for (version, secret) in readable {
+                let is_new = !self.secrets.contains_key(&version);
+                // `set_secret` inserts/overwrites — the owner-signed
+                // contract secret is authoritative.
+                self.set_secret(secret, version);
+                // It supersedes any invitation-carried copy at this
+                // version: drop it so a stale/garbage invitation secret
+                // cannot resurface and is not re-persisted in
+                // `rooms_data`.
+                self.invitation_secrets.remove(&version);
+                if is_new {
+                    decrypted_count += 1;
                 }
             }
         } else {
@@ -1808,7 +1773,7 @@ impl RoomData {
                     return Some(stored.clone());
                 }
             }
-            let (secret, version) = current_secret_from_state(state, self_sk)?;
+            let (secret, version) = current_secret_from_state(state, self_sk, &self.owner_vk)?;
             // The nickname the user picked at join time if we still have
             // it (the common case for a private-room join whose seal was
             // deferred — see `self_nickname`), else a generated default.
@@ -2003,18 +1968,26 @@ impl RoomData {
         // anything but `new_version`, leaving them unable to decrypt
         // the room name / pre-join messages. See Bug #3 PR B
         // (Ivvor 2026-05-17).
-        let new_encrypted_secrets =
-            river_core::room_state::secret::build_rotation_encrypted_secrets(
-                &self_sk,
-                &self.owner_vk,
-                owner_id,
+        // Wraps and v2 blobs only: a member with no published post-quantum
+        // key gets nothing until they publish one (Ian, 2026-12-03), and the
+        // members being banned get nothing at all.
+        let excluded: std::collections::BTreeSet<MemberId> =
+            banned_members.iter().copied().collect();
+        let distribution = river_core::pq_secrets::owner_distribution(
+            &self_sk,
+            &self.room_state,
+            Some((new_version, &new_secret)),
+            &excluded,
+        );
+        if !distribution.missing_key.is_empty() || !distribution.invalid_key.is_empty() {
+            dioxus::logger::tracing::warn!(
+                "Secret v{} withheld from {} member(s) with no post-quantum key and {} with an invalid one",
                 new_version,
-                &new_secret,
-                &current_members_with_vks,
-                &self.room_state.secrets.encrypted_secrets,
-            )?;
+                distribution.missing_key.len(),
+                distribution.invalid_key.len()
+            );
+        }
 
-        // Update our local secrets (add new version, keep old ones for decryption)
         self.secrets.insert(new_version, new_secret);
         self.current_secret_version = Some(new_version);
         self.last_secret_rotation = Some(get_current_system_time());
@@ -2022,9 +1995,9 @@ impl RoomData {
         Ok(SecretsDelta {
             current_version: Some(new_version),
             new_versions: vec![authorized_version],
-            new_encrypted_secrets,
-            new_encrypted_secrets_v2: Default::default(),
-            new_member_key_wraps: Default::default(),
+            new_encrypted_secrets: Vec::new(),
+            new_encrypted_secrets_v2: distribution.blobs,
+            new_member_key_wraps: distribution.wraps,
         })
     }
 
@@ -2035,95 +2008,30 @@ impl RoomData {
     ) -> Option<river_core::room_state::secret::SecretsDelta> {
         use river_core::room_state::secret::SecretsDelta;
 
-        // Only generate secrets if this is a private room and we have the secret
         if !self.is_private() {
             return None;
         }
-
-        // Every blob below is owner-signed, so the private key is required.
+        // Every record below is owner-signed, so the private key is required.
         let self_sk = self.signing_key()?;
-
-        let (room_secret, current_version) = self.get_secret()?;
-
-        // Get all current members
-        let member_ids: Vec<MemberId> = self
-            .room_state
-            .members
-            .members
-            .iter()
-            .map(|m| MemberId::from(&m.member.member_vk))
-            .collect();
-
-        // Find members who don't have encrypted secrets for the current version
-        let members_with_secrets: std::collections::HashSet<MemberId> = self
-            .room_state
-            .secrets
-            .encrypted_secrets
-            .iter()
-            .filter(|s| s.secret.secret_version == current_version)
-            .map(|s| s.secret.member_id)
-            .collect();
-
-        let members_without_secrets: Vec<_> = member_ids
-            .into_iter()
-            .filter(|id| !members_with_secrets.contains(id))
-            .collect();
-
-        if members_without_secrets.is_empty() {
-            return None;
-        }
-
-        use dioxus::logger::tracing::info;
-        info!(
-            "Generating encrypted secrets for {} members",
-            members_without_secrets.len()
+        // Wraps and v2 blobs for members with a published key that lack
+        // them, at every existing version: the same builder the delegate's
+        // back-fill uses. A member without a key gets nothing (Ian,
+        // 2026-12-03).
+        let d = river_core::pq_secrets::owner_distribution(
+            self_sk,
+            &self.room_state,
+            None,
+            &std::collections::BTreeSet::new(),
         );
-
-        // Generate encrypted secrets for each member
-        let mut new_encrypted_secrets = Vec::new();
-
-        for member_id in members_without_secrets {
-            // Find the member's verifying key
-            if let Some(member) = self
-                .room_state
-                .members
-                .members
-                .iter()
-                .find(|m| MemberId::from(&m.member.member_vk) == member_id)
-            {
-                let member_vk = member.member.member_vk;
-
-                // Encrypt the room secret for this member
-                let (ciphertext, nonce, ephemeral_key) =
-                    encrypt_secret_for_member(room_secret, &member_vk);
-
-                // Create the encrypted secret record
-                let encrypted_secret = EncryptedSecretForMemberV1 {
-                    member_id,
-                    secret_version: current_version,
-                    ciphertext,
-                    nonce,
-                    sender_ephemeral_public_key: ephemeral_key.to_bytes(),
-                    provider: self.owner_vk.into(),
-                };
-
-                let authorized_encrypted_secret =
-                    AuthorizedEncryptedSecretForMember::new(encrypted_secret, self_sk);
-
-                new_encrypted_secrets.push(authorized_encrypted_secret);
-            }
-        }
-
-        if new_encrypted_secrets.is_empty() {
+        if d.is_empty() {
             return None;
         }
-
         Some(SecretsDelta {
             current_version: None,
             new_versions: vec![],
-            new_encrypted_secrets,
-            new_encrypted_secrets_v2: Default::default(),
-            new_member_key_wraps: Default::default(),
+            new_encrypted_secrets: Vec::new(),
+            new_encrypted_secrets_v2: d.blobs,
+            new_member_key_wraps: d.wraps,
         })
     }
 }
@@ -2689,9 +2597,6 @@ impl Rooms {
             // Generate a random 32-byte secret
             let secret = crate::util::ecies::generate_room_secret();
 
-            // Encrypt the secret for the owner using ECIES
-            let (ciphertext, nonce, ephemeral_key) = encrypt_secret_for_member(&secret, &owner_vk);
-
             // Create the secret version record
             let secret_version = SecretVersionRecordV1 {
                 version: 0,
@@ -2701,25 +2606,11 @@ impl Rooms {
 
             let authorized_version = AuthorizedSecretVersionRecord::new(secret_version, &self_sk);
 
-            // Create encrypted secret for the owner
-            let encrypted_secret = EncryptedSecretForMemberV1 {
-                member_id: owner_vk.into(),
-                secret_version: 0,
-                ciphertext,
-                nonce,
-                sender_ephemeral_public_key: ephemeral_key.to_bytes(),
-                provider: owner_vk.into(),
-            };
-
-            let authorized_encrypted_secret =
-                AuthorizedEncryptedSecretForMember::new(encrypted_secret, &self_sk);
-
             // Add to room state
+            // The owner's own wrap and v2 blob are added below, once the
+            // owner's member_info (which publishes the key they are sealed
+            // to) is in the state.
             room_state.secrets.versions.push(authorized_version);
-            room_state
-                .secrets
-                .encrypted_secrets
-                .push(authorized_encrypted_secret);
             room_state.secrets.current_version = 0;
 
             info!("🟢 Private room secret generated and encrypted");
@@ -2782,13 +2673,26 @@ impl Rooms {
                 SealedBytes::public(nickname.into_bytes())
             },
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&self_sk),
         };
         let authorized_owner_info = AuthorizedMemberInfo::new(owner_info, &self_sk);
         room_state
             .member_info
             .member_info
             .push(authorized_owner_info);
+
+        // The owner reads v0 like any member: through its own wrap and v2
+        // blob (the shared builder the rotations use).
+        if let Some(secret) = &room_secret {
+            let d = river_core::pq_secrets::owner_distribution(
+                &self_sk,
+                &room_state,
+                Some((0, secret)),
+                &std::collections::BTreeSet::new(),
+            );
+            room_state.secrets.member_key_wraps.extend(d.wraps);
+            room_state.secrets.encrypted_secrets_v2.extend(d.blobs);
+        }
 
         // Generate contract key for the room
         info!("🟢 Generating contract key...");
@@ -3459,6 +3363,52 @@ mod tests {
     use super::*;
     use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
     use river_core::room_state::member::{AuthorizedMember, Member};
+
+    /// A new private room holds the owner's v0 only as a wrap and a v2 blob
+    /// (no X25519-only blob), its owner record publishes the KEM key, the
+    /// state is canonical, and the secret is readable back from the state
+    /// alone, as it is on every load (`secrets` is not persisted).
+    #[test]
+    fn a_new_private_room_distributes_v0_through_the_pq_path_only() {
+        let sk = SigningKey::from_bytes(&[41u8; 32]);
+        let mut rooms = Rooms {
+            map: std::collections::HashMap::new(),
+            current_room_key: None,
+            removed_rooms: std::collections::HashSet::new(),
+            notification_modes: std::collections::HashMap::new(),
+            migrated_rooms: Vec::new(),
+            room_order: Vec::new(),
+        };
+        let vk = rooms.create_new_room_with_name(sk.clone(), "Room".into(), "Nick".into(), true);
+        let room = rooms.map.get_mut(&vk).unwrap();
+        let owner_id = MemberId::from(&vk);
+        let secrets = &room.room_state.secrets;
+        assert!(secrets.encrypted_secrets.is_empty());
+        assert_eq!(secrets.member_key_wraps.len(), 1);
+        assert_eq!(secrets.encrypted_secrets_v2.len(), 1);
+        assert_eq!(secrets.encrypted_secrets_v2[0].secret.member_id, owner_id);
+        assert!(room
+            .room_state
+            .member_info
+            .kem_public_key_of(owner_id)
+            .is_some());
+        let params = ChatRoomParametersV1 { owner: vk };
+        assert_eq!(
+            room.room_state.normalized(&params).expect("normalizes"),
+            room.room_state,
+            "a new room's state must already be canonical"
+        );
+
+        let (v0, _) = room.get_secret().map(|(s, v)| (*s, v)).unwrap();
+        room.secrets.clear();
+        room.invitation_secrets.clear();
+        room.repopulate_secrets_from_state();
+        assert_eq!(room.get_secret().map(|(s, v)| (*s, v)), Some((v0, 0)));
+        assert_eq!(
+            current_secret_from_state(&room.room_state, &sk, &vk),
+            Some((v0, 0))
+        );
+    }
 
     /// Two devices of one member, each holding the room, purge different
     /// DMs at the same purge version. Each device's next ingestion of the
@@ -6715,7 +6665,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            current_secret_from_state(&state, &member_sk).is_none(),
+            current_secret_from_state(&state, &member_sk, &owner_sk.verifying_key()).is_none(),
             "no encrypted_secrets blob for the member → None"
         );
     }
@@ -6737,8 +6687,9 @@ mod tests {
             0,
         );
 
-        let (secret, version) = current_secret_from_state(&room.room_state, &member_sk)
-            .expect("blob present for the member → decrypts");
+        let (secret, version) =
+            current_secret_from_state(&room.room_state, &member_sk, &room.owner_vk)
+                .expect("blob present for the member → decrypts");
         assert_eq!(version, 0);
         assert_eq!(secret, v0_secret);
     }
@@ -8029,23 +7980,26 @@ mod tests {
             &owner_sk,
         );
         room.room_state.secrets.encrypted_secrets = vec![owner_v0_blob];
+        publish_kem_keys(&mut room, &[&owner_sk, &member_sk]);
 
         // Rotate via the UI fast-path.
         let delta = room
             .rotate_secret()
             .expect("rotation must succeed for private owner room");
 
+        assert!(
+            delta.new_encrypted_secrets.is_empty(),
+            "a rotation emits no X25519-only blob"
+        );
         let emitted: BTreeSet<(MemberId, u32)> = delta
-            .new_encrypted_secrets
+            .new_encrypted_secrets_v2
             .iter()
             .map(|s| (s.secret.member_id, s.secret.secret_version))
             .collect();
 
-        // owner@0 is already in state — must NOT re-emit.
-        assert!(
-            !emitted.contains(&(owner_id, 0)),
-            "must not re-emit (owner, 0): the room already holds it"
-        );
+        // The owner holds v0 only as a v1 blob, so its v2 blob at v0 is
+        // emitted too (the v1 blob is dropped once v2 covers it).
+        assert!(emitted.contains(&(owner_id, 0)));
         // The CRITICAL back-fill assertion: member gets v0 even though
         // we're rotating to v1.
         assert!(
@@ -8066,20 +8020,17 @@ mod tests {
         // The back-filled v0 blob must actually decrypt to the room's
         // real v0 secret (not a re-derived one). This is the
         // confidentiality-preservation half of the bug.
-        let member_v0_blob = delta
-            .new_encrypted_secrets
-            .iter()
-            .find(|s| s.secret.member_id == member_id && s.secret.secret_version == 0)
-            .expect("member's v0 back-fill blob must be present");
-        let recovered = river_core::ecies::decrypt_secret_from_member_blob_raw(
-            &member_v0_blob.secret.ciphertext,
-            &member_v0_blob.secret.nonce,
-            &member_v0_blob.secret.sender_ephemeral_public_key,
-            &member_sk,
-        )
-        .expect("member must be able to decrypt their back-fill blob");
+        let mut secrets = room.room_state.secrets.clone();
+        secrets
+            .member_key_wraps
+            .extend(delta.new_member_key_wraps.clone());
+        secrets
+            .encrypted_secrets_v2
+            .extend(delta.new_encrypted_secrets_v2.clone());
+        let readable = river_core::pq_secrets::secrets_for_member(&member_sk, &owner_vk, &secrets);
         assert_eq!(
-            recovered, v0_secret,
+            readable.get(&0).copied(),
+            Some(v0_secret),
             "back-filled v0 must equal the actual v0 the room was sealed under"
         );
     }
@@ -8593,12 +8544,17 @@ mod tests {
 
         let (v0_secret, room) = make_private_invitee_room(&owner_sk, &invitee_sk);
         // No blob -> the contract-state lookup yields nothing.
-        assert!(current_secret_from_state(&room.room_state, &invitee_sk).is_none());
+        assert!(current_secret_from_state(&room.room_state, &invitee_sk, &room.owner_vk).is_none());
 
         let mut invitation_secrets = HashMap::new();
         invitation_secrets.insert(0u32, v0_secret);
-        let sealed =
-            seal_invitee_nickname(&room.room_state, &invitee_sk, &invitation_secrets, "Alice");
+        let sealed = seal_invitee_nickname(
+            &room.room_state,
+            &invitee_sk,
+            &room.owner_vk,
+            &invitation_secrets,
+            "Alice",
+        );
         assert!(
             sealed.is_some(),
             "invitation secret should let the nickname seal"
@@ -8615,7 +8571,13 @@ mod tests {
         let invitee_sk = SigningKey::generate(&mut rng);
 
         let (_v0_secret, room) = make_private_invitee_room(&owner_sk, &invitee_sk);
-        let sealed = seal_invitee_nickname(&room.room_state, &invitee_sk, &HashMap::new(), "Alice");
+        let sealed = seal_invitee_nickname(
+            &room.room_state,
+            &invitee_sk,
+            &room.owner_vk,
+            &HashMap::new(),
+            "Alice",
+        );
         assert!(sealed.is_none());
     }
 
@@ -9382,8 +9344,13 @@ mod tests {
         room.room_state.secrets.current_version = 1;
         let mut invitation_secrets = HashMap::new();
         invitation_secrets.insert(0u32, v0_secret);
-        let sealed =
-            seal_invitee_nickname(&room.room_state, &invitee_sk, &invitation_secrets, "Alice");
+        let sealed = seal_invitee_nickname(
+            &room.room_state,
+            &invitee_sk,
+            &room.owner_vk,
+            &invitation_secrets,
+            "Alice",
+        );
         assert!(
             sealed.is_none(),
             "no invitation secret at current_version → defer to self-heal"
@@ -9408,9 +9375,14 @@ mod tests {
         // A wrong invitation secret for the same version.
         let mut invitation_secrets = HashMap::new();
         invitation_secrets.insert(0u32, [0xCDu8; 32]);
-        let sealed =
-            seal_invitee_nickname(&room.room_state, &invitee_sk, &invitation_secrets, "Bob")
-                .expect("the contract secret should let the nickname seal");
+        let sealed = seal_invitee_nickname(
+            &room.room_state,
+            &invitee_sk,
+            &room.owner_vk,
+            &invitation_secrets,
+            "Bob",
+        )
+        .expect("the contract secret should let the nickname seal");
         // Sealed against the contract secret → unsealing with it succeeds.
         let mut good = HashMap::new();
         good.insert(0u32, v0_secret);
@@ -9640,6 +9612,32 @@ mod tests {
         assert_eq!(room.can_participate(), Err(SendMessageError::UserBanned));
     }
 
+    /// Give each key's member a member_info record that publishes its
+    /// post-quantum key: only such members receive wraps and v2 blobs.
+    fn publish_kem_keys(room: &mut RoomData, sks: &[&SigningKey]) {
+        for sk in sks {
+            let id = MemberId::from(&sk.verifying_key());
+            let infos = &mut room.room_state.member_info.member_info;
+            let version = infos
+                .iter()
+                .filter(|i| i.member_info.member_id == id)
+                .map(|i| i.member_info.version + 1)
+                .max()
+                .unwrap_or(0);
+            infos.retain(|i| i.member_info.member_id != id);
+            infos.push(AuthorizedMemberInfo::new(
+                MemberInfo {
+                    member_id: id,
+                    version,
+                    preferred_nickname: SealedBytes::public(b"m".to_vec()),
+                    deputies: Vec::new(),
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
+                },
+                sk,
+            ));
+        }
+    }
+
     #[test]
     fn rotate_secret_keeps_inert_ban_target_but_drops_enforced_one() {
         let mut rng = rand::thread_rng();
@@ -9653,13 +9651,14 @@ mod tests {
         // Inert-ban case: D's unauthorized ban of T must NOT exclude T from the
         // rotated secret set.
         let mut room = make_room_owner_d_t(&owner_sk, &d_sk, &t_sk, true);
+        publish_kem_keys(&mut room, &[&owner_sk, &d_sk, &t_sk]);
         push_ban(&mut room, t_id, d_id, &d_sk);
         let delta = room.rotate_secret().expect("owner rotate should succeed");
         let new_version = delta
             .current_version
             .expect("rotation sets current_version");
         let recipients: std::collections::HashSet<MemberId> = delta
-            .new_encrypted_secrets
+            .new_encrypted_secrets_v2
             .iter()
             .filter(|s| s.secret.secret_version == new_version)
             .map(|s| s.secret.member_id)
@@ -9672,13 +9671,14 @@ mod tests {
 
         // Contrast: an owner (authorized) ban of T DOES exclude T.
         let mut room2 = make_room_owner_d_t(&owner_sk, &d_sk, &t_sk, true);
+        publish_kem_keys(&mut room2, &[&owner_sk, &d_sk, &t_sk]);
         push_ban(&mut room2, t_id, owner_id, &owner_sk);
         let delta2 = room2.rotate_secret().expect("owner rotate should succeed");
         let new_version2 = delta2
             .current_version
             .expect("rotation sets current_version");
         let recipients2: std::collections::HashSet<MemberId> = delta2
-            .new_encrypted_secrets
+            .new_encrypted_secrets_v2
             .iter()
             .filter(|s| s.secret.secret_version == new_version2)
             .map(|s| s.secret.member_id)
@@ -9686,6 +9686,13 @@ mod tests {
         assert!(
             !recipients2.contains(&t_id),
             "enforced-ban target must be excluded from the rotated secret"
+        );
+        assert!(
+            delta2
+                .new_member_key_wraps
+                .iter()
+                .all(|w| w.wrap.member_id != t_id),
+            "enforced-ban target must get no key wrap"
         );
         assert!(recipients2.contains(&d_id));
     }
@@ -11159,7 +11166,10 @@ mod undecryptable_secret_blob_tests {
                 &owner_sk,
             ),
         );
-        assert_eq!(current_secret_from_state(&room.room_state, &owner_sk), None);
+        assert_eq!(
+            current_secret_from_state(&room.room_state, &owner_sk, &room.owner_vk),
+            None
+        );
         room.secrets.clear();
         room.repopulate_secrets_from_state();
         assert!(room.secrets.is_empty());

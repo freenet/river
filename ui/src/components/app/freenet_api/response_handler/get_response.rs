@@ -421,6 +421,7 @@ pub async fn handle_get_response(
                 let sealed_nickname = crate::room_data::seal_invitee_nickname(
                     &retrieved_state,
                     &self_sk,
+                    &owner_vk,
                     &invitation_secrets,
                     &preferred_nickname,
                 );

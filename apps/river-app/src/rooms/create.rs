@@ -7,7 +7,7 @@
 //!   from `room_list/create_room_modal.rs`): the owner key is a fresh key and is the user's
 //!   own; the first configuration is signed by it, with the name sealed under a fresh secret
 //!   for a private room; the owner's nickname record (version 0) is signed by it too; a
-//!   private room gets secret version 0, sealed to the owner (`encrypt_secret_for_member`)
+//!   private room gets secret version 0, sealed to the owner (`owner_distribution`)
 //!   and signed. The room contract's key is the bundled room-contract WASM with the owner's
 //!   parameters (`owner_vk_to_contract_key`), and the room reaches the network with the web
 //!   UI's seed PUT (`seed_put_request` in `freenet_api/room_synchronizer.rs`): the WASM, the
@@ -47,10 +47,7 @@ use freenet_stdlib::prelude::{
     ContractCode, ContractContainer, ContractKey, ContractWasmAPIVersion, Parameters,
     WrappedContract, WrappedState,
 };
-use river_core::ecies::{
-    encrypt_secret_for_member, encrypt_with_symmetric_key, generate_room_secret, seal_bytes,
-    try_decrypt_secret_from_member_blob_raw,
-};
+use river_core::ecies::{encrypt_with_symmetric_key, generate_room_secret, seal_bytes};
 use river_core::invitation::Invitation;
 use river_core::room_state::configuration::{
     AuthorizedConfigurationV1, Configuration, new_room_refusal,
@@ -61,10 +58,7 @@ use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessag
 use river_core::room_state::privacy::{
     PrivacyMode, RoomCipherSpec, RoomDisplayMetadata, SealedBytes,
 };
-use river_core::room_state::secret::{
-    AuthorizedEncryptedSecretForMember, AuthorizedSecretVersionRecord, EncryptedSecretForMemberV1,
-    SecretVersionRecordV1,
-};
+use river_core::room_state::secret::{AuthorizedSecretVersionRecord, SecretVersionRecordV1};
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
 use river_core::stored_rooms::NewRoom;
 
@@ -168,8 +162,7 @@ pub fn new_room(
     let owner_id = MemberId::from(&owner_vk);
     let mut state = ChatRoomStateV1::default();
     let secret = private.then(generate_room_secret);
-    if let Some(secret) = &secret {
-        let (ciphertext, nonce, ephemeral) = encrypt_secret_for_member(secret, &owner_vk);
+    if secret.is_some() {
         state
             .secrets
             .versions
@@ -178,20 +171,6 @@ pub fn new_room(
                     version: 0,
                     cipher_spec: RoomCipherSpec::Aes256Gcm,
                     created_at: crate::signed_time::now().into(),
-                },
-                &owner,
-            ));
-        state
-            .secrets
-            .encrypted_secrets
-            .push(AuthorizedEncryptedSecretForMember::new(
-                EncryptedSecretForMemberV1 {
-                    member_id: owner_id,
-                    secret_version: 0,
-                    ciphertext,
-                    nonce,
-                    sender_ephemeral_public_key: ephemeral.to_bytes(),
-                    provider: owner_id,
                 },
                 &owner,
             ));
@@ -233,10 +212,22 @@ pub fn new_room(
                 version: 0,
                 preferred_nickname: seal(nickname),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&owner),
             },
             &owner,
         ));
+    // The owner's version-0 secret is sealed to the owner's published KEM key, which needs the
+    // owner's member_info above to be in the state. No X25519-only blob is made.
+    if let Some(secret) = &secret {
+        let d = river_core::pq_secrets::owner_distribution(
+            &owner,
+            &state,
+            Some((0, secret)),
+            &std::collections::BTreeSet::new(),
+        );
+        state.secrets.member_key_wraps.extend(d.wraps);
+        state.secrets.encrypted_secrets_v2.extend(d.blobs);
+    }
     let params = ChatRoomParametersV1 { owner: owner_vk };
     let state = state.normalized(&params)?;
     state
@@ -524,21 +515,14 @@ pub fn join_refusal(nickname: &str) -> Option<String> {
 
 /// The room's current secret sealed to the member holding `sk`, from the room itself
 /// (the web UI's `current_secret_from_state`).
-fn current_secret_from_state(state: &ChatRoomStateV1, sk: &SigningKey) -> Option<([u8; 32], u32)> {
-    let me = MemberId::from(&sk.verifying_key());
+fn current_secret_from_state(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    sk: &SigningKey,
+) -> Option<([u8; 32], u32)> {
     let version = state.secrets.current_version;
-    let blob = state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .find(|s| s.secret.member_id == me && s.secret.secret_version == version)?;
-    let secret = try_decrypt_secret_from_member_blob_raw(
-        &blob.secret.ciphertext,
-        &blob.secret.nonce,
-        &blob.secret.sender_ephemeral_public_key,
-        sk,
-    )
-    .ok()?;
+    let secret = river_core::pq_secrets::secrets_for_member(sk, owner_vk, &state.secrets)
+        .remove(&version)?;
     Some((secret, version))
 }
 
@@ -593,7 +577,7 @@ pub fn join(
     let sealed = if already {
         None
     } else if config.privacy_mode == PrivacyMode::Private {
-        current_secret_from_state(state, sk)
+        current_secret_from_state(state, &owner_vk, sk)
             .or_else(|| {
                 let v = state.secrets.current_version;
                 invitation_secrets.get(&v).map(|s| (*s, v))
@@ -609,7 +593,7 @@ pub fn join(
                 version: 0,
                 preferred_nickname,
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
             },
             sk,
         )

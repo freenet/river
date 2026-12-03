@@ -106,7 +106,10 @@ fn a_new_private_room_seals_its_name_and_nickname_and_gives_the_owner_the_secret
     ));
     assert_eq!(state.secrets.current_version, 0);
     assert_eq!(state.secrets.versions.len(), 1);
-    assert_eq!(state.secrets.encrypted_secrets.len(), 1);
+    // The owner's version 0 is a hybrid record (a key wrap and one version 2 blob), never a v1 blob.
+    assert!(state.secrets.encrypted_secrets.is_empty());
+    assert_eq!(state.secrets.member_key_wraps.len(), 1);
+    assert_eq!(state.secrets.encrypted_secrets_v2.len(), 1);
     // The owner reads it back from the room alone, as the web UI does after a reload.
     let view = LiveRoom::new(stored(&plan.room)).view(&minutes);
     assert_eq!(view.name, "Secret club");
@@ -464,7 +467,7 @@ fn a_blob_that_does_not_decrypt_falls_back_to_the_invitations_secret() {
     state.secrets.encrypted_secrets.push(
         river_core::room_state::secret::AuthorizedEncryptedSecretForMember::new(bad, &f.owner),
     );
-    assert!(current_secret_from_state(&state, &inv.invitee_signing_key).is_none());
+    assert!(current_secret_from_state(&state, &inv.room, &inv.invitee_signing_key).is_none());
     let plan = join(
         &inv,
         "Bea",

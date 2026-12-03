@@ -12,7 +12,7 @@ ciborium.workspace = true
 freenet-stdlib.workspace = true
 bs58 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-river-core = { workspace = true, features = ["ecies"] }
+river-core = { workspace = true, features = ["ecies", "pq-kem"] }
 ed25519-dalek = { workspace = true }
 # NOTE: Do NOT add a `getrandom` or `rand` dep here. The freenet-core
 # delegate runtime on wasm32-unknown-unknown has no `getrandom` backend, so
