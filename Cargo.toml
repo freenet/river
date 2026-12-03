@@ -31,13 +31,13 @@ sha2 = "0.10.8"
 # helpers in aes-gcm aren't needed.
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "std"] }
 bs58 = "0.5.1"
-# Post-quantum hybrid KEM (river-core `pq-kem` feature). `default-features =
-# false` drops `alloc`-only extras we do not use; `zeroize` wipes decapsulation
-# keys on drop. ml-kem never pulls getrandom unless its `getrandom` feature is
-# on, which we do not enable: the deterministic API is what the chat delegate
-# needs, and clients pass OS randomness in through `rand`.
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
-sha3 = { version = "0.12", default-features = false }
+# Post-quantum hybrid KEM (river-core `pq-kem` feature). Never enable its
+# `getrandom` feature: it pulls getrandom 0.3, which has no backend in the
+# delegate runtime (freenet/river#241) and needs extra configuration in the
+# browser. Clients draw encapsulation coins from `rand` 0.8 instead.
+# TODO(pqc): path dependency on the unmerged freenet/freenet-stdlib#152 branch,
+# for local work only. Switch to the published crates.io version before any PR.
+freenet-crypto = { path = ".pqc-vendor/freenet-crypto", default-features = false }
 
 # Utilities
 byteorder = "1.5.0"

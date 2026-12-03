@@ -27,6 +27,9 @@ pub mod own_purges;
 /// Hybrid X25519 + ML-KEM-1024 key encapsulation. Gated on `pq-kem`.
 #[cfg(feature = "pq-kem")]
 pub mod pq_kem;
+/// Algorithm tags and lengths of River's post-quantum fields, for the
+/// contract's shape checks. No post-quantum code.
+pub mod pq_wire;
 pub mod room_state;
 pub mod signed_time;
 /// The rooms the web UI stores in the chat delegate: reading them, and adding a

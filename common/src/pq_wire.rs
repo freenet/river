@@ -1,0 +1,93 @@
+//! Wire-level facts about River's post-quantum fields that the room contract
+//! needs without linking any post-quantum code.
+//!
+//! The contract never runs ML-KEM. It only checks that a published KEM public
+//! key or KEM ciphertext carries the expected `freenet-crypto` algorithm tag
+//! and length, so state cannot be bloated with arbitrary bytes. Full key
+//! validation (the FIPS 203 modulus check, the X25519 low-order check) runs in
+//! clients before they encapsulate to a key, in `pq_kem`.
+//!
+//! The tagged encoding is `alg (u16 BE) || len (u32 BE) || body`, defined by
+//! `freenet-crypto`. The values below are pinned against that crate by a test
+//! in `pq_kem`.
+
+/// `freenet-crypto` algorithm id for X25519 + ML-KEM-1024.
+pub const KEM_ALG_X25519_MLKEM1024: u16 = 0x0102;
+/// Body length of an X25519 + ML-KEM-1024 public key: X25519 (32) + ML-KEM
+/// encapsulation key (1568).
+pub const KEM_PUBLIC_KEY_BODY_LEN: usize = 32 + 1568;
+/// Body length of an X25519 + ML-KEM-1024 ciphertext: X25519 ephemeral key
+/// (32) + ML-KEM ciphertext (1568).
+pub const KEM_CIPHERTEXT_BODY_LEN: usize = 32 + 1568;
+/// Tagged header length.
+pub const TAG_HEADER_LEN: usize = 6;
+/// Encoded public key length.
+pub const KEM_PUBLIC_KEY_LEN: usize = TAG_HEADER_LEN + KEM_PUBLIC_KEY_BODY_LEN;
+/// Encoded ciphertext length.
+pub const KEM_CIPHERTEXT_LEN: usize = TAG_HEADER_LEN + KEM_CIPHERTEXT_BODY_LEN;
+
+fn has_header(bytes: &[u8], total: usize, body: usize) -> bool {
+    bytes.len() == total
+        && u16::from_be_bytes([bytes[0], bytes[1]]) == KEM_ALG_X25519_MLKEM1024
+        && u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize == body
+}
+
+/// Whether `bytes` is shaped like a River KEM public key: the one algorithm
+/// River accepts and its exact length. Says nothing about whether the key is
+/// valid.
+pub fn is_kem_public_key_shape(bytes: &[u8]) -> bool {
+    has_header(bytes, KEM_PUBLIC_KEY_LEN, KEM_PUBLIC_KEY_BODY_LEN)
+}
+
+/// Whether `bytes` is shaped like a River KEM ciphertext.
+pub fn is_kem_ciphertext_shape(bytes: &[u8]) -> bool {
+    has_header(bytes, KEM_CIPHERTEXT_LEN, KEM_CIPHERTEXT_BODY_LEN)
+}
+
+/// A 16-byte digest identifying a KEM public key, used to tie a key wrap to
+/// the exact key it was made for. BLAKE3 with a River domain string.
+pub fn kem_public_key_digest(bytes: &[u8]) -> [u8; 16] {
+    let h = blake3::Hasher::new_derive_key("river kem-public-key digest v1 2026-12")
+        .update(bytes)
+        .finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.as_bytes()[..16]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shaped(total: usize, body: usize) -> Vec<u8> {
+        let mut v = vec![0u8; total];
+        v[0..2].copy_from_slice(&KEM_ALG_X25519_MLKEM1024.to_be_bytes());
+        v[2..6].copy_from_slice(&(body as u32).to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn accepts_exact_shape() {
+        assert!(is_kem_public_key_shape(&shaped(
+            KEM_PUBLIC_KEY_LEN,
+            KEM_PUBLIC_KEY_BODY_LEN
+        )));
+        assert!(is_kem_ciphertext_shape(&shaped(
+            KEM_CIPHERTEXT_LEN,
+            KEM_CIPHERTEXT_BODY_LEN
+        )));
+    }
+
+    #[test]
+    fn rejects_wrong_alg_length_or_header() {
+        let mut v = shaped(KEM_PUBLIC_KEY_LEN, KEM_PUBLIC_KEY_BODY_LEN);
+        v[1] = 0x01; // 0x0101 = ML-KEM-768 suite, not accepted by River
+        assert!(!is_kem_public_key_shape(&v));
+        let v = shaped(KEM_PUBLIC_KEY_LEN + 1, KEM_PUBLIC_KEY_BODY_LEN);
+        assert!(!is_kem_public_key_shape(&v));
+        let v = shaped(KEM_PUBLIC_KEY_LEN, KEM_PUBLIC_KEY_BODY_LEN - 1);
+        assert!(!is_kem_public_key_shape(&v));
+        assert!(!is_kem_public_key_shape(&[]));
+        assert!(!is_kem_ciphertext_shape(&[0u8; 5]));
+    }
+}
