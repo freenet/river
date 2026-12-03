@@ -17,7 +17,8 @@ env:
 
 jobs:
   build-ui-on-stable:
-    # Ubicloud, NOT a GitHub-hosted larger runner; see the `build` job in build.yml.
+    # Ubicloud. Never a GitHub *larger* runner: those are billed even on public
+    # repos (see the `build` job in build.yml).
     runs-on: ubicloud-standard-8
     steps:
     - uses: actions/checkout@v3
