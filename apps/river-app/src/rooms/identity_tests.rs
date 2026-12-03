@@ -174,9 +174,33 @@ fn golden_export() -> IdentityExport {
     e
 }
 
+/// The golden token as river-core encoded it before freenet/river#575, with
+/// signatures as CBOR arrays. Tokens users exported then must still import.
+const GOLDEN_PRE575_RAW: &str = include_str!("identity_golden_pre575.txt");
+
+#[test]
+fn a_token_exported_before_575_still_imports() {
+    let old = GOLDEN_PRE575_RAW.replace("\r\n", "\n");
+    assert_ne!(old.trim(), golden().trim(), "premise: the encoding changed");
+    let e = parse_token(&old).unwrap();
+    assert_eq!(e.self_nickname.as_deref(), Some("Bea"));
+    assert_eq!(e.invitation_secrets.get(&0), Some(&[7; 32]));
+    let now = golden_export();
+    assert_eq!(e.room_owner, now.room_owner);
+    assert_eq!(e.authorized_member, now.authorized_member);
+    assert_eq!(e.member_info, now.member_info);
+}
+
 #[test]
 fn the_token_encoding_is_river_cores_and_has_not_changed() {
     let token = golden_export().to_armored_string();
+    if std::env::var("RIVER_WRITE_FIXTURES").is_ok() {
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/rooms/identity_golden.txt"),
+            format!("{}\n", token.trim()),
+        )
+        .unwrap();
+    }
     assert_eq!(token.trim(), golden().trim(), "the armored format changed");
     // And it imports.
     let e = parse_token(&golden()).unwrap();

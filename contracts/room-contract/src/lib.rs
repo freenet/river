@@ -690,7 +690,11 @@ mod tests {
     /// States an older contract generation stored, and an older client's
     /// local copy that was never normalized, migrate to this generation.
     /// `common/tests/main_era_room_states.hex` holds two states pre-#703 code
-    /// wrote: as stored they are already canonical and pass as they are. A
+    /// wrote. Since freenet/river#575 (in the freenet/river#43 re-key)
+    /// signatures encode as CBOR byte strings, so the stored bytes, with
+    /// array-form signatures, are refused as they are and accepted once
+    /// re-encoded by this code (every client sends `normalized`, never raw
+    /// old bytes; `.claude/rules/contract-upgrade.md`). A
     /// client's local copy of one with its messages out of order (as a client
     /// that appends without cleanup holds it) is refused raw, is accepted once
     /// normalized, and merges into the room the new key already holds into a
@@ -711,7 +715,13 @@ mod tests {
             .collect();
         assert_eq!(olds.len(), 2);
         for raw in &olds {
-            validate(&parameters, raw.clone()).expect("a stored old-generation state passes as is");
+            assert!(
+                validate(&parameters, raw.clone()).is_err(),
+                "a stored old-generation state is not canonical under the new encoding"
+            );
+            let decoded: ChatRoomStateV1 = from_reader(&raw[..]).unwrap();
+            validate(&parameters, cbor!(&decoded.normalized(&parameters).unwrap()))
+                .expect("a stored old-generation state passes once re-encoded");
         }
         let seeded = olds[0].clone();
         let mut local: ChatRoomStateV1 = from_reader(&olds[1][..]).unwrap();
