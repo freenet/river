@@ -390,6 +390,7 @@ pub fn build_member_info_heal(
         version: 0,
         preferred_nickname: sealed,
         deputies: Vec::new(),
+        kem_public_key: None,
     };
     Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
 }
@@ -943,6 +944,7 @@ mod tests {
             version: 0,
             preferred_nickname: sealed,
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         state
             .member_info

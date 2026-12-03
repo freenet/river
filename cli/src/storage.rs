@@ -1534,6 +1534,7 @@ mod tests {
             version: 0,
             preferred_nickname: nickname,
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         state
             .member_info

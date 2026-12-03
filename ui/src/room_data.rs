@@ -1556,6 +1556,7 @@ impl RoomData {
             version: next_version,
             preferred_nickname: current_self.member_info.preferred_nickname.clone(),
             deputies,
+            kem_public_key: None,
         };
         let authorized = AuthorizedMemberInfo::new_with_member_key(new_info, &self_sk);
 
@@ -1696,6 +1697,7 @@ impl RoomData {
                             version: existing_version,
                             preferred_nickname,
                             deputies: Vec::new(),
+                            kem_public_key: None,
                         },
                         self_sk,
                     )
@@ -1817,6 +1819,7 @@ impl RoomData {
                 version: 0,
                 preferred_nickname: seal_bytes(nickname.as_bytes(), &secret, version),
                 deputies: Vec::new(),
+                kem_public_key: None,
             };
             return Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk));
         }
@@ -1839,6 +1842,7 @@ impl RoomData {
             version: 0,
             preferred_nickname: SealedBytes::public(nickname.into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
     }
@@ -2768,6 +2772,7 @@ impl Rooms {
                 SealedBytes::public(nickname.into_bytes())
             },
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let authorized_owner_info = AuthorizedMemberInfo::new(owner_info, &self_sk);
         room_state
@@ -3841,6 +3846,7 @@ mod tests {
             version: 0,
             preferred_nickname: SealedBytes::public("Alice".to_string().into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let authorized_info = AuthorizedMemberInfo::new_with_member_key(info, &invitee_sk);
         room_state.member_info.member_info.push(authorized_info);
@@ -3888,6 +3894,7 @@ mod tests {
             version: 1,
             preferred_nickname: SealedBytes::public("Bob".to_string().into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let updated_authorized =
             AuthorizedMemberInfo::new_with_member_key(updated_info, &invitee_sk);
@@ -5999,6 +6006,7 @@ mod tests {
             version: 2,
             preferred_nickname: SealedBytes::public(b"PlainLeak".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             public_entry,
@@ -6046,6 +6054,7 @@ mod tests {
             version: 6,
             preferred_nickname: seal_bytes(b"SealedName", &v0_secret, 0),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             private_entry,
@@ -6085,6 +6094,7 @@ mod tests {
             version: 2,
             preferred_nickname: SealedBytes::public(b"Edited".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let edited = AuthorizedMemberInfo::new_with_member_key(edited, &invitee_sk);
 
@@ -6111,6 +6121,7 @@ mod tests {
             version: 1,
             preferred_nickname: SealedBytes::public(b"Other".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         let other = AuthorizedMemberInfo::new_with_member_key(other, &other_sk);
 
@@ -6140,6 +6151,7 @@ mod tests {
             version: 5,
             preferred_nickname: SealedBytes::public("Alice".to_string().into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(info, &invitee_sk));
 
@@ -6214,6 +6226,7 @@ mod tests {
             version: 0,
             preferred_nickname: SealedBytes::public(b"Present".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         network_state
             .member_info
@@ -6259,6 +6272,7 @@ mod tests {
             version: 7,
             preferred_nickname: SealedBytes::public(b"ChosenName".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             stored,
@@ -6386,6 +6400,7 @@ mod tests {
             version: 3,
             preferred_nickname: SealedBytes::public(b"PlainName".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             public_entry,
@@ -6569,6 +6584,7 @@ mod tests {
             version: 9,
             preferred_nickname: SealedBytes::public(b"PublishedName".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             stored,
@@ -6611,6 +6627,7 @@ mod tests {
             version: 4,
             preferred_nickname: seal_bytes(b"PublishedName", &v0_secret, 0),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             stored_info,
@@ -9223,6 +9240,7 @@ mod tests {
                     version: 1,
                     preferred_nickname: SealedBytes::public(b"x".to_vec()),
                     deputies: Vec::new(),
+                    kem_public_key: None,
                 },
                 &invitee_sk,
             ),
@@ -9420,6 +9438,7 @@ mod tests {
                 version: 0,
                 preferred_nickname: SealedBytes::public(b"m".to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             };
             room_state
                 .member_info
@@ -9835,6 +9854,7 @@ mod tests {
                     version: 1,
                     preferred_nickname: SealedBytes::public(b"D".to_vec()),
                     deputies: vec![],
+                    kem_public_key: None,
                 };
                 let clean_authorized = AuthorizedMemberInfo::new_with_member_key(clean, &d_sk);
                 let stale_grant = MemberInfo {
@@ -9842,6 +9862,7 @@ mod tests {
                     version: 1,
                     preferred_nickname: SealedBytes::public(b"D".to_vec()),
                     deputies: vec![t_id],
+                    kem_public_key: None,
                 };
                 let stale_grant_authorized =
                     AuthorizedMemberInfo::new_with_member_key(stale_grant, &d_sk);
@@ -10013,6 +10034,7 @@ mod tests {
             version: 2,
             preferred_nickname: SealedBytes::public(b"D".to_vec()),
             deputies: vec![],
+            kem_public_key: None,
         };
         let authorized_v2 = AuthorizedMemberInfo::new_with_member_key(info_v2, &d_sk);
         room_state
@@ -10034,6 +10056,7 @@ mod tests {
             version: 5,
             preferred_nickname: SealedBytes::public(b"D".to_vec()),
             deputies: vec![],
+            kem_public_key: None,
         };
         let authorized_v5 = AuthorizedMemberInfo::new_with_member_key(info_v5, &d_sk);
 
@@ -10597,6 +10620,7 @@ mod stored_rooms_drift {
                 version: 3,
                 preferred_nickname: SealedBytes::public(b"Ada".to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &me,
         ));

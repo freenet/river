@@ -899,6 +899,7 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
                         version,
                         preferred_nickname,
                         deputies: Vec::new(),
+                        kem_public_key: None,
                     },
                     sk,
                 )
@@ -1327,6 +1328,7 @@ fn build_record(
             version,
             preferred_nickname,
             deputies,
+            kem_public_key: None,
         },
         sk,
     );

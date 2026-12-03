@@ -977,6 +977,7 @@ fn issue_318_member_info_apply_delta_has_no_contract_privacy_guard() {
         version: 1,
         preferred_nickname: SealedBytes::public(b"PlaintextNick".to_vec()),
         deputies: Vec::new(),
+        kem_public_key: None,
     };
     let authorized = AuthorizedMemberInfo::new_with_member_key(public_nickname, &member_sk);
 

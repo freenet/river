@@ -5494,6 +5494,7 @@ fn a_stale_stored_state_does_not_make_the_heal_publish_over_the_networks_record(
                     b"Newer on the network".to_vec(),
                 ),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &member,
         ),
@@ -5629,6 +5630,7 @@ fn replacing_an_identity_heals_nobody_the_room_already_names() {
                     b"Already".to_vec(),
                 ),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &member,
         ),
@@ -6609,6 +6611,7 @@ fn a_settled_rename_survives_a_store_read_and_a_newer_stored_one_wins() {
                 version,
                 preferred_nickname: SealedBytes::public(name.as_bytes().to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &a.owner,
         )
@@ -6651,6 +6654,7 @@ fn a_settled_rename_survives_a_store_read_and_a_newer_stored_one_wins() {
             version: 99,
             preferred_nickname: SealedBytes::public(b"Stranger".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &other,
     ));

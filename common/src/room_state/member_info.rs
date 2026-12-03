@@ -56,7 +56,7 @@ impl MemberInfoV1 {
             .member_info
             .iter()
             .filter(|info| info.member_info.member_id == member_id)
-            .filter(|info| within_nickname_ceiling(info))
+            .filter(|info| admissible(info))
         {
             let rank = member_info_rank(info.member_info.version, &info.signature);
             let better = match &best {
@@ -139,6 +139,24 @@ pub const NICKNAME_CEILING: usize = 1_000;
 /// Whether `info`'s nickname is within [`NICKNAME_CEILING`].
 pub fn within_nickname_ceiling(info: &AuthorizedMemberInfo) -> bool {
     info.member_info.preferred_nickname.declared_len() <= NICKNAME_CEILING
+}
+
+/// Whether the room keeps `info` at all: its nickname is within
+/// [`NICKNAME_CEILING`] and its KEM public key, if any, has River's algorithm
+/// tag and exact length ([`crate::pq_wire::is_kem_public_key_shape`]). A
+/// record that fails is treated like an over-ceiling nickname: skipped on
+/// arrival, dropped where held, left out of the summary and of
+/// [`MemberInfoV1::canonical`], never an error (merge-laws.md: a validly
+/// signed record never fails a merge). The shape check bounds what a member
+/// can add to the state; whether the key is a valid ML-KEM key is checked by
+/// clients before they encapsulate to it.
+pub fn admissible(info: &AuthorizedMemberInfo) -> bool {
+    within_nickname_ceiling(info)
+        && info
+            .member_info
+            .kem_public_key
+            .as_deref()
+            .is_none_or(crate::pq_wire::is_kem_public_key_shape)
 }
 
 /// Why a client must not sign a nickname declaring `declared_len` bytes in a
@@ -439,11 +457,7 @@ impl ComposableState for MemberInfoV1 {
         // would advertise a different summary and anti-entropy would never
         // reconcile. Migration-safe: `verify` still accepts duplicates.
         let mut summary: Self::Summary = BTreeMap::new();
-        for info in self
-            .member_info
-            .iter()
-            .filter(|info| within_nickname_ceiling(info))
-        {
+        for info in self.member_info.iter().filter(|info| admissible(info)) {
             // The summary value IS the rank, so the fold compares tuples
             // directly rather than re-deriving a rank from a stored signature.
             let candidate = member_info_rank(info.member_info.version, &info.signature);
@@ -505,7 +519,7 @@ impl ComposableState for MemberInfoV1 {
         // neither outranks an arrival within it nor stays: whether a record is
         // kept is the same whichever side of a merge held it (the arrival
         // check below applies the same rule).
-        self.member_info.retain(within_nickname_ceiling);
+        self.member_info.retain(admissible);
 
         if let Some(delta) = delta {
             // Members plus ban evidence, built once for the whole delta, and
@@ -525,7 +539,7 @@ impl ComposableState for MemberInfoV1 {
                 // error, and one already held is dropped above: `verify` does
                 // not check the length, and an error here would fail every
                 // merge with a peer holding it.
-                if !within_nickname_ceiling(member_info) {
+                if !admissible(member_info) {
                     continue;
                 }
 
@@ -695,7 +709,9 @@ pub struct MemberInfo {
     /// subtree (deputy ban authority, #410). Empty for the vast majority of
     /// members.
     ///
-    /// LOAD-BEARING: this MUST be the LAST field and MUST keep BOTH
+    /// LOAD-BEARING: this MUST stay after the first three fields (only
+    /// `kem_public_key`, which follows the same rule, may come after it) and
+    /// MUST keep BOTH
     /// `#[serde(default)]` (so pre-#410 records — which have no `deputies`
     /// key — still deserialize) AND `skip_serializing_if = "Vec::is_empty"`
     /// (so an EMPTY list serializes byte-identically to the old 3-field
@@ -707,6 +723,26 @@ pub struct MemberInfo {
     /// `empty_deputies_serializes_identically_to_legacy_member_info`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deputies: Vec<MemberId>,
+    /// The member's post-quantum KEM public key (`freenet-crypto` tagged
+    /// X25519 + ML-KEM-1024, [`crate::pq_wire::KEM_PUBLIC_KEY_LEN`] bytes),
+    /// derived from their signing seed (`pq_kem::member_kem_public`). The
+    /// owner wraps room secrets to it and other members encrypt DMs to it. A
+    /// member without one receives no new secret versions and no DMs.
+    ///
+    /// LOAD-BEARING, same rule as `deputies`: it comes after every older
+    /// field and keeps BOTH `default` and `skip_serializing_if`, so a record
+    /// without a key serializes byte-identically to the pre-PQ record and its
+    /// signature still verifies after migration. Written as a CBOR byte
+    /// string. The contract checks only its shape
+    /// ([`crate::pq_wire::is_kem_public_key_shape`]); clients run the full key
+    /// checks before encapsulating. Self-signed with the rest of the record,
+    /// which binds the key to the member.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::chat_delegate::cbor_bytes::option"
+    )]
+    pub kem_public_key: Option<Vec<u8>>,
 }
 
 impl MemberInfo {
@@ -717,6 +753,7 @@ impl MemberInfo {
             version,
             preferred_nickname: SealedBytes::public(nickname.into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         }
     }
 
@@ -739,6 +776,7 @@ impl MemberInfo {
                 declared_len,
             ),
             deputies: Vec::new(),
+            kem_public_key: None,
         }
     }
 }
@@ -1073,6 +1111,7 @@ mod tests {
             version: 7,
             preferred_nickname: nickname.clone(),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
 
         // (a) direct byte-identity of the ciborium serialization.
@@ -1102,6 +1141,7 @@ mod tests {
             version: 7,
             preferred_nickname: nickname,
             deputies: vec![member_id],
+            kem_public_key: None,
         };
         let mut with_deputy_bytes = Vec::new();
         ciborium::ser::into_writer(&with_deputy, &mut with_deputy_bytes).unwrap();

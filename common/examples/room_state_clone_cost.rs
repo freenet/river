@@ -73,6 +73,7 @@ fn build_room(members: usize, messages: usize, msg_len: usize) -> ChatRoomStateV
                         format!("Member Nickname {i}").into_bytes(),
                     ),
                     deputies: Vec::new(),
+                    kem_public_key: None,
                 },
                 sk,
             )

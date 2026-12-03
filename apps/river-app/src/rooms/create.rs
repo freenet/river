@@ -233,6 +233,7 @@ pub fn new_room(
                 version: 0,
                 preferred_nickname: seal(nickname),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             &owner,
         ));
@@ -608,6 +609,7 @@ pub fn join(
                 version: 0,
                 preferred_nickname,
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             sk,
         )

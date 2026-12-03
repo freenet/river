@@ -437,6 +437,7 @@ pub async fn handle_get_response(
                             version: 0,
                             preferred_nickname,
                             deputies: Vec::new(),
+                            kem_public_key: None,
                         },
                         &self_sk,
                     )
@@ -2151,6 +2152,7 @@ mod tests {
                 version: 0,
                 preferred_nickname: SealedBytes::public(b"Tester".to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             sk,
         )

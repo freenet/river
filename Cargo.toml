@@ -35,9 +35,9 @@ bs58 = "0.5.1"
 # `getrandom` feature: it pulls getrandom 0.3, which has no backend in the
 # delegate runtime (freenet/river#241) and needs extra configuration in the
 # browser. Clients draw encapsulation coins from `rand` 0.8 instead.
-# TODO(pqc): path dependency on the unmerged freenet/freenet-stdlib#152 branch,
-# for local work only. Switch to the published crates.io version before any PR.
-freenet-crypto = { path = ".pqc-vendor/freenet-crypto", default-features = false }
+# Pinned exactly: every byte it outputs is River wire format, and it pins
+# ml-kem/ml-dsa exactly itself. A version change is a re-key.
+freenet-crypto = { version = "=0.1.0", default-features = false }
 
 # Utilities
 byteorder = "1.5.0"

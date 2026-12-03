@@ -2025,6 +2025,7 @@ mod tests {
             version: 0,
             preferred_nickname: sealed,
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         state
             .member_info
