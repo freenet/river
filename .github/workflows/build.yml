@@ -51,16 +51,16 @@ jobs:
       with:
         targets: wasm32-unknown-unknown
     
+    # Dependencies only (rust-cache drops workspace crates), saved from main
+    # only. GitHub's cache is 10 GB per repo and shared with apps.yml: caching
+    # all of target/ per PR was 2.6 GB a time and did not survive a day.
+    # cache-bin off so it leaves ~/.cargo/bin/dx to the step keyed on its
+    # version below.
     - name: Cache cargo
-      uses: actions/cache@v3
+      uses: Swatinem/rust-cache@v2
       with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target/
-        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-bin: "false"
     
     # Prebuilt binary rather than `cargo install`: compiling cargo-make from
     # source broke when its `zip ^2` dependency was yanked from crates.io, and
@@ -351,9 +351,16 @@ jobs:
       if: always()
       run: df -h . && du -sh target ~/.cargo 2>/dev/null || true
 
-  ui-playwright-tests:
+  ui-playwright-shard:
     # Free standard runner, not a larger runner -- see the `build` job above.
     runs-on: ubuntu-latest
+    # Playwright runs half as many workers as the machine has CPUs, so 2 here.
+    # Three shards keep the wall time down; each builds its own bundle.
+    # Changing the count means changing `--shard` below too.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
 
     steps:
     - uses: actions/checkout@v3
@@ -370,16 +377,16 @@ jobs:
       with:
         targets: wasm32-unknown-unknown
 
+    # Dependencies only (rust-cache drops workspace crates), saved from main
+    # only. GitHub's cache is 10 GB per repo and shared with apps.yml: caching
+    # all of target/ per PR was 2.6 GB a time and did not survive a day.
+    # cache-bin off so it leaves ~/.cargo/bin/dx to the step keyed on its
+    # version below.
     - name: Cache cargo
-      uses: actions/cache@v3
+      uses: Swatinem/rust-cache@v2
       with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target/
-        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-bin: "false"
 
     # Prebuilt binary rather than `cargo install`: compiling cargo-make from
     # source broke when its `zip ^2` dependency was yanked from crates.io, and
@@ -472,7 +479,7 @@ jobs:
       run: ./scripts/serve-playwright-ui.sh
 
     - name: Run Playwright tests
-      run: npx playwright test
+      run: npx playwright test --shard=${{ matrix.shard }}/3
       working-directory: ./ui/tests
       env:
         PLAYWRIGHT_BASE_URL: http://127.0.0.1:8082
@@ -491,13 +498,26 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: playwright-report
+        name: playwright-report-${{ matrix.shard }}
         path: ui/tests/test-results/
         if-no-files-found: ignore
 
     - name: Disk usage
       if: always()
       run: df -h . && du -sh target ~/.cargo 2>/dev/null || true
+
+  # One verdict for the shards, under the name the unsharded job had.
+  ui-playwright-tests:
+    needs: [ui-playwright-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require every shard to have passed
+      env:
+        SHARDS: ${{ needs.ui-playwright-shard.result }}
+      run: |
+        echo "ui-playwright-shard: $SHARDS"
+        test "$SHARDS" = success
 
   claude-ci-analysis:
     name: Claude CI Analysis

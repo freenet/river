@@ -3,7 +3,7 @@
 # Tests that the Playwright job serves output produced by THIS build, not
 # output restored from the `target/` cache.
 #
-# The `ui-playwright-tests` job restores all of `target/`, builds with
+# The `ui-playwright-shard` job restores `target/` from a cache, builds with
 # `cargo make build-ui-example-no-sync`, and then compares the bundle name in
 # the index on disk with the one served over HTTP. Both names can come from the
 # same restored index if the build leaves it untouched, so the comparison alone
@@ -83,10 +83,10 @@ cleanup_script="$(cd "$(dirname "$cleanup_script")" && pwd)/$(basename "$cleanup
 serve_script="$(cd "$(dirname "$serve_script")" && pwd)/$(basename "$serve_script")"
 
 job_block=""
-if job_block="$(workflow_job_block "$workflow" ui-playwright-tests)"; then
-    ok "build.yml has exactly one ui-playwright-tests job"
+if job_block="$(workflow_job_block "$workflow" ui-playwright-shard)"; then
+    ok "build.yml has exactly one ui-playwright-shard job"
 else
-    printf 'FAIL build.yml has exactly one ui-playwright-tests job in %s\n' "$workflow"
+    printf 'FAIL build.yml has exactly one ui-playwright-shard job in %s\n' "$workflow"
     printf '\nCannot check the CI wiring without it; stopping.\n'
     exit 1
 fi
@@ -395,9 +395,9 @@ fi
 job_code="$(printf '%s\n' "$job_block" | strip_comments)"
 build_line="$(printf '%s\n' "$job_code" | grep -n 'run: cargo make build-ui-example-no-sync$' || true)"
 if [[ "$(printf '%s\n' "$build_line" | grep -c .)" -eq 1 ]]; then
-    ok "ui-playwright-tests builds through cargo make build-ui-example-no-sync"
+    ok "ui-playwright-shard builds through cargo make build-ui-example-no-sync"
 else
-    fail "ui-playwright-tests builds through cargo make build-ui-example-no-sync" \
+    fail "ui-playwright-shard builds through cargo make build-ui-example-no-sync" \
         "matches: ${build_line:-<none>}"
 fi
 
@@ -405,18 +405,18 @@ guard_line="$(printf '%s\n' "$job_code" |
     grep -n 'run: \./scripts/tests/playwright-bundle-provenance-test\.sh$' || true)"
 if [[ "$(printf '%s\n' "$guard_line" | grep -c .)" -eq 1 && -n "$build_line" &&
     "${guard_line%%:*}" -lt "${build_line%%:*}" ]]; then
-    ok "ui-playwright-tests runs this test once, before the build"
+    ok "ui-playwright-shard runs this test once, before the build"
 else
-    fail "ui-playwright-tests runs this test once, before the build" \
+    fail "ui-playwright-shard runs this test once, before the build" \
         "test invocation: ${guard_line:-<none>}" "build: ${build_line:-<none>}"
 fi
 
 serve_line="$(printf '%s\n' "$job_code" | grep -n 'run: \./scripts/serve-playwright-ui\.sh$' || true)"
 if [[ "$(printf '%s\n' "$serve_line" | grep -c .)" -eq 1 && -n "$build_line" &&
     "${serve_line%%:*}" -gt "${build_line%%:*}" ]]; then
-    ok "ui-playwright-tests runs the readiness script once, after the build"
+    ok "ui-playwright-shard runs the readiness script once, after the build"
 else
-    fail "ui-playwright-tests runs the readiness script once, after the build" \
+    fail "ui-playwright-shard runs the readiness script once, after the build" \
         "readiness: ${serve_line:-<none>}" "build: ${build_line:-<none>}"
 fi
 
