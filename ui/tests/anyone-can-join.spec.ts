@@ -7,11 +7,12 @@ import { callRiverTest } from "./river-test";
 // hidden for a private room, asks before opening. Edit modal: owners of public
 // rooms only; opening and closing both ask first.
 //
-// The controls that OPEN a room exist only in a build with the
-// `open-admission-ui` feature. CI builds with it and sets
-// RIVER_EXPECT_OPEN_ADMISSION_UI=1, so a bundle without it fails the ON cases
-// instead of skipping them. Against a release-like build the ON cases skip and
-// the "release build" case runs.
+// The controls that OPEN a room exist in a build with the `open-admission-ui`
+// feature, which is a default feature, so published builds have it. CI serves a
+// bundle built with only `example-data,no-sync` (the release feature set plus
+// fixtures) and sets RIVER_EXPECT_OPEN_ADMISSION_UI=1, so a bundle without it
+// fails the ON cases instead of skipping them. Against a `--no-default-features`
+// bundle the ON cases skip and the "gated-off build" case runs.
 
 const EXPECT_OPEN_UI = process.env.RIVER_EXPECT_OPEN_ADMISSION_UI === "1";
 
@@ -189,6 +190,8 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     const box = page.getByTestId("edit-room-anyone-can-join-checkbox");
     const confirm = page.getByTestId("edit-room-anyone-can-join-confirm");
     await expect(box).toBeVisible();
+    // The release build's owner of a public room sees the control with this label.
+    await expect(page.getByTestId("edit-room-modal")).toContainText("Anyone can join (needs moderation)");
     await expect(box).not.toBeChecked();
     expect(await admission(page)).toBeNull(); // rendering wrote nothing
 
@@ -267,9 +270,10 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await expect(page.getByTestId("edit-room-anyone-can-join-checkbox")).toHaveCount(0);
   });
 
-  test("a build without open-admission-ui offers no way to open, but can close", async ({ page }) => {
+  test("a gated-off build (no open-admission-ui) offers no way to open, but can close", async ({ page }) => {
     await start(page);
     test.skip(await openUi(page), "build with open-admission-ui");
+    expect(EXPECT_OPEN_UI, "CI expects the release build, which has open-admission-ui").toBe(false);
     await openCreate(page);
     await expect(page.getByTestId("create-room-anyone-can-join-checkbox")).toHaveCount(0);
     await page.getByTestId("create-room-cancel-button").click();
