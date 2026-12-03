@@ -279,7 +279,7 @@ target/native/x86_64-unknown-linux-gnu/${BUILD_PROFILE}/web-container-tool sign 
 
 [tasks.build-ui-example]
 description = "Build the Dioxus UI with example data"
-env = { UI_FEATURES = "example-data,open-admission-ui" }
+env = { UI_FEATURES = "example-data" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 # build-tailwind is required because ui/assets/styles.css is gitignored (it is a
 # build product). Without it `dx build` fails on a clean tree with
@@ -309,7 +309,7 @@ args = ["scripts/clean-ui-example-output.sh"]
 
 [tasks.build-ui-example-no-sync]
 description = "Build the Dioxus UI with example data and no Freenet sync"
-env = { UI_FEATURES = "example-data,no-sync,open-admission-ui" }
+env = { UI_FEATURES = "example-data,no-sync" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 # build-tailwind is required — see the note on build-ui-example. This is the
 # task .claude/rules/ui-testing.md tells you to run before the Playwright suite, so it has to
@@ -358,13 +358,13 @@ args = ["test", "--package", "chat-delegate", "--target-dir", "target/native", "
 # gitignored ui/assets/styles.css ("Asset at /assets/styles.css doesn't
 # exist"). CI's build job generates it in its `cargo make build` step.
 [tasks.test-ui]
-description = "Run river-ui unit tests (featureless, example-data,no-sync, then with open-admission-ui)"
+description = "Run river-ui unit tests (default features, example-data,no-sync, and with open-admission-ui off)"
 dependencies = ["build-tailwind"]
 script = '''
 cargo test -p river-ui --bins
 cargo test -p river-ui --bins --features example-data,no-sync
-cargo test -p river-ui --bins --features example-data,no-sync,open-admission-ui
-cargo test -p river-ui --bins --features open-admission-ui
+cargo test -p river-ui --bins --no-default-features
+cargo test -p river-ui --bins --no-default-features --features example-data,no-sync
 '''
 
 [tasks.test]
@@ -956,7 +956,7 @@ dependencies = ["build-ui-with-cleanup", "build-web-container"]
 
 [tasks.dev-example]
 description = "Development build with example data"
-env = { UI_FEATURES = "example-data,open-admission-ui", BUILD_PROFILE = "dev" }
+env = { UI_FEATURES = "example-data", BUILD_PROFILE = "dev" }
 # build-chat-delegate is required because UI includes delegate WASM via include_bytes!
 dependencies = ["check-dx-version", "build-chat-delegate", "build-tailwind"]
 command = "dx"

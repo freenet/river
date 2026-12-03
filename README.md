@@ -149,13 +149,12 @@ and messages. `no-sync` turns off the connection to Freenet. Each task below set
 | `cargo make build-ui-no-sync` | No | Off |
 | `cargo make build-ui-example-no-sync` | Yes | Off |
 
-A third feature, `open-admission-ui`, is off in release builds. It shows the owner controls that
-let anyone join a public room (the "Anyone can join" checkbox when creating a room, and turning it
-on in room details). The example and test builds above enable it. Without it, a room that is
-already open (opened with `riverctl`) still shows the checkbox ticked, so its owner can turn it off;
-a room that is not open shows no control. To launch the feature, add `open-admission-ui` to
-`default` in `ui/Cargo.toml` and update the pin test `the_release_defaults_leave_the_feature_off`
-in `ui/src/util/open_admission.rs`.
+A third feature, `open-admission-ui`, is a default feature, so published builds and the tasks above
+have it. It shows the owner controls that let anyone join a public room (the "Anyone can join"
+checkbox when creating a room, and turning it on in room details). A build made with
+`--no-default-features` omits it: a room that is already open (opened with `riverctl`) still shows
+the checkbox ticked, so its owner can turn it off, and a room that is not open shows no control.
+Opening a room raises its `max_user_bans` to at least 100.
 
 ## Access control
 
