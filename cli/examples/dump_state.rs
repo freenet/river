@@ -65,7 +65,7 @@ fn main() -> Result<()> {
             let timestamp = msg
                 .message
                 .time
-                .duration_since(SystemTime::UNIX_EPOCH)
+                .duration_since(SystemTime::UNIX_EPOCH.into())
                 .map(|d| d.as_secs())
                 .unwrap_or_default();
             match &msg.message.content {
@@ -97,6 +97,7 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        // Cut on a character boundary: message text is often not ASCII.
+        format!("{}…", &s[..s.floor_char_boundary(max.saturating_sub(1))])
     }
 }

@@ -1,21 +1,26 @@
 #![allow(dead_code)]
 
+use super::connection_manager::control::{self as connection_control, Phase};
 use super::connection_manager::ConnectionManager;
+use super::delegate_migration::note_legacy_delegate_not_installed;
 use super::error::SynchronizerError;
+use super::error_report::ErrorReport;
 use super::response_handler::ResponseHandler;
 use super::room_synchronizer::RoomSynchronizer;
 use crate::components::app::chat_delegate::{
-    request_legacy_seal_on_quiescence, reset_ensure_subscription_dedup, set_up_chat_delegate,
+    current_delegate_key, is_legacy_delegate_key, note_register_error_for_register_ack,
+    on_current_delegate_missing, on_current_list_refused, reset_ensure_subscription_dedup,
+    set_up_chat_delegate,
 };
 use crate::components::app::sync_info::SYNC_INFO;
-use crate::components::app::{ROOMS, SYNC_STATUS, WEB_API};
+use crate::components::app::{set_sync_status, StatusOrigin, ROOMS, WEB_API};
 use crate::util::{owner_vk_to_contract_key, safe_spawn_local, sleep};
 use dioxus::logger::tracing::{debug, error, info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::client_api::HostResponse;
-use freenet_stdlib::prelude::OutboundDelegateMsg;
+use freenet_stdlib::prelude::{DelegateKey, OutboundDelegateMsg};
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures::StreamExt;
 use river_core::room_state::member::AuthorizedMember;
@@ -24,6 +29,66 @@ use std::time::Duration;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
+
+/// Returns true when an API-response error's message indicates a delegate
+/// does not exist on this node.
+///
+/// freenet/river#705: this used to require BOTH "delegate" and "not found",
+/// which matches freenet-core's internal `wasm_runtime::Error` wording
+/// ("delegate {0} not found in store", `crates/core/src/wasm_runtime/error.rs`)
+/// but NOT freenet-stdlib's `DelegateError::Missing` Display ("missing
+/// delegate {0}"). `freenet local` already answers a probe of a
+/// never-registered delegate with `DelegateError::Missing`, and
+/// freenet/freenet-core#5729 makes network-mode nodes do the same (they used
+/// to answer with an empty success instead), so both wordings count.
+fn is_missing_delegate_error(message: &str) -> bool {
+    (message.contains("delegate") && message.contains("not found"))
+        || message.contains("missing delegate")
+}
+
+/// The LEGACY delegate an API error says is not installed on this node, if it
+/// is a TYPED `DelegateError::Missing` naming a known legacy generation.
+///
+/// It feeds the migration journal's "not installed" verdict
+/// (`delegate_migration::note_legacy_delegate_not_installed`), which only
+/// counts toward the freenet/river#761 walk cadence and never resolves
+/// anything: "not installed" is not proof a predecessor holds nothing. (It used
+/// to seal the whole legacy migration, the `localStorage` seal the journal
+/// replaced, freenet/river#763.)
+///
+/// Typed only. freenet/river#707: the error channel carries no request id, so
+/// only the key a typed `Missing` carries says which delegate the node meant;
+/// the current delegate is reported missing routinely (freenet/river#757: the
+/// load lists before registering), and an untyped "not found in store" message
+/// or an empty reply (core 0.2.136 and earlier) is silence, never "not
+/// installed".
+fn legacy_not_installed_key(error: &SynchronizerError) -> Option<&DelegateKey> {
+    error
+        .missing_delegate_key()
+        .filter(|key| is_legacy_delegate_key(key.bytes()))
+}
+
+/// Whether an API error reports the CURRENT chat delegate missing: typed
+/// `DelegateError::Missing(current)`, or the untyped core wording naming it
+/// ("delegate <key> not found in store"). Either way the list-first load
+/// (freenet/river#757) must register the delegate.
+fn names_current_missing(error: &SynchronizerError, current: &DelegateKey) -> bool {
+    match error.missing_delegate_key() {
+        Some(key) => key.bytes() == current.bytes(),
+        None => {
+            let message = error.to_string();
+            is_missing_delegate_error(&message) && message.contains(&current.to_string())
+        }
+    }
+}
+
+/// Whether an untyped error is freenet-core's flattened
+/// `DelegateError::RegisterError` for `current` (freenet/river#709). Core wraps
+/// a refused register in `ExecutorError::other`, so the client gets only its
+/// text, `error while registering delegate <key>`.
+fn names_current_register_error(message: &str, current: &DelegateKey) -> bool {
+    message.contains(&format!("error while registering delegate {current}"))
+}
 
 /// Compute reconnection delay with exponential backoff and ±20% jitter.
 /// `consecutive_failures` is the number of failed attempts so far (0-indexed).
@@ -187,18 +252,15 @@ pub struct FreenetSynchronizer {
     connection_ready: bool,
 }
 
+/// What the connection pill shows. Written only through
+/// [`set_sync_status`](crate::components::app::set_sync_status); decisions
+/// read [`control`](super::connection_manager::control) instead.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SynchronizerStatus {
     Disconnected,
     Connecting,
     Connected,
-    Error(String),
-}
-
-impl From<SynchronizerError> for SynchronizerStatus {
-    fn from(error: SynchronizerError) -> Self {
-        SynchronizerStatus::Error(error.to_string())
-    }
+    Error(ErrorReport),
 }
 
 impl FreenetSynchronizer {
@@ -281,7 +343,7 @@ impl FreenetSynchronizer {
             // detects a half-open / silently-dead socket — one the browser
             // never reports as closed/errored — and raises ConnectionLost so
             // the normal reconnect + re-subscribe + re-GET path recovers the
-            // frozen live-update stream. Dormant unless SYNC_STATUS==Connected,
+            // frozen live-update stream. Dormant unless the connection is up,
             // so it can't add reconnect pressure while already reconnecting.
             super::connection_watchdog::spawn_liveness_watchdog(message_tx.clone());
 
@@ -361,9 +423,21 @@ impl FreenetSynchronizer {
                                 info!("ConnectionLost ignored — a reconnect is already pending");
                             }
                             Some(armed) => {
-                                // Clear the web API so is_connected() returns false
+                                // Clear the web API and mark the connection down
+                                // now, so is_connected() returns false at once;
+                                // the pill follows a macrotask later.
                                 WEB_API.write().take();
-                                *SYNC_STATUS.write() = SynchronizerStatus::Disconnected;
+                                connection_control::get().set_phase(Phase::Disconnected);
+                                set_sync_status(
+                                    SynchronizerStatus::Disconnected,
+                                    StatusOrigin::current(),
+                                );
+                                // No generation reload until the reconnect has
+                                // caught up, and keep the update banner honest
+                                // about it (freenet/river#580). Only here, where
+                                // the connection is actually torn down: a
+                                // coalesced duplicate loss changes nothing.
+                                super::generation_watch::on_disconnected();
                                 warn!(
                                     "Connection lost (attempt {}), reconnecting in {}ms",
                                     reconnect.attempt(),
@@ -436,6 +510,7 @@ impl FreenetSynchronizer {
                             // First verify connection with ProcessRooms, then refresh all rooms to
                             // catch any updates that arrived while the page was hidden/PC was suspended.
                             info!("Connection appears active, refreshing all rooms to catch missed updates");
+                            super::generation_watch::on_page_visible();
                             if let Err(e) =
                                 message_tx.unbounded_send(SynchronizerMessage::RefreshAllRooms)
                             {
@@ -458,7 +533,7 @@ impl FreenetSynchronizer {
                             continue;
                         }
                         // This is the sleep/wake path where the WebSocket *appears* alive
-                        // (SYNC_STATUS == Connected) so we refresh rather than reconnect —
+                        // (is_connected()) so we refresh rather than reconnect —
                         // but the node-side contract subscriptions may have been dropped
                         // while suspended. Re-arm the per-session EnsureRoomSubscription
                         // dedup and re-run the load-rooms pass so owned private rooms are
@@ -498,6 +573,19 @@ impl FreenetSynchronizer {
                         }
                     }
                     SynchronizerMessage::Connect => {
+                        // A generation reload is under way (freenet/river#580):
+                        // the shell is closing this document's sockets and
+                        // replacing it. A socket opened now would outlive the
+                        // page in the shell, under an id the next page reuses.
+                        if super::generation_watch::is_reloading() {
+                            info!("Reload under way; not reconnecting");
+                            // Still clear the latch: if the reload never
+                            // happens, the next loss must be able to arm a
+                            // reconnect (generation_watch also re-sends a
+                            // Connect when it gives up).
+                            reconnect.note_connect_attempt();
+                            continue;
+                        }
                         // A reconnect (or the first connect) is now being
                         // attempted; clear the pending latch so the next loss can
                         // arm a fresh reconnect. A redundant Connect — from
@@ -509,17 +597,25 @@ impl FreenetSynchronizer {
                         // orphaned `onclose` then injects a spurious ConnectionLost
                         // and self-sustains the loop (freenet/river#406). Skip when
                         // we already have a live, usable connection. Both conditions
-                        // are required: SYNC_STATUS and WEB_API are written by
-                        // separate deferred tasks, so a late `onopen` can leave
-                        // `is_connected()` true while WEB_API is still None (a
-                        // half-open zombie). Gating on WEB_API too keeps the skip
-                        // self-contained rather than relying on a later onclose to
-                        // re-assert the disconnect.
+                        // are required: `is_connected()` reads the connection
+                        // phase, which the connect path sets only after WEB_API,
+                        // but a loss clears them in separate steps, and a
+                        // half-open zombie must never pass. Gating on WEB_API
+                        // too keeps the skip self-contained rather than relying
+                        // on a later onclose to re-assert the disconnect.
                         reconnect.note_connect_attempt();
                         if connection_manager.is_connected() && WEB_API.read().is_some() {
                             info!("Connect ignored — already connected");
+                            // The connect that made this connection has
+                            // finished (this loop handles one message at a
+                            // time), so the page is caught up (#580).
+                            super::generation_watch::mark_ready();
                             continue;
                         }
+                        // This replaces whatever socket there is and catches up
+                        // again, even with no loss before it (the status can
+                        // read Error on a live socket): not ready until done.
+                        super::generation_watch::on_disconnected();
                         info!("Connecting to Freenet");
                         match connection_manager
                             .initialize_connection(message_tx.clone())
@@ -658,12 +754,19 @@ impl FreenetSynchronizer {
                                     } else {
                                         info!("Successfully processed rooms after connection");
                                     }
+
+                                    // Watch River's pointer records so a re-key while
+                                    // this tab is open reloads it (freenet/river#580).
+                                    // A subscription does not survive a reconnect, so
+                                    // this re-subscribes every time.
+                                    super::generation_watch::on_connected();
                                 } else {
                                     error!("API not available after successful connection");
                                 }
                             }
                             Err(e) => {
                                 error!("Failed to initialize connection: {}", e);
+                                super::generation_watch::on_disconnected();
                                 let armed = reconnect.on_connect_failed();
                                 warn!(
                                     "Connection failed (attempt {}), reconnecting in {}ms",
@@ -683,9 +786,18 @@ impl FreenetSynchronizer {
                                 // Log more details based on response type
                                 match &host_response {
                                     HostResponse::DelegateResponse { key, values } => {
+                                        // Key fingerprint, not the full Debug: that prints
+                                        // the 32-byte key as a decimal array on every
+                                        // delegate response (freenet/river#569).
+                                        let key_head: String = key
+                                            .bytes()
+                                            .iter()
+                                            .take(4)
+                                            .map(|b| format!("{b:02x}"))
+                                            .collect();
                                         info!(
-                                            "Delegate response with key: {:?}, values count: {}",
-                                            key,
+                                            "Delegate response with key: {}.., values count: {}",
+                                            key_head,
                                             values.len()
                                         );
                                         for (i, v) in values.iter().enumerate() {
@@ -696,11 +808,15 @@ impl FreenetSynchronizer {
                                                     info!("Value #{} is ApplicationMessage, processed: {}, payload size: {}",
                                                           i, app_msg.processed, app_msg.payload.len());
                                                 }
-                                                _ => debug!("Value #{} is: {:?}", i, v),
+                                                _ => debug!(
+                                                    "Value #{} is: {}",
+                                                    i,
+                                                    super::response_handler::outbound_delegate_msg_kind(v)
+                                                ),
                                             }
                                         }
                                     }
-                                    _ => debug!("Other response type: {:?}", host_response),
+                                    _ => debug!("Other response type: {}", host_response),
                                 }
 
                                 match response_handler.handle_api_response(host_response).await {
@@ -727,22 +843,8 @@ impl FreenetSynchronizer {
                                             // Subscriptions were initiated - schedule a timeout check
                                             info!("Scheduling subscription timeout check (waiting {}ms)",
                                                   super::constants::REPUT_DELAY_MS);
-                                            let tx = message_tx.clone();
-                                            spawn_local(async move {
-                                                sleep(Duration::from_millis(
-                                                    super::constants::REPUT_DELAY_MS + 1000, // Add 1s buffer
-                                                ))
-                                                .await;
-                                                info!("Subscription timeout check triggered");
-                                                if let Err(e) = tx.unbounded_send(
-                                                    SynchronizerMessage::ProcessRooms,
-                                                ) {
-                                                    error!(
-                                                        "Failed to schedule timeout check: {}",
-                                                        e
-                                                    );
-                                                }
-                                            });
+                                            // One shared timer, not one per response.
+                                            super::response_handler::schedule_subscription_timeout_check();
                                         }
                                     }
                                     Err(e) => {
@@ -753,37 +855,50 @@ impl FreenetSynchronizer {
                             }
                             Err(e) => {
                                 error!("Received error in API response: {}", e);
+                                crate::public_room::deliver_error(&e.to_string());
+                                crate::short_resolve::deliver_error(&e.to_string());
+                                crate::components::app::chat_delegate::note_sweep_error(
+                                    &e.to_string(),
+                                );
 
-                                // "delegate X not found in store" errors from legacy migration
-                                // requests should permanently mark migration as done. The old
-                                // delegate WASM was never installed on this node, so retrying
-                                // across sessions will never succeed.
-                                if e.to_string().contains("delegate")
-                                    && e.to_string().contains("not found")
-                                {
-                                    info!("Delegate not found error (likely legacy migration) - requesting migration seal on quiescence");
-                                    // Quiescence-gated, NOT immediate
-                                    // (freenet/river#527). The fan-out probes ~26
-                                    // generations at once and most are not
-                                    // installed on any given node, so this error
-                                    // arrives within milliseconds of the probes
-                                    // going out — long before any generation that
-                                    // DOES hold data has answered. Sealing here
-                                    // ends the migration for good: a later session
-                                    // whose current delegate is still empty takes
-                                    // the FireMigration branch, finds the seal
-                                    // already set, and probes nothing. One absent
-                                    // legacy delegate must not speak for the other
-                                    // twenty-five.
-                                    request_legacy_seal_on_quiescence();
+                                let current = current_delegate_key();
+                                if let Some(key) = e.register_failed_key() {
+                                    note_register_error_for_register_ack(key);
+                                } else if names_current_register_error(&e.to_string(), &current) {
+                                    note_register_error_for_register_ack(&current);
+                                }
+
+                                // A typed "missing delegate" for a LEGACY
+                                // generation: record it for the migration
+                                // journal's absent streak (it resolves
+                                // nothing; see `legacy_not_installed_key`).
+                                if let Some(key) = legacy_not_installed_key(&e) {
+                                    info!("A legacy delegate is not installed on this node; noted for the migration journal");
+                                    note_legacy_delegate_not_installed(key);
+                                    crate::components::app::legacy_sweep_marker::note_legacy_absent(
+                                        key.bytes(),
+                                    );
+                                } else if names_current_missing(&e, &current) {
+                                    warn!("The CURRENT chat delegate was reported missing; registering it (freenet/river#707, #757)");
+                                    on_current_delegate_missing();
+                                } else {
+                                    // A refused room listing fails the load
+                                    // now (Retry), not after the backstop.
+                                    on_current_list_refused(&e.to_string());
                                 }
 
                                 // Special handling for "not supported" errors
                                 if e.to_string().contains("not supported") {
                                     warn!("Detected 'not supported' WebSocket operation. This may indicate API version mismatch.");
                                     // Don't immediately reconnect for this specific error as it's likely to recur
-                                    *SYNC_STATUS.write() = SynchronizerStatus::Error(
-                                        "WebSocket API operation not supported. Check server compatibility.".to_string()
+                                    connection_control::get().set_phase(Phase::Failed);
+                                    set_sync_status(
+                                        SynchronizerStatus::Error(
+                                            ErrorReport::unsupported_operation(format!(
+                                                "WebSocket API operation not supported. Check server compatibility. ({e})"
+                                            )),
+                                        ),
+                                        StatusOrigin::current(),
                                     );
                                     continue;
                                 }
@@ -935,14 +1050,165 @@ impl FreenetSynchronizer {
         self.message_rx.is_none()
     }
 
+    /// Whether the current connection attempt is connected: the same
+    /// control state `ConnectionManager::is_connected` reads, never the
+    /// pill's deferred display status.
     pub fn is_connected(&self) -> bool {
-        matches!(*SYNC_STATUS.read(), SynchronizerStatus::Connected)
+        connection_control::get().is_connected()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_delegate_error_matches_old_and_new_display_forms() {
+        use freenet_stdlib::client_api::DelegateError;
+        use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+
+        // Old wording: freenet-core's internal `wasm_runtime::Error`
+        // ("delegate {0} not found in store",
+        // crates/core/src/wasm_runtime/error.rs) surfaced as an error string.
+        let old = "delegate 3iBW6WHwxAeGr5jhFHM9k1YAbYSoUvKm not found in store";
+        assert!(is_missing_delegate_error(old));
+
+        // New wording: freenet-stdlib's `DelegateError::Missing` Display
+        // ("missing delegate {0}") — what `freenet local` already returns,
+        // and what freenet-core#5729 makes network-mode nodes return too.
+        // This exact string is what freenet/river#705 was about: the old
+        // check above never matched it.
+        let key = DelegateKey::new([0xAA; 32], CodeHash::new([0xAB; 32]));
+        let new = DelegateError::Missing(key).to_string();
+        assert!(is_missing_delegate_error(&new));
+
+        // A same-shaped but unrelated error must not be misclassified.
+        assert!(!is_missing_delegate_error("contract abc123 not found"));
+    }
+
+    /// freenet/river#707, #763: a `missing delegate` error naming the CURRENT
+    /// delegate (the first-load race of freenet/river#709) is never recorded as
+    /// a legacy delegate "not installed"; a TYPED one naming a legacy key is,
+    /// and an untyped one never is (silence, not absence).
+    #[test]
+    fn only_a_typed_missing_legacy_delegate_counts_as_not_installed() {
+        use freenet_stdlib::client_api::{ClientError, DelegateError, ErrorKind, RequestError};
+        use freenet_stdlib::prelude::CodeHash;
+
+        let current = DelegateKey::new([0x01; 32], CodeHash::new([0x02; 32]));
+        let (legacy_key, legacy_hash) =
+            crate::components::app::chat_delegate::legacy_delegate_pairs()[0];
+        let legacy = DelegateKey::new(legacy_key, CodeHash::new(legacy_hash));
+        let stranger = DelegateKey::new([0x03; 32], CodeHash::new([0x04; 32]));
+        let missing = |key: &DelegateKey| {
+            let client: ClientError = ErrorKind::RequestError(RequestError::DelegateError(
+                DelegateError::Missing(key.clone()),
+            ))
+            .into();
+            SynchronizerError::from_api_error(&client)
+        };
+
+        // Typed, as freenet-core#5729 and `freenet local` send it.
+        let current_missing = missing(&current);
+        assert_eq!(current_missing.missing_delegate_key(), Some(&current));
+        assert!(
+            is_missing_delegate_error(&current_missing.to_string()),
+            "the message still reads as a missing delegate; only the key tells them apart"
+        );
+        assert_eq!(legacy_not_installed_key(&current_missing), None);
+        assert_eq!(legacy_not_installed_key(&missing(&legacy)), Some(&legacy));
+        assert_eq!(
+            legacy_not_installed_key(&missing(&stranger)),
+            None,
+            "a typed Missing counts only for a known legacy generation"
+        );
+
+        // Untyped wording from older nodes: the key is only in the text, and
+        // the channel carries no request id, so it is silence, never absence.
+        let untyped = |key: &DelegateKey| {
+            SynchronizerError::WebSocketError(format!("delegate {key} not found in store"))
+        };
+        assert_eq!(legacy_not_installed_key(&untyped(&current)), None);
+        assert_eq!(legacy_not_installed_key(&untyped(&legacy)), None);
+
+        // freenet/river#757: both forms naming the CURRENT delegate make the
+        // list-first load register it; neither form naming another key does.
+        assert!(names_current_missing(&current_missing, &current));
+        assert!(names_current_missing(&untyped(&current), &current));
+        assert!(!names_current_missing(&missing(&legacy), &current));
+        assert!(!names_current_missing(&untyped(&stranger), &current));
+        assert!(!names_current_missing(
+            &SynchronizerError::WebSocketError("contract abc123 not found".into()),
+            &current
+        ));
+
+        // The error arm must route a current-key Missing to the load's failure
+        // path, so the user gets Retry instead of a stuck rail.
+        let production = crate::util::strip_comments(
+            include_str!("freenet_synchronizer.rs")
+                .split("mod tests {")
+                .next()
+                .unwrap(),
+        );
+        let branch = production
+            .find("else if names_current_missing(&e, &current) {")
+            .expect("the current-key Missing branch must exist");
+        assert!(
+            production
+                .get(branch..branch + 400)
+                .unwrap()
+                .contains("on_current_delegate_missing();"),
+            "the current-key Missing branch must call on_current_delegate_missing"
+        );
+        // A refused current listing must reach the load's failure path too
+        // (#768 round 3, S1), on the arm that is neither legacy nor Missing.
+        let refused = production
+            .find("on_current_list_refused(&e.to_string());")
+            .expect("the error arm must route a refused listing");
+        assert!(
+            branch < refused && refused < branch + 700,
+            "the refused-listing route must sit in the Missing branch's else"
+        );
+        // And a typed RegisterError must end the register wait.
+        let arm = production
+            .find("Received error in API response")
+            .expect("the error arm must exist");
+        let arm_text = production.get(arm..arm + 800).unwrap();
+        assert!(arm_text.contains("note_register_error_for_register_ack(key)"));
+        assert!(
+            arm_text.contains("names_current_register_error(&e.to_string(), &current)"),
+            "the flattened (untyped) register error must also end the wait"
+        );
+        let register_failed = SynchronizerError::from_api_error(
+            &ErrorKind::RequestError(RequestError::DelegateError(DelegateError::RegisterError(
+                current.clone(),
+            )))
+            .into(),
+        );
+        assert_eq!(register_failed.register_failed_key(), Some(&current));
+
+        // Core main flattens a refused register to text; it must still be
+        // recognised for the current key, and only for it.
+        let flattened = format!(
+            "WebSocket connection error: client error: error while executing operation in the network: {}",
+            DelegateError::RegisterError(current.clone())
+        );
+        assert!(names_current_register_error(&flattened, &current));
+        assert!(!names_current_register_error(&flattened, &stranger));
+        assert!(!names_current_register_error(
+            &DelegateError::Missing(current.clone()).to_string(),
+            &current
+        ));
+        assert_eq!(legacy_not_installed_key(&register_failed), None);
+
+        // Unrelated errors never count.
+        assert_eq!(
+            legacy_not_installed_key(&SynchronizerError::WebSocketError(
+                "contract abc123 not found".into()
+            )),
+            None
+        );
+    }
 
     #[test]
     fn backoff_increases_exponentially() {

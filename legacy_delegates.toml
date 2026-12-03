@@ -12,6 +12,12 @@
 # To validate entries: cargo make check-migration
 # To sync all WASMs:   cargo make sync-wasm
 
+# Note (2026-11-25): the intermediate build published for preview under container
+# 7vjXd4ueq113kNe2Sag3FGCNjDuss8yc2aiSkhduwNo7 (built from acb26fec79478130e48f27b6f163fd5cbeb7a3a9;
+# room contract 80f8064b..., chat delegate 000af837...) is deliberately NOT registered here.
+# It was shared with no one and only rooms created inside the preview exist on those keys, so no
+# user data lives under them.
+
 [[entry]]
 version = "V1"
 description = "Before signing API was added"
@@ -223,3 +229,80 @@ description = "Before the member_info summary digest (freenet/river#571): last c
 date = "2026-07-30"
 delegate_key = "c3624f29fdfdb1ca3473a3d4b11c83b635cb98bf6d89e1b5114c003e1d1c485a"
 code_hash = "6f65e45cd8b903374b4ac7c9c916e4fe9f9403660e7391c9192ea8378933a1b4"
+
+[[entry]]
+version = "V31"
+description = "Last chat-delegate generation before the freenet/river#671 release. NOT caused by that fix: rebuilding the unmodified parent commit on the same toolchain already produces the successor hash, so the committed a44c6401 bytes were stale and this generation is toolchain drift plus the river-core 0.1.20 -> 0.1.21 bump. Recorded because the committed bytes are what users delegate key derives from, whatever moved them. See chat_delegate.rs legacy_set_fingerprint_is_stable_across_codegen_changes"
+date = "2026-09-06"
+delegate_key = "cc312ac16dd5abe75ebc28e8483b0d2a6593457bf8030a20d0d640d10150eafc"
+code_hash = "a44c64014d60fd245fe8fb5172f8fd7397039b248b3b6a8e95e89a0bb539fb5e"
+
+[[entry]]
+version = "V32"
+description = "Last chat-delegate generation before river-core 0.1.22 and its room-contract fixes, which the delegate links. origin/main 1ce80050 rebuilds to this hash unchanged"
+date = "2026-09-24"
+delegate_key = "c15cbbb7f850cc63e45faa4c05c82f174b0c8dc6a1670b938264b4b503f79b16"
+code_hash = "c2e6063899624b65715d683fbbba04637ba89b72dc17f5b1610343922356fc46"
+
+[[entry]]
+version = "V33"
+description = "Last chat-delegate generation whose ChatDelegateRequestMsg/ChatDelegateResponseMsg byte fields serialize as CBOR integer arrays, before the migration-journal adoption (river-core 0.1.22, freenet/river#772); the successor encodes them as CBOR byte strings (freenet/river#757) and stores the freenet-migrate completeness journal (freenet/river#763)"
+date = "2026-10-12"
+delegate_key = "e6d48cb3a7e605387466eb0db9fca7287987e3766f2b5005e81090c36685828b"
+code_hash = "81b562f82cecabdf8b9fabd74a77a94f6d885ae60cb0c306a49dbc027756c889"
+
+[[entry]]
+version = "V34"
+description = "Last chat-delegate generation before the freenet/river#423 ban-resolution change (#702), which the delegate links through river-core's room-state code; river-core 0.1.22 -> 0.2.0"
+date = "2026-10-15"
+delegate_key = "e3c99e6897a1daef51370d0d00bc74132eec374d4267a0badf600e1a24cda5a4"
+code_hash = "cea989c88db1a0ebc3558f2c33f90ab491473388e3f80319d8a09450b13a5d81"
+
+[[entry]]
+version = "V35"
+description = "Last chat-delegate generation before the freenet/river#796 ban-cap eviction change, which the delegate links through river-core's room-state code; river-core 0.2.0 -> 0.2.1"
+date = "2026-10-16"
+delegate_key = "107923229a7cf8508968557478eda7c89c8252f36a4488619bfc6d8d5ce86892"
+code_hash = "49a3122b2de64a62d56a2254518277d6ed8247faf3abb5325e722587a03b2ee5"
+
+[[entry]]
+version = "V36"
+description = "Last chat-delegate generation before the freenet/river#703 merge-law fixes, which the delegate links through river-core's room-state code; river-core 0.2.1 -> 0.3.0"
+date = "2026-10-16"
+delegate_key = "67c126f562f4e77b9d3c851a25c34b33b417e0389b0c353a8cee6b53c5a704f4"
+code_hash = "eca06ace26857393b0c0ef283b560e06839b2c97b29d40d64b3909e9f9ead0aa"
+
+[[entry]]
+version = "V37"
+description = "Last chat-delegate generation before the cleanup merge-law change (ban cap order, caps decided after removals), which the delegate links through river-core's room-state code"
+date = "2026-10-19"
+delegate_key = "668ba4fddce481714db89bb113614bbb60c064a6047233bb291a15deec04e799"
+code_hash = "0fc3625e5ec0eee35d614938327e8d0dee9ce9ceacafaa3204a54673ba2a580d"
+
+[[entry]]
+version = "V38"
+description = "Last chat-delegate generation built against freenet-stdlib 0.8.5, before the freenet-stdlib 0.12.1 / freenet-migrate 0.8 upgrade"
+date = "2026-10-27"
+delegate_key = "5e2084d5877214dd8717f0200de956808e11cf4134fc9f12db645c5cb8cdfdd5"
+code_hash = "da47cbd9e5264828b80d229a292e23e05951737844cd289c8f53e99bf55e0848"
+
+[[entry]]
+version = "V39"
+description = "Last chat-delegate generation before open admission to public rooms (freenet/river#974), which the delegate links through river-core's room-state code"
+date = "2026-11-22"
+delegate_key = "01a4832147aa67ba10d24e769e67d79b5a25337baf64128d2d5cb65b3ecb026b"
+code_hash = "264a93013e97a464109a63ebfbe84a98e61e81f691f905b142eb1417e9da9329"
+
+[[entry]]
+version = "V40"
+description = "Chat delegate before the room subscription record required the room owner's signing key"
+date = "2026-11-23"
+delegate_key = "c6fa1ad833f3f8bc74b43390827a35f376ccf948c7416d2c390087777a5ca185"
+code_hash = "4fbc0f3a4940d1dace00415337d3cfae7ea3eceac03a8877a2b62fc9455bf4c4"
+
+[[entry]]
+version = "V41"
+description = "Chat delegate before the signature crates were built for speed (performance), which the delegate links"
+date = "2026-11-24"
+delegate_key = "968c30168d4cac98bf3d1111f112b5572f50d1993303fec17745c6d2018dca41"
+code_hash = "110b4dff1fcacd8658ea7a464ff9591508b056721c1bff5d06ba45bfa5931e2c"

@@ -84,6 +84,75 @@ const MAX_PROCESSED_INVITATIONS: usize = 32;
 /// — the bridge effect in `App` is the only writer to the local signal.
 pub static PRESENT_INVITATION_REQUEST: GlobalSignal<Option<Invitation>> = Global::new(|| None);
 
+/// A join the room refused for its nickname (over the room's
+/// `max_nickname_size`), by room: the invitation dialog shows the reason at
+/// the nickname prompt and keeps Accept disabled for the refused nickname.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NicknameRefusal {
+    pub(crate) reason: String,
+    pub(crate) nickname: String,
+}
+
+pub(crate) static JOIN_NICKNAME_REFUSALS: GlobalSignal<
+    std::collections::HashMap<VerifyingKey, NicknameRefusal>,
+> = Global::new(std::collections::HashMap::new);
+
+/// Whether the invitation dialog's Accept is disabled for `nickname`: empty,
+/// holding emoji, over the ceiling every room holds nicknames to, or the
+/// nickname the room refused.
+pub(crate) fn invitation_accept_disabled(
+    nickname: &str,
+    refusal: Option<&NicknameRefusal>,
+) -> bool {
+    nickname.trim().is_empty()
+        || contains_hidden_chars(nickname)
+        || nickname.len() > river_core::room_state::member_info::NICKNAME_CEILING
+        || nickname_was_refused(refusal, nickname)
+}
+
+/// Whether `nickname` is the one the room refused (Accept stays disabled
+/// for it; any other nickname may be tried).
+pub(crate) fn nickname_was_refused(refusal: Option<&NicknameRefusal>, nickname: &str) -> bool {
+    refusal.is_some_and(|r| r.nickname == nickname)
+}
+
+/// The state change for a join the room refused for its nickname: the join
+/// is no longer pending, so the dialog returns to the nickname prompt (not
+/// to Retry, which would resubmit the same nickname), and the reason is kept
+/// for the prompt. Returns the join that was pending.
+pub(crate) fn record_nickname_refusal(
+    pending: &mut crate::invites::PendingInvites,
+    refusals: &mut std::collections::HashMap<VerifyingKey, NicknameRefusal>,
+    room: VerifyingKey,
+    nickname: String,
+    reason: String,
+) -> Option<PendingRoomJoin> {
+    refusals.insert(room, NicknameRefusal { reason, nickname });
+    pending.map.remove(&room)
+}
+
+/// Apply [`record_nickname_refusal`] to the app's signals, and present the
+/// invitation again, so the nickname prompt shows with the reason even when
+/// the dialog was closed (or the join was resumed after a reload).
+/// Presenting it stores the invitation and drops the saved nickname, so a
+/// reload re-prompts rather than resuming the join with the refused one.
+/// Call from a deferred context (it writes signals).
+pub(crate) fn refuse_join_for_nickname(room: VerifyingKey, nickname: String, reason: String) {
+    let join = PENDING_INVITES.with_mut(|pending| {
+        JOIN_NICKNAME_REFUSALS
+            .with_mut(|refusals| record_nickname_refusal(pending, refusals, room, nickname, reason))
+    });
+    clear_invitation_nickname_from_storage();
+    if let Some(join) = join {
+        present_invitation(Invitation {
+            room,
+            invitee_signing_key: join.invitee_signing_key,
+            invitee: join.authorized_member,
+            room_secrets: join.room_secrets,
+        });
+    }
+}
+
 /// Surface the `ReceiveInvitationModal` for `inv` from anywhere in the app
 /// (currently called by the DM-thread "Accept" button — see
 /// [`river_core::room_state::dm_body::DirectMessageBody::Invite`]).
@@ -289,7 +358,7 @@ pub(crate) fn purge_persisted_invitation() {
 /// previously accepted invitation can never auto-accept a different,
 /// not-yet-accepted invitation that overwrote `INVITATION_STORAGE_KEY` (Codex
 /// review, PR #333).
-fn clear_invitation_nickname_from_storage() {
+pub(crate) fn clear_invitation_nickname_from_storage() {
     storage_remove(INVITATION_NICKNAME_STORAGE_KEY);
     storage_remove(INVITATION_NICKNAME_FP_STORAGE_KEY);
 }
@@ -465,6 +534,15 @@ fn parse_processed_hash(hash: &str) -> Vec<String> {
         .collect()
 }
 
+/// The fragment a self-reload should carry: the processed list as this page
+/// knows it, which can be newer than the iframe's own `location.hash` (see
+/// `PROCESSED_CACHE`). Empty when nothing has been processed. Used by
+/// `generation_watch` (freenet/river#580).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn processed_hash_for_reload() -> String {
+    build_processed_hash(&read_processed_list())
+}
+
 /// Build the hash string for a list of fingerprints. Empty list collapses to
 /// the empty string so callers can clear the hash entirely if desired.
 fn build_processed_hash(list: &[String]) -> String {
@@ -610,6 +688,134 @@ fn dismiss_invitation_persistently(inv: &Invitation, mut invitation: Signal<Opti
     invitation.set(None);
 }
 
+/// Shown when an `?invitation=` code does not decode, usually because the link
+/// was cut short when it was copied or sent.
+pub(crate) const DAMAGED_INVITATION_MESSAGE: &str = "This invitation link looks incomplete or \
+     damaged. Ask the person who sent it for a new one.";
+
+/// What an invitation code taken from a link (the address bar or a clicked
+/// link) turned out to hold.
+pub(crate) enum InvitationCode {
+    Valid(Invitation),
+    /// The code does not decode. The user must be told: ignoring it leaves
+    /// them looking at an empty room list with no idea why.
+    Damaged,
+}
+
+pub(crate) fn classify_invitation_code(code: &str) -> InvitationCode {
+    match Invitation::from_encoded_string(code) {
+        Ok(invitation) => InvitationCode::Valid(invitation),
+        Err(e) => {
+            warn!(
+                "Invitation code does not decode: {} (len {})",
+                e,
+                code.len()
+            );
+            InvitationCode::Damaged
+        }
+    }
+}
+
+/// Tells the user an invitation link could not be read. Same layout and
+/// error styling as the "Failed to retrieve room" state of
+/// [`ReceiveInvitationModal`].
+///
+/// `code` holds the undecodable code while the message is open. Dismissing
+/// records its fingerprint like a dismissed valid invitation, so the same
+/// link does not bring the message back on a reload (the sandboxed iframe
+/// cannot strip `?invitation=` from its own address).
+#[component]
+pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
+    // Before the early return, so the hook order never changes.
+    let mut dismiss_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let Some(current) = code.read().clone() else {
+        return rsx! {};
+    };
+    // Deferred per the signal-safety rules for event handlers.
+    let dismiss = move || {
+        let current = current.clone();
+        crate::util::defer(move || {
+            // Shares the capped processed list with valid invitations. That is
+            // acceptable: an entry here needs a distinct broken link opened
+            // from the address bar and dismissed, and an evicted valid entry
+            // only means that old link prompts again if it is reopened.
+            mark_invitation_processed(&current);
+            code.set(None);
+        });
+    };
+    let dismiss_on_key = dismiss.clone();
+    let dismiss_on_backdrop = dismiss.clone();
+
+    rsx! {
+        div {
+            class: "fixed inset-0 z-50 flex items-center justify-center",
+            // Nothing is lost by closing this one, so the backdrop dismisses.
+            div {
+                "data-testid": "damaged-invitation-backdrop",
+                class: "absolute inset-0 bg-black/50",
+                onclick: move |_| dismiss_on_backdrop(),
+            }
+            div {
+                "data-testid": "damaged-invitation-modal",
+                role: "alertdialog",
+                "aria-modal": "true",
+                "aria-labelledby": "damaged-invitation-title",
+                "aria-describedby": "damaged-invitation-text",
+                class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border outline-none",
+                // Focusable, so a click on the text keeps focus in the dialog
+                // and Escape keeps working.
+                tabindex: "-1",
+                onkeydown: move |evt: KeyboardEvent| match evt.key() {
+                    Key::Escape => {
+                        evt.prevent_default();
+                        dismiss_on_key();
+                    }
+                    // Dismiss is the only control, so Tab keeps focus on it.
+                    Key::Tab => {
+                        evt.prevent_default();
+                        if let Some(el) = dismiss_el.peek().clone() {
+                            crate::util::safe_spawn_local(async move {
+                                let _ = el.set_focus(true).await;
+                            });
+                        }
+                    }
+                    _ => {}
+                },
+                div {
+                    class: "p-6",
+                    h1 {
+                        id: "damaged-invitation-title",
+                        class: "text-[16px] font-semibold text-text mb-4",
+                        "Can't open this invitation"
+                    }
+                    div {
+                        class: "bg-error-bg border-l-[3px] border-danger rounded-lg p-4",
+                        p {
+                            id: "damaged-invitation-text",
+                            class: "mb-4 text-[15px] text-text",
+                            "{DAMAGED_INVITATION_MESSAGE}"
+                        }
+                        button {
+                            "data-testid": "damaged-invitation-dismiss-button",
+                            class: "min-h-[44px] px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors",
+                            // Focus starts here so Escape and Enter work at once.
+                            onmounted: move |cx| {
+                                let element = cx.data();
+                                dismiss_el.set(Some(element.clone()));
+                                crate::util::safe_spawn_local(async move {
+                                    let _ = element.set_focus(true).await;
+                                });
+                            },
+                            onclick: move |_| dismiss(),
+                            "Dismiss"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Main component for the invitation modal
 #[component]
 pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element {
@@ -637,7 +843,7 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
                 class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
                 div {
                     class: "p-6",
-                    h1 { class: "text-xl font-semibold text-text mb-4", "Invitation Received" }
+                    h1 { class: "text-[16px] font-semibold text-text mb-4", "Invitation Received" }
                     {render_invitation_content(inv_data.unwrap(), invitation)}
                 }
             }
@@ -673,9 +879,9 @@ fn render_pending_subscription_state() -> Element {
     rsx! {
         div {
             class: "text-center py-4",
-            p { class: "mb-4 text-text", "Preparing to subscribe to room..." }
+            p { class: "mb-4 text-text", "Preparing to subscribe to room" }
             div { class: "w-full h-2 bg-surface rounded-full overflow-hidden",
-                div { class: "h-full bg-accent animate-pulse w-1/2" }
+                div { class: "h-full bg-[var(--color-link)] animate-pulse w-1/2" }
             }
         }
     }
@@ -686,9 +892,9 @@ fn render_subscribing_state() -> Element {
     rsx! {
         div {
             class: "text-center py-4",
-            p { class: "mb-4 text-text", "Subscribing to room..." }
+            p { class: "mb-4 text-text", "Subscribing to room" }
             div { class: "w-full h-2 bg-surface rounded-full overflow-hidden",
-                div { class: "h-full bg-blue-500 animate-pulse w-2/3" }
+                div { class: "h-full bg-[var(--color-link)] animate-pulse w-2/3" }
             }
         }
     }
@@ -705,12 +911,12 @@ fn render_error_state(
 
     rsx! {
         div {
-            class: "bg-red-500/10 border border-red-500/20 rounded-lg p-4",
-            p { class: "mb-4 text-red-400", "Failed to retrieve room: {error}" }
+            class: "bg-error-bg border-l-[3px] border-danger rounded-lg p-4",
+            p { class: "mb-4 text-text", "Failed to retrieve room: {error}" }
             div {
                 class: "flex gap-3",
                 button {
-                    class: "px-4 py-2 bg-accent hover:bg-accent-hover text-white font-medium rounded-lg transition-colors",
+                    class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors",
                     onmounted: move |cx| {
                         let element = cx.data();
                         wasm_bindgen_futures::spawn_local(async move {
@@ -722,12 +928,13 @@ fn render_error_state(
                     // mobile RefCell re-entrancy crash path).
                     onclick: move |_| {
                         crate::util::defer(move || {
-                            // Reset to PendingSubscription so the synchronizer retries
-                            PENDING_INVITES.with_mut(|pending| {
-                                if let Some(join) = pending.map.get_mut(&room_key) {
-                                    join.status = PendingRoomStatus::PendingSubscription;
-                                }
-                            });
+                            // Re-queue with a fresh GET budget and request
+                            // one synchronizer pass, which sends the GET.
+                            let tx = crate::components::app::SYNCHRONIZER
+                                .read()
+                                .get_message_sender();
+                            PENDING_INVITES
+                                .with_mut(|pending| pending.retry_from_error(&room_key, &tx));
                         });
                     },
                     "Retry"
@@ -894,7 +1101,7 @@ fn render_already_member(inv: Invitation, invitation: Signal<Option<Invitation>>
     rsx! {
         p { class: "text-text mb-4", "You are already a member of this room with your current key." }
         button {
-            class: "px-4 py-2 bg-accent hover:bg-accent-hover text-white font-medium rounded-lg transition-colors",
+            class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors",
             onmounted: move |cx| {
                 let element = cx.data();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -920,7 +1127,7 @@ fn render_restore_access_option(
         div {
             class: "flex gap-3",
             button {
-                class: "px-4 py-2 bg-yellow-500 hover:bg-yellow-600 text-white font-medium rounded-lg transition-colors",
+                class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors",
                 onmounted: move |cx| {
                     let element = cx.data();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -954,7 +1161,7 @@ fn render_restore_access_option(
                 "Restore Access"
             }
             button {
-                class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text rounded-lg transition-colors",
+                class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                 onclick: {
                     let inv_for_cancel = inv.clone();
                     move |_| {
@@ -985,11 +1192,20 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
     // `crate::util::display_name`). Emoji would be stripped at render time
     // anyway; telling the user up front beats silently losing characters.
     let nickname_has_emoji = contains_hidden_chars(&nickname());
-    let accept_disabled = nickname.read().trim().is_empty() || nickname_has_emoji;
+    // The room's own nickname limit is known only once its state arrives
+    // (checked then, before signing; a refusal returns here with the reason);
+    // the ceiling every room holds nicknames to is checked here.
+    let ceiling = river_core::room_state::member_info::NICKNAME_CEILING;
+    let nickname_too_long = nickname.read().len() > ceiling;
+    let refusal = JOIN_NICKNAME_REFUSALS
+        .try_read()
+        .ok()
+        .and_then(|r| r.get(&inv.room).cloned());
+    let accept_disabled = invitation_accept_disabled(&nickname.read(), refusal.as_ref());
 
     rsx! {
-        p { class: "text-text mb-2", "You have been invited to join a new room." }
-        p { class: "text-text-muted mb-4",
+        p { class: "text-[15px] text-text mb-2", "You have been invited to join a new room." }
+        p { class: "text-[13px] text-text-muted mb-4",
             "Choose "
             span { class: "text-text font-medium", "your own display name" }
             " (not the room's name). It's what other members will see when you send messages:"
@@ -1000,9 +1216,9 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
             input {
                 "data-testid": "receive-invitation-nickname-input",
                 class: if nickname_has_emoji {
-                    "w-full px-3 py-2 bg-surface border border-red-500 rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-transparent"
+                    "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"
                 } else {
-                    "w-full px-3 py-2 bg-surface border border-border rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-accent focus:border-transparent"
+                    "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted"
                 },
                 "aria-invalid": if nickname_has_emoji { "true" } else { "false" },
                 r#type: "text",
@@ -1025,19 +1241,35 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
             if nickname_has_emoji {
                 p {
                     "data-testid": "receive-invitation-nickname-emoji-error",
-                    class: "mt-1 text-xs text-red-400",
+                    class: "mt-1 text-xs text-danger",
                     role: "alert",
                     "{EMOJI_REJECTION_MESSAGE}"
                 }
             }
+            if nickname_too_long {
+                p {
+                    "data-testid": "receive-invitation-nickname-length-error",
+                    class: "mt-1 text-xs text-danger",
+                    role: "alert",
+                    "A display name can be at most {ceiling} bytes."
+                }
+            }
+            if let Some(refusal) = refusal.as_ref() {
+                p {
+                    "data-testid": "receive-invitation-nickname-refused",
+                    class: "mt-1 text-xs text-danger",
+                    role: "alert",
+                    "{refusal.reason} Choose a shorter name and accept again."
+                }
+            }
         }
 
-        p { class: "text-text mb-4", "Would you like to accept the invitation?" }
+        p { class: "text-[15px] text-text mb-4", "Would you like to accept the invitation?" }
         div {
             class: "flex gap-3",
             button {
                 "data-testid": "receive-invitation-accept-button",
-                class: "px-4 py-2 bg-accent hover:bg-accent-hover text-white font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                 disabled: accept_disabled,
                 onclick: move |_| {
                     accept_invitation(inv_for_accept.clone(), nickname.read().clone());
@@ -1046,7 +1278,7 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
             }
             button {
                 "data-testid": "receive-invitation-decline-button",
-                class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text rounded-lg transition-colors",
+                class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                 onclick: {
                     let inv_for_decline = inv.clone();
                     move |_| {
@@ -1164,6 +1396,14 @@ pub(crate) fn accept_invitation(inv: Invitation, nickname: String) {
         MemberId::from(room_owner)
     );
 
+    // A nickname refused earlier for this room is no longer the one asked
+    // (deferred: a signal write from an event handler).
+    crate::util::defer(move || {
+        JOIN_NICKNAME_REFUSALS.with_mut(|refusals| {
+            refusals.remove(&room_owner);
+        });
+    });
+
     // Add to pending invites
     PENDING_INVITES.with_mut(|pending_invites| {
         pending_invites.map.insert(
@@ -1176,6 +1416,7 @@ pub(crate) fn accept_invitation(inv: Invitation, nickname: String) {
                 subscribing_since: None,
                 retry_count: 0,
                 room_secrets: room_secrets.clone(),
+                get_budget: Default::default(),
             },
         );
     });
@@ -1258,6 +1499,208 @@ pub(crate) fn adopt_and_purge_legacy_persisted_invitation_once() {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    /// Accept is disabled for an empty nickname, one with emoji, one over
+    /// the nickname ceiling and the refused one, and enabled otherwise.
+    #[test]
+    fn invitation_accept_is_disabled_for_a_nickname_the_room_cannot_take() {
+        let ceiling = river_core::room_state::member_info::NICKNAME_CEILING;
+        let refusal = NicknameRefusal {
+            reason: "too long".into(),
+            nickname: "refused".into(),
+        };
+        assert!(!invitation_accept_disabled("Alex", None));
+        assert!(!invitation_accept_disabled(&"n".repeat(ceiling), None));
+        assert!(invitation_accept_disabled(" ", None));
+        assert!(invitation_accept_disabled("Alex \u{1F6E1}", None));
+        assert!(invitation_accept_disabled(&"n".repeat(ceiling + 1), None));
+        assert!(invitation_accept_disabled("refused", Some(&refusal)));
+        assert!(!invitation_accept_disabled("other", Some(&refusal)));
+    }
+
+    /// A join refused for its nickname: the join is no longer pending, the
+    /// reason is kept for the prompt, the saved nickname is dropped (a reload
+    /// re-prompts instead of resuming with it), and the invitation is
+    /// presented again, so the prompt shows even when the dialog was closed.
+    #[test]
+    fn a_refused_join_presents_the_invitation_again_at_the_prompt() {
+        reset_storage();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let room_sk = SigningKey::from_bytes(&[44u8; 32]);
+            let room = room_sk.verifying_key();
+            let invitee_sk = SigningKey::from_bytes(&[45u8; 32]);
+            let invitee = AuthorizedMember::new(
+                river_core::room_state::member::Member {
+                    owner_member_id: MemberId::from(room),
+                    invited_by: MemberId::from(room),
+                    member_vk: invitee_sk.verifying_key(),
+                },
+                &room_sk,
+            );
+            let inv = Invitation {
+                room,
+                invitee_signing_key: invitee_sk.clone(),
+                invitee: invitee.clone(),
+                room_secrets: vec![],
+            };
+            save_invitation_to_storage(&inv);
+            save_invitation_nickname_to_storage(&inv.to_encoded_string(), "a very long name");
+            PENDING_INVITES.with_mut(|p| {
+                p.map.insert(
+                    room,
+                    PendingRoomJoin {
+                        authorized_member: invitee,
+                        invitee_signing_key: invitee_sk,
+                        preferred_nickname: "a very long name".into(),
+                        status: PendingRoomStatus::Subscribing,
+                        subscribing_since: None,
+                        retry_count: 0,
+                        room_secrets: vec![],
+                        get_budget: Default::default(),
+                    },
+                )
+            });
+            refuse_join_for_nickname(room, "a very long name".into(), "too long".into());
+            assert!(!PENDING_INVITES.read().map.contains_key(&room));
+            assert_eq!(
+                JOIN_NICKNAME_REFUSALS
+                    .read()
+                    .get(&room)
+                    .map(|r| r.reason.clone()),
+                Some("too long".to_string())
+            );
+            assert_eq!(
+                load_invitation_nickname_from_storage(&inv.to_encoded_string()),
+                None
+            );
+            assert_eq!(
+                PRESENT_INVITATION_REQUEST.read().as_ref().map(|i| i.room),
+                Some(room),
+                "the invitation is presented again"
+            );
+        });
+    }
+
+    /// Accepting again clears an earlier refusal for the room.
+    #[test]
+    fn accepting_again_clears_the_refusal() {
+        reset_storage();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let room_sk = SigningKey::from_bytes(&[46u8; 32]);
+            let room = room_sk.verifying_key();
+            let invitee_sk = SigningKey::from_bytes(&[47u8; 32]);
+            let invitee = AuthorizedMember::new(
+                river_core::room_state::member::Member {
+                    owner_member_id: MemberId::from(room),
+                    invited_by: MemberId::from(room),
+                    member_vk: invitee_sk.verifying_key(),
+                },
+                &room_sk,
+            );
+            JOIN_NICKNAME_REFUSALS.with_mut(|r| {
+                r.insert(
+                    room,
+                    NicknameRefusal {
+                        reason: "too long".into(),
+                        nickname: "a very long name".into(),
+                    },
+                )
+            });
+            accept_invitation(
+                Invitation {
+                    room,
+                    invitee_signing_key: invitee_sk,
+                    invitee,
+                    room_secrets: vec![],
+                },
+                "short".into(),
+            );
+            assert!(JOIN_NICKNAME_REFUSALS.read().get(&room).is_none());
+            assert_eq!(
+                PENDING_INVITES
+                    .read()
+                    .map
+                    .get(&room)
+                    .map(|j| j.preferred_nickname.clone()),
+                Some("short".to_string())
+            );
+        });
+    }
+
+    /// The invitation GET path hands a nickname refusal to
+    /// `refuse_join_for_nickname` from a deferred closure, before any member
+    /// info is signed.
+    #[test]
+    fn the_join_path_returns_a_nickname_refusal_to_the_prompt() {
+        let src: String = include_str!("../app/freenet_api/response_handler/get_response.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let refusal = src
+            .find("member_info::nickname_refusal(")
+            .expect("the join checks the nickname");
+        let after = &src[refusal..];
+        let deferred = after.find("crate::util::defer(move||{").expect("deferred");
+        let handed = after
+            .find(&format!(
+                "{}{}",
+                "receive_invitation_modal::", "refuse_join_for_nickname("
+            ))
+            .expect("handed to the prompt");
+        let signed = after
+            .find("AuthorizedMemberInfo::new_with_member_key(")
+            .expect("signing");
+        assert!(deferred < handed && handed < signed);
+    }
+
+    /// A join the room refused for its nickname is no longer pending (so
+    /// the dialog returns to the nickname prompt, not to Retry), the reason
+    /// is kept for the prompt, and Accept stays disabled until the nickname
+    /// differs from the refused one. Accepting again clears the reason.
+    #[test]
+    fn a_nickname_refusal_returns_the_join_to_the_prompt() {
+        let room = SigningKey::from_bytes(&[42u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(
+            room,
+            PendingRoomJoin {
+                authorized_member: AuthorizedMember {
+                    member: river_core::room_state::member::Member {
+                        owner_member_id: MemberId::from(room),
+                        invited_by: MemberId::from(room),
+                        member_vk: room,
+                    },
+                    signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+                },
+                invitee_signing_key: SigningKey::from_bytes(&[43u8; 32]),
+                preferred_nickname: "a very long name".into(),
+                status: PendingRoomStatus::Subscribing,
+                subscribing_since: None,
+                retry_count: 0,
+                room_secrets: vec![],
+                get_budget: Default::default(),
+            },
+        );
+        let mut refusals = std::collections::HashMap::new();
+        record_nickname_refusal(
+            &mut pending,
+            &mut refusals,
+            room,
+            "a very long name".into(),
+            "too long".into(),
+        );
+        assert!(!pending.map.contains_key(&room), "no longer pending");
+        let refusal = refusals.get(&room).cloned();
+        assert_eq!(
+            refusal.as_ref().map(|r| r.reason.as_str()),
+            Some("too long")
+        );
+        assert!(nickname_was_refused(refusal.as_ref(), "a very long name"));
+        assert!(!nickname_was_refused(refusal.as_ref(), "short"));
+        assert!(!nickname_was_refused(None, "a very long name"));
+    }
     use river_core::room_state::member::Member;
 
     /// The pending invitation must never be written to durable browser
@@ -1324,6 +1767,44 @@ mod tests {
             invitee: owner_invited_member(&owner_sk, invitee_sk.verifying_key()),
             room_secrets: vec![(0u32, [9u8; 32])],
         }
+    }
+
+    /// A link whose `?invitation=` code does not decode must produce a
+    /// user-visible "damaged link" outcome, never silence. The truncated case
+    /// is the field report: a phone opened a link cut to 298 of 478
+    /// characters, and the UI showed only an empty room list.
+    #[test]
+    fn a_damaged_invitation_code_is_reported_not_ignored() {
+        let code = an_invitation(7).to_encoded_string();
+        assert!(matches!(
+            classify_invitation_code(&code),
+            InvitationCode::Valid(_)
+        ));
+
+        let truncated = &code[..code.len() * 298 / 478];
+        for damaged in [truncated, "not-an-invitation!", "0OIl", "", "   "] {
+            assert!(
+                matches!(classify_invitation_code(damaged), InvitationCode::Damaged),
+                "code {damaged:?} must be reported as damaged"
+            );
+        }
+    }
+
+    /// Both entry points (the address bar and an in-app link click) must turn
+    /// an undecodable code into the damaged-link message. Neither can run
+    /// under a host unit test (they read `window`), so pin the wiring.
+    #[test]
+    fn both_invitation_entry_points_report_a_damaged_code() {
+        let app = include_str!("../app.rs");
+        assert!(
+            app.matches("InvitationCode::Damaged").count() >= 2,
+            "app.rs must handle InvitationCode::Damaged for both the URL and \
+             the intercepted-click invitation paths"
+        );
+        assert!(
+            app.contains("DamagedInvitationModal"),
+            "app.rs must mount DamagedInvitationModal"
+        );
     }
 
     /// THE property the startup adopt hook exists for, driven end to end.

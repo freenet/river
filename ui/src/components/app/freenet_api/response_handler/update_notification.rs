@@ -227,6 +227,18 @@ pub fn handle_update_notification(
     update: UpdateData,
 ) -> Result<(), SynchronizerError> {
     info!("Received update notification for key: {key}");
+    // River's own pointer records (freenet/river#580): not a room.
+    if crate::components::app::freenet_api::generation_watch::deliver_update(key.id(), &update) {
+        return Ok(());
+    }
+    // A public room viewed read-only by `?room=` link (freenet/river#513).
+    if crate::public_room::deliver_update(key.id(), &update) {
+        return Ok(());
+    }
+    // Atlas's room index, read for Discover Rooms (freenet/river#975).
+    if crate::discover_index::deliver_update(key.id(), &update) {
+        return Ok(());
+    }
     // Get contract info, return early if not found
     let room_owner_vk = match SYNC_INFO.read().get_owner_vk_for_instance_id(key.id()) {
         Some(vk) => vk,
@@ -235,6 +247,22 @@ pub fn handle_update_notification(
             return Ok(());
         }
     };
+
+    // The node delivers a notification only to a client it holds a
+    // subscription for, so one for this room's key proves our subscription
+    // when we asked for it. Decided on the deferred write, which re-checks
+    // that the room is still Subscribing with a request of ours outstanding.
+    // A subscription left by a read-only public-room view is not ours: it
+    // delivers notifications whatever became of our request.
+    if !crate::public_room::has_subscribed_view(&room_owner_vk)
+        && SYNC_INFO
+            .try_read()
+            .is_ok_and(|si| si.notification_proves_subscription(&room_owner_vk))
+    {
+        crate::util::defer(move || {
+            crate::components::app::sync_info::mark_room_subscribed_by_notification(room_owner_vk);
+        });
+    }
 
     // Handle update notification
     match update {
@@ -364,5 +392,25 @@ mod tests {
         let from = *visited.iter().next().unwrap();
         let decision = classify_upgrade_hop(&mut visited, Some(from), cid(250));
         assert_eq!(decision, UpgradeHopDecision::CapReached);
+    }
+
+    /// The notification handler asks whether the notification proves our
+    /// subscription only for a room it resolved from the notification's own
+    /// contract key, never before that lookup.
+    #[test]
+    fn the_notification_handler_proves_only_the_resolved_key() {
+        let src = include_str!("update_notification.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let lookup = prod
+            .find("get_owner_vk_for_instance_id(key.id())")
+            .expect("owner lookup");
+        let proof = prod
+            .find("notification_proves_subscription(&room_owner_vk)")
+            .expect("proof check");
+        assert!(
+            lookup < proof,
+            "the key is resolved before it can prove anything"
+        );
+        assert!(prod.contains("mark_room_subscribed_by_notification(room_owner_vk)"));
     }
 }

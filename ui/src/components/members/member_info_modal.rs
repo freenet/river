@@ -5,6 +5,9 @@ mod nickname_field;
 
 use crate::components::app::{CURRENT_ROOM, MEMBER_INFO_MODAL, ROOMS};
 use crate::components::direct_messages::{open_dm_thread, open_invite_via_dm_picker};
+use crate::components::icons::{
+    line_icon, CROWN_ICON_PATH, JOIN_ICON_PATH, KEY_ICON_PATH, SHIELD_ICON_PATH,
+};
 use crate::components::members::member_info_modal::ban_button::BanButton;
 use crate::components::members::member_info_modal::deputy_button::DeputyButton;
 use crate::components::members::member_info_modal::invited_by_field::InvitedByField;
@@ -37,6 +40,18 @@ impl PartialEq<SelfMemberId> for MemberId {
 impl PartialEq<MemberId> for SelfMemberId {
     fn eq(&self, other: &MemberId) -> bool {
         self.0 == Some(*other)
+    }
+}
+
+/// Shape shared by every member-info chip: outlined and quiet, a muted line
+/// icon then the label, as the member panel draws the same markers.
+const TAG_CHIP_CLASS: &str =
+    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border-hover text-[13px] font-medium";
+
+/// A member-info chip's icon, in the muted colour.
+fn chip_icon(path: &'static str) -> Element {
+    rsx! {
+        span { class: "inline-flex text-text-muted", {line_icon(path, 14)} }
     }
 }
 
@@ -150,7 +165,7 @@ pub fn MemberInfoModal() -> Element {
                 error!("Member info not found for member {member_id}");
                 return rsx! {
                     div {
-                        class: "p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400",
+                        class: "p-4 bg-error-bg border-l-[3px] border-danger rounded-lg text-text",
                         "Member information is missing or corrupted"
                     }
                 };
@@ -170,7 +185,7 @@ pub fn MemberInfoModal() -> Element {
             error!("Member {member_id} not found in members list and is not owner");
             return rsx! {
                 div {
-                    class: "p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400",
+                    class: "p-4 bg-error-bg border-l-[3px] border-danger rounded-lg text-text",
                     "Member not found in room members list"
                 }
             };
@@ -228,12 +243,17 @@ pub fn MemberInfoModal() -> Element {
                     me,
                     member_id,
                     MemberId::from(&*owner),
+                    room_state
+                        .room_state
+                        .configuration
+                        .configuration
+                        .max_members,
                 )
             })
             .unwrap_or(BanGate::NoAuthority);
         let can_ban = gate == BanGate::Allowed;
         let ban_refusal = match gate {
-            BanGate::WouldRemoveViewer(reason) => Some(reason),
+            BanGate::WouldRemoveViewer(reason) | BanGate::IssuerTooDeep(reason) => Some(reason),
             BanGate::Allowed | BanGate::NoAuthority => None,
         };
 
@@ -422,8 +442,38 @@ pub fn MemberInfoModal() -> Element {
             .unwrap_or_default()
             .to_string();
 
+        // The avatar's hue under this viewer's salt for the room (a fallible
+        // read: contended, the disc is neutral and the nudge re-renders).
+        let avatar_hue = owner_key_signal().and_then(|owner_vk| {
+            crate::avatar_salt::ensure_avatar_salt(owner_vk.to_bytes());
+            // A dependency the nudge can wake (#555).
+            crate::util::signal_guard::anchor();
+            let salt = crate::avatar_salt::salt_for_render(&owner_vk.to_bytes())?;
+            let vk = if is_owner {
+                owner_vk
+            } else {
+                member?.member.member_vk
+            };
+            Some(crate::components::conversation::avatar::display_hue(
+                &salt,
+                vk.as_bytes(),
+            ))
+        });
+
         // Get the member ID string to display
         let member_id_str = member_id.to_string();
+
+        // The member's full ed25519 verifying key (base58) — the collision-proof
+        // identity, matching what riverctl's `member list` / `identity whoami`
+        // print as `verifying_key`. The short "Member ID" above is only a 40-bit
+        // truncation two members can share; this key names exactly one member,
+        // so it is what to compare when you must be sure who a member is. For the
+        // owner it's the room key; otherwise the member's own key.
+        let verifying_key_str = if is_owner {
+            owner_key_signal().map(|vk| bs58::encode(vk.as_bytes()).into_string())
+        } else {
+            member.map(|m| bs58::encode(m.member.member_vk.as_bytes()).into_string())
+        };
 
         rsx! {
             // Modal backdrop
@@ -457,34 +507,58 @@ pub fn MemberInfoModal() -> Element {
                     class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
                     div {
                         class: "p-6",
-                        h1 { class: "text-xl font-semibold text-text mb-4", "Member Info" }
+                        // The member's avatar beside the title, by the
+                        // conversation's colouring rule. Decorative.
+                        div { class: "flex items-center gap-3 mb-4",
+                            div {
+                                "aria-hidden": "true",
+                                "data-testid": "member-info-avatar",
+                                class: format!(
+                                    "msg-avatar{}{}",
+                                    if avatar_hue.is_some() { " msg-avatar-hued" } else { "" },
+                                    if member_id == self_member_id { " msg-avatar-self" } else { "" },
+                                ),
+                                style: crate::components::conversation::avatar::avatar_style(avatar_hue),
+                                {crate::components::conversation::avatar::initials(&target_nickname)}
+                            }
+                            h1 { class: "text-[16px] font-semibold text-text", "Member Info" }
+                        }
 
                         // Show tags for owner, self, and relationships
-                        div { class: "flex flex-wrap gap-2 mb-4",
+                        div {
+                            "data-testid": "member-info-tags",
+                            class: "flex flex-wrap gap-2 mb-4",
                             if is_owner {
                                 span {
-                                    class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-blue-500/20 text-blue-400",
-                                    "👑 Room Owner"
+                                    "data-testid": "member-info-owner-tag",
+                                    class: "{TAG_CHIP_CLASS} text-text",
+                                    {chip_icon(CROWN_ICON_PATH)}
+                                    "Room Owner"
                                 }
                             }
                             if member_id == self_member_id {
                                 span {
-                                    class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-cyan-500/20 text-cyan-400",
-                                    "⭐ You"
+                                    "data-testid": "member-info-self-tag",
+                                    class: "{TAG_CHIP_CLASS} text-text",
+                                    "You"
                                 }
                             }
                             if is_downstream {
                                 span {
-                                    class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-green-500/20 text-green-400",
-                                    "🔑 Invited by You"
+                                    "data-testid": "member-info-invited-by-you-tag",
+                                    class: "{TAG_CHIP_CLASS} text-text",
+                                    {chip_icon(KEY_ICON_PATH)}
+                                    "Invited by You"
                                 }
                             }
                             // Check if this member invited the current user
                             if let Some(self_member) = members_list.iter().find(|m| m.member.id() == self_member_id) {
                                 if self_member.member.invited_by == member_id {
                                     span {
-                                        class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-yellow-500/20 text-yellow-400",
-                                        "🎪 Invited You"
+                                        "data-testid": "member-info-invited-you-tag",
+                                        class: "{TAG_CHIP_CLASS} text-text",
+                                        {chip_icon(JOIN_ICON_PATH)}
+                                        "Invited You"
                                     }
                                 }
                             }
@@ -497,10 +571,11 @@ pub fn MemberInfoModal() -> Element {
                             if deputy_badge.is_some() {
                                 span {
                                     "data-testid": "member-info-deputy-tag",
-                                    class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-purple-500/20 text-purple-400",
+                                    class: "{TAG_CHIP_CLASS} text-text",
                                     title: "{deputy_tooltip}",
                                     "aria-label": "{deputy_tooltip}",
-                                    "🛡 Deputy"
+                                    {chip_icon(SHIELD_ICON_PATH)}
+                                    "Deputy"
                                 }
                             }
                             // The ⚠ impersonation warning (#489). Deliberately
@@ -514,7 +589,8 @@ pub fn MemberInfoModal() -> Element {
                             if impersonation.is_some() {
                                 span {
                                     "data-testid": "member-info-impersonation-tag",
-                                    class: "inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-medium bg-amber-500/20 text-amber-400",
+                                    // Amber, not `text-text`: the colour is the warning.
+                                    class: "{TAG_CHIP_CLASS} border-[color-mix(in_srgb,var(--color-warning-text)_45%,transparent)] text-warning-text",
                                     title: "{impersonation_tooltip}",
                                     "aria-label": "{impersonation_tooltip}",
                                     "{crate::util::confusable::WARNING_GLYPH} {impersonation_label}"
@@ -540,7 +616,7 @@ pub fn MemberInfoModal() -> Element {
                         if let Some(warning) = impersonation.as_ref() {
                             div {
                                 "data-testid": "member-info-impersonation-explanation",
-                                class: "mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-200",
+                                class: "mb-4 p-3 rounded-lg bg-warning-bg border-l-[3px] border-warning text-sm text-text",
                                 p { class: "mb-1", "{impersonation_tooltip}" }
                                 div {
                                     span { class: "mr-1 text-text-muted", "Resembles:" }
@@ -574,7 +650,7 @@ pub fn MemberInfoModal() -> Element {
                         if let Some(badge) = deputy_badge.as_ref() {
                             div {
                                 "data-testid": "member-info-deputy-appointers",
-                                class: "mb-4 text-sm text-text-muted",
+                                class: "mb-4 text-[13px] text-text-muted",
                                 span { class: "mr-1", "Deputized by:" }
                                 for name in badge.appointer_names() {
                                     span {
@@ -594,9 +670,29 @@ pub fn MemberInfoModal() -> Element {
                             label { class: "block text-sm font-medium text-text-muted mb-2", "Member ID" }
                             input {
                                 "data-testid": "member-info-id-input",
-                                class: "w-full px-3 py-2 bg-surface border border-border rounded-lg text-text font-mono text-sm",
+                                class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
                                 value: "{member_id_str}",
                                 readonly: true
+                            }
+                        }
+
+                        // The full verifying key — the collision-proof identity.
+                        // Shown as its own read-only field so it can be copied
+                        // into an allow-list; the short Member ID above is a
+                        // 40-bit truncation and should not be trusted for that.
+                        if let Some(vk_str) = verifying_key_str.as_ref() {
+                            div {
+                                class: "mb-4",
+                                label {
+                                    class: "block text-sm font-medium text-text-muted mb-2",
+                                    "Verifying key"
+                                }
+                                input {
+                                    "data-testid": "member-info-verifying-key-input",
+                                    class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
+                                    value: "{vk_str}",
+                                    readonly: true
+                                }
                             }
                         }
 
@@ -625,7 +721,7 @@ pub fn MemberInfoModal() -> Element {
                                     div { class: "mb-4 flex gap-2",
                                         button {
                                             "data-testid": "member-info-dm-button",
-                                            class: "flex-1 px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-sm font-medium rounded-lg transition-colors border border-border",
+                                            class: "flex-1 px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-[15px] font-medium rounded-lg transition-colors border border-border",
                                             "aria-label": "Send direct message",
                                             onclick: move |_| {
                                                 crate::util::defer(move || {
@@ -705,7 +801,7 @@ pub fn MemberInfoModal() -> Element {
                                 if let Some(reason) = ban_refusal {
                                     div {
                                         "data-testid": "ban-withheld-reason",
-                                        class: "mt-4 px-3 py-2 text-sm text-text-muted bg-surface border border-border rounded-lg",
+                                        class: "mt-4 px-3 py-2 text-[13px] text-text-muted bg-surface border border-border rounded-lg",
                                         "{reason}"
                                     }
                                 }
@@ -789,6 +885,50 @@ mod ban_gate_tests {
         AuthorizedMemberInfo::new_with_member_key(mi, sk)
     }
 
+    /// A member with authority over the target, but deeper in the invite tree
+    /// than the room counts bans from, is not offered Ban: the contract drops
+    /// a ban by an issuer deeper than the ban evidence depth cap
+    /// (`min(max_members, 4)`), so the gate explains instead of signing one.
+    #[test]
+    fn a_ban_from_deeper_than_the_depth_cap_is_refused_with_a_reason() {
+        let owner = SigningKey::generate(&mut OsRng);
+        let owner_id: MemberId = owner.verifying_key().into();
+        let chain: Vec<SigningKey> = (0..6).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let mut members = Vec::new();
+        let (mut inviter_id, mut inviter_sk) = (owner_id, &owner);
+        for sk in &chain {
+            members.push(member(sk, inviter_id, inviter_sk, owner_id));
+            inviter_id = sk.verifying_key().into();
+            inviter_sk = sk;
+        }
+        let members = MembersV1 { members };
+        let member_info = MemberInfoV1 {
+            member_info: vec![],
+        };
+        let id = |i: usize| -> MemberId { chain[i].verifying_key().into() };
+        let target = id(5); // six invites down
+                            // Four invites down: within the cap.
+        assert_eq!(
+            ban_gate(&members, &member_info, id(3), target, owner_id, 200),
+            BanGate::Allowed
+        );
+        // Five invites down: deeper than the cap.
+        assert!(matches!(
+            ban_gate(&members, &member_info, id(4), target, owner_id, 200),
+            BanGate::IssuerTooDeep(_)
+        ));
+        // A member limit below 4 lowers the cap with it.
+        assert!(matches!(
+            ban_gate(&members, &member_info, id(3), target, owner_id, 3),
+            BanGate::IssuerTooDeep(_)
+        ));
+        // The owner is never too deep.
+        assert_eq!(
+            ban_gate(&members, &member_info, owner_id, target, owner_id, 1),
+            BanGate::Allowed
+        );
+    }
+
     /// #411 round 4 D: the Ban-button gate uses `is_ban_authorized`, so a deputy
     /// sees Ban for a target in their deputizer's subtree — which the old bare
     /// downstream-ancestry gate (`is_downstream`) would have hidden.
@@ -821,23 +961,23 @@ mod ban_gate_tests {
 
         // Owner can ban anyone.
         assert_eq!(
-            ban_gate(&members, &member_info, owner_id, v_id, owner_id),
+            ban_gate(&members, &member_info, owner_id, v_id, owner_id, 200),
             BanGate::Allowed
         );
         // D (owner's deputy) can ban V even though D is NOT an ancestor of V, so
         // the old `is_downstream` gate would have hidden the Ban button.
         assert_eq!(
-            ban_gate(&members, &member_info, d_id, v_id, owner_id),
+            ban_gate(&members, &member_info, d_id, v_id, owner_id, 200),
             BanGate::Allowed
         );
         // An unrelated member cannot ban V.
         assert_eq!(
-            ban_gate(&members, &member_info, u_id, v_id, owner_id),
+            ban_gate(&members, &member_info, u_id, v_id, owner_id, 200),
             BanGate::NoAuthority
         );
         // Nobody can ban the owner.
         assert_eq!(
-            ban_gate(&members, &member_info, d_id, owner_id, owner_id),
+            ban_gate(&members, &member_info, d_id, owner_id, owner_id, 200),
             BanGate::NoAuthority
         );
     }
@@ -860,9 +1000,16 @@ mod ban_gate_tests {
             .find("#[cfg(test)]")
             .expect("member_info_modal.rs should have a #[cfg(test)] block")];
 
+        let chip = prod
+            .split_once("\"data-testid\": \"member-info-deputy-tag\"")
+            .expect("the member-info modal must render the deputy legend chip (#451)")
+            .1;
+        let chip = &chip[..chip
+            .find("\"Deputy\"")
+            .expect("the deputy chip keeps its label")];
         assert!(
-            prod.contains("🛡 Deputy"),
-            "the member-info modal must render the 🛡 deputy legend chip (#451)"
+            chip.contains("SHIELD_ICON_PATH"),
+            "the deputy chip must carry the shield, as the member list's does (#451)"
         );
         assert!(
             prod.contains("deputy_badge_for_viewer"),

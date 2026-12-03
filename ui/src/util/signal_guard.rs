@@ -117,6 +117,8 @@ pub fn schedule_nudge() {
 
 #[cfg(test)]
 mod tests {
+    use crate::util::source_scan::production_only;
+
     /// Every call site that `try_read()`s a signal inside a `use_memo` must read
     /// the anchor before its first fallible read, and must nudge on every
     /// degraded branch. Source-scraped rather than run, because exercising the
@@ -127,6 +129,10 @@ mod tests {
     /// Anchored on the API surface (`signal_guard::anchor`, `try_read(`) rather
     /// than on variable names, so a rename cannot silently disarm it.
     const GUARDED_MEMO_SITES: &[(&str, &str)] = &[
+        (
+            "connection_activity.rs",
+            include_str!("../components/connection_activity.rs"),
+        ),
         (
             "conversation.rs message_groups",
             include_str!("../components/conversation.rs"),
@@ -161,44 +167,48 @@ mod tests {
         ),
     ];
 
-    /// Cut production source at the test module so a needle appearing only in a
-    /// test cannot satisfy the pin. Splits on `mod tests`, not
-    /// `#[cfg(test)]`, because attributes also decorate non-test items.
-    fn production_only(src: &str) -> &str {
-        match src.find("\nmod tests") {
-            Some(i) => &src[..i],
-            None => src,
-        }
-    }
+    /// Same requirement as [`GUARDED_MEMO_SITES`], for `use_effect(...)`
+    /// bodies (freenet/river#559). `use_effect` rebuilds its dependency set
+    /// on every pass via the same `reset_and_run_in` primitive `Memo` uses
+    /// (`dioxus-hooks-0.7.9/src/use_effect.rs:34`), so an effect that
+    /// early-returns on a contended `try_read()` and reads nothing else is
+    /// subscribed to nothing and dead for the rest of the session.
+    const GUARDED_EFFECT_SITES: &[(&str, &str)] = &[
+        ("app.rs", include_str!("../components/app.rs")),
+        (
+            "members.rs ExportIdentityModal",
+            include_str!("../components/members.rs"),
+        ),
+        (
+            "dm_thread_modal.rs DM_DRAFT merge",
+            include_str!("../components/direct_messages/dm_thread_modal.rs"),
+        ),
+        (
+            "conversation.rs tab visibility",
+            include_str!("../components/conversation.rs"),
+        ),
+        (
+            "toast.rs banner clearance",
+            include_str!("../components/toast.rs"),
+        ),
+    ];
 
-    /// Drop `//` comments before scanning. Without this the pin matches its own
-    /// explanatory prose: a comment that mentions `try_read(` reads as a fallible
-    /// read occurring before the anchor, and the pin fails on correct code.
-    fn strip_line_comments(src: &str) -> String {
-        src.lines()
-            .map(|l| match l.find("//") {
-                Some(i) => &l[..i],
-                None => l,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Body of each `use_memo(...)`, delimited by balancing the parenthesis the
-    /// call opens. Whole-file scanning is not good enough: these files also
-    /// `try_read()` from event handlers, which is legitimate and unrelated, and a
-    /// naive "first try_read in the file" check flags it.
+    /// Body of each `<prefix>(...)` call (e.g. `use_memo(` or `use_effect(`),
+    /// delimited by balancing the parenthesis the call opens. Whole-file
+    /// scanning is not good enough: these files also `try_read()` from event
+    /// handlers, which is legitimate and unrelated, and a naive "first
+    /// try_read in the file" check flags it.
     /// Scans BYTES, not chars: these files contain non-ASCII (em dashes and the
     /// like), so char indices and byte offsets diverge, and mixing them silently
     /// slices the wrong region — which made an earlier version of this pin report
     /// "no memo reads fallibly" for a file with four of them. `(` and `)` are
     /// ASCII, so byte scanning is exact here.
-    fn memo_bodies(src: &str) -> Vec<(usize, &str)> {
+    fn hook_bodies<'a>(src: &'a str, prefix: &str) -> Vec<(usize, &'a str)> {
         let bytes = src.as_bytes();
         let mut out = Vec::new();
         let mut search = 0usize;
-        while let Some(rel) = src[search..].find("use_memo(") {
-            let open = search + rel + "use_memo(".len() - 1; // byte offset of '('
+        while let Some(rel) = src[search..].find(prefix) {
+            let open = search + rel + prefix.len() - 1; // byte offset of '('
             let start_line = src[..open].matches('\n').count() + 1;
             let mut depth = 0i32;
             let mut end = None;
@@ -223,19 +233,29 @@ mod tests {
         out
     }
 
-    /// Every memo that reads a signal fallibly must read the anchor FIRST and
-    /// must nudge on contention. Checked per memo body, not per file: each memo
-    /// rebuilds its own dependency set, so an anchor in a sibling memo protects
-    /// nothing.
-    #[test]
-    fn every_fallible_memo_anchors_before_its_first_try_read_and_nudges() {
+    /// Every `hook` body in `sites` that reads a signal fallibly must read the
+    /// anchor FIRST and nudge once per fallible read. Checked per body, not per
+    /// file: each memo or effect rebuilds its own dependency set, so an anchor in
+    /// a sibling protects nothing.
+    ///
+    /// `expected` is an EXACT count, not a floor. A floor left exactly the slack
+    /// this assertion exists to remove: the matcher could stop finding some of
+    /// conversation.rs's memo bodies -- the file that caused #555 -- and still
+    /// pass.
+    fn assert_fallible_hooks_are_guarded(
+        sites: &[(&str, &str)],
+        hook: &str,
+        issue: &str,
+        expected: usize,
+    ) {
+        let kind = hook.trim_end_matches('(');
         let mut checked = 0usize;
-        for (name, src) in GUARDED_MEMO_SITES {
-            let prod = strip_line_comments(production_only(src));
-            let bodies = memo_bodies(&prod);
+        for (name, src) in sites {
+            let prod = production_only(src);
+            let bodies = hook_bodies(&prod, hook);
             assert!(
                 !bodies.is_empty(),
-                "{name}: no use_memo found; the brace matcher or the file changed \
+                "{name}: no {kind} found; the brace matcher or the file changed \
                  shape. Fix the pin rather than deleting it."
             );
             let mut fallible_in_file = 0usize;
@@ -247,21 +267,21 @@ mod tests {
                 checked += 1;
                 let anchor = body.find("signal_guard::anchor").unwrap_or_else(|| {
                     panic!(
-                        "{name}: use_memo at line {line} reads a signal with \
+                        "{name}: {kind} at line {line} reads a signal with \
                          try_read() but never calls signal_guard::anchor(). A \
                          contended pass can leave it with zero subscriptions and \
-                         it will never re-evaluate (freenet/river#555)."
+                         it will never re-run ({issue})."
                     )
                 });
                 assert!(
                     anchor < first_try,
-                    "{name}: use_memo at line {line} calls \
+                    "{name}: {kind} at line {line} calls \
                      signal_guard::anchor() AFTER its first try_read( — on the \
                      Err path the anchor is never reached, so it registers \
-                     nothing (freenet/river#555)."
+                     nothing ({issue})."
                 );
-                // One nudge per fallible read, not one per memo. The anchor keeps
-                // the memo alive, but a contended read still drops THAT signal's
+                // One nudge per fallible read, not one per body. The anchor keeps
+                // the hook alive, but a contended read still drops THAT signal's
                 // subscription, so each fallible read needs its own retry. A
                 // per-body `contains` check passed happily while two secondary
                 // reads (OUTBOUND_DMS, SYNC_INFO) had no nudge at all -- human
@@ -270,30 +290,49 @@ mod tests {
                 let nudges = body.matches("signal_guard::schedule_nudge").count();
                 assert!(
                     nudges >= reads,
-                    "{name}: use_memo at line {line} has {reads} fallible \
+                    "{name}: {kind} at line {line} has {reads} fallible \
                      read(s) but only {nudges} schedule_nudge() call(s). Every \
                      read that can fail needs a nudge on its own failure \
                      branch, or that signal's subscription is dropped with \
-                     nothing to restore it (freenet/river#555)."
+                     nothing to restore it ({issue})."
                 );
             }
             assert!(
                 fallible_in_file > 0,
-                "{name}: listed in GUARDED_MEMO_SITES but no use_memo reads \
-                 fallibly. Remove the entry rather than leaving a vacuous pin."
+                "{name}: listed as a guarded site but no {kind} reads fallibly. \
+                 Remove the entry rather than leaving a vacuous pin."
             );
         }
-        // EXACT count, not a floor. There are 12 fallible memos across the 8
-        // files (conversation.rs alone has 4, member_info_modal.rs 2). A floor of
-        // 8 left exactly the slack this assertion exists to remove: the matcher
-        // could stop finding all four conversation.rs bodies -- the file that
-        // caused #555 -- and still pass.
         assert_eq!(
-            checked, 12,
-            "expected to check exactly the 12 known fallible memos, checked \
-             {checked}. If you added or removed a fallible memo, update this \
+            checked, expected,
+            "expected to check exactly the {expected} known fallible {kind} \
+             bodies, checked {checked}. If you added or removed one, update this \
              number deliberately; if you did not, the matcher has stopped \
-             finding memo bodies and this pin has gone vacuous."
+             finding {kind} bodies and this pin has gone vacuous."
+        );
+    }
+
+    #[test]
+    fn every_fallible_memo_anchors_before_its_first_try_read_and_nudges() {
+        // 15 across the 9 files; conversation.rs alone has 5 (the held-message
+        // marks among them), member_info_modal.rs 2, members.rs 2 (the member
+        // rows and the Newcomers group, #1120).
+        assert_fallible_hooks_are_guarded(GUARDED_MEMO_SITES, "use_memo(", "freenet/river#555", 15);
+    }
+
+    #[test]
+    fn every_fallible_effect_anchors_before_its_first_try_read_and_nudges() {
+        // 14 effects across five files; app.rs has 5, dm_thread_modal.rs 2 (the
+        // DM_DRAFT merge and the DM read rule), members.rs 1, conversation.rs 5
+        // (the room read rule's foreground re-check, the two description
+        // overflow effects from freenet/river#718, the member-panel
+        // toggle's reading-row restore, and the post-render scroll effect's
+        // outbox subscription), toast.rs 1 (the banner-clearance effect).
+        assert_fallible_hooks_are_guarded(
+            GUARDED_EFFECT_SITES,
+            "use_effect(",
+            "freenet/river#559",
+            14,
         );
     }
 

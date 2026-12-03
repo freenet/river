@@ -5,11 +5,10 @@
 //! - Setting document.title to "River" when no room is selected
 //! - Showing unread message count in title when tab is hidden
 //! - Tracking document visibility state
-//! - Marking messages as read when tab becomes visible
+//! - Marking the open room read up to the newest message the reader has seen
 
 use crate::components::app::chat_delegate::{flush_rooms_to_delegate, save_rooms_to_delegate};
 use crate::components::app::{CURRENT_ROOM, ROOMS};
-use crate::util::ecies::unseal_bytes_with_secrets;
 use dioxus::logger::tracing::{debug, info, warn};
 use dioxus::prelude::*;
 use river_core::room_state::member::MemberId;
@@ -21,8 +20,10 @@ use web_sys::VisibilityState;
 
 const APP_NAME: &str = "River";
 
-/// Global signal tracking whether the document is currently visible
-pub static DOCUMENT_VISIBLE: GlobalSignal<bool> = Global::new(|| true);
+/// Global signal tracking whether the document is currently visible. The read
+/// rule's re-check effects (`conversation.rs`, `dm_thread_modal.rs`) subscribe
+/// to it, so whatever is on screen when the tab comes back counts as seen.
+pub(crate) static DOCUMENT_VISIBLE: GlobalSignal<bool> = Global::new(|| true);
 
 /// Tracks whether the document title manager has been initialized
 static TITLE_MANAGER_INITIALIZED: GlobalSignal<bool> = Global::new(|| false);
@@ -30,21 +31,42 @@ static TITLE_MANAGER_INITIALIZED: GlobalSignal<bool> = Global::new(|| false);
 /// Global signal tracking total unread messages across all rooms
 pub static TOTAL_UNREAD_COUNT: GlobalSignal<usize> = Global::new(|| 0);
 
+/// The newest message the reader has had on screen, as `(room owner, message)`.
+///
+/// The read rule: a room counts as read only while the tab is
+/// visible, the chat panel has layout, the rendered range reaches the room's
+/// latest message and that message's bottom is on screen. `Conversation`
+/// checks those against the live DOM and writes this, through `defer`, when
+/// they all hold. [`mark_current_room_as_read`] never moves a marker past it.
+///
+/// Separate from the marker itself so that no caller can mark from the room
+/// state alone: an arrival renders below the fold before anything reports it
+/// off screen, so marking "the latest message" from `ROOMS` would mark that
+/// arrival read.
+pub static NEWEST_SEEN: GlobalSignal<Option<(ed25519_dalek::VerifyingKey, MessageId)>> =
+    Global::new(|| None);
+
 thread_local! {
     /// Cache the last title to avoid redundant postMessage calls
     static LAST_TITLE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// Get the current document visibility state
-fn get_visibility_state() -> bool {
+/// Get the current document visibility state. Reads the DOM, not a signal, so
+/// raw JS callbacks (which have no Dioxus runtime) can call it.
+pub(crate) fn get_visibility_state() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
         .map(|d| d.visibility_state() == VisibilityState::Visible)
         .unwrap_or(true)
 }
 
+/// Non-WASM fallback: there is no document (native tests run the callers).
+#[cfg(not(target_arch = "wasm32"))]
+fn set_document_title(_title: &str) {}
+
 /// Set the document title, notifying the parent shell via postMessage.
 /// Skips the postMessage if the title hasn't changed since the last call.
+#[cfg(target_arch = "wasm32")]
 fn set_document_title(title: &str) {
     if let Some(window) = web_sys::window() {
         if let Some(document) = window.document() {
@@ -132,24 +154,32 @@ fn send_favicon_to_shell() {
     let _ = target.post_message(&msg, "*");
 }
 
+/// The room the reader has open: the room selected, or none while a room
+/// opened from a link is shown (that room is not in `ROOMS`, and the one
+/// selected before it is hidden behind it, so it is neither read nor named).
+pub(crate) fn open_room_key() -> Option<ed25519_dalek::VerifyingKey> {
+    let selected = CURRENT_ROOM.read().owner_key;
+    if crate::public_room::viewed_now().is_some() {
+        None
+    } else {
+        selected
+    }
+}
+
 /// Get the current room name (decrypted if private)
 fn get_current_room_name() -> Option<String> {
+    if let Some(viewed) = crate::public_room::viewed_now() {
+        return viewed;
+    }
     let current_room = CURRENT_ROOM.read();
     let owner_key = current_room.owner_key?;
 
     let rooms = ROOMS.try_read().ok()?;
     let room_data = rooms.map.get(&owner_key)?;
 
-    let sealed_name = &room_data
-        .room_state
-        .configuration
-        .configuration
-        .display
-        .name;
-    match unseal_bytes_with_secrets(sealed_name, &room_data.secrets) {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
-        Err(_) => Some(sealed_name.to_string_lossy()),
-    }
+    // Not `display_name`: until the room's state arrives that says "Loading
+    // room…", which does not belong in the tab title.
+    Some(room_data.display_name_for_text())
 }
 
 /// Count unread messages in a single room's [`RoomData`].
@@ -596,11 +626,14 @@ fn count_unread_dms_with(
     total
 }
 
+type NotificationModes =
+    std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::NotificationMode>;
+
 /// Sum mode-aware unread messages across every room in `map` except
 /// `exclude` (`None` excludes nothing — the document-title total).
 ///
 /// Each room contributes [`count_unread_in_room_data_with_mode`] under its
-/// entry in `modes` (absent = `All`, the same default the notification
+/// entry in `modes` (absent = the default, `MentionsAndReplies`, the same the notification
 /// gate uses), so every unread surface sums identical per-room values
 /// (freenet/river#500).
 ///
@@ -615,19 +648,70 @@ fn count_unread_dms_with(
 /// [`count_unread_behind_rooms_panel`].
 pub fn count_unread_excluding_room(
     map: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
-    modes: &std::collections::HashMap<
-        ed25519_dalek::VerifyingKey,
-        crate::room_data::NotificationMode,
-    >,
+    modes: &NotificationModes,
     exclude: Option<&ed25519_dalek::VerifyingKey>,
 ) -> usize {
-    map.iter()
-        .filter(|(owner_key, _)| Some(*owner_key) != exclude)
-        .map(|(owner_key, room_data)| {
-            let mode = modes.get(owner_key).copied().unwrap_or_default();
-            count_unread_in_room_data_with_mode(room_data, mode)
-        })
+    map.keys()
+        .filter(|owner_key| Some(*owner_key) != exclude)
+        .map(|owner_key| count_unread_in_room(map, modes, owner_key))
         .sum()
+}
+
+/// One room's mode-aware unread count: [`count_unread_in_room_data_with_mode`]
+/// under its entry in `modes` (absent = the default), the per-room value every total
+/// above sums. 0 for a key not in `map`. Same caveat about the mention memo as
+/// [`count_unread_excluding_room`].
+///
+/// The signal-reading wrapper is [`count_unread_in_current_room`].
+pub fn count_unread_in_room(
+    map: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
+    modes: &NotificationModes,
+    owner_key: &ed25519_dalek::VerifyingKey,
+) -> usize {
+    map.get(owner_key).map_or(0, |room_data| {
+        let mode = crate::room_data::notification_mode_in(modes, owner_key);
+        count_unread_in_room_data_with_mode(room_data, mode)
+    })
+}
+
+/// The open room's unread count under its notification mode, and whether
+/// that mode is Mentions & replies
+/// ([`NotificationMode`](crate::room_data::NotificationMode)), which counts
+/// only mentions of the reader and replies to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurrentRoomUnread {
+    pub count: usize,
+    pub is_mentions: bool,
+}
+
+/// Count the open room's unread messages under its notification mode.
+///
+/// Drives the badge on the members panel's mobile back arrow
+/// (`back_to_chat.rs`): while that panel replaces the chat, Latest is hidden
+/// with it and so is the room list, whose open-room row counts the same value
+/// with [`count_unread_in_room_data_with_mode`] behind the rooms panel
+/// (`room_list.rs`). Called as `use_memo(count_unread_in_current_room)`, so
+/// like [`count_unread_behind_rooms_panel`] it anchors and nudges itself;
+/// pinned by `unread_wrappers_anchor_and_nudge` below.
+pub fn count_unread_in_current_room() -> CurrentRoomUnread {
+    crate::util::signal_guard::anchor();
+    let Ok(current) = CURRENT_ROOM.try_read() else {
+        crate::util::signal_guard::schedule_nudge();
+        return CurrentRoomUnread::default();
+    };
+    let current = current.owner_key;
+    let Some(current) = current.filter(|_| crate::public_room::viewed_now().is_none()) else {
+        return CurrentRoomUnread::default();
+    };
+    let Ok(rooms) = ROOMS.try_read() else {
+        crate::util::signal_guard::schedule_nudge();
+        return CurrentRoomUnread::default();
+    };
+    CurrentRoomUnread {
+        count: count_unread_in_room(&rooms.map, &rooms.notification_modes, &current),
+        is_mentions: rooms.notification_mode(&current)
+            == crate::room_data::NotificationMode::MentionsAndReplies,
+    }
 }
 
 /// Count unread messages waiting *behind* the mobile rooms panel: rooms
@@ -635,10 +719,11 @@ pub fn count_unread_excluding_room(
 /// DM rail lives in that same panel).
 ///
 /// Drives the badge on the mobile hamburger buttons in the conversation
-/// header. The current room is excluded because its messages are on
-/// screen and marked read on open — counting them would only make the
-/// badge flicker (mirrors the `!is_current` guard on the room-list
-/// badge in `room_list.rs`).
+/// header, which show only with the chat. The current room is excluded by
+/// design: there its Latest button offers that room's unread messages, and
+/// while another mobile panel replaces the chat, the open room's row in the
+/// room list (`room_list.rs`) or the members panel's back arrow
+/// ([`count_unread_in_current_room`]) counts them.
 pub fn count_unread_behind_rooms_panel() -> usize {
     // CURRENT_ROOM is read (infallibly) BEFORE the fallible ROOMS read:
     // `try_read() -> Err` registers no subscription (dioxus-signal-safety
@@ -647,8 +732,19 @@ pub fn count_unread_behind_rooms_panel() -> usize {
     // silently stuck. The non-try read first guarantees at least the
     // CURRENT_ROOM subscription always survives (same pattern as
     // `current_room_label` in conversation.rs).
-    let current = CURRENT_ROOM.read().owner_key;
+    //
+    // This function is called as `use_memo(count_unread_behind_rooms_panel)`
+    // (`conversation.rs`'s `panel_unread`) — the fallible read lives OUTSIDE
+    // the `use_memo(...)` body text, so `signal_guard`'s source-scrape pin
+    // (which only scans inside `use_memo(...)` parens) cannot see it. Anchor
+    // and nudge here anyway (freenet/river#559): CURRENT_ROOM already
+    // degrades safely, but nudging lets a contended pass retry promptly
+    // instead of waiting on an unrelated CURRENT_ROOM change. See
+    // `unread_wrappers_anchor_and_nudge` below for the pin.
+    crate::util::signal_guard::anchor();
+    let current = open_room_key();
     let Ok(rooms) = ROOMS.try_read() else {
+        crate::util::signal_guard::schedule_nudge();
         return 0;
     };
     count_unread_excluding_room(&rooms.map, &rooms.notification_modes, current.as_ref())
@@ -683,54 +779,37 @@ pub fn update_document_title() {
     set_document_title(&title);
 }
 
-/// Mark all messages in the current room as read
-pub fn mark_current_room_as_read() {
-    let current_room = CURRENT_ROOM.read();
-    let Some(owner_key) = current_room.owner_key else {
+/// Apply the read rule to the open room: advance its `last_read_message_id` to
+/// [`NEWEST_SEEN`], never further, and never backwards.
+///
+/// Called only from the title effect in [`DocumentTitleUpdater`], which re-runs
+/// on every `CURRENT_ROOM`, `ROOMS`, `NEWEST_SEEN` and `DOCUMENT_VISIBLE`
+/// change, so a room switch, an arrival, a load or the tab becoming visible
+/// needs no call of its own. It cannot mark a message the reader has not had
+/// on screen, so an arrival below the fold stays unread until the reader
+/// reaches it. See [`read_marker_update`] for the decision.
+fn mark_current_room_as_read() {
+    let current_owner_key = open_room_key();
+    // Fallible like `ROOMS` below: in the title effect this read is the
+    // subscription to what the reader has seen, and the anchor there keeps the
+    // effect alive for the nudge (freenet/river#555).
+    let Ok(seen) = NEWEST_SEEN.try_read().map(|seen| seen.clone()) else {
+        crate::util::signal_guard::schedule_nudge();
         return;
     };
 
-    // Get the latest message ID
-    let latest_message_id = {
+    let update = {
         let Ok(rooms) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
             return;
         };
-        let Some(room_data) = rooms.map.get(&owner_key) else {
-            return;
-        };
-
-        // Get the last display message ID
-        room_data
-            .room_state
-            .recent_messages
-            .display_messages()
-            .last()
-            .map(|msg| msg.id())
+        read_marker_update(&rooms.map, current_owner_key, seen.as_ref())
     };
-
-    let Some(new_last_read_id) = latest_message_id else {
-        return; // No messages to mark as read
+    let Some(update) = update else {
+        return;
     };
-
-    // Check if we need to update
-    {
-        let Ok(rooms) = ROOMS.try_read() else {
-            return;
-        };
-        if let Some(room_data) = rooms.map.get(&owner_key) {
-            if room_data.last_read_message_id.as_ref() == Some(&new_last_read_id) {
-                return; // Already marked as read
-            }
-        }
-    }
-
-    // Update the last read message ID
-    ROOMS.with_mut(|rooms| {
-        if let Some(room_data) = rooms.map.get_mut(&owner_key) {
-            info!("Marking room as read up to message {:?}", new_last_read_id);
-            room_data.last_read_message_id = Some(new_last_read_id);
-        }
-    });
+    info!("Marking room as read up to message {:?}", update.1);
+    apply_read_marker(update);
 
     // Use safe_spawn_local to avoid re-entrant borrow of wasm-bindgen-futures
     crate::util::safe_spawn_local(async {
@@ -743,36 +822,125 @@ pub fn mark_current_room_as_read() {
     update_document_title();
 }
 
-/// Mark every room as read up to its latest currently-known message.
+/// The read rule's one decision: where, if anywhere, the current room's read
+/// marker moves, given a snapshot of the rooms map, the owner key of whichever
+/// room is open (or `None`), and [`NEWEST_SEEN`].
 ///
-/// Called when the tab transitions from visible to hidden: the user had the
-/// chance to see anything already in state, so only messages arriving *after*
-/// this point should count as unread in the title badge.
-pub fn mark_all_rooms_as_read() {
-    let updates: Vec<(ed25519_dalek::VerifyingKey, MessageId)> = {
+/// The marker moves to the seen message, and only:
+///
+/// * for the CURRENT room. The return type, `Option<(VerifyingKey,
+///   MessageId)>`, structurally forecloses the old `mark_all_rooms_as_read`
+///   sweep (freenet/river#446), and a seen message from any other room (one
+///   the reader has since left) marks nothing;
+/// * forward. A marker already at or past the seen message stays put; a marker
+///   no longer in the buffer (evicted, so everything counts as unread) moves;
+/// * to a message still in the buffer, so its position is known.
+///
+/// Pure, so the boundary is testable without a Dioxus runtime.
+fn read_marker_update(
+    rooms: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
+    current_owner_key: Option<ed25519_dalek::VerifyingKey>,
+    seen: Option<&(ed25519_dalek::VerifyingKey, MessageId)>,
+) -> Option<(ed25519_dalek::VerifyingKey, MessageId)> {
+    let owner_key = current_owner_key?;
+    let (seen_room, seen_id) = seen?;
+    if *seen_room != owner_key {
+        return None;
+    }
+    let room_data = rooms.get(&owner_key)?;
+    let messages = &room_data.room_state.recent_messages.messages;
+    let seen_at = messages.iter().position(|m| &m.id() == seen_id)?;
+    let marker_at = room_data
+        .last_read_message_id
+        .as_ref()
+        .and_then(|marker| messages.iter().position(|m| &m.id() == marker));
+    if marker_at.is_some_and(|marker_at| marker_at >= seen_at) {
+        return None;
+    }
+    Some((owner_key, seen_id.clone()))
+}
+
+/// Move a room's read marker as [`read_marker_update`] decided.
+fn apply_read_marker((owner_key, id): (ed25519_dalek::VerifyingKey, MessageId)) {
+    ROOMS.with_mut(|rooms| {
+        if let Some(room_data) = rooms.map.get_mut(&owner_key) {
+            room_data.last_read_message_id = Some(id);
+        }
+    });
+}
+
+/// The two independent outcomes of a visible->hidden `visibilitychange`.
+#[derive(Debug, PartialEq, Eq)]
+struct HideActions {
+    /// Which room (if any) to mark read, and up to where — see
+    /// [`read_marker_update`].
+    mark: Option<(ed25519_dalek::VerifyingKey, MessageId)>,
+    /// Whether to flush pending room saves through the delegate.
+    flush: bool,
+}
+
+/// Decide what a visible->hidden transition should do.
+///
+/// `mark` and `flush` are DELIBERATELY independent — `flush` is NOT "mark is
+/// `Some`". `flush_rooms_to_delegate()` (freenet/river#533) sweeps EVERY
+/// room's pending debounced save, not just the current room's: a room the
+/// user read moments ago (its `last_read_message_id` update still sitting
+/// inside `ROOM_SNAPSHOT_MIN_INTERVAL_MS`'s debounce window) can be a
+/// DIFFERENT room than whichever is current when the tab backgrounds. An
+/// earlier draft of this fix flushed only when the mark was `Some`, which
+/// reintroduced #533 for exactly that case: current
+/// room already read -> no mark -> no flush -> the other room's pending save
+/// is lost if the tab closes before the debounce window closes on its own.
+/// `hiding_the_tab_always_flushes_even_when_nothing_to_mark` pins that this
+/// can't happen again.
+fn hide_actions(
+    rooms: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
+    current_owner_key: Option<ed25519_dalek::VerifyingKey>,
+    seen: Option<&(ed25519_dalek::VerifyingKey, MessageId)>,
+) -> HideActions {
+    HideActions {
+        mark: read_marker_update(rooms, current_owner_key, seen),
+        flush: true,
+    }
+}
+
+/// Mark ONLY the currently-visible room as read, up to the newest message the
+/// reader has had on screen ([`NEWEST_SEEN`]), and flush pending room saves.
+///
+/// Called when the tab transitions from visible to hidden. Marking used to
+/// sweep EVERY room as read (`mark_all_rooms_as_read`, since replaced) on the
+/// theory that the user "had the chance to see" anything already in state.
+/// That reasoning only holds for the room actually on screen — a
+/// `visibilitychange` fires just as readily from a routine mobile
+/// app-switch, which silently swept every OTHER room's unread state to zero
+/// even though the user never looked at them (freenet/river#446). Only the
+/// foregrounded room is marked; every other room's `last_read_message_id` is
+/// left untouched so its unread count survives the backgrounding. See
+/// [`hide_actions`] for why the flush stays unconditional despite that.
+///
+/// It doesn't hold for the whole open room either: marking stops at
+/// [`NEWEST_SEEN`], so an arrival below the fold, or behind a mobile panel,
+/// stays unread when the tab hides.
+///
+/// Note this changes the hidden-tab title badge's meaning: it used to show
+/// only messages that arrived *after* the hide (because everything else had
+/// just been swept to read), and now shows the ACCUMULATED unread total
+/// across all rooms, matching what the room-list and hamburger badges already
+/// show. See the freenet/river#446 PR description.
+fn mark_current_room_as_read_on_hide() {
+    let current_owner_key = open_room_key();
+    // A contended read marks nothing (the title effect marks what was seen
+    // anyway) and still flushes.
+    let seen = NEWEST_SEEN.try_read().ok().and_then(|seen| seen.clone());
+
+    let actions = {
         let Ok(rooms) = ROOMS.try_read() else {
             return;
         };
-        rooms
-            .map
-            .iter()
-            .filter_map(|(owner_key, room_data)| {
-                let latest = room_data
-                    .room_state
-                    .recent_messages
-                    .display_messages()
-                    .last()
-                    .map(|msg| msg.id())?;
-                if room_data.last_read_message_id.as_ref() == Some(&latest) {
-                    None
-                } else {
-                    Some((*owner_key, latest))
-                }
-            })
-            .collect()
+        hide_actions(&rooms.map, current_owner_key, seen.as_ref())
     };
 
-    if updates.is_empty() {
+    if actions.mark.is_none() && !actions.flush {
         return;
     }
 
@@ -782,27 +950,26 @@ pub fn mark_all_rooms_as_read() {
     // subscriber notifications can find a current scope, and breaks the call
     // stack so no other RefCell borrows are active when subscribers re-read.
     crate::util::defer(move || {
-        ROOMS.with_mut(|rooms| {
-            for (owner_key, latest) in &updates {
-                if let Some(room_data) = rooms.map.get_mut(owner_key) {
-                    room_data.last_read_message_id = Some(latest.clone());
+        if let Some(update) = actions.mark {
+            apply_read_marker(update);
+            info!("Marked current room as read on tab hide");
+        }
+
+        if actions.flush {
+            // FLUSH, not a plain save (freenet/river#533). The tab is going
+            // away, and an ordinary save may defer a cache-only change for up
+            // to ROOM_SNAPSHOT_MIN_INTERVAL_MS. For a quiet room the next
+            // change might never come, which would strand both the
+            // room-state snapshot and any `last_read_message_id` update
+            // still pending (possibly for a DIFFERENT room than the current
+            // one — see `hide_actions`) — the user would come back to a
+            // stale unread badge. Flushing here bypasses the debounce.
+            crate::util::safe_spawn_local(async {
+                if let Err(e) = flush_rooms_to_delegate().await {
+                    warn!("Failed to flush rooms on tab hide: {}", e);
                 }
-            }
-        });
-
-        info!("Marked {} room(s) as read on tab hide", updates.len());
-
-        // FLUSH, not a plain save (freenet/river#533). The tab is going away,
-        // and an ordinary save may defer a cache-only change for up to
-        // ROOM_SNAPSHOT_MIN_INTERVAL_MS. For a quiet room the next change might
-        // never come, which would strand both the room-state snapshot and the
-        // `last_read_message_id` we just advanced — the user would come back to
-        // a stale unread badge. Flushing here bypasses the debounce.
-        crate::util::safe_spawn_local(async {
-            if let Err(e) = flush_rooms_to_delegate().await {
-                warn!("Failed to save rooms after marking all as read: {}", e);
-            }
-        });
+            });
+        }
     });
 }
 
@@ -814,15 +981,15 @@ fn on_visibility_change() {
 
     *DOCUMENT_VISIBLE.write() = is_visible;
 
-    if is_visible {
-        // Tab became visible - mark current room as read
-        mark_current_room_as_read();
-    } else if was_visible {
-        // Tab is going from visible to hidden. The user just had the page
-        // active, so anything currently in state should be considered seen.
-        // Only messages that arrive *after* this point should drive the
-        // unread badge in the title.
-        mark_all_rooms_as_read();
+    // Tab became visible: the `DOCUMENT_VISIBLE` write above re-runs the title
+    // effect, which marks what the reader saw, and the read rule's re-check
+    // effects, which look at what is on screen now.
+    if !is_visible && was_visible {
+        // Tab is going from visible to hidden. Only the room the user was
+        // actually looking at gets marked read — see
+        // `mark_current_room_as_read_on_hide`'s doc for why sweeping every
+        // room (the old behavior) was wrong (freenet/river#446).
+        mark_current_room_as_read_on_hide();
     }
 
     update_document_title();
@@ -877,14 +1044,16 @@ pub fn DocumentTitleUpdater() -> Element {
     let rooms_len = ROOMS.try_read().map(|r| r.map.len()).unwrap_or(0);
     let _rooms_version = rooms_len; // Simple trigger for reactivity
 
-    // Update title on changes
+    // Update the title, and apply the read rule, on every change to the room,
+    // the rooms, visibility or what the reader has seen. Marking reads
+    // `NEWEST_SEEN`, so a newly seen message is marked from here; an arrival
+    // nobody has seen is not, however often `ROOMS` changes.
     use_effect(move || {
+        // freenet/river#555: anchored before the fallible `ROOMS` and
+        // `NEWEST_SEEN` reads below.
+        crate::util::signal_guard::anchor();
         update_document_title();
-
-        // If visible and a room is selected, mark as read
-        if *DOCUMENT_VISIBLE.read() && CURRENT_ROOM.read().owner_key.is_some() {
-            mark_current_room_as_read();
-        }
+        mark_current_room_as_read();
     });
 
     // Initialize on first render
@@ -899,6 +1068,38 @@ pub fn DocumentTitleUpdater() -> Element {
 mod tests {
     use super::*;
 
+    /// While a room opened from a link is shown, the room selected before it
+    /// is not the open room: the read rule, the hide flush, the current-room
+    /// count, the rooms-panel count and the title all go through
+    /// `open_room_key` / `viewed_now`, never straight to `CURRENT_ROOM`.
+    #[test]
+    fn the_open_room_logic_knows_about_the_link_viewer() {
+        let src = include_str!("document_title.rs");
+        let prod = src.rsplit_once("#[cfg(test)]\nmod tests").unwrap().0;
+        for f in [
+            "fn mark_current_room_as_read()",
+            "fn mark_current_room_as_read_on_hide()",
+            "pub fn count_unread_behind_rooms_panel()",
+        ] {
+            let at = prod.find(f).unwrap_or_else(|| panic!("{f} not found"));
+            let body = &prod[at..at + 1500.min(prod.len() - at)];
+            let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+            assert!(body.contains("open_room_key()"), "{f} ignores the viewer");
+            assert!(
+                !body.contains("CURRENT_ROOM.read().owner_key"),
+                "{f} reads CURRENT_ROOM directly"
+            );
+        }
+        for f in [
+            "fn get_current_room_name()",
+            "pub fn count_unread_in_current_room()",
+        ] {
+            let at = prod.find(f).unwrap();
+            let body = &prod[at..at + 900.min(prod.len() - at)];
+            assert!(body.contains("viewed_now()"), "{f} ignores the viewer");
+        }
+    }
+
     /// Source-grep pin (freenet/river#500 review C2): every cross-room total
     /// must go through the MODE-AWARE sum.
     ///
@@ -908,9 +1109,10 @@ mod tests {
     /// re-creates the reported bug — a muted room inflating the total —
     /// while leaving the whole Rust suite and the whole browser suite green.
     /// The hamburger is covered end-to-end by `room-unread-badge.spec.ts`'s
-    /// sum check; the title cannot be, because
-    /// `title-unread-badge.spec.ts` shows the visible→hidden transition marks
-    /// every room read, so the fixture's title never carries an `(N)`.
+    /// sum check. The title is not: `title-unread-badge.spec.ts` hides the tab
+    /// and asserts only that an `(N)` appears (hiding marks just the current
+    /// room read, so unopened rooms still count), never that N is the
+    /// mode-aware sum. This pin is what holds the title to it.
     #[test]
     fn every_cross_room_total_is_mode_aware() {
         let source = include_str!("document_title.rs");
@@ -953,6 +1155,66 @@ mod tests {
         }
     }
 
+    /// freenet/river#559: the unread wrappers are called as
+    /// `use_memo(count_unread_behind_rooms_panel)` (`conversation.rs`'s
+    /// `panel_unread`) and `use_memo(count_unread_in_current_room)`
+    /// (`back_to_chat.rs`) — the fallible `ROOMS.try_read()` lives in THESE
+    /// functions, outside the `use_memo(...)` body text, so `signal_guard`'s
+    /// pin (which only scans inside `use_memo(...)` parens) cannot see it.
+    /// Pin it here instead: a contended pass that drops the anchor/nudge would
+    /// leave the badge degraded, only re-evaluating on an unrelated
+    /// `CURRENT_ROOM` change.
+    #[test]
+    fn unread_wrappers_anchor_and_nudge() {
+        let source = include_str!("document_title.rs");
+        let prod = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("document_title.rs should have a `#[cfg(test)] mod tests` block")];
+        let code: String = prod
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+
+        for name in [
+            "count_unread_behind_rooms_panel",
+            "count_unread_in_current_room",
+        ] {
+            let marker = format!("pubfn{name}()->");
+            let start = squashed.find(&marker).unwrap_or_else(|| {
+                panic!("{name}'s signature changed shape — re-anchor this pin, do not delete it")
+            });
+            let body = &squashed[start..];
+            let end = body[marker.len()..]
+                .find("pubfn")
+                .map(|i| i + marker.len())
+                .unwrap_or(body.len());
+            let body = &body[..end];
+
+            let anchor = body.find("signal_guard::anchor()").unwrap_or_else(|| {
+                panic!(
+                    "{name} reads ROOMS with try_read() but never calls \
+                     signal_guard::anchor() before it. Called as \
+                     `use_memo({name})`, a contended pass can leave that memo \
+                     without the guard (freenet/river#559)."
+                )
+            });
+            let first_try = body
+                .find("try_read(")
+                .unwrap_or_else(|| panic!("{name} should still call ROOMS.try_read()"));
+            assert!(
+                anchor < first_try,
+                "signal_guard::anchor() must be called BEFORE the first try_read() in {name}"
+            );
+            assert!(
+                body.contains("signal_guard::schedule_nudge()"),
+                "{name} must call schedule_nudge() on the ROOMS.try_read() Err branch \
+                 (freenet/river#559)"
+            );
+        }
+    }
+
     use crate::constants::ROOM_CONTRACT_WASM;
     use crate::room_data::{NotificationMode, RoomData};
     use crate::util::to_cbor_vec;
@@ -977,7 +1239,7 @@ mod tests {
                 room_owner: MemberId::from(owner_vk),
                 author: MemberId::from(&author_sk.verifying_key()),
                 content,
-                time: UNIX_EPOCH + Duration::from_secs(n),
+                time: (UNIX_EPOCH + Duration::from_secs(n)).into(),
             },
             author_sk,
         )
@@ -1023,7 +1285,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1238,7 +1502,12 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(owner_a_vk, room_a);
         map.insert(owner_b_vk, room_b);
-        let modes = HashMap::new();
+        // Explicit All: this test counts every message, and a room with no
+        // entry is MentionsAndReplies.
+        let modes = HashMap::from([
+            (owner_a_vk, NotificationMode::All),
+            (owner_b_vk, NotificationMode::All),
+        ]);
 
         // Excluding room A (2 unread) leaves only room B's single unread.
         assert_eq!(
@@ -1295,7 +1564,7 @@ mod tests {
 
     #[test]
     fn all_mode_matches_the_plain_count() {
-        // `All` (the default) must be exactly the historical behaviour —
+        // `All` must be exactly the pre-modes behaviour —
         // the same value `count_unread_in_room_data` returns.
         let (self_sk, _) = keypair();
         let (owner_sk, owner_vk) = keypair();
@@ -1820,7 +2089,7 @@ mod tests {
         // room-list badge shows, so every surface agrees.
         let (self_sk, self_vk) = keypair();
         let self_id: MemberId = (&self_vk).into();
-        let (owner_a_sk, owner_a_vk) = keypair(); // All (default): 2 unread
+        let (owner_a_sk, owner_a_vk) = keypair(); // explicit All: 2 unread
         let (owner_b_sk, owner_b_vk) = keypair(); // MentionsAndReplies: 1 of 3 qualifies
         let (owner_c_sk, owner_c_vk) = keypair(); // Muted: 5 unread, counts 0
 
@@ -1855,9 +2124,19 @@ mod tests {
         map.insert(owner_c_vk, room_c);
 
         let mut modes = HashMap::new();
-        // Room A has no entry → defaults to All, like the notification gate.
+        // Room A is an explicit All (only a stored entry gives All now that
+        // the default is MentionsAndReplies).
+        modes.insert(owner_a_vk, NotificationMode::All);
         modes.insert(owner_b_vk, NotificationMode::MentionsAndReplies);
         modes.insert(owner_c_vk, NotificationMode::Muted);
+
+        // The per-room values: what the open room's row and the members
+        // panel's back arrow show. A key with no room counts nothing.
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_a_vk), 2);
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_b_vk), 1);
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_c_vk), 0);
+        let (_, absent_vk) = keypair();
+        assert_eq!(count_unread_in_room(&map, &modes, &absent_vk), 0);
 
         // Title total (no exclusion): 2 (All) + 1 (mention) + 0 (muted).
         assert_eq!(count_unread_excluding_room(&map, &modes, None), 3);
@@ -1877,6 +2156,35 @@ mod tests {
             count_unread_excluding_room(&map, &modes, Some(&owner_c_vk)),
             3
         );
+    }
+
+    #[test]
+    fn a_room_with_no_entry_counts_only_mentions_and_replies() {
+        let (self_sk, self_vk) = keypair();
+        let self_id: MemberId = (&self_vk).into();
+        let (owner_sk, owner_vk) = keypair();
+        let r = room(
+            self_sk,
+            owner_vk,
+            vec![
+                msg(&owner_sk, &owner_vk, 1),
+                mention_msg(&owner_sk, &owner_vk, 2, self_id),
+                msg(&owner_sk, &owner_vk, 3),
+            ],
+            None,
+        );
+        let map = HashMap::from([(owner_vk, r)]);
+
+        // No entry: only the mention counts.
+        let mut modes = HashMap::new();
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_vk), 1);
+        assert_eq!(count_unread_excluding_room(&map, &modes, None), 1);
+        // An explicit All still counts everything.
+        modes.insert(owner_vk, NotificationMode::All);
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_vk), 3);
+        // Muted counts nothing.
+        modes.insert(owner_vk, NotificationMode::Muted);
+        assert_eq!(count_unread_in_room(&map, &modes, &owner_vk), 0);
     }
 
     /// Build a direct message. The counters never verify signatures, so
@@ -2073,6 +2381,243 @@ mod tests {
         assert_eq!(
             count_unread_dms_with(&map, &HashMap::new(), &HashMap::new()),
             0
+        );
+    }
+
+    /// Regression test for freenet/river#446: hiding the tab must mark ONLY
+    /// the room the user was looking at as read. The previous behavior
+    /// (`mark_all_rooms_as_read`, since replaced) swept EVERY room's
+    /// `last_read_message_id` forward on every visible->hidden transition —
+    /// harmless on desktop, but on mobile a routine app-switch fires
+    /// `visibilitychange` constantly, silently erasing unread state for
+    /// rooms the user never opened.
+    ///
+    /// This exercises `hide_actions` and `read_marker_update` — the pure
+    /// functions `mark_current_room_as_read_on_hide` delegates its decision to
+    /// — rather than going through the `GlobalSignal`-backed wrapper directly,
+    /// which needs a live Dioxus runtime that a native `cargo test` doesn't
+    /// provide (confirmed: calling `mark_current_room_as_read_on_hide()` from
+    /// a test panics with "Must be called from inside a Dioxus runtime").
+    ///
+    /// It puts unread messages in THREE non-current rooms plus the current
+    /// one, and asserts the decision names only the current room. The
+    /// function's return type, `Option<(VerifyingKey, MessageId)>`,
+    /// structurally forecloses the old "one entry per room" sweep — a `Vec`
+    /// swap wouldn't even compile against the caller's single destructure.
+    /// What this test pins is the weaker, still-real claim the type doesn't
+    /// cover: that the ONE room chosen is the current one, not some other
+    /// room picked by accident (e.g. "first entry in the map" — three OTHER
+    /// rooms, not one, keep that particular mistake from passing by luck of
+    /// `HashMap` iteration order: with only 2 rooms total a reviewer measured
+    /// a "return an arbitrary room" mutant passing 2/5 runs), nor the room a
+    /// stale seen message came from.
+    #[test]
+    fn hiding_the_tab_only_marks_the_current_room_as_read() {
+        let (self_sk, _self_vk) = keypair();
+        let (current_owner_sk, current_owner_vk) = keypair();
+        let (other_owner_sk_a, other_owner_vk_a) = keypair();
+        let (other_owner_sk_b, other_owner_vk_b) = keypair();
+        let (other_owner_sk_c, other_owner_vk_c) = keypair();
+
+        // The room the user is actually looking at: unread messages present,
+        // and the newest one has been on screen.
+        let current_messages = vec![
+            msg(&current_owner_sk, &current_owner_vk, 1),
+            msg(&current_owner_sk, &current_owner_vk, 2),
+        ];
+        let current_latest = current_messages.last().unwrap().id();
+        let current_room_data = room(
+            self_sk.clone(),
+            current_owner_vk,
+            current_messages,
+            None, // nothing marked read yet
+        );
+
+        // THREE different rooms the user never opened this session, all with
+        // unread messages — these are the rooms the old sweep incorrectly
+        // touched.
+        let mut rooms = HashMap::new();
+        rooms.insert(current_owner_vk, current_room_data);
+        let mut other_latest = Vec::new();
+        for (sk, vk) in [
+            (&other_owner_sk_a, other_owner_vk_a),
+            (&other_owner_sk_b, other_owner_vk_b),
+            (&other_owner_sk_c, other_owner_vk_c),
+        ] {
+            let messages = vec![msg(sk, &vk, 1)];
+            other_latest.push((vk, messages[0].id()));
+            rooms.insert(vk, room(self_sk.clone(), vk, messages, None));
+        }
+
+        let seen = (current_owner_vk, current_latest.clone());
+        let update = hide_actions(&rooms, Some(current_owner_vk), Some(&seen)).mark;
+
+        assert_eq!(
+            update,
+            Some((current_owner_vk, current_latest)),
+            "hiding the tab must mark the CURRENT room read up to the message \
+             the reader saw, and nothing else"
+        );
+        for other in [other_owner_vk_a, other_owner_vk_b, other_owner_vk_c] {
+            assert_ne!(
+                update.as_ref().map(|(owner, _)| *owner),
+                Some(other),
+                "a room the user never opened must NOT be the one marked as \
+                 read just because the tab was hidden (freenet/river#446)"
+            );
+        }
+        // A seen message left over from another room marks nothing: the
+        // reader is not looking at that room now.
+        for stale in &other_latest {
+            assert_eq!(
+                hide_actions(&rooms, Some(current_owner_vk), Some(stale)).mark,
+                None,
+                "a seen message from a room that is not open must not mark \
+                 any room read"
+            );
+        }
+    }
+
+    /// Regression test for a review finding on the freenet/river#446 fix
+    /// (PR #632): the flush that bypasses the save debounce (freenet/river#533)
+    /// must NOT be gated on whether the CURRENT room needed a read-state
+    /// update. See [`hide_actions`]'s doc for the failure this guards
+    /// against: a DIFFERENT room's pending debounced save silently dropped
+    /// because the current room happened to already be fully read.
+    #[test]
+    fn hiding_the_tab_always_flushes_even_when_nothing_to_mark() {
+        let (self_sk, _self_vk) = keypair();
+        let (current_owner_sk, current_owner_vk) = keypair();
+
+        // The current room is ALREADY fully read -> `read_marker_update`
+        // returns `None` for it.
+        let messages = vec![msg(&current_owner_sk, &current_owner_vk, 1)];
+        let latest = messages.last().unwrap().id();
+        let current_room_data = room(self_sk, current_owner_vk, messages, Some(latest.clone()));
+
+        let mut rooms = HashMap::new();
+        rooms.insert(current_owner_vk, current_room_data);
+
+        let seen = (current_owner_vk, latest);
+        let actions = hide_actions(&rooms, Some(current_owner_vk), Some(&seen));
+
+        assert_eq!(
+            actions.mark, None,
+            "the current room is already read, so nothing should be marked"
+        );
+        assert!(
+            actions.flush,
+            "the flush must fire regardless of whether the current room \
+             needed marking (freenet/river#533) — a DIFFERENT room may have \
+             a pending debounced save that would otherwise be lost"
+        );
+    }
+
+    /// One room, its messages and a marker, with `self` as an observer, for
+    /// the read-rule tests below.
+    fn read_rule_room(
+        last_read: impl FnOnce(&[AuthorizedMessageV1]) -> Option<MessageId>,
+    ) -> (
+        HashMap<VerifyingKey, RoomData>,
+        VerifyingKey,
+        Vec<MessageId>,
+    ) {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages: Vec<_> = (1..=3).map(|n| msg(&owner_sk, &owner_vk, n)).collect();
+        let ids = messages.iter().map(|m| m.id()).collect();
+        let marker = last_read(&messages);
+        let mut rooms = HashMap::new();
+        rooms.insert(owner_vk, room(self_sk, owner_vk, messages, marker));
+        (rooms, owner_vk, ids)
+    }
+
+    /// An arrival that renders below the fold is in the room
+    /// state, but the reader has only had the message before it on screen. The
+    /// marker stops there, and the arrival keeps counting as unread.
+    #[test]
+    fn marking_read_stops_at_the_newest_seen_message() {
+        let (mut rooms, owner_vk, ids) = read_rule_room(|_| None);
+        let seen = (owner_vk, ids[1].clone());
+
+        let update = read_marker_update(&rooms, Some(owner_vk), Some(&seen));
+        assert_eq!(
+            update,
+            Some((owner_vk, ids[1].clone())),
+            "the marker must move to the message the reader saw, not to the \
+             room's latest message"
+        );
+
+        let room_data = rooms.get_mut(&owner_vk).unwrap();
+        room_data.last_read_message_id = update.map(|(_, id)| id);
+        assert_eq!(
+            count_unread_in_room_data(room_data),
+            1,
+            "the arrival below the fold must still count as unread"
+        );
+    }
+
+    /// Nothing seen in this room (the tab or panel was hidden the whole time,
+    /// or the reader stayed above the newest message), or no room open
+    /// whatever was seen before: nothing is marked.
+    #[test]
+    fn nothing_seen_or_no_open_room_marks_nothing() {
+        let (rooms, owner_vk, ids) = read_rule_room(|_| None);
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), None),
+            None,
+            "nothing seen marked the room"
+        );
+        let seen = (owner_vk, ids[2].clone());
+        assert_eq!(
+            read_marker_update(&rooms, None, Some(&seen)),
+            None,
+            "no open room marked one"
+        );
+    }
+
+    /// A message seen on an earlier visit, older than where the marker has
+    /// since got to, must not move it back.
+    #[test]
+    fn marking_read_never_moves_the_marker_back() {
+        let (rooms, owner_vk, ids) = read_rule_room(|m| Some(m[2].id()));
+        let seen = (owner_vk, ids[0].clone());
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+            None
+        );
+        let seen = (owner_vk, ids[2].clone());
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+            None,
+            "a marker already on the seen message needs no write"
+        );
+    }
+
+    /// A marker evicted from the buffer counts everything as unread, so the
+    /// seen message is progress and the marker moves to it.
+    #[test]
+    fn an_evicted_marker_moves_to_the_seen_message() {
+        let (sk, vk) = keypair();
+        let evicted = msg(&sk, &vk, 99).id();
+        let (rooms, owner_vk, ids) = read_rule_room(|_| Some(evicted));
+        let seen = (owner_vk, ids[1].clone());
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+            Some((owner_vk, ids[1].clone()))
+        );
+    }
+
+    /// A seen message that has since left the buffer can't be positioned
+    /// against the marker, so it marks nothing.
+    #[test]
+    fn a_seen_message_no_longer_in_the_buffer_marks_nothing() {
+        let (rooms, owner_vk, _) = read_rule_room(|_| None);
+        let (sk, vk) = keypair();
+        let seen = (owner_vk, msg(&sk, &vk, 99).id());
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+            None
         );
     }
 }

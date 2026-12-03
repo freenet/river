@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use freenet_stdlib::client_api;
+use freenet_stdlib::client_api::{ClientError, DelegateError, ErrorKind, RequestError};
+use freenet_stdlib::prelude::DelegateKey;
 use thiserror::Error;
 
 /// Error types for the Freenet synchronizer
@@ -8,6 +10,20 @@ use thiserror::Error;
 pub enum SynchronizerError {
     #[error("WebSocket connection error: {0}")]
     WebSocketError(String),
+
+    /// The node's typed `DelegateError::Missing` for `key`. Kept structured so
+    /// the error arm can tell WHICH delegate is missing (freenet/river#707): the
+    /// current one (register it) or a legacy one (the migration journal's "not
+    /// installed" verdict). Displays exactly like the `WebSocketError` it used
+    /// to be mapped to.
+    #[error("WebSocket connection error: {message}")]
+    DelegateMissing { key: DelegateKey, message: String },
+
+    /// The node's typed `DelegateError::RegisterError` for `key`, kept
+    /// structured so the room load can stop waiting for the register reply
+    /// (freenet/river#709). Displays like `WebSocketError`.
+    #[error("WebSocket connection error: {message}")]
+    DelegateRegisterFailed { key: DelegateKey, message: String },
 
     #[error("WebSocket operation not supported: {0}")]
     WebSocketNotSupported(String),
@@ -36,8 +52,16 @@ pub enum SynchronizerError {
     #[error("Failed to put contract state: {0}")]
     PutContractError(String),
 
-    #[error("Failed to subscribe to contract: {0}")]
-    SubscribeError(String),
+    /// The subscribe request could not be sent. Displays (and so logs) as
+    /// "Failed to subscribe to contract: {raw}"; `summary` is the short explanation the room's error
+    /// report shows, `detail` the redacted text its copied diagnostics carry
+    /// ([`ErrorReport`](super::error_report::ErrorReport)).
+    #[error("Failed to subscribe to contract: {raw}")]
+    SubscribeSendFailed {
+        summary: String,
+        raw: String,
+        detail: String,
+    },
 
     #[error("Serialization error: {0}")]
     SerializationError(String),
@@ -67,5 +91,60 @@ impl From<&str> for SynchronizerError {
 impl From<client_api::Error> for SynchronizerError {
     fn from(error: client_api::Error) -> Self {
         SynchronizerError::ClientApiError(error.to_string())
+    }
+}
+
+impl SynchronizerError {
+    /// Map an error the node sent in answer to a request.
+    pub fn from_api_error(error: &ClientError) -> Self {
+        match error.kind() {
+            ErrorKind::RequestError(RequestError::DelegateError(DelegateError::Missing(key))) => {
+                SynchronizerError::DelegateMissing {
+                    key: key.clone(),
+                    message: error.to_string(),
+                }
+            }
+            ErrorKind::RequestError(RequestError::DelegateError(DelegateError::RegisterError(
+                key,
+            ))) => SynchronizerError::DelegateRegisterFailed {
+                key: key.clone(),
+                message: error.to_string(),
+            },
+            _ => SynchronizerError::WebSocketError(error.to_string()),
+        }
+    }
+
+    /// The delegate a typed `DelegateError::Missing` names, if this is one.
+    pub fn missing_delegate_key(&self) -> Option<&DelegateKey> {
+        match self {
+            SynchronizerError::DelegateMissing { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The delegate a typed `DelegateError::RegisterError` names, if this is one.
+    pub fn register_failed_key(&self) -> Option<&DelegateKey> {
+        match self {
+            SynchronizerError::DelegateRegisterFailed { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_send_failures_display_as_before() {
+        let e = SynchronizerError::SubscribeSendFailed {
+            summary: "WebSocket state: CLOSED".into(),
+            raw: "request error: {\"origin\":\"send precondition check\"}".into(),
+            detail: "WebSocket error: request error: {}".into(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "Failed to subscribe to contract: request error: {\"origin\":\"send precondition check\"}"
+        );
     }
 }

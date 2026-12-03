@@ -1,187 +1,935 @@
-/* Reaction button hover visibility */
-.add-reaction-btn {
-    opacity: 0;
-    color: currentColor;
-    transition: opacity 0.15s, transform 0.15s;
-}
-
-.group:hover .add-reaction-btn {
-    opacity: 0.4;
-}
-
-.add-reaction-btn:hover {
-    opacity: 0.7 !important;
-}
-
-.add-reaction-btn.has-reactions {
-    opacity: 0.2;
-}
-
-.group:hover .add-reaction-btn.has-reactions {
-    opacity: 0.4;
-}
-
-/* Touch reveal for the inline add-reaction "+" button (same failure mode as
- * #402/#462 above): `.add-reaction-btn` reveals via `.group:hover`, a real
- * CSS `:hover`, which touch devices can't reliably trigger — so on a phone
- * the button was invisible (opacity: 0) yet still tappable, unless the
- * message already had reactions (`.has-reactions` gives it opacity: 0.2 at
- * rest regardless of hover), which is why the bug only showed on
- * reaction-less messages.
+/* The conversation column: no wider than a row needs (the 60px avatar
+ * gutter, the body's 76ch measure at its 15px, the row's right padding) and
+ * centred in the panel, so on a wide window the conversation sits in the
+ * middle instead of hugging the left with an empty band on the right. The
+ * text stays left-aligned inside it. Applied to the history's content (the
+ * scroller itself stays panel-wide, so its scrollbar is at the panel's
+ * edge), Latest's frame and the composer. Narrower panels are as before.
  *
- * Gate on pointer CAPABILITY, not viewport width — see the #462 comment
- * above for why `(hover: none), (any-pointer: coarse)` is the correct query
- * (`any-pointer: coarse` also catches a touchscreen laptop, which reports
- * `hover: hover` while a finger is on the glass).
- *
- * Deliberately does NOT widen the tap target the way #462 did: a min-size
- * here (tried in #605, reverted after user feedback) grows the reaction
- * row's line height on every message, even ones without reactions yet,
- * which reads as "the composer now takes up more room" — a real visible
- * regression, not just a WCAG nice-to-have. This button is also a
- * lower-stakes target than the DM-archive ✕ (a mis-tap just opens the
- * emoji picker, not a destructive action) and touch users have a second
- * path to the same action via the message kebab menu's "React" entry
- * (`conversation.rs`, `.touch-actions`) — a full menu row, comfortably
- * above the WCAG 2.5.8 AA 24px floor though still short of the 44px AAA
- * target itself. So: fix visibility only, leave sizing alone. */
-@media (hover: none), (any-pointer: coarse) {
-    .add-reaction-btn {
-        opacity: 0.4;
+ * `ch` depends on the font size and, in practice, on the engine's rounding
+ * at that size, so the column computes it at the body's own 15px; its
+ * children get back the size they inherited before. Only from 768px: on a
+ * phone the panel is always narrower than a row needs, and the body's size
+ * is different there. Horizontal only: every line in a row is already
+ * bounded by the measure, so no row's height changes. */
+@media (min-width: 768px) {
+    .conversation-column {
+        --conversation-row-pad: 24px;
+        font-size: 15px;
+        max-width: calc(60px + 76ch + var(--conversation-row-pad));
+        margin-inline: auto;
     }
 
-    .add-reaction-btn.has-reactions {
-        opacity: 0.4;
+    .conversation-column > * {
+        font-size: 1rem;
+    }
+}
+
+/* Message history. A row is a grid: the avatar gutter, then the content
+ * column. A body's text starts at the same edge as a header's name, so what
+ * tells a real header from a body that imitates one (`**Name** 🛡`) is the
+ * gutter: a group's first row has the author's avatar there, which markdown
+ * cannot produce, and a continuation row's gutter is empty (its time shows
+ * only on hover). Rows span the column; the body text keeps its own measure
+ * (`max-w-[76ch]`).
+ *
+ * No opacity, transform, filter, isolation or z-index on a row: it would trap
+ * its menus beneath later rows. */
+.msg-history {
+    /* The newest row's 2px bottom padding, so the bottom sentinel right below
+     * the history sits at the newest message's bottom (history-scrolling.md). */
+    margin-bottom: -2px;
+}
+
+.msg-history > :first-child {
+    margin-top: 0;
+}
+
+.msg-group {
+    margin-top: 14px;
+}
+
+.msg-row {
+    --msg-gutter: 60px;
+    display: grid;
+    grid-template-columns: var(--msg-gutter) minmax(0, 1fr);
+    /* No right gutter for controls: they sit in the row's footer. */
+    padding: 2px 24px 2px 0;
+    transition: background-color 0.15s;
+}
+
+.msg-row:first-child {
+    padding-top: 5px;
+}
+
+/* Your own rows carry a faint tint (`--color-row-self`), on every row of the
+ * group. The hover rules below raise it to `--color-row-self-hover`, so the
+ * band and the tint never fight: a row has exactly one background. */
+.msg-row[data-message-self="true"] {
+    background-color: var(--color-row-self);
+}
+
+.msg-gutter {
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    min-width: 0;
+}
+
+/* The author's avatar: initials on a disc. Neutral grey until the room's
+ * avatar salt is known; `.msg-avatar-hued` colours it from `--avatar-hue`. */
+.msg-avatar {
+    --avatar-size: 36px;
+    width: var(--avatar-size);
+    height: var(--avatar-size);
+    flex: none;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 1px;
+    background-color: oklch(var(--avatar-l) 0 0);
+    color: oklch(var(--avatar-text-l) 0 0);
+    /* Capped, and clipped to the disc: initials() bounds the text to two
+     * glyphs, and nothing a nickname holds may spill past the circle. */
+    font-size: min(calc(var(--avatar-size) * 0.38), 15px);
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    user-select: none;
+    cursor: pointer;
+}
+
+.msg-avatar-hued {
+    background-color: oklch(var(--avatar-l) var(--avatar-c) var(--avatar-hue));
+    color: oklch(var(--avatar-text-l) 0.045 var(--avatar-hue));
+}
+
+/* Your own avatar: an accent ring, with the row's own background in the gap. */
+.msg-avatar-self {
+    outline: 1.5px solid var(--color-link);
+    outline-offset: 2px;
+}
+
+/* A continuation row's time, in the gutter, shown under a hover pointer. */
+.msg-gutter-time {
+    font-size: 11px;
+    line-height: 22px;
+    color: var(--color-text-muted);
+    font-variant-numeric: tabular-nums;
+    opacity: 0;
+    white-space: nowrap;
+}
+
+/* Others' names underline on hover; the accent colour belongs to your own. */
+.msg-author-name:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+/* A message's footer: its reaction chips and React on the left, then Reply,
+ * and Edit and Delete on your own, as one trailing cluster. Its line is kept
+ * for every message, with or without reactions and whether or not the
+ * controls show, so showing them never moves anything. In flow, under the
+ * message: nothing overlaps it, and it never covers Latest (z-30) or another
+ * row.
+ *
+ * The chips wrap, React after them; the cluster wraps as a unit onto its own
+ * line when it does not fit beside them, kept 16px clear on a shared line.
+ * Its right edge is the body's 76ch measure (`ch` at the body's 15px), so on
+ * a wide row the actions stay by the text they act on.
+ *
+ * On a desktop-width window with a mouse, a message with no reactions keeps
+ * no footer line: its controls sit at the end of its last line instead
+ * ("Controls at the end of the last line" below). */
+.msg-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 16px;
+    row-gap: 2px;
+    min-height: 28px;
+    margin-top: 2px;
+    max-width: 76ch;
+    font-size: 15px;
+}
+
+.msg-reaction-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+/* A button would shrink in the flex row and take preflight's line-height. */
+.reaction-chip {
+    flex: none;
+    line-height: normal;
+}
+
+.reaction-chip:focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 2px;
+}
+
+.msg-action-cluster {
+    display: flex;
+    flex: none;
+    gap: 2px;
+    margin-left: auto;
+}
+
+/* Each control's whole box is its target: a square 28px cell. Its rounded
+ * fill and focus ring are drawn by `::before`, because a rounded box does not
+ * take hits in its corners. */
+.msg-action {
+    position: relative;
+    width: 28px;
+    height: 28px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--color-text-muted);
+}
+
+.msg-action::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 0.375rem;
+}
+
+.msg-action > svg {
+    position: relative;
+}
+
+.msg-action:hover,
+.msg-action:focus-visible,
+.msg-action[aria-expanded="true"] {
+    color: var(--color-text);
+}
+
+.msg-action:hover::before,
+.msg-action:focus-visible::before,
+.msg-action[aria-expanded="true"]::before {
+    background-color: var(--color-surface);
+}
+
+/* Transparent, so forced-colours mode still draws a ring. */
+.msg-action:focus-visible {
+    outline: 2px solid transparent;
+}
+
+.msg-action:focus-visible::before {
+    box-shadow: inset 0 0 0 2px var(--color-link);
+}
+
+/* A React that cannot open (a browser without native popovers): the same
+ * cell, still focusable and with its ring, explained by its tooltip card on
+ * hover and keyboard focus, but drawn unavailable, with no hover fill. */
+.msg-action[aria-disabled="true"] {
+    cursor: not-allowed;
+    color: var(--color-text-muted);
+}
+
+.msg-action[aria-disabled="true"]:hover::before {
+    background-color: transparent;
+}
+
+.msg-action > .tooltip-host {
+    display: inline-flex;
+}
+
+.msg-action[aria-disabled="true"] svg {
+    opacity: 0.5;
+}
+
+/* A fine pointer shows the controls only while their row is hovered: at rest
+ * they are invisible AND take no hits, though they keep their place and stay
+ * in the tab order. A touch or hybrid pointer (`any-pointer: coarse`) shows
+ * them at rest, as it does every hover-only control. The chips always show.
+ *
+ * A control with focus shows however it got it, off hover too, until focus
+ * leaves it: a mouse pick returns focus to React from script, which is not
+ * `:focus-visible`, and a focused control must not be invisible. Only that
+ * control shows, not the row's others, and its ring stays on
+ * `:focus-visible`. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+    .msg-action {
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.1s;
+    }
+
+    .msg-row:hover .msg-action,
+    .msg-action:focus {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+
+/* Keyboard focus inside the row shows them too, and so does an open control
+ * (the picker, a reactor list). `:focus-visible`, not `:focus-within`: a
+ * mouse click on a chip or a reply strip focuses it, and `:focus-within`
+ * would keep them shown after the pointer had left. A separate rule, so a
+ * browser that does not know `:has()` drops only this one and keeps the
+ * hover reveal. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+    .msg-row:has(:focus-visible) .msg-action,
+    .msg-row:has([aria-expanded="true"]) .msg-action {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+
+/* Controls at the end of the last line. On a desktop-width window with a
+ * mouse, the controls show only on hover, so a footer line kept for them left
+ * every message double-spaced at rest. A message with no reactions therefore
+ * keeps no footer line: its footer sits at the bottom right of the row, on the
+ * message's last line, which chat messages rarely fill. An invisible spacer as
+ * wide as the controls ends the text, so a last line that would run under
+ * them wraps instead (one more line, and only then). No text runs under the
+ * controls, and showing them still moves nothing.
+ *
+ * The spacer ends the text's last line: in a last paragraph or heading, the
+ * last item of a last list, or the last paragraph of a last quote. An edited
+ * message ends with "(edited)" on a short line of its own, which the controls
+ * share. A code block scrolls rather than wrapping, so the controls get a line
+ * below it, clear of its scrollbar; any other ending (a rule, a table, an
+ * empty body, a nested list) gets an empty 22px line. The footer takes no hits itself, so at
+ * rest nothing under it is blocked; its controls take them once shown.
+ *
+ * A first reaction adds the footer line, so a reaction on a row above the
+ * view moves a reader who is not at the end, as it did before #862
+ * (history-scrolling.md).
+ *
+ * A row with reactions keeps its footer line, since the chips are content.
+ * Touch pointers and narrow windows keep the footer as above.
+ *
+ * `--msg-actions-w` is the controls' width: React and Reply, plus Edit and
+ * Delete on your own, 28px cells 2px apart. `[data-has-reactions]` comes from
+ * `MessageGroupComponent`. */
+@media (min-width: 48rem) and (hover: hover) and (not (any-pointer: coarse)) {
+    .msg-row {
+        --msg-actions-w: calc(2 * 28px + 2px);
+        --msg-actions-clear: calc(var(--msg-actions-w) + 8px);
+    }
+
+    .msg-row[data-message-self="true"] {
+        --msg-actions-w: calc(4 * 28px + 3 * 2px);
+    }
+
+    /* On the last 22px line, centred within 1px and inside the row's 2px
+     * bottom padding. */
+    .msg-row[data-has-reactions="false"] .msg-footer {
+        position: absolute;
+        bottom: -2px;
+        right: max(0px, calc(100% - 76ch));
+        min-height: 0;
+        margin-top: 0;
+        column-gap: 2px;
+        pointer-events: none;
+    }
+
+    /* A body that renders nothing still has a line for the controls. */
+    .msg-row[data-has-reactions="false"] .msg-body {
+        min-height: 22px;
+    }
+
+    /* The text's last line: a last paragraph or heading, the last item of a
+     * last list (or that item's last paragraph, in a loose list), or a last
+     * quote's last paragraph or heading. */
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after {
+        content: "";
+        display: inline-block;
+        width: var(--msg-actions-clear);
+        height: 1px;
+    }
+
+    /* A tight list's last item holds its text itself. Its own rule, as are
+     * the `:has()` rules below: a browser without `:has()` drops only these. */
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, pre, blockquote, table, hr)))::after {
+        content: "";
+        display: inline-block;
+        width: var(--msg-actions-clear);
+        height: 1px;
+    }
+
+    /* A code block, at the end or ending a last quote: room below it for the
+     * controls (their 28px less the 2px they reach into the row's padding),
+     * clear of its scrollbar. */
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > pre:last-child,
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > blockquote:last-child > pre:last-child {
+        margin-bottom: 26px;
+    }
+
+    /* Any other ending (a rule, a table, an empty body; a last item or quote
+     * ending in a nested list, quote or table) gets an empty line. */
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child:not(:has(> :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre):last-child))::after,
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > :is(ul, ol):last-child > li:last-child:has(> :is(ul, ol, pre, blockquote, table, hr):last-child)::after,
+    .msg-row[data-has-reactions="false"] .msg-body > .prose:last-child > blockquote:last-child:not(:has(> :is(p, h1, h2, h3, h4, h5, h6, pre):last-child))::after {
+        content: "";
+        display: block;
+        height: 22px;
+    }
+}
+
+/* Fine pointers only: a touchscreen laptop would otherwise keep a sticky
+ * band. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+    .msg-row:hover {
+        background-color: var(--color-row-hover);
+    }
+
+    .msg-row[data-message-self="true"]:hover {
+        background-color: var(--color-row-self-hover);
+    }
+
+    .msg-row:hover .msg-gutter-time {
+        opacity: 1;
+    }
+}
+
+/* The band also stays while a control the row opened is expanded (a reaction
+ * chip's reactor list). Its own rule, NOT a selector list with `:hover`
+ * above: a browser without `:has()` drops the whole rule it appears in, and
+ * must keep the plain hover band. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+    .msg-row:has([aria-expanded="true"]) {
+        background-color: var(--color-row-hover);
+    }
+
+    .msg-row[data-message-self="true"]:has([aria-expanded="true"]) {
+        background-color: var(--color-row-self-hover);
+    }
+}
+
+/* The reaction picker (`conversation/reaction_picker.rs`): one native
+ * `popover="auto"` for the whole history, in the top layer, so no z-index
+ * applies to it.
+ *
+ * Hidden unless it is an open popover. The base rule hides it, and only the
+ * separate `:popover-open` rule after it shows it: a browser without native
+ * popovers cannot parse that selector, drops that rule alone, and keeps the
+ * picker hidden rather than laying the emoji out in the page. Keep the two
+ * apart; a selector list would drop both.
+ *
+ * Without anchor positioning it keeps the UA's `inset: 0` and this
+ * `margin: auto`, centred in the viewport. */
+.reaction-picker {
+    display: none;
+    margin: auto;
+    padding: 6px;
+    border: 1px solid var(--color-border);
+    border-radius: 0.75rem;
+    background: var(--color-panel);
+    color: var(--color-text);
+    box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
+    overflow: visible;
+}
+
+.reaction-picker:popover-open {
+    display: block;
+}
+
+/* At the React it was opened from (`anchor-name` set on it when it opens):
+ * just below it, its right edge on React's, or flipped to fit the viewport,
+ * above it and/or extending right from React's left edge. Its own size, no
+ * entry animation. */
+@supports (position-area: block-end) {
+    .reaction-picker {
+        position-anchor: --reaction-picker;
+        inset: auto;
+        margin: 4px 0 0;
+        position-area: block-end span-inline-start;
+        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+}
+
+.reaction-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+}
+
+.reaction-picker-emoji {
+    padding: 0.25rem;
+    border-radius: 0.25rem;
+    font-size: 1.25rem;
+    line-height: 1;
+    transition: background-color 0.15s;
+}
+
+.reaction-picker-emoji:hover {
+    background-color: var(--color-surface);
+}
+
+.reaction-picker-emoji--current {
+    background-color: color-mix(in srgb, var(--color-accent) 20%, transparent);
+    box-shadow: 0 0 0 2px var(--color-accent);
+}
+
+/* The row's keyboard way into its message sheet: below 48rem only, visually
+ * hidden until it has keyboard focus, then a small pill at the row's top
+ * right. At 48rem and wider it is not there at all. */
+.mobile-actions-entry {
+    display: none;
+}
+
+/* Below Tailwind's `md` (48rem; the same query as `mobile_surface.rs`, the
+ * exact complement of `(min-width: 48rem)`, so no fractional width falls
+ * between): a message's trailing Reply, Edit and Delete are gone, hits and
+ * tab stops included, and a tap on the row opens them in the message sheet.
+ * Its one reaction + stays, visible and tappable at rest on any pointer (a
+ * narrow mouse window too), after its chips. The footer keeps its line for
+ * the + alone. DM rows have no footer and are untouched. The keyboard entry
+ * above is shown. */
+@media not all and (min-width: 48rem) {
+    .msg-action-cluster {
+        display: none;
+    }
+
+    /* A tap on a row opens its sheet, so a double tap is not a zoom there.
+     * While double-tap zoom is on, iOS Safari holds a tap's click back until
+     * it knows no second tap is coming, and the sheet opened that much late.
+     * Panning and pinch zoom are unchanged. */
+    .msg-row {
+        touch-action: manipulation;
+    }
+
+    .msg-reaction-row > .msg-action {
+        opacity: 1;
+        pointer-events: auto;
+    }
+
+    .mobile-actions-entry {
+        display: block;
+        position: absolute;
+        top: 0;
+        right: 0;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
+    }
+
+    .mobile-actions-entry:focus-visible {
+        width: auto;
+        height: auto;
+        min-height: 32px;
+        padding: 4px 12px;
+        clip-path: none;
+        border-radius: 9999px;
+        border: 1px solid var(--color-border);
+        background: var(--color-panel);
+        color: var(--color-text);
+        font-size: 13px;
+        font-weight: 600;
+        outline: 2px solid var(--color-link);
+        outline-offset: 1px;
+        z-index: 1;
+    }
+}
+
+/* The mobile message sheet (`mobile_message_sheet.rs`): a native modal
+ * <dialog>, in the top layer over the header, history, composer and Latest.
+ * The dialog itself spans the viewport, transparent, so a tap outside the
+ * panel lands on the backdrop inside it, which slides the panel away;
+ * `::backdrop` dims. Its panel sits at the bottom with modest side spacing,
+ * rounded top corners and safe-area padding, capped to the viewport's height.
+ * Its height is fixed (it lists nobody who reacted): 242px for the reader's
+ * own message, before any safe-area inset, which fits a viewport from 258px
+ * tall. Under that only a wheel scrolls it; scrolling it never scrolls the
+ * page.
+ *
+ * It slides up when it opens and can be dragged down from anywhere
+ * (`mobile_sheet_drag.rs`): the backdrop and panel take no one-finger pan
+ * (`touch-action: pinch-zoom`), so the pointer events reach the drag and
+ * nothing scrolls, and a pinch still zooms. The drag sets the
+ * panel's inline `transform` and `--sheet-shade` (the dim, 0 to 1); released
+ * short it settles back through the transition below, dismissed it slides
+ * away (`is-leaving`). `is-dragging` follows the finger with no transition.
+ * The opening slide uses `translate`, which composes with the drag's
+ * `transform`, so a drag during it does not jump. */
+.mobile-sheet {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-text);
+    /* `clip`, not `hidden`: a `hidden` box can still be scrolled, and the
+     * browser scrolls it to reveal the control `showModal()` focuses while
+     * the opening slide holds the panel below the dialog. */
+    overflow: clip;
+}
+
+.mobile-sheet:not([open]) {
+    display: none;
+}
+
+.mobile-sheet::backdrop {
+    background: rgb(0 0 0 / calc(0.5 * var(--sheet-shade, 1)));
+}
+
+.mobile-sheet-backdrop {
+    position: absolute;
+    inset: 0;
+}
+
+.mobile-sheet-panel {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 0;
+    max-width: 32rem;
+    margin-inline: auto;
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 6px 12px max(12px, env(safe-area-inset-bottom));
+    border: 1px solid var(--color-border);
+    border-bottom: 0;
+    border-radius: 16px 16px 0 0;
+    background: var(--color-panel);
+    box-shadow: 0 -8px 24px rgb(0 0 0 / 0.18);
+}
+
+.mobile-sheet-backdrop,
+.mobile-sheet-panel {
+    touch-action: pinch-zoom;
+}
+
+@keyframes mobile-sheet-in {
+    from {
+        translate: 0 100%;
+    }
+}
+
+.mobile-sheet[open] .mobile-sheet-panel {
+    animation: mobile-sheet-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.mobile-sheet.is-dragging .mobile-sheet-panel {
+    transition: none;
+}
+
+.mobile-sheet.is-leaving .mobile-sheet-panel {
+    transition: transform 180ms ease-in;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mobile-sheet[open] .mobile-sheet-panel {
+        animation: none;
+        transition: none;
+    }
+}
+
+.mobile-sheet-handle {
+    width: 36px;
+    height: 4px;
+    margin: 2px auto 6px;
+    border-radius: 9999px;
+    background: var(--color-border-hover);
+}
+
+.mobile-sheet-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--color-border);
+}
+
+.mobile-sheet-action {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 48px;
+    padding: 0 12px;
+    border-radius: 10px;
+    font-size: 16px;
+    text-align: left;
+    color: var(--color-text);
+}
+
+.mobile-sheet-action > svg {
+    color: var(--color-text-muted);
+}
+
+.mobile-sheet-action:focus-visible {
+    background: var(--color-surface);
+}
+
+/* Hover backgrounds only where something really hovers: a tap leaves an
+ * emulated pointer, and on some touch browsers a sticky :hover, under the
+ * finger, which is where the sheet's first emoji or action appears. */
+@media (hover: hover) {
+    .mobile-sheet-action:hover,
+    .mobile-reaction-choice:hover {
+        background: var(--color-surface);
+    }
+}
+
+.mobile-sheet-action--danger,
+.mobile-sheet-action--danger > svg {
+    color: var(--color-danger-text);
+}
+
+.mobile-sheet :focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 1px;
+}
+
+/* Opened by a tap or a click: the emoji focused on opening shows no ring,
+ * which would read as the reader's current reaction, until a key is pressed
+ * in the sheet (`mobile_surface.rs`, `mark_opened_by`). */
+.mobile-sheet[data-opened-by="pointer"] :focus-visible {
+    outline: none;
+}
+
+/* The sheet's 16 choices: one row that scrolls sideways, freely and with
+ * momentum, with no scroll bar (a choice cut off at the edge shows there are
+ * more). It takes only sideways pans: a vertical move on it is the
+ * sheet's drag (`mobile_sheet_drag.rs`). The padding keeps the focus ring
+ * inside the row's clip. */
+.mobile-reaction-palette {
+    display: flex;
+    gap: 4px;
+    padding: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    touch-action: pan-x pinch-zoom;
+}
+
+.mobile-reaction-palette::-webkit-scrollbar {
+    display: none;
+}
+
+.mobile-reaction-choice {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    font-size: 22px;
+    line-height: 1;
+}
+
+.mobile-reaction-choice--current {
+    background-color: color-mix(in srgb, var(--color-accent) 20%, transparent);
+    box-shadow: inset 0 0 0 2px var(--color-accent);
+}
+
+/* Join notices: one quiet line, the icon in the avatar gutter. */
+.msg-event {
+    display: grid;
+    grid-template-columns: var(--msg-gutter, 60px) minmax(0, 1fr);
+    align-items: center;
+    margin-top: 12px;
+    padding: 3px 24px 3px 0;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--color-text-muted);
+}
+
+.msg-event .msg-gutter {
+    align-items: center;
+}
+
+/* "N people joined": a disclosure listing who. The marker is hidden; the
+ * dotted underline says the count can be opened. Opened, the icon stays by
+ * the first line. */
+.join-names > summary {
+    list-style: none;
+    cursor: pointer;
+}
+
+.join-names > summary::-webkit-details-marker {
+    display: none;
+}
+
+.join-names > summary:focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 1px;
+}
+
+.join-names-count {
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+}
+
+.join-names-list {
+    max-height: 10rem;
+    overflow-y: auto;
+}
+
+.join-name {
+    font-weight: 700;
+    color: var(--color-text-secondary);
+}
+
+.msg-event:has(.join-names[open]) {
+    align-items: start;
+}
+
+/* Date separators: a hairline with a label, centred over the text column
+ * (the avatar gutter plus the body's 76ch measure), not over the whole panel,
+ * so on a wide window the label stays near the text. 76ch of 15px body text
+ * is 95ch at this 12px size. */
+.msg-day {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin: 26px 24px 4px;
+    max-width: calc(var(--msg-gutter, 60px) - 24px + 95ch);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-text-muted);
+}
+
+.msg-day::before,
+.msg-day::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background-color: var(--color-border);
+}
+
+@media (max-width: 767px) {
+    .msg-row,
+    .msg-event {
+        --msg-gutter: 52px;
+        padding-right: 14px;
+    }
+
+    .msg-avatar {
+        --avatar-size: 32px;
+    }
+
+    .msg-day {
+        margin-inline: 14px;
+    }
+}
+
+/* A DM thread's rows: the room's row, with no footer (a DM has no
+ * per-message actions). */
+.msg-row.dm-row {
+    padding-right: 20px;
+}
+
+/* A DM's avatar opens nothing (the thread is already with that person), so
+ * it does not look clickable. */
+.msg-row.dm-row .msg-avatar {
+    cursor: default;
+}
+
+@media (max-width: 767px) {
+    .msg-row.dm-row {
+        padding-right: 14px;
+    }
+}
+
+/* The same disc in the member panel (28px) and the DM rail (22px). Not
+ * clickable on its own: the row around it is the control. */
+.msg-avatar.member-avatar {
+    --avatar-size: 28px;
+    margin-top: 0;
+    cursor: inherit;
+}
+
+.msg-avatar.dm-avatar {
+    --avatar-size: 22px;
+    margin-top: 0;
+    font-size: 9.5px;
+    cursor: inherit;
+}
+
+/* Touch: no hover time. */
+@media (hover: none), (any-pointer: coarse) {
+    .msg-gutter-time {
+        display: none;
     }
 }
 
 /* @mention chips. Rendered as raw <span class="river-mention"> inside message
  * bodies (see conversation::message_to_html_with_mentions). Clickable via the
- * document-level mention click interceptor.
+ * document-level mention click interceptor: link-coloured text on a
+ * soft-accent fill, matching how `.prose a` links render.
+ * `river-mention-self` (a mention of the local user) is a stronger fill so
+ * you spot at a glance that you were tagged.
  *
- * The base rule below targets RECEIVED messages (a `bg-surface` bubble in both
- * light and dark mode): an accent-coloured pill on a soft-accent fill, matching
- * how `.prose a` links render. `river-mention-self` (a mention of the local
- * user) is a stronger fill so you spot at a glance that you were tagged.
- *
- * SENT messages render in a `bg-accent` (solid brand-blue) bubble — there the
- * base rule's accent text/fill would be blue-on-blue and effectively invisible
- * (freenet/river: dark-mode @mention vs sent-bubble background). The
- * `.bg-accent .river-mention*` overrides below invert the chip to a
- * translucent-white pill with white text, exactly as `.bg-accent .prose a`
- * does for links inside sent bubbles. */
+ * A chip stays whole while it fits the line (inline-block is atomic), and
+ * wraps inside itself only when it is wider than the column, as a long
+ * nickname is at 320px. */
 .river-mention {
-    display: inline;
+    display: inline-block;
+    max-width: 100%;
     padding: 0 0.2rem;
     border-radius: 0.3rem;
     font-weight: 500;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     cursor: pointer;
-    color: var(--color-accent, #0265e7);
-    background-color: var(--color-accent-soft, rgba(2, 101, 231, 0.12));
+    color: var(--color-link);
+    background-color: var(--color-accent-soft);
 }
 
 .river-mention:hover {
     text-decoration: underline;
 }
 
+/* A mention of you: the same fill plus a ring, not a stronger fill. A
+ * stronger fill would take the chip's text under 4.5:1 on your own rows'
+ * tint. */
 .river-mention-self {
-    background-color: rgba(2, 101, 231, 0.28);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-link) 55%, transparent);
 }
 
 .river-mention:focus-visible {
-    outline: 2px solid var(--color-accent, #0265e7);
+    outline: 2px solid var(--color-link);
     outline-offset: 1px;
 }
 
-/* Mention chips inside the local user's own (blue) sent-message bubbles. */
-.bg-accent .river-mention {
-    color: #fff;
-    background-color: rgba(255, 255, 255, 0.22);
-}
-
-.bg-accent .river-mention-self {
-    background-color: rgba(255, 255, 255, 0.34);
-}
-
-.bg-accent .river-mention:focus-visible {
-    outline-color: #fff;
-}
-
-/* Reply highlight animation (when clicking "scroll to original") */
-.reply-highlight {
-    animation: replyHighlight 2s ease-out;
-}
-
-@keyframes replyHighlight {
-    0% { background-color: rgba(59, 130, 246, 0.2); }
-    100% { background-color: transparent; }
-}
-
-/* Reply strip text truncation. The strip lives inside the message bubble
- * and always shows a single ellipsized line; on devices with a real pointer
- * (mouse) it expands to full text on hover. Touch devices skip the hover
- * expansion because (a) they have no reliable hover state and (b) tapping
- * the strip already scrolls to the quoted original message. */
-.reply-strip {
+/* The reply strip: a native button (`conversation.rs`) that jumps to the
+ * quoted message and highlights its row (`conversation/reply_highlight.rs`,
+ * a Web Animations API animation, so no rule here). Always one line, the
+ * preview cut with an ellipsis, hovered or focused alike: the strip is a way
+ * to the original, not a preview of it. The truncation sits on the inner
+ * span, so it does not depend on how an engine lays out a button's own
+ * contents. */
+.reply-strip-text {
+    display: block;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
-@media (hover: hover) and (pointer: fine) {
-    .reply-strip:hover {
-        white-space: normal;
-        text-overflow: clip;
-    }
-}
-
-/* Keyboard users get the same full-preview expansion via focus-visible,
- * on all devices (not just those with a pointer). The strip is reachable
- * with Tab because it has role="button" and tabindex="0". */
 .reply-strip:focus-visible {
-    white-space: normal;
-    text-overflow: clip;
     outline: 2px solid currentColor;
     outline-offset: 1px;
 }
 
-/* Touch-only message action affordance (freenet/river#402).
- *
- * The per-message hover action bar (reply / edit / delete) is built with
- * Tailwind `group-hover:` utilities, which Tailwind v4 automatically wraps in
- * `@media (hover: hover)`. On a touch device (phone, tablet) there is no hover
- * pointer, so that bar can NEVER become visible and touch users have no way to
- * reach reply / edit / delete / react.
- *
- * `.touch-actions` is the exact complement: hidden by default (so mouse users
- * keep the clean hover-reveal desktop UI) and shown only where `hover: none`
- * matches — i.e. precisely the devices where the hover bar cannot appear. It
- * decorates the always-visible kebab (⋮) button that opens the touch action
- * menu. */
-.touch-actions {
-    display: none;
-}
-
-@media (hover: none) {
-    .touch-actions {
-        display: flex;
-    }
-
-    /* The hover action bar (reply/edit/delete) is opacity-0 until hovered, but
-     * an opacity-0 element still captures taps. On a touch device (no hover) it
-     * can never become visible, so make it non-interactive there; otherwise a
-     * tap on the gutter where it sits would fire an invisible reply/edit/delete.
-     * Left interactive on desktop (@media hover:hover) so slow mouse travel
-     * across the gap to the bar still works. (#402) */
-    .hover-actions {
-        pointer-events: none;
-    }
-}
-
 /* DM-rail Archive ✕ — touch reveal (freenet/river#462).
  *
- * Same failure mode as #402 above: the archive button in the Direct Messages
+ * Same failure mode as #402 (a hover-only control unreachable on touch): the archive button in the Direct Messages
  * rail (`dm_rail_section.rs`) is `opacity-0` and reveals via Tailwind
  * `group-hover:opacity-100`, which Tailwind v4 wraps in `@media (hover: hover)`.
  * On a touch device that reveal can never fire, so before this rule the button
@@ -220,4 +968,360 @@
     .dm-rail-row-btn {
         padding-right: 3.5rem;
     }
+}
+
+/* The app-wide info toast (`components/toast.rs`). The host is a full-width
+ * strip at the top that lets clicks through; only the card takes them. The
+ * host has no transform: `place_clear_of_banner` reads its box as the toast's
+ * laid-out box, and moves it below the update banner (by an inline `top`)
+ * when a wrapped toast would reach the banner.
+ *
+ * z-index 60: above the ordinary modals and the update banner (z-50), all of
+ * which are siblings outside the fixed `.app-root`. The toast covers the
+ * header for up to 5s; Dismiss is the way through. */
+.app-toast-host {
+    position: fixed;
+    top: max(1rem, env(safe-area-inset-top));
+    left: 0;
+    right: 0;
+    z-index: 60;
+    display: flex;
+    justify-content: center;
+    padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
+    pointer-events: none;
+}
+
+.app-toast {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-width: min(36rem, 100%);
+    padding: 0.5rem 0.5rem 0.5rem 1rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.5rem;
+    background: var(--color-panel);
+    color: var(--color-text);
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+    animation: app-toast-enter 150ms ease-out;
+}
+
+.app-toast-message {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.app-toast-action,
+.app-toast-dismiss {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2rem;
+    border-radius: 0.375rem;
+}
+
+.app-toast-action {
+    padding-inline: 0.5rem;
+    color: var(--color-link);
+    font-weight: 600;
+}
+
+.app-toast-action:hover {
+    color: var(--color-link-hover);
+    text-decoration: underline;
+}
+
+.app-toast-dismiss {
+    min-width: 2rem;
+    color: var(--color-text-muted);
+}
+
+.app-toast-dismiss:hover {
+    color: var(--color-text);
+    background: var(--color-surface);
+}
+
+.app-toast-action:focus-visible,
+.app-toast-dismiss:focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 1px;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+    .app-toast-action,
+    .app-toast-dismiss {
+        min-height: 2.75rem;
+    }
+
+    .app-toast-dismiss {
+        min-width: 2.75rem;
+    }
+}
+
+@keyframes app-toast-enter {
+    from {
+        opacity: 0;
+        transform: translateY(-0.5rem);
+    }
+}
+
+@keyframes app-toast-fade-in {
+    from {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .app-toast {
+        animation-name: app-toast-fade-in;
+    }
+}
+
+/* Instant tooltips (`components/tooltip.rs`): the connection pill, the room
+ * sync banner and the rail's sync-error marker. No transition and no native
+ * `title` delay: the card shows the moment its host is hovered or focused.
+ *
+ * The card is a child of its host. A copy card's padding touches the host,
+ * so the pointer can travel onto it (and a click on it is a click on the
+ * host) without leaving the host's :hover. Other cards pass the pointer
+ * through to what they cover.
+ *
+ * With anchor positioning (the @supports block) the card is fixed to its host
+ * (`anchor-name` / `position-anchor` are inline, one name per host) and flips
+ * to stay in the viewport, escaping the rails' overflow. The base rules are
+ * the fallback: absolutely positioned above the host. In a rail, which clips
+ * (`overflow-y: auto`), a `--framed` host's card instead spans its
+ * `.tooltip-frame` (the pill's strip, the room's row) so it fits the rail's
+ * width. Either way the card is the host's `aria-describedby`, so the
+ * explanation does not depend on it being painted.
+ *
+ * z-index 65: above the update banner (50) and the toast (60). A native
+ * popover's top layer still paints above it. */
+.tooltip-host,
+.tooltip-frame {
+    position: relative;
+}
+
+.tooltip-host--framed {
+    position: static;
+}
+
+.tooltip-host--copy {
+    cursor: pointer;
+    border-radius: 0.375rem;
+}
+
+.tooltip-host:focus-visible {
+    outline: 2px solid var(--color-link);
+    outline-offset: 2px;
+}
+
+.tooltip-card {
+    position: absolute;
+    bottom: 100%;
+    left: 0;
+    z-index: 65;
+    display: none;
+    width: max-content;
+    max-width: min(18rem, calc(100vw - 2rem));
+    padding-block: 6px;
+    text-align: left;
+    white-space: normal;
+}
+
+.tooltip-host--framed > .tooltip-card {
+    left: 0.5rem;
+    right: 0.5rem;
+    width: auto;
+    max-width: none;
+}
+
+.tooltip-host--below > .tooltip-card {
+    top: 100%;
+    bottom: auto;
+}
+
+/* A non-copying host sits inside another button (a room row) and explains
+ * it: shown while that button is hovered anywhere, not only over the icon,
+ * or has keyboard focus.
+ *
+ * Shown and hidden with `display`, not `visibility`. Gecko does not restyle
+ * an anchored card it has moved to a `position-try-fallbacks` position when
+ * only a paint property changes: the card kept whatever visibility it had
+ * when it was placed, so it stuck shown after the pointer left or stayed
+ * hidden on keyboard focus. A `display` change lays it out again. */
+.tooltip-host:hover > .tooltip-card,
+button:hover .tooltip-host:not(.tooltip-host--copy) > .tooltip-card,
+.tooltip-host:focus-visible > .tooltip-card,
+:focus-visible .tooltip-host > .tooltip-card {
+    display: block;
+}
+
+/* Stack the hit target on the face so adding/removing a tooltip never
+ * remounts the dots halfway through a transition. The enclosing rail strip
+ * stays the positioning frame for the non-anchor tooltip fallback. */
+.connection-pill {
+    display: inline-grid;
+    vertical-align: middle;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+.connection-pill-face, .connection-pill-details { grid-area: 1 / 1; }
+.connection-pill-face { display: flex; align-items: center; }
+
+/* The slot animates its own width, so the box that pushes the label aside is
+   exactly the box that shows the dots. The open width is the leading gap plus
+   the five small dots: 5 × 3px + 4 × 2px, see `.small-dots`. */
+.connection-activity {
+    display: inline-flex;
+    width: 0;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: width 300ms ease 700ms, opacity 300ms ease 700ms;
+}
+
+/* On the single panel (the complement of Tailwind's `md`, 48rem, so a larger
+   default font still matches) the pill drops its dots while the same panel
+   shows the full-size wave. Never on the wide layout, where the rail's pill is
+   that column's only connection indicator. */
+@media not all and (min-width: 48rem) {
+    :is([data-testid="rooms-rail"], [data-testid^="conversation-rooms-"]):has(.wave-dots) .connection-activity { display: none; }
+}
+
+/* Anchored to the label side, so the dots next to the label are what show
+   while the slot opens or closes. */
+.connection-activity-clip { width: 100%; min-width: 0; overflow: hidden; display: flex; justify-content: flex-end; }
+.connection-activity .small-dots { margin-inline-start: 0.5rem; color: inherit; }
+.connection-pill[aria-busy="true"] .connection-activity {
+    width: calc(0.5rem + 23px);
+    opacity: 1;
+    transition-delay: 0s;
+    transition-duration: 300ms, 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .connection-activity {
+        transition: width 0s linear 1s, opacity 300ms ease 700ms;
+    }
+    .connection-pill[aria-busy="true"] .connection-activity {
+        transition-duration: 0s;
+    }
+}
+
+/* Explain-only cards must not intercept the controls beneath them. */
+.tooltip-host:not(.tooltip-host--copy) > .tooltip-card {
+    pointer-events: none;
+}
+
+.tooltip-box {
+    display: block;
+    padding: 0.375rem 0.625rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.375rem;
+    background: var(--color-panel);
+    color: var(--color-text);
+    font-size: 0.75rem;
+    font-weight: 400;
+    line-height: 1rem;
+    box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+}
+
+.tooltip-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+
+.tooltip-hint {
+    display: block;
+    margin-top: 0.25rem;
+    color: var(--color-text-muted);
+}
+
+@supports (anchor-name: --a) and (position-area: top) {
+    .tooltip-host > .tooltip-card {
+        position: fixed;
+        inset: auto;
+        width: max-content;
+        max-width: min(18rem, calc(100vw - 2rem));
+        position-area: top span-right;
+        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+
+    .tooltip-host--end > .tooltip-card {
+        position-area: top span-left;
+    }
+}
+
+.wave-dots,
+.small-dots {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--color-accent);
+    pointer-events: none;
+}
+
+.wave-dots {
+    gap: 4px;
+    height: 14px;
+}
+
+.small-dots {
+    gap: 2px;
+    height: 8px;
+}
+
+.wave-dots > span,
+.small-dots > span {
+    border-radius: 50%;
+    background-color: currentColor;
+}
+
+.wave-dots > span {
+    width: 5px;
+    height: 5px;
+    animation: wave-dot 1.5s var(--ease, ease-in-out) infinite;
+    /* Start mid-cycle so the whole wave moves on its first frame. */
+    animation-delay: calc(var(--i) * 150ms - 1.5s + var(--jitter, 0s));
+}
+
+.wave-dots > :nth-child(3n + 1) { --amplitude: 3px; }
+.wave-dots > :nth-child(3n + 2) { --ease: cubic-bezier(.45, 0, .55, 1); --jitter: 30ms; }
+.wave-dots > :nth-child(4n + 3) { --amplitude: 2.5px; --ease: cubic-bezier(.3, 0, .7, 1); }
+.wave-dots > :nth-child(5n) { --jitter: -30ms; }
+
+@keyframes wave-dot {
+    0%, 100% { transform: translateY(var(--amplitude, 2px)) scale(.6); opacity: .35; }
+    50% { transform: translateY(calc(-1 * var(--amplitude, 2px))); opacity: 1; }
+}
+
+.small-dots > span {
+    width: 3px;
+    height: 3px;
+    animation: small-dot 1.2s ease-in-out infinite;
+    animation-delay: calc(var(--i) * 120ms - 1.2s);
+}
+
+@keyframes small-dot {
+    0%, 100% { transform: translateY(0); opacity: .35; }
+    50% { transform: translateY(-1.5px); opacity: 1; }
+}
+
+@keyframes dot-shimmer {
+    0%, 100% { opacity: .35; }
+    50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .wave-dots > span { animation-name: dot-shimmer; animation-duration: 3s; }
+    .small-dots > span { animation-name: dot-shimmer; animation-duration: 2s; }
 }

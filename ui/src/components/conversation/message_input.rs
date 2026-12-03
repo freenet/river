@@ -1,3 +1,6 @@
+use crate::components::icons::{
+    line_icon, REACT_ICON_PATH, REPLY_TARGET_ICON_PATH, SEND_ICON_PATH,
+};
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -29,12 +32,8 @@ fn measure_draft(text: &str, reply: Option<&ReplyContext>, is_private: bool) -> 
     }
 }
 
-/// Height ceiling for the composer, in px (~7 lines). Kept in step with the
-/// textarea's `max-height`: this clamp is what stops the growth, the CSS is
-/// what leaves the overflow scrollable.
-const MAX_COMPOSER_HEIGHT: i32 = 168;
-
-/// Size the composer to its content, clamped to [`MAX_COMPOSER_HEIGHT`].
+/// Size the composer to its content on engines without `field-sizing: content`
+/// (Firefox ESR 140 / Tor Browser, Safari < 26.2). CSS `max-height` is the cap.
 ///
 /// This runs on every keystroke, so the DOM access pattern is the whole cost.
 /// Collapsing to `height: auto` before every measurement — the obvious
@@ -83,20 +82,24 @@ const MAX_COMPOSER_HEIGHT: i32 = 168;
 /// explicit `leading-6` on the textarea is what keeps one line above the
 /// minimum at every body font size. Do not remove it as "cosmetic".
 ///
-/// Pinned by the Playwright test `Composer auto-resize cost (#468)`, which runs
-/// at BOTH a desktop and a phone viewport and asserts `scrollHeight >
-/// clientHeight` before relying on it — pinning one viewport is what let the
-/// mobile regression through, since `test.use({viewport})` overrides the
-/// project's device viewport and so varies the engine without varying the
-/// layout regime.
+/// Pinned by the Playwright test `Composer auto-resize cost (#468, JS
+/// fallback)`, which runs at BOTH a desktop and a phone viewport and asserts
+/// `scrollHeight > clientHeight` before relying on it — pinning one viewport
+/// is what let the mobile regression through, since `test.use({viewport})`
+/// overrides the project's device viewport and so varies the engine without
+/// varying the layout regime.
 fn auto_resize_message_input() {
     let Some(el) = get_message_textarea() else {
         return;
     };
+    if sizes_itself(&el) {
+        return;
+    }
     let style = el.style();
 
-    // Both reads come off one layout; no write separates them.
+    // The reads come off one layout; no write separates them.
     let scroll_height = el.scroll_height();
+    let cap = max_height_px(&el);
     let content_height = if scroll_height > el.client_height() {
         scroll_height
     } else {
@@ -104,13 +107,51 @@ fn auto_resize_message_input() {
         el.scroll_height()
     };
 
-    let target = format!("{}px", content_height.min(MAX_COMPOSER_HEIGHT));
+    let target = format!("{content_height}px");
     // Skip a no-op write: its style invalidation is the bulk of the
     // per-keystroke cost. After a collapse the inline value is `auto`, so that
     // branch always writes.
     if style.get_property_value("height").unwrap_or_default() != target {
         style.set_property("height", &target).ok();
     }
+
+    // Below the cap, `hidden` removes the border slack's ~2px scroll range.
+    let overflow = if cap.is_some_and(|max| f64::from(content_height) >= max) {
+        "auto"
+    } else {
+        "hidden"
+    };
+    if style.get_property_value("overflow-y").unwrap_or_default() != overflow {
+        style.set_property("overflow-y", overflow).ok();
+    }
+}
+
+/// Computed `field-sizing == "content"`, cached on the first call. Computed style,
+/// not `CSS.supports`, so a stylesheet (the #468 test's) can force the fallback.
+fn sizes_itself(el: &web_sys::HtmlTextAreaElement) -> bool {
+    thread_local! {
+        static NATIVE: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+    }
+    NATIVE.with(|native| {
+        *native.get_or_init(|| computed_style(el, "field-sizing").is_some_and(|v| v == "content"))
+    })
+}
+
+/// The composer's resolved `max-height` in px, or `None` for `none`.
+fn max_height_px(el: &web_sys::HtmlTextAreaElement) -> Option<f64> {
+    computed_style(el, "max-height")?
+        .strip_suffix("px")?
+        .parse()
+        .ok()
+}
+
+/// One computed-style property of `el`, or `None` if it can't be read.
+fn computed_style(el: &web_sys::Element, prop: &str) -> Option<String> {
+    web_sys::window()?
+        .get_computed_style(el)
+        .ok()??
+        .get_property_value(prop)
+        .ok()
 }
 
 fn get_message_textarea() -> Option<web_sys::HtmlTextAreaElement> {
@@ -142,7 +183,7 @@ pub fn MessageInput(
     members: Vec<(MemberId, String)>,
 ) -> Element {
     // Own the message state locally - keystrokes only re-render this component
-    let mut message_text = use_signal(String::new);
+    let mut message_text = use_signal(crate::public_join::take_carried_draft);
     let mut show_emoji_picker = use_signal(|| false);
     let mut mention = use_signal(|| None as Option<MentionAutocomplete>);
 
@@ -168,12 +209,20 @@ pub fn MessageInput(
         message_text.set(format!("{}{}", current, emoji));
     };
 
+    // Once per render, for the counter and Send; `send_message` re-measures on click.
+    let encoded_bytes = measure_draft(
+        &message_text.read(),
+        replying_to.read().as_ref(),
+        is_private,
+    );
+    let over_limit = encoded_bytes > max_message_size;
+
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
         if show_emoji_picker() {
             div {
                 class: "fixed inset-0 z-40",
-                onclick: move |_| show_emoji_picker.set(false),
+                onclick: move |_| crate::util::defer(move || show_emoji_picker.set(false)),
             }
         }
         // Backdrop for the @mention dropdown: a click anywhere outside the
@@ -187,8 +236,11 @@ pub fn MessageInput(
                 onclick: move |_| crate::util::defer(move || mention.set(None)),
             }
         }
-        div { class: "flex-shrink-0 border-t border-border bg-panel relative z-50",
-            div { class: "max-w-4xl mx-auto px-4 py-3",
+        div { class: "flex-shrink-0 bg-panel relative z-50",
+            "data-testid": "message-composer",
+            // Spans the conversation column (`.conversation-column`, centred
+            // on a wide window), on the header's left edge otherwise.
+            div { class: "px-3 md:px-5 pt-1 pb-3 md:pb-[18px] conversation-column",
                 // Reply preview strip
                 {
                     let reply = replying_to.read();
@@ -196,9 +248,10 @@ pub fn MessageInput(
                         let author = ctx.author_name.clone();
                         let preview = ctx.content_preview.clone();
                         rsx! {
-                            div { class: "flex items-center gap-2 mb-2 px-3 py-1.5 bg-surface border-l-2 border-accent rounded text-sm text-text-muted",
+                            div { class: "flex items-center gap-2 mb-1.5 px-1 text-[13px] text-text-quote",
+                                span { "aria-hidden": "true", class: "flex-shrink-0 inline-flex", {line_icon(REPLY_TARGET_ICON_PATH, 14)} }
                                 span { class: "flex-1 truncate",
-                                    span { class: "font-medium", "\u{21a9} @{author}: " }
+                                    span { class: "font-bold text-text-secondary", "Replying to {author} " }
                                     "{preview}"
                                 }
                                 button {
@@ -213,24 +266,30 @@ pub fn MessageInput(
                         rsx! {}
                     }
                 }
+                // One rounded box: emoji, the draft, Send. The box takes the
+                // focus ring, so the textarea inside needs none of its own.
                 form {
-                    class: "flex gap-3 items-end",
+                    "data-testid": "message-composer-box",
+                    class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                     onsubmit: move |evt| {
                         evt.prevent_default();
                         send_message();
                     },
                     // Emoji picker button and popup
-                    div { class: "relative self-center",
+                    div { class: "relative flex-shrink-0 mb-1",
                         button {
                             r#type: "button",
-                            class: "p-2.5 rounded-xl hover:bg-surface transition-colors",
+                            "data-testid": "composer-emoji-button",
+                            class: "inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted hover:text-text hover:bg-surface-hover transition-colors",
                             title: "Insert emoji",
-                            onclick: move |_| show_emoji_picker.set(!show_emoji_picker()),
-                            span {
-                                class: "text-lg",
-                                style: "filter: grayscale(100%); opacity: 0.6;",
-                                "🙂"
-                            }
+                            "aria-label": "Insert emoji",
+                            onclick: move |_| {
+                                crate::util::defer(move || {
+                                    let open = *show_emoji_picker.peek();
+                                    show_emoji_picker.set(!open);
+                                })
+                            },
+                            {line_icon(REACT_ICON_PATH, 20)}
                         }
                         // Emoji picker popup (appears above the button)
                         if show_emoji_picker() {
@@ -260,17 +319,27 @@ pub fn MessageInput(
                         textarea {
                             id: "message-input",
                             "data-testid": "message-input",
-                            // `leading-6` is load-bearing, not cosmetic: see
-                            // `auto_resize_message_input`. It pins the line box to
-                            // 24px so one line of text plus `py-2.5` always exceeds
-                            // `min-h-[44px]`, at every body font size. Without it the
-                            // mobile font clamp (`tailwind.css`: 13px below 768px)
-                            // leaves the natural height under the minimum, min-height
-                            // takes over the box, and the in-place measurement stops
-                            // working — costing an EXTRA forced layout per keystroke
-                            // instead of saving one.
-                            class: "w-full px-4 py-2.5 leading-6 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent transition-colors resize-none min-h-[44px] overflow-y-auto",
-                            style: "max-height: {MAX_COMPOSER_HEIGHT}px;",
+                            // `field-sizing-content` grows the box natively;
+                            // `max-h-[50dvh]` caps it, or a long draft scrolls the
+                            // whole app shell, header and Send with it. Phones cap
+                            // at `30dvh`: `dvh` ignores the on-screen keyboard, so
+                            // half of it would leave almost no history visible
+                            // above the keyboard while a long draft is typed. The
+                            // 50dvh cap needs height as well as width, or a
+                            // landscape phone (844x390) passes a width-only `md:`.
+                            // `leading-6` is load-bearing on the JS fallback, not
+                            // cosmetic: see `auto_resize_message_input`. It pins the
+                            // line box to 24px so one line of text plus `py-2.5`
+                            // always exceeds `min-h-[44px]`, at every body font size.
+                            // The border is transparent (the box around the
+                            // textarea draws the visible one) but must stay: see
+                            // `auto_resize_message_input` for the slack it makes.
+                            // Without it the mobile font clamp (`tailwind.css`: 13px
+                            // below 768px) leaves the natural height under the
+                            // minimum, min-height takes over the box, and the
+                            // in-place measurement stops working — costing an EXTRA
+                            // forced layout per keystroke instead of saving one.
+                            class: "w-full px-2 py-2.5 leading-6 text-[15px] bg-transparent border border-transparent text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] field-sizing-content max-h-[30dvh] [@media(min-width:48rem)_and_(min-height:40rem)]:max-h-[50dvh] overflow-y-auto",
                             placeholder: "Type your message...",
                             value: "{message_text}",
                             rows: "1",
@@ -311,20 +380,14 @@ pub fn MessageInput(
                         // it stays truthful for replies, private rooms, and
                         // multi-byte characters.
                         {
-                            let encoded_bytes = measure_draft(
-                                &message_text.read(),
-                                replying_to.read().as_ref(),
-                                is_private,
-                            );
                             // `/ 5 * 4` (not `* 4 / 5`): max_message_size is
                             // room-config-controlled, so multiply-first can
                             // overflow on a hostile/corrupt config.
                             let threshold = max_message_size / 5 * 4; // 80%
                             if encoded_bytes > threshold {
-                                let over = encoded_bytes > max_message_size;
-                                if over {
+                                if over_limit {
                                     rsx! {
-                                        div { class: "text-xs text-right mt-1 pr-1 text-red-600 dark:text-red-400 font-medium",
+                                        div { class: "text-xs text-right mt-1 pr-1 text-danger font-medium",
                                             "Message too long \u{2014} {encoded_bytes}/{max_message_size} bytes"
                                         }
                                     }
@@ -341,21 +404,16 @@ pub fn MessageInput(
                         }
                     }
                     {
-                        let encoded_bytes = measure_draft(
-                            &message_text.read(),
-                            replying_to.read().as_ref(),
-                            is_private,
-                        );
-                        let over_limit = encoded_bytes > max_message_size;
+                        // An accent-coloured icon, no solid fill.
                         let btn_class = if over_limit {
-                            "px-5 py-2.5 bg-gray-400 dark:bg-gray-600 text-white font-medium rounded-xl opacity-50 cursor-not-allowed"
+                            "flex-shrink-0 mb-1 inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted opacity-50 cursor-not-allowed"
                         } else {
-                            "px-5 py-2.5 bg-accent hover:bg-accent-hover text-white font-medium rounded-xl transition-colors cursor-pointer"
+                            "flex-shrink-0 mb-1 inline-flex items-center justify-center w-9 h-9 rounded-lg text-link hover:bg-surface-hover transition-colors cursor-pointer"
                         };
                         let tooltip = if over_limit {
                             format!("Message exceeds the {} byte limit", max_message_size)
                         } else {
-                            String::new()
+                            "Send".to_string()
                         };
                         rsx! {
                             button {
@@ -369,7 +427,8 @@ pub fn MessageInput(
                                 // the keyboard to dismiss first, which triggers a viewport resize
                                 // that cancels the click→submit event chain.
                                 onclick: move |_| send_message(),
-                                "Send"
+                                "aria-label": "Send",
+                                {line_icon(SEND_ICON_PATH, 20)}
                             }
                         }
                     }

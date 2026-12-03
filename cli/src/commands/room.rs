@@ -37,9 +37,51 @@ pub enum RoomCommands {
         signing_key: Option<String>,
     },
     /// Join a room
+    ///
+    /// Without `--pow` this explains that a room needs an invitation. With
+    /// `--pow`, an open public room admits you provisionally: the command
+    /// solves the room's proof of work, signs it with your key, and posts it
+    /// with your nickname and a first message. It prints the signing key when
+    /// it made one; pass it to `message send --signing-key` afterwards.
     Join {
         /// Room ID
         room_id: String,
+
+        /// Join an open public room by proof of work (see `room admission`)
+        #[arg(long)]
+        pow: bool,
+
+        /// Your nickname in the room (with --pow)
+        #[arg(short = 'N', long)]
+        nickname: Option<String>,
+
+        /// Your first message (with --pow)
+        #[arg(short, long)]
+        message: Option<String>,
+
+        /// Signing key (base64 32-byte Ed25519 key) to join as (with --pow);
+        /// a new key is made when omitted
+        #[arg(long, env = "RIVER_SIGNING_KEY")]
+        signing_key: Option<String>,
+
+        /// Solve this many bits beyond the requirement (with --pow), so a
+        /// small rise in difficulty does not invalidate the proof
+        #[arg(long, default_value_t = 0)]
+        extra_bits: u8,
+
+        /// Proof-of-work threads (with --pow; default: one per core)
+        #[arg(long)]
+        threads: Option<usize>,
+    },
+    /// Show what a room asks of a newcomer (invitation, or proof of work),
+    /// and, with a signing key, where that key stands in the room
+    Admission {
+        /// Room owner key (base58)
+        room_id: String,
+
+        /// Signing key (base64 32-byte Ed25519 key) to report the status of
+        #[arg(long, env = "RIVER_SIGNING_KEY")]
+        signing_key: Option<String>,
     },
     /// Leave a room
     Leave {
@@ -95,6 +137,69 @@ pub enum RoomCommands {
         /// Set maximum room description length
         #[arg(long)]
         max_room_description: Option<usize>,
+
+        /// Open (true) or close (false) admission by proof of work in a
+        /// public room. Closing clears the room's provisional members and bans.
+        #[arg(long)]
+        public_admission: Option<bool>,
+
+        /// Proof-of-work difficulty, in leading zero bits (0 to 32)
+        #[arg(long)]
+        admission_difficulty: Option<u8>,
+
+        /// Pick a new random proof-of-work epoch: invalidates every proof
+        /// solved so far, stockpiles included
+        #[arg(long)]
+        admission_new_epoch: bool,
+
+        /// Most open (provisional) members the room holds at once (1 to 24)
+        #[arg(long)]
+        max_provisional: Option<u32>,
+
+        /// Message-window slots open members may fill (1 to 500; the room
+        /// also caps it at half its message window). Each open member holds
+        /// at most its newest 2 of them, so the room holds at most half this
+        /// many open members whatever --max-provisional says
+        #[arg(long)]
+        max_provisional_messages: Option<u32>,
+
+        /// Most provisional bans the room holds (0 to 24)
+        #[arg(long)]
+        max_provisional_bans: Option<u32>,
+
+        /// List the room for discovery (no effect on admission)
+        #[arg(long)]
+        admission_listed: Option<bool>,
+
+        /// Acknowledge that an open room may be left unattended and can be
+        /// spammed. Required to open public admission without a prompt;
+        /// without it a terminal asks y/N and a script is refused
+        #[arg(long)]
+        unattended_ok: bool,
+    },
+
+    /// Show a room's short handle and short share link; optionally publish the
+    /// resolver entry that makes the handle work.
+    ///
+    /// The handle is the first 16 bytes of BLAKE3("freenet-shortkey/v1" ||
+    /// owner key), written as 21-22 base58 characters. Anyone can publish the
+    /// entry, because the resolver contract rejects a key that does not hash to
+    /// the handle. The full link stays the canonical one to share; the short link
+    /// is optional and needs the entry published (`--publish`).
+    ShortLink {
+        /// Room owner key (base58)
+        room_id: String,
+
+        /// Publish the resolver entry to the node's network if it does not exist
+        #[arg(long)]
+        publish: bool,
+    },
+
+    /// Resolve a short handle to the room's full owner key, checking that the
+    /// key hashes back to the handle
+    ResolveHandle {
+        /// Short handle (21-22 base58 characters)
+        handle: String,
     },
 }
 
@@ -107,8 +212,9 @@ fn join_requires_invitation_json(room_id: &str) -> serde_json::Value {
     serde_json::json!({
         "status": "unsupported",
         "room_id": room_id,
-        "reason": "joining a room requires an invitation",
+        "reason": "joining a room requires an invitation, or proof of work in an open public room",
         "hint": "riverctl invite accept <invitation-code>",
+        "pow_hint": format!("riverctl room admission {room_id}; riverctl room join {room_id} --pow"),
     })
 }
 
@@ -251,18 +357,166 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                 }
             }
         }
-        RoomCommands::Join { room_id } => {
-            // River has no "open join": membership requires an invitation
-            // chain back to the room owner (see the State Authorization Rule),
-            // so there is nothing for this command to execute. Make that
-            // explicit in both output modes instead of printing a misleading
-            // "Joining room" line (and, in JSON mode, instead of emitting
-            // nothing at all).
+        RoomCommands::Admission {
+            room_id,
+            signing_key,
+        } => {
+            let owner_key = crate::admission::parse_room_id(&room_id)?;
+            let room_state = api.get_room(&owner_key, false).await?;
+            let req = river_core::room_state::admission::admission_requirements(
+                &room_state.configuration.configuration,
+            );
+            let status = match signing_key.as_deref() {
+                Some(k) => {
+                    let (sk, _) = crate::admission::key_or_new(Some(k))?;
+                    let stored = api
+                        .storage()
+                        .get_provisional_entry(&owner_key, &sk.verifying_key())?;
+                    Some(river_core::room_state::admission::admission_status(
+                        &room_state,
+                        &river_core::room_state::ChatRoomParametersV1 { owner: owner_key },
+                        &sk.verifying_key(),
+                        stored.as_ref(),
+                        crate::signed_time::now(),
+                    ))
+                }
+                None => None,
+            };
+            match format {
+                OutputFormat::Human => {
+                    println!("{}", crate::admission::describe_requirements(&req));
+                    if let Some(status) = &status {
+                        println!("your key: {}", crate::admission::status_json(status));
+                    }
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "room_id": room_id,
+                            "requirements": crate::admission::requirements_json(&req),
+                            "status": status.as_ref().map(crate::admission::status_json),
+                        }))?
+                    );
+                }
+            }
+            Ok(())
+        }
+        RoomCommands::Join {
+            room_id,
+            pow: true,
+            nickname,
+            message,
+            signing_key,
+            extra_bits,
+            threads,
+        } => {
+            let owner_key = crate::admission::parse_room_id(&room_id)?;
+            let (sk, generated) = crate::admission::key_or_new(signing_key.as_deref())?;
+            let room_state = api.get_room(&owner_key, false).await?;
+            let threads = threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(crate::admission::MAX_THREADS)
+            });
+            let quiet = matches!(format, OutputFormat::Json);
+            let (delta, outcome) = crate::admission::build_join(
+                api.storage(),
+                &room_state,
+                &owner_key,
+                &sk,
+                &crate::admission::JoinOptions {
+                    nickname: nickname.as_deref().unwrap_or("Anonymous"),
+                    text: message.as_deref().unwrap_or("Hello!"),
+                    extra_bits,
+                    threads,
+                },
+                |tried, expected| {
+                    if !quiet {
+                        eprintln!(
+                            "solving proof of work: {tried} hashes tried, about {expected:.0} expected"
+                        );
+                    }
+                },
+            )?;
+            // The apply the contract will run: refuse to report a join the room
+            // would drop.
+            let mut check = room_state.clone();
+            let params = river_core::room_state::ChatRoomParametersV1 { owner: owner_key };
+            freenet_scaffold::ComposableState::apply_delta(
+                &mut check,
+                &room_state,
+                &params,
+                &Some(delta.clone()),
+            )
+            .map_err(|e| anyhow::anyhow!("The room would refuse this join: {e}"))?;
+            if !check
+                .recent_messages
+                .messages
+                .iter()
+                .any(|m| m.id() == outcome.message_id)
+            {
+                anyhow::bail!(
+                    "The room's open-member slots are held by newer messages, so this join \
+                     would be dropped and was not sent (nothing was stored). Try again \
+                     later: a newer message takes a slot from the author with the oldest \
+                     one. Or ask a member for an invitation (`riverctl invite accept`)."
+                );
+            }
+            // Stored before the send on purpose: it is a local write that is
+            // harmless if the send fails (the entry only holds the public key
+            // and proof), and the proof can cost minutes of work, so a retry
+            // with the same `--signing-key` reuses it instead of solving again.
+            api.storage()
+                .put_provisional_entry(&owner_key, &sk.verifying_key(), &outcome.entry)?;
+            api.send_state_delta(&owner_key, &delta).await?;
+            let key_b64 = {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(sk.to_bytes())
+            };
+            match format {
+                OutputFormat::Human => {
+                    println!("{}", "Joined the room as an open member.".green());
+                    println!("member id: {}", outcome.member_id);
+                    if generated {
+                        println!("signing key (keep it; nothing else stores it): {key_b64}");
+                    }
+                    println!(
+                        "send more messages with: riverctl message send {room_id} \"text\" \\
+                         --signing-key <key>"
+                    );
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "room_id": room_id,
+                            "member_id": outcome.member_id.to_string(),
+                            "signing_key": generated.then_some(key_b64),
+                            "solved_bits": outcome.nonce_bits,
+                        })
+                    );
+                }
+            }
+            Ok(())
+        }
+        RoomCommands::Join { room_id, .. } => {
+            // River has no "open join" without proof of work: membership
+            // requires an invitation chain back to the room owner (see the
+            // State Authorization Rule), or, in an open public room,
+            // `--pow`. Make that explicit in both output modes instead of
+            // printing a misleading "Joining room" line (and, in JSON mode,
+            // instead of emitting nothing at all).
             match format {
                 OutputFormat::Human => {
                     println!("{}", "Joining a room requires an invitation.".yellow());
                     println!("Ask an existing member for an invitation code, then run:");
                     println!("  riverctl invite accept <invitation-code>");
+                    println!("An open public room can instead be joined by proof of work:");
+                    println!("  riverctl room admission <room-id>");
+                    println!("  riverctl room join <room-id> --pow");
                 }
                 OutputFormat::Json => {
                     println!(
@@ -326,8 +580,26 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
             max_nickname_size,
             max_room_name,
             max_room_description,
+            public_admission,
+            admission_difficulty,
+            admission_new_epoch,
+            max_provisional,
+            max_provisional_messages,
+            max_provisional_bans,
+            admission_listed,
+            unattended_ok,
         } => {
-            let has_changes = name.is_some()
+            let policy_edit = crate::admission::PolicyEdit {
+                enable: public_admission,
+                difficulty_bits: admission_difficulty,
+                new_epoch: admission_new_epoch,
+                max_provisional,
+                max_provisional_messages,
+                max_provisional_bans,
+                listed: admission_listed,
+            };
+            let has_changes = !policy_edit.is_empty()
+                || name.is_some()
                 || description.is_some()
                 || max_bans.is_some()
                 || max_messages.is_some()
@@ -379,6 +651,12 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                 println!("  max_nickname_size: {}", cfg.max_nickname_size);
                 println!("  max_room_name: {}", cfg.max_room_name);
                 println!("  max_room_description: {}", cfg.max_room_description);
+                println!(
+                    "  admission: {}",
+                    crate::admission::describe_requirements(
+                        &river_core::room_state::admission::admission_requirements(cfg)
+                    )
+                );
                 return Ok(());
             }
 
@@ -425,6 +703,18 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                 (None, None)
             };
 
+            if !policy_edit.is_empty() {
+                let state = api.get_room(&owner_key, false).await?;
+                policy_edit.check_room(&state.configuration.configuration.privacy_mode)?;
+                crate::admission::gate_unattended(
+                    &policy_edit,
+                    &state.configuration.configuration,
+                    unattended_ok,
+                    atty::is(atty::Stream::Stdin),
+                    crate::admission::confirm_on_terminal,
+                )?;
+            }
+
             match api
                 .update_config(&owner_key, |cfg| {
                     if let Some(ref n) = sealed_name {
@@ -454,6 +744,7 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                     if let Some(v) = max_room_description {
                         cfg.max_room_description = v;
                     }
+                    policy_edit.apply(cfg);
                 })
                 .await
             {
@@ -490,13 +781,11 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                             }
                         }
                         OutputFormat::Json => {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "status": "success",
-                                    "room_id": room_id,
-                                })
-                            );
+                            let out = serde_json::json!({
+                                "status": "success",
+                                "room_id": room_id,
+                            });
+                            println!("{out}");
                         }
                     }
                     Ok(())
@@ -506,6 +795,137 @@ pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat
                     Err(e)
                 }
             }
+        }
+        RoomCommands::ShortLink { room_id, publish } => {
+            let vk = crate::shortkey::parse_owner_key(&room_id)?;
+            crate::shortkey::validate_owner_key(&vk)?;
+            let handle = crate::shortkey::ShortHandle::derive(&vk);
+            let published = if publish {
+                Some(api.short_handle_publish(&vk).await?)
+            } else {
+                None
+            };
+            // Without --publish, look the entry up so the output says whether it works yet.
+            // A failed lookup does not hide the links: they need no resolver.
+            let mut lookup_error: Option<String> = None;
+            // An entry that fails verification should be impossible (the contract
+            // refuses such a state), so after printing the links it fails the command.
+            let mut verify_error: Option<crate::shortkey::ShortError> = None;
+            let exists = match published {
+                Some(_) => Some(true),
+                None => match api.short_handle_lookup(&handle).await {
+                    crate::shortkey::Lookup::Found(state) => {
+                        match crate::shortkey::resolve_state(&handle, &state) {
+                            Ok(_) => Some(true),
+                            Err(e) => {
+                                lookup_error = Some(e.to_string());
+                                verify_error = Some(e);
+                                None
+                            }
+                        }
+                    }
+                    crate::shortkey::Lookup::NotFound(_) => Some(false),
+                    crate::shortkey::Lookup::TimedOut => None,
+                    crate::shortkey::Lookup::Error(why) => {
+                        lookup_error = Some(format!(
+                            "{why}. Check the node connection (--node-url) and retry"
+                        ));
+                        None
+                    }
+                },
+            };
+            let short = crate::shortkey::short_link(&handle);
+            let long = crate::shortkey::long_link(&vk);
+            match format {
+                OutputFormat::Human => {
+                    println!("Full link:  {long}");
+                    println!("Handle:     {handle}");
+                    println!("Short link (optional): {short}");
+                    if !crate::shortkey::UI_RESOLVES_SHORT_LINKS {
+                        println!(
+                            "Note: short links open only in a River release with short-link \
+                             support. Share the full link."
+                        );
+                    }
+                    match (published, exists) {
+                        (Some(crate::shortkey::Published::Created), _) => {
+                            println!("Resolver entry: published")
+                        }
+                        (Some(crate::shortkey::Published::AlreadyPublished), _) => {
+                            println!("Resolver entry: already published")
+                        }
+                        (Some(crate::shortkey::Published::Present), _) => println!(
+                            "Resolver entry: present (PUT accepted; the earlier lookup was \
+                             inconclusive, so it may have existed already)"
+                        ),
+                        (None, Some(true)) => println!("Resolver entry: exists"),
+                        (None, Some(false)) => println!(
+                            "Resolver entry: not found; run with --publish so the short link works"
+                        ),
+                        (None, None) => match &lookup_error {
+                            Some(why) => println!("Resolver entry: unknown (lookup failed: {why})"),
+                            None => println!(
+                                "Resolver entry: unknown (the lookup timed out); run with --publish to make sure"
+                            ),
+                        },
+                    }
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "room_id": room_id,
+                            "handle": handle.to_base58(),
+                            "short_link": short,
+                            "long_link": long,
+                            "short_link_opens_in_current_ui": crate::shortkey::UI_RESOLVES_SHORT_LINKS,
+                            "entry_exists": exists,
+                            "lookup_error": lookup_error,
+                            // true: this PUT created it; false: it was already there;
+                            // null: not published, or the PUT was accepted after an
+                            // inconclusive lookup. `publish_result` tells these apart.
+                            "published": published.and_then(|p| match p {
+                                crate::shortkey::Published::Created => Some(true),
+                                crate::shortkey::Published::AlreadyPublished => Some(false),
+                                crate::shortkey::Published::Present => None,
+                            }),
+                            "publish_result": published.map(|p| match p {
+                                crate::shortkey::Published::Created => "created",
+                                crate::shortkey::Published::AlreadyPublished => "already_published",
+                                crate::shortkey::Published::Present => "present",
+                            }),
+                        })
+                    );
+                }
+            }
+            match verify_error {
+                Some(e) => Err(e.into()),
+                None => Ok(()),
+            }
+        }
+        RoomCommands::ResolveHandle { handle } => {
+            let parsed = crate::shortkey::ShortHandle::from_base58(&handle)?;
+            let vk = api.short_handle_resolve(&parsed).await?;
+            let key = crate::shortkey::owner_key_b58(&vk);
+            match format {
+                OutputFormat::Human => {
+                    println!("{key}");
+                    eprintln!(
+                        "note: a handle is a 128-bit truncation of the key hash; the full key \
+                         above is what is trusted."
+                    );
+                }
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "success",
+                        "handle": handle,
+                        "room_id": key,
+                    })
+                ),
+            }
+            Ok(())
         }
         RoomCommands::Republish { room_id } => {
             // Parse the room owner key
@@ -573,5 +993,79 @@ mod tests {
         assert_eq!(json["room_id"], "ROOMOWNERKEY");
         assert!(json["reason"].as_str().unwrap().contains("invitation"));
         assert_eq!(json["hint"], "riverctl invite accept <invitation-code>");
+        assert!(json["pow_hint"]
+            .as_str()
+            .unwrap()
+            .contains("room join ROOMOWNERKEY --pow"));
+    }
+
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(subcommand)]
+        cmd: RoomCommands,
+    }
+
+    fn config_help() -> String {
+        use clap::CommandFactory;
+        let mut cmd = Harness::command();
+        cmd.build();
+        let sub = cmd
+            .find_subcommand_mut("config")
+            .expect("config subcommand");
+        sub.render_long_help().to_string()
+    }
+
+    #[test]
+    fn config_help_states_the_real_ceilings() {
+        use river_core::room_state::provisional::{
+            MAX_PROVISIONAL_BANS_CEILING, MAX_PROVISIONAL_CEILING,
+        };
+        let help = config_help().replace('\n', " ");
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains(&format!(
+                "Most provisional bans the room holds (0 to {MAX_PROVISIONAL_BANS_CEILING})"
+            )),
+            "{help}"
+        );
+        assert!(
+            help.contains(&format!("at once (1 to {MAX_PROVISIONAL_CEILING})")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn config_accepts_unattended_ok() {
+        use clap::Parser;
+        let h = Harness::try_parse_from([
+            "t",
+            "config",
+            "ROOM",
+            "--public-admission",
+            "true",
+            "--unattended-ok",
+        ])
+        .expect("parses");
+        match h.cmd {
+            RoomCommands::Config { unattended_ok, .. } => assert!(unattended_ok),
+            _ => panic!("not config"),
+        }
+        assert!(config_help().contains("--unattended-ok"));
+    }
+
+    /// The `config` command must put an admission-opening edit through the
+    /// acknowledgement gate. The handler needs a live node, so this pins the
+    /// call itself: removing it leaves every other test green.
+    #[test]
+    fn config_command_applies_the_unattended_gate() {
+        let source = include_str!("room.rs");
+        let production = source.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap();
+        let squashed: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            squashed.contains(
+                "crate::admission::gate_unattended(&policy_edit,&state.configuration.configuration,unattended_ok,"
+            ),
+            "room config must call the unattended-room gate with the --unattended-ok flag"
+        );
     }
 }

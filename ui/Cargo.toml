@@ -11,6 +11,11 @@ delegate = [] # Define the delegate feature
 # optional dependency pulled in only when example-data is enabled.
 example-data = ["dep:lipsum"]
 no-sync = []
+# Owner-facing "Anyone can join" actions that OPEN admission (the create-room
+# checkbox, and turning it on in room details). Off in release builds until the
+# open-admission launch; the example/test builds enable it. Closing an already
+# open room is never gated. To launch: add it to `default` (see the launch plan).
+open-admission-ui = []
 
 [dependencies]
 bs58 = "0.5.0"
@@ -28,7 +33,7 @@ rand.workspace = true
 getrandom = { version = "0.2.15", features = ["js", "wasm-bindgen", "js-sys"], default-features = false }
 
 # UI Framework
-dioxus = { version = "0.7.9", features = ["web"] }
+dioxus = { version = "0.7.10", features = ["web"] }
 # Only `fa_solid_icons` are referenced in the UI (verified by grep). Dropping
 # the brands/regular feature sets trims their icon modules from the build.
 dioxus-free-icons = { version = "0.10.0", features = ["font-awesome-solid"] }
@@ -40,14 +45,33 @@ web-sys = { workspace = true, features = [
     "Document",
     "DomTokenList",
     "Element",
+    "FocusOptions",
     "Event",
     "EventTarget",
     "CssStyleDeclaration",
+    "Blob",
+    "BlobPropertyBag",
+    "DedicatedWorkerGlobalScope",
+    "HtmlScriptElement",
+    "MessageChannel",
+    "MessagePort",
+    "Url",
+    "Worker",
+    "File",
     "HtmlAnchorElement",
     "HtmlElement",
+    "HtmlInputElement",
     "HtmlTextAreaElement",
+    "HtmlVideoElement",
     "MessageEvent",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MediaQueryList",
     "MouseEvent",
+    "Performance",
+    "PointerEvent",
     "IntersectionObserver",
     "IntersectionObserverEntry",
     "IntersectionObserverInit",
@@ -56,6 +80,7 @@ web-sys = { workspace = true, features = [
     "NotificationOptions",
     "NotificationPermission",
     "ResizeObserver",
+    "Selection",
     "ScrollBehavior",
     "ScrollToOptions",
     "Storage",
@@ -72,6 +97,8 @@ lipsum = { version = "0.9.1", optional = true }
 
 # Utilities
 blake3.workspace = true
+# Grapheme clusters (UAX #29) for avatar initials.
+unicode-segmentation = "1.13.2"
 chrono.workspace = true
 markdown = "1.0.0-alpha.21"
 ciborium = "0.2.2"
@@ -86,19 +113,24 @@ log = "0.4" # Add log crate
 tracing = { version = "0.1", default-features = false, features = ["std", "release_max_level_info"] }
 
 # Internal dependencies
-river-core = { workspace = true, features = ["ecies", "ecies-randomized", "migration", "mentions"] }
+river-core = { workspace = true, features = ["ecies", "ecies-client", "ecies-randomized", "migration", "mentions", "own-purges", "admission"] }
 
 # Freenet dependencies
 freenet-scaffold.workspace = true
 freenet-stdlib = { workspace = true, features = ["net"] }
-# Sans-IO backward-probe decision driver (freenet/river#398 phase 2), plus the
-# 0.5 delegate-secret migration walk (freenet/river#398 phase 3). The `ui`
-# default profile exposes the probe/driver surface; its stdlib dep unifies with
-# the workspace's 0.8.x.
-freenet-migrate = "0.5"
+# Sans-IO backward-probe decision driver (freenet/river#398 phase 2), the
+# delegate-secret migration walk (freenet/river#398 phase 3), and the 0.7
+# completeness journal (freenet/river#763). The `ui` default profile exposes
+# the probe/driver surface; its stdlib dep unifies with the workspace's 0.12.x.
+#
+# 0.8 is the freenet-stdlib 0.12 line (freenet/freenet-migrate#51): the same
+# code as 0.7.0 (published from ff457290, the commit River's #763 real-node
+# rehearsal ran against, freenet/freenet-migrate#43) built on stdlib 0.12.
+freenet-migrate = "0.8"
 
 futures = "0.3.30"
 futures-timer = "3.0.3"
+qrcode = { version = "0.14", default-features = false }
 
 # Add this section for the build script
 [build-dependencies]
@@ -106,3 +138,21 @@ chrono = "0.4"
 # Parses ../legacy_delegates.toml, validates every hash + key derivation, and
 # generates the LEGACY_DELEGATES registry (freenet/river#398).
 freenet-migrate-build = "0.2"
+# Reads ../pointer-records.toml so the UI knows which pointer generation it was
+# built as (freenet/river#580). Already in the lockfile via common/.
+toml = "0.8"
+
+[dev-dependencies]
+# The types the native app reads and adds stored rooms with, and encodes
+# invitations with, for the drift tests in room_data.rs (`stored_rooms_drift`).
+# Test-only, so the UI build itself does not compile them. Keep these features
+# here, in dev-dependencies: the UI does not need them, and they must never
+# reach a build that feeds the room-contract or chat-delegate WASM.
+river-core = { workspace = true, features = ["stored-rooms", "invitation"] }
+# GrayImage only. Default image features pull AV1 and are unused by the QR test.
+image = { version = "0.25.10", default-features = false }
+# `img` is the feature that implements rqrr's buffer trait for `image::GrayImage`.
+# It does not enable image's codec defaults.
+rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
+# Reads the shared share-link test vectors (util/share-link-vectors.json).
+serde_json = "1"

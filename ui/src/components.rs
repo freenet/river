@@ -1,10 +1,20 @@
 pub mod app;
+pub mod back_to_chat;
+pub(crate) mod connection_activity;
 pub mod conversation;
 pub mod direct_messages;
+pub mod discover;
+pub mod foreground;
+pub(crate) mod icons;
 pub mod invite_click_interceptor;
+pub(crate) mod loading_dots;
 pub mod members;
 pub mod mention_click_interceptor;
 pub mod room_list;
+pub mod scroll_to_latest;
+pub mod toast;
+pub mod tooltip;
+pub(crate) mod viewed_room;
 
 /// Tree-wide audit for freenet/river#564: every EDITABLE form control that
 /// binds `value:` must also handle `oninput`.
@@ -96,18 +106,25 @@ mod volatile_value_binding_audit {
     const EXPECTED_EDITABLE: &[&str] = &[
         r#"components/conversation.rs <textarea> "{edit_text}""#,
         r#"components/conversation/message_input.rs <textarea> "{message_text}""#,
+        // Discover search: `oninput` writes every keystroke into `query`.
+        r#"components/discover.rs <input> "{query}""#,
         r#"components/direct_messages/dm_thread_modal.rs <textarea> "{draft.read()}""#,
         r#"components/direct_messages/invite_via_dm_picker_modal.rs <textarea> "{personal_message_value}""#,
+        r#"components/members.rs <input> "{member_query}""#,
         r#"components/members.rs <textarea> "{token_input}""#,
         r#"components/members/member_info_modal/nickname_field.rs <input> "{temp_nickname}""#,
         r#"components/room_list/create_room_modal.rs <input> "{nickname}""#,
         r#"components/room_list/create_room_modal.rs <input> "{room_name}""#,
-        r#"components/room_list/edit_room_modal.rs <input> "{input_value}""#,
+        r#"components/room_list/edit_room_modal.rs <input> "{shown}""#,
+        // Display-name prompt at a visitor's first message: `oninput` writes every keystroke.
+        r#"components/viewed_room.rs <input> "{nickname}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{max_members_input}""#,
         r#"components/room_list/edit_room_modal.rs <textarea> "{description}""#,
         r#"components/room_list/join_with_code_modal.rs <textarea> "{code_input}""#,
         r#"components/room_list/receive_invitation_modal.rs <input> "{nickname}""#,
         r#"components/room_list/room_name_field.rs <input> "{room_name}""#,
+        // The join composer: `oninput` writes every keystroke into `draft`.
+        r#"components/viewed_room.rs <textarea> "{draft}""#,
     ];
 
     /// Read-only display controls, pinned exactly for the same reason: a bare
@@ -118,6 +135,7 @@ mod volatile_value_binding_audit {
         r#"components/members/invite_member_modal.rs <input> invitation_code"#,
         r#"components/members/invite_member_modal.rs <input> invitation_url"#,
         r#"components/members/member_info_modal.rs <input> "{member_id_str}""#,
+        r#"components/members/member_info_modal.rs <input> "{vk_str}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{bs58::encode(room_data.owner_vk.as_bytes()).into_string()}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{room_data.contract_key.id()}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{secret_version}""#,
@@ -598,17 +616,6 @@ mod volatile_value_binding_audit {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
-    fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("ui/src must be readable") {
-            let path = entry.expect("readable dir entry").path();
-            if path.is_dir() {
-                rust_sources(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-
     struct Audit {
         editable: BTreeSet<String>,
         display_only: BTreeSet<String>,
@@ -617,8 +624,7 @@ mod volatile_value_binding_audit {
 
     fn run_audit() -> Audit {
         let src_dir = ui_src_dir();
-        let mut files = Vec::new();
-        rust_sources(&src_dir, &mut files);
+        let mut files = crate::util::source_scan::rust_files(&src_dir);
         assert!(
             files.len() > 40,
             "the audit must walk the whole ui/src tree; found only {} files",
@@ -794,6 +800,42 @@ mod volatile_value_binding_audit {
             assert!(
                 scan_elements(&out).iter().any(|e| e.name == "input"),
                 "must not lose the element after a field-level cfg(test): {out}"
+            );
+        }
+    }
+
+    /// Brace char literals (and escaped ones) inside a test module are not
+    /// braces: counted as code they would end the cull early (leaking the rest
+    /// of the module) or late (eating the production code after it), which is
+    /// how a `'}'` cut `chat_delegate.rs`'s test module short under the plain
+    /// `util::lex` scan. Lifetimes in the module must not be taken for literals.
+    #[test]
+    fn cfg_test_cull_skips_brace_char_literals() {
+        // `'}'` and `'{'` are UNBALANCED brace literals: a lexer that counted
+        // them would end the cull early or late. `'\u{7D}'` is balanced in
+        // the text (its `{7D}`), so it cannot move the cut; it checks that an
+        // escape inside a char literal is read as part of the literal.
+        // Lifetimes and escaped quotes sit beside them.
+        for literal in ["'}'", "'{'", "'\\u{7D}'"] {
+            let src = format!(
+                "fn before() {{}}\n#[cfg(test)]\nmod tests {{\n    fn t<'a>(s: &'a str) -> Option<usize> {{ s.find({literal}) }}\n    fn u() {{ let _ = ['\\'', '\\\\']; let _ = input {{ value: \"{{leaked}}\" }}; }}\n}}\nfn keep_me() {{ textarea {{ value: \"{{v}}\" }} }}\n"
+            );
+            let out = strip_cfg_test_items(&src);
+            assert!(
+                out.contains("keep_me"),
+                "{literal}: production code after must survive: {out}"
+            );
+            assert!(
+                !out.contains("leaked"),
+                "{literal}: the rest of the test module must go: {out}"
+            );
+            assert!(
+                !out.contains("fn t<"),
+                "{literal}: the test module must go: {out}"
+            );
+            assert!(
+                scan_elements(&out).iter().any(|e| e.name == "textarea"),
+                "{literal}"
             );
         }
     }
@@ -995,5 +1037,33 @@ mod volatile_value_binding_audit {
         assert!(is_display_only(
             &scan_elements(r#"input { readonly: true, value: "{n}" }"#)[0]
         ));
+    }
+}
+
+/// The accent is one token set in `assets/tailwind.css` (`--color-accent`,
+/// `--color-accent-hover`, `--color-link`, `--color-link-hover`,
+/// `--color-accent-soft`), each defined for both themes. Whether anything
+/// paints it as a solid fill, and whether status surfaces are readable, is
+/// checked where it shows: dialogs.spec, shell-contrast, edit-form-contrast
+/// and status-contrast, in both themes.
+#[cfg(test)]
+mod accent_token_audit {
+    #[test]
+    fn each_accent_token_is_defined_once_per_theme() {
+        let css = include_str!("../assets/tailwind.css");
+        let definitions = |token: &str| {
+            css.lines()
+                .filter(|l| l.trim_start().starts_with(token))
+                .count()
+        };
+        for token in [
+            "--color-accent:",
+            "--color-accent-hover:",
+            "--color-link:",
+            "--color-link-hover:",
+            "--color-accent-soft:",
+        ] {
+            assert_eq!(definitions(token), 2, "{token}: light and dark");
+        }
     }
 }

@@ -5,39 +5,44 @@
 pub(crate) mod get_response;
 mod put_response;
 mod subscribe_response;
-mod update_notification;
+pub(crate) mod update_notification;
 mod update_response;
 
+use super::delegate_migration::{is_migration_bookkeeping_key, SweepWrite};
 use super::error::SynchronizerError;
+use super::migration_journal::{
+    gate_sweep_import_retrying, interrupted_import_for_recovery, start_journal_load,
+};
 use super::room_synchronizer::RoomSynchronizer;
 use crate::components::app::chat_delegate::{
-    arm_legacy_migration_recovery, await_delegate_response, clear_legacy_migration_in_progress,
+    arm_legacy_migration_recovery, await_delegate_response, claim_list_load,
     complete_pending_public_key_request, complete_pending_request, complete_pending_sign_request,
-    complete_pending_signing_key_request, current_delegate_source_rank,
+    complete_pending_signing_key_request, current_delegate_source_rank, current_load_attempt,
     decide_legacy_migration_action, decide_per_room_load_action, enqueue_delegate_request,
-    fire_legacy_migration_request, hydrate_hidden_dm_threads, hydrate_outbound_dms_cache,
-    is_legacy_delegate_key, is_legacy_migration_in_progress, legacy_scoped_correlation,
-    load_state_after_probe_legacy, mark_legacy_migration_done, mark_legacy_migration_in_progress,
+    enqueue_delegate_request_to, fire_legacy_migration_request, hydrate_hidden_dm_threads,
+    hydrate_outbound_dms_cache, is_legacy_delegate_key, legacy_scoped_correlation,
+    load_state_after_probe_legacy, mark_fetch_failure_if_current, mark_outbound_dms_hydrated,
+    mark_room_set_complete, note_current_list_response, note_delegate_response_for_register_ack,
     parse_room_storage_key, per_room_terminal, prune_outbound_dms_for_purges,
-    request_legacy_seal_on_quiescence, response_correlation_base, room_storage_key,
-    save_outbound_dms_to_delegate, save_rooms_to_delegate, send_delegate_request,
-    send_delegate_request_to, set_load_state_if_current, source_rank_for_delegate_key,
-    LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest, RoomsLoadState,
-    OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
+    request_outbound_dms_once, response_correlation_base, room_storage_key,
+    save_outbound_dms_to_delegate, save_rooms_to_delegate, seed_saved_slots_from_load,
+    send_delegate_request, send_delegate_request_to, set_load_state_if_current,
+    source_rank_for_delegate_key, LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest,
+    RoomsLoadState, OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
 };
-use crate::components::app::document_title::{mark_current_room_as_read, update_document_title};
 use crate::components::app::notifications::mark_initial_sync_complete;
+use crate::components::app::sync_info::SYNC_INFO;
 use crate::components::app::{CURRENT_ROOM, ROOMS};
 use crate::room_data::CurrentRoom;
 use crate::room_data::{RoomSlot, Rooms, RoomsMeta};
 use crate::util::ecies::decrypt_with_symmetric_key;
 use ciborium::de::from_reader;
-use dioxus::logger::tracing::{error, info, warn};
+use dioxus::logger::tracing::{debug, error, info, warn};
 use dioxus::prelude::ReadableExt;
 
 use freenet_stdlib::client_api::{ContractResponse, HostResponse};
 use freenet_stdlib::prelude::{DelegateKey, OutboundDelegateMsg};
-pub use get_response::handle_get_response;
+pub use get_response::{handle_get_not_found, handle_get_response};
 pub use put_response::handle_put_response;
 use river_core::chat_delegate::{
     CasStoreResult, ChatDelegateKey, ChatDelegateRequestMsg, ChatDelegateResponseMsg,
@@ -104,6 +109,9 @@ impl ResponseHandler {
                     )
                     .await?;
                 }
+                ContractResponse::NotFound { instance_id } => {
+                    handle_get_not_found(instance_id).await;
+                }
                 ContractResponse::PutResponse { key } => {
                     handle_put_response(&mut self.room_synchronizer, key).await?;
                 }
@@ -115,7 +123,13 @@ impl ResponseHandler {
                 }
                 ContractResponse::SubscribeResponse { key, subscribed } => {
                     flags.needs_reput = handle_subscribe_response(key, subscribed);
-                    if subscribed {
+                    // A pointer record's GET already carried its state.
+                    let is_pointer = super::generation_watch::is_watched(key.id());
+                    if subscribed
+                        && !is_pointer
+                        && !crate::public_room::is_viewers(key.id())
+                        && !crate::discover_index::is_discover(key.id())
+                    {
                         // Fetch current contract state after successful subscribe.
                         // On reconnect, rooms loaded from delegate storage may be stale.
                         // Subscribe doesn't return state, so we need an explicit GET.
@@ -133,37 +147,57 @@ impl ResponseHandler {
                 }
             },
             HostResponse::DelegateResponse { key, values } => {
+                // The room load waits for the node's reply to RegisterDelegate
+                // before listing rooms (freenet/river#709).
+                note_delegate_response_for_register_ack(&key, values.len());
                 // Check if this is a response from any known legacy delegate
                 let is_legacy_delegate = is_legacy_delegate_key(key.bytes());
                 // Which delegate GENERATION answered (freenet/river#527).
                 // Captured here, at the DelegateResponse scope, because the
                 // per-value match below shadows `key` with the storage key.
                 let delegate_source_rank = source_rank_for_delegate_key(key.bytes());
+                // The responding delegate, for the migration journal's gate on a
+                // legacy merge (freenet/river#763); `key` is shadowed below too.
+                let responding_delegate = key.clone();
                 if is_legacy_delegate {
                     info!("Received response from LEGACY delegate - checking for migration data");
+                    if values.is_empty() {
+                        // Core 0.2.136 and earlier answer a delegate it does
+                        // not have with an empty reply: still an answer.
+                        // Pacing only: it proves nothing about the delegate, so it
+                        // is not an absence for the sweep marker (#972).
+                        crate::components::app::chat_delegate::note_sweep_answer(key.bytes());
+                    }
                 }
 
+                // Log a short key fingerprint, not the full `DelegateKey` Debug: that
+                // prints the 32-byte key as a decimal byte array (~450 B a line, on
+                // every delegate response). freenet/river#569.
                 info!(
-                    "Received delegate response from API with key: {:?} containing {} values",
-                    key,
+                    "Received delegate response from API with key: {} containing {} values",
+                    delegate_key_fp(&key),
                     values.len()
                 );
                 for (i, v) in values.iter().enumerate() {
-                    info!("Processing delegate response value #{}", i);
+                    // Per-response developer tracing, not operator-facing: `debug!`
+                    // compiles out in release (`release_max_level_info`), which removes
+                    // the per-CALL cost as well as the per-byte cost. freenet/river#569.
+                    debug!("Processing delegate response value #{}", i);
                     match v {
                         OutboundDelegateMsg::ApplicationMessage(app_msg) => {
-                            info!(
+                            debug!(
                                 "Delegate response is an ApplicationMessage, processed flag: {}",
                                 app_msg.processed
                             );
 
-                            // Log the raw payload for debugging
-                            let payload_str = if app_msg.payload.len() < 100 {
-                                format!("{:?}", app_msg.payload)
-                            } else {
-                                format!("{:?}... (truncated)", &app_msg.payload[..100])
-                            };
-                            info!("ApplicationMessage payload: {}", payload_str);
+                            // Size only. This used to format up to 100 payload bytes as a
+                            // decimal array on every delegate response; the byte values
+                            // were never actually used for triage, the size and the
+                            // decoded variant below are. freenet/river#569.
+                            info!(
+                                "ApplicationMessage payload: {} bytes",
+                                app_msg.payload.len()
+                            );
 
                             // Try to deserialize as a response
                             let deserialization_result = from_reader::<ChatDelegateResponseMsg, _>(
@@ -174,15 +208,42 @@ impl ResponseHandler {
                             let request_deser_result = from_reader::<ChatDelegateRequestMsg, _>(
                                 app_msg.payload.as_slice(),
                             );
-                            info!(
+                            debug!(
                                 "Deserialization as request result: {:?}",
                                 request_deser_result.is_ok()
                             );
 
                             if let Ok(response) = deserialization_result {
+                                if is_legacy_delegate
+                                    && crate::components::app::chat_delegate::is_sweep_reply(
+                                        &response,
+                                    )
+                                {
+                                    crate::components::app::chat_delegate::note_sweep_answer(
+                                        responding_delegate.bytes(),
+                                    );
+                                }
+                                if is_legacy_delegate {
+                                    crate::components::app::legacy_sweep_marker::note_legacy_reply(
+                                        responding_delegate.bytes(),
+                                        &response,
+                                    );
+                                }
+                                // Summary, NOT the full Debug. This single call site was
+                                // 98.5% of all console bytes River emits during startup:
+                                // 39 lines averaging ~383 KB (14.93 MB of 15.15 MB total).
+                                //
+                                // EVERY response variant logs here, and the big ones are
+                                // whichever carry a blob: startup issues one GetRequest per
+                                // room, so ~39 `GetResponse`s each Debug-printing a
+                                // per-room blob (~343 KB in memory, ~4x that as a decimal
+                                // array) is the best fit for the line count and size.
+                                // `ListResponse` key arrays land here too. Do not read the
+                                // count as attributed to one variant -- the census grouped
+                                // by source line, not by variant. freenet/river#569.
                                 info!(
-                                    "Successfully deserialized as ChatDelegateResponseMsg: {:?}",
-                                    response
+                                    "Successfully deserialized as ChatDelegateResponseMsg: {}",
+                                    describe_delegate_response(&response)
                                 );
 
                                 // For a response from a LEGACY delegate, the awaiting request
@@ -310,6 +371,53 @@ impl ResponseHandler {
                                                         // (every delegate-WASM bump needs it — freenet/river#345).
                                                         if is_legacy_delegate {
                                                             info!("Successfully loaded rooms from LEGACY delegate - migrating to new delegate");
+                                                            if !loaded_rooms.map.is_empty() {
+                                                                super::legacy_cleanup::note_legacy_data_seen(
+                                                                    responding_delegate.bytes(),
+                                                                );
+                                                            }
+                                                            // Journal-gated, so it runs in its own task:
+                                                            // `note_app_import_started` is a round trip
+                                                            // and must answer before the merge
+                                                            // (freenet/river#763). Fixed-key arm, so no
+                                                            // item count.
+                                                            //
+                                                            // A reply that completed a WALK waiter
+                                                            // is the walk's to import: the sweep's
+                                                            // own probe registers none, so it is not
+                                                            // this arm's (#768 review A3, as the
+                                                            // ListResponse arm does).
+                                                            if completed {
+                                                                continue;
+                                                            }
+                                                            let legacy_key =
+                                                                responding_delegate.clone();
+                                                            crate::util::safe_spawn_local(
+                                                                async move {
+                                                                    if sweep_may_merge(
+                                                                        &legacy_key,
+                                                                        None,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        if hydrate_loaded_rooms(
+                                                                            loaded_rooms,
+                                                                            true,
+                                                                            delegate_source_rank,
+                                                                            worker.attempt(),
+                                                                        ) {
+                                                                            schedule_subscription_timeout_check();
+                                                                        }
+                                                                    } else {
+                                                                        // Known-stored data not
+                                                                        // merged: Retry, never a
+                                                                        // false "no rooms" (A2).
+                                                                        worker.mark_fetch_failure();
+                                                                    }
+                                                                    drop(worker);
+                                                                },
+                                                            );
+                                                            continue;
                                                         } else {
                                                             // Gate legacy migration on whether
                                                             // current holds authoritative state
@@ -324,19 +432,8 @@ impl ResponseHandler {
                                                                     .is_empty(),
                                                             ) {
                                                                 LegacyMigrationAction::MarkDone => {
-                                                                    info!(
-                                                                        "Current delegate has rooms_data — marking legacy migration done"
-                                                                    );
-                                                                    // SYNCHRONOUS, deliberately. This door is not a
-                                                                    // migration completion — the current delegate is
-                                                                    // authoritative and its sibling arm is the one that
-                                                                    // fires the fan-out, so there are no probes in
-                                                                    // flight to wait for. Deferring it behind the
-                                                                    // debounce would buy nothing and would weaken the
-                                                                    // freenet/river#253 guard, since a reconnect inside
-                                                                    // the window cancels the pending seal and could let
-                                                                    // the fan-out fire for a user who HAS data.
-                                                                    mark_legacy_migration_done();
+                                                                    // The current delegate is authoritative:
+                                                                    // no legacy fan-out (freenet/river#253).
                                                                     info!("Successfully loaded rooms from delegate");
                                                                 }
                                                                 LegacyMigrationAction::FireMigration => {
@@ -350,9 +447,12 @@ impl ResponseHandler {
                                                             }
                                                         }
 
+                                                        // Only the CURRENT delegate reaches
+                                                        // here: the legacy arm above merges
+                                                        // in its own journal-gated task.
                                                         if hydrate_loaded_rooms(
                                                             loaded_rooms,
-                                                            is_legacy_delegate,
+                                                            false,
                                                             delegate_source_rank,
                                                             worker.attempt(),
                                                         ) {
@@ -428,10 +528,33 @@ impl ResponseHandler {
                                             // legacy responses get merged into the
                                             // current cache and then re-saved so
                                             // the migration is one-way.
-                                            handle_outbound_dms_get_response(
-                                                value,
-                                                is_legacy_delegate,
-                                            );
+                                            if is_legacy_delegate {
+                                                // Journal-gated in its own task
+                                                // (freenet/river#763); fixed-key
+                                                // arm, so no item count. A reply
+                                                // that completed a WALK waiter is
+                                                // the walk's (#768 review A3).
+                                                if completed {
+                                                    continue;
+                                                }
+                                                let legacy_key = responding_delegate.clone();
+                                                let attempt = current_load_attempt();
+                                                crate::util::safe_spawn_local(async move {
+                                                    if value.is_none()
+                                                        || sweep_may_merge(&legacy_key, None).await
+                                                    {
+                                                        handle_outbound_dms_get_response(
+                                                            value, true,
+                                                        );
+                                                    } else {
+                                                        // Retry, not a silent
+                                                        // drop (A2).
+                                                        mark_fetch_failure_if_current(attempt);
+                                                    }
+                                                });
+                                            } else {
+                                                handle_outbound_dms_get_response(value, false);
+                                            }
                                         } else if key.as_bytes() == ROOMS_META_KEY
                                             || parse_room_storage_key(key.as_bytes()).is_some()
                                         {
@@ -442,9 +565,7 @@ impl ResponseHandler {
                                             // processing match still runs for every
                                             // response, so swallow these here rather
                                             // than warning "unexpected key".
-                                        } else if crate::components::app::freenet_api::delegate_migration::is_migration_marker_key(
-                                            key.as_bytes(),
-                                        ) {
+                                        } else if is_migration_bookkeeping_key(key.as_bytes()) {
                                             // Crate-walk per-predecessor markers. Like the
                                             // per-room keys above, these are consumed by the
                                             // awaiting walk via the pending-request registry;
@@ -513,9 +634,23 @@ impl ResponseHandler {
                                                 });
                                             }
                                         } else {
-                                            crate::util::safe_spawn_local(async move {
-                                                load_rooms_per_room(keys).await;
-                                            });
+                                            note_current_list_response();
+                                            // One room load per attempt: a second
+                                            // ListResponse (a re-list after
+                                            // registering, freenet/river#757, or
+                                            // a late one) carries the same keys.
+                                            if claim_list_load() {
+                                                // The delegate answered, so the
+                                                // outbound-DM load can follow.
+                                                request_outbound_dms_once();
+                                                // And the journal `begin` (#763).
+                                                start_journal_load();
+                                                crate::util::safe_spawn_local(async move {
+                                                    load_rooms_per_room(keys).await;
+                                                });
+                                            } else {
+                                                info!("Ignoring a second room list for this load attempt");
+                                            }
                                         }
                                     }
                                     // CAS storage responses (freenet/river#345). The
@@ -629,17 +764,42 @@ impl ResponseHandler {
                                     },
                                 }
                             } else {
-                                warn!("Failed to deserialize chat delegate response");
+                                // The ONLY path where raw bytes still earn their
+                                // keep: the payload did not decode, so no variant
+                                // summary exists and the size alone cannot tell a
+                                // wire-format break from a corrupt frame. A short
+                                // HEX head is enough to identify the CBOR shape from
+                                // a user's console paste, and costs nothing on the
+                                // happy path because this branch is the failure
+                                // branch. See bug-prevention-patterns.md, "new enum
+                                // variants cause deserialization failures in old
+                                // clients" (the v0.2.11 incident).
+                                let head: String = app_msg
+                                    .payload
+                                    .iter()
+                                    .take(24)
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                warn!(
+                                    "Failed to deserialize chat delegate response \
+                                     ({} bytes, head {})",
+                                    app_msg.payload.len(),
+                                    head
+                                );
                             }
                         }
                         _ => {
-                            warn!("Unhandled delegate response: {:?}", v);
+                            warn!(
+                                "Unhandled delegate response: {}",
+                                outbound_delegate_msg_kind(v)
+                            );
                         }
                     }
                 }
             }
             _ => {
-                warn!("Unhandled API response: {:?}", response);
+                // `Display`: the kind and contract key, never the state.
+                warn!("Unhandled API response: {}", response);
             }
         }
         Ok(flags)
@@ -669,8 +829,39 @@ impl ResponseHandler {
 /// single wave. Waves run sequentially, so each wave also gets a fresh response
 /// timeout — a slow first-time delegate WASM compile can't time out later rooms.
 const ROOM_LOAD_CONCURRENCY: usize = 16;
+
+/// One legacy generation's per-room slot fan-out at a time (freenet/river#809).
+pub(crate) static LEGACY_SLOT_FETCH: std::sync::LazyLock<futures::lock::Mutex<()>> =
+    std::sync::LazyLock::new(|| futures::lock::Mutex::new(()));
+
+// What one client can have in the node's shared delegate admission queue
+// (capped at 100 for every client and delegate together, freenet-core
+// `fair_queue.rs`) on the first load after a re-key: a sweep wave, one slot
+// fan-out, and a marker-prefetch wave. Kept to half the cap, leaving room for
+// other clients on a shared node (freenet/river#809).
+const _: () = assert!(
+    3 * crate::components::app::chat_delegate::SWEEP_WAVE_GENERATIONS
+        + ROOM_LOAD_CONCURRENCY
+        + super::delegate_migration::MARKER_PREFETCH_WAVE
+        <= 50
+);
 // `slice::chunks(0)` panics; pin the wave size as a valid chunk at compile time.
 const _: () = assert!(ROOM_LOAD_CONCURRENCY > 0);
+
+/// Test hook (example-data + no-sync builds only): the current delegate
+/// answers the outstanding listing (`beginListedLoad`) with only the
+/// `rooms_data` blob, and the room load runs as it would for that answer.
+/// Without a node the versioned blob read then fails: the read-error path of
+/// [`migrate_current_blob_to_per_room`]. Writes no load state of its own.
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub(crate) fn test_deliver_stored_rooms_blob_listing() {
+    note_current_list_response();
+    if claim_list_load() {
+        crate::util::safe_spawn_local(load_rooms_per_room(vec![ChatDelegateKey::new(
+            ROOMS_STORAGE_KEY.to_vec(),
+        )]));
+    }
+}
 
 /// Per-room room load (freenet/river#345 / #65). Reconstructs the in-memory
 /// `Rooms` from the current delegate's `room:<vk>` slot keys (+ `rooms_meta`)
@@ -687,8 +878,8 @@ const _: () = assert!(ROOM_LOAD_CONCURRENCY > 0);
 /// the bytes are the raw `RoomSlot` / `RoomsMeta` CBOR.
 ///
 /// Three cases by what the List contains:
-/// * **per-room keys present** → current delegate is authoritative: mark legacy
-///   migration done, fetch every slot + meta, hydrate.
+/// * **per-room keys present** → fetch every slot + meta, hydrate; re-run the
+///   sweep only if the migration journal reports an interrupted import.
 /// * **no per-room keys, but a single `rooms_data` blob** → a pre-per-room
 ///   snapshot under the current delegate (defensive; normally the new delegate
 ///   key is empty on first upgrade): read it, hydrate, then re-save so it
@@ -721,6 +912,9 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             // probe was skipped (nothing is coming — the fast path for a returning
             // empty user). The universal backstop (armed in `set_up_chat_delegate`)
             // guarantees termination if the probe finds nothing.
+            // The current delegate lists no rooms: its room set is complete
+            // (empty), so nothing it holds can be overwritten by a migration.
+            mark_room_set_complete(worker.attempt());
             let fired = fire_legacy_migration_request().await;
             worker.set_load_state(load_state_after_probe_legacy(fired));
         }
@@ -735,27 +929,8 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
         LoadPlan::PerRoom {
             mut room_vks,
             has_meta,
+            has_blob,
         } => {
-            // Was a prior legacy migration interrupted before it finished writing
-            // every per-room key? If so, the set we're about to load may be
-            // missing rooms the legacy delegate still holds, and we must NOT mark
-            // migration done — we re-run the legacy fill below to recover them
-            // (freenet/river#345 follow-up). Otherwise the per-room set is
-            // authoritative: mark done so we never probe legacy (#253 — a stale
-            // legacy response could clobber newer state). The decision is a pure,
-            // unit-tested function (`decide_per_room_load_action`).
-            let migration_interrupted = is_legacy_migration_in_progress();
-            let action = decide_per_room_load_action(migration_interrupted);
-            if action.mark_done {
-                // SYNCHRONOUS, deliberately — see the rooms_data door above.
-                // The per-room set being authoritative is precisely the
-                // freenet/river#253 condition under which legacy must never be
-                // probed; a deferred seal here is cancellable by a reconnect and
-                // would re-open that. When this fires, `migration_interrupted`
-                // is false, so no recovery re-probe is pending either.
-                mark_legacy_migration_done();
-            }
-
             // Defensive dedup (PR #419 review): the concurrent fan-out registers
             // every per-room waiter under its bare `room_storage_key` in the
             // single-waiter `PENDING_REQUESTS` map, so a duplicate `vk` would
@@ -856,12 +1031,22 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                         }
                     },
                     Ok(ChatDelegateResponseMsg::GetResponse { value: None, .. }) => {
-                        // Listed in the index but the value is gone — a DEFINITIVE
-                        // "no value", a legitimate skip, NOT a fetch failure.
-                        warn!("Room key {:?} listed but value missing", vk);
+                        // Listed in the index but no value: a FETCH FAILURE
+                        // (freenet/river#763 review A1). River has never sent
+                        // a DeleteRequest, and the delegate indexes a key only
+                        // after storing it, so a listed key with no value is a
+                        // read fault (freenet-core#5857 reports one as "not
+                        // found"), never a deleted room.
+                        warn!("Room key {:?} listed but value missing (read fault)", vk);
+                        had_fetch_error = true;
+                        worker.mark_fetch_failure();
                     }
                     Ok(other) => {
-                        error!("Unexpected response loading room {:?}: {:?}", vk, other);
+                        error!(
+                            "Unexpected response loading room {:?}: {}",
+                            vk,
+                            describe_delegate_response(&other)
+                        );
                         had_fetch_error = true;
                         worker.mark_fetch_failure();
                     }
@@ -884,12 +1069,19 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                     }) => match from_reader::<RoomsMeta, _>(&bytes[..]) {
                         Ok(meta) => Some(meta),
                         Err(e) => {
+                            // An incomplete room set (#763 review A1): the
+                            // meta carries tombstone-independent view state a
+                            // migration would otherwise save over.
                             error!("Unparseable rooms_meta: {}", e);
+                            had_fetch_error = true;
+                            worker.mark_fetch_failure();
                             None
                         }
                     },
                     Ok(_) => {
-                        warn!("rooms_meta listed but value missing");
+                        warn!("rooms_meta listed but value missing (read fault)");
+                        had_fetch_error = true;
+                        worker.mark_fetch_failure();
                         None
                     }
                     Err(e) => {
@@ -899,6 +1091,7 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                         // connection would fail too). Mark it so the load resolves
                         // to LoadFailed rather than a silent Empty.
                         error!("Failed to load rooms_meta: {}", e);
+                        had_fetch_error = true;
                         worker.mark_fetch_failure();
                         None
                     }
@@ -907,6 +1100,14 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                 None
             };
 
+            // The current delegate holds exactly these bytes: let the save that
+            // follows hydration skip any room hydration left unchanged instead
+            // of re-reading every room's full value (freenet/river#757).
+            seed_saved_slots_from_load(&slots, meta.as_ref());
+            let identity_sources = meta
+                .as_ref()
+                .map(|m| m.identity_sources.clone())
+                .unwrap_or_default();
             let loaded = reconstruct_rooms(slots, meta);
             // Capture emptiness BEFORE `loaded` is moved into hydrate, for the
             // authoritative terminal decision below.
@@ -918,6 +1119,33 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                 worker.attempt(),
             ) {
                 schedule_subscription_timeout_check();
+            }
+            // Give each migrated identity its legacy source rank back. Deferred
+            // AFTER hydrate's (deferred, FIFO) merge, which records the rooms
+            // at the current rank; the walk only runs once the load settles
+            // (freenet/river#768 review B3).
+            if !identity_sources.is_empty() {
+                crate::util::defer(move || {
+                    crate::components::app::chat_delegate::with_identity_source_ranks(|ranks| {
+                        crate::room_data::restore_identity_ranks(
+                            &mut ranks.identity,
+                            &identity_sources,
+                            crate::components::app::chat_delegate::legacy_delegate_pairs(),
+                            current_delegate_source_rank(),
+                        )
+                    });
+                });
+            }
+            // Every listed slot and `rooms_meta` answered and decoded: this
+            // attempt holds the whole current room set, so the journaled walk
+            // may merge into it and save (freenet/river#763 review A1). Set
+            // from a `defer` queued AFTER hydrate's merge and the rank restore
+            // (FIFO), so the latch cannot vouch for a set whose hydration has
+            // not landed (dioxus-signal-safety.md, readiness latches; #768
+            // round 2 item 2).
+            if !had_fetch_error {
+                let attempt = worker.attempt();
+                crate::util::defer(move || mark_room_set_complete(attempt));
             }
 
             // freenet/river#397 (Codex review 4): the current delegate's per-room
@@ -934,9 +1162,30 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                 had_fetch_error,
             ));
 
+            // Was a prior migration interrupted before it finished writing every
+            // per-room key (freenet/river#760)? The migration journal says so
+            // durably (`interrupted_import()` on the status this load's `begin`
+            // returned, freenet/river#763), where the `localStorage` flag it
+            // replaced could not persist in the gateway iframe. A
+            // current-delegate `rooms_data` blob beside per-room keys means its
+            // explosion may have been cut short too (only possible for a
+            // pre-per-room current delegate). Decided AFTER the load resolved
+            // its display state, so waiting for `begin` delays nothing visible.
+            //
+            // Never over a room set that failed to load: a re-run merges older
+            // copies and re-saves, and the save keeps the in-memory identity of
+            // a room whose stored slot this load could not read, overwriting it
+            // (freenet/river#595's chain). The journal keeps the import flagged,
+            // so a later load recovers.
+            let interrupted = has_blob || interrupted_import_for_recovery().await;
+            let action = decide_per_room_load_action(interrupted && !had_fetch_error);
+
             // Recover from an interrupted migration by re-running it to pick up
             // any room whose per-room key wasn't written before the previous
-            // attempt was cut short. `migrate_current_blob_to_per_room`
+            // attempt was cut short. (The journaled walk, which runs on every
+            // load while the journal is incomplete, recovers them too; this
+            // re-run adds the sweep's full hydrate orchestration: subscriptions,
+            // signing keys, actions state.) `migrate_current_blob_to_per_room`
             // dispatches to whichever source applies — a current-delegate
             // `rooms_data` blob (re-explode) or, when there's none (the common
             // case), the legacy delegates via `fire_legacy_migration_request`.
@@ -955,13 +1204,13 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             //   case — same room key under a different signing key — keeps the
             //   local copy per `reconcile_room_present`; recovery does not widen
             //   that pre-existing behavior.)
-            // - On a successful full re-save the in-progress flag is cleared and
-            //   migration is marked done, so recovery converges. If the legacy
-            //   delegate is genuinely empty or no longer installed, nothing is
-            //   recovered and the flag persists; the next session re-probes once
-            //   — the SAME bounded, harmless cost the existing empty-legacy path
-            //   already pays (see the `is_legacy_delegate` no-`rooms_data` branch
-            //   above). No data loss, no spam loop.
+            // - Recovery converges when the journaled walk resolves the
+            //   interrupted predecessor (its data then in the current delegate).
+            //   If the legacy delegate is genuinely empty or no longer installed,
+            //   nothing is recovered and the journal keeps the import flagged;
+            //   the next session re-probes once — the SAME bounded, harmless cost
+            //   the existing empty-legacy path already pays. No data loss, no
+            //   spam loop.
             if action.recover && arm_legacy_migration_recovery() {
                 info!("Prior migration was interrupted — re-running to recover any stranded rooms");
                 // Background re-fill: the initial per-room load already resolved
@@ -981,6 +1230,8 @@ enum LoadPlan {
     PerRoom {
         room_vks: Vec<ed25519_dalek::VerifyingKey>,
         has_meta: bool,
+        /// A `rooms_data` blob is ALSO stored (see `load_rooms_per_room`).
+        has_blob: bool,
     },
     /// No per-room keys, but a single legacy `rooms_data` blob under the current
     /// delegate — read it and explode it into per-room keys.
@@ -1008,7 +1259,11 @@ fn plan_load_from_keys(keys: &[ChatDelegateKey]) -> LoadPlan {
         }
     }
     if !room_vks.is_empty() {
-        LoadPlan::PerRoom { room_vks, has_meta }
+        LoadPlan::PerRoom {
+            room_vks,
+            has_meta,
+            has_blob: has_legacy_blob,
+        }
     } else if has_legacy_blob {
         LoadPlan::MigrateCurrentBlob
     } else {
@@ -1019,8 +1274,8 @@ fn plan_load_from_keys(keys: &[ChatDelegateKey]) -> LoadPlan {
 /// Reconstruct an in-memory [`Rooms`] from decoded per-room slots plus the
 /// optional [`RoomsMeta`]. Pure (no I/O) so the per-room load round-trip is
 /// unit-testable: `Present` → `map`, `Tombstone` → `removed_rooms`, then
-/// `apply_meta` layers the view preferences (and prunes `room_order` to present
-/// rooms).
+/// `apply_meta` layers the view preferences (and drops left rooms from
+/// `room_order`).
 fn reconstruct_rooms(
     slots: Vec<(ed25519_dalek::VerifyingKey, RoomSlot)>,
     meta: Option<RoomsMeta>,
@@ -1072,11 +1327,9 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
             value: Some(bytes), ..
         }) => match from_reader::<Rooms, _>(&bytes[..]) {
             Ok(loaded) => {
-                // Mark in progress BEFORE the explosion save; only mark done once
-                // it fully succeeds — otherwise a partial explosion would strand
-                // rooms on the next per-room load (freenet/river#345 follow-up,
-                // same hazard as the legacy-delegate path).
-                mark_legacy_migration_in_progress();
+                // A partial explosion is recovered on the next load: the blob
+                // stays beside the per-room keys it produced, and a per-room load
+                // that sees both re-runs it (`LoadPlan::PerRoom::has_blob`).
                 // freenet/river#397: a current-delegate blob explosion is a
                 // migration. Set `Migrating` BEFORE hydrate merges the rooms so a
                 // re-render lands on the "Migrating…" state before the list fills.
@@ -1108,6 +1361,14 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
                 if had_rooms {
                     schedule_subscription_timeout_check();
                 }
+                // The current delegate's only room data is this blob, read
+                // whole: the set is complete (the recovery re-run is called
+                // from a per-room load, which records its own). Deferred after
+                // hydrate's merge, so it cannot vouch before it lands.
+                if !recovery {
+                    let attempt = worker.attempt();
+                    crate::util::defer(move || mark_room_set_complete(attempt));
+                }
                 // Explode into per-room keys (non-destructive: blob stays).
                 // hydrate defers the ROOMS merge via `defer()` (setTimeout 0),
                 // so the save MUST also be deferred — a direct `.await` here
@@ -1123,8 +1384,6 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
                 crate::util::safe_spawn_local(async move {
                     match save_rooms_to_delegate().await {
                         Ok(_) => {
-                            clear_legacy_migration_in_progress();
-                            request_legacy_seal_on_quiescence();
                             // Resolve to `Loaded` only if we merged live rooms;
                             // otherwise let the backstop own the terminal.
                             if had_rooms {
@@ -1133,8 +1392,8 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
                         }
                         Err(e) => {
                             error!("Failed to explode single blob into per-room keys: {}", e);
-                            // Leave the in-progress flag set so the next load
-                            // re-runs the fill. Same had_rooms gate as the Ok arm.
+                            // The blob stays, so the next load re-runs the
+                            // fill. Same had_rooms gate as the Ok arm.
                             if had_rooms {
                                 set_load_state_if_current(attempt, RoomsLoadState::Loaded);
                             }
@@ -1142,10 +1401,7 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
                     }
                 });
             }
-            // A corrupt current-delegate blob is unparseable. We intentionally do
-            // NOT mark migration done (a corrupt blob is not proof there's nothing
-            // to migrate) and do NOT touch the in-progress flag — if a prior
-            // migration left it set, the next session re-runs recovery, and the
+            // A corrupt current-delegate blob is unparseable. The
             // already-loaded per-room keys remain intact.
             Err(e) => {
                 error!("Failed to deserialize current-delegate rooms blob: {}", e);
@@ -1177,11 +1433,16 @@ async fn migrate_current_blob_to_per_room(recovery: bool) {
             // `LoadPlan::MigrateCurrentBlob`, i.e. the current delegate's index
             // LISTED a `rooms_data` key, so the blob exists — a SEND failure
             // reading it is known-stored-data that failed to load. Mark the failure
-            // (attempt-scoped, review 7) so the worker's settlement resolves to
-            // LoadFailed rather than a silent Empty. (Display is masked by `List`
-            // if rooms are concurrently present.)
+            // (attempt-scoped, review 7).
+            //
+            // The initial load settles here even with cached rooms showing
+            // (see `on_current_list_refused`). The recovery re-run starts after
+            // a per-room load has settled and stays background-only.
             warn!("Failed to read current-delegate rooms blob: {}", e);
             worker.mark_fetch_failure();
+            if !recovery {
+                worker.set_load_state(RoomsLoadState::LoadFailed);
+            }
         }
     }
 }
@@ -1209,17 +1470,23 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
     // (review 7): `worker.*` calls no-op for a stale worker.
     let worker = LoadWorkerGuard::new();
     let (room_vks, has_meta) = match plan_load_from_keys(&keys) {
-        LoadPlan::PerRoom { room_vks, has_meta } => (room_vks, has_meta),
+        LoadPlan::PerRoom {
+            room_vks, has_meta, ..
+        } => (room_vks, has_meta),
         // No per-room keys on this legacy delegate — its single blob (if any) is
         // handled by the fixed rooms_data probe. Nothing per-room to migrate, so
         // do NOT touch the load state here (freenet/river#397 Codex review 2: an
         // EMPTY legacy index must not show Migrating).
         LoadPlan::MigrateCurrentBlob | LoadPlan::ProbeLegacy => return,
     };
+    // This generation holds per-room copies: note it for the legacy-copy
+    // cleanup now, before waiting for the slot fan-out, so the cleanup (which
+    // starts once the sweep stops pacing) includes it (`legacy_cleanup`).
+    super::legacy_cleanup::note_legacy_data_seen(legacy_key.bytes());
 
     // freenet/river#397 Codex review 2/4 (P1): the legacy index is NON-EMPTY, so
     // rooms provably exist under the old delegate key. Announce `Migrating`
-    // BEFORE the sequential fetch loop below — otherwise the state stays
+    // BEFORE the fetch loop below — otherwise the state stays
     // `Loading` through the whole fetch window and the 60s backstop could flip it
     // to a terminal despite that positive evidence. `Migrating` is not rescued
     // early by the backstop. On an all-empty/all-failed result this writes NOTHING
@@ -1234,24 +1501,71 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
         room_vks.len()
     );
     let mut slots: Vec<(ed25519_dalek::VerifyingKey, RoomSlot)> = Vec::new();
-    for vk in room_vks {
-        match send_delegate_request_to(
-            legacy_key.clone(),
-            ChatDelegateRequestMsg::GetRequest {
-                key: ChatDelegateKey::new(room_storage_key(&vk)),
-            },
-        )
-        .await
-        {
+    // The migration journal's item count (freenet-migrate#47), in the walk's
+    // unit: pairs its `fetch_secrets` returns. Count only keys that answered
+    // with a value, parsed or not: a lower bound, which is safe. NOT the listed
+    // index (a stale entry answers `None`, and a count above the walk's export
+    // keeps the predecessor pending for good) and NOT rooms inside a
+    // `rooms_data` blob (one item to the walk).
+    let mut items_read: u32 = 0;
+    // Fetched in concurrent waves, as the current delegate's per-room load is
+    // (`ROOM_LOAD_CONCURRENCY`): one round trip per room held the first load
+    // after a re-key for N round trips (freenet/river#809). Each waiter is
+    // scoped to this legacy delegate and its room key, so it is distinct from
+    // every other in flight, once duplicates are dropped (as the current
+    // delegate's load does). One generation fans out at a time: a long-time
+    // user's rooms sit in many generations, and several fan-outs at once would
+    // overflow the node's shared delegate queue (see `LEGACY_SLOT_FETCH`).
+    let room_vks = {
+        let mut seen = std::collections::HashSet::with_capacity(room_vks.len());
+        let mut room_vks = room_vks;
+        room_vks.retain(|vk| seen.insert(vk.to_bytes()));
+        room_vks
+    };
+    let slot_fetch = LEGACY_SLOT_FETCH.lock().await;
+    let mut responses: Vec<(
+        ed25519_dalek::VerifyingKey,
+        Result<ChatDelegateResponseMsg, String>,
+    )> = Vec::with_capacity(room_vks.len());
+    for wave in room_vks.chunks(ROOM_LOAD_CONCURRENCY) {
+        let mut pending = Vec::with_capacity(wave.len());
+        for vk in wave {
+            match enqueue_delegate_request_to(
+                legacy_key.clone(),
+                ChatDelegateRequestMsg::GetRequest {
+                    key: ChatDelegateKey::new(room_storage_key(vk)),
+                },
+            )
+            .await
+            {
+                Ok(p) => pending.push((*vk, p)),
+                Err(e) => responses.push((*vk, Err(e))),
+            }
+        }
+        responses.extend(
+            futures::future::join_all(
+                pending
+                    .into_iter()
+                    .map(|(vk, p)| async move { (vk, await_delegate_response(p).await) }),
+            )
+            .await,
+        );
+    }
+    drop(slot_fetch);
+    for (vk, response) in responses {
+        match response {
             Ok(ChatDelegateResponseMsg::GetResponse {
                 value: Some(bytes), ..
-            }) => match from_reader::<RoomSlot, _>(&bytes[..]) {
-                Ok(slot) => slots.push((vk, slot)),
-                Err(e) => {
-                    error!("Unparseable legacy room slot for {:?}: {}", vk, e);
-                    worker.mark_fetch_failure();
+            }) => {
+                items_read = items_read.saturating_add(1);
+                match from_reader::<RoomSlot, _>(&bytes[..]) {
+                    Ok(slot) => slots.push((vk, slot)),
+                    Err(e) => {
+                        error!("Unparseable legacy room slot for {:?}: {}", vk, e);
+                        worker.mark_fetch_failure();
+                    }
                 }
-            },
+            }
             Ok(ChatDelegateResponseMsg::GetResponse { value: None, .. }) => {
                 // Definitive "no value for this key" — a legitimate skip, NOT a
                 // fetch failure.
@@ -1263,10 +1577,8 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
                 // mirror the current-delegate per-room path (review 10 P2#2), or a
                 // listed room silently fails to materialize and the idle resolver
                 // shows a false Empty.
-                error!(
-                    "Unexpected response loading legacy room {:?}: {:?}",
-                    vk, other
-                );
+                let reply = describe_delegate_response(&other);
+                error!("Unexpected response loading legacy room {vk:?}: {reply}");
                 worker.mark_fetch_failure();
             }
             Err(e) => {
@@ -1287,7 +1599,10 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
         {
             Ok(ChatDelegateResponseMsg::GetResponse {
                 value: Some(bytes), ..
-            }) => from_reader::<RoomsMeta, _>(&bytes[..]).ok(),
+            }) => {
+                items_read = items_read.saturating_add(1);
+                from_reader::<RoomsMeta, _>(&bytes[..]).ok()
+            }
             // A transport Err on the legacy meta send is a connection failure
             // (the slot GETs on the same connection fail too) — mark it (review 9
             // send-side audit); a definitive Ok(None) is a legitimate skip.
@@ -1313,17 +1628,66 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
         return;
     }
 
+    // Flag the import in the migration journal BEFORE the merge, with the count
+    // read above (freenet/river#763). A refusal skips this delegate on this load;
+    // its rooms stay in the predecessor and the journaled walk or a later load
+    // imports them.
+    if !sweep_may_merge(&legacy_key, Some(items_read)).await {
+        // Known-stored rooms not merged on this load: Retry, never a false
+        // "no rooms" (#768 review A2).
+        worker.mark_fetch_failure();
+        return;
+    }
+
     // is_legacy_delegate = true: skip legacy cursor restore, and trigger the
-    // re-save to the CURRENT delegate (which also marks legacy migration done and
-    // resolves the load state to `Loaded` on the re-save's success/`Err` arms).
+    // re-save to the CURRENT delegate (which resolves the load state to
+    // `Loaded` on the re-save's success/`Err` arms).
+    let identity_sources = meta
+        .as_ref()
+        .map(|m| m.identity_sources.clone())
+        .unwrap_or_default();
+    let source_rank = source_rank_for_delegate_key(legacy_key.bytes());
     let loaded = reconstruct_rooms(slots, meta);
-    if hydrate_loaded_rooms(
-        loaded,
-        true,
-        source_rank_for_delegate_key(legacy_key.bytes()),
-        worker.attempt(),
-    ) {
+    if hydrate_loaded_rooms(loaded, true, source_rank, worker.attempt()) {
         schedule_subscription_timeout_check();
+    }
+    // The predecessor's own provenance for the identities it supplied: lower
+    // them to the older generation that really supplied them, after hydrate's
+    // deferred merge (FIFO), as the walk does (#768 round 2 item 4).
+    if !identity_sources.is_empty() {
+        crate::util::defer(move || {
+            crate::components::app::chat_delegate::with_identity_source_ranks(|ranks| {
+                crate::room_data::lower_identity_ranks(
+                    &mut ranks.identity,
+                    &crate::room_data::identity_source_ranks(
+                        &identity_sources,
+                        crate::components::app::chat_delegate::legacy_delegate_pairs(),
+                    ),
+                    source_rank,
+                )
+            });
+        });
+    }
+}
+
+/// Ask the migration journal whether the sweep may merge data it read from the
+/// legacy delegate `legacy_key` (freenet/river#763): `note_app_import_started`
+/// flags the import first (journal + in-progress marker), so a tab killed
+/// mid-save leaves an interrupted import the next load recovers. A completed
+/// import is merged too, unflagged, through the same ranked, tombstone-safe
+/// merge (it fills a partial one; a room deleted since stays deleted). Any
+/// journal failure skips the merge on this load.
+async fn sweep_may_merge(legacy_key: &DelegateKey, items: Option<u32>) -> bool {
+    sweep_write_allows_merge(gate_sweep_import_retrying(legacy_key, items).await)
+}
+
+/// The journal's answer as the sweep's yes/no. A `Skip` must never merge: an
+/// unflagged merge that a killed tab interrupts leaves a partial import no
+/// later load knows to recover.
+fn sweep_write_allows_merge(write: SweepWrite) -> bool {
+    match write {
+        SweepWrite::Merge | SweepWrite::MergeUnflagged => true,
+        SweepWrite::Skip => false,
     }
 }
 
@@ -1344,21 +1708,95 @@ fn empty_rooms() -> Rooms {
 /// `rooms_awaiting_subscription()`. Mirrors the `flags.subscriptions_initiated`
 /// branch of the message loop, which the per-room path (running off-loop) can't
 /// reach via `flags`.
-fn schedule_subscription_timeout_check() {
-    let tx = crate::components::app::SYNCHRONIZER
-        .read()
-        .get_message_sender();
+pub(crate) fn schedule_subscription_timeout_check() {
+    arm_timeout_pass(super::constants::REPUT_DELAY_MS + 1000);
+}
+
+/// Arm the one pending timeout pass, `delay_ms` from now, unless one is armed
+/// already: any number of requests (one per room at startup) share a single
+/// timer, so N rooms cost one pass, not N. A pass that finds rooms still
+/// waiting arms the next one itself ([`arm_next_timeout_pass`]), which is what
+/// keeps a room whose request went out after the timer was armed covered.
+fn arm_timeout_pass(delay_ms: u64) {
+    arm_timeout_pass_at(crate::components::app::sync_info::now_ms(), delay_ms);
+}
+
+/// [`arm_timeout_pass`] with the time it was decided at. An armed timer is kept
+/// only if it is due no later than this request's: a request made while a
+/// timer far in the future is armed (a paused room's) gets its own earlier
+/// timer, and the later one then fires as a harmless extra pass.
+fn arm_timeout_pass_at(now: f64, delay_ms: u64) {
+    let due = now + delay_ms as f64;
+    // An armed timer that is long overdue never fired (its task was lost):
+    // treat it as not armed rather than disarm the mechanism for good.
+    let armed = TIMEOUT_PASS_AT.with(|at| at.get());
+    if armed.is_some_and(|t| now <= t + TIMEOUT_PASS_GRACE_MS && t <= due) {
+        return;
+    }
+    TIMEOUT_PASS_AT.with(|at| at.set(Some(due)));
+    #[cfg(test)]
+    SCHEDULED_TIMEOUT_PASSES.with(|n| n.borrow_mut().push(delay_ms));
     crate::util::safe_spawn_local(async move {
-        crate::util::sleep(std::time::Duration::from_millis(
-            super::constants::REPUT_DELAY_MS + 1000,
-        ))
-        .await;
-        if let Err(e) =
-            tx.unbounded_send(super::freenet_synchronizer::SynchronizerMessage::ProcessRooms)
-        {
-            error!("Failed to schedule subscription timeout check: {}", e);
+        crate::util::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        crate::util::defer(move || {
+            let tx = crate::components::app::SYNCHRONIZER
+                .read()
+                .get_message_sender();
+            timeout_pass_fired(Some(due), || {
+                if let Err(e) = tx
+                    .unbounded_send(super::freenet_synchronizer::SynchronizerMessage::ProcessRooms)
+                {
+                    error!("Failed to schedule subscription timeout check: {}", e);
+                }
+            });
+        });
+    });
+}
+
+/// The timer elapsed: free the slot if it is still this timer's, then request
+/// the pass. (`None`: the test seam, which owns the slot.)
+fn timeout_pass_fired(due: Option<f64>, request_pass: impl FnOnce()) {
+    TIMEOUT_PASS_AT.with(|at| {
+        if due.is_none() || at.get() == due {
+            at.set(None);
         }
     });
+    request_pass();
+}
+
+/// Called by a pass once it has settled the rooms that were due: arm a timer
+/// for the earliest room still waiting (a request sent after the last timer,
+/// or a room paused after repeated failures), if any.
+pub(crate) fn arm_next_timeout_pass() {
+    let now = crate::components::app::sync_info::now_ms();
+    let next = crate::components::app::sync_info::SYNC_INFO
+        .try_read()
+        .ok()
+        .and_then(|si| si.next_timeout_delay_ms(now));
+    if let Some(delay_ms) = next {
+        arm_timeout_pass_at(now, delay_ms);
+    }
+}
+
+/// How long past its time an armed timer is trusted before it is replaced.
+const TIMEOUT_PASS_GRACE_MS: f64 = 30_000.0;
+
+thread_local! {
+    /// When the pending timeout pass is due (ms); `None` when none is armed.
+    static TIMEOUT_PASS_AT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+// Test seam: the delays of the timeout passes armed on this thread, in order.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCHEDULED_TIMEOUT_PASSES: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test seam: run the timer's firing step without a browser timer.
+#[cfg(test)]
+pub(crate) fn fire_timeout_pass_for_test(request_pass: impl FnOnce()) {
+    timeout_pass_fired(None, request_pass);
 }
 
 /// Hydrate the in-memory `ROOMS` signal from a `Rooms` value assembled from the
@@ -1529,10 +1967,30 @@ fn hydrate_loaded_rooms_with_authority(
         .copied()
         .filter(|k| !tombstoned.contains(k))
         .collect();
+    // These rooms have been on the network before, so their first subscribe
+    // can try a code-free GET rather than re-uploading the contract
+    // (freenet/river#757). Deferred AHEAD of the merge below (`defer` is FIFO),
+    // so no `process_rooms` can see a room before it is marked.
+    let known_keys = room_keys.clone();
+    crate::util::defer(move || {
+        SYNC_INFO.with_mut(|sync_info| {
+            for key in known_keys {
+                sync_info.mark_known_on_network(key);
+            }
+        });
+    });
+
+    // The DMs this copy carries, for the read-cutoff plan once it is merged
+    // (freenet/river#801; see `dm_cutoff_plan`). Captured here because the
+    // merge consumes `loaded_rooms`.
+    let incoming_dms = crate::components::direct_messages::SnapshotDmSeen::of(&loaded_rooms);
+
     // Merge the loaded rooms with the current rooms
     let loaded_keys = room_keys.clone();
     crate::util::defer(move || {
         ROOMS.with_mut(|current_rooms| {
+            let identity_watch =
+                crate::components::direct_messages::IdentityWatch::before(current_rooms);
             // Ranked by SOURCE, not arrival order (freenet/river#527): the
             // legacy fan-out hydrates from every delegate generation at once,
             // so an identity conflict is decided by which generation the copy
@@ -1558,6 +2016,14 @@ fn hydrate_loaded_rooms_with_authority(
             } else {
                 info!("Successfully merged rooms from delegate");
             }
+            crate::components::direct_messages::commit_dm_cutoff_plan(
+                crate::components::direct_messages::dm_cutoff_plan(
+                    &incoming_dms,
+                    &identity_watch,
+                    authority,
+                    current_rooms,
+                ),
+            );
             // freenet/river#590: tell the SAVE path about any room the ranked
             // merge just brought back. It cannot infer it — `MergeRanks` is never
             // persisted and `RoomSlot::Tombstone` carries no rank, so
@@ -1652,13 +2118,6 @@ fn hydrate_loaded_rooms_with_authority(
                 }
             }
         });
-    });
-
-    // Mark current room as read since user is viewing it
-    // (must be after merge so room data exists)
-    crate::util::defer(|| {
-        mark_current_room_as_read();
-        update_document_title();
     });
 
     // Migrate signing keys to delegate for each loaded room.
@@ -1893,9 +2352,12 @@ fn hydrate_loaded_rooms_with_authority(
     // right thing per room: imported rooms
     // (default placeholder state) GET with
     // return_contract_code=true; full-state
-    // rooms PUT with subscribe=true. Both cache
-    // the contract WASM on the node BEFORE any
-    // subscribe, so the subscription succeeds.
+    // rooms GET with subscribe=true and no
+    // code (freenet/river#757), re-seeding
+    // with a PUT if the network lacks them.
+    // Each makes the node cache the contract
+    // WASM itself, so the subscription
+    // succeeds.
     let had_loaded_rooms = !room_keys.is_empty();
     info!(
         "Scheduling initial sync for {} rooms loaded from delegate",
@@ -1919,14 +2381,13 @@ fn hydrate_loaded_rooms_with_authority(
     // If this was from the legacy delegate, save to the new delegate
     if is_legacy_delegate {
         info!("Migrating room data from legacy delegate to new delegate");
-        // Mark the migration in progress BEFORE the re-save. The save writes one
-        // per-room key at a time, so an interrupted migration (a per-room CAS
-        // failure, or the tab closing mid-save) can leave a PARTIAL per-room set.
-        // If we don't record that, the next load takes the per-room path and
-        // never re-probes legacy, stranding any room whose key wasn't written
-        // until the user rejoins (freenet/river#345 follow-up). The flag stays
-        // set until a FULL re-save succeeds, so the next load knows to re-fill.
-        mark_legacy_migration_in_progress();
+        // The save writes one per-room key at a time, so an interrupted
+        // migration (a per-room CAS failure, or the tab closing mid-save) can
+        // leave a PARTIAL per-room set (freenet/river#760). The caller flagged
+        // this import in the migration journal BEFORE the merge
+        // (`sweep_may_merge` -> `note_app_import_started`), so the next load's
+        // `begin` reports it interrupted until the journaled walk resolves the
+        // predecessor, and the load re-runs the fill (freenet/river#763).
         // freenet/river#397 Codex review 4: only resolve to `Loaded` when this
         // legacy re-save actually merged live rooms. A zero-live-room / empty
         // legacy result writes NOTHING to the global state — so a concurrent
@@ -1937,17 +2398,8 @@ fn hydrate_loaded_rooms_with_authority(
             match save_rooms_to_delegate().await {
                 Ok(_) => {
                     info!("Successfully migrated room data to new delegate");
-                    clear_legacy_migration_in_progress();
-                    // Seal only once the whole legacy fan-out has gone quiet —
-                    // NOT here (freenet/river#527). Every generation is probed
-                    // at once; sealing on the FIRST one to finish its re-save
-                    // ends the migration for good while newer generations may
-                    // still be answering. If the tab closed in that window, the
-                    // current delegate was left holding the older copy, it is
-                    // now non-empty, and no later session ever re-probes — which
-                    // is what turned a transient identity rollback into a
-                    // permanent one.
-                    request_legacy_seal_on_quiescence();
+                    // Nothing is sealed here: the journaled walk resolves the
+                    // predecessor once its data is durable (freenet/river#763).
                     // Review 11: this runs after the save await, so gate on the
                     // captured attempt (a reconnect/retry may have superseded us).
                     if had_loaded_rooms {
@@ -1956,7 +2408,8 @@ fn hydrate_loaded_rooms_with_authority(
                 }
                 Err(e) => {
                     error!("Failed to migrate room data to new delegate: {}", e);
-                    // Leave the in-progress flag set so the next load re-fills.
+                    // The journal still flags the import, so the next load
+                    // re-fills.
                     if had_loaded_rooms {
                         set_load_state_if_current(attempt, RoomsLoadState::Loaded);
                     }
@@ -1972,6 +2425,38 @@ fn hydrate_loaded_rooms_with_authority(
 /// serialized `OutboundDmStore`, and — when the response came from a
 /// legacy delegate — schedules a save so the migrated entries land
 /// under the current delegate's key.
+///
+/// **Marks the hydration latch for the CURRENT delegate (freenet/river#530).**
+/// Every return path for `!is_legacy_delegate` schedules
+/// [`mark_outbound_dms_hydrated`] via [`crate::util::defer`] — including
+/// "no blob" (an empty disk is still an authoritative baseline for a new
+/// user) and a deserialize failure (the blob is unreadable either way; the
+/// alternative is a save path stuck waiting forever).
+///
+/// **Why deferred, not called synchronously (skeptical review, round 2 on PR
+/// #670).** An earlier version set the latch SYNCHRONOUSLY here, reasoning
+/// that any caller checking it would necessarily do so only after yielding
+/// back to the event loop, by which point this function's own
+/// `hydrate_hidden_dm_threads` / `hydrate_outbound_dms_cache` calls (which
+/// only SCHEDULE their real signal writes via their own `defer`, rather than
+/// performing them inline) would have already run. That reasoning was
+/// unsound: "yielded back to the event loop" does not imply "after every
+/// already-scheduled MACROTASK" — a caller resumed via a MICROTASK (e.g. a
+/// `LiveImportSeam::flush` continuation already suspended on an `.await`)
+/// could observe the latch as `true` and read the signals before the merge
+/// macrotasks had actually executed, reproducing #530 in a rarer,
+/// timing-dependent form. Deferring the latch flip itself into its own
+/// macrotask fixes this structurally: since it is `defer()`-ed AFTER
+/// `hydrate_hidden_dm_threads` / `hydrate_outbound_dms_cache` in the `Ok`
+/// branch, `setTimeout(0)` macrotasks run FIFO, so this macrotask cannot
+/// execute — and therefore the latch cannot become `true` — until AFTER
+/// those two have already run their merges. No caller, microtask- or
+/// macrotask-scheduled, can observe `true` before the merge has happened,
+/// because the merge is a precondition of the flip existing at all. The
+/// "no blob" / parse-failure branches defer for the same reason, uniformly,
+/// even though they have no merge to wait for — so the invariant "the latch
+/// is only ever flipped from inside a deferred macrotask" holds without a
+/// branch-specific exception to remember.
 fn handle_outbound_dms_get_response(value: Option<Vec<u8>>, is_legacy_delegate: bool) {
     let Some(bytes) = value else {
         info!(
@@ -1982,12 +2467,23 @@ fn handle_outbound_dms_get_response(value: Option<Vec<u8>>, is_legacy_delegate: 
                 "current"
             }
         );
+        if !is_legacy_delegate {
+            crate::util::defer(mark_outbound_dms_hydrated);
+        }
         return;
     };
 
     match from_reader::<OutboundDmStore, _>(&bytes[..]) {
         Ok(store) => {
-            let hidden_count = hydrate_hidden_dm_threads(store.hidden_threads);
+            // A predecessor's archive entries are NOT imported here
+            // (freenet/river#776): the journaled walk imports every
+            // predecessor's DM store while the journal is incomplete, and only
+            // it knows which generation is the newest one holding archive data.
+            let hidden_count = if is_legacy_delegate {
+                0
+            } else {
+                hydrate_hidden_dm_threads(store.hidden_threads)
+            };
             let count = hydrate_outbound_dms_cache(store.entries);
             info!(
                 "Hydrated {} outbound-DM entries and {} hidden DM thread entries from {} delegate",
@@ -1999,6 +2495,9 @@ fn handle_outbound_dms_get_response(value: Option<Vec<u8>>, is_legacy_delegate: 
                     "current"
                 }
             );
+            if !is_legacy_delegate {
+                crate::util::defer(mark_outbound_dms_hydrated);
+            }
             if is_legacy_delegate && (count > 0 || hidden_count > 0) {
                 // Persist the merged cache under the current delegate
                 // key so subsequent loads find the data without
@@ -2032,6 +2531,9 @@ fn handle_outbound_dms_get_response(value: Option<Vec<u8>>, is_legacy_delegate: 
         }
         Err(e) => {
             error!("Failed to deserialize outbound-DMs blob: {}", e);
+            if !is_legacy_delegate {
+                crate::util::defer(mark_outbound_dms_hydrated);
+            }
         }
     }
 }
@@ -2109,8 +2611,776 @@ pub(crate) fn decide_current_room_restore(
     CurrentRoomRestore::Restore
 }
 
+/// Short, cheap fingerprint of a `DelegateKey` for logs.
+///
+/// `DelegateKey`'s `Debug` prints the 32-byte key as a decimal byte array, which
+/// is ~450 bytes of console text per line and is emitted on every delegate
+/// response. Nobody triages from the raw bytes; a stable prefix is enough to
+/// tell one delegate from another. freenet/river#569.
+pub(crate) fn delegate_key_fp(key: &freenet_stdlib::prelude::DelegateKey) -> String {
+    // Hex, not base58: `legacy_delegates.toml` records `delegate_key` in hex, so a
+    // fingerprint from a log greps directly against that registry. (`DelegateKey`'s
+    // own Display is base58 and would not.) No length suffix: `bytes()` is always
+    // the 32-byte hash.
+    let head: String = key
+        .bytes()
+        .iter()
+        .take(4)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    format!("{head}..")
+}
+
+/// A delegate storage key rendered for humans.
+///
+/// These keys are byte strings that are almost always UTF-8 names
+/// (`outbound_dms`, `rooms_meta`, `room:<base58 vk>`), so printing the text is
+/// both far cheaper than the byte array AND more useful for triage. Falls back
+/// to a length for genuinely binary keys.
+fn delegate_storage_key_str(key: &ChatDelegateKey) -> String {
+    /// Longest key text rendered. Every key today is a fixed constant or
+    /// `"room:" + bs58(vk)` (~49 chars), so this never truncates in practice; it
+    /// is here so the worst case is bounded by construction rather than by
+    /// assumption about who builds keys later.
+    const MAX: usize = 128;
+    match std::str::from_utf8(key.as_bytes()) {
+        // `is_control` also blocks \n and \r, so a key cannot inject a log line.
+        Ok(s) if s.chars().all(|c| !c.is_control()) => {
+            if s.len() <= MAX {
+                s.to_string()
+            } else {
+                // Cut on a char boundary at or below MAX bytes: slicing a
+                // multi-byte char in half panics, and this runs on every
+                // request in a debug build.
+                let mut cut = MAX;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}...({} bytes)", &s[..cut], s.len())
+            }
+        }
+        _ => format!("<{} bytes>", key.as_bytes().len()),
+    }
+}
+
+/// One-line summary of a delegate response, replacing its full `Debug`.
+///
+/// The `Debug` of a `ListResponse` prints every key as a decimal byte array. On a
+/// real account that measured **~401 KB per line across 39 lines, 98.5% of all
+/// console bytes River emits during startup** (freenet/river#569), and the
+/// per-key bytes were never what anyone read. This keeps the variant, the key
+/// names and the sizes -- everything the logs were actually used for.
+pub(crate) fn describe_delegate_response(r: &ChatDelegateResponseMsg) -> String {
+    use ChatDelegateResponseMsg as R;
+    match r {
+        R::GetResponse { key, value } => format!(
+            "GetResponse {{ key: {}, value: {} }}",
+            delegate_storage_key_str(key),
+            value
+                .as_ref()
+                .map_or("none".into(), |v| format!("{} bytes", v.len()))
+        ),
+        R::ListResponse { keys } => {
+            // Name every key but never their bytes: the key set is the point of a
+            // ListResponse, and there are tens of them, not thousands.
+            let names: Vec<String> = keys.iter().map(delegate_storage_key_str).collect();
+            format!(
+                "ListResponse {{ {} keys: [{}] }}",
+                names.len(),
+                names.join(", ")
+            )
+        }
+        R::StoreResponse {
+            key,
+            value_size,
+            result,
+        } => format!(
+            "StoreResponse {{ key: {}, value_size: {}, ok: {} }}",
+            delegate_storage_key_str(key),
+            value_size,
+            result.is_ok()
+        ),
+        R::DeleteResponse { key, result } => format!(
+            "DeleteResponse {{ key: {}, ok: {} }}",
+            delegate_storage_key_str(key),
+            result.is_ok()
+        ),
+        R::GetVersionedResponse {
+            key,
+            value,
+            generation,
+        } => format!(
+            "GetVersionedResponse {{ key: {}, value: {}, generation: {} }}",
+            delegate_storage_key_str(key),
+            value
+                .as_ref()
+                .map_or("none".into(), |v| format!("{} bytes", v.len())),
+            generation
+        ),
+        R::CasStoreResponse { key, result } => {
+            // `CasStoreResult::Conflict` carries `current_value: Option<Vec<u8>>` --
+            // the FULL stored blob. Debug-dumping it is a BIGGER line than the one
+            // this whole change removes (a per-room blob is ~343 KB in memory, so
+            // ~4x that as a decimal array), and `cas_write_delegate_key` retries, so
+            // one contended save emits several. The adjacent processing code already
+            // destructures this correctly; match it. freenet/river#569.
+            let r = match result {
+                CasStoreResult::Stored { generation } => format!("Stored {{ gen: {generation} }}"),
+                CasStoreResult::Conflict {
+                    current_generation,
+                    current_value,
+                } => format!(
+                    "Conflict {{ gen: {}, current: {} }}",
+                    current_generation,
+                    current_value
+                        .as_ref()
+                        .map_or("none".to_string(), |v| format!("{} bytes", v.len()))
+                ),
+                CasStoreResult::Failed(e) => format!("Failed({e})"),
+            };
+            format!(
+                "CasStoreResponse {{ key: {}, result: {} }}",
+                delegate_storage_key_str(key),
+                r
+            )
+        }
+        R::StoreSigningKeyResponse { room_key, result } => format!(
+            "StoreSigningKeyResponse {{ room: {}, ok: {} }}",
+            room_key_fp(room_key),
+            result.is_ok()
+        ),
+        R::GetPublicKeyResponse {
+            room_key,
+            public_key,
+        } => format!(
+            "GetPublicKeyResponse {{ room: {}, public_key: {} }}",
+            room_key_fp(room_key),
+            if public_key.is_some() {
+                "present"
+            } else {
+                "absent"
+            }
+        ),
+        R::SignResponse {
+            room_key,
+            request_id,
+            signature,
+        } => format!(
+            "SignResponse {{ room: {}, request_id: {:?}, ok: {} }}",
+            room_key_fp(room_key),
+            request_id,
+            signature.is_ok()
+        ),
+        R::EnsureRoomSubscriptionResponse {
+            room_owner_vk,
+            request_id,
+            result,
+        } => format!(
+            "EnsureRoomSubscriptionResponse {{ room: {}, request_id: {:?}, ok: {} }}",
+            room_key_fp(room_owner_vk),
+            request_id,
+            result.is_ok()
+        ),
+        // Deliberately NO catch-all arm. An exhaustive match makes a newly added
+        // variant a COMPILE error here, which is the only thing that reliably stops
+        // the next blob-carrying variant from being Debug-dumped -- a source pin
+        // cannot see a variant that does not exist yet. It also avoids
+        // `format!("{other:?}")`, which builds the entire Debug string in WASM
+        // before discarding all but the variant name.
+    }
+}
+
+/// One-line summary of a delegate REQUEST, replacing its full `Debug`: the
+/// variant, the storage key (as text, or its byte count), room fingerprints,
+/// request ids and payload LENGTHS. Never a stored value, a signing key or a
+/// payload to be signed: a `CasStoreRequest` can carry the viewer-only avatar
+/// seed, `StoreSigningKey` a member's private key, and a stored value a room's
+/// whole slot with its signing key, all of which the derived `Debug` prints.
+/// Exhaustive, no catch-all, so a new variant cannot fall through to `Debug`.
+pub(crate) fn describe_delegate_request(r: &ChatDelegateRequestMsg) -> String {
+    use ChatDelegateRequestMsg as Q;
+    let signed = |name: &str,
+                  room_key: &river_core::chat_delegate::RoomKey,
+                  request_id: &u64,
+                  payload: &[u8]| {
+        format!(
+            "{name} {{ room: {}, request_id: {request_id}, payload: {} bytes }}",
+            room_key_fp(room_key),
+            payload.len()
+        )
+    };
+    match r {
+        Q::StoreRequest { key, value } => format!(
+            "StoreRequest {{ key: {}, value: {} bytes }}",
+            delegate_storage_key_str(key),
+            value.len()
+        ),
+        Q::GetRequest { key } => format!("GetRequest {{ key: {} }}", delegate_storage_key_str(key)),
+        Q::DeleteRequest { key } => {
+            format!("DeleteRequest {{ key: {} }}", delegate_storage_key_str(key))
+        }
+        Q::ListRequest => "ListRequest".to_string(),
+        Q::GetVersionedRequest { key } => format!(
+            "GetVersionedRequest {{ key: {} }}",
+            delegate_storage_key_str(key)
+        ),
+        Q::CasStoreRequest {
+            key,
+            value,
+            expected_generation,
+        } => format!(
+            "CasStoreRequest {{ key: {}, value: {} bytes, expected_generation: {expected_generation} }}",
+            delegate_storage_key_str(key),
+            value.len()
+        ),
+        Q::StoreSigningKey {
+            room_key,
+            signing_key_bytes: _,
+        } => format!("StoreSigningKey {{ room: {} }}", room_key_fp(room_key)),
+        Q::GetPublicKey { room_key } => {
+            format!("GetPublicKey {{ room: {} }}", room_key_fp(room_key))
+        }
+        Q::SignMessage {
+            room_key,
+            request_id,
+            message_bytes,
+        } => signed("SignMessage", room_key, request_id, message_bytes),
+        Q::SignMember {
+            room_key,
+            request_id,
+            member_bytes,
+        } => signed("SignMember", room_key, request_id, member_bytes),
+        Q::SignBan {
+            room_key,
+            request_id,
+            ban_bytes,
+        } => signed("SignBan", room_key, request_id, ban_bytes),
+        Q::SignConfig {
+            room_key,
+            request_id,
+            config_bytes,
+        } => signed("SignConfig", room_key, request_id, config_bytes),
+        Q::SignMemberInfo {
+            room_key,
+            request_id,
+            member_info_bytes,
+        } => signed("SignMemberInfo", room_key, request_id, member_info_bytes),
+        Q::SignSecretVersion {
+            room_key,
+            request_id,
+            record_bytes,
+        } => signed("SignSecretVersion", room_key, request_id, record_bytes),
+        Q::SignEncryptedSecret {
+            room_key,
+            request_id,
+            secret_bytes,
+        } => signed("SignEncryptedSecret", room_key, request_id, secret_bytes),
+        Q::SignUpgrade {
+            room_key,
+            request_id,
+            upgrade_bytes,
+        } => signed("SignUpgrade", room_key, request_id, upgrade_bytes),
+        Q::EnsureRoomSubscription {
+            room_owner_vk,
+            request_id,
+            contract_id: _,
+        } => format!(
+            "EnsureRoomSubscription {{ room: {}, request_id: {request_id} }}",
+            room_key_fp(room_owner_vk)
+        ),
+    }
+}
+
+/// The variant name of an outbound delegate message, for logs. Its `Debug`
+/// prints the payload: an application message's bytes, or a delegate's whole
+/// `DelegateContext` (`ContextUpdated`). Exhaustive, so a new variant is a
+/// compile error here rather than a fallback to `Debug`.
+pub(crate) fn outbound_delegate_msg_kind(m: &OutboundDelegateMsg) -> &'static str {
+    match m {
+        OutboundDelegateMsg::ApplicationMessage(_) => "ApplicationMessage",
+        OutboundDelegateMsg::RequestUserInput(_) => "RequestUserInput",
+        OutboundDelegateMsg::ContextUpdated(_) => "ContextUpdated",
+        OutboundDelegateMsg::GetContractRequest(_) => "GetContractRequest",
+        OutboundDelegateMsg::PutContractRequest(_) => "PutContractRequest",
+        OutboundDelegateMsg::UpdateContractRequest(_) => "UpdateContractRequest",
+        OutboundDelegateMsg::SubscribeContractRequest(_) => "SubscribeContractRequest",
+        OutboundDelegateMsg::SendDelegateMessage(_) => "SendDelegateMessage",
+        OutboundDelegateMsg::UnsubscribeContractRequest(_) => "UnsubscribeContractRequest",
+    }
+}
+
+/// Short fingerprint of a room key (a 32-byte verifying key) for logs.
+fn room_key_fp(room_key: &river_core::chat_delegate::RoomKey) -> String {
+    let head: String = room_key
+        .iter()
+        .take(4)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    format!("{head}..")
+}
+
 #[cfg(test)]
 mod tests {
+    // --- secrets never reach the console (Codex, PR #823) ---
+
+    /// Every rendering a byte could take in a log line: decimal (`Debug` of a
+    /// `Vec<u8>` or array) and hex, either case.
+    fn renderings(byte: u8) -> [String; 3] {
+        [
+            byte.to_string(),
+            format!("{byte:02x}"),
+            format!("{byte:02X}"),
+        ]
+    }
+
+    /// The request summary names the variant, the key and the LENGTH of
+    /// anything secret, and never the bytes of a stored value (a CAS of the
+    /// viewer-only avatar seed), a signing key, or a payload to be signed.
+    #[test]
+    fn a_request_summary_never_contains_a_value_or_a_key() {
+        use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateRequestMsg as Q};
+        // 0xC3 = 195: a byte no key, room fingerprint or count below contains.
+        const SECRET: u8 = 0xC3;
+        let room = [0x11u8; 32];
+        let seed = crate::avatar_salt::AvatarSeedRecord {
+            created_at_ms: 7,
+            seed: [SECRET; 32],
+        };
+        let seed_cas = Q::CasStoreRequest {
+            key: ChatDelegateKey::new(crate::avatar_salt::AVATAR_SEED_STORAGE_KEY.to_vec()),
+            value: seed.encode(),
+            expected_generation: 4,
+        };
+        let requests = vec![
+            seed_cas.clone(),
+            Q::StoreRequest {
+                key: ChatDelegateKey::new(b"room:abc".to_vec()),
+                value: vec![SECRET; 40],
+            },
+            Q::StoreSigningKey {
+                room_key: room,
+                signing_key_bytes: [SECRET; 32],
+            },
+            Q::SignMessage {
+                room_key: room,
+                request_id: 9,
+                message_bytes: vec![SECRET; 12],
+            },
+            Q::SignMember {
+                room_key: room,
+                request_id: 9,
+                member_bytes: vec![SECRET; 12],
+            },
+            Q::SignBan {
+                room_key: room,
+                request_id: 9,
+                ban_bytes: vec![SECRET; 12],
+            },
+            Q::SignConfig {
+                room_key: room,
+                request_id: 9,
+                config_bytes: vec![SECRET; 12],
+            },
+            Q::SignMemberInfo {
+                room_key: room,
+                request_id: 9,
+                member_info_bytes: vec![SECRET; 12],
+            },
+            Q::SignSecretVersion {
+                room_key: room,
+                request_id: 9,
+                record_bytes: vec![SECRET; 12],
+            },
+            Q::SignEncryptedSecret {
+                room_key: room,
+                request_id: 9,
+                secret_bytes: vec![SECRET; 12],
+            },
+            Q::SignUpgrade {
+                room_key: room,
+                request_id: 9,
+                upgrade_bytes: vec![SECRET; 12],
+            },
+        ];
+        for request in &requests {
+            let line = super::describe_delegate_request(request);
+            for r in renderings(SECRET) {
+                assert!(!line.contains(&r), "{line:?} leaks {r}");
+            }
+            // The check is not vacuous: the derived Debug does leak.
+            let debug = format!("{request:?}");
+            assert!(renderings(SECRET).iter().any(|r| debug.contains(r)));
+        }
+        let seed_line = super::describe_delegate_request(&seed_cas);
+        assert!(seed_line.contains("CasStoreRequest"), "{seed_line}");
+        assert!(
+            seed_line.contains("river_avatar_colour_seed_v1"),
+            "{seed_line}"
+        );
+        assert!(
+            seed_line.contains(&format!("value: {} bytes", seed.encode().len())),
+            "{seed_line}"
+        );
+    }
+
+    /// The replies that can carry a secret (a stored value, the seed) are
+    /// summarised by length too.
+    #[test]
+    fn a_response_summary_never_contains_a_value() {
+        use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateResponseMsg as R};
+        const SECRET: u8 = 0xC3;
+        let key = ChatDelegateKey::new(crate::avatar_salt::AVATAR_SEED_STORAGE_KEY.to_vec());
+        for response in [
+            R::GetResponse {
+                key: key.clone(),
+                value: Some(vec![SECRET; 40]),
+            },
+            R::GetVersionedResponse {
+                key: key.clone(),
+                value: Some(vec![SECRET; 40]),
+                generation: 2,
+            },
+            R::CasStoreResponse {
+                key,
+                result: river_core::chat_delegate::CasStoreResult::Conflict {
+                    current_generation: 2,
+                    current_value: Some(vec![SECRET; 40]),
+                },
+            },
+        ] {
+            let line = super::describe_delegate_response(&response);
+            for r in renderings(SECRET) {
+                assert!(!line.contains(&r), "{line:?} leaks {r}");
+            }
+        }
+    }
+
+    /// A key over the 128-byte cap with a multi-byte char straddling the cut
+    /// must not panic (a byte slice there splits the char), and is cut on a
+    /// char boundary at or below the cap.
+    #[test]
+    fn a_long_non_ascii_key_is_cut_on_a_char_boundary() {
+        // 127 ASCII bytes, then 2-byte chars: byte 128 falls inside one.
+        let text = format!("{}{}", "k".repeat(127), "é".repeat(20));
+        assert!(!text.is_char_boundary(128));
+        let line =
+            super::delegate_storage_key_str(&ChatDelegateKey::new(text.clone().into_bytes()));
+        assert!(line.starts_with(&"k".repeat(127)), "{line}");
+        assert!(
+            line.ends_with(&format!("...({} bytes)", text.len())),
+            "{line}"
+        );
+        // And through the request summary, which runs on every request.
+        let request = river_core::chat_delegate::ChatDelegateRequestMsg::GetRequest {
+            key: ChatDelegateKey::new(text.into_bytes()),
+        };
+        assert!(super::describe_delegate_request(&request).starts_with("GetRequest"));
+    }
+
+    /// The two lines that log EVERY delegate request and response in a dev
+    /// build go through the summaries, not `Debug`.
+    #[test]
+    fn the_send_and_receive_logs_use_the_summaries() {
+        let src = crate::util::strip_comments(include_str!("../chat_delegate.rs"));
+        let body = |sig: &str| {
+            let start = src.find(sig).expect(sig);
+            let rest = &src[start..];
+            rest[..rest.find("\n}\n").expect("function end")].to_string()
+        };
+        let send = body("\nasync fn enqueue_delegate_request_inner(");
+        assert!(send.contains("describe_delegate_request(&request)"));
+        assert!(!send.contains("{:?}\", request"));
+        let receive = body("\npub(crate) async fn await_delegate_response_outcome(");
+        assert!(receive.contains("describe_delegate_response(&resp)"));
+        assert!(!receive.contains("{:?}\", resp"));
+    }
+
+    /// The two logs of an unhandled outbound delegate message (one a
+    /// release-build `warn!`) print its variant name, never its `Debug`,
+    /// which carries the payload or a whole `DelegateContext`.
+    #[test]
+    fn the_outbound_message_logs_print_only_the_kind() {
+        let statement = |src: &str, needle: &str| {
+            let src = crate::util::strip_comments(src);
+            let start = src.find(needle).expect(needle);
+            let rest = &src[start..];
+            rest[..rest.find(");").expect("statement end")].to_string()
+        };
+        for (src, needle) in [
+            (
+                include_str!("response_handler.rs"),
+                "\"Unhandled delegate response",
+            ),
+            (
+                include_str!("freenet_synchronizer.rs"),
+                "\"Value #{} is: {}\"",
+            ),
+        ] {
+            let log = statement(src, needle);
+            assert!(log.contains("outbound_delegate_msg_kind(v)"), "{log}");
+            assert!(!log.contains("{:?}"), "{log}");
+        }
+    }
+
+    #[test]
+    fn outbound_delegate_msg_kind_names_the_variant_only() {
+        let payload = vec![0xC3u8; 16];
+        let msg = OutboundDelegateMsg::ApplicationMessage(
+            freenet_stdlib::prelude::ApplicationMessage::new(payload),
+        );
+        let kind = super::outbound_delegate_msg_kind(&msg);
+        assert_eq!(kind, "ApplicationMessage");
+        // The derived Debug does print the payload; the kind does not.
+        assert!(format!("{msg:?}").contains("195"));
+        for r in ["195", "c3", "C3"] {
+            assert!(!kind.contains(r));
+        }
+    }
+
+    // --- startup console volume (freenet/river#569) ---
+
+    /// A `ListResponse` summary must name its keys and stay small. Its `Debug`
+    /// printed every key as a decimal byte array, measured at ~401 KB per line
+    /// across 39 lines during startup: 98.5% of all console bytes River emits.
+    #[test]
+    fn list_response_summary_names_keys_without_dumping_bytes() {
+        use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateResponseMsg};
+        let keys: Vec<ChatDelegateKey> = ["outbound_dms", "rooms_meta", "room:AbCdEf"]
+            .iter()
+            .map(|k| ChatDelegateKey::new(k.as_bytes().to_vec()))
+            .collect();
+        let out = describe_delegate_response(&ChatDelegateResponseMsg::ListResponse { keys });
+
+        assert!(
+            out.contains("outbound_dms"),
+            "key names are the useful part: {out}"
+        );
+        assert!(out.contains("rooms_meta"), "{out}");
+        assert!(out.contains("3 keys"), "count should be present: {out}");
+        // The failure mode is a decimal byte array. "111, 117, 116" is
+        // "out" as bytes -- if that appears, the Debug dump is back.
+        assert!(
+            !out.contains("111, 117, 116"),
+            "must not print key bytes: {out}"
+        );
+        assert!(
+            out.len() < 200,
+            "summary should stay small, got {}: {out}",
+            out.len()
+        );
+    }
+
+    /// The same summary on a realistically large key set must stay bounded in the
+    /// per-key cost, since that is what made the original line 401 KB.
+    #[test]
+    fn list_response_summary_scales_with_names_not_bytes() {
+        use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateResponseMsg};
+        // 40 per-room keys, the shape a real account produces.
+        let keys: Vec<ChatDelegateKey> = (0..40)
+            .map(|i| ChatDelegateKey::new(format!("room:key{i:034}").into_bytes()))
+            .collect();
+        let msg = ChatDelegateResponseMsg::ListResponse { keys };
+        let out = describe_delegate_response(&msg);
+        // Compare against the Debug form directly, not an absolute bound: an
+        // absolute bound also passes for a helper that drops the names entirely,
+        // and the claim being tested is relative. Each key is 42 chars of text vs
+        // ~192 chars as a decimal byte array.
+        let debug_len = format!("{msg:?}").len();
+        assert!(
+            out.len() < debug_len / 3,
+            "summary ({} chars) should be far smaller than Debug ({} chars)",
+            out.len(),
+            debug_len
+        );
+        assert!(
+            out.contains("room:key"),
+            "names must still be present: {out}"
+        );
+    }
+
+    /// Values are reported as sizes, never contents.
+    #[test]
+    fn get_response_summary_reports_size_not_contents() {
+        use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateResponseMsg};
+        let out = describe_delegate_response(&ChatDelegateResponseMsg::GetResponse {
+            key: ChatDelegateKey::new(b"rooms_meta".to_vec()),
+            value: Some(vec![7u8; 4096]),
+        });
+        assert!(out.contains("rooms_meta"), "{out}");
+        assert!(out.contains("4096 bytes"), "size is the useful part: {out}");
+        assert!(!out.contains("7, 7, 7"), "must not print the value: {out}");
+    }
+
+    /// `CasStoreResult::Conflict` carries the FULL stored blob. Debug-dumping it
+    /// is a bigger line than the one this change removes, and a contended save
+    /// retries several times. Found in review of PR #570, after the first version
+    /// of this fix reintroduced the defect it was removing.
+    #[test]
+    fn cas_conflict_summary_reports_blob_size_not_contents() {
+        use river_core::chat_delegate::{CasStoreResult, ChatDelegateKey, ChatDelegateResponseMsg};
+        let out = describe_delegate_response(&ChatDelegateResponseMsg::CasStoreResponse {
+            key: ChatDelegateKey::new(b"room:AbCdEf".to_vec()),
+            result: CasStoreResult::Conflict {
+                current_generation: 7,
+                current_value: Some(vec![9u8; 8192]),
+            },
+        });
+        assert!(out.contains("room:AbCdEf"), "{out}");
+        assert!(
+            out.contains("gen: 7"),
+            "generation is the actionable part: {out}"
+        );
+        assert!(out.contains("8192 bytes"), "blob reported as a size: {out}");
+        assert!(!out.contains("9, 9, 9"), "must not print the blob: {out}");
+        assert!(out.len() < 120, "stayed small: {out}");
+    }
+
+    /// A binary (non-UTF-8) key must not be printed as bytes either.
+    #[test]
+    fn binary_storage_key_falls_back_to_a_length() {
+        use river_core::chat_delegate::ChatDelegateKey;
+        let out = delegate_storage_key_str(&ChatDelegateKey::new(vec![0xff, 0xfe, 0x00]));
+        assert_eq!(out, "<3 bytes>", "got {out}");
+    }
+
+    /// Regression pin: the delegate-response log sites must not Debug-format the
+    /// whole decoded response or the raw payload. Both were reintroduced easily
+    /// (they are the obvious thing to write) and together they were essentially
+    /// all of River's startup console output.
+    #[test]
+    fn delegate_response_logs_do_not_debug_dump_payloads() {
+        let src = include_str!("response_handler.rs");
+        // `mod tests {` is this file's idiom for the cut (20 other pins use it);
+        // `#[cfg(test)]` also decorates non-test items and can truncate early.
+        let prod = src.split("mod tests {").next().unwrap_or(src);
+        assert!(
+            !prod.contains("as ChatDelegateResponseMsg: {:?}"),
+            "the decoded response must be summarised via describe_delegate_response, \
+             not Debug-dumped: a ListResponse Debug is ~401 KB per line (river#569)"
+        );
+        assert!(
+            prod.contains("describe_delegate_response(&response)"),
+            "the summary helper must be wired into the log site"
+        );
+        assert!(
+            !prod.contains("payload_str"),
+            "the payload must be logged as a size, not a formatted byte array \
+             (river#569). Pinned on the variable rather than the format string so \
+             a reformat or a longer expression cannot evade it."
+        );
+        assert!(
+            prod.contains("ApplicationMessage payload: {} bytes"),
+            "payload log should report a size"
+        );
+        // The failure branch keeps a short hex head: without it a wire-format
+        // break is indistinguishable from a corrupt frame in a user's console.
+        assert!(
+            prod.contains("Failed to deserialize chat delegate response \\\n"),
+            "the deser-failure log should carry a hex head"
+        );
+    }
+
+    /// freenet/river#530: `handle_outbound_dms_get_response` must schedule the
+    /// hydration latch flip on EVERY return path for the CURRENT (non-legacy)
+    /// delegate — no blob present, a successfully parsed blob, and a
+    /// deserialize failure — and NEVER for a legacy delegate's response
+    /// (whose data still needs merging into the current baseline first; see
+    /// `mark_outbound_dms_hydrated`'s doc). A plain call-count check can't
+    /// tell "gated by `!is_legacy_delegate`" apart from "gated the wrong way
+    /// / not gated at all" — inverting or deleting the guard leaves the count
+    /// at 3 either way — so this additionally requires each call to be
+    /// immediately preceded by the guard. Known limitation (testing-review,
+    /// round 2): this is a text scan, not a parser — it does not strip
+    /// comments, so a guard reduced to `// if !is_legacy_delegate {` would
+    /// still satisfy it. Accepted: that shape is not idiomatic Rust and
+    /// would itself look wrong on any human read of the diff.
+    ///
+    /// Also pins the round-2 skeptical-review fix: the latch must be flipped
+    /// from WITHIN a deferred macrotask (`crate::util::defer(mark_outbound_dms_hydrated)`),
+    /// never called bare/synchronously — a bare synchronous call let a
+    /// microtask-scheduled caller (e.g. `LiveImportSeam::flush`) observe the
+    /// latch as `true` before `hydrate_hidden_dm_threads` /
+    /// `hydrate_outbound_dms_cache`'s own deferred merges had actually run,
+    /// reproducing #530 in a rarer, timing-dependent form.
+    #[test]
+    fn outbound_dms_hydration_latch_is_marked_on_every_current_delegate_return_path() {
+        let src = include_str!("response_handler.rs");
+        let prod = src.split("mod tests {").next().unwrap_or(src);
+        let deferred_call = "crate::util::defer(mark_outbound_dms_hydrated);";
+        assert_eq!(
+            prod.matches(deferred_call).count(),
+            3,
+            "handle_outbound_dms_get_response must schedule mark_outbound_dms_hydrated() \
+             via crate::util::defer exactly 3 times: no-blob, parsed-ok, and \
+             parse-failure"
+        );
+        assert!(
+            !prod.contains("mark_outbound_dms_hydrated();"),
+            "mark_outbound_dms_hydrated must never be called bare/synchronously \
+             in this file — it must always be scheduled via crate::util::defer, \
+             or a microtask-scheduled caller could observe the latch flip \
+             before the merge it depends on has actually run (round-2 \
+             skeptical review, freenet/river#530)"
+        );
+        let guarded = "if !is_legacy_delegate {";
+        let guarded_call_count = prod
+            .match_indices(deferred_call)
+            .filter(|(idx, _)| {
+                // The guard's `{` must be the nearest preceding `{` — i.e. no
+                // OTHER brace opens in between — so this can't be fooled by
+                // an unrelated `if !is_legacy_delegate {` earlier in the file
+                // whose block contains unrelated code before our call.
+                let before = &prod[..*idx];
+                let guard_brace_pos = before.rfind(guarded).map(|p| p + guarded.len() - 1);
+                let last_brace_pos = before.rfind('{');
+                matches!((guard_brace_pos, last_brace_pos), (Some(a), Some(b)) if a == b)
+            })
+            .count();
+        assert_eq!(
+            guarded_call_count, 3,
+            "every deferred mark_outbound_dms_hydrated scheduling must be the \
+             first statement inside an `if !is_legacy_delegate {{` block — a \
+             flipped or missing guard would let a legacy delegate's response \
+             mark hydration early and reintroduce the #530 truncation bug"
+        );
+
+        // Round-3 skeptical + big-picture review: the three checks above
+        // don't verify RELATIVE order within the `Ok` arm — a future edit
+        // that hoists the `if !is_legacy_delegate { defer(...) }` block
+        // above the two `hydrate_*` calls (e.g. "for readability") would
+        // pass every check above unchanged while reintroducing the round-2
+        // race, because `defer()`'s macrotask would then be registered
+        // BEFORE the merges' own macrotasks rather than after. Scope this
+        // to just the `Ok` arm (between "Ok(store) => {" and "Err(e) => {")
+        // since that's the only branch with merges to order against.
+        let ok_arm_start = prod
+            .find("Ok(store) => {")
+            .expect("the parsed-blob match arm must exist");
+        let ok_arm_end = prod[ok_arm_start..]
+            .find("Err(e) => {")
+            .map(|i| ok_arm_start + i)
+            .expect("the match must have an Err arm");
+        let ok_arm = &prod[ok_arm_start..ok_arm_end];
+        let hidden_pos = ok_arm
+            .find("hydrate_hidden_dm_threads(")
+            .expect("Ok arm must hydrate hidden threads");
+        let outbound_pos = ok_arm
+            .find("hydrate_outbound_dms_cache(")
+            .expect("Ok arm must hydrate the outbound cache");
+        let defer_pos = ok_arm
+            .find(deferred_call)
+            .expect("Ok arm must defer-mark hydration");
+        assert!(
+            hidden_pos < defer_pos && outbound_pos < defer_pos,
+            "in the Ok arm, both hydrate_hidden_dm_threads and \
+             hydrate_outbound_dms_cache must be called BEFORE \
+             crate::util::defer(mark_outbound_dms_hydrated) — the fix's \
+             correctness depends on setTimeout(0) FIFO ordering registering \
+             their merge macrotasks ahead of the latch-flip macrotask \
+             (round-3 skeptical review, freenet/river#530)"
+        );
+    }
+
     use super::*;
 
     /// Baseline: current delegate, no prior selection, saved key not
@@ -2214,7 +3484,7 @@ mod tests {
     /// Regression guard for freenet/river#287.
     ///
     /// A user restoring old room identities from exported backups hit a
-    /// never-ending "Syncing room state from the network..." spinner.
+    /// never-ending "Syncing room state from the network" spinner.
     /// Root cause: the rooms-loaded-from-delegate path issued a bare
     /// `Subscribe` request for every room. The node REJECTS a Subscribe
     /// when the contract's WASM/parameters are not cached locally
@@ -2228,40 +3498,116 @@ mod tests {
     /// rooms or GETs imported rooms with `return_contract_code = true` —
     /// both cache the contract WASM on the node BEFORE any subscribe.
     ///
-    /// Regression pin (code-first/skeptical re-review): a legacy delegate
-    /// returning NO `rooms_data` blob must NOT mark legacy migration done — its
-    /// dynamic `room:<vk>` keys may still need migrating via the List-driven
-    /// `migrate_legacy_per_room`, and an early mark-done would permanently strand
-    /// them on any transient migration failure (the V24→V25 data-loss). Pin: the
-    /// empty-`rooms_data` `is_legacy_delegate` branch (between the two stable
-    /// log markers) must contain no `mark_legacy_migration_done(` call.
+    /// freenet/river#763: every merge the hand-rolled sweep makes from a legacy
+    /// delegate is gated by the migration journal (`sweep_may_merge` ->
+    /// `note_app_import_started`) BEFORE the merge, so a tab killed mid-save
+    /// leaves an interrupted import the next load recovers. Pins the three
+    /// sites (legacy `rooms_data`, legacy `outbound_dms`, legacy per-room) and
+    /// that each gate precedes its merge. Needles are built from parts so this
+    /// test cannot match itself.
     #[test]
-    fn legacy_empty_rooms_data_does_not_mark_migration_done() {
+    fn every_legacy_sweep_merge_is_journal_gated_before_it_merges() {
+        let src = include_str!("response_handler.rs");
+        // Whitespace-stripped, so rustfmt's wrapping cannot break the pins.
+        let production = src
+            .split("mod tests {")
+            .next()
+            .expect("production code before `mod tests`")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            // rustfmt's trailing commas
+            .replace(",)", ")");
+        let gate = ["sweep_may_merge", "(&legacy_key,"].concat();
+        assert_eq!(
+            production.matches(gate.as_str()).count(),
+            3,
+            "exactly the three legacy merge sites call the journal gate"
+        );
+
+        // Legacy rooms_data: gate, then hydrate, in the spawned task.
+        let arm = production
+            .find("SuccessfullyloadedroomsfromLEGACYdelegate")
+            .expect("legacy rooms_data arm marker");
+        let arm_body = &production[arm..arm + 900];
+        let g = arm_body
+            .find(&[gate.as_str(), "None).await"].concat())
+            .expect("the legacy rooms_data arm must call the journal gate");
+        let h = arm_body
+            .find("hydrate_loaded_rooms(")
+            .expect("the legacy rooms_data arm must hydrate");
+        assert!(g < h, "the gate must precede the legacy rooms_data merge");
+
+        // Legacy outbound_dms: gate before the legacy handler call.
+        let dm_gate = production
+            .find(&["||", gate.as_str(), "None).await"].concat())
+            .expect("the legacy outbound_dms arm must call the journal gate");
+        let dm_merge = production[dm_gate..]
+            .find("handle_outbound_dms_get_response(value,true)")
+            .expect("the legacy outbound_dms handler must follow its gate");
+        assert!(
+            dm_merge < 120,
+            "the gate must guard the legacy DM merge directly"
+        );
+        // ...and the handler never imports a predecessor's archive entries
+        // (freenet/river#776): the walk alone does, by the journal's rule.
+        let handler = production
+            .find("fnhandle_outbound_dms_get_response(")
+            .expect("the DM handler");
+        let handler = &production[handler..handler + 2500];
+        assert!(handler.contains(
+            "lethidden_count=ifis_legacy_delegate{0}else{hydrate_hidden_dm_threads(store.hidden_threads)};"
+        ));
+
+        // Legacy per-room: gate (with the item count) before reconstruct+hydrate.
+        let f = production
+            .find("asyncfnmigrate_legacy_per_room(")
+            .expect("migrate_legacy_per_room");
+        let body = &production[f..];
+        let end = body.find("fnempty_rooms(").expect("next fn");
+        let body = &body[..end];
+        let g = body
+            .find(&[gate.as_str(), "Some(items_read)).await"].concat())
+            .expect("migrate_legacy_per_room must call the journal gate with its count");
+        let h = body.find("hydrate_loaded_rooms(").expect("hydrate");
+        assert!(g < h, "the gate must precede the legacy per-room merge");
+    }
+
+    /// freenet/river#763: the journal's `begin` (and the walk, while it is
+    /// incomplete) runs on EVERY load, from the current delegate's room listing,
+    /// whatever the load plan — not only behind the `ProbeLegacy` sweep. After an
+    /// interrupted per-room write the plan is `PerRoom`, and the walk hanging off
+    /// the sweep would never run again.
+    #[test]
+    fn the_journal_load_starts_on_every_current_listing() {
         let src = include_str!("response_handler.rs");
         let production = src
             .split("mod tests {")
             .next()
             .expect("production code before `mod tests`");
-        let start = production
-            .find("No rooms data found in delegate")
-            .expect("empty-rooms_data branch marker must exist");
-        let end = production[start..]
-            .find("Current delegate empty — firing legacy migration")
-            .expect("current-empty branch marker must exist")
-            + start;
+        let claim = production
+            .find("if claim_list_load() {")
+            .expect("current-listing claim");
+        let block = &production[claim..claim + 1200];
         assert!(
-            !production[start..end].contains("mark_legacy_migration_done("),
-            "the empty-rooms_data legacy branch must NOT mark migration done — \
-             per-room keys may still need migrating (code-first/skeptical re-review)"
+            block.contains(&["start_journal", "_load();"].concat()),
+            "the current listing must start this load's journal work"
+        );
+        let start = block
+            .find(&["start_journal", "_load();"].concat())
+            .expect("start");
+        let load = block
+            .find("load_rooms_per_room(keys)")
+            .expect("the room load follows in the same block");
+        assert!(
+            start < load,
+            "begin must be requested before the room load can fire the sweep"
         );
     }
 
     /// Regression pin (freenet/river#345 follow-up — Nacho's "Freenet Devs"
-    /// disappeared-after-update): an interrupted migration must be recoverable.
-    /// (1) The legacy re-save marks migration IN PROGRESS before saving and only
-    /// clears it on success, so a partial/aborted migration is detectable.
-    /// (2) The per-room load, when a migration was left in progress, must NOT
-    /// blindly mark done and must re-run the migration to recover stranded rooms.
+    /// disappeared-after-update; #760; #763): an interrupted migration must be
+    /// recoverable, from the migration journal's durable answer.
     #[test]
     fn interrupted_migration_is_recovered_on_next_load() {
         let src = include_str!("response_handler.rs");
@@ -2270,31 +3616,23 @@ mod tests {
             .next()
             .expect("production code before `mod tests`");
 
-        // (1) Legacy re-save: in-progress set before save, cleared on success.
-        let resave_start = production
-            .find("Migrating room data from legacy delegate to new delegate")
-            .expect("legacy re-save block marker must exist");
-        let resave = &production[resave_start..(resave_start + 1800).min(production.len())];
-        assert!(
-            resave.contains("mark_legacy_migration_in_progress()"),
-            "legacy re-save must mark migration in progress BEFORE saving"
-        );
-        assert!(
-            resave.contains("clear_legacy_migration_in_progress()"),
-            "legacy re-save must clear the in-progress flag on success"
-        );
-
-        // (2) Per-room load routes its gating through the pure, unit-tested
-        //     decision helper (see `decide_per_room_load_action` tests in
-        //     chat_delegate.rs for the truth table), and the recovery call is
-        //     scoped INSIDE the `action.recover` branch. The scoping matters:
+        // (1) The legacy re-save no longer keeps its own flag: the import is
+        //     flagged in the migration journal before the merge (pinned by
+        //     `every_legacy_sweep_merge_is_journal_gated_before_it_merges`).
+        // (2) Per-room load derives `recover` from the journal's
+        //     interrupted-import answer through the pure helper (truth table in
+        //     chat_delegate.rs), and the recovery call is scoped INSIDE the
+        //     `action.recover` branch. The scoping matters:
         //     `migrate_current_blob_to_per_room().await;` also appears in the
         //     unrelated `LoadPlan::MigrateCurrentBlob` arm, so a file-wide
         //     `contains` would pass even if the recovery call were deleted.
+        let squeezed: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            production.contains("let migration_interrupted = is_legacy_migration_in_progress();")
-                && production.contains("decide_per_room_load_action(migration_interrupted)"),
-            "per-room load must derive its action from the in-progress flag via the helper"
+            squeezed.contains(
+                "letinterrupted=has_blob||interrupted_import_for_recovery().await;letaction=decide_per_room_load_action(interrupted&&!had_fetch_error);"
+            ),
+            "per-room load must derive its action from the migration journal, and \
+             never re-run over a room set that failed to load (freenet/river#595)"
         );
         let recover_idx = production
             .find("if action.recover")
@@ -2637,7 +3975,7 @@ mod tests {
             .find("worker.set_load_state(RoomsLoadState::Migrating)")
             .expect("migrate_legacy_per_room must announce Migrating for a non-empty index");
         let loop_pos = body
-            .find("for vk in room_vks")
+            .find("room_vks.chunks(ROOM_LOAD_CONCURRENCY)")
             .expect("migrate_legacy_per_room must have a per-slot fetch loop");
         assert!(
             migrating_pos < loop_pos,
@@ -2662,8 +4000,9 @@ mod tests {
         // LoadFailed rather than a false Empty; NOT a `value: None` skip.
         assert_eq!(
             body.matches("mark_fetch_failure()").count(),
-            4,
-            "legacy slot transport-Err, unparseable-slot Err, Ok(other), and meta-GET Err arms must mark"
+            5,
+            "legacy slot transport-Err, unparseable-slot Err, Ok(other), meta-GET Err, and \
+             the journal-gate refusal (#768 review A2) must mark"
         );
         // The `value: None` arm (definitive missing value) is a legitimate skip,
         // NOT a fetch failure. Bound the window to that arm alone (the adjacent
@@ -2789,8 +4128,10 @@ mod tests {
             "the PerRoom terminal must be worker.set_load_state(per_room_terminal(loaded_map_empty, listed_count, had_fetch_error))"
         );
 
-        // (b) the per-room fetch loop's three failure arms mark both signals; the
-        // value: None arm marks neither. Bound to the loop (marker → `let meta`).
+        // (b) the per-room fetch loop's FOUR failure arms mark both signals,
+        // the `value: None` arm included (freenet/river#763 review A1: a listed
+        // slot with no value is a read fault, so the room set is incomplete).
+        // Bound to the loop (marker → `let meta`).
         let loop_start = production
             .find("Loading {} per-room slot(s) from delegate")
             .expect("per-room fetch loop marker must exist");
@@ -2801,24 +4142,101 @@ mod tests {
         let loop_region = &production[loop_start..loop_end];
         assert_eq!(
             loop_region.matches("had_fetch_error = true;").count(),
-            3,
-            "the transport-Err, unexpected-response, and unparseable-slot arms must set had_fetch_error"
+            4,
+            "the transport-Err, unexpected-response, unparseable-slot and value: None arms \
+             must set had_fetch_error"
         );
         assert_eq!(
             loop_region.matches("mark_fetch_failure()").count(),
-            3,
-            "the same three arms must set the global SAW_FETCH_FAILURE"
+            4,
+            "the same four arms must set the global SAW_FETCH_FAILURE"
         );
         let value_none_pos = loop_region
             .find("listed but value missing")
             .expect("the value: None arm must exist");
         let after_none =
-            &loop_region[value_none_pos..(value_none_pos + 140).min(loop_region.len())];
+            &loop_region[value_none_pos..(value_none_pos + 160).min(loop_region.len())];
         assert!(
-            !after_none.contains("had_fetch_error = true;")
-                && !after_none.contains("mark_fetch_failure()"),
-            "a definitive `value: None` is a legitimate skip, not a fetch failure"
+            after_none.contains("had_fetch_error = true;")
+                && after_none.contains("mark_fetch_failure()"),
+            "a listed slot with no value is a read fault: the room set is incomplete"
         );
+
+        // (c) every rooms_meta failure (decode, no value, transport) marks the
+        // set incomplete too, and the completion latch is set only after the
+        // meta load, only when nothing failed.
+        let meta_start = loop_end;
+        let meta_end = production[meta_start..]
+            .find("seed_saved_slots_from_load(&slots")
+            .map(|i| meta_start + i)
+            .expect("the meta load is followed by the baseline seed");
+        let meta_region = &production[meta_start..meta_end];
+        assert_eq!(
+            meta_region.matches("had_fetch_error = true;").count(),
+            3,
+            "rooms_meta decode, no-value and transport failures must set had_fetch_error"
+        );
+        // The latch: only for a load with no failure, and from a `defer`
+        // queued AFTER hydrate's merge and the identity-rank restore (#768
+        // round 2 item 2), so it never vouches for a set still being hydrated.
+        let squeezed: String = crate::util::strip_comments(&production[meta_end..])
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let latch = squeezed
+            .find("if!had_fetch_error{letattempt=worker.attempt();crate::util::defer(move||mark_room_set_complete(attempt));}")
+            .expect("the room-set-complete latch must be set, deferred, only for a load with no failure");
+        let hydrate = squeezed
+            .find("hydrate_loaded_rooms(loaded,false,current_delegate_source_rank()")
+            .expect("hydrate");
+        let restore = squeezed
+            .find("crate::room_data::restore_identity_ranks(")
+            .expect("restore");
+        assert!(
+            hydrate < latch && restore < latch,
+            "the latch is queued after both"
+        );
+        let blob = production
+            .find("async fn migrate_current_blob_to_per_room(")
+            .expect("blob");
+        let blob: String = crate::util::strip_comments(&production[blob..])
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let bh = blob
+            .find("hydrate_loaded_rooms_with_authority(")
+            .expect("blob hydrate");
+        let bl = blob
+            .find("if!recovery{letattempt=worker.attempt();crate::util::defer(move||mark_room_set_complete(attempt));}")
+            .expect("the blob path's latch is deferred too");
+        assert!(bh < bl);
+    }
+
+    /// freenet/river#757: the per-room load must seed the save baseline from
+    /// the slots it read from the current delegate, before they are consumed,
+    /// or the save that follows re-reads every room's full value.
+    #[test]
+    fn per_room_load_seeds_the_save_baseline() {
+        let src = include_str!("response_handler.rs");
+        let production: String = crate::util::strip_comments(
+            src.split("mod tests {")
+                .next()
+                .expect("production code before `mod tests`"),
+        )
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+        let start = production
+            .find("asyncfnload_rooms_per_room(")
+            .expect("load_rooms_per_room must exist");
+        let region = &production[start..];
+        let seed = region
+            .find("seed_saved_slots_from_load(&slots,meta.as_ref());")
+            .expect("the per-room load must seed the save baseline");
+        let reconstruct = region
+            .find("reconstruct_rooms(slots,meta)")
+            .expect("the per-room load reconstructs the rooms");
+        assert!(seed < reconstruct, "seed before the slots are consumed");
     }
 
     /// freenet/river#417: the startup room load must fan the per-room delegate
@@ -2889,6 +4307,76 @@ mod tests {
             region.contains("chunks(ROOM_LOAD_CONCURRENCY)"),
             "per-room load must fan out in bounded waves of ROOM_LOAD_CONCURRENCY, not all N at once"
         );
+    }
+
+    /// freenet/river#809: a legacy generation's room slots are fetched in
+    /// concurrent waves too, not one round trip per room. The first load after
+    /// a re-key reads every room through this path, so a serial loop cost N
+    /// round trips before any room showed. Same borrow-safety shape as
+    /// `per_room_load_fans_out_concurrently`.
+    #[test]
+    fn legacy_per_room_migration_fans_out_concurrently() {
+        let src = include_str!("response_handler.rs");
+        let production = src
+            .split("mod tests {")
+            .next()
+            .expect("production code before `mod tests`");
+        let start = production
+            .find("Migrating {} per-room slot(s) from legacy delegate")
+            .expect("legacy per-room fetch marker must exist");
+        let end = production[start..]
+            .find("let meta = if has_meta")
+            .map(|i| start + i)
+            .expect("the legacy per-room loop must be followed by the meta load");
+        let region = &production[start..end];
+
+        let enqueue_pos = region
+            .find("enqueue_delegate_request_to(")
+            .expect("legacy slot GETs must be enqueued, scoped to the legacy delegate");
+        let join_pos = region
+            .find("join_all(")
+            .expect("legacy slot responses must be awaited concurrently via join_all");
+        assert!(region.contains("await_delegate_response("));
+        assert!(
+            enqueue_pos < join_pos && !region[join_pos..].contains("enqueue_delegate_request"),
+            "enqueues (the WEB_API borrow) must stay outside the join_all fan-out"
+        );
+        assert!(
+            !region.contains("send_delegate_request_to("),
+            "legacy slots must not be fetched with the serial send+await"
+        );
+        assert!(
+            region.contains("chunks(ROOM_LOAD_CONCURRENCY)"),
+            "the legacy fan-out must be bounded by ROOM_LOAD_CONCURRENCY"
+        );
+        // One generation's fan-out at a time, held until its responses are in
+        // (the queue budget assumes it), over deduplicated room keys.
+        let lock = region
+            .find("LEGACY_SLOT_FETCH.lock().await")
+            .expect("legacy fan-outs must take LEGACY_SLOT_FETCH");
+        assert!(lock < enqueue_pos);
+        assert!(region.contains("seen.insert(vk.to_bytes())"));
+        let join_end = region.rfind("join_all(").unwrap();
+        let drop_pos = region
+            .find("drop(slot_fetch);")
+            .expect("the lock is released");
+        assert!(
+            drop_pos > join_end,
+            "released only after every wave is awaited"
+        );
+    }
+
+    /// The sweep's pacing hears about replies and errors: without these hooks
+    /// every wave would sit out its full wait (freenet/river#809).
+    #[test]
+    fn sweep_pacing_hooks_are_wired() {
+        let handler = include_str!("response_handler.rs");
+        let production = handler.split("mod tests {").next().unwrap();
+        assert!(production.contains("chat_delegate::note_sweep_answer(key.bytes())"));
+        assert!(production.contains("chat_delegate::is_sweep_reply("));
+        let sync = include_str!("freenet_synchronizer.rs");
+        let sync_prod = sync.split("mod tests {").next().unwrap();
+        assert!(sync_prod.contains("chat_delegate::note_sweep_error("));
     }
 
     /// freenet/river#397 Codex review 4 (concurrency P2): the legacy re-save
@@ -2994,14 +4482,23 @@ mod tests {
         let b = vk(2);
         let keys = vec![
             dk(room_storage_key(&a)),
-            dk(ROOMS_STORAGE_KEY.to_vec()), // stray legacy blob — must be ignored
+            dk(ROOMS_STORAGE_KEY.to_vec()), // stray legacy blob — per-room wins
             dk(room_storage_key(&b)),
             dk(ROOMS_META_KEY.to_vec()),
             dk(OUTBOUND_DMS_STORAGE_KEY.to_vec()),
         ];
         match plan_load_from_keys(&keys) {
-            LoadPlan::PerRoom { room_vks, has_meta } => {
+            LoadPlan::PerRoom {
+                room_vks,
+                has_meta,
+                has_blob,
+            } => {
                 assert!(has_meta);
+                assert!(
+                    has_blob,
+                    "a blob beside per-room keys is reported, so the load re-runs \
+                     a possibly interrupted explosion"
+                );
                 let set: std::collections::HashSet<_> = room_vks.into_iter().collect();
                 assert_eq!(set, std::collections::HashSet::from([a, b]));
             }
@@ -3017,6 +4514,7 @@ mod tests {
             LoadPlan::PerRoom {
                 room_vks: vec![vk(9)],
                 has_meta: false,
+                has_blob: false,
             }
         );
     }
@@ -3041,9 +4539,22 @@ mod tests {
         assert_eq!(plan_load_from_keys(&[]), LoadPlan::ProbeLegacy);
     }
 
+    /// The sweep marker is stored in the current delegate: a delegate holding
+    /// only it is still an empty one (freenet/river#972).
+    #[test]
+    fn plan_probes_legacy_when_only_the_sweep_marker_is_stored() {
+        assert_eq!(
+            plan_load_from_keys(&[dk(
+                crate::components::app::legacy_sweep_marker::LEGACY_SWEEP_MARKER_KEY.to_vec()
+            )]),
+            LoadPlan::ProbeLegacy
+        );
+    }
+
     /// Reconstruct routes `Present` → `map`, `Tombstone` → `removed_rooms`, and
-    /// `apply_meta` layers the view prefs (pruning `room_order` to present
-    /// rooms). This is the load half of the per-room save/load round-trip.
+    /// `apply_meta` layers the view prefs (dropping left rooms from
+    /// `room_order`, keeping a not-loaded one, freenet/river#802). This is the
+    /// load half of the per-room save/load round-trip.
     #[test]
     fn reconstruct_rooms_splits_present_and_tombstone_and_applies_meta() {
         let present = vk(1);
@@ -3060,8 +4571,10 @@ mod tests {
         let meta = RoomsMeta {
             current_room_key: Some(present),
             notification_modes: std::collections::HashMap::new(),
-            // `ghost` is not a present room → must be pruned by apply_meta.
-            room_order: vec![ghost, present],
+            // `ghost` did not load (kept: it may load later); `left` is a
+            // tombstone (dropped).
+            room_order: vec![ghost, left, present],
+            identity_sources: Vec::new(),
         };
 
         let rooms = reconstruct_rooms(slots, Some(meta));
@@ -3070,7 +4583,8 @@ mod tests {
         assert!(!rooms.map.contains_key(&left));
         assert!(rooms.removed_rooms.contains(&left));
         assert_eq!(rooms.current_room_key, Some(present));
-        assert_eq!(rooms.room_order, vec![present]);
+        assert_eq!(rooms.room_order, vec![ghost, present]);
+        assert_eq!(rooms.ordered_room_keys(), vec![present]);
     }
 
     /// No meta key → reconstruct still yields the slots, with default view prefs.
@@ -3144,6 +4658,7 @@ mod tests {
             LoadPlan::PerRoom {
                 room_vks: vec![owner],
                 has_meta: false,
+                has_blob: false,
             },
             "the per-room key must be discoverable from the delegate's key \
              index — this is the whole reason the blob migrates"
@@ -3241,6 +4756,7 @@ mod tests {
             LoadPlan::PerRoom {
                 room_vks: vec![owner],
                 has_meta: false,
+                has_blob: false,
             },
             "a key outside the room:/rooms_meta/rooms_data family is invisible \
              to the loader even when listed — relocating the private key puts \
@@ -3573,8 +5089,8 @@ mod tests {
             .collect();
         assert_eq!(
             sites.len(),
-            3,
-            "expected three hydrate_loaded_rooms call sites (the blob site uses \
+            4,
+            "expected four hydrate_loaded_rooms call sites (the blob site uses \
              the explicit-authority form); got {sites:?}"
         );
         let legacy_sites = sites
@@ -3582,8 +5098,9 @@ mod tests {
             .filter(|c| strip_ws(c).contains("true,"))
             .count();
         assert_eq!(
-            legacy_sites, 1,
-            "exactly ONE call site is the legacy per-room migration and must pass \
+            legacy_sites, 2,
+            "exactly TWO call sites are legacy migrations (the journal-gated legacy \
+             `rooms_data` merge and the legacy per-room migration) and must pass \
              is_legacy_delegate = true; got {sites:?}"
         );
 
@@ -3621,39 +5138,129 @@ mod tests {
         );
     }
 
-    /// freenet/river#527 (third cause): a legacy migration seals only once the
-    /// whole fan-out is quiescent.
-    ///
-    /// Sealing inside the re-save ended the migration as soon as the FIRST
-    /// generation finished, while newer generations could still be answering.
-    /// Close the tab in that window and the current delegate is left holding
-    /// the older copy — non-empty, so no later session re-probes legacy — which
-    /// is what made an identity rollback permanent rather than transient.
     #[test]
-    fn legacy_resave_defers_the_seal_to_quiescence() {
+    fn only_a_journal_yes_lets_the_sweep_merge() {
+        assert!(sweep_write_allows_merge(SweepWrite::Merge));
+        assert!(sweep_write_allows_merge(SweepWrite::MergeUnflagged));
+        assert!(!sweep_write_allows_merge(SweepWrite::Skip));
+    }
+
+    /// #768 review A2 + A3, pinned in source (the arms are wasm-only):
+    /// - a legacy `rooms_data` / `outbound_dms` reply that COMPLETED a walk
+    ///   waiter is the walk's, never merged a second time by the sweep;
+    /// - every sweep arm the journal refuses marks the load's fetch failure,
+    ///   so the UI shows Retry and the walk does not run over the set.
+    #[test]
+    fn sweep_arms_skip_walk_replies_and_mark_a_refused_merge() {
         let src = include_str!("response_handler.rs");
-        let production = src
-            .split("mod tests {")
-            .next()
-            .expect("production code before `mod tests`");
-
-        let ok_arm = production
-            .find("Successfully migrated room data to new delegate")
-            .expect("legacy re-save success marker must exist");
-        // Bounded to the Ok arm itself, before the Err arm's marker.
-        let arm_end = production[ok_arm..]
-            .find("Failed to migrate room data to new delegate")
-            .expect("the Err arm marker must follow the Ok arm");
-        let arm = &production[ok_arm..ok_arm + arm_end];
-
+        let production: String =
+            crate::util::strip_comments(src.split("mod tests {").next().expect("production"))
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+        let rooms = production
+            .find("SuccessfullyloadedroomsfromLEGACYdelegate")
+            .expect("legacy rooms_data arm");
+        let arm = &production[rooms..rooms + 1500];
+        let skip = arm
+            .find("ifcompleted{continue;}")
+            .expect("rooms_data skips walk replies");
+        let gate = arm.find("sweep_may_merge(").expect("gate");
+        assert!(skip < gate);
         assert!(
-            arm.contains("request_legacy_seal_on_quiescence()"),
-            "the legacy re-save must request a quiescence-gated seal"
+            arm.contains("}else{worker.mark_fetch_failure();}"),
+            "a refused rooms_data merge marks the fetch failure"
+        );
+
+        let dm = production
+            .find("letlegacy_key=responding_delegate.clone();letattempt=current_load_attempt();")
+            .expect("legacy outbound_dms arm");
+        let before = &production[dm - 80..dm];
+        assert!(
+            before.contains("ifcompleted{continue;}"),
+            "outbound_dms skips walk replies"
+        );
+        assert!(production[dm..dm + 500].contains("mark_fetch_failure_if_current(attempt);"));
+
+        let per_room = production
+            .find("if!sweep_may_merge(&legacy_key,Some(items_read)).await{")
+            .expect("per-room gate");
+        assert!(
+            production[per_room..per_room + 120].contains("worker.mark_fetch_failure();return;")
+        );
+    }
+
+    /// #768 review B3 wiring: the save persists each migrated identity's
+    /// legacy source in `rooms_meta`, and the per-room load restores it after
+    /// hydrate's merge (behaviour: `a_newer_generations_identity_wins_across_a_page_load`).
+    #[test]
+    fn identity_sources_are_saved_and_restored() {
+        let squeeze = |s: &str| -> String {
+            crate::util::strip_comments(s)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        // #768 round 3 CF3: the behaviour across a page load is pinned by
+        // composition (delegate_migration's
+        // `a_newer_generations_identity_wins_across_a_page_load`, whose reload
+        // calls `restore_identity_ranks` itself) plus this source pin of the
+        // live wiring. The pin locates each call in the function that runs it
+        // and checks the only condition guarding it, so a move into another
+        // function or behind another condition fails.
+        let cd_raw = include_str!("../chat_delegate.rs");
+        let cd = squeeze(cd_raw);
+        let save_fn = cd_raw
+            .find("\nasync fn do_save_rooms_to_delegate(force_flush: bool)")
+            .expect("the save path");
+        let save_len = cd_raw[save_fn..].find("\n}\n").expect("its end");
+        assert!(
+            squeeze(&cd_raw[save_fn..save_fn + save_len])
+                .contains("meta.identity_sources=with_identity_source_ranks("),
+            "the provenance is recorded by do_save_rooms_to_delegate"
+        );
+        assert_eq!(
+            cd.matches("meta.identity_sources=with_identity_source_ranks(")
+                .count(),
+            1
+        );
+        let rh = squeeze(
+            include_str!("response_handler.rs")
+                .split("mod tests {")
+                .next()
+                .unwrap(),
+        );
+        let hydrate = rh
+            .find("hydrate_loaded_rooms(loaded,false,current_delegate_source_rank(),worker.attempt(),)")
+            .expect("current per-room hydrate");
+        let restore = rh
+            .find("crate::room_data::restore_identity_ranks(")
+            .expect("restore");
+        assert!(
+            hydrate < restore,
+            "restore runs after the hydrate merge is queued"
         );
         assert!(
-            !arm.contains("mark_legacy_migration_done("),
-            "it must NOT seal inline — that ends the migration while newer \
-             delegate generations may still be answering (freenet/river#527)"
+            rh[hydrate..restore].contains("crate::util::defer(move||{"),
+            "deferred, so it runs after the merge's own defer"
+        );
+        // Bound from this load's rooms_meta before it is consumed, guarded
+        // only by "there is provenance to restore", and queued before the
+        // room-set latch (FIFO), so the walk cannot run ahead of it.
+        let bind = rh
+            .find("letidentity_sources=meta.as_ref().map(|m|m.identity_sources.clone()).unwrap_or_default();letloaded=reconstruct_rooms(slots,meta);")
+            .expect("identity_sources is bound from this load's rooms_meta");
+        assert!(bind < hydrate);
+        let guard = rh[hydrate..restore]
+            .rfind("if!identity_sources.is_empty(){crate::util::defer(move||{")
+            .expect("the restore's only guard");
+        assert!(hydrate + guard < restore);
+        let latch = rh
+            .find("crate::util::defer(move||mark_room_set_complete(attempt));")
+            .expect("the room-set latch");
+        assert!(
+            restore < latch,
+            "restore is queued before the room-set latch"
         );
     }
 }

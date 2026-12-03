@@ -22,7 +22,7 @@ use river_core::{
     ChatRoomStateV1,
 };
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// How many alternating-author filler messages the deep-history fixture seeds.
 ///
@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// item: alternation makes messages == items, so the count is a guarantee
 /// rather than a hope.
 ///
-/// Sized to more than THREE windows (188 + the 13 standard messages = 201), so
+/// Sized to more than THREE windows (188 + the 16 standard messages = 204), so
 /// the backfill-paging spec takes several growth steps to exhaust the room and
 /// the #505 blocker-2 scenario (arrivals widening the rendered window past one
 /// whole growth step) is reachable with a single batched delivery. The room's
@@ -48,7 +48,14 @@ const DEEP_HISTORY_FILLER_MESSAGES: usize = 188;
 /// has its own dedicated fixture room below).
 const DEEP_ROOM_MAX_RECENT_MESSAGES: usize = 300;
 
-/// Fillers for the AT-CAP fixture room: 148 + the 13 standard messages lands
+/// `max_recent_messages` for the deep room when the page opts in with
+/// `deep-history-retention`. At 300, a burst past the 240-item render ceiling
+/// leaves at most ~60 items withheld, which one newer page clears; this lets a
+/// spec hold back several pages. Opt-in because other specs rely on the 300
+/// cap pruning.
+const DEEP_ROOM_LONG_RETENTION: usize = 1_000;
+
+/// Fillers for the AT-CAP fixture room: 148 + the 16 standard messages lands
 /// exactly on that room's `max_recent_messages`
 /// ([`AT_CAP_MAX_RECENT_MESSAGES`]), so every delivered arrival drains the
 /// oldest message — the steady state of every busy production room, and the
@@ -70,10 +77,33 @@ const AT_CAP_FILLER_MESSAGES: usize = 148;
 ///
 /// Tracks the seeded total exactly: [`AT_CAP_FILLER_MESSAGES`] plus the
 /// standard block. It went 160 -> 161 when #489's guaranteed impostor message
-/// was added to that block — `at_cap_room_is_exactly_at_its_message_cap` is
+/// was added to that block, and 161 -> 164 when the seeded reactions became
+/// three signed reaction messages — `at_cap_room_is_exactly_at_its_message_cap` is
 /// what catches the drift, so bump this rather than shrinking the fillers
 /// (they must stay an EVEN count to keep the same-author pairing).
-const AT_CAP_MAX_RECENT_MESSAGES: usize = 161;
+const AT_CAP_MAX_RECENT_MESSAGES: usize = 164;
+
+/// Messages in the standard fixture block every room ends with.
+const STANDARD_FIXTURE_MESSAGES: usize = AT_CAP_MAX_RECENT_MESSAGES - AT_CAP_FILLER_MESSAGES;
+
+/// Tall (multi-paragraph) fillers at the head of the uneven-height rooms.
+///
+/// Uniform filler rows let a height estimate that averages over the rendered
+/// rows pass by accident; these rooms put tall rows and short rows in the
+/// same history so a test can tell an estimate from a measurement.
+const UNEVEN_TALL_FILLERS: usize = 8;
+
+/// Short fillers after the tall ones in the at-cap "Tall Head Room": few
+/// enough that the whole room renders, so an arrival drains a TALL rendered
+/// row and the history shrinks above a reader who just scrolled up (#508).
+const TALL_HEAD_SHORT_FILLERS: usize = 20;
+
+/// Tall fillers at the head of the "Uneven Tail Room".
+const UNEVEN_TAIL_TALL_FILLERS: usize = 40;
+
+/// Short fillers in the "Uneven Tail Room": enough that the 60-item initial
+/// window is short rows only, with the tall rows reached by backfill.
+const UNEVEN_TAIL_SHORT_FILLERS: usize = 70;
 
 /// How deep a fixture room's message history is seeded.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,20 +118,27 @@ enum HistoryDepth {
     /// [`AT_CAP_FILLER_MESSAGES`] fillers, landing the room EXACTLY on its
     /// `max_recent_messages` cap so arrivals prune.
     AtCap,
+    /// Tall fillers then short ones, small enough to render whole and exactly
+    /// at its cap, so arrivals drain the tall head.
+    TallHead,
+    /// Tall fillers then enough short ones to fill the initial window, with
+    /// prune headroom.
+    UnevenTail,
 }
 
-/// Whether the page was loaded with `?deep-history-room=1`, asking for the
-/// extra >window fixture room. Query-gated so the default fixture (and every
-/// existing spec's timing) is untouched; only the windowing specs opt in.
+/// Whether the page was loaded with a query containing `flag` (e.g.
+/// `deep-history-room`, `uneven-history`), opting into an extra fixture room.
+/// Query-gated so the default fixture (and every existing spec's timing) is
+/// untouched; only the specs that need those rooms opt in.
 #[cfg(target_arch = "wasm32")]
-fn deep_history_room_requested() -> bool {
+fn fixture_requested(flag: &str) -> bool {
     web_sys::window()
         .and_then(|w| w.location().search().ok())
-        .is_some_and(|search| search.contains("deep-history-room"))
+        .is_some_and(|search| search.contains(flag))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn deep_history_room_requested() -> bool {
+fn fixture_requested(_flag: &str) -> bool {
     false
 }
 
@@ -113,17 +150,24 @@ pub fn create_example_rooms() -> Rooms {
     let room1 = create_room(
         &"Public Discussion Room".to_string(),
         SelfIs::Observer,
-        Some("Welcome | [Website](https://freenet.org/) · [Docs](https://docs.freenet.org/)"),
+        Some(
+            "Welcome | [Website](https://freenet.org/) · [Docs](https://docs.freenet.org/) · \
+             [Dashboard](https://freenet.org/dashboard) · [Network](https://freenet.org/network) · \
+             [FAQ](https://freenet.org/faq) · [Explore with Atlas](https://freenet.org/atlas)",
+        ),
         HistoryDepth::Standard,
     );
     map.insert(room1.owner_vk, room1.room_data);
 
     // Room where you're a member
-    let room2 = create_room(
+    // The owner key is fixed so a `?room=` link to this room survives the reload
+    // that opening it involves (freenet/river#513, the member-link spec).
+    let room2 = create_room_with_owner(
         &"Team Chat Room".to_string(),
         SelfIs::Member,
-        None,
+        Some("Hi"),
         HistoryDepth::Standard,
+        Some([0x54; 32]),
     );
     map.insert(room2.owner_vk, room2.room_data);
 
@@ -151,22 +195,84 @@ pub fn create_example_rooms() -> Rooms {
     // Rooms deeper than the render window, for the windowing specs (#501):
     // one with prune headroom, one exactly at its message cap so delivered
     // arrivals exercise the at-cap index-shift path (#505 blocker 1).
-    if deep_history_room_requested() {
-        let room4 = create_room(
-            &"Deep History Room".to_string(),
-            SelfIs::Member,
-            None,
-            HistoryDepth::Deep,
-        );
-        map.insert(room4.owner_vk, room4.room_data);
+    if fixture_requested("deep-history-room") {
+        for (name, depth) in [
+            ("Deep History Room", HistoryDepth::Deep),
+            ("Capped History Room", HistoryDepth::AtCap),
+        ] {
+            let room = create_room(&name.to_string(), SelfIs::Member, None, depth);
+            map.insert(room.owner_vk, room.room_data);
+        }
+    }
 
-        let room5 = create_room(
-            &"Capped History Room".to_string(),
+    // A room with members and no messages: the history renders no rows,
+    // so nothing there asks for the avatar salt and the member panel must.
+    if fixture_requested("empty-room") {
+        let mut room = create_room(
+            &"Quiet Room".to_string(),
             SelfIs::Member,
             None,
-            HistoryDepth::AtCap,
+            HistoryDepth::Standard,
         );
-        map.insert(room5.owner_vk, room5.room_data);
+        room.room_data.room_state.recent_messages.messages.clear();
+        map.insert(room.owner_vk, room.room_data);
+    }
+
+    if fixture_requested("uneven-history") {
+        for (name, depth) in [
+            ("Tall Head Room", HistoryDepth::TallHead),
+            ("Uneven Tail Room", HistoryDepth::UnevenTail),
+        ] {
+            let room = create_room(&name.to_string(), SelfIs::Member, None, depth);
+            map.insert(room.owner_vk, room.room_data);
+        }
+    }
+
+    // A description that is several short lines: no line overflows
+    // sideways, but the list is taller than the one-line header clamp, so it
+    // still needs the chevron (freenet/river#718 review).
+    if fixture_requested("multiline-description") {
+        let room = create_room(
+            &"House Rules Room".to_string(),
+            SelfIs::Member,
+            Some("Rules:\n\n- Be kind\n- No spam\n- Stay on topic"),
+            HistoryDepth::Standard,
+        );
+        map.insert(room.owner_vk, room.room_data);
+        // A heading alone and a single list item, one line each. The heading
+        // renders at the header's 12px/16px and fits, so it gets no chevron;
+        // the list item's box is taller than the collapsed clamp, so it is cut
+        // off and gets the chevron.
+        for (name, description) in [
+            ("Heading Room", "## Read this first"),
+            ("Single Item Room", "- Be kind"),
+        ] {
+            let room = create_room(
+                &name.to_string(),
+                SelfIs::Member,
+                Some(description),
+                HistoryDepth::Standard,
+            );
+            map.insert(room.owner_vk, room.room_data);
+        }
+        // One short line whose inline code and emoji make its line box a
+        // little taller than plain text. It fits, so it gets no chevron.
+        let room = create_room(
+            &"Inline Code Room".to_string(),
+            SelfIs::Member,
+            Some("Run `cargo make` 🚀"),
+            HistoryDepth::Standard,
+        );
+        map.insert(room.owner_vk, room.room_data);
+    }
+
+    // Every other example room is an explicit All: a room with no entry is
+    // MentionsAndReplies, and the unread-badge / title / hamburger specs count
+    // every unread message in these rooms.
+    for vk in map.keys() {
+        notification_modes
+            .entry(*vk)
+            .or_insert(crate::room_data::NotificationMode::All);
     }
 
     Rooms {
@@ -179,8 +285,161 @@ pub fn create_example_rooms() -> Rooms {
     }
 }
 
+/// Rooms a `?room=` link can open in the no-sync example build, which has no
+/// network to fetch from: one public, one private. They are NOT in `ROOMS`, so
+/// opening one exercises the visitor path. The owner keys are fixed, so a link
+/// survives the reload that opening it involves.
+pub fn viewable_fixtures() -> &'static [(&'static str, VerifyingKey, ChatRoomStateV1)] {
+    use std::sync::OnceLock;
+    static FIXTURES: OnceLock<Vec<(&'static str, VerifyingKey, ChatRoomStateV1)>> = OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let public = create_room_with_owner(
+            &"Open Public Room".to_string(),
+            SelfIs::Observer,
+            Some("Anyone with the link can read this."),
+            HistoryDepth::Standard,
+            Some([0x51; 32]),
+        );
+        let private = create_room_with_owner(
+            &"Secret Members Room".to_string(),
+            SelfIs::Observer,
+            None,
+            HistoryDepth::Standard,
+            Some([0x52; 32]),
+        );
+        let mut private_state = private.room_data.room_state.clone();
+        let mut config = private_state.configuration.configuration.clone();
+        config.privacy_mode = river_core::room_state::privacy::PrivacyMode::Private;
+        private_state.configuration = AuthorizedConfigurationV1::new(config, &private.owner_sk);
+        // Public rooms that admit by proof of work (#975). The bits are low so a
+        // test finishes at once, except `hard`, which a test cancels.
+        let open_room = |name: &str, seed: u8, bits: u8, max_provisional: u32| {
+            let room = create_room_with_owner(
+                &name.to_string(),
+                SelfIs::Observer,
+                Some("Join with a little proof of work."),
+                HistoryDepth::Standard,
+                Some([seed; 32]),
+            );
+            let mut state = room.room_data.room_state.clone();
+            let mut config = state.configuration.configuration.clone();
+            config.public_admission = Some(river_core::room_state::provisional::PublicRoomPolicy {
+                listed: false,
+                max_provisional,
+                max_provisional_messages: 4,
+                max_provisional_bans: 4,
+                pow: Some(river_core::room_state::provisional::PowPolicy {
+                    difficulty_bits: bits,
+                    epoch: 1,
+                }),
+            });
+            state.configuration = AuthorizedConfigurationV1::new(config, &room.owner_sk);
+            (room.owner_vk, state)
+        };
+        let (open_vk, open_state) = open_room("Open Join Room", 0x58, 4, 4);
+        let (hard_vk, hard_state) = open_room("Hard Join Room", 0x59, 26, 4);
+        let (full_vk, mut full_state) = open_room("Full Join Room", 0x5a, 2, 1);
+        // The room's one open-member slot is held by an author whose message is
+        // newer than any a visitor can send, so a visitor's entry is dropped.
+        {
+            use crate::public_join::{build_submission, check_admission_status, entry_for_nonce};
+            use river_core::room_state::admission::{PowSolver, PowStep};
+            let holder = SigningKey::from_bytes(&[0x5b; 32]);
+            let now = crate::util::get_current_system_time();
+            let req =
+                check_admission_status(&full_state, &full_vk, &holder.verifying_key(), None, now)
+                    .expect("the fixture admits");
+            let mut solver =
+                PowSolver::new(&full_vk, &holder.verifying_key(), &req, req.difficulty_bits);
+            let nonce = loop {
+                if let PowStep::Found { nonce, .. } = solver.step(1000) {
+                    break nonce;
+                }
+            };
+            let entry = entry_for_nonce(&full_vk, &holder, nonce);
+            let later = now + std::time::Duration::from_secs(86_400);
+            full_state = build_submission(
+                &full_state,
+                &full_vk,
+                &holder,
+                &entry,
+                "I hold the slot",
+                "Slot Holder",
+                later,
+            )
+            .expect("the first open member is admitted")
+            .state_after;
+        }
+        vec![
+            ("public", public.owner_vk, public.room_data.room_state),
+            ("private", private.owner_vk, private_state),
+            ("open", open_vk, open_state),
+            ("hard", hard_vk, hard_state),
+            ("full", full_vk, full_state),
+        ]
+    })
+}
+
+/// The owner key of an open fixture room, so a test can act as its owner.
+pub fn fixture_owner_sk(kind: &str) -> Option<SigningKey> {
+    let seed = match kind {
+        "open" => 0x58,
+        "hard" => 0x59,
+        "full" => 0x5a,
+        _ => return None,
+    };
+    Some(SigningKey::from_bytes(&[seed; 32]))
+}
+
+/// The handle the no-sync fixture resolver answers with another room's key.
+#[cfg(feature = "no-sync")]
+pub const MISMATCH_HANDLE: [u8; 16] = [0xEE; 16];
+
+/// Rooms whose short-link entry the fixture resolver holds, besides the
+/// viewable fixture rooms (which always have one). A test adds one with the
+/// `publishShortEntry` hook.
+#[cfg(feature = "no-sync")]
+pub static PUBLISHED_ENTRIES: std::sync::Mutex<Vec<VerifyingKey>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// What the fixture resolver holds at the contract `id`: a viewable room's own
+/// entry, an entry for a room published by a test, a deliberately wrong entry
+/// ([`MISMATCH_HANDLE`] points at the public fixture room, whose key does not
+/// hash to that handle), or nothing. The no-sync build has no node to ask.
+#[cfg(feature = "no-sync")]
+pub fn resolver_fixture(id: &freenet_stdlib::prelude::ContractInstanceId) -> Option<Vec<u8>> {
+    use crate::short_handle::{minimal_state, ShortHandle};
+    let published: Vec<VerifyingKey> = PUBLISHED_ENTRIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let candidates = viewable_fixtures()
+        .iter()
+        .map(|(_, vk, _)| *vk)
+        .chain(published);
+    for vk in candidates {
+        if ShortHandle::derive(vk.as_bytes()).resolver_instance_id() == *id {
+            return Some(minimal_state(vk.as_bytes()));
+        }
+    }
+    if ShortHandle(MISMATCH_HANDLE).resolver_instance_id() == *id {
+        let (_, vk, _) = viewable_fixtures().first()?;
+        return Some(minimal_state(vk.as_bytes()));
+    }
+    None
+}
+
+/// The fixture room whose owner key is `owner_vk`.
+pub fn viewable_room_state(owner_vk: &VerifyingKey) -> Option<ChatRoomStateV1> {
+    viewable_fixtures()
+        .iter()
+        .find(|(_, vk, _)| vk == owner_vk)
+        .map(|(_, _, state)| state.clone())
+}
+
 struct CreatedRoom {
     owner_vk: VerifyingKey,
+    owner_sk: SigningKey,
     room_data: RoomData,
 }
 
@@ -199,7 +458,26 @@ fn create_room(
     description: Option<&str>,
     history_depth: HistoryDepth,
 ) -> CreatedRoom {
+    create_room_with_owner(room_name, self_is, description, history_depth, None)
+}
+
+/// [`create_room`] with the owner's key fixed by `owner_seed`, so a room's
+/// address survives a page reload (a `?room=` link must resolve after one).
+fn create_room_with_owner(
+    room_name: &String,
+    self_is: SelfIs,
+    description: Option<&str>,
+    history_depth: HistoryDepth,
+    owner_seed: Option<[u8; 32]>,
+) -> CreatedRoom {
     let mut csprng = OsRng;
+
+    // Plain names, as people choose them: no " (You)" / " (Owner)" /
+    // " (Member)" suffixes, which the app never adds and the redesign shows
+    // otherwise (the own-row tint, OWNER/DEPUTY tags, the "you" marker).
+    // Pairwise distinct under the confusable fold, so the only ⚠ in a room
+    // is the deliberate impostor's (see `confusable_variant`).
+    let [owner_name, self_name, deputy_nickname] = distinct_full_names();
 
     // Create self - the user actually using the app
     let self_sk = SigningKey::generate(&mut csprng);
@@ -209,6 +487,8 @@ fn create_room(
     // Create owner of the room
     let owner_sk = if self_is == SelfIs::Owner {
         &self_sk
+    } else if let Some(seed) = owner_seed {
+        &SigningKey::from_bytes(&seed)
     } else {
         &SigningKey::generate(&mut csprng)
     };
@@ -226,14 +506,23 @@ fn create_room(
     config.owner_member_id = owner_id;
     match history_depth {
         HistoryDepth::Standard => {}
-        // Headroom over the 200 seeded messages so the specs can deliver
+        HistoryDepth::Deep if fixture_requested("deep-history-retention") => {
+            config.max_recent_messages = DEEP_ROOM_LONG_RETENTION
+        }
+        // Headroom over the seeded messages so the specs can deliver
         // arrival batches without the at-cap prune shifting the fixture out
-        // from under them.
-        HistoryDepth::Deep => config.max_recent_messages = DEEP_ROOM_MAX_RECENT_MESSAGES,
+        // from under them. The uneven tail room needs the same headroom.
+        HistoryDepth::Deep | HistoryDepth::UnevenTail => {
+            config.max_recent_messages = DEEP_ROOM_MAX_RECENT_MESSAGES
+        }
         // Landing EXACTLY on the cap is this room's entire purpose; the cap
         // is raised so paired fillers still exceed the render window in
         // display items.
         HistoryDepth::AtCap => config.max_recent_messages = AT_CAP_MAX_RECENT_MESSAGES,
+        HistoryDepth::TallHead => {
+            config.max_recent_messages =
+                UNEVEN_TALL_FILLERS + TALL_HEAD_SHORT_FILLERS + STANDARD_FIXTURE_MESSAGES
+        }
     }
     room_state.configuration = AuthorizedConfigurationV1::new(config, owner_sk);
 
@@ -258,7 +547,8 @@ fn create_room(
                 member_id: owner_id,
                 version: 0,
                 // The trailing 🛡👑 is a deliberate BADGE-SPOOF attempt baked
-                // into example data: the owner's stored nickname claims the
+                // into example data (kept for the specs below; the name has
+                // no role text): the owner's stored nickname claims the
                 // deputy shield and the owner crown. `display_nickname` strips
                 // both at render time, so the member list must still show
                 // exactly ONE shield (the real deputy's) and the conversation
@@ -267,7 +557,7 @@ fn create_room(
                 // `toHaveCount(1)` and `conversation-deputy-badge.spec.ts`
                 // both fail.
                 preferred_nickname: SealedBytes::public(
-                    (random_full_name() + " (Owner) \u{1F6E1}\u{1F451}").into_bytes(),
+                    (owner_name + " \u{1F6E1}\u{1F451}").into_bytes(),
                 ),
                 deputies: vec![other_member_id],
             },
@@ -294,9 +584,7 @@ fn create_room(
                 MemberInfo {
                     member_id: self_id,
                     version: 0,
-                    preferred_nickname: SealedBytes::public(
-                        (random_full_name() + " (You)").into_bytes(),
-                    ),
+                    preferred_nickname: SealedBytes::public(self_name.into_bytes()),
                     deputies: Vec::new(),
                 },
                 &self_sk,
@@ -327,10 +615,9 @@ fn create_room(
         inviter_sk,
     ));
 
-    // The deputy's nickname, captured rather than inlined: the impostor added
+    // The deputy's nickname (`deputy_nickname`, above): the impostor added
     // below is DERIVED from it (see `confusable_variant`), because these names
     // are re-rolled on every run.
-    let deputy_nickname = random_full_name() + " (Member)";
 
     member_info
         .member_info
@@ -424,6 +711,7 @@ fn create_room(
 
     CreatedRoom {
         owner_vk,
+        owner_sk: owner_sk.clone(),
         room_data: RoomData {
             owner_vk: owner_vk.clone(),
             room_state,
@@ -440,7 +728,9 @@ fn create_room(
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: std::collections::HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: std::collections::BTreeMap::new(),
         },
     }
 }
@@ -526,10 +816,18 @@ fn add_example_messages(
     // the #505 re-review blocker an alternating fixture cannot see.
     // Deterministic content and fixed 60s gaps: nothing here varies run to
     // run.
-    let filler_count = match history_depth {
-        HistoryDepth::Standard => 0,
-        HistoryDepth::Deep => DEEP_HISTORY_FILLER_MESSAGES,
-        HistoryDepth::AtCap => AT_CAP_FILLER_MESSAGES,
+    let (tall_count, filler_count) = match history_depth {
+        HistoryDepth::Standard => (0, 0),
+        HistoryDepth::Deep => (0, DEEP_HISTORY_FILLER_MESSAGES),
+        HistoryDepth::AtCap => (0, AT_CAP_FILLER_MESSAGES),
+        HistoryDepth::TallHead => (
+            UNEVEN_TALL_FILLERS,
+            UNEVEN_TALL_FILLERS + TALL_HEAD_SHORT_FILLERS,
+        ),
+        HistoryDepth::UnevenTail => (
+            UNEVEN_TAIL_TALL_FILLERS,
+            UNEVEN_TAIL_TALL_FILLERS + UNEVEN_TAIL_SHORT_FILLERS,
+        ),
     };
     for i in 0..filler_count {
         let author_slot = match history_depth {
@@ -537,14 +835,21 @@ fn add_example_messages(
             _ => i % 2,
         };
         let (author_id, signing_key) = authors[author_slot.min(authors.len() - 1)];
+        // Paragraphs, not wrapped prose, so a tall row is tall at every width.
+        let content = if i < tall_count {
+            (0..16)
+                .map(|line| format!("tall filler {i:02} line {line:02}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            format!("history filler {i:02}: the window only renders a tail")
+        };
         let msg = AuthorizedMessageV1::new(
             MessageV1 {
                 room_owner: *owner_id,
                 author: author_id,
                 time: get_time_from_millis(current_time_ms),
-                content: RoomMessageBody::public(format!(
-                    "history filler {i:02}: the window only renders a tail"
-                )),
+                content: RoomMessageBody::public(content),
             },
             signing_key,
         );
@@ -636,7 +941,7 @@ fn add_example_messages(
     }
 
     // Add a reply to the first message so example data exercises the reply
-    // bubble layout (needed for Playwright coverage of #205/#206/#207).
+    // strip layout (needed for Playwright coverage of #205/#206/#207).
     if !messages.messages.is_empty() {
         let target = &messages.messages[0];
         let target_id = target.id();
@@ -714,7 +1019,7 @@ fn add_example_messages(
         messages.messages.push(orphan_reply);
     }
 
-    // Add a message containing an unbreakable long URL so the bubble width
+    // Add a message containing an unbreakable long URL so the row width
     // regression for #212 is exercised by Playwright.
     {
         let (long_url_author_id, long_url_signing_key) = authors[0];
@@ -735,12 +1040,11 @@ fn add_example_messages(
 
     // A SELF (owner-authored) reply whose quoted preview is the long URL above.
     // The reply strip renders its preview with `white-space: nowrap`, so an
-    // unbreakable long URL in the preview drives the bubble to its full
-    // `max-w-prose` width. On a self (right-aligned) message that used to
-    // overflow the viewport on narrow mobile screens, clipping the bubble off
-    // both edges. Kept in example data so the mobile-overflow Playwright
-    // regression test has a self bubble that WOULD overflow without the
-    // per-message width clamp.
+    // unbreakable long URL in the preview is as wide as text gets. It once
+    // overflowed the viewport on narrow mobile screens (#212). Kept in example
+    // data so the mobile-overflow Playwright regression test has a self row
+    // whose strip WOULD overflow without the width clamp (the strip truncates
+    // inside the row).
     if let Some(long_url_msg) = messages.messages.last().cloned() {
         let target_id = long_url_msg.id();
         let target_author_id = long_url_msg.message.author;
@@ -787,33 +1091,47 @@ fn add_example_messages(
     // Add reactions to messages from OTHER members (not owner)
     // Rule: One reaction per user per message
     // In "Your Private Room" the owner IS self, so this shows self reacting to others
-    let non_owner_messages: Vec<_> = messages
+    //
+    // Each reaction is a signed reaction message, as on the network. Every
+    // applied delta rebuilds `actions_state` from these messages, so a
+    // reaction written only into that cache would vanish on the first
+    // reaction anyone makes.
+    let non_owner_message_ids: Vec<_> = messages
         .messages
         .iter()
         .filter(|m| m.message.author != *owner_id)
+        .map(|m| m.id())
+        .take(2)
         .collect();
 
-    // Get a non-owner member ID for multi-user reaction demo
-    let other_member_id = member_keys.keys().find(|id| *id != owner_id).cloned();
+    // Get a non-owner member for the multi-user reaction demo
+    let other_member = member_keys.iter().find(|(id, _)| *id != owner_id);
 
-    if non_owner_messages.len() >= 1 {
+    let mut reactions: Vec<(MessageId, &str, MemberId, &SigningKey)> = Vec::new();
+    if let Some(first) = non_owner_message_ids.first() {
         // First non-owner message: owner reacts with thumbs up, other member with heart
-        let msg_id = non_owner_messages[0].id();
-        let mut reactions = HashMap::new();
-        reactions.insert("👍".to_string(), vec![*owner_id]);
-        if let Some(other_id) = other_member_id {
-            reactions.insert("❤️".to_string(), vec![other_id]);
+        reactions.push((first.clone(), "👍", *owner_id, owner_key));
+        if let Some((other_id, other_key)) = other_member {
+            reactions.push((first.clone(), "❤️", *other_id, other_key));
         }
-        messages.actions_state.reactions.insert(msg_id, reactions);
     }
-
-    if non_owner_messages.len() >= 2 {
+    if let Some(second) = non_owner_message_ids.get(1) {
         // Second non-owner message: owner reacts with celebration
-        let msg_id = non_owner_messages[1].id();
-        let mut reactions = HashMap::new();
-        reactions.insert("🎉".to_string(), vec![*owner_id]);
-        messages.actions_state.reactions.insert(msg_id, reactions);
+        reactions.push((second.clone(), "🎉", *owner_id, owner_key));
     }
+    for (target, emoji, author, signing_key) in reactions {
+        current_time_ms += 30_000;
+        messages.messages.push(AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: *owner_id,
+                author,
+                time: get_time_from_millis(current_time_ms),
+                content: RoomMessageBody::reaction(target, emoji.to_string()),
+            },
+            signing_key,
+        ));
+    }
+    messages.rebuild_actions_state();
 
     room_state.recent_messages = messages;
 }
@@ -848,23 +1166,14 @@ fn add_example_messages(
 /// exhaustively over the real pools (46 x 23 = 1,058 handles): `I`->`l` covers
 /// 6.5%, `l`->`I` covers 42.1%, and the remaining 51.4% used to fall through to
 /// uppercasing. That meant more than half of `cargo make dev-example` runs
-/// showed `BOB SMITH (MEMBER)` flagged as impersonating `Bob Smith (Member)` —
+/// showed `BOB SMITH` flagged as impersonating `Bob Smith` —
 /// a correct tier-1 match (the case-insensitive fold is exactly that), but one
 /// a developer reasonably reads as a FALSE POSITIVE. A fixture that teaches the
 /// reader to distrust the badge inverts its own purpose, and is the same
 /// "trains people to ignore the warning" harm the tier-1-only decision exists
 /// to avoid. The digit swap is tried BEFORE the uppercase fallback for that
 /// reason: all 544 of those handles contain at least one of `o/e/s/a/t`, so it
-/// covers the remainder completely and `B0b Smith (Member)` is what the demo
-/// shows.
-///
-/// The digit swap searches only the NAME, never the `" (Member)"` / `" (Owner)"`
-/// role suffix. The suffix contains an `e`, so an unconstrained search would
-/// always find a target there and quietly hide a name the pools cannot spoof —
-/// producing `Quinn Zhu (M3mber)`, which reads as a broken label rather than a
-/// spoofed name. `the_example_impostor_always_collides_with_the_deputy` pins
-/// that the swap lands inside the name for every handle the generator can
-/// produce.
+/// covers the remainder completely and `B0b Smith` is what the demo shows.
 ///
 /// Uppercasing stays as a last resort for inputs outside the generator's pools.
 ///
@@ -887,12 +1196,7 @@ fn confusable_variant(real: &str) -> String {
     }
     // Both cases: the visual fold lowercases, so `O` and `o` both end up at
     // `o`, which is where the table sends `0`.
-    //
-    // Searched over the NAME only — everything before the role suffix — so a
-    // name with none of `o/e/s/a/t` falls through to the fallback instead of
-    // silently mangling `" (Member)"` into `" (M3mber)"`.
-    let name_len = real.find(" (").unwrap_or(real.len());
-    for (i, c) in real[..name_len].char_indices() {
+    for (i, c) in real.char_indices() {
         if let Some((_, digit)) = DIGIT_FOR
             .iter()
             .find(|(letter, _)| c.eq_ignore_ascii_case(letter))
@@ -903,21 +1207,51 @@ fn confusable_variant(real: &str) -> String {
     real.to_uppercase()
 }
 
-fn get_time_from_millis(ms: u64) -> SystemTime {
+/// Three random full names, no two folding together (nor equal), for a
+/// room's owner, self and deputy.
+fn distinct_full_names() -> [String; 3] {
+    use crate::util::confusable::folds_together;
+    let mut names: Vec<String> = Vec::with_capacity(3);
+    while names.len() < 3 {
+        let name = random_full_name();
+        if names.iter().all(|n| !folds_together(n, &name)) {
+            names.push(name);
+        }
+    }
+    names.try_into().expect("three names")
+}
+
+fn get_time_from_millis(ms: u64) -> river_core::SignedTime {
     // Use WASM-compatible time function
-    crate::util::get_current_system_time()
-        - Duration::from_millis(
-            crate::util::get_current_system_time()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or(Duration::from_secs(0))
-                .as_millis() as u64
-                - ms,
-        )
+    river_core::SignedTime::from(
+        crate::util::get_current_system_time()
+            - Duration::from_millis(
+                crate::util::get_current_system_time()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::from_secs(0))
+                    .as_millis() as u64
+                    - ms,
+            ),
+    )
 }
 
 // Test function to create the example data
 #[cfg(test)]
 mod tests {
+    /// A fixture a `?room=` link opens must not also be one of the user's own
+    /// rooms: the viewer closes itself for a room the user holds, so a seed
+    /// collision (0x54 once did) makes the fixture unopenable.
+    #[test]
+    fn viewable_fixtures_are_not_in_the_example_room_list() {
+        let rooms = create_example_rooms();
+        for (kind, vk, _) in viewable_fixtures() {
+            assert!(
+                !rooms.map.contains_key(vk),
+                "fixture {kind} collides with an example room"
+            );
+        }
+    }
+
     use super::*;
 
     /// The deep-history fixture must actually put the windowed render path in
@@ -1036,6 +1370,104 @@ mod tests {
         );
     }
 
+    /// Seeded reactions must be backed by signed reaction messages. Every
+    /// applied delta rebuilds `actions_state` from the action messages, so a
+    /// reaction written only into that cache vanished the first time anyone
+    /// reacted in the example app.
+    #[test]
+    fn seeded_reactions_survive_a_rebuild_from_signed_actions() {
+        let fixtures = [
+            (SelfIs::Owner, HistoryDepth::Standard),
+            (SelfIs::Member, HistoryDepth::Standard),
+            (SelfIs::Observer, HistoryDepth::Standard),
+            (SelfIs::Member, HistoryDepth::Deep),
+            (SelfIs::Member, HistoryDepth::AtCap),
+            (SelfIs::Member, HistoryDepth::TallHead),
+            (SelfIs::Member, HistoryDepth::UnevenTail),
+        ];
+        for (self_is, depth) in fixtures {
+            let can_react = self_is != SelfIs::Observer;
+            let room = create_room(&"Reaction Room".to_string(), self_is, None, depth);
+            let state = &room.room_data.room_state;
+            let mut messages = state.recent_messages.clone();
+            let seeded = messages.actions_state.reactions.clone();
+            assert_eq!(seeded.len(), 2, "premise: two messages carry reactions");
+            messages.rebuild_actions_state();
+            assert_eq!(
+                messages.actions_state.reactions, seeded,
+                "a rebuild must reproduce every seeded reaction"
+            );
+
+            // The observer has no authorized signing identity. The other
+            // fixtures also exercise the real accepted-delta path that
+            // rebuilds the projection after a new reaction arrives.
+            if !can_react {
+                continue;
+            }
+            let newest = messages.display_messages().last().unwrap().id();
+            assert!(!seeded.contains_key(&newest));
+            let signing_key = room.room_data.self_sk.as_ref().unwrap();
+            let author = MemberId::from(&signing_key.verifying_key());
+            let action = AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&room.owner_vk),
+                    author,
+                    time: messages.messages.last().unwrap().message.time + Duration::from_secs(1),
+                    content: RoomMessageBody::reaction(newest.clone(), "🦀".to_string()),
+                },
+                signing_key,
+            );
+            let action_id = action.id();
+            messages
+                .apply_delta(
+                    state,
+                    &ChatRoomParametersV1 {
+                        owner: room.owner_vk,
+                    },
+                    &Some(vec![action]),
+                )
+                .unwrap();
+            assert!(messages.messages.iter().any(|m| m.id() == action_id));
+            assert_eq!(messages.display_messages().last().unwrap().id(), newest);
+            assert_eq!(
+                messages.actions_state.reactions.remove(&newest).unwrap()["🦀"],
+                vec![author]
+            );
+            assert_eq!(
+                messages.actions_state.reactions, seeded,
+                "a real reaction delta must preserve the other standing reactions ({depth:?})"
+            );
+        }
+    }
+
+    /// The tall-head room must sit at its cap with its tall rows oldest, so a
+    /// burst of arrivals drains exactly those rows and the history shrinks.
+    #[test]
+    fn tall_head_room_drains_tall_rows_first() {
+        let room = create_room(
+            &"Tall Head Room".to_string(),
+            SelfIs::Member,
+            None,
+            HistoryDepth::TallHead,
+        );
+        let state = &room.room_data.room_state;
+        assert_eq!(
+            state.recent_messages.messages.len(),
+            state.configuration.configuration.max_recent_messages,
+            "the tall-head room must sit exactly at its cap so arrivals drain"
+        );
+        let texts: Vec<String> = state
+            .recent_messages
+            .messages
+            .iter()
+            .map(|m| m.message.content.as_public_string().unwrap_or_default())
+            .collect();
+        assert!(texts[..UNEVEN_TALL_FILLERS]
+            .iter()
+            .all(|t| t.starts_with("tall filler")));
+        assert!(!texts[UNEVEN_TALL_FILLERS].starts_with("tall filler"));
+    }
+
     /// The impostor's name must ACTUALLY collide with the deputy's, for every
     /// name the generator can produce — not just for the one a developer had in
     /// mind when they wrote the fixture.
@@ -1051,9 +1483,9 @@ mod tests {
         // One name per branch of `confusable_variant`, so a future edit that
         // breaks a branch fails here rather than in a browser.
         for (real, why) in [
-            ("Ian Clarke (Member)", "capital I -> lowercase l"),
-            ("Alice Golden (Member)", "no capital I; lowercase l -> I"),
-            ("Bob Smith (Member)", "neither I nor l; letter -> digit"),
+            ("Ian Clarke", "capital I -> lowercase l"),
+            ("Alice Golden", "no capital I; lowercase l -> I"),
+            ("Bob Smith", "neither I nor l; letter -> digit"),
             ("Zyx Wvu", "no I, no l, no o/e/s/a/t; uppercased"),
         ] {
             let variant = confusable_variant(real);
@@ -1074,7 +1506,7 @@ mod tests {
         // measure the whole pool too.
         let mut checked = 0usize;
         for name in crate::util::all_full_names() {
-            let real = name + " (Member)";
+            let real = name;
             let variant = confusable_variant(&real);
 
             assert_ne!(variant, real, "{real:?} produced no variant at all");
@@ -1086,7 +1518,7 @@ mod tests {
             // The demo-QUALITY property, pinned rather than left to a comment:
             // the uppercase fallback must be unreachable for every handle the
             // generator can actually produce. It used to catch 51.4% of them,
-            // and `BOB SMITH (MEMBER)` beside `Bob Smith (Member)` reads as a
+            // and `BOB SMITH` beside `Bob Smith` reads as a
             // false positive to anyone looking at the dev build — which teaches
             // exactly the distrust of the badge this feature cannot afford.
             assert_ne!(
@@ -1096,16 +1528,6 @@ mod tests {
                  shows a shouted name, which reads as a false positive"
             );
 
-            // …and the substitution must land in the NAME, never in the
-            // `" (Member)"` role suffix. `Quinn Zhu (M3mber)` would satisfy
-            // every assertion above while showing the reader a broken label
-            // rather than a spoofed name.
-            let suffix_at = real.find(" (").expect("the fixture appends a role");
-            assert_eq!(
-                &variant[suffix_at..],
-                &real[suffix_at..],
-                "{variant:?} mangled the role suffix instead of the name"
-            );
             checked += 1;
         }
         assert!(
@@ -1282,290 +1704,4 @@ mod tests {
             assert!(!room_data.room_state.member_info.member_info.is_empty());
         }
     }
-}
-
-/// Browser hooks the Playwright specs use to deliver INBOUND messages.
-///
-/// The composer is not a substitute: `handle_send_message` raises
-/// `force_scroll`, which deliberately bypasses the pin that the scroll specs
-/// exist to test, so a message sent through the UI proves nothing about how an
-/// arriving one behaves. These write straight into `ROOMS`, as an arriving
-/// network update does.
-///
-/// They skip `apply_delta`'s verification on purpose, so they must never be
-/// reachable anywhere the result could be pushed to the network. Two gates,
-/// both required:
-///
-/// * `example-data`, which is off for the published webapp (`UI_FEATURES` is
-///   empty for `build-webapp`) and for every non-example build;
-/// * `no-sync`, because `cargo make dev-example` turns `example-data` on
-///   WITHOUT it. A message minted here is signed by a key that is not a room
-///   member, so a developer pointing that build at a live node would otherwise
-///   have the synchronizer try to push contract-invalid state.
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-pub fn install_test_hooks() {
-    use wasm_bindgen::prelude::*;
-
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    // Idempotent: `App` may re-render, and re-installing would leak closures.
-    if js_sys::Reflect::has(&window, &JsValue::from_str("__riverTest")).unwrap_or(false) {
-        return;
-    }
-
-    let hooks = js_sys::Object::new();
-
-    let append = Closure::wrap(Box::new(move |text: String| {
-        crate::util::defer(move || deliver_message(text, Delivery::Append));
-    }) as Box<dyn FnMut(String)>);
-    let _ = js_sys::Reflect::set(&hooks, &JsValue::from_str("appendMessage"), append.as_ref());
-    append.forget();
-
-    let insert = Closure::wrap(Box::new(move |text: String| {
-        crate::util::defer(move || deliver_message(text, Delivery::BeforeLast));
-    }) as Box<dyn FnMut(String)>);
-    let _ = js_sys::Reflect::set(
-        &hooks,
-        &JsValue::from_str("insertMessageBeforeLast"),
-        insert.as_ref(),
-    );
-    insert.forget();
-
-    // A burst in ONE state mutation — one delta application, one re-render —
-    // as a network delta carrying many messages produces. The windowing specs
-    // use it to grow an anchored window well past one backfill step without
-    // paying per-delivery render round-trips (#505 blocker 2).
-    let append_many = Closure::wrap(Box::new(move |count: u32| {
-        crate::util::defer(move || deliver_batch(count as usize));
-    }) as Box<dyn FnMut(u32)>);
-    let _ = js_sys::Reflect::set(
-        &hooks,
-        &JsValue::from_str("appendMessages"),
-        append_many.as_ref(),
-    );
-    append_many.forget();
-
-    // Drive the no-room screen's load states (freenet/river#509). The example
-    // build always seeds rooms and never leaves `ROOMS_LOAD_STATE` anywhere
-    // but its default, so Loading / Migrating / LoadFailed are otherwise
-    // unreachable from a browser test — which is exactly why #397's states
-    // shipped with Rust unit tests only, and why nobody noticed they were
-    // invisible on mobile.
-    //
-    // Clears ROOMS as well as setting the state: `room_list_display_state`
-    // renders the list whenever there is anything to show, so a state change
-    // alone would change nothing.
-    let set_load_state = Closure::wrap(Box::new(move |state: String| {
-        use crate::components::app::chat_delegate::{RoomsLoadState, ROOMS_LOAD_STATE};
-        let parsed = match state.as_str() {
-            "loading" => RoomsLoadState::Loading,
-            "migrating" => RoomsLoadState::Migrating,
-            "failed" => RoomsLoadState::LoadFailed,
-            "loaded" => RoomsLoadState::Loaded,
-            other => {
-                crate::util::debug_log(&format!("[test] unknown rooms load state {other:?}"));
-                return;
-            }
-        };
-        crate::util::defer(move || {
-            crate::components::app::ROOMS.with_mut(|rooms| {
-                rooms.map.clear();
-                rooms.room_order.clear();
-                rooms.current_room_key = None;
-            });
-            *crate::components::app::CURRENT_ROOM.write() =
-                crate::room_data::CurrentRoom { owner_key: None };
-            *ROOMS_LOAD_STATE.write() = parsed;
-        });
-    }) as Box<dyn FnMut(String)>);
-    let _ = js_sys::Reflect::set(
-        &hooks,
-        &JsValue::from_str("setRoomsLoadState"),
-        set_load_state.as_ref(),
-    );
-    set_load_state.forget();
-
-    let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__riverTest"), &hooks);
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "no-sync"))]
-pub fn install_test_hooks() {}
-
-/// Where a delivered message lands in the room's message list.
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-#[derive(Clone, Copy, PartialEq)]
-enum Delivery {
-    /// At the end, as an ordinary arrival does.
-    Append,
-    /// One position from the end — the mid-list insert that grows the history
-    /// WITHOUT remounting its last row, which is the case the old
-    /// `onmounted`-on-the-last-bubble scroll trigger could not see.
-    BeforeLast,
-}
-
-/// Fixed identities, so a delivered message never merges into the group above
-/// it by accident: grouping needs the same author within 5 minutes, and
-/// `BeforeLast` in particular has to leave the last group's key (its first
-/// message's id) untouched or the row remounts and the test proves nothing.
-///
-/// APPENDED arrivals ALTERNATE between two identities per message, so a burst
-/// of N arrivals is N display items rather than folding into one group — a
-/// six-arrival follow loop that renders as a single item exercises the
-/// windowing's grow/trim interleave zero times (#505 review).
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-fn test_author(delivery: Delivery, seq: u64) -> (SigningKey, &'static str) {
-    match delivery {
-        Delivery::Append if seq % 2 == 0 => (SigningKey::from_bytes(&[0x5A; 32]), "Test Sender A"),
-        Delivery::Append => (SigningKey::from_bytes(&[0x6A; 32]), "Test Sender B"),
-        Delivery::BeforeLast => (SigningKey::from_bytes(&[0x7B; 32]), "Test Sender Insert"),
-    }
-}
-
-// Monotone counter driving the append-author alternation. Shared by single
-// and batched deliveries so alternation continues across calls. WASM is
-// single-threaded; the thread_local is just the idiomatic mutable static.
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-thread_local! {
-    static APPEND_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Append `message` to `room` as the given test identity, registering the
-/// identity's nickname the first time it speaks so the bubble renders like
-/// any other member's rather than as "Unknown".
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-fn push_test_message(
-    room: &mut RoomData,
-    room_key: &VerifyingKey,
-    text: String,
-    sk: &SigningKey,
-    nickname: &str,
-    at_end: bool,
-) {
-    let author = MemberId::from(&sk.verifying_key());
-    if !room
-        .room_state
-        .member_info
-        .member_info
-        .iter()
-        .any(|entry| entry.member_info.member_id == author)
-    {
-        room.room_state
-            .member_info
-            .member_info
-            .push(AuthorizedMemberInfo::new_with_member_key(
-                MemberInfo {
-                    member_id: author,
-                    version: 0,
-                    preferred_nickname: SealedBytes::public(nickname.as_bytes().to_vec()),
-                    deputies: Vec::new(),
-                },
-                sk,
-            ));
-    }
-
-    let message = AuthorizedMessageV1::new(
-        MessageV1 {
-            room_owner: MemberId::from(room_key),
-            author,
-            content: RoomMessageBody::public(text),
-            time: crate::util::get_current_system_time(),
-        },
-        sk,
-    );
-
-    let messages = &mut room.room_state.recent_messages.messages;
-    let at = if at_end {
-        messages.len()
-    } else {
-        messages.len().saturating_sub(1)
-    };
-    messages.insert(at, message);
-}
-
-/// What a real arrival does once the room is at `max_recent_messages`: drain
-/// the oldest. Mirrors `MessagesV1::apply_delta`
-/// (common/src/room_state/message.rs) — without this, the hooks grow the
-/// message list unboundedly and the at-cap index-shift path (#505 blocker 1)
-/// is unreachable from the browser suite.
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-fn prune_to_cap(room: &mut RoomData) {
-    let max = room
-        .room_state
-        .configuration
-        .configuration
-        .max_recent_messages;
-    let messages = &mut room.room_state.recent_messages.messages;
-    if messages.len() > max {
-        let excess = messages.len() - max;
-        messages.drain(0..excess);
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-fn deliver_message(text: String, delivery: Delivery) {
-    use crate::components::app::{CURRENT_ROOM, ROOMS};
-    use dioxus::prelude::*;
-
-    let Some(room_key) = CURRENT_ROOM.peek().owner_key else {
-        return;
-    };
-    let seq = match delivery {
-        Delivery::Append => APPEND_SEQ.with(|s| {
-            let v = s.get();
-            s.set(v + 1);
-            v
-        }),
-        Delivery::BeforeLast => 0,
-    };
-    let (sk, nickname) = test_author(delivery, seq);
-
-    ROOMS.with_mut(|rooms| {
-        let Some(room) = rooms.map.get_mut(&room_key) else {
-            return;
-        };
-        push_test_message(
-            room,
-            &room_key,
-            text,
-            &sk,
-            nickname,
-            delivery == Delivery::Append,
-        );
-        prune_to_cap(room);
-    });
-}
-
-/// Deliver `count` appended arrivals in ONE `ROOMS` mutation (one re-render),
-/// alternating authors like single deliveries do.
-#[cfg(all(target_arch = "wasm32", feature = "no-sync"))]
-fn deliver_batch(count: usize) {
-    use crate::components::app::{CURRENT_ROOM, ROOMS};
-    use dioxus::prelude::*;
-
-    let Some(room_key) = CURRENT_ROOM.peek().owner_key else {
-        return;
-    };
-    ROOMS.with_mut(|rooms| {
-        let Some(room) = rooms.map.get_mut(&room_key) else {
-            return;
-        };
-        for i in 0..count {
-            let seq = APPEND_SEQ.with(|s| {
-                let v = s.get();
-                s.set(v + 1);
-                v
-            });
-            let (sk, nickname) = test_author(Delivery::Append, seq);
-            push_test_message(
-                room,
-                &room_key,
-                format!("batched arrival {i:02}"),
-                &sk,
-                nickname,
-                true,
-            );
-        }
-        prune_to_cap(room);
-    });
 }

@@ -1,6 +1,6 @@
 [package]
 name = "riverctl"
-version = "0.2.10"
+version = "0.2.32"
 edition = "2021"
 authors = ["Freenet Project"]
 description = "Command-line interface for River decentralized chat on Freenet"
@@ -10,7 +10,7 @@ license = "LGPL-3.0-only"
 readme = "README.md"
 keywords = ["freenet", "chat", "cli", "p2p", "decentralized"]
 categories = ["command-line-utilities", "network-programming"]
-include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE*", "contracts/room_contract.wasm", "build.rs"]
+include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE*", "contracts/room_contract.wasm", "contracts/freenet_shortkey_v1.wasm", "build.rs"]
 
 [lib]
 name = "riverctl"
@@ -44,20 +44,26 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Terminal output
-colored = "2.1"
-indicatif = "0.17"
-dialoguer = "0.11"
+colored = "3.1"
+indicatif = "0.18"
+dialoguer = "0.12"
 atty = "0.2"
 
 # Internal dependencies
-river-core = { version = "=0.1.19", path = "../common", features = ["ecies", "ecies-randomized", "migration", "mentions"] }
+river-core = { version = "=0.6.0", path = "../common", features = ["ecies", "ecies-randomized", "migration", "mentions", "own-purges", "admission"] }
 freenet-stdlib = { workspace = true, features = ["net"] }
 freenet-scaffold = "0.2.2"
 # Sans-IO backward-probe decision driver (freenet/river#398 phase 2b): drives
 # the legacy-generation recovery search (newest-first, first real generation
-# wins). Its stdlib dep unifies with the workspace's 0.8.x. 0.5 is the same
-# contract-side API; the new surface is the delegate-secret walk the UI uses.
-freenet-migrate = "0.5"
+# wins). Its stdlib dep unifies with the workspace's 0.12.x, which is why the
+# requirement is 0.8 (the freenet-stdlib 0.12 line, freenet/freenet-migrate#51).
+#
+# 0.6 is the floor on behaviour, not merely newer: it is the first release to expose
+# `pub mod pointer` (the forward-discovery resolver riverctl uses to re-anchor
+# its room-contract key at runtime), and it is the release that stopped a probe
+# timeout reading as a definitive absence. That distinction is load-bearing
+# here, because absence is the ONLY answer that may unlock a baked-in key.
+freenet-migrate = "0.8"
 
 # Serialization (for contract state)
 ciborium = "0.2.2"
@@ -65,10 +71,18 @@ ciborium = "0.2.2"
 # Cryptography (for signing operations)
 blake3.workspace = true
 ed25519-dalek = "2.1.1"
+# For `private_room::try_decrypt_member_secret`, a non-panicking copy of
+# river-core's member-blob decrypt (#874). These are river-core's own `ecies`
+# dependencies, so the lockfile gains no packages. They are not a river-core
+# feature because changing river-core's version re-keys the room contract and
+# chat delegate (.claude/rules/delegate-migration.md).
+aes-gcm.workspace = true
+sha2.workspace = true
+x25519-dalek.workspace = true
 rand = "0.8.5"
 base64 = "0.22.1"
 bs58 = "0.5.1"
-redb = "3.1"
+redb = "4.4"
 
 # Futures
 futures = "0.3"
@@ -80,8 +94,8 @@ url = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
 
 # Configuration
-toml = "0.8"
-directories = "5.0"
+toml = "1.1"
+directories = "6.0"
 
 # Advisory file locking — serializes concurrent riverctl invocations'
 # load→mutate→save sequences against rooms.json / outbound_dms.json so a
@@ -96,3 +110,16 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 freenet-test-network = "0.1.24"
 tempfile = "3"
 assert_cmd = "2"
+# `test-util` gives `#[tokio::test(start_paused = true)]`, so the response-wait
+# tests exercise 60-second deadlines in virtual time rather than sleeping.
+#
+# It does not reach the SHIPPED BINARY, which is a narrower claim than "is never
+# compiled into the binary": `cargo test --all-targets` does build the bin target
+# with the feature on, because test-time features unify across targets. That is
+# harmless, since `test-util` only changes behaviour when the clock is explicitly
+# paused. The workspace sets `resolver = "2"`,
+# which stops dev-dependency features being unified into the normal build;
+# verified rather than assumed with
+# `cargo tree -p riverctl -e features,no-dev | grep test-util`, which finds
+# nothing, against one hit for the same command with dev edges included.
+tokio = { version = "1.42", features = ["full", "test-util"] }

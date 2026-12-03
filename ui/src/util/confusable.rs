@@ -371,10 +371,10 @@ impl ImpersonationWarning {
     /// as VISIBLE TEXT, so the collision surface is wider than accessible
     /// names: `getByText`, `filter({ hasText })` and `toContainText` can now
     /// match it too, which they could not when it lived only in `title` and
-    /// `aria-label`. The deputy wording contains 🛡, and
-    /// `member-info-deputy-tag.spec.ts` filters rows on `hasText: "🛡"` — safe
-    /// today only because that locator is scoped to `button[title^="Member
-    /// ID"]`, not because the glyph is unique on the page.
+    /// `aria-label`. The wording names what is rendered ("a crown icon", "an
+    /// OWNER tag", "a shield icon", "a DEPUTY tag"), not emoji: the redesign
+    /// draws line icons and tags, and a sentence pointing at 👑 or 🛡 sent the
+    /// reader looking for something that is not on screen.
     ///
     /// If you reword this, grep the Playwright specs for `getByRole`,
     /// `getByText`, `hasText` and `toContainText` and check each against the
@@ -400,12 +400,12 @@ impl ImpersonationWarning {
         }
         match self.impersonated.role {
             ProtectedRole::Owner => "Impersonation warning: this member is NOT the room owner, \
-                 but their name closely resembles the owner's. The real owner is marked \
-                 \u{1f451} in the member list."
+                 but their name closely resembles the owner's. The real owner has a crown \
+                 icon in the member list and an OWNER tag on their messages."
                 .to_string(),
             ProtectedRole::Deputy => "Impersonation warning: this member is NOT a moderator, \
-                 but their name closely resembles one. A real moderator shows a \u{1f6e1} \
-                 shield next to their name."
+                 but their name closely resembles one. A real moderator has a shield icon \
+                 next to their name and a DEPUTY tag on their messages."
                 .to_string(),
         }
     }
@@ -628,6 +628,35 @@ fn edit_budget(len: usize) -> usize {
 /// faithful copy of the engine these results were validated against.
 pub fn skeleton(name: &str) -> String {
     skeleton_with(name, Fold::Visual)
+}
+
+/// Fold `s` to the characters a reader would take it for, KEEPING case and
+/// every ASCII character as is: invisible and joiner characters dropped,
+/// fullwidth / mathematical / small-capital forms and combining accents folded,
+/// and cross-script homoglyphs mapped to the Latin letter they look like.
+///
+/// This is steps 1-5 of [`skeleton`] only, with no case, bar, digit or
+/// multi-character folds, for callers that must compare case-sensitive ASCII
+/// (a base58 contract id) against what is displayed.
+pub(crate) fn visual_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_display_hidden(c) {
+            if c.is_whitespace() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c == '\u{200C}' || c == '\u{200D}' || is_combining_mark(c) {
+            continue;
+        }
+        if let Some(ascii) = fold_presentation_form(c).or_else(|| fold_small_capital(c)) {
+            out.push(ascii);
+            continue;
+        }
+        out.push(fold_homoglyph(strip_latin_accent(c).unwrap_or(c)));
+    }
+    out
 }
 
 /// The space-stripped form of BOTH folds of `name`.
@@ -1636,6 +1665,21 @@ fn damerau_within(a: &[char], b: &[char], cap: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visual_ascii_folds_what_the_reader_sees_and_keeps_case() {
+        assert_eq!(visual_ascii("raAqM"), "raAqM");
+        // Cyrillic homoglyphs, both cases.
+        assert_eq!(visual_ascii("\u{0430}\u{0410}"), "aA");
+        // Fullwidth forms, including punctuation.
+        assert_eq!(visual_ascii("\u{FF52}\u{FF1A}"), "r:");
+        // Mathematical bold.
+        assert_eq!(visual_ascii("\u{1D41F}\u{1D42B}"), "fr");
+        // Invisible and joiner characters dropped; hidden spaces become ' '.
+        assert_eq!(visual_ascii("fr\u{200B}ee\u{200D}net"), "freenet");
+        // Combining accents stripped, precomposed ones too.
+        assert_eq!(visual_ascii("e\u{0301}\u{00E9}"), "ee");
+    }
+
     use super::*;
 
     fn mid(n: i64) -> MemberId {
@@ -3092,9 +3136,12 @@ mod tests {
         }
         .tooltip();
         assert!(deputy.contains("is NOT a moderator"), "{deputy}");
+        // The remedy names what is rendered: a shield line icon and a DEPUTY
+        // tag. No emoji: the redesign draws none, so pointing at one would
+        // send the reader looking for something that is not there.
         assert!(
-            deputy.contains('\u{1f6e1}'),
-            "must point at the shield: {deputy}"
+            deputy.contains("shield icon") && deputy.contains("DEPUTY tag"),
+            "must point at the shield icon and the DEPUTY tag: {deputy}"
         );
 
         let owner = ImpersonationWarning {
@@ -3105,13 +3152,19 @@ mod tests {
         .tooltip();
         assert!(owner.contains("is NOT the room owner"), "{owner}");
         assert!(
-            owner.contains('\u{1f451}'),
-            "the owner is marked with a crown, not a shield: {owner}"
+            owner.contains("crown icon") && owner.contains("OWNER tag"),
+            "the owner is marked with a crown and an OWNER tag: {owner}"
         );
         // The shield is NOT the remedy for an owner collision: the owner never
         // carries a deputy shield, so telling the reader to look for one would
         // send them hunting for something that is correctly absent.
-        assert!(!owner.contains('\u{1f6e1}'), "{owner}");
+        assert!(!owner.contains("shield"), "{owner}");
+        for glyph in ['\u{1f451}', '\u{1f6e1}'] {
+            assert!(
+                !deputy.contains(glyph) && !owner.contains(glyph),
+                "no emoji the UI no longer draws"
+            );
+        }
     }
 
     /// **The tooltip-injection guard.** A protected name is attacker-choosable
@@ -3222,13 +3275,25 @@ mod tests {
         // field or an ordinary function — verified against the whole tree when
         // this was written. Anything else in backticks is left alone, so this
         // cannot start failing on a normal identifier.
-        let sources: [(&str, &str); 5] = [
+        let sources: [(&str, &str); 8] = [
             ("confusable.rs", include_str!("confusable.rs")),
             ("display_name.rs", include_str!("display_name.rs")),
             ("members.rs", include_str!("../components/members.rs")),
             (
                 "conversation.rs",
                 include_str!("../components/conversation.rs"),
+            ),
+            (
+                "conversation/markdown.rs",
+                include_str!("../components/conversation/markdown.rs"),
+            ),
+            (
+                "conversation/history_window.rs",
+                include_str!("../components/conversation/history_window.rs"),
+            ),
+            (
+                "conversation/history_scroll.rs",
+                include_str!("../components/conversation/history_scroll.rs"),
             ),
             ("nickname.rs", include_str!("../nickname.rs")),
         ];

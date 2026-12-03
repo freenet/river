@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::util::ecies::{
-    decrypt_secret_from_member_blob_raw, encrypt_secret_for_member, seal_bytes,
+    encrypt_secret_for_member, seal_bytes, try_decrypt_secret_from_member_blob_raw,
 };
 use crate::util::get_current_system_time;
 use crate::{constants::ROOM_CONTRACT_WASM, util::to_cbor_vec};
@@ -24,7 +24,7 @@ use river_core::room_state::secret::{
 use river_core::room_state::ChatRoomParametersV1;
 use river_core::ChatRoomStateV1;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, PartialEq)]
 pub enum SendMessageError {
@@ -194,6 +194,65 @@ pub fn record_identity_source(
     }
 }
 
+/// Older room-contract keys a room still owes a re-key merge from
+/// (freenet/river#769), persisted with the room.
+///
+/// When the bundled room-contract WASM changes, every room's key moves. The
+/// device's snapshot is not the whole room: messages that reached the OLD key
+/// after this device last saved exist only there. While `owed` is non-empty,
+/// each page load reads those older keys and CRDT-merges them into the room.
+///
+/// Separate from `RoomData::previous_contract_key` on purpose: that field has
+/// been set by every re-key since #292 and almost never cleared, so on existing
+/// installs it names generations that may be long gone.
+///
+/// Old contract keys are NOT frozen after a re-key: members still on an older
+/// client keep writing to them. Taking a key off `owed` stops THIS device
+/// picking up later writes there; those messages are usually carried forward
+/// by their authors when they upgrade (each runs this merge from its own
+/// snapshot). Writers on an old riverctl, bots and members who left do not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RekeyMerge {
+    /// Keys a merge is still owed from. A key is added when the bundled WASM
+    /// moves the room off it, and removed once it has answered with the room's
+    /// state and that state has merged in. A list, not one key: a second
+    /// re-key while a merge is owed adds the key synced under since, and each
+    /// must answer for itself (what reached the newer key is not on the older).
+    #[serde(default)]
+    pub owed: Vec<ContractKey>,
+    /// The `previous_contract_key` a merge was queued from, once (#771). A
+    /// device that re-keyed on a build without this merge (6303d896,
+    /// published without freenet/river#771) saved the room under the new key
+    /// with nothing owed, so the move is never re-detected; it owes exactly
+    /// one merge from the key it re-keyed off instead.
+    #[serde(default)]
+    pub previous_queued: Option<ContractKey>,
+    /// When (ms since the Unix epoch) a key was last newly owed. Keys are given up only after both enough loads and
+    /// enough time, so tabs, reloads and loads before the node has peers
+    /// cannot give up a live key within minutes.
+    #[serde(default)]
+    pub first_owed_at: Option<u64>,
+    /// Consecutive merge walks that ended with keys still owed. At
+    /// `MAX_UNFINISHED_REKEY_LOADS`, and once `REKEY_GIVE_UP_AFTER` has passed
+    /// since `first_owed_at`, the remaining keys are given up, so a key that
+    /// is gone for good does not cost a GET on every load forever.
+    #[serde(default)]
+    pub unfinished_loads: u32,
+}
+
+impl RekeyMerge {
+    /// Owe a merge from `key` (no-op if already owed). A newly owed key gets a
+    /// fresh run of attempts and a fresh give-up clock, so it cannot inherit
+    /// an older key's elapsed time and be given up within minutes.
+    fn owe(&mut self, key: ContractKey, now_ms: u64) {
+        if !self.owed.contains(&key) {
+            self.owed.push(key);
+            self.unfinished_loads = 0;
+            self.first_owed_at = Some(now_ms);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomData {
     pub owner_vk: VerifyingKey,
@@ -348,6 +407,25 @@ pub struct RoomData {
     /// any client can GET state from the old contract and PUT it to the new one.
     #[serde(default)]
     pub previous_contract_key: Option<ContractKey>,
+    /// The room's re-key merge bookkeeping (freenet/river#769): which older
+    /// room-contract keys it still owes a merge from. See [`RekeyMerge`].
+    ///
+    /// One known way this can be lost, narrow: a pre-#769 River tab saving the
+    /// room silently drops the field (unknown fields are ignored). The next
+    /// load re-detects a re-key only if that tab also wrote back an older
+    /// `contract_key`; the one-time merge from `previous_contract_key` is
+    /// queued again.
+    #[serde(default)]
+    pub rekey_merge: RekeyMerge,
+    /// The DM purges this device signed, per recipient id, and the winning
+    /// envelope version it last re-signed against: what
+    /// [`Self::heal_own_purges`] re-publishes when a concurrent envelope
+    /// from another device of the same member wins without them. Unioned
+    /// wherever two copies of the room merge. A tab on a build without the
+    /// field drops it on save (unknown fields are ignored), and the purges
+    /// recorded before that save are no longer re-published.
+    #[serde(default)]
+    pub own_purges: river_core::own_purges::OwnPurges,
     /// Room secrets recovered from the invitation artifact, by version.
     ///
     /// Populated once, when an invitation to a private room is accepted,
@@ -363,8 +441,16 @@ pub struct RoomData {
     /// [`RoomData::repopulate_secrets_from_state`]. Empty for public
     /// rooms, for the room owner, and for rooms joined before this field
     /// existed.
+    ///
+    /// A `BTreeMap`, not a `HashMap`, so the persisted CBOR is CANONICAL.
+    /// A `HashMap`'s iteration order follows its own random seed, so a
+    /// hydrate-then-re-serialize would not reproduce the on-disk byte order
+    /// and every same-content save would look like a change
+    /// (freenet/river#629). Ordering is not load-bearing for correctness —
+    /// `slot_after_write` does not rest on byte equality — but a canonical
+    /// encoding is what lets the no-op detection actually fire.
     #[serde(default)]
-    pub invitation_secrets: HashMap<u32, [u8; 32]>,
+    pub invitation_secrets: BTreeMap<u32, [u8; 32]>,
 }
 
 /// Compute the `SealedBytes` for an invitee's chosen nickname at join time.
@@ -423,7 +509,7 @@ pub(crate) fn current_secret_from_state(
         .encrypted_secrets
         .iter()
         .find(|s| s.secret.member_id == member_id && s.secret.secret_version == version)?;
-    let secret = decrypt_secret_from_member_blob_raw(
+    let secret = try_decrypt_secret_from_member_blob_raw(
         &blob.secret.ciphertext,
         &blob.secret.nonce,
         &blob.secret.sender_ephemeral_public_key,
@@ -433,7 +519,138 @@ pub(crate) fn current_secret_from_state(
     Some((secret, version))
 }
 
+/// How the room's whole-state merge words its refusal of an incoming state
+/// whose configuration does not outrank the receiver's and that holds more
+/// than one delta may carry in the receiver's room (river-core's
+/// `refuse_beyond_receiver_bounds`). Pinned by the convergence tests.
+pub(crate) const LOWER_RANKED_REFUSAL: &str =
+    "under a configuration that does not outrank this room's";
+
+/// Merge `other` into `target` with the room's whole-state merge, and
+/// converge when that merge refuses `other` (its configuration does not
+/// outrank `target`'s and it holds more than one delta may carry in
+/// `target`'s room): `other` first takes `target`'s side (a copy of `other`
+/// merges `target`, adopting the outranking configuration and trimming),
+/// then that is merged in, which is where the two peers of such an exchange
+/// end. `target` is unchanged when the merge fails either way; the error is
+/// the first merge's.
+pub(crate) fn merge_converging(
+    target: &mut ChatRoomStateV1,
+    params: &ChatRoomParametersV1,
+    other: &ChatRoomStateV1,
+) -> Result<(), String> {
+    let mut merged = target.clone();
+    let first = match merged.merge_from(params, other) {
+        Ok(()) => {
+            *target = merged;
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    // Only the lower-ranked refusal converges this way; any other failure
+    // (a record no key verifies, ...) is the merge's answer.
+    if !first.contains(LOWER_RANKED_REFUSAL) {
+        return Err(first);
+    }
+    let mut other_side = other.clone();
+    other_side
+        .merge_from(params, target)
+        .map_err(|_| first.clone())?;
+    let mut merged = target.clone();
+    merged.merge_from(params, &other_side).map_err(|_| first)?;
+    *target = merged;
+    Ok(())
+}
+
+/// What a room is called while it is shown. Pure, so it is unit-tested.
+pub(crate) fn select_display_name(
+    awaiting_state: bool,
+    decrypted: Option<String>,
+    raw: impl FnOnce() -> String,
+) -> String {
+    if awaiting_state {
+        return "Loading room\u{2026}".to_string();
+    }
+    decrypted.unwrap_or_else(raw)
+}
+
 impl RoomData {
+    /// Apply this member's purge `envelope` (signed on this device, purging
+    /// `tokens`) to the room, and record the tokens as this device's own, so
+    /// a concurrent envelope from another device of the member cannot drop
+    /// them for good ([`Self::heal_own_purges`]).
+    pub fn apply_own_purge(
+        &mut self,
+        envelope: river_core::room_state::direct_messages::AuthorizedRecipientPurges,
+        tokens: Vec<river_core::room_state::direct_messages::PurgeToken>,
+    ) -> Result<(), String> {
+        let recipient = envelope.recipient_id;
+        let delta = river_core::room_state::ChatRoomStateV1Delta {
+            direct_messages: Some(
+                river_core::room_state::direct_messages::DirectMessagesDelta {
+                    new_messages: vec![],
+                    advanced_purges: vec![envelope],
+                },
+            ),
+            ..Default::default()
+        };
+        let parent = self.room_state.clone();
+        self.room_state.apply_delta(
+            &parent,
+            &ChatRoomParametersV1 {
+                owner: self.owner_vk,
+            },
+            &Some(delta),
+        )?;
+        // #310: preserve private edits/reactions across the optimistic
+        // apply_delta. No-op on public rooms.
+        self.rebuild_private_actions_state();
+        self.own_purges.record(recipient, tokens);
+        Ok(())
+    }
+
+    /// Re-sign a DM purge this device signed that the room's winning purge
+    /// envelope for this member omits (a concurrent envelope from another
+    /// device of the same member won), as `river_core::own_purges::OwnPurges::heal`
+    /// decides, and apply it to the local state. True when the room needs a
+    /// sync to publish it. Needs this room's signing key, as every
+    /// self-signed record does; the envelope carries no room secret.
+    pub fn heal_own_purges(&mut self) -> bool {
+        let Some(signing_key) = self.signing_key().cloned() else {
+            return false;
+        };
+        let owner = self.owner_vk;
+        // A recipient that left the room has its record dropped first.
+        self.own_purges.prune(&owner, &self.room_state);
+        let envelope = match self.own_purges.heal(&signing_key, &owner, &self.room_state) {
+            None => return false,
+            Some(Err(e)) => {
+                dioxus::logger::tracing::warn!("DM purge re-sign for {owner:?} not built: {e}");
+                return false;
+            }
+            Some(Ok(envelope)) => envelope,
+        };
+        let delta = river_core::room_state::ChatRoomStateV1Delta {
+            direct_messages: Some(
+                river_core::room_state::direct_messages::DirectMessagesDelta {
+                    new_messages: vec![],
+                    advanced_purges: vec![envelope],
+                },
+            ),
+            ..Default::default()
+        };
+        let parent = self.room_state.clone();
+        if let Err(e) =
+            self.room_state
+                .apply_delta(&parent, &ChatRoomParametersV1 { owner }, &Some(delta))
+        {
+            dioxus::logger::tracing::warn!("DM purge re-sign for {owner:?} not applied: {e}");
+            return false;
+        }
+        self.rebuild_private_actions_state();
+        true
+    }
+
     /// The local user's private signing key for this room, if this build still
     /// holds it locally.
     ///
@@ -499,7 +716,8 @@ impl RoomData {
     /// Regenerate the contract_key from the owner_vk using the current WASM.
     /// This ensures the contract_key always matches the bundled WASM, which may
     /// have been updated since the room was first created/stored.
-    /// Saves the old contract key to `previous_contract_key` if it changed.
+    /// Saves the old contract key to `previous_contract_key` if it changed,
+    /// and records it as owing a re-key merge.
     pub fn regenerate_contract_key(&mut self) {
         let params = ChatRoomParametersV1 {
             owner: self.owner_vk,
@@ -508,9 +726,34 @@ impl RoomData {
         let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
         let new_key =
             ContractKey::from_params_and_code(Parameters::from(params_bytes), &contract_code);
+        let now_ms = crate::util::get_current_system_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         if new_key != self.contract_key {
             self.previous_contract_key = Some(self.contract_key);
+            self.rekey_merge.owe(self.contract_key, now_ms);
         }
+        // freenet/river#771: a room owes one merge from the key it last
+        // re-keyed off, unless one was already queued. This catches devices
+        // that re-keyed on a build without the merge, which saved the room
+        // under the new key with nothing owed (and the key they re-keyed off
+        // may be older than the newest legacy one, if they skipped releases).
+        // Only a registry generation counts. A room that never lived under an
+        // older key (`previous_contract_key` is `None`, e.g. one created after
+        // the re-key) owes nothing.
+        if let Some(previous) = self.previous_contract_key {
+            if previous != new_key
+                && self.rekey_merge.previous_queued != Some(previous)
+                && crate::util::owner_vk_to_legacy_contract_keys(&self.owner_vk).contains(&previous)
+            {
+                self.rekey_merge.previous_queued = Some(previous);
+                self.rekey_merge.owe(previous, now_ms);
+            }
+        }
+        // Never owe a merge from the key the room now lives under (a rollback
+        // to a WASM it was re-keyed away from).
+        self.rekey_merge.owed.retain(|k| *k != new_key);
         self.contract_key = new_key;
     }
 
@@ -542,6 +785,56 @@ impl RoomData {
             self.room_state.configuration.configuration.privacy_mode,
             river_core::room_state::privacy::PrivacyMode::Private
         )
+    }
+
+    /// The room name, or `None` while it can't be decrypted (or is empty).
+    pub fn decrypted_name(&self) -> Option<String> {
+        let name = &self.room_state.configuration.configuration.display.name;
+        crate::util::ecies::unseal_bytes_with_secrets(name, &self.secrets)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Whether this room still holds the stand-in state (a default
+    /// configuration, whose owner id is not the owner's). A field comparison,
+    /// not `is_awaiting_initial_sync`'s serialize-and-verify, because the name
+    /// is read in render paths.
+    pub fn has_placeholder_state(&self) -> bool {
+        self.room_state.configuration.configuration.owner_member_id
+            != river_core::room_state::member::MemberId::from(self.owner_vk)
+    }
+
+    /// The room name; "Loading room…" until the room's state has arrived (its
+    /// stand-in state would otherwise show the `Default` name, "Default Room
+    /// Name"); or the encrypted placeholder until its secret is available.
+    pub fn display_name(&self) -> String {
+        select_display_name(self.has_placeholder_state(), self.decrypted_name(), || {
+            self.room_state
+                .configuration
+                .configuration
+                .display
+                .name
+                .to_string_lossy()
+        })
+    }
+
+    /// The room's name for text that leaves the screen or labels something
+    /// other than the room itself (an invitation message, a direct-message
+    /// title or card, the invite picker). Until the room's state has arrived
+    /// `display_name` says "Loading room…", which belongs on a rail row but
+    /// not in a message someone else will read: use the owner key's prefix.
+    pub fn display_name_for_text(&self) -> String {
+        if self.is_awaiting_initial_sync() {
+            let prefix: String = bs58::encode(self.owner_vk.as_bytes())
+                .into_string()
+                .chars()
+                .take(8)
+                .collect();
+            format!("Room {prefix}")
+        } else {
+            self.display_name()
+        }
     }
 
     /// Get the current (latest) secret for encryption/decryption
@@ -717,7 +1010,7 @@ impl RoomData {
                 .collect();
 
             for (version, ciphertext, nonce, ephemeral_key_bytes) in pending {
-                match decrypt_secret_from_member_blob_raw(
+                match try_decrypt_secret_from_member_blob_raw(
                     &ciphertext,
                     &nonce,
                     &ephemeral_key_bytes,
@@ -782,8 +1075,8 @@ impl RoomData {
         // The assignment is unconditional and CAN move the pointer
         // backwards in the pathological case where local state holds a
         // newer decrypted version than the post-merge contract state.
-        // This relies on the `RoomSecretsV1` invariant
-        // (`common/src/room_state/secret.rs:166-174,192-213`) that
+        // This relies on the `RoomSecretsV1` invariant (its `apply_delta`)
+        // that
         // `current_version == max(versions)` and is monotonically
         // non-decreasing under merge — so the merge that immediately
         // precedes this call cannot move `current_version` backwards.
@@ -804,8 +1097,9 @@ impl RoomData {
     /// rotation asynchronously via ContractNotification when the UI isn't
     /// active. Both produce byte-identical secrets via
     /// [`river_core::key_derivation::derive_room_secret`], so concurrent
-    /// rotations converge via the contract's CRDT (duplicate-version dedup
-    /// at `secret.rs:140-145`).
+    /// rotations converge in the contract (`RoomSecretsV1::apply_delta` keeps
+    /// one record per version and one blob per member and version, by
+    /// signature digest).
     ///
     /// This helper is retained for any future caller that wants to ask
     /// "is this room overdue for rotation?", but no UI sync trigger calls
@@ -829,7 +1123,9 @@ impl RoomData {
                 // Get the creation time from the first secret version
                 if let Some(first_version) = self.room_state.secrets.versions.first() {
                     let creation_time = first_version.record.created_at;
-                    if let Ok(duration) = get_current_system_time().duration_since(creation_time) {
+                    if let Ok(duration) =
+                        get_current_system_time().duration_since(creation_time.into())
+                    {
                         // Rotate if it's been more than 7 days since creation
                         return duration.as_secs() > 7 * 24 * 60 * 60;
                     }
@@ -853,7 +1149,7 @@ impl RoomData {
     /// `ChatRoomStateV1::post_apply_cleanup`), NOT the raw `bans.0` list.
     ///
     /// A stored ban can be INERT: its banner may have no current authority — a
-    /// revoked-deputy tombstone, an unauthorized banner, or a garbage-signature
+    /// revoked deputy, an unauthorized banner, or a garbage-signature
     /// ban — in which case it removes nobody. Consulting the raw ban list would
     /// keep such a target blocked in the UI and omit their secret on rotation,
     /// so the deputy design's retroactive un-ban would never take effect
@@ -862,6 +1158,7 @@ impl RoomData {
     /// set rather than iterating `bans.0` directly.
     fn enforced_banned_member_ids(&self) -> std::collections::HashSet<MemberId> {
         self.room_state.members.banned_member_ids(
+            &self.room_state.ban_evidence,
             &self.room_state.bans,
             &self.room_state.member_info,
             &self.parameters(),
@@ -869,7 +1166,8 @@ impl RoomData {
     }
 
     /// Whether SELF is ENFORCED-banned. Unlike `enforced_banned_member_ids`
-    /// (which reads only the live members list), this reconstructs self's invite
+    /// (which reads the live members list and the ban evidence), this
+    /// reconstructs self's invite
     /// ancestry from the stored `self_authorized_member` (and, when needed, the
     /// cached `invite_chain`) when self has ALREADY been removed from `members`
     /// (a prior ban+prune). Without it, a still-active deputy/ancestor ban of a
@@ -881,7 +1179,7 @@ impl RoomData {
     /// immediate inviter), cleanup removes the root AND every descendant —
     /// including any intermediate ancestors between the root and self — so
     /// pushing only `self_authorized_member` leaves a gap the downstream walk
-    /// (`get_downstream_members`, which follows `invited_by` pointers within
+    /// (the contract's `reach_in`, which follows `invited_by` pointers within
     /// the augmented member list) cannot bridge: it can't discover self is
     /// downstream of the banned root without the intermediate ancestors' own
     /// `invited_by` edges also being present. Pushing the full `invite_chain`
@@ -911,6 +1209,7 @@ impl RoomData {
         }
         members
             .banned_member_ids(
+                &self.room_state.ban_evidence,
                 &self.room_state.bans,
                 &self.room_state.member_info,
                 &self.parameters(),
@@ -918,16 +1217,51 @@ impl RoomData {
             .contains(&self_id)
     }
 
+    /// Whether the room holds a provisional (proof-of-work) entry for this
+    /// identity: it joined a public room without an invitation.
+    pub fn is_self_provisional(&self) -> bool {
+        self.self_verifying_key().is_some_and(|vk| {
+            self.room_state
+                .provisional
+                .entries
+                .iter()
+                .any(|e| e.provisional.member_vk == vk)
+        })
+    }
+
+    /// An open-admission member (no invitation) the room no longer holds: it
+    /// pruned the entry, so the next message needs re-admission (#975).
+    pub fn is_pruned_open_member(&self) -> bool {
+        let Some(vk) = self.self_verifying_key() else {
+            return false;
+        };
+        let config = &self.room_state.configuration.configuration;
+        vk != self.owner_vk
+            && self.self_authorized_member.is_none()
+            && self.self_member_info.is_some()
+            && !self
+                .room_state
+                .members
+                .members
+                .iter()
+                .any(|m| m.member.member_vk == vk)
+            && !self.is_self_provisional()
+            && config.privacy_mode == PrivacyMode::Public
+            && river_core::room_state::admission::admits_by_pow(config)
+    }
+
     /// Check if the user can send a message in the room.
     /// A user is considered a member if they are the owner, are in the active
     /// members list, or have a stored invitation (self_authorized_member).
     pub fn can_send_message(&self) -> Result<(), SendMessageError> {
-        // Sending means producing a SIGNED message, so this needs the private
-        // key — not merely a known identity. Gating on `self_verifying_key`
-        // alone would answer `Ok` for a copy that knows who it is but cannot
-        // sign, which shows the user a composer whose every send is silently
-        // rejected. Reported as its own reason rather than mislabelled
-        // "not a member": the user may well be a member.
+        // Messages are signed by the chat delegate, with the private key here
+        // only as the fallback (`signing::sign_message_with_fallback`), and the
+        // send path itself needs only the verifying key. This gate still
+        // requires the private key so that a copy with no key never offers a
+        // composer while that fallback is how a missed delegate answer is
+        // recovered. Phase B (no private key in the UI) relaxes it to
+        // `self_verifying_key`. Reported as its own reason rather than
+        // mislabelled "not a member": the user may well be a member.
         let Some(self_sk) = self.signing_key() else {
             return Err(SendMessageError::IdentityUnavailable);
         };
@@ -964,7 +1298,19 @@ impl RoomData {
             return Ok(());
         }
 
+        // An open-admission member the room holds an entry for (#975).
+        if self.is_self_provisional() {
+            return Ok(());
+        }
+
         Err(SendMessageError::UserNotMember)
+    }
+
+    /// A private room whose current secret this device does not hold: a
+    /// message it sends could not be encrypted, and the room does not admit
+    /// a public body in a private room.
+    pub fn missing_room_secret(&self) -> bool {
+        self.is_private() && self.get_secret().is_none()
     }
 
     /// Check if the user can participate in the room (send messages, edit profile).
@@ -1005,6 +1351,10 @@ impl RoomData {
 
         // Has stored invite (was previously a member, can re-add)
         if self.self_authorized_member.is_some() {
+            return Ok(());
+        }
+
+        if self.is_self_provisional() {
             return Ok(());
         }
 
@@ -1523,11 +1873,10 @@ impl RoomData {
     /// produce **byte-identical** secrets because they both call
     /// [`river_core::key_derivation::derive_room_secret`] with the same
     /// `(signing_key_seed, owner_vk, new_version)` triple. Concurrent
-    /// rotation by both paths therefore converges via the contract's
-    /// duplicate-version dedup in `apply_delta` (`secret.rs:140-145`):
-    /// whichever record lands first wins, the other is rejected as a
-    /// duplicate, and both replicas end up with the same authoritative
-    /// state.
+    /// rotation by both paths therefore converges in
+    /// `RoomSecretsV1::apply_delta`: the blobs are byte-identical, and of the
+    /// two version records (the UI's and the delegate's `created_at` differ)
+    /// every replica keeps the one with the greater signature digest.
     pub fn rotate_secret(
         &mut self,
     ) -> Result<river_core::room_state::secret::SecretsDelta, String> {
@@ -1577,7 +1926,7 @@ impl RoomData {
         let secret_version = SecretVersionRecordV1 {
             version: new_version,
             cipher_spec: RoomCipherSpec::Aes256Gcm,
-            created_at: get_current_system_time(),
+            created_at: get_current_system_time().into(),
         };
 
         let authorized_version = AuthorizedSecretVersionRecord::new(secret_version, &self_sk);
@@ -1769,14 +2118,26 @@ impl PartialEq for CurrentRoom {
 /// browser notification fires for new messages in a room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum NotificationMode {
-    /// Notify for every message from another member (the historical default).
-    #[default]
+    /// Notify for every message from another member. Only in effect when the
+    /// user picked it: it is stored as an entry, since it is not the default.
     All,
     /// Notify only for messages that @mention the local user or reply to one
-    /// of their messages.
+    /// of their messages. The default for a room with no stored entry.
+    #[default]
     MentionsAndReplies,
     /// Never notify for this room.
     Muted,
+}
+
+/// The mode `room` notifies under: its entry in `modes`, or the default
+/// ([`NotificationMode::MentionsAndReplies`]) when it has none. Every reader of
+/// `notification_modes` goes through this or [`Rooms::notification_mode`], so
+/// the fallback lives in one place.
+pub fn notification_mode_in(
+    modes: &HashMap<VerifyingKey, NotificationMode>,
+    room: &VerifyingKey,
+) -> NotificationMode {
+    modes.get(room).copied().unwrap_or_default()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1812,7 +2173,10 @@ pub struct Rooms {
     #[serde(default)]
     pub removed_rooms: std::collections::HashSet<VerifyingKey>,
     /// Per-room notification preference (a local user setting), keyed by room
-    /// owner key. An absent entry means [`NotificationMode::All`]. Persisted
+    /// owner key. An absent entry means [`NotificationMode::default`]
+    /// (`MentionsAndReplies`); read it through [`Rooms::notification_mode`] or
+    /// [`notification_mode_in`]. Nothing writes an entry except the user's pick
+    /// in the notification dialog, so an explicit `All` stays `All`. Persisted
     /// alongside `map` inside the `rooms_data` delegate blob — the same
     /// local-per-room-state pattern as `removed_rooms`, so it needs no new
     /// delegate storage key and survives delegate migration. A stale entry for
@@ -1833,10 +2197,22 @@ pub struct Rooms {
     ///   this list are appended after the ordered ones in a deterministic
     ///   (key-byte) order — see [`Rooms::ordered_room_keys`]. So an absent
     ///   entry just means "not yet manually positioned", never "hidden".
-    /// * Entries are pruned to keys present in `map` on `merge` and on
-    ///   `leave_room`, so the list never grows without bound.
+    /// * An entry may name a room not (yet) in `map`, and is then ignored by
+    ///   [`Rooms::ordered_room_keys`]. It is kept on purpose: during a
+    ///   migration, or a load where one room's slot failed to read, the order
+    ///   arrives before (or without) some of its rooms, and pruning the entry
+    ///   sent that room to the bottom when it did arrive, after which the next
+    ///   save persisted the reshuffled order (freenet/river#802). Entries are
+    ///   dropped only for rooms this device knows the user left (`leave_room`,
+    ///   and any room in `removed_rooms` on `merge`/`apply_meta`). So an entry
+    ///   for a room that never arrives and is never tombstoned here (a slot
+    ///   that stays unreadable, a room lost to a refused predecessor) stays
+    ///   for good: never rendered, a few dozen bytes, and one extra slot probe
+    ///   when this delegate is later migrated from. That is the price of not
+    ///   guessing that a room which has not arrived yet never will.
     /// * On `merge`, this device's order is authoritative; keys seen only in
-    ///   the incoming order are appended (same local-wins rule as
+    ///   the incoming order are inserted next to their incoming neighbours
+    ///   ([`merge_room_order`]; same local-wins rule as
     ///   `notification_modes`). Cross-device consequence: reordering rooms on
     ///   one device does NOT reorder the rooms another device already has —
     ///   each device keeps its own arrangement and only adopts the *positions*
@@ -1891,27 +2267,195 @@ pub struct RoomsMeta {
     pub notification_modes: HashMap<VerifyingKey, NotificationMode>,
     #[serde(default)]
     pub room_order: Vec<VerifyingKey>,
+    /// For each room whose identity (`self_sk`) was supplied by a LEGACY
+    /// delegate generation, that generation's delegate key (freenet/river#768
+    /// review B3). Without it, a room migrated from an older generation while
+    /// a newer one was silent reloads at the CURRENT delegate's rank, and the
+    /// newer generation's identity loses the conflict when it answers on a later
+    /// load: the user keeps an older signing key. Restored onto the in-memory
+    /// ranks after a load ([`restore_identity_ranks`]). Keyed by delegate key,
+    /// not registry index, so a registry change cannot shift it. Omitted when
+    /// empty, so a meta without legacy identities serializes exactly as before;
+    /// older builds ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_sources: Vec<(VerifyingKey, [u8; 32])>,
+}
+
+/// The [`RoomsMeta::identity_sources`] to persist: every present room whose
+/// in-memory identity rank is a LEGACY generation's (below `current_rank`),
+/// as that generation's delegate key, in a deterministic order. Rooms whose
+/// identity came from the current delegate or from an explicit user choice
+/// (authoritative) are not listed.
+pub fn persisted_identity_sources(
+    rooms: &Rooms,
+    identity_ranks: &HashMap<RoomKey, u32>,
+    legacy: &[([u8; 32], [u8; 32])],
+    current_rank: u32,
+) -> Vec<(VerifyingKey, [u8; 32])> {
+    let mut out: Vec<(VerifyingKey, [u8; 32])> = rooms
+        .map
+        .keys()
+        .filter_map(|vk| {
+            let rank = *identity_ranks.get(&vk.to_bytes())?;
+            if rank >= current_rank {
+                return None;
+            }
+            legacy.get(rank as usize).map(|(dk, _)| (*vk, *dk))
+        })
+        .collect();
+    out.sort_by_key(|(vk, _)| vk.to_bytes());
+    out
+}
+
+/// Restore persisted identity sources onto the in-memory ranks after the
+/// current delegate's rooms loaded: a room loaded at `current_rank` whose
+/// identity a legacy generation supplied gets that generation's rank back, so
+/// a NEWER generation answering later still wins the identity conflict
+/// (freenet/river#768 review B3). Only a rank the load just recorded is
+/// lowered: an explicit choice (authoritative, or no rank) or a rank another
+/// source set this session is left alone. A delegate key no longer in the
+/// registry is ignored.
+pub fn restore_identity_ranks(
+    identity_ranks: &mut HashMap<RoomKey, u32>,
+    sources: &[(VerifyingKey, [u8; 32])],
+    legacy: &[([u8; 32], [u8; 32])],
+    current_rank: u32,
+) {
+    lower_identity_ranks(
+        identity_ranks,
+        &identity_source_ranks(sources, legacy),
+        current_rank,
+    );
+}
+
+/// Persisted identity sources as `(room, generation rank)`, dropping a
+/// delegate key no longer in the registry.
+pub fn identity_source_ranks(
+    sources: &[(VerifyingKey, [u8; 32])],
+    legacy: &[([u8; 32], [u8; 32])],
+) -> Vec<(VerifyingKey, u32)> {
+    sources
+        .iter()
+        .filter_map(|(vk, dk)| {
+            legacy
+                .iter()
+                .position(|(k, _)| k == dk)
+                .map(|rank| (*vk, rank as u32))
+        })
+        .collect()
+}
+
+/// Lower each room's identity rank from `from_rank` (the source that just
+/// supplied it) to the OLDER rank its provenance records, so a generation
+/// newer than that provenance still wins later (#768 review B3, round 2 item
+/// 4). Only a rank equal to `from_rank` is touched, and only lowered.
+pub fn lower_identity_ranks(
+    identity_ranks: &mut HashMap<RoomKey, u32>,
+    provenance: &[(VerifyingKey, u32)],
+    from_rank: u32,
+) {
+    for (vk, rank) in provenance {
+        let key = vk.to_bytes();
+        if *rank < from_rank && identity_ranks.get(&key) == Some(&from_rank) {
+            identity_ranks.insert(key, *rank);
+        }
+    }
 }
 
 impl Rooms {
+    /// The notification mode of `room` ([`notification_mode_in`]).
+    pub fn notification_mode(&self, room: &VerifyingKey) -> NotificationMode {
+        notification_mode_in(&self.notification_modes, room)
+    }
+
     /// Project the list-level view preferences into a [`RoomsMeta`] for the
-    /// `rooms_meta` delegate key.
+    /// `rooms_meta` delegate key. (`identity_sources` is filled by the save,
+    /// which holds the rank registry.)
     pub fn to_meta(&self) -> RoomsMeta {
         RoomsMeta {
             current_room_key: self.current_room_key,
             notification_modes: self.notification_modes.clone(),
             room_order: self.room_order.clone(),
+            identity_sources: Vec::new(),
         }
     }
 
     /// Apply a loaded [`RoomsMeta`] onto this in-memory `Rooms` (the per-room
-    /// slots populate `map`/`removed_rooms` separately). `room_order` is pruned
-    /// to rooms actually present.
+    /// slots populate `map`/`removed_rooms` separately). `room_order` drops
+    /// rooms the user left, but keeps rooms that are merely not loaded: a slot
+    /// that failed to read this time must keep its place (freenet/river#802).
     pub fn apply_meta(&mut self, meta: RoomsMeta) {
         self.current_room_key = meta.current_room_key;
         self.notification_modes = meta.notification_modes;
         self.room_order = meta.room_order;
-        self.room_order.retain(|vk| self.map.contains_key(vk));
+        self.room_order
+            .retain(|vk| !self.removed_rooms.contains(vk));
+    }
+}
+
+/// Merge the room order `other` into `base`, keeping `base`'s order for every
+/// room it already places (freenet/river#802).
+///
+/// Each room `other` names that `base` lacks (and `skip` does not reject) is
+/// inserted next to its neighbours in `other`: right after the nearest
+/// preceding room of `other` that `base` already places, else right before the
+/// nearest following one, else at the end. So a room keeps the position the
+/// user gave it relative to the rooms around it, wherever it comes from (a
+/// rooms_meta merged before its rooms, another tab's stored order, a reorder
+/// made while some rooms had not arrived yet). Never introduces a duplicate.
+pub(crate) fn merge_room_order(
+    base: &mut Vec<VerifyingKey>,
+    other: &[VerifyingKey],
+    skip: impl Fn(&VerifyingKey) -> bool,
+) {
+    for (i, vk) in other.iter().enumerate() {
+        if base.contains(vk) || skip(vk) {
+            continue;
+        }
+        let after = other[..i]
+            .iter()
+            .rev()
+            .find_map(|p| base.iter().position(|b| b == p).map(|at| at + 1));
+        let at = after.unwrap_or_else(|| {
+            other[i + 1..]
+                .iter()
+                .find_map(|n| base.iter().position(|b| b == n))
+                .unwrap_or(base.len())
+        });
+        base.insert(at, *vk);
+    }
+}
+
+/// Of two copies' read markers for one room, the one furthest along in
+/// `messages` — the room's MERGED `recent_messages`, which is in chronological
+/// order (freenet/river#801).
+///
+/// Read markers only ever move forward (`document_title::read_marker_update`),
+/// so the further one is the newer observation, whichever copy or delegate
+/// generation it came from. A marker not in the buffer (evicted, so it places
+/// nothing and the badge counts the whole buffer) loses to one that is. If
+/// neither is in it, `local` is kept, falling back to `incoming`.
+///
+/// Known limit: a marker can also leave the buffer by being NEWER than it
+/// places, e.g. pointing at a message a ban later purged. Such a marker loses
+/// to an older in-buffer one, which still counts no more unread than the
+/// dangling marker would (that counts the whole buffer). Telling the two apart
+/// would need the marker's timestamp persisted beside it.
+pub(crate) fn furthest_read_marker(
+    messages: &[river_core::room_state::message::AuthorizedMessageV1],
+    local: Option<MessageId>,
+    incoming: Option<MessageId>,
+) -> Option<MessageId> {
+    let position = |marker: &Option<MessageId>| {
+        marker
+            .as_ref()
+            .and_then(|id| messages.iter().position(|m| &m.id() == id))
+    };
+    match (position(&local), position(&incoming)) {
+        (Some(l), Some(i)) if i > l => incoming,
+        (Some(_), _) => local,
+        (None, Some(_)) => incoming,
+        (None, None) => local.or(incoming),
     }
 }
 
@@ -1942,8 +2486,135 @@ pub(crate) fn test_minimal_room_data(owner_vk: VerifyingKey) -> RoomData {
         self_member_info: None,
         self_nickname: None,
         previous_contract_key: None,
-        invitation_secrets: HashMap::new(),
+        rekey_merge: Default::default(),
+        own_purges: Default::default(),
+        invitation_secrets: BTreeMap::new(),
     }
+}
+
+/// A copy of the room `owner_sk` owns, on configuration `version` with
+/// ban cap `cap`, holding `texts` as the owner's messages and `bans`
+/// owner-issued bans, normalized by a merge with itself.
+#[cfg(test)]
+pub(crate) fn test_generation_copy(
+    owner_sk: &SigningKey,
+    version: u32,
+    cap: usize,
+    texts: &[&str],
+    bans: u64,
+) -> ChatRoomStateV1 {
+    use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+    let owner_id = river_core::room_state::member::MemberId::from(owner_sk.verifying_key());
+    let params = ChatRoomParametersV1 {
+        owner: owner_sk.verifying_key(),
+    };
+    let mut s = ChatRoomStateV1 {
+        configuration: river_core::room_state::configuration::AuthorizedConfigurationV1::new(
+            river_core::room_state::configuration::Configuration {
+                owner_member_id: owner_id,
+                configuration_version: version,
+                max_user_bans: cap,
+                ..Default::default()
+            },
+            owner_sk,
+        ),
+        bans: BansV1(
+            (0..bans)
+                .map(|i| {
+                    AuthorizedUserBan::new(
+                        UserBan {
+                            owner_member_id: owner_id,
+                            banned_at: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(i))
+                                .into(),
+                            banned_user: river_core::room_state::member::MemberId::from(
+                                SigningKey::from_bytes(&{
+                                    let mut b = [4u8; 32];
+                                    b[..8].copy_from_slice(&i.to_le_bytes());
+                                    b
+                                })
+                                .verifying_key(),
+                            ),
+                        },
+                        owner_id,
+                        owner_sk,
+                    )
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    s.recent_messages.messages = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: owner_id,
+                    author: owner_id,
+                    time: (std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_000 + i as u64))
+                    .into(),
+                    content: RoomMessageBody::public(t.to_string()),
+                },
+                owner_sk,
+            )
+        })
+        .collect();
+    s.recent_messages.rebuild_actions_state();
+    let mut m = s.clone();
+    m.merge_from(&params, &s).unwrap();
+    m
+}
+
+/// A public room joined by `self_sk`, whose `recent_messages` holds the first
+/// `count` of a fixed sequence of owner-authored messages, one second apart.
+/// Returns the room and the ids of ALL `total` messages in that sequence, so
+/// two copies built with different `count`s (an older and a newer snapshot of
+/// one room) share a prefix and their read markers can be compared.
+#[cfg(test)]
+pub(crate) fn test_room_with_messages(
+    owner_sk: &SigningKey,
+    self_sk: &SigningKey,
+    count: usize,
+    total: usize,
+) -> (RoomData, Vec<MessageId>) {
+    use river_core::room_state::member::Member;
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+    let owner_vk = owner_sk.verifying_key();
+    let mut room = test_minimal_room_data(owner_vk);
+    room.self_sk = Some(self_sk.clone());
+    room.self_vk = Some(self_sk.verifying_key());
+    room.room_state.configuration =
+        AuthorizedConfigurationV1::new(Configuration::default(), owner_sk);
+    let member = AuthorizedMember::new(
+        Member {
+            owner_member_id: owner_vk.into(),
+            invited_by: owner_vk.into(),
+            member_vk: self_sk.verifying_key(),
+        },
+        owner_sk,
+    );
+    room.room_state.members.members.push(member.clone());
+    room.self_authorized_member = Some(member);
+    // A fixed base, so two calls produce byte-identical messages.
+    let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let all: Vec<AuthorizedMessageV1> = (0..total)
+        .map(|i| {
+            AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: owner_vk.into(),
+                    author: owner_vk.into(),
+                    time: (base + std::time::Duration::from_secs(i as u64)).into(),
+                    content: RoomMessageBody::public(format!("message {i}")),
+                },
+                owner_sk,
+            )
+        })
+        .collect();
+    let ids = all.iter().map(|m| m.id()).collect();
+    room.room_state.recent_messages.messages = all.into_iter().take(count).collect();
+    (room, ids)
 }
 
 impl Rooms {
@@ -1953,6 +2624,20 @@ impl Rooms {
         name: String,
         nickname: String,
         is_private: bool,
+    ) -> VerifyingKey {
+        self.create_new_room_with_options(self_sk, name, nickname, is_private, false)
+    }
+
+    /// As [`Self::create_new_room_with_name`]; `anyone_can_join` puts the
+    /// default open-admission policy in the room's first signed configuration
+    /// (ignored for a private room, where the policy is inert).
+    pub fn create_new_room_with_options(
+        &mut self,
+        self_sk: SigningKey,
+        name: String,
+        nickname: String,
+        is_private: bool,
+        anyone_can_join: bool,
     ) -> VerifyingKey {
         use dioxus::logger::tracing::info;
         info!(
@@ -1977,7 +2662,7 @@ impl Rooms {
             let secret_version = SecretVersionRecordV1 {
                 version: 0,
                 cipher_spec: RoomCipherSpec::Aes256Gcm,
-                created_at: get_current_system_time(),
+                created_at: get_current_system_time().into(),
             };
 
             let authorized_version = AuthorizedSecretVersionRecord::new(secret_version, &self_sk);
@@ -2032,6 +2717,16 @@ impl Rooms {
                 description: None,
             },
             ..Configuration::default()
+        };
+        // Checks the build's switch itself, so no caller can open a room in a
+        // release build (the create dialog also hides its checkbox).
+        let config = if anyone_can_join
+            && !is_private
+            && crate::util::open_admission::OPEN_ACTIONS_ENABLED
+        {
+            crate::util::open_admission::with_admission(config, true)
+        } else {
+            config
         };
         room_state.configuration = AuthorizedConfigurationV1::new(config, &self_sk);
 
@@ -2098,7 +2793,9 @@ impl Rooms {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         info!("🟢 Inserting room into map...");
@@ -2184,8 +2881,9 @@ impl Rooms {
         // against the combined set, which lost that ordering entirely: an ancient
         // "you left this room" deleted a room you had since rejoined, and the
         // migration's re-save wrote the tombstone to the current delegate, taking
-        // `self_sk` with it. Probes dispatch oldest-first, so the oldest
-        // generation usually answers while the map is still empty — which is why
+        // `self_sk` with it. Probes dispatched oldest-first (until
+        // freenet/river#809), so the oldest generation usually answered while the
+        // map was still empty, and any generation still can — which is why
         // guarding only "is it in the map right now" is not enough.
         //
         // An `Authoritative` source (the current delegate, or a deliberate
@@ -2261,10 +2959,11 @@ impl Rooms {
         for (vk, mut room_data) in other.map {
             // Honour tombstones — never re-add a room the user has left — UNLESS
             // this observation comes from a strictly NEWER source than the one
-            // that tombstoned it (freenet/river#590). Probes are dispatched
-            // oldest-first, so without this a stale "you left" from the oldest
-            // generation suppresses the newest generation's `Present` and the
-            // re-save then tombstones the room on the current delegate.
+            // that tombstoned it (freenet/river#590). Generations answer in any
+            // order, so without this a stale "you left" from an older
+            // generation that answers first suppresses a newer generation's
+            // `Present` and the re-save then tombstones the room on the
+            // current delegate.
             if self.removed_rooms.contains(&vk) {
                 if !ranks.presence_survives_tombstone(&vk.to_bytes(), incoming_rank) {
                     continue;
@@ -2398,6 +3097,8 @@ impl Rooms {
                             e.room_state.clone(),
                             e.invitation_secrets.clone(),
                             e.self_nickname.clone(),
+                            e.last_read_message_id.clone(),
+                            e.own_purges.clone(),
                         )
                     })
                     .expect("AdoptIncoming implies the room is present");
@@ -2409,8 +3110,8 @@ impl Rooms {
                 // the next legacy generation's copy would be adopted unranked.
                 // Same shape as `do_save_rooms_to_delegate`, which accumulates
                 // per-key errors and keeps going for the same reason.
-                if let Err(e) = room_data.room_state.merge(
-                    &room_data.room_state.clone(),
+                if let Err(e) = merge_converging(
+                    &mut room_data.room_state,
                     &ChatRoomParametersV1 { owner: vk },
                     &existing_state.0,
                 ) {
@@ -2439,6 +3140,25 @@ impl Rooms {
                 if room_data.self_nickname.is_none() {
                     room_data.self_nickname = existing_state.2;
                 }
+                // Read state belongs to the device, not the identity: keep the
+                // marker furthest along in the folded buffer, so an older copy
+                // that had read further is not rolled back by the adopt
+                // (freenet/river#801).
+                room_data.last_read_message_id = furthest_read_marker(
+                    &room_data.room_state.recent_messages.messages,
+                    existing_state.3,
+                    room_data.last_read_message_id.take(),
+                );
+                // The DM purges this device signed are the device's record,
+                // not the identity's: unioned, so a purge either copy recorded
+                // can still be re-published (each is keyed by its recipient).
+                room_data.own_purges.union(&existing_state.4);
+                // The re-key merge marker stays the adopted copy's, as in the
+                // non-adopt branch below: it comes from the newer delegate
+                // generation, which knows the contract key the device last
+                // saved the room under (freenet/river#769). The older copy's
+                // owed keys are stale, and unioning them in would walk dead
+                // generations on every load.
                 // Only now is the map mutated; `insert` replaces the old entry.
                 self.map.insert(vk, room_data);
                 record_identity_source(
@@ -2456,6 +3176,12 @@ impl Rooms {
             // under-stated lets a later, OLDER generation out-rank it and adopt
             // its identity — the very rollback this ordering exists to stop.
             let already_present = self.map.contains_key(&vk);
+            // Whether this copy comes from a newer delegate generation than the
+            // one in the map, read before the rank below is raised.
+            let incoming_outranks = ranks
+                .identity
+                .get(&vk.to_bytes())
+                .is_some_and(|&local| source_rank > local);
             if already_present {
                 record_identity_source(&mut ranks.identity, &vk, source_rank, false);
             }
@@ -2470,15 +3196,16 @@ impl Rooms {
                     // case was resolved above) — merge in the new state.
                     let self_room_data = self.map.get_mut(&vk).unwrap();
                     // freenet/river#591: per-room isolation, as above.
-                    if let Err(e) = self_room_data.room_state.merge(
-                        &self_room_data.room_state.clone(),
+                    if let Err(e) = merge_converging(
+                        &mut self_room_data.room_state,
                         &ChatRoomParametersV1 { owner: vk },
                         &room_data.room_state,
                     ) {
                         errors.push(format!("merge room {vk:?}: {e}"));
                         continue;
                     }
-                    // freenet/river#590: merging ONLY `room_state` made every other
+                    // freenet/river#590 (the read marker since #801, below):
+                    // merging ONLY `room_state` made every other
                     // field first-writer-wins regardless of rank — and probes are
                     // dispatched oldest-generation-first, so the systematic winner
                     // was the OLDEST copy. This is the most-travelled of the three
@@ -2496,6 +3223,9 @@ impl Rooms {
                     // for good. `repopulate_secrets_from_state` cannot recover it:
                     // it reads the contract blob, which is what is missing.
                     // Local wins collisions, matching both sibling paths.
+                    // The DM purges this device signed: unioned, as in the
+                    // adopt branch.
+                    self_room_data.own_purges.union(&room_data.own_purges);
                     for (version, secret) in room_data.invitation_secrets {
                         self_room_data
                             .invitation_secrets
@@ -2508,26 +3238,47 @@ impl Rooms {
                     if self_room_data.self_nickname.is_none() {
                         self_room_data.self_nickname = room_data.self_nickname;
                     }
+                    // Which keys a re-key merge is owed from depends on which
+                    // contract key the device last saved the room under, and
+                    // the newest delegate generation's copy is the one that
+                    // knows (freenet/river#769). Probes are dispatched
+                    // oldest-generation-first, so the copy that got here first
+                    // is often an ancient one whose stale key would otherwise
+                    // stick.
+                    if incoming_outranks {
+                        self_room_data.rekey_merge = room_data.rekey_merge;
+                    }
+                    // The read marker: furthest along in the merged buffer
+                    // wins, independent of arrival order and generation rank
+                    // (freenet/river#801). First-writer-wins made the OLDEST
+                    // generation's frozen marker stick, the re-save made it
+                    // permanent, and a marker that had left the buffer counted
+                    // the whole room as unread.
+                    self_room_data.last_read_message_id = furthest_read_marker(
+                        &self_room_data.room_state.recent_messages.messages,
+                        self_room_data.last_read_message_id.take(),
+                        room_data.last_read_message_id,
+                    );
                     // Deliberately NOT merged: `notification_modes` and
                     // `room_order` are handled outside this loop as local user
-                    // preferences ("this device wins"), and `last_read_message_id`
-                    // is cosmetic (the unread badge). Those are first-writer-wins
-                    // by design, not by omission.
+                    // preferences ("this device wins").
                     false
                 };
             record_identity_source(&mut ranks.identity, &vk, source_rank, was_vacant);
         }
 
         // Room display order: this device's order is authoritative (a local
-        // user setting, same rule as `notification_modes`). Adopt any keys the
-        // incoming order has that we don't, then prune to rooms actually in
-        // `map` so the list can't accumulate stale entries across merges.
-        for vk in other.room_order {
-            if !self.room_order.contains(&vk) {
-                self.room_order.push(vk);
-            }
-        }
-        self.room_order.retain(|vk| self.map.contains_key(vk));
+        // user setting, same rule as `notification_modes`). Adopt the keys the
+        // incoming order has that we don't, at their incoming position. An
+        // entry for a room not in `map` yet is KEPT: a migration can deliver
+        // the order before (or without) some of its rooms, and pruning it sent
+        // a late room to the bottom, after which the next save persisted that
+        // (freenet/river#802). Only rooms the user left are dropped.
+        let removed = &self.removed_rooms;
+        merge_room_order(&mut self.room_order, &other.room_order, |vk| {
+            removed.contains(vk)
+        });
+        self.room_order.retain(|vk| !removed.contains(vk));
 
         // Surface accumulated per-room failures as one aggregate: every OTHER
         // room has still been merged, but the caller must not be told this went
@@ -2579,6 +3330,15 @@ impl Rooms {
         result
     }
 
+    /// Persist a reordered list of the CURRENT rooms as the display order,
+    /// keeping the entries of ordered rooms not in `map` yet next to their old
+    /// neighbours, so reordering during a migration does not send the rooms
+    /// still to come to the bottom (freenet/river#802).
+    fn set_visible_order(&mut self, order: Vec<VerifyingKey>) {
+        let previous = std::mem::replace(&mut self.room_order, order);
+        merge_room_order(&mut self.room_order, &previous, |_| false);
+    }
+
     /// Move `dragged` so it sits immediately before `target` in the display
     /// order, persisting the resulting full order into `room_order`.
     ///
@@ -2588,7 +3348,8 @@ impl Rooms {
     /// current room or if the two keys are equal. If `target` is not a current
     /// room (unreachable from the UI, where the target is always a rendered
     /// row) the dragged room falls back to the end. After this call
-    /// `room_order` contains exactly the current `map` keys (no stale entries).
+    /// `room_order` holds every current `map` key, plus any entries for rooms
+    /// not in `map` yet, kept beside their old neighbours.
     pub fn move_room(&mut self, dragged: VerifyingKey, target: VerifyingKey) {
         if dragged == target {
             return;
@@ -2605,7 +3366,7 @@ impl Rooms {
             None => order.len(),
         };
         order.insert(insert_at, item);
-        self.room_order = order;
+        self.set_visible_order(order);
     }
 
     /// Move `dragged` to the very end of the display order, persisting the
@@ -2619,7 +3380,7 @@ impl Rooms {
         };
         let item = order.remove(from);
         order.push(item);
-        self.room_order = order;
+        self.set_visible_order(order);
     }
 
     /// Move `room` one position earlier in the display order, persisting the
@@ -2638,7 +3399,7 @@ impl Rooms {
             return;
         }
         order.swap(pos, pos - 1);
-        self.room_order = order;
+        self.set_visible_order(order);
     }
 
     /// Move `room` one position later in the display order, persisting the
@@ -2654,7 +3415,7 @@ impl Rooms {
             return;
         }
         order.swap(pos, pos + 1);
-        self.room_order = order;
+        self.set_visible_order(order);
     }
 }
 
@@ -2664,9 +3425,250 @@ mod tests {
     use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
     use river_core::room_state::member::{AuthorizedMember, Member};
 
+    /// Two devices of one member, each holding the room, purge different
+    /// DMs at the same purge version. Each device's next ingestion of the
+    /// other's state keeps the winning envelope; the device whose purge lost
+    /// re-signs the union (`heal_own_purges`), and after one more exchange
+    /// both hold both tombstones and neither re-signs again.
     #[test]
-    fn notification_mode_defaults_to_all() {
-        assert_eq!(NotificationMode::default(), NotificationMode::All);
+    fn a_device_whose_purge_lost_re_signs_the_union() {
+        use river_core::room_state::direct_messages::{
+            advance_recipient_purges, DirectMessagesDelta, PurgeToken,
+        };
+        use river_core::room_state::ChatRoomStateV1Delta;
+        let owner_sk = SigningKey::from_bytes(&[31u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[32u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let owner_id = MemberId::from(owner_vk);
+        let bob_id = MemberId::from(bob_sk.verifying_key());
+        let params = ChatRoomParametersV1 { owner: owner_vk };
+        let mut base = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    ..Default::default()
+                },
+                &owner_sk,
+            ),
+            ..Default::default()
+        };
+        base.members.members = vec![AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: bob_sk.verifying_key(),
+            },
+            &owner_sk,
+        )];
+        let device = |token: PurgeToken| {
+            let mut rd = test_minimal_room_data(owner_vk);
+            rd.self_sk = Some(bob_sk.clone());
+            rd.room_state = base.clone();
+            // As the thread's "Delete their messages" does.
+            let env = advance_recipient_purges(&bob_sk, &owner_vk, None, [token]).unwrap();
+            let parent = rd.room_state.clone();
+            rd.room_state
+                .apply_delta(
+                    &parent,
+                    &params,
+                    &Some(ChatRoomStateV1Delta {
+                        direct_messages: Some(DirectMessagesDelta {
+                            new_messages: vec![],
+                            advanced_purges: vec![env],
+                        }),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            rd.own_purges.record(bob_id, [token]);
+            rd
+        };
+        let ingest = |rd: &mut RoomData, incoming: &ChatRoomStateV1| {
+            rd.room_state
+                .merge_through_summary(&params, incoming)
+                .unwrap();
+            rd.heal_own_purges()
+        };
+        let tombstones = |rd: &RoomData| {
+            rd.room_state
+                .direct_messages
+                .purges
+                .iter()
+                .find(|p| p.recipient_id == bob_id)
+                .map(|p| p.state.purged.clone())
+                .unwrap_or_default()
+        };
+        let (t1, t2) = (PurgeToken([1; 16]), PurgeToken([2; 16]));
+        let (mut x, mut y) = (device(t1), device(t2));
+        let (x_state, y_state) = (x.room_state.clone(), y.room_state.clone());
+        let x_healed = ingest(&mut x, &y_state);
+        let y_healed = ingest(&mut y, &x_state);
+        assert!(x_healed != y_healed, "exactly the losing device re-signs");
+        let (x_state, y_state) = (x.room_state.clone(), y.room_state.clone());
+        assert!(!ingest(&mut x, &y_state));
+        assert!(!ingest(&mut y, &x_state));
+        assert_eq!(tombstones(&x), vec![t1, t2]);
+        assert_eq!(tombstones(&y), vec![t1, t2]);
+        assert_eq!(x.room_state.direct_messages, y.room_state.direct_messages);
+    }
+
+    /// Deleting a peer's DMs applies the envelope and records its tokens as
+    /// this device's own, under the member's id.
+    #[test]
+    fn a_purge_is_applied_and_recorded_as_own() {
+        use river_core::room_state::direct_messages::{advance_recipient_purges, PurgeToken};
+        let owner_sk = SigningKey::from_bytes(&[35u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[36u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let owner_id = MemberId::from(owner_vk);
+        let mut rd = test_minimal_room_data(owner_vk);
+        rd.self_sk = Some(bob_sk.clone());
+        rd.room_state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    ..Default::default()
+                },
+                &owner_sk,
+            ),
+            ..Default::default()
+        };
+        rd.room_state.members.members = vec![AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: bob_sk.verifying_key(),
+            },
+            &owner_sk,
+        )];
+        let token = PurgeToken([3; 16]);
+        let env = advance_recipient_purges(&bob_sk, &owner_vk, None, [token]).unwrap();
+        rd.apply_own_purge(env, vec![token]).unwrap();
+        assert_eq!(
+            rd.room_state.direct_messages.purges[0].state.purged,
+            vec![token]
+        );
+        assert_eq!(
+            rd.own_purges.purged,
+            vec![(MemberId::from(bob_sk.verifying_key()), token)]
+        );
+    }
+
+    /// A re-sign first drops the record of a recipient that is no longer a
+    /// member: nothing is re-signed for it.
+    #[test]
+    fn a_purge_record_of_a_member_who_left_is_dropped_before_re_signing() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let owner_sk = SigningKey::from_bytes(&[37u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[38u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let mut rd = test_minimal_room_data(owner_vk);
+        rd.self_sk = Some(bob_sk.clone());
+        rd.room_state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: MemberId::from(owner_vk),
+                    ..Default::default()
+                },
+                &owner_sk,
+            ),
+            ..Default::default()
+        };
+        rd.own_purges.record(
+            MemberId::from(bob_sk.verifying_key()),
+            [PurgeToken([1; 16])],
+        );
+        assert!(!rd.heal_own_purges());
+        assert!(rd.own_purges.purged.is_empty());
+    }
+
+    /// No loop: a device whose re-signed envelope has not landed does not
+    /// re-sign again against the same winning version.
+    #[test]
+    fn a_purge_re_sign_is_not_repeated_for_the_same_winning_version() {
+        use river_core::room_state::direct_messages::{
+            advance_recipient_purges, DirectMessagesDelta, PurgeToken,
+        };
+        use river_core::room_state::ChatRoomStateV1Delta;
+        let owner_sk = SigningKey::from_bytes(&[33u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[34u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let owner_id = MemberId::from(owner_vk);
+        let bob_id = MemberId::from(bob_sk.verifying_key());
+        let params = ChatRoomParametersV1 { owner: owner_vk };
+        let mut state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    ..Default::default()
+                },
+                &owner_sk,
+            ),
+            ..Default::default()
+        };
+        state.members.members = vec![AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: bob_sk.verifying_key(),
+            },
+            &owner_sk,
+        )];
+        let winner =
+            advance_recipient_purges(&bob_sk, &owner_vk, None, [PurgeToken([2; 16])]).unwrap();
+        let parent = state.clone();
+        state
+            .apply_delta(
+                &parent,
+                &params,
+                &Some(ChatRoomStateV1Delta {
+                    direct_messages: Some(DirectMessagesDelta {
+                        new_messages: vec![],
+                        advanced_purges: vec![winner],
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let mut rd = test_minimal_room_data(owner_vk);
+        rd.self_sk = Some(bob_sk.clone());
+        rd.own_purges.record(bob_id, [PurgeToken([1; 16])]);
+        rd.room_state = state.clone();
+        assert!(rd.heal_own_purges(), "the recorded purge is missing");
+        // The re-signed envelope never lands: the network state comes back.
+        rd.room_state = state;
+        assert!(
+            !rd.heal_own_purges(),
+            "not again at the same winning version"
+        );
+    }
+
+    #[test]
+    fn notification_mode_defaults_to_mentions_and_replies() {
+        assert_eq!(
+            NotificationMode::default(),
+            NotificationMode::MentionsAndReplies
+        );
+    }
+
+    #[test]
+    fn a_room_with_no_entry_is_mentions_and_replies_and_explicit_picks_stay() {
+        let all = SigningKey::from_bytes(&[31u8; 32]).verifying_key();
+        let muted = SigningKey::from_bytes(&[32u8; 32]).verifying_key();
+        let none = SigningKey::from_bytes(&[33u8; 32]).verifying_key();
+        let modes = HashMap::from([
+            (all, NotificationMode::All),
+            (muted, NotificationMode::Muted),
+        ]);
+        assert_eq!(notification_mode_in(&modes, &all), NotificationMode::All);
+        assert_eq!(
+            notification_mode_in(&modes, &muted),
+            NotificationMode::Muted
+        );
+        assert_eq!(
+            notification_mode_in(&modes, &none),
+            NotificationMode::MentionsAndReplies
+        );
     }
 
     #[test]
@@ -2768,7 +3770,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         // With stale key, user should NOT be recognized as a member
@@ -2843,7 +3847,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         // Before capture, self_member_info should be None
@@ -2914,7 +3920,9 @@ mod tests {
                 self_member_info: None,
                 self_nickname: None,
                 previous_contract_key: None,
-                invitation_secrets: HashMap::new(),
+                rekey_merge: Default::default(),
+                own_purges: Default::default(),
+                invitation_secrets: BTreeMap::new(),
             }
         };
 
@@ -2984,7 +3992,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         }
     }
 
@@ -3119,10 +4129,11 @@ mod tests {
     // freenet/river#527 — identity conflicts resolve by DELEGATE GENERATION,
     // not by which probe answered first.
     //
-    // `fire_legacy_migration_request` probes every legacy generation at once
-    // and each hydrates independently, so for a long-time user whose rooms
-    // exist under many generations these merges arrive in a racy order —
-    // dispatched oldest-first, so the oldest copy usually lands first.
+    // `fire_legacy_migration_request` probes every legacy generation and each
+    // hydrates independently, so for a long-time user whose rooms exist under
+    // many generations these merges arrive in a racy order. (Dispatched
+    // oldest-first until freenet/river#809, newest-first in waves since; the
+    // ranking must hold for either order.)
     // =====================================================================
 
     fn empty_rooms_for_merge() -> Rooms {
@@ -3140,6 +4151,372 @@ mod tests {
         let mut rooms = empty_rooms_for_merge();
         rooms.map.insert(vk, room);
         rooms
+    }
+
+    /// Two copies of a room loaded from the delegate, one on the owner's
+    /// newer configuration (ban cap 10), the other on an older one holding
+    /// 150 bans and a message the first lacks: the merge converges rather
+    /// than keeping one copy (the room's merge refuses the older copy once).
+    #[test]
+    fn copies_from_two_generations_converge_past_a_lower_ranked_refusal() {
+        let owner_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let vk = owner_sk.verifying_key();
+        let params = ChatRoomParametersV1 { owner: vk };
+        let state = |version: u32, cap: usize, texts: &[&str], bans: u64| {
+            test_generation_copy(&owner_sk, version, cap, texts, bans)
+        };
+        let refused = state(2, 10, &["m1"], 0)
+            .merge_from(&params, &state(1, 300, &["m1", "m2"], 150))
+            .unwrap_err();
+        assert!(refused.contains(LOWER_RANKED_REFUSAL), "premise: {refused}");
+        let mut lowered = test_minimal_room_data(vk);
+        lowered.self_sk = Some(owner_sk.clone());
+        lowered.room_state = state(2, 10, &["m1"], 0);
+        let mut stale = lowered.clone();
+        stale.room_state = state(1, 300, &["m1", "m2"], 150);
+        let mut local = rooms_holding(vk, lowered);
+        let mut ranks = MergeRanks::default();
+        local
+            .merge_from_source(
+                rooms_holding(vk, stale),
+                3,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("merges");
+        let room = &local.map[&vk];
+        assert_eq!(room.room_state.recent_messages.messages.len(), 2);
+        assert_eq!(room.room_state.bans.0.len(), 10);
+    }
+
+    /// Any other merge error is returned as it is, without the converging
+    /// steps: here the incoming copy holds 150 bans under its own cap of 100,
+    /// and the converging steps would succeed (the copy takes the target's
+    /// side and trims), yet the merge fails with the copy's own-limit error
+    /// and the target is unchanged.
+    #[test]
+    fn a_merge_error_other_than_the_refusal_is_returned_at_once() {
+        let owner_sk = SigningKey::from_bytes(&[95u8; 32]);
+        let vk = owner_sk.verifying_key();
+        let params = ChatRoomParametersV1 { owner: vk };
+        let lowered = test_generation_copy(&owner_sk, 2, 10, &["m1"], 0);
+        let mut over = test_generation_copy(&owner_sk, 1, 300, &["m1", "m2"], 150);
+        let mut c = over.configuration.configuration.clone();
+        c.max_user_bans = 100;
+        over.configuration = AuthorizedConfigurationV1::new(c, &owner_sk);
+        let mut other_side = over.clone();
+        other_side.merge_from(&params, &lowered).unwrap();
+        let mut converged = lowered.clone();
+        converged
+            .merge_from(&params, &other_side)
+            .expect("premise: the converging steps succeed here");
+        let mut target = lowered.clone();
+        let err = merge_converging(&mut target, &params, &over).unwrap_err();
+        assert!(err.contains("its own configuration's limit"), "{err}");
+        assert!(!err.contains(LOWER_RANKED_REFUSAL), "{err}");
+        assert_eq!(target, lowered);
+    }
+
+    /// When the converging merge fails past the lower-ranked refusal (the
+    /// refused copy also holds a member record the owner did not sign, with
+    /// a message by that member: the copy takes the target's side, and
+    /// merging that in fails on the record), the target is left exactly as
+    /// it was and the error is the refusal.
+    #[test]
+    fn a_failed_converging_merge_leaves_the_target_untouched() {
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        let owner_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let vk = owner_sk.verifying_key();
+        let params = ChatRoomParametersV1 { owner: vk };
+        let lowered = test_generation_copy(&owner_sk, 2, 10, &["m1"], 0);
+        let mut stale = test_generation_copy(&owner_sk, 1, 300, &["m1", "m2"], 150);
+        let member_sk = SigningKey::from_bytes(&[93u8; 32]);
+        stale
+            .members
+            .members
+            .push(river_core::room_state::member::AuthorizedMember {
+                member: river_core::room_state::member::Member {
+                    owner_member_id: vk.into(),
+                    invited_by: vk.into(),
+                    member_vk: member_sk.verifying_key(),
+                },
+                signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+            });
+        stale
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: vk.into(),
+                    author: MemberId::from(member_sk.verifying_key()),
+                    time: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000)).into(),
+                    content: RoomMessageBody::public("by the member".to_string()),
+                },
+                &member_sk,
+            ));
+        stale.recent_messages.rebuild_actions_state();
+        let refused = lowered.clone().merge_from(&params, &stale).unwrap_err();
+        assert!(refused.contains(LOWER_RANKED_REFUSAL), "premise: {refused}");
+        let mut target = lowered.clone();
+        let err = merge_converging(&mut target, &params, &stale).unwrap_err();
+        assert!(err.contains(LOWER_RANKED_REFUSAL), "{err}");
+        assert_eq!(target, lowered);
+    }
+
+    /// A private room is missing its secret until this device holds the
+    /// secret at the current version; a public room never is (D2 of the
+    /// freenet/river#703).
+    #[test]
+    fn missing_room_secret_is_private_and_without_the_current_secret() {
+        use river_core::room_state::privacy::PrivacyMode;
+        let owner_sk = SigningKey::from_bytes(&[1u8; 32]);
+        let mut room = test_minimal_room_data(owner_sk.verifying_key());
+        assert!(!room.missing_room_secret(), "a public room");
+        let mut config = room.room_state.configuration.configuration.clone();
+        config.privacy_mode = PrivacyMode::Private;
+        room.room_state.configuration =
+            river_core::room_state::configuration::AuthorizedConfigurationV1::new(
+                config, &owner_sk,
+            );
+        room.secrets.clear();
+        room.current_secret_version = None;
+        assert!(room.missing_room_secret());
+        room.secrets.insert(1, [7u8; 32]);
+        room.current_secret_version = Some(1);
+        assert!(!room.missing_room_secret());
+    }
+
+    // =====================================================================
+    // freenet/river#801: a room's read marker across a legacy migration.
+    //
+    // The fan-out delivers one copy per delegate generation, in any order,
+    // and an old generation's frozen snapshot carries a weeks-old marker. The
+    // merged room must keep the marker furthest along in the MERGED buffer,
+    // whichever copy arrived first and whichever generation it came from.
+    // =====================================================================
+
+    /// Merge two copies of one room, `first` then `second`, at the given
+    /// ranks, and return the merged marker.
+    fn merged_marker(
+        vk: VerifyingKey,
+        first: (RoomData, u32),
+        second: (RoomData, u32),
+    ) -> Option<MessageId> {
+        let mut local = empty_rooms_for_merge();
+        let mut ranks = MergeRanks::default();
+        for (room, rank) in [first, second] {
+            local
+                .merge_from_source(
+                    rooms_holding(vk, room),
+                    rank,
+                    MergeAuthority::OlderSnapshot,
+                    &mut ranks,
+                )
+                .expect("merge");
+        }
+        local.map[&vk].last_read_message_id.clone()
+    }
+
+    #[test]
+    fn furthest_read_marker_wins_the_merge_in_either_arrival_order() {
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let me = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+
+        // An old generation's frozen snapshot: two messages, read up to the first.
+        let (mut stale, ids) = test_room_with_messages(&owner, &me, 2, 4);
+        stale.last_read_message_id = Some(ids[0].clone());
+        // The newer generation: four messages, read up to the third.
+        let (mut fresh, _) = test_room_with_messages(&owner, &me, 4, 4);
+        fresh.last_read_message_id = Some(ids[2].clone());
+
+        assert_eq!(
+            merged_marker(vk, (stale.clone(), 3), (fresh.clone(), 20)),
+            Some(ids[2].clone()),
+            "oldest generation first (one possible order): its stale \
+             marker must not stick"
+        );
+        assert_eq!(
+            merged_marker(vk, (fresh, 20), (stale, 3)),
+            Some(ids[2].clone()),
+            "newest generation first: a later stale copy must not pull the \
+             marker back"
+        );
+    }
+
+    fn some_id(n: i64) -> Option<MessageId> {
+        Some(MessageId(freenet_scaffold::util::FastHash(n)))
+    }
+
+    /// The helper's whole decision table, directly.
+    #[test]
+    fn furthest_read_marker_decision_table() {
+        let owner = SigningKey::from_bytes(&[7u8; 32]);
+        let me = SigningKey::from_bytes(&[8u8; 32]);
+        let (room, ids) = test_room_with_messages(&owner, &me, 3, 3);
+        let buf = &room.room_state.recent_messages.messages;
+        let at = |i: usize| Some(ids[i].clone());
+        let gone_a = some_id(1);
+        let gone_b = some_id(2);
+
+        // Both in the buffer: the later one, either side; a tie keeps local.
+        assert_eq!(furthest_read_marker(buf, at(0), at(2)), at(2));
+        assert_eq!(furthest_read_marker(buf, at(2), at(0)), at(2));
+        assert_eq!(furthest_read_marker(buf, at(1), at(1)), at(1));
+        // One in the buffer: that one, whichever side and whatever the other.
+        assert_eq!(furthest_read_marker(buf, gone_a.clone(), at(0)), at(0));
+        assert_eq!(furthest_read_marker(buf, at(0), gone_a.clone()), at(0));
+        assert_eq!(furthest_read_marker(buf, None, at(1)), at(1));
+        assert_eq!(furthest_read_marker(buf, at(1), None), at(1));
+        // Neither in the buffer: local, else incoming.
+        assert_eq!(
+            furthest_read_marker(buf, gone_a.clone(), gone_b.clone()),
+            gone_a
+        );
+        assert_eq!(furthest_read_marker(buf, None, gone_b.clone()), gone_b);
+        assert_eq!(furthest_read_marker(buf, None, None), None);
+    }
+
+    /// The real #801 sequence on a per-room load: the oldest generation's
+    /// snapshot lands first, then the CURRENT delegate's authoritative copy.
+    #[test]
+    fn an_authoritative_copy_after_a_stale_snapshot_keeps_the_further_marker() {
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let me = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+        let (mut stale, ids) = test_room_with_messages(&owner, &me, 2, 4);
+        stale.last_read_message_id = Some(ids[0].clone());
+        let (mut current, _) = test_room_with_messages(&owner, &me, 4, 4);
+        current.last_read_message_id = Some(ids[3].clone());
+
+        for (first, second) in [
+            (
+                (stale.clone(), MergeAuthority::OlderSnapshot),
+                (current.clone(), MergeAuthority::Authoritative),
+            ),
+            (
+                (current, MergeAuthority::Authoritative),
+                (stale, MergeAuthority::OlderSnapshot),
+            ),
+        ] {
+            let mut local = empty_rooms_for_merge();
+            let mut ranks = MergeRanks::default();
+            for (room, authority) in [first, second] {
+                let rank = if authority == MergeAuthority::OlderSnapshot {
+                    3
+                } else {
+                    40
+                };
+                local
+                    .merge_from_source(rooms_holding(vk, room), rank, authority, &mut ranks)
+                    .expect("merge");
+            }
+            assert_eq!(local.map[&vk].last_read_message_id, Some(ids[3].clone()));
+        }
+    }
+
+    /// The adopt branch in the other direction: the ADOPTED (newer) copy holds
+    /// the further marker, so a regression to "always keep the local marker"
+    /// fails here.
+    #[test]
+    fn adopting_a_newer_identity_takes_its_further_read_marker() {
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+        let (mut older, ids) =
+            test_room_with_messages(&owner, &SigningKey::generate(&mut rng), 2, 4);
+        older.last_read_message_id = Some(ids[0].clone());
+        let new_identity = SigningKey::generate(&mut rng);
+        let (mut newer, _) = test_room_with_messages(&owner, &new_identity, 4, 4);
+        newer.last_read_message_id = Some(ids[3].clone());
+
+        let mut local = empty_rooms_for_merge();
+        let mut ranks = MergeRanks::default();
+        for (room, rank) in [(older, 3), (newer, 20)] {
+            local
+                .merge_from_source(
+                    rooms_holding(vk, room),
+                    rank,
+                    MergeAuthority::OlderSnapshot,
+                    &mut ranks,
+                )
+                .expect("merge");
+        }
+        let room = &local.map[&vk];
+        assert_eq!(
+            room.self_verifying_key(),
+            Some(new_identity.verifying_key())
+        );
+        assert_eq!(room.last_read_message_id, Some(ids[3].clone()));
+    }
+
+    /// A marker that has left the merged buffer (evicted) places nothing, so it
+    /// must not beat one that is still in it.
+    #[test]
+    fn a_read_marker_in_the_buffer_beats_one_that_is_not() {
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let me = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+
+        let (mut stale, ids) = test_room_with_messages(&owner, &me, 2, 4);
+        stale.last_read_message_id = Some(MessageId(freenet_scaffold::util::FastHash(42)));
+        let (mut fresh, _) = test_room_with_messages(&owner, &me, 4, 4);
+        fresh.last_read_message_id = Some(ids[1].clone());
+
+        assert_eq!(
+            merged_marker(vk, (stale.clone(), 3), (fresh.clone(), 20)),
+            Some(ids[1].clone())
+        );
+        assert_eq!(
+            merged_marker(vk, (fresh, 20), (stale, 3)),
+            Some(ids[1].clone())
+        );
+    }
+
+    /// The adopt branch (a newer generation carrying a different identity)
+    /// replaces the room with the incoming copy. Read state is per device, not
+    /// per identity, so the older copy's further marker must survive it.
+    #[test]
+    fn adopting_a_newer_identity_keeps_the_further_read_marker() {
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+        let old_identity = SigningKey::generate(&mut rng);
+        let new_identity = SigningKey::generate(&mut rng);
+
+        let (mut older, ids) = test_room_with_messages(&owner, &old_identity, 4, 4);
+        older.last_read_message_id = Some(ids[3].clone());
+        let (mut newer, _) = test_room_with_messages(&owner, &new_identity, 2, 4);
+        newer.last_read_message_id = Some(ids[0].clone());
+
+        let mut local = empty_rooms_for_merge();
+        let mut ranks = MergeRanks::default();
+        local
+            .merge_from_source(
+                rooms_holding(vk, older),
+                3,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("older merge");
+        local
+            .merge_from_source(
+                rooms_holding(vk, newer),
+                20,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("newer merge");
+        let room = &local.map[&vk];
+        assert_eq!(
+            room.self_verifying_key(),
+            Some(new_identity.verifying_key()),
+            "precondition: the adopt branch ran"
+        );
+        assert_eq!(room.last_read_message_id, Some(ids[3].clone()));
     }
 
     /// freenet/river#591 — one room's merge failure must not drop the others.
@@ -3163,13 +4540,20 @@ mod tests {
     fn a_failing_room_does_not_prevent_the_others_from_merging() {
         fn forged(owner: VerifyingKey, version: u32) -> RoomData {
             let mut room = test_minimal_room_data(owner);
-            let mut config = river_core::room_state::configuration::Configuration::default();
-            config.configuration_version = version;
-            room.room_state.configuration =
-                river_core::room_state::configuration::AuthorizedConfigurationV1::new(
-                    config,
-                    &SigningKey::from_bytes(&[99u8; 32]),
-                );
+            // A member record attributed to the owner's invitation that the
+            // owner did not sign: the merge fails on its signature. (A
+            // configuration the owner did not sign is no longer offered at
+            // all, freenet/river#703.)
+            room.room_state.members.members.push(
+                river_core::room_state::member::AuthorizedMember {
+                    member: river_core::room_state::member::Member {
+                        owner_member_id: owner.into(),
+                        invited_by: owner.into(),
+                        member_vk: SigningKey::from_bytes(&[version as u8; 32]).verifying_key(),
+                    },
+                    signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+                },
+            );
             room
         }
 
@@ -3470,9 +4854,10 @@ mod tests {
     /// freenet/river#590, PROBE-B — the interleaving that probe order makes the
     /// LIKELY one, and that a "is it in the map right now" guard cannot see.
     ///
-    /// `fire_legacy_migration_request` dispatches `LEGACY_DELEGATES.iter()` in
-    /// file order, oldest generation first, so the OLDEST generation usually
-    /// answers while the map is still empty. Its stale tombstone lands
+    /// `fire_legacy_migration_request` dispatched `LEGACY_DELEGATES.iter()` in
+    /// file order, oldest generation first, until freenet/river#809 (newest
+    /// first since), so the OLDEST generation usually answered while the map
+    /// was still empty. The interleaving stays possible on any order. Its stale tombstone lands
     /// unopposed; the newest generation's `Present` then arrives and is skipped
     /// by the tombstone check; and the re-save writes `room:R = Tombstone` to the
     /// current delegate, taking `self_sk` with it.
@@ -3861,7 +5246,7 @@ mod tests {
             MessageV1 {
                 room_owner: vk.into(),
                 author: old_identity.verifying_key().into(),
-                time: get_current_system_time(),
+                time: get_current_system_time().into(),
                 content: RoomMessageBody::public("only in the old copy".to_string()),
             },
             &old_identity,
@@ -3964,6 +5349,89 @@ mod tests {
         );
     }
 
+    /// The DM purges a device signed are the device's record, not the
+    /// identity's: whichever copy's identity wins a room merge, the purges
+    /// either copy recorded survive it (the adopt branch and the same-identity
+    /// branch both union them).
+    #[test]
+    fn merging_rooms_unions_own_purges_in_both_branches() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let mut rng = rand::thread_rng();
+        let owner = SigningKey::generate(&mut rng);
+        let vk = owner.verifying_key();
+        let old_identity = SigningKey::generate(&mut rng);
+        let new_identity = SigningKey::generate(&mut rng);
+        let (me_old, me_new) = (
+            MemberId::from(old_identity.verifying_key()),
+            MemberId::from(new_identity.verifying_key()),
+        );
+
+        // Adopt branch: a newer identity replaces the older copy.
+        let mut old_room = make_rejoin_test_room(&owner, &old_identity, true);
+        old_room.own_purges.record(me_old, [PurgeToken([1; 16])]);
+        let mut new_room = make_rejoin_test_room(&owner, &new_identity, true);
+        new_room.own_purges.record(me_new, [PurgeToken([2; 16])]);
+        let mut local = empty_rooms_for_merge();
+        let mut ranks = MergeRanks::default();
+        local
+            .merge_from_source(
+                rooms_holding(vk, old_room),
+                3,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("old generation merge");
+        local
+            .merge_from_source(
+                rooms_holding(vk, new_room),
+                30,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("newer generation merge");
+        assert_eq!(
+            local.map.get(&vk).unwrap().own_purges.purged,
+            vec![(me_old, PurgeToken([1; 16])), (me_new, PurgeToken([2; 16]))]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "the adopt branch unions the purges of both copies"
+        );
+
+        // Same-identity branch: a third copy under the winning identity.
+        let mut third = make_rejoin_test_room(&owner, &new_identity, true);
+        third.own_purges.record(me_new, [PurgeToken([3; 16])]);
+        local
+            .merge_from_source(
+                rooms_holding(vk, third),
+                30,
+                MergeAuthority::OlderSnapshot,
+                &mut ranks,
+            )
+            .expect("same-identity merge");
+        let tokens: std::collections::BTreeSet<_> = local
+            .map
+            .get(&vk)
+            .unwrap()
+            .own_purges
+            .purged
+            .iter()
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                PurgeToken([1; 16]),
+                PurgeToken([2; 16]),
+                PurgeToken([3; 16])
+            ]
+            .into_iter()
+            .collect(),
+            "the same-identity branch keeps what was recorded and adds the incoming copy's"
+        );
+    }
+
     /// Adopting a newer identity REPLACES the local `RoomData` wholesale, so
     /// every field not explicitly carried over is silently discarded. That is
     /// how the `invitation_secrets` loss got in — caught in review, not by a
@@ -3996,10 +5464,12 @@ mod tests {
 
             // --- Must be carried over from the local copy (identity-independent
             // state the older generation may hold and the newer may not).
-            // Both are handled in the adopt path.
+            // All are handled in the adopt path.
             room_state: _,         // CRDT-merged, so the older copy's messages survive
             invitation_secrets: _, // unioned; adopted copy wins on collision
             self_nickname: _,      // local kept when the adopted copy has none
+            last_read_message_id: _, // NOT carried over: furthest of local and adopted wins (#801)
+            own_purges: _,         // unioned
 
             // --- `#[serde(skip)]`: not persisted, so the local values are
             // runtime-only and are rebuilt after the merge —
@@ -4011,17 +5481,16 @@ mod tests {
             key_migrated_to_delegate: _,
 
             // --- Deliberately taken from the adopted copy; losing the local
-            // value is cosmetic or self-correcting.
-            last_read_message_id: _, // at worst some messages re-show as unread
+            // value is self-correcting.
             previous_contract_key: _, // re-derived by regenerate_contract_key
+            rekey_merge: _, // re-key merge marker; the adopted (newer) copy knows it (#769)
         } = room;
     }
 
     /// A FAILING fold must leave the room exactly as it was.
     ///
-    /// `ChatRoomStateV1::merge` is genuinely fallible — "Private message
-    /// references unknown secret version N", "Cannot send public messages in
-    /// private room", unresolvable invite chains. An earlier version of the
+    /// `ChatRoomStateV1::merge` is genuinely fallible — a record whose
+    /// signature does not verify, a work bound exceeded. An earlier version of the
     /// adopt path did `map.remove()` FIRST and merged second, so any such Err
     /// propagated out with the room already gone from the map: it vanished from
     /// the UI, every room later in the iteration was dropped from that pass,
@@ -4029,9 +5498,9 @@ mod tests {
     /// room was never written there and legacy is never probed again — a
     /// permanently stranded room, on the exact path this fix exists to protect.
     ///
-    /// Here the incoming copy is a PRIVATE room whose secrets do not carry the
-    /// version the older copy's message is sealed under, which is what makes
-    /// the fold fail.
+    /// Here the local copy carries a member record, attributed to the
+    /// owner's invitation, whose signature does not verify, which is what
+    /// makes the fold of the newer copy fail.
     #[test]
     fn a_failing_fold_leaves_the_existing_room_untouched() {
         let mut rng = rand::thread_rng();
@@ -4047,12 +5516,25 @@ mod tests {
             MessageV1 {
                 room_owner: vk.into(),
                 author: vk.into(),
-                time: get_current_system_time(),
+                time: get_current_system_time().into(),
                 content: RoomMessageBody::public("public message".to_string()),
             },
             &owner,
         );
         old_room.room_state.recent_messages.messages.push(msg);
+        // A member record attributed to the owner's invitation but not
+        // signed by the owner.
+        let forged_member = SigningKey::generate(&mut rng);
+        old_room.room_state.members.members.push(
+            river_core::room_state::member::AuthorizedMember {
+                member: river_core::room_state::member::Member {
+                    owner_member_id: vk.into(),
+                    invited_by: vk.into(),
+                    member_vk: forged_member.verifying_key(),
+                },
+                signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+            },
+        );
 
         let mut local = empty_rooms_for_merge();
         let mut ranks = MergeRanks::default();
@@ -4066,23 +5548,15 @@ mod tests {
             .expect("seeding the local copy must succeed");
         assert!(local.map.contains_key(&vk), "precondition: room is present");
 
-        // The newer generation has flipped the room to PRIVATE. Folding the
-        // older copy's PUBLIC message into it hits
-        // "Cannot send public messages in private room"
-        // (common/src/room_state/message.rs), so the fold genuinely fails.
-        // An earlier version of this test used an ordinary public room, where
-        // the fold SUCCEEDS — and it therefore passed even with the map mutated
-        // before the merge, i.e. it was vacuous for the bug it exists to catch.
-        let mut newer = make_rejoin_test_room(&owner, &current_identity, true);
-        newer.room_state.configuration = AuthorizedConfigurationV1::new(
-            Configuration {
-                owner_member_id: vk.into(),
-                configuration_version: 2,
-                privacy_mode: PrivacyMode::Private,
-                ..Configuration::default()
-            },
-            &owner,
-        );
+        // Folding the newer copy merges the local copy's forged member record
+        // into it, and the record's signature check fails the fold. (Earlier
+        // fixtures used a public message in a room flipped to private, then a
+        // forged ban; since freenet/river#703 both are dropped rather than
+        // failing the merge.) An earlier version of this test used an
+        // ordinary public room, where the fold SUCCEEDS, and it therefore
+        // passed even with the map mutated before the merge, i.e. it was
+        // vacuous for the bug it exists to catch.
+        let newer = make_rejoin_test_room(&owner, &current_identity, true);
         let result = local.merge_from_source(
             rooms_holding(vk, newer),
             30,
@@ -5183,7 +6657,10 @@ mod tests {
 
     /// Builds a private owner-mode room with one invited member, populated
     /// with a v0 secret. Used as a fixture for rotation tests.
-    fn make_private_owner_room(owner_sk: &SigningKey, member_sk: &SigningKey) -> RoomData {
+    pub(super) fn make_private_owner_room(
+        owner_sk: &SigningKey,
+        member_sk: &SigningKey,
+    ) -> RoomData {
         let owner_vk = owner_sk.verifying_key();
         let member_vk = member_sk.verifying_key();
         let owner_id: MemberId = owner_vk.into();
@@ -5217,7 +6694,7 @@ mod tests {
         let v0_record = SecretVersionRecordV1 {
             version: 0,
             cipher_spec: RoomCipherSpec::Aes256Gcm,
-            created_at: get_current_system_time(),
+            created_at: get_current_system_time().into(),
         };
         room_state
             .secrets
@@ -5250,8 +6727,107 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn text_that_leaves_the_screen_never_says_loading_room() {
+        let mut rng = rand::thread_rng();
+        let vk = SigningKey::generate(&mut rng).verifying_key();
+        let waiting = test_minimal_room_data(vk);
+        assert_eq!(waiting.display_name(), "Loading room\u{2026}");
+        let text = waiting.display_name_for_text();
+        assert!(text.starts_with("Room "), "{text}");
+        assert!(!text.contains("Loading"), "{text}");
+        assert_eq!(text.chars().count(), "Room ".len() + 8);
+    }
+
+    /// The callers whose output leaves the screen or is not a rail row must
+    /// use the text form, so a room still awaiting its state is never named
+    /// "Loading room…" in an invitation or a direct-message label.
+    #[test]
+    fn invitation_and_dm_callers_use_the_text_name() {
+        for (file, src) in [
+            (
+                "members/invite_member_modal.rs",
+                include_str!("components/members/invite_member_modal.rs"),
+            ),
+            (
+                "direct_messages/dm_thread_modal.rs",
+                include_str!("components/direct_messages/dm_thread_modal.rs"),
+            ),
+            (
+                "direct_messages/invite_via_dm_picker_modal.rs",
+                include_str!("components/direct_messages/invite_via_dm_picker_modal.rs"),
+            ),
+            (
+                "room_list/dm_rail_section.rs",
+                include_str!("components/room_list/dm_rail_section.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap();
+            assert!(
+                prod.contains("display_name_for_text()"),
+                "{file} must use display_name_for_text"
+            );
+            assert!(
+                !prod.contains(".display_name()"),
+                "{file} still calls display_name() for text"
+            );
+        }
+    }
+
+    #[test]
+    fn display_name_covers_public_private_and_missing_secret() {
+        let mut rng = rand::thread_rng();
+        let public_room = test_minimal_room_data(SigningKey::generate(&mut rng).verifying_key());
+        // A stand-in state (no state from the network yet) is not named
+        // "Default Room Name".
+        assert_eq!(public_room.display_name(), "Loading room\u{2026}");
+        assert_eq!(
+            select_display_name(true, Some("Real".into()), || "raw".into()),
+            "Loading room\u{2026}"
+        );
+        assert_eq!(
+            select_display_name(false, Some("Real".into()), || "raw".into()),
+            "Real"
+        );
+        assert_eq!(select_display_name(false, None, || "raw".into()), "raw");
+
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let (secret, version) = room
+            .get_secret()
+            .map(|(s, v)| (*s, v))
+            .expect("fixture seeds a secret");
+        let mut config = room.room_state.configuration.configuration.clone();
+        config.display.name = seal_bytes(b"Secret Room", &secret, version);
+        // Signed by the owner, as real state from the network is.
+        room.room_state.configuration =
+            river_core::room_state::configuration::AuthorizedConfigurationV1::new(
+                config, &owner_sk,
+            );
+        assert_eq!(room.display_name(), "Secret Room");
+
+        room.secrets.clear();
+        let placeholder = room
+            .room_state
+            .configuration
+            .configuration
+            .display
+            .name
+            .to_string_lossy();
+        assert!(placeholder.starts_with("[Encrypted:"));
+        assert_eq!(room.display_name(), placeholder);
+        assert_eq!(
+            room.decrypted_name(),
+            None,
+            "PR 19's toast must never get the placeholder"
+        );
     }
 
     /// Regression test for freenet/river#310: in a private room, an edited
@@ -5298,7 +6874,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: get_current_system_time(),
+            time: get_current_system_time().into(),
             content: RoomMessageBody::private(
                 CONTENT_TYPE_TEXT,
                 TEXT_CONTENT_VERSION,
@@ -5318,7 +6894,7 @@ mod tests {
         let edit_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: get_current_system_time() + std::time::Duration::from_secs(1),
+            time: (get_current_system_time() + std::time::Duration::from_secs(1)).into(),
             content: RoomMessageBody::private_action(edit_ct, edit_nonce, secret_version),
         };
         let auth_edit = AuthorizedMessageV1::new(edit_msg, &owner_sk);
@@ -5353,7 +6929,7 @@ mod tests {
         let new_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: get_current_system_time() + std::time::Duration::from_secs(2),
+            time: (get_current_system_time() + std::time::Duration::from_secs(2)).into(),
             content: RoomMessageBody::private(
                 CONTENT_TYPE_TEXT,
                 TEXT_CONTENT_VERSION,
@@ -5557,7 +7133,9 @@ mod tests {
                 self_member_info: None,
                 self_nickname: None,
                 previous_contract_key: None,
-                invitation_secrets: HashMap::new(),
+                rekey_merge: Default::default(),
+                own_purges: Default::default(),
+                invitation_secrets: BTreeMap::new(),
             }
         };
 
@@ -5797,10 +7375,184 @@ mod tests {
         assert_eq!(rooms.room_order, vec![keys[0], keys[2]]);
     }
 
-    /// Merge keeps this device's order authoritative, adopts incoming-only
-    /// keys, and prunes any order entry not backed by a live room.
+    /// A source carrying only list-level prefs (a `rooms_meta`), no rooms.
+    fn meta_only(order: Vec<VerifyingKey>) -> Rooms {
+        let mut rooms = rooms_with_keys(&[]);
+        rooms.room_order = order;
+        rooms
+    }
+
+    /// freenet/river#802 cause 1: a room whose order entry arrives before the
+    /// room itself (a migration delivering the order first, or a room from an
+    /// older generation arriving after the newer one's `rooms_meta`) keeps the
+    /// user's position. Before the fix `merge` pruned the entry, so the room
+    /// was appended in key-byte order when it arrived and the next save
+    /// persisted the reshuffled order.
     #[test]
-    fn merge_unions_and_prunes_room_order() {
+    fn merge_keeps_position_of_a_room_that_arrives_after_its_order() {
+        let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
+        // The user's order is deliberately not the key-byte order.
+        let mut user_order = keys.clone();
+        user_order.sort_by(|a, b| b.as_bytes().cmp(a.as_bytes()));
+
+        let mut rooms = rooms_with_keys(&[]);
+        rooms
+            .merge(meta_only(user_order.clone()))
+            .expect("merge meta");
+        // Rooms then arrive one at a time, in key-byte order (the order a walk
+        // fetches them in). At every step the rail shows the user's order.
+        let mut arrival = keys.clone();
+        arrival.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for (i, vk) in arrival.iter().enumerate() {
+            rooms.merge(rooms_with_keys(&[*vk])).expect("merge room");
+            let expected: Vec<VerifyingKey> = user_order
+                .iter()
+                .filter(|k| arrival[..=i].contains(k))
+                .copied()
+                .collect();
+            assert_eq!(rooms.ordered_room_keys(), expected, "after room {i}");
+        }
+        assert_eq!(rooms.room_order, user_order);
+    }
+
+    /// freenet/river#802 cause 1, the lasting form: the order arrives with
+    /// only some of its rooms, and the rest arrive later.
+    #[test]
+    fn merge_keeps_position_of_a_late_room() {
+        let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
+        let mut user_order = keys.clone();
+        user_order.sort_by(|a, b| b.as_bytes().cmp(a.as_bytes()));
+        // The newest generation has two of the rooms and the full order...
+        let mut newer = rooms_with_keys(&[user_order[1], user_order[2]]);
+        newer.room_order = user_order.clone();
+        let mut rooms = rooms_with_keys(&[]);
+        rooms.merge(newer).expect("merge newer");
+        // ...and the first room only arrives later (an older generation).
+        rooms
+            .merge(rooms_with_keys(&[user_order[0]]))
+            .expect("merge late room");
+        assert_eq!(rooms.ordered_room_keys(), user_order);
+    }
+
+    /// The per-room load path: `apply_meta` over a map missing a room (its
+    /// slot failed to load this time) keeps that room's entry, so it is in its
+    /// place when it does load and a save in between does not drop it.
+    #[test]
+    fn apply_meta_keeps_entries_for_rooms_not_loaded() {
+        let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
+        let mut rooms = rooms_with_keys(&[keys[0], keys[1]]);
+        rooms.apply_meta(RoomsMeta {
+            room_order: vec![keys[2], keys[1], keys[0]],
+            ..Default::default()
+        });
+        assert_eq!(rooms.room_order, vec![keys[2], keys[1], keys[0]]);
+        assert_eq!(rooms.ordered_room_keys(), vec![keys[1], keys[0]]);
+        rooms
+            .merge(rooms_with_keys(&[keys[2]]))
+            .expect("merge late room");
+        assert_eq!(rooms.ordered_room_keys(), vec![keys[2], keys[1], keys[0]]);
+    }
+
+    /// A room the user left loses its order entry on every path, so the list
+    /// cannot accumulate entries for rooms that are gone.
+    #[test]
+    fn tombstoned_rooms_lose_their_order_entry() {
+        let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
+        // apply_meta over a load that read the room as a tombstone.
+        let mut loaded = rooms_with_keys(&[keys[0], keys[2]]);
+        loaded.removed_rooms.insert(keys[1]);
+        loaded.apply_meta(RoomsMeta {
+            room_order: vec![keys[2], keys[1], keys[0]],
+            ..Default::default()
+        });
+        assert_eq!(loaded.room_order, vec![keys[2], keys[0]]);
+
+        // merge: an incoming order naming a room this device left.
+        let mut local = rooms_with_keys(&[keys[0]]);
+        local.leave_room(keys[1]);
+        local
+            .merge(meta_only(vec![keys[1], keys[0]]))
+            .expect("merge");
+        assert_eq!(local.room_order, vec![keys[0]]);
+
+        // merge: an incoming tombstone for a room this device had ordered.
+        let mut local = rooms_with_keys(&keys);
+        local.room_order = vec![keys[2], keys[1], keys[0]];
+        let mut incoming = rooms_with_keys(&[]);
+        incoming.removed_rooms.insert(keys[1]);
+        local
+            .merge_from_source(
+                incoming,
+                SOURCE_RANK_AUTHORITATIVE,
+                MergeAuthority::Authoritative,
+                &mut MergeRanks::default(),
+            )
+            .expect("merge tombstone");
+        assert!(
+            !local.map.contains_key(&keys[1]),
+            "premise: the leave applied"
+        );
+        assert_eq!(local.room_order, vec![keys[2], keys[0]]);
+    }
+
+    /// Reordering while some ordered rooms have not arrived yet keeps those
+    /// rooms' entries next to their old neighbours, so a drag during a
+    /// migration does not send the rooms still to come to the bottom.
+    #[test]
+    fn reordering_keeps_entries_for_rooms_not_yet_arrived() {
+        let keys: Vec<VerifyingKey> = (1..=4).map(vk_from_seed).collect();
+        let mut rooms = rooms_with_keys(&[keys[0], keys[1], keys[3]]);
+        // keys[2] is ordered between keys[1] and keys[3] but not here yet.
+        rooms.room_order = vec![keys[0], keys[1], keys[2], keys[3]];
+        rooms.move_room(keys[3], keys[0]);
+        assert_eq!(rooms.ordered_room_keys(), vec![keys[3], keys[0], keys[1]]);
+        rooms
+            .merge(rooms_with_keys(&[keys[2]]))
+            .expect("merge late room");
+        assert_eq!(
+            rooms.ordered_room_keys(),
+            vec![keys[3], keys[0], keys[1], keys[2]]
+        );
+        // Every mover, on a room it really moves. keys[2] (absent) sits
+        // between keys[0] and keys[1], and stays right after keys[0].
+        type Mover = fn(&mut Rooms, VerifyingKey);
+        for (name, mv, room, expected) in [
+            (
+                "to_end",
+                Rooms::move_room_to_end as Mover,
+                keys[0],
+                vec![keys[1], keys[0], keys[2]],
+            ),
+            (
+                "up",
+                Rooms::move_room_up as Mover,
+                keys[1],
+                vec![keys[1], keys[0], keys[2]],
+            ),
+            (
+                "down",
+                Rooms::move_room_down as Mover,
+                keys[0],
+                vec![keys[1], keys[0], keys[2]],
+            ),
+        ] {
+            let mut rooms = rooms_with_keys(&[keys[0], keys[1]]);
+            rooms.room_order = vec![keys[0], keys[2], keys[1]];
+            mv(&mut rooms, room);
+            assert_eq!(rooms.ordered_room_keys(), vec![keys[1], keys[0]], "{name}");
+            assert_eq!(rooms.room_order, expected, "{name}");
+            rooms
+                .merge(rooms_with_keys(&[keys[2]]))
+                .expect("merge late room");
+            assert_eq!(rooms.ordered_room_keys(), expected, "{name}");
+        }
+    }
+
+    /// Merge keeps this device's order authoritative and adopts incoming-only
+    /// keys. An entry for a room not in `map` is kept (it may still arrive,
+    /// freenet/river#802) and is never rendered.
+    #[test]
+    fn merge_unions_room_order() {
         let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
         // Local has all three rooms, ordered [k3, k1] (k2 unpositioned).
         let mut local = rooms_with_keys(&keys);
@@ -5812,8 +7564,35 @@ mod tests {
         incoming.room_order = vec![keys[1], ghost];
 
         local.merge(incoming).expect("merge");
-        // k3,k1 from local; k2 adopted from incoming; ghost pruned.
-        assert_eq!(local.room_order, vec![keys[2], keys[0], keys[1]]);
+        // k3,k1 from local; k2 adopted from incoming; the ghost kept after it
+        // (its incoming neighbour) but not rendered.
+        assert_eq!(local.room_order, vec![keys[2], keys[0], keys[1], ghost]);
+        assert_eq!(local.ordered_room_keys(), vec![keys[2], keys[0], keys[1]]);
+    }
+
+    /// `merge_room_order` keeps the base order and places each missing entry
+    /// beside its neighbours in the other order.
+    #[test]
+    fn merge_room_order_places_missing_entries_by_their_neighbours() {
+        let k: Vec<VerifyingKey> = (1..=6).map(vk_from_seed).collect();
+        // Empty base adopts the other order verbatim.
+        let mut base = Vec::new();
+        merge_room_order(&mut base, &[k[2], k[0], k[1]], |_| false);
+        assert_eq!(base, vec![k[2], k[0], k[1]]);
+        // A missing entry with no placed predecessor goes before its placed
+        // successor; one with a placed predecessor goes right after it.
+        let mut base = vec![k[1], k[3]];
+        merge_room_order(&mut base, &[k[0], k[1], k[2], k[3], k[4]], |_| false);
+        assert_eq!(base, vec![k[0], k[1], k[2], k[3], k[4]]);
+        // Base order wins for the rooms it places, even against `other`.
+        let mut base = vec![k[3], k[1]];
+        merge_room_order(&mut base, &[k[1], k[2], k[3]], |_| false);
+        assert_eq!(base, vec![k[3], k[1], k[2]]);
+        // No anchor at all: appended. Skipped entries are not inserted, and
+        // duplicates in `other` are not duplicated.
+        let mut base = vec![k[5]];
+        merge_room_order(&mut base, &[k[0], k[4], k[0], k[1]], |vk| *vk == k[4]);
+        assert_eq!(base, vec![k[5], k[0], k[1]]);
     }
 
     /// The tail drop zone path: `move_room_to_end` puts a room last regardless
@@ -5883,11 +7662,11 @@ mod tests {
     }
 
     /// `to_meta` → ciborium → `apply_meta` round-trips the list-level view
-    /// preferences, and `apply_meta` prunes `room_order` to rooms present in the
-    /// reconstructed `map` (a stale entry for a no-longer-present room is
-    /// dropped, mirroring the per-room load where slots populate `map` first).
+    /// preferences. An order entry for a room the reconstructed `map` lacks is
+    /// kept (its slot may have failed to load, freenet/river#802) and is not
+    /// rendered.
     #[test]
-    fn rooms_meta_round_trips_and_apply_meta_prunes_order() {
+    fn rooms_meta_round_trips_through_apply_meta() {
         let keys: Vec<VerifyingKey> = (1..=3).map(vk_from_seed).collect();
         let ghost = vk_from_seed(88);
         let mut source = rooms_with_keys(&keys);
@@ -5912,8 +7691,10 @@ mod tests {
             reconstructed.notification_modes.get(&keys[0]),
             Some(&NotificationMode::Muted)
         );
-        // Ghost pruned; real order preserved.
-        assert_eq!(reconstructed.room_order, vec![keys[2], keys[0]]);
+        // Order preserved, ghost included but not rendered.
+        assert_eq!(reconstructed.room_order, vec![keys[2], keys[0], ghost]);
+        assert_eq!(&reconstructed.ordered_room_keys()[..2], &[keys[2], keys[0]]);
+        assert!(!reconstructed.ordered_room_keys().contains(&ghost));
     }
 
     /// Backward-compat: a `rooms_data` blob serialised before this PR
@@ -6007,7 +7788,9 @@ mod tests {
                 self_member_info: None,
                 self_nickname: None,
                 previous_contract_key: None,
-                invitation_secrets: HashMap::new(),
+                rekey_merge: Default::default(),
+                own_purges: Default::default(),
+                invitation_secrets: BTreeMap::new(),
             }
         };
 
@@ -6078,7 +7861,9 @@ mod tests {
                 self_member_info: None,
                 self_nickname: None,
                 previous_contract_key: None,
-                invitation_secrets: HashMap::new(),
+                rekey_merge: Default::default(),
+                own_purges: Default::default(),
+                invitation_secrets: BTreeMap::new(),
             }
         };
 
@@ -6171,7 +7956,7 @@ mod tests {
         // owner@0 is already in state — must NOT re-emit.
         assert!(
             !emitted.contains(&(owner_id, 0)),
-            "must not re-emit (owner, 0): contract would reject duplicate"
+            "must not re-emit (owner, 0): the room already holds it"
         );
         // The CRITICAL back-fill assertion: member gets v0 even though
         // we're rotating to v1.
@@ -6198,7 +7983,7 @@ mod tests {
             .iter()
             .find(|s| s.secret.member_id == member_id && s.secret.secret_version == 0)
             .expect("member's v0 back-fill blob must be present");
-        let recovered = decrypt_secret_from_member_blob_raw(
+        let recovered = river_core::ecies::decrypt_secret_from_member_blob_raw(
             &member_v0_blob.secret.ciphertext,
             &member_v0_blob.secret.nonce,
             &member_v0_blob.secret.sender_ephemeral_public_key,
@@ -6277,7 +8062,7 @@ mod tests {
         let v0_record = SecretVersionRecordV1 {
             version: 0,
             cipher_spec: RoomCipherSpec::Aes256Gcm,
-            created_at: get_current_system_time(),
+            created_at: get_current_system_time().into(),
         };
         room_state
             .secrets
@@ -6310,7 +8095,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         (v0_secret, room)
@@ -6541,17 +8328,17 @@ mod tests {
                 "ui/src/components/app/freenet_api/response_handler/get_response.rs",
                 // re-accept refresh (freenet/river#367) + pending-invite branch
                 // + existing-room (replace) + existing-room (merge)
-                // + backward-probe handler (replace) + backward-probe handler (merge).
+                // + `merge_recovered_into_room`.
                 // The #367 path is the structural re-accept backstop: when a GET
                 // for a pending invite arrives for a room the user is ALREADY in
                 // under their held self_sk, the handler short-circuits to a no-op
                 // refresh (merge + repopulate secrets) instead of a duplicate join.
-                // The last two are the freenet/river#292 recovery path: when a
-                // backward probe recovers stranded state from a legacy contract
-                // generation, the recovered state is adopted into RoomData and
-                // its private-room secrets must be repopulated, exactly like the
-                // normal existing-room GET path.
-                6,
+                // The last is the freenet/river#292 recovery path and the #769
+                // re-key merge: state recovered from an older contract generation
+                // is adopted into RoomData (placeholder replace or CRDT merge,
+                // one call after either) and its private-room secrets must be
+                // repopulated, exactly like the normal existing-room GET path.
+                5,
                 include_str!("components/app/freenet_api/response_handler/get_response.rs"),
             ),
         ];
@@ -6646,7 +8433,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         let decrypted = room.repopulate_secrets_from_state();
@@ -7198,7 +8987,17 @@ mod tests {
             decoded.self_verifying_key(),
             Some(invitee_sk.verifying_key())
         );
-        assert_eq!(decoded.invitation_secrets, invitation_secrets);
+        // The emulated writer above deliberately still uses a `HashMap` (that
+        // is what every blob stored today was written by), so convert for the
+        // comparison — proving a HashMap-written blob decodes into the
+        // `BTreeMap` field this build reads (freenet/river#629).
+        assert_eq!(
+            decoded.invitation_secrets,
+            invitation_secrets
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect::<BTreeMap<u32, [u8; 32]>>()
+        );
         assert_eq!(decoded.owner_vk, room.owner_vk);
         assert_eq!(decoded.contract_key, room.contract_key);
     }
@@ -7615,7 +9414,7 @@ mod tests {
             let v0_record = SecretVersionRecordV1 {
                 version: 0,
                 cipher_spec: RoomCipherSpec::Aes256Gcm,
-                created_at: get_current_system_time(),
+                created_at: get_current_system_time().into(),
             };
             room_state
                 .secrets
@@ -7675,7 +9474,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         }
     }
 
@@ -7689,7 +9490,7 @@ mod tests {
         use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
         let ban = UserBan {
             owner_member_id: room.owner_vk.into(),
-            banned_at: get_current_system_time(),
+            banned_at: get_current_system_time().into(),
             banned_user: target,
         };
         room.room_state
@@ -7863,7 +9664,7 @@ mod tests {
         // (enforcing) regardless of deputies.
         let ban = UserBan {
             owner_member_id: owner_id,
-            banned_at: get_current_system_time(),
+            banned_at: get_current_system_time().into(),
             banned_user: s_id,
         };
         room_state
@@ -7894,7 +9695,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         // Sanity check pinning the bug: the raw live-members-only view
@@ -8113,7 +9916,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         // Deputize T. Since the CANONICAL base (clean) does not yet list T,
@@ -8228,7 +10033,9 @@ mod tests {
             self_member_info: Some(authorized_v5),
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         assert!(room.apply_deputy_change(t_id, true));
@@ -8247,7 +10054,7 @@ mod tests {
     // self — from the live members list. `is_self_enforced_banned` must
     // reconstruct the FULL cached `invite_chain`, not just
     // `self_authorized_member`: otherwise the downstream walk
-    // (`get_downstream_members`, which follows `invited_by` pointers within
+    // (the contract's `reach_in`, which follows `invited_by` pointers within
     // the augmented member list) cannot bridge the missing intermediate
     // hop(s), misclassifying the ban INERT and flapping a rejoin the
     // contract immediately re-bans.
@@ -8312,7 +10119,7 @@ mod tests {
         // Owner bans R (the subtree root).
         let ban = UserBan {
             owner_member_id: owner_id,
-            banned_at: get_current_system_time(),
+            banned_at: get_current_system_time().into(),
             banned_user: r_id,
         };
         room_state
@@ -8345,7 +10152,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: BTreeMap::new(),
         };
 
         // Sanity: the raw live-members view can't see S's ancestry at all —
@@ -8357,5 +10166,907 @@ mod tests {
 
         assert_eq!(room.can_send_message(), Err(SendMessageError::UserBanned));
         assert_eq!(room.can_participate(), Err(SendMessageError::UserBanned));
+    }
+
+    /// freenet/river#769: a room whose stored contract key came from an older
+    /// room-contract WASM is reported as re-keyed, with that old key recorded
+    /// as owing a merge; a room stored under the current key is not, and
+    /// neither is a stale `previous_contract_key` left by builds before this
+    /// one. That split is the whole of "no extra operations on an unchanged
+    /// hash": nothing else starts a re-key merge.
+    #[test]
+    fn rekey_is_detected_only_when_the_stored_contract_key_moved() {
+        use crate::components::app::freenet_api::room_synchronizer::{
+            fresh_rekey_merge, owed_rekey_merge,
+        };
+        let owner_sk = SigningKey::from_bytes(&[71u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let older_key = |tag: &[u8]| {
+            ContractKey::from_params_and_code(
+                Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
+                &ContractCode::from(tag.to_vec()),
+            )
+        };
+        let load = |room: RoomData| {
+            let mut live = empty_rooms_for_merge();
+            let mut incoming = empty_rooms_for_merge();
+            incoming.map.insert(owner_vk, room);
+            live.merge(incoming).unwrap();
+            live
+        };
+
+        // Unchanged hash, including a stale `previous_contract_key` from an
+        // earlier build (every re-keyed room on an existing install has one).
+        let mut current = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        let current_key = current.contract_key;
+        current.previous_contract_key = Some(older_key(b"long ago"));
+        let live = load(current.clone());
+        assert!(live.migrated_rooms.is_empty(), "no re-key, no migration");
+        assert!(live.map[&owner_vk].rekey_merge.owed.is_empty());
+        assert_eq!(owed_rekey_merge(&live.map[&owner_vk]), None, "nothing owed");
+
+        // Re-keyed: stored under an older generation's key.
+        let k1 = older_key(b"an older room-contract build");
+        let mut stale = current.clone();
+        stale.contract_key = k1;
+        let live = load(stale);
+        assert_eq!(live.migrated_rooms, vec![(owner_vk, k1)]);
+        let room = &live.map[&owner_vk];
+        assert_eq!(room.contract_key, current_key, "moved to the current key");
+        assert_eq!(room.rekey_merge.owed, vec![k1], "marker recorded");
+        assert_eq!(owed_rekey_merge(room), Some(vec![*k1.id()]));
+        assert_eq!(fresh_rekey_merge(room, &k1), Some(vec![*k1.id()]));
+        assert_eq!(
+            fresh_rekey_merge(room, &older_key(b"some other copy's key")),
+            None,
+            "a stale copy reporting a different old key does not block the room"
+        );
+
+        // A second re-key while that merge is still owed adds the key synced
+        // under since; both are owed.
+        let mut again = room.clone();
+        let k2 = older_key(b"a later build");
+        again.contract_key = k2;
+        let live = load(again);
+        assert_eq!(live.map[&owner_vk].rekey_merge.owed, vec![k1, k2]);
+
+        // Never owe a merge from the key the room lives under now.
+        let mut rolled_back = room.clone();
+        rolled_back.rekey_merge.owed.push(current_key);
+        rolled_back.regenerate_contract_key();
+        assert_eq!(rolled_back.rekey_merge.owed, vec![k1]);
+
+        // The marker survives a save and load.
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(room, &mut buf).unwrap();
+        let decoded: RoomData = ciborium::de::from_reader(buf.as_slice()).unwrap();
+        assert_eq!(decoded.rekey_merge.owed, vec![k1]);
+
+        // A placeholder (an imported room, never synced) has nothing to seed.
+        let mut placeholder = room.clone();
+        placeholder.room_state = ChatRoomStateV1::default();
+        assert!(placeholder.is_awaiting_initial_sync());
+        assert_eq!(owed_rekey_merge(&placeholder), None);
+    }
+
+    /// The legacy fan-out after a delegate re-key answers in any order. The
+    /// marker a room keeps must come from the NEWEST delegate
+    /// generation's copy (it knows the key the device last saved under), not
+    /// from whichever copy got there first (freenet/river#769).
+    #[test]
+    fn the_newest_delegate_generation_decides_the_owed_merge() {
+        let owner_sk = SigningKey::from_bytes(&[75u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let ancient = ContractKey::from_params_and_code(
+            Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
+            &ContractCode::from(b"ancient".to_vec()),
+        );
+        let current = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        let mut old_copy = current.clone();
+        old_copy.contract_key = ancient;
+
+        let mut live = empty_rooms_for_merge();
+        let mut ranks = MergeRanks::default();
+        let mut from = |room: RoomData, rank: u32| {
+            let mut other = empty_rooms_for_merge();
+            other.map.insert(owner_vk, room);
+            live.merge_from_source(other, rank, MergeAuthority::OlderSnapshot, &mut ranks)
+                .unwrap();
+        };
+        from(old_copy.clone(), 1); // the oldest delegate answers first
+        from(current.clone(), 9); // the newest one already had the current key
+        assert!(live.map[&owner_vk].rekey_merge.owed.is_empty());
+
+        // And an older copy arriving after a newer one does not override it.
+        let mut live2 = empty_rooms_for_merge();
+        let mut ranks2 = MergeRanks::default();
+        for (room, rank) in [(current, 9), (old_copy, 1)] {
+            let mut other = empty_rooms_for_merge();
+            other.map.insert(owner_vk, room);
+            live2
+                .merge_from_source(other, rank, MergeAuthority::OlderSnapshot, &mut ranks2)
+                .unwrap();
+        }
+        assert!(live2.map[&owner_vk].rekey_merge.owed.is_empty());
+    }
+
+    /// An identity adopted from a newer delegate generation brings that copy's
+    /// re-key merge marker, replacing the local one, as the non-adopt branch
+    /// does: the newer copy knows which key the device last saved the room
+    /// under, and an older copy's owed keys are stale (#771 review).
+    #[test]
+    fn identity_adopt_takes_the_adopted_copys_rekey_merge() {
+        let owner_sk = SigningKey::from_bytes(&[72u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let key = |tag: &[u8]| {
+            ContractKey::from_params_and_code(
+                Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
+                &ContractCode::from(tag.to_vec()),
+            )
+        };
+        let (stale, owed) = (key(b"stale"), key(b"owed"));
+        let mut local =
+            make_rejoin_test_room(&owner_sk, &SigningKey::from_bytes(&[73u8; 32]), true);
+        local.rekey_merge.owed = vec![stale];
+        let mut incoming =
+            make_rejoin_test_room(&owner_sk, &SigningKey::from_bytes(&[74u8; 32]), true);
+        incoming.rekey_merge.owed = vec![owed];
+
+        let mut live = empty_rooms_for_merge();
+        live.map.insert(owner_vk, local);
+        let mut ranks = MergeRanks::default();
+        ranks.identity.insert(owner_vk.to_bytes(), 1);
+        let mut other = empty_rooms_for_merge();
+        other.map.insert(owner_vk, incoming);
+        live.merge_from_source(other, 5, MergeAuthority::OlderSnapshot, &mut ranks)
+            .unwrap();
+        assert_eq!(
+            live.map[&owner_vk].self_verifying_key(),
+            Some(SigningKey::from_bytes(&[74u8; 32]).verifying_key()),
+            "fixture: the newer identity was adopted"
+        );
+        assert_eq!(live.map[&owner_vk].rekey_merge.owed, vec![owed]);
+    }
+
+    /// A newly owed key restarts the give-up clock rather than inheriting the
+    /// elapsed time of a key owed days earlier; a key already owed does not.
+    #[test]
+    fn a_newly_owed_key_restarts_the_give_up_clock() {
+        let owner_vk = SigningKey::from_bytes(&[77u8; 32]).verifying_key();
+        let key = |tag: &[u8]| {
+            ContractKey::from_params_and_code(
+                Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
+                &ContractCode::from(tag.to_vec()),
+            )
+        };
+        let (k1, k2) = (key(b"k1"), key(b"k2"));
+        let mut marker = RekeyMerge::default();
+        marker.owe(k1, 1_000);
+        assert_eq!(marker.first_owed_at, Some(1_000));
+        marker.owe(k2, 5_000);
+        assert_eq!(
+            marker.first_owed_at,
+            Some(5_000),
+            "the new key starts its own clock"
+        );
+        marker.owe(k2, 9_000);
+        assert_eq!(
+            marker.first_owed_at,
+            Some(5_000),
+            "an already-owed key does not"
+        );
+    }
+
+    /// freenet/river#771 review, must-fix A: a device that re-keyed on a build
+    /// without the re-key merge saved the room under the new key with nothing
+    /// owed, so the move is never re-detected. Its `previous_contract_key` (the
+    /// immediate predecessor, or an older registry generation if it skipped
+    /// releases) alone makes it owe one background merge from that key,
+    /// exactly once. A room that never lived under an older registry key owes
+    /// nothing.
+    #[test]
+    fn a_room_rekeyed_without_the_merge_owes_one_from_its_previous_key() {
+        use crate::components::app::freenet_api::room_synchronizer::owed_rekey_merge;
+        let owner_sk = SigningKey::from_bytes(&[76u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let legacy = crate::util::owner_vk_to_legacy_contract_keys(&owner_vk);
+        let predecessor = legacy[0];
+        let load = |room: RoomData| {
+            let mut live = empty_rooms_for_merge();
+            let mut incoming = empty_rooms_for_merge();
+            incoming.map.insert(owner_vk, room);
+            live.merge(incoming).unwrap();
+            live
+        };
+
+        // What the build published without #771 saved: the current key, the
+        // predecessor as `previous_contract_key`, no marker.
+        let mut seeded = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        seeded.previous_contract_key = Some(predecessor);
+        let live = load(seeded.clone());
+        assert!(
+            live.migrated_rooms.is_empty(),
+            "not a fresh re-key: nothing blocks the room's seed"
+        );
+        let room = live.map[&owner_vk].clone();
+        assert_eq!(room.rekey_merge.owed, vec![predecessor]);
+        assert_eq!(room.rekey_merge.previous_queued, Some(predecessor));
+        assert!(
+            room.rekey_merge.first_owed_at.is_some(),
+            "the give-up clock starts"
+        );
+        assert_eq!(owed_rekey_merge(&room), Some(vec![*predecessor.id()]));
+
+        // It survives a save, and the merge is queued only once: once it has
+        // finished, later loads owe nothing.
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&room, &mut buf).unwrap();
+        let mut decoded: RoomData = ciborium::de::from_reader(buf.as_slice()).unwrap();
+        assert_eq!(decoded.rekey_merge, room.rekey_merge);
+        assert_eq!(
+            load(decoded.clone()).map[&owner_vk].rekey_merge.owed,
+            vec![predecessor]
+        );
+        decoded.rekey_merge.owed.clear();
+        assert!(load(decoded).map[&owner_vk].rekey_merge.owed.is_empty());
+
+        // A fresh re-key off the predecessor owes it once, not twice.
+        let mut fresh = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        fresh.contract_key = predecessor;
+        let live = load(fresh);
+        assert_eq!(live.migrated_rooms, vec![(owner_vk, predecessor)]);
+        assert_eq!(live.map[&owner_vk].rekey_merge.owed, vec![predecessor]);
+
+        // A device that skipped releases re-keyed off an older generation on
+        // that build: it owes a merge from that one.
+        let mut older = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        older.previous_contract_key = Some(legacy[3]);
+        let room = load(older).map[&owner_vk].clone();
+        assert_eq!(room.rekey_merge.owed, vec![legacy[3]]);
+        assert_eq!(room.rekey_merge.previous_queued, Some(legacy[3]));
+
+        // Never under an older key (created after the re-key), or a previous
+        // key that is not a registry generation (a development build): nothing.
+        let created_since = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        assert!(load(created_since).map[&owner_vk]
+            .rekey_merge
+            .owed
+            .is_empty());
+        let mut unregistered = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        unregistered.previous_contract_key = Some(ContractKey::from_params_and_code(
+            Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
+            &ContractCode::from(b"a development build".to_vec()),
+        ));
+        assert!(load(unregistered).map[&owner_vk]
+            .rekey_merge
+            .owed
+            .is_empty());
+    }
+
+    /// freenet/river#768 review B3: a `rooms_meta` without legacy identity
+    /// sources serializes byte-identically to the pre-B3 form (so nothing is
+    /// rewritten for it), and the pre-B3 form decodes with none.
+    #[test]
+    fn rooms_meta_identity_sources_are_backward_compatible() {
+        #[derive(Serialize)]
+        struct OldMeta {
+            current_room_key: Option<VerifyingKey>,
+            notification_modes: HashMap<VerifyingKey, NotificationMode>,
+            room_order: Vec<VerifyingKey>,
+        }
+        let vk = SigningKey::from_bytes(&[3u8; 32]).verifying_key();
+        let old = OldMeta {
+            current_room_key: Some(vk),
+            notification_modes: HashMap::new(),
+            room_order: vec![vk],
+        };
+        let new = RoomsMeta {
+            current_room_key: Some(vk),
+            notification_modes: HashMap::new(),
+            room_order: vec![vk],
+            identity_sources: Vec::new(),
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        ciborium::ser::into_writer(&old, &mut a).unwrap();
+        ciborium::ser::into_writer(&new, &mut b).unwrap();
+        assert_eq!(a, b);
+        let decoded: RoomsMeta = ciborium::from_reader(a.as_slice()).unwrap();
+        assert!(decoded.identity_sources.is_empty());
+    }
+
+    #[test]
+    fn identity_sources_persist_only_legacy_ranks_and_restore_only_load_ranks() {
+        let legacy = [([10u8; 32], [0u8; 32]), ([11u8; 32], [0u8; 32])];
+        let current = 2;
+        let (a, b, c) = (
+            SigningKey::from_bytes(&[1u8; 32]).verifying_key(),
+            SigningKey::from_bytes(&[2u8; 32]).verifying_key(),
+            SigningKey::from_bytes(&[4u8; 32]).verifying_key(),
+        );
+        let mut rooms = Rooms {
+            map: HashMap::new(),
+            current_room_key: None,
+            removed_rooms: std::collections::HashSet::new(),
+            notification_modes: HashMap::new(),
+            room_order: Vec::new(),
+            migrated_rooms: Vec::new(),
+        };
+        for vk in [a, b, c] {
+            rooms.map.insert(vk, test_minimal_room_data(vk));
+        }
+        let mut ranks = HashMap::new();
+        ranks.insert(a.to_bytes(), 0); // from legacy gen 0
+        ranks.insert(b.to_bytes(), current); // from the current delegate
+        ranks.insert(c.to_bytes(), SOURCE_RANK_AUTHORITATIVE); // an explicit choice
+        let sources = persisted_identity_sources(&rooms, &ranks, &legacy, current);
+        assert_eq!(sources, vec![(a, [10u8; 32])]);
+
+        // Reload: everything loaded at the current rank, except c (explicit).
+        let mut reloaded = HashMap::new();
+        reloaded.insert(a.to_bytes(), current);
+        reloaded.insert(b.to_bytes(), current);
+        reloaded.insert(c.to_bytes(), SOURCE_RANK_AUTHORITATIVE);
+        restore_identity_ranks(&mut reloaded, &sources, &legacy, current);
+        assert_eq!(reloaded[&a.to_bytes()], 0, "a's legacy source comes back");
+        assert_eq!(reloaded[&b.to_bytes()], current);
+        assert_eq!(reloaded[&c.to_bytes()], SOURCE_RANK_AUTHORITATIVE);
+
+        // A source no longer in the registry is ignored.
+        let mut r2 = HashMap::new();
+        r2.insert(a.to_bytes(), current);
+        restore_identity_ranks(&mut r2, &[(a, [99u8; 32])], &legacy, current);
+        assert_eq!(r2[&a.to_bytes()], current);
+    }
+}
+
+/// The native app reads the rooms this file's types write, through its own
+/// read-side copies in `river_core::stored_rooms`. These tests encode REAL
+/// `RoomSlot` / `RoomData` / `RoomsMeta` values with the writer's serde and
+/// decode them with the reader's, so renaming, removing or changing the type of
+/// a field the reader needs fails here rather than making every room vanish
+/// from the native app.
+#[cfg(test)]
+mod stored_rooms_drift {
+    use super::*;
+    use river_core::room_state::member::Member;
+    use river_core::stored_rooms::{
+        decode_room_slot, decode_rooms_meta, parse_room_storage_key, StoredRoomSlot,
+    };
+
+    fn cbor<T: Serialize>(value: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(value, &mut buf).unwrap();
+        buf
+    }
+
+    /// A room with every field the reader reads set to a non-default value.
+    fn full_room() -> RoomData {
+        let owner_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let mut room = test_minimal_room_data(owner_vk);
+        room.room_state = test_generation_copy(&owner_sk, 2, 10, &["hello", "world"], 0);
+        room.self_sk = Some(SigningKey::from_bytes(&[12u8; 32]));
+        room.self_vk = Some(SigningKey::from_bytes(&[12u8; 32]).verifying_key());
+        room.last_read_message_id = room
+            .room_state
+            .recent_messages
+            .messages
+            .first()
+            .map(|m| m.id());
+        room.self_nickname = Some("Ada".into());
+        room.invitation_secrets = BTreeMap::from([(0, [5u8; 32]), (3, [6u8; 32])]);
+        // Fields the reader skips are set too, so an unknown field is
+        // exercised.
+        room.previous_contract_key = Some(room.contract_key);
+        // What a pruned member rejoins with (`build_rejoin_delta`).
+        let owner_id = MemberId::from(&owner_vk);
+        let me = SigningKey::from_bytes(&[12u8; 32]);
+        let admitted = AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: me.verifying_key(),
+            },
+            &owner_sk,
+        );
+        room.self_authorized_member = Some(admitted.clone());
+        room.invite_chain = vec![admitted];
+        room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: MemberId::from(&me.verifying_key()),
+                version: 3,
+                preferred_nickname: SealedBytes::public(b"Ada".to_vec()),
+                deputies: Vec::new(),
+            },
+            &me,
+        ));
+        room
+    }
+
+    #[test]
+    fn a_present_slot_decodes_with_every_field_the_reader_needs() {
+        let room = full_room();
+        let bytes = cbor(&RoomSlot::Present(Box::new(room.clone())));
+        let StoredRoomSlot::Present(read) = decode_room_slot(&bytes).expect("decodes") else {
+            panic!("expected Present");
+        };
+        assert_eq!(read.owner_vk, room.owner_vk);
+        assert_eq!(read.room_state, room.room_state);
+        assert_eq!(
+            read.self_sk.as_ref().map(|k| k.to_bytes()),
+            room.self_sk.as_ref().map(|k| k.to_bytes())
+        );
+        assert_eq!(read.self_vk, room.self_vk);
+        assert_eq!(read.self_verifying_key(), room.self_verifying_key());
+        assert_eq!(read.contract_key, room.contract_key);
+        assert_eq!(read.last_read_message_id, room.last_read_message_id);
+        assert!(read.last_read_message_id.is_some());
+        assert_eq!(read.self_nickname, room.self_nickname);
+        assert_eq!(read.invitation_secrets, room.invitation_secrets);
+        assert!(read.self_authorized_member.is_some());
+        assert_eq!(read.self_authorized_member, room.self_authorized_member);
+        assert_eq!(read.invite_chain, room.invite_chain);
+        assert!(read.self_member_info.is_some());
+        assert_eq!(read.self_member_info, room.self_member_info);
+    }
+
+    /// A slot the web UI wrote with only the required fields (as a room joined
+    /// long ago looks) still decodes.
+    #[test]
+    fn a_minimal_slot_decodes() {
+        let mut room = test_minimal_room_data(SigningKey::from_bytes(&[13u8; 32]).verifying_key());
+        room.self_sk = None;
+        let bytes = cbor(&RoomSlot::Present(Box::new(room.clone())));
+        let StoredRoomSlot::Present(read) = decode_room_slot(&bytes).expect("decodes") else {
+            panic!("expected Present");
+        };
+        assert!(read.self_sk.is_none());
+        assert_eq!(read.contract_key, room.contract_key);
+    }
+
+    #[test]
+    fn a_tombstone_decodes() {
+        let bytes = cbor(&RoomSlot::Tombstone);
+        assert!(matches!(
+            decode_room_slot(&bytes),
+            Ok(StoredRoomSlot::Tombstone)
+        ));
+    }
+
+    #[test]
+    fn rooms_meta_decodes() {
+        let a = SigningKey::from_bytes(&[21u8; 32]).verifying_key();
+        let b = SigningKey::from_bytes(&[22u8; 32]).verifying_key();
+        let meta = RoomsMeta {
+            current_room_key: Some(b),
+            notification_modes: HashMap::from([(a, NotificationMode::Muted)]),
+            room_order: vec![b, a],
+            identity_sources: vec![(a, [9u8; 32])],
+        };
+        let read = decode_rooms_meta(&cbor(&meta)).expect("decodes");
+        assert_eq!(read.current_room_key, Some(b));
+        assert_eq!(read.room_order, vec![b, a]);
+    }
+
+    /// The native app reads and edits `notification_modes` in the stored meta
+    /// (`apps/river-app/src/rooms/modes.rs`, which carries its own copy of
+    /// [`NotificationMode`] and pins the same bytes). Both sides pin the field's
+    /// name, the room key as the map key, and each mode as a text string of its
+    /// variant name, so renaming either here fails this test instead of silently
+    /// sharing nothing.
+    #[test]
+    fn notification_modes_are_stored_as_the_native_app_reads_them() {
+        use ciborium::Value;
+        let a = SigningKey::from_bytes(&[21u8; 32]).verifying_key();
+        let meta = RoomsMeta {
+            notification_modes: HashMap::from([(a, NotificationMode::MentionsAndReplies)]),
+            ..RoomsMeta::default()
+        };
+        let value: Value = ciborium::de::from_reader(cbor(&meta).as_slice()).unwrap();
+        let Value::Map(entries) = value else {
+            panic!("a map");
+        };
+        let (_, modes) = entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("notification_modes"))
+            .expect("the field keeps its name");
+        let Value::Map(modes) = modes else {
+            panic!("the field is a map");
+        };
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].0.deserialized::<VerifyingKey>().unwrap(), a);
+        assert_eq!(modes[0].1.as_text(), Some("MentionsAndReplies"));
+        for (mode, text) in [
+            (NotificationMode::All, "All"),
+            (NotificationMode::MentionsAndReplies, "MentionsAndReplies"),
+            (NotificationMode::Muted, "Muted"),
+        ] {
+            assert_eq!(Value::serialized(&mode).unwrap().as_text(), Some(text));
+        }
+    }
+
+    /// What the native app's leave writes (`apps/river-app/src/rooms/leave.rs`): a tombstone
+    /// that is the CBOR text `"Tombstone"`, and a `rooms_meta` it edits in place by these field
+    /// names, leaving `identity_sources` out when empty. Changing any of them here fails this
+    /// test instead of leaving the two clients disagreeing about a left room.
+    #[test]
+    fn leave_is_stored_as_the_native_app_writes_it() {
+        use ciborium::Value;
+        assert_eq!(
+            cbor(&RoomSlot::Tombstone),
+            [&[0x69][..], b"Tombstone"].concat()
+        );
+        let a = SigningKey::from_bytes(&[41u8; 32]).verifying_key();
+        let meta = RoomsMeta {
+            current_room_key: Some(a),
+            room_order: vec![a],
+            identity_sources: vec![(a, [3u8; 32])],
+            ..RoomsMeta::default()
+        };
+        let Value::Map(entries) = ciborium::de::from_reader(cbor(&meta).as_slice()).unwrap() else {
+            panic!("a map");
+        };
+        let field = |name: &str| entries.iter().find(|(k, _)| k.as_text() == Some(name));
+        assert_eq!(
+            field("current_room_key").unwrap().1,
+            Value::serialized(&a).unwrap()
+        );
+        assert_eq!(
+            field("room_order").unwrap().1,
+            Value::serialized(&vec![a]).unwrap()
+        );
+        // Each identity source is a `(room, delegate key)` pair.
+        let Value::Array(sources) = &field("identity_sources").unwrap().1 else {
+            panic!("a list");
+        };
+        let Value::Array(pair) = &sources[0] else {
+            panic!("a pair");
+        };
+        assert_eq!(pair[0], Value::serialized(&a).unwrap());
+        // Empty: the field is left out.
+        let bare = RoomsMeta::default();
+        let Value::Map(entries) = ciborium::de::from_reader(cbor(&bare).as_slice()).unwrap() else {
+            panic!("a map");
+        };
+        assert!(entries
+            .iter()
+            .all(|(k, _)| k.as_text() != Some("identity_sources")));
+    }
+
+    /// The reader's storage keys are the writer's.
+    #[test]
+    fn storage_keys_match_the_writer() {
+        use crate::components::app::chat_delegate::{
+            room_storage_key, ROOMS_META_KEY, ROOM_KEY_PREFIX,
+        };
+        let vk = SigningKey::from_bytes(&[31u8; 32]).verifying_key();
+        assert_eq!(
+            river_core::stored_rooms::room_storage_key(&vk),
+            room_storage_key(&vk)
+        );
+        assert_eq!(parse_room_storage_key(&room_storage_key(&vk)), Some(vk));
+        assert_eq!(river_core::stored_rooms::ROOMS_META_KEY, ROOMS_META_KEY);
+        assert_eq!(river_core::stored_rooms::ROOM_KEY_PREFIX, ROOM_KEY_PREFIX);
+    }
+
+    /// A blob an OLD web UI wrote, before the `#[serde(default)]` fields existed: only the
+    /// required fields. Both readers must decode it, and agree.
+    #[test]
+    fn a_blob_without_the_defaulted_fields_decodes_in_both_readers() {
+        #[derive(Serialize)]
+        struct OldRoomData {
+            owner_vk: VerifyingKey,
+            room_state: ChatRoomStateV1,
+            self_sk: SigningKey,
+            contract_key: ContractKey,
+        }
+        #[derive(Serialize)]
+        enum OldRoomSlot {
+            Present(Box<OldRoomData>),
+        }
+        let owner_sk = SigningKey::from_bytes(&[41u8; 32]);
+        let base = test_minimal_room_data(owner_sk.verifying_key());
+        let old = OldRoomSlot::Present(Box::new(OldRoomData {
+            owner_vk: base.owner_vk,
+            room_state: test_generation_copy(&owner_sk, 1, 10, &["old"], 0),
+            self_sk: SigningKey::from_bytes(&[42u8; 32]),
+            contract_key: base.contract_key,
+        }));
+        let bytes = cbor(&old);
+        let RoomSlot::Present(written) = ciborium::de::from_reader::<RoomSlot, _>(&bytes[..])
+            .expect("the web UI reads its old blob")
+        else {
+            panic!("expected Present");
+        };
+        let StoredRoomSlot::Present(read) = decode_room_slot(&bytes).expect("decodes") else {
+            panic!("expected Present");
+        };
+        assert_eq!(read.room_state, written.room_state);
+        assert_eq!(read.contract_key, written.contract_key);
+        assert_eq!(read.self_verifying_key(), written.self_verifying_key());
+        assert_eq!(read.self_vk, None);
+        assert_eq!(read.last_read_message_id, None);
+        assert_eq!(read.self_nickname, None);
+        assert!(read.invitation_secrets.is_empty());
+    }
+
+    /// A blob from a future web UI that no longer stores the private key: the identity comes
+    /// from `self_vk`, in both readers.
+    #[test]
+    fn a_blob_with_only_the_public_identity_decodes_in_both_readers() {
+        let mut room = full_room();
+        room.self_sk = None;
+        let me = SigningKey::from_bytes(&[43u8; 32]).verifying_key();
+        room.self_vk = Some(me);
+        let bytes = cbor(&RoomSlot::Present(Box::new(room.clone())));
+        let StoredRoomSlot::Present(read) = decode_room_slot(&bytes).expect("decodes") else {
+            panic!("expected Present");
+        };
+        assert!(read.self_sk.is_none());
+        assert_eq!(read.self_verifying_key(), Some(me));
+        assert_eq!(read.self_verifying_key(), room.self_verifying_key());
+    }
+
+    // The native app's writes ------------------------------------------------------------------
+    //
+    // The native app adds rooms to the store with `river_core::stored_rooms::NewRoom` and
+    // points `rooms_meta` at them with `meta_with_current_room`. A slot this web UI could not
+    // decode would make the room vanish, and a meta edit that dropped a field would lose
+    // another tab's settings, so these encode with the native writer and decode with this one.
+
+    use river_core::stored_rooms::{
+        encode_new_room, meta_with_current_room, reconcile_new_room, NewRoom, NewRoomWrite,
+    };
+
+    /// `room` as the native writer stores it: every field `NewRoom` names. `room` must hold
+    /// the defaults in the fields it leaves out.
+    fn as_new_room(room: &RoomData) -> NewRoom {
+        NewRoom {
+            owner_vk: room.owner_vk,
+            room_state: room.room_state.clone(),
+            self_sk: room.self_sk.clone(),
+            self_vk: room.self_vk,
+            contract_key: room.contract_key,
+            last_read_message_id: room.last_read_message_id.clone(),
+            self_authorized_member: room.self_authorized_member.clone(),
+            invite_chain: room.invite_chain.clone(),
+            self_member_info: room.self_member_info.clone(),
+            self_nickname: room.self_nickname.clone(),
+            invitation_secrets: room.invitation_secrets.clone(),
+        }
+    }
+
+    /// A slot the native writer stores decodes here into exactly the room it describes, and
+    /// encodes again as the same bytes this web UI writes for that room: what the web UI
+    /// saves back after loading it is what it would have written itself.
+    #[test]
+    fn a_room_the_native_app_adds_decodes_here_unchanged() {
+        let mut room = full_room();
+        room.previous_contract_key = None;
+        let native = encode_new_room(&as_new_room(&room)).unwrap();
+        let RoomSlot::Present(read) =
+            ciborium::de::from_reader::<RoomSlot, _>(&native[..]).expect("the web UI reads it")
+        else {
+            panic!("expected Present");
+        };
+        assert!(
+            *read == room,
+            "the web UI reads the room the native app wrote"
+        );
+        let mut ours = Vec::new();
+        ciborium::ser::into_writer(&RoomSlot::Present(read), &mut ours).unwrap();
+        let mut expected = Vec::new();
+        ciborium::ser::into_writer(&RoomSlot::Present(Box::new(room.clone())), &mut expected)
+            .unwrap();
+        assert_eq!(ours, expected);
+
+        // A tab holding the same room saves over it with its usual merge, keeping it.
+        let merged = crate::components::app::chat_delegate::reconcile_room_present(
+            Some(&native),
+            &room.owner_vk,
+            &room,
+            false,
+        )
+        .expect("the web UI's save merges it")
+        .expect("and stores");
+        let RoomSlot::Present(after) =
+            ciborium::de::from_reader::<RoomSlot, _>(&merged[..]).unwrap()
+        else {
+            panic!("expected Present");
+        };
+        assert_eq!(after.self_verifying_key(), room.self_verifying_key());
+        assert_eq!(after.room_state, room.room_state);
+    }
+
+    /// What the native writer does with each slot this web UI writes: stores over a tombstone
+    /// only for a rejoin, and never replaces a present room.
+    #[test]
+    fn the_native_writer_only_adds_to_what_the_web_ui_stored() {
+        let room = full_room();
+        let new = as_new_room(&room);
+        let tomb = cbor(&RoomSlot::Tombstone);
+        assert!(matches!(
+            reconcile_new_room(Some(&tomb), &new, true),
+            NewRoomWrite::Store(_)
+        ));
+        assert!(matches!(
+            reconcile_new_room(Some(&tomb), &new, false),
+            NewRoomWrite::Refuse(_)
+        ));
+        // The web UI's own copy of this room, under this identity: left alone.
+        let present = cbor(&RoomSlot::Present(Box::new(room.clone())));
+        assert_eq!(
+            reconcile_new_room(Some(&present), &new, true),
+            NewRoomWrite::AlreadyStored
+        );
+        // Under another identity: refused.
+        let mut other = room.clone();
+        other.self_sk = Some(SigningKey::from_bytes(&[77u8; 32]));
+        other.self_vk = None;
+        let other = cbor(&RoomSlot::Present(Box::new(other)));
+        assert!(matches!(
+            reconcile_new_room(Some(&other), &new, true),
+            NewRoomWrite::Refuse(_)
+        ));
+    }
+
+    /// Setting the open room keeps every other field of this web UI's `RoomsMeta`.
+    #[test]
+    fn the_native_meta_edit_keeps_every_other_field() {
+        let a = SigningKey::from_bytes(&[51u8; 32]).verifying_key();
+        let b = SigningKey::from_bytes(&[52u8; 32]).verifying_key();
+        let c = SigningKey::from_bytes(&[53u8; 32]).verifying_key();
+        let meta = RoomsMeta {
+            current_room_key: Some(a),
+            notification_modes: HashMap::from([(a, NotificationMode::Muted)]),
+            room_order: vec![b, a],
+            identity_sources: vec![(a, [9u8; 32])],
+        };
+        let out = meta_with_current_room(Some(&cbor(&meta)), &c)
+            .unwrap()
+            .expect("a change");
+        let read: RoomsMeta = ciborium::de::from_reader(&out[..]).expect("the web UI reads it");
+        let mut expected = meta.clone();
+        expected.current_room_key = Some(c);
+        assert!(read == expected);
+        // Into an empty store: a meta this web UI reads with only the open room set.
+        let fresh: RoomsMeta =
+            ciborium::de::from_reader(&meta_with_current_room(None, &c).unwrap().unwrap()[..])
+                .unwrap();
+        assert!(
+            fresh
+                == RoomsMeta {
+                    current_room_key: Some(c),
+                    ..Default::default()
+                }
+        );
+    }
+
+    /// A room as the native app's `create::new_room` makes one: the owner's own key as the
+    /// identity, its public half beside it, and nothing an invitee would hold.
+    #[test]
+    fn a_room_the_native_app_creates_decodes_here_unchanged() {
+        let owner_sk = SigningKey::from_bytes(&[71u8; 32]);
+        let mut room = test_minimal_room_data(owner_sk.verifying_key());
+        room.room_state = test_generation_copy(&owner_sk, 1, 10, &[], 0);
+        room.self_sk = Some(owner_sk.clone());
+        room.self_vk = Some(owner_sk.verifying_key());
+        let native = encode_new_room(&as_new_room(&room)).unwrap();
+        let RoomSlot::Present(read) =
+            ciborium::de::from_reader::<RoomSlot, _>(&native[..]).expect("the web UI reads it")
+        else {
+            panic!("expected Present");
+        };
+        assert!(*read == room);
+        assert!(read.self_authorized_member.is_none() && read.self_nickname.is_none());
+        let mut ours = Vec::new();
+        ciborium::ser::into_writer(&RoomSlot::Present(read), &mut ours).unwrap();
+        let mut expected = Vec::new();
+        ciborium::ser::into_writer(&RoomSlot::Present(Box::new(room)), &mut expected).unwrap();
+        assert_eq!(ours, expected);
+    }
+
+    /// What the native app takes as the code in pasted text is what this web UI's join dialog
+    /// takes (`invitation_text_from_scan`).
+    #[test]
+    fn a_pasted_invitation_is_read_as_this_web_ui_reads_it() {
+        for pasted in [
+            "abc",
+            "  abc \n",
+            "http://127.0.0.1:7509/v1/contract/web/x/?invitation=abc",
+            "http://h/?a=1&invitation=a%42c#frag",
+            "http://h/?invitation=",
+            "http://h/?x=1",
+            "http://h/#?invitation=abc",
+            "?invitation=%zz",
+            "http://h/?invitation=abc%",
+            "http://h/?invitation=abc%4",
+            "http://h/?invitation=%C3%A9t%C3%A9",
+            "http://h/?invitation=%E2%82",
+            "",
+        ] {
+            assert_eq!(
+                river_core::invitation::invitation_text_from_paste(pasted),
+                crate::invite_qr::invitation_text_from_scan(pasted),
+                "{pasted:?}"
+            );
+        }
+    }
+
+    /// The native app's invite codes are this web UI's, both ways, byte for byte.
+    #[test]
+    fn invitations_are_the_same_bytes_both_ways() {
+        use crate::components::members::Invitation;
+        let owner = SigningKey::from_bytes(&[61u8; 32]);
+        let invitee = SigningKey::from_bytes(&[62u8; 32]);
+        let invitee_member = AuthorizedMember::new(
+            Member {
+                owner_member_id: owner.verifying_key().into(),
+                invited_by: owner.verifying_key().into(),
+                member_vk: invitee.verifying_key(),
+            },
+            &owner,
+        );
+        let ours = Invitation {
+            room: owner.verifying_key(),
+            invitee_signing_key: invitee.clone(),
+            invitee: invitee_member.clone(),
+            room_secrets: vec![(0, [1u8; 32]), (2, [3u8; 32])],
+        };
+        let native = river_core::invitation::Invitation {
+            room: owner.verifying_key(),
+            invitee_signing_key: invitee,
+            invitee: invitee_member,
+            room_secrets: vec![(0, [1u8; 32]), (2, [3u8; 32])],
+        };
+        let code = ours.to_encoded_string();
+        assert_eq!(native.to_encoded_string().unwrap(), code);
+        // A public room's invitation, with no secrets, too.
+        let (mut ours_public, mut native_public) = (ours.clone(), native.clone());
+        ours_public.room_secrets.clear();
+        native_public.room_secrets.clear();
+        assert_eq!(
+            native_public.to_encoded_string().unwrap(),
+            ours_public.to_encoded_string()
+        );
+        assert!(river_core::invitation::Invitation::from_encoded_string(&code).unwrap() == native);
+        assert!(
+            Invitation::from_encoded_string(&native.to_encoded_string().unwrap()).unwrap() == ours
+        );
+    }
+}
+
+#[cfg(test)]
+mod undecryptable_secret_blob_tests {
+    use super::tests::make_private_owner_room;
+    use super::*;
+
+    /// A secret blob that does not decrypt is skipped: no secret is taken from it,
+    /// and loading the room does not panic.
+    #[test]
+    fn a_secret_blob_that_does_not_decrypt_is_skipped() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        // An owner-signed blob for this member whose ciphertext does not decrypt.
+        room.room_state.secrets.encrypted_secrets.push(
+            river_core::room_state::secret::AuthorizedEncryptedSecretForMember::new(
+                river_core::room_state::secret::EncryptedSecretForMemberV1 {
+                    member_id: owner_id,
+                    secret_version: 0,
+                    ciphertext: vec![7u8; 48],
+                    nonce: [1u8; 12],
+                    sender_ephemeral_public_key: [2u8; 32],
+                    provider: owner_id,
+                },
+                &owner_sk,
+            ),
+        );
+        assert_eq!(current_secret_from_state(&room.room_state, &owner_sk), None);
+        room.secrets.clear();
+        room.repopulate_secrets_from_state();
+        assert!(room.secrets.is_empty());
     }
 }

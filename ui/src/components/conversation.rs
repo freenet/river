@@ -1,4 +1,5 @@
 use crate::components::app::document_title::count_unread_behind_rooms_panel;
+use crate::components::app::freenet_api::error_report::ErrorReport;
 #[cfg(target_arch = "wasm32")]
 use crate::components::app::notifications::request_permission_on_first_message;
 use crate::components::app::receive_times::{
@@ -6,71 +7,127 @@ use crate::components::app::receive_times::{
 };
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
 use crate::components::app::{
-    MobileView, CURRENT_ROOM, EDIT_ROOM_MODAL, MEMBER_INFO_MODAL, MOBILE_VIEW, NOTIFICATION_MODAL,
-    ROOMS,
+    MobileView, CURRENT_ROOM, EDIT_ROOM_MODAL, MEMBERS_PANEL_OPEN, MEMBER_INFO_MODAL, MOBILE_VIEW,
+    NOTIFICATION_MODAL, ROOMS,
 };
+use crate::components::back_to_chat::CountBadge;
+use crate::components::icons::*;
+use crate::components::loading_dots::{SmallDots, WaveDots};
 use crate::components::members::{
     deputy_badges_for_viewer, impersonation_checker_for_viewer, impersonation_warning_for_display,
     privilege_in_view, DeputyBadge,
 };
+#[cfg(test)]
+use crate::components::scroll_to_latest::is_arrival;
+#[cfg(target_arch = "wasm32")]
+use crate::components::scroll_to_latest::observe_newest;
+use crate::components::scroll_to_latest::LatestButton;
+use crate::components::tooltip::WithTooltip;
 use crate::room_data::{NotificationMode, SendMessageError};
 use crate::util::confusable::{ImpersonationChecker, ImpersonationWarning};
-use crate::util::display_name::{display_nickname, sanitize_display_name};
-use crate::util::ecies::{encrypt_with_symmetric_key, unseal_bytes_with_secrets};
+use crate::util::display_name::display_nickname;
+use crate::util::ecies::unseal_text_or_placeholder;
 use crate::util::{
     date_separator_labels, format_utc_as_full_datetime, format_utc_as_local_time,
     get_current_system_time, local_message_date, local_today,
 };
+use owner_notice::OwnerNewcomerNotice;
+pub(crate) mod avatar;
 mod emoji_picker;
+mod history_scroll;
+mod history_window;
+mod markdown;
 mod mention;
-mod message_actions;
 mod message_input;
+mod newcomer_limit;
+mod owner_notice;
+
+/// How many dropped-message markers the newcomer note holds for `room` (a test hook reads it).
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub(crate) fn newcomer_marker_count(room: &ed25519_dalek::VerifyingKey) -> usize {
+    newcomer_limit::marker_count(room)
+}
 mod not_member_notification;
-use self::emoji_picker::FREQUENT_EMOJIS;
+mod outbox;
+mod outbox_commit;
+pub(crate) use self::outbox_commit::clear_room_now as clear_outbox_for_room_now;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use self::outbox_commit::{
+    has_signing as outbox_has_signing, has_unsent as outbox_has_unsent,
+};
+mod mobile_message_actions;
+mod mobile_message_sheet;
+mod mobile_sheet_drag;
+mod mobile_surface;
+pub(crate) mod newcomer_ban;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use self::mobile_surface::any_open as mobile_surface_is_open;
+mod pending_effects;
+mod pending_sends;
+mod reaction_focus;
+mod reaction_order;
+mod reaction_picker;
+mod reply_highlight;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use self::reaction_picker::is_open as reaction_picker_is_open;
+mod seal;
+#[cfg(target_arch = "wasm32")]
+use self::history_scroll::{
+    complete_scroll_request, correct_view_after_patch, follow_arrival_at_end,
+    install_scroll_settle_listener, land_at_end, note_newest_seen, note_patch_while_hidden,
+    observe_history_resize, ROOM_HISTORY,
+};
+use self::history_scroll::{remember_reading_position, resolve_rendered_range, ReaderPosition};
+use self::history_window::{grown_window, BACKFILL_LEAD_PX, INITIAL_WINDOW_ITEMS};
+use self::markdown::{
+    clean_reply_preview, description_to_html, member_names_fingerprint, prune_message_html_cache,
+    render_message_html_cached, running_behind_freenet_gateway,
+};
+pub(crate) use self::markdown::{message_to_html, room_description_to_html};
+use self::mobile_message_actions::{MobileActionsEntry, RowTarget};
+use self::mobile_message_sheet::{MobileAction, MobileMessageSheet};
+use self::mobile_surface::MobileSurfaceGuard;
 use self::not_member_notification::NotMemberNotification;
+use self::outbox::{NewMessage, PendingEffect, PendingKind, OUTBOX};
+use self::pending_effects::{apply_pending_effects, own_reaction_after_pending};
+use self::pending_sends::PendingSends;
+use self::reaction_picker::{ReactionInvoker, ReactionPicker, ReactionSurfaces};
+use self::seal::SealInput;
 use crate::components::conversation::message_input::MessageInput;
 use chrono::{DateTime, Utc};
 use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
-use dioxus_free_icons::icons::fa_solid_icons::{
-    FaBars, FaBell, FaBellSlash, FaChevronDown, FaCircleInfo, FaEllipsisVertical, FaFaceSmile,
-    FaPenToSquare, FaReply, FaTrashCan, FaTriangleExclamation, FaUsers,
-};
+use dioxus_free_icons::icons::fa_solid_icons::FaTriangleExclamation;
 use dioxus_free_icons::Icon;
-use freenet_scaffold::ComposableState;
-use river_core::room_state::member::{MemberId, MembersDelta};
+use river_core::room_state::member::MemberId;
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfoV1};
 use river_core::room_state::message::{
     AuthorizedMessageV1, MessageId, MessageV1, MessagesV1, RoomMessageBody,
 };
-use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
-use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::spawn_local;
 use web_sys;
 
-/// Try to build a rejoin delta for the current user in the given room.
-/// Returns (None, None) if the user is already a member or ROOMS is busy.
-fn try_rejoin_delta(
-    room_key: &ed25519_dalek::VerifyingKey,
-    action: &str,
-) -> (Option<MembersDelta>, Option<Vec<AuthorizedMemberInfo>>) {
-    let rooms_guard = ROOMS.try_read();
-    if let Ok(rooms_read) = rooms_guard {
-        if let Some(room_data) = rooms_read.map.get(room_key) {
-            room_data.build_rejoin_delta()
-        } else {
-            (None, None)
-        }
-    } else {
-        warn!("ROOMS signal busy during {action}, skipping re-add check");
-        (None, None)
-    }
+/// The `member_info` records of the owner and present members. Since
+/// freenet/river#702 `member_info` can also hold records of members kept only
+/// as ban evidence, who are not in the room: the @mention pickers and the name
+/// lookup must not offer them.
+fn present_member_infos(
+    state: &river_core::room_state::ChatRoomStateV1,
+) -> Vec<&AuthorizedMemberInfo> {
+    let present = state.members.members_by_member_id();
+    let owner_id = state.configuration.configuration.owner_member_id;
+    state
+        .member_info
+        .member_info
+        .iter()
+        .filter(|info| {
+            let id = info.member_info.member_id;
+            id == owner_id || present.contains_key(&id)
+        })
+        .collect()
 }
 
 /// Snapshot the currently-open room's data, cloning it out of [`ROOMS`].
@@ -110,6 +167,97 @@ fn current_room_data_snapshot() -> Option<crate::room_data::RoomData> {
     }
 }
 
+/// Who signs a message the user authors in a room: their verifying key, and
+/// while this build still holds it, the private key as the signing fallback
+/// (`signing::sign_message_with_fallback`).
+struct ActionIdentity {
+    author_vk: ed25519_dalek::VerifyingKey,
+    fallback_key: Option<ed25519_dalek::SigningKey>,
+}
+
+impl ActionIdentity {
+    fn of(room_data: &crate::room_data::RoomData) -> Option<Self> {
+        Some(Self {
+            author_vk: room_data.self_verifying_key()?,
+            fallback_key: room_data.signing_key().cloned(),
+        })
+    }
+}
+
+/// The current room secret, for a private room; `None` for a public one.
+/// `Some(None)` is a private room whose secret is not on this device.
+fn action_secret(room_data: &crate::room_data::RoomData) -> Option<Option<([u8; 32], u32)>> {
+    room_data.is_private().then(|| {
+        room_data
+            .get_secret()
+            .map(|(secret, version)| (*secret, version))
+    })
+}
+
+/// An action's message body: sealed under the room secret in a private room,
+/// plain in a public one. `None` when the room is private and the secret is
+/// missing.
+fn action_body(
+    action: river_core::room_state::content::ActionContentV1,
+    secret: Option<Option<([u8; 32], u32)>>,
+) -> Option<(RoomMessageBody, Option<SealInput>)> {
+    match secret {
+        // What `RoomMessageBody::{edit, delete, reaction, remove_reaction}`
+        // build: the same encoding, so the same bytes.
+        None => Some((
+            RoomMessageBody::Public {
+                content_type: river_core::room_state::content::CONTENT_TYPE_ACTION,
+                content_version: river_core::room_state::content::ACTION_CONTENT_VERSION,
+                data: action.encode(),
+            },
+            None,
+        )),
+        Some(None) => None,
+        Some(Some((secret, version))) => {
+            let seal = SealInput::Action(action);
+            Some((seal.seal(&secret, version), Some(seal)))
+        }
+    }
+}
+
+/// A message by `identity` in `room`, stamped now, with the CBOR bytes its
+/// signature will cover and, for a sealed body, what it was sealed from.
+/// `None` (logged) if it does not serialize.
+fn unsigned_message(
+    room: ed25519_dalek::VerifyingKey,
+    identity: &ActionIdentity,
+    (content, seal): (RoomMessageBody, Option<SealInput>),
+) -> Option<NewMessage> {
+    let message = MessageV1 {
+        room_owner: MemberId::from(room),
+        author: MemberId::from(&identity.author_vk),
+        content,
+        time: get_current_system_time().into(),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = ciborium::ser::into_writer(&message, &mut bytes) {
+        error!("Failed to serialize message for signing: {:?}", e);
+        return None;
+    }
+    Some((message, bytes, seal))
+}
+
+/// The sender's own nickname, as the room shows it, for a pending row.
+fn own_display_name(
+    room_data: &crate::room_data::RoomData,
+    author_vk: &ed25519_dalek::VerifyingKey,
+) -> String {
+    let self_id = MemberId::from(author_vk);
+    room_data
+        .room_state
+        .member_info
+        .member_info
+        .iter()
+        .find(|info| info.member_info.member_id == self_id)
+        .map(|info| display_nickname(&info.member_info.preferred_nickname, &room_data.secrets))
+        .unwrap_or_else(|| "You".to_string())
+}
+
 /// Context for a reply-in-progress (held in a signal)
 #[derive(Clone, PartialEq, Debug)]
 struct ReplyContext {
@@ -142,13 +290,16 @@ struct MessageGroup {
     /// `a_shield_and_a_warning_can_both_render` pins the co-occurrence.
     author_impersonation: Option<ImpersonationWarning>,
     is_self: bool,
+    /// The menu offers "Ban newcomer" for this author (set after grouping, from
+    /// the room: [`newcomer_ban::can_ban_newcomer`]).
+    can_ban_newcomer: bool,
+    /// The author is a newcomer (a provisional member): shown with a "new"
+    /// badge, the same one the members panel's Newcomers group carries.
+    is_newcomer: bool,
+    /// The first message's time, for the day separators. The header's time is
+    /// NOT this: it describes the first message still rendered, which a
+    /// pending delete can change (see [`header_time_labels`]).
     first_time: DateTime<Utc>,
-    /// True if any message in this group carried a sender timestamp later than
-    /// when we received it, by more than [`CLOCK_SKEW_TOLERANCE_SECS`], and was
-    /// therefore clamped back to its arrival time.
-    time_clamped: bool,
-    /// Propagation delay for the first message in the group (shown in header)
-    first_delay_secs: Option<i64>,
     messages: Vec<GroupedMessage>,
 }
 
@@ -156,24 +307,35 @@ struct MessageGroup {
 struct GroupedMessage {
     content_text: String,
     content_html: String,
-    #[allow(dead_code)]
     time: DateTime<Utc>,
+    /// The sender's unclamped time, used for display ordering (see
+    /// [`NewestKey`]). The clamped `time` still controls presentation and
+    /// grouping.
+    sent_ms: i64,
     /// True if the sender's timestamp ran ahead of when we received this
     /// message and was clamped back to that arrival time. (It is clamped to
     /// ARRIVAL, not to "now": see [`MessageClock`] for why the render's wall
     /// clock cannot be the target.)
-    #[allow(dead_code)]
     time_clamped: bool,
     id: String,
     message_id: MessageId,
     edited: bool,
     reactions: HashMap<String, Vec<MemberId>>,
+    /// Emoji order from the earliest retained, still-standing reaction.
+    reaction_order: Vec<String>,
     /// What the reply-quote strip should render, already resolved against live
     /// room state — see [`ReplyStrip`] and [`resolve_reply_strip`].
     reply_strip: ReplyStrip,
-    /// Propagation delay in seconds (send → receive), if known and significant
-    #[allow(dead_code)]
+    /// Propagation delay in seconds (send → receive), if known.
     receive_delay_secs: Option<i64>,
+}
+
+/// Own messages held back from the network (see `held_marks`).
+#[derive(Clone, PartialEq, Default)]
+struct HeldMarks {
+    ids: HashSet<MessageId>,
+    /// The room is in error: they will not go out by themselves.
+    not_sent: bool,
 }
 
 /// An item in the conversation display — either a message group or an event summary
@@ -189,6 +351,13 @@ struct EventSummary {
     names: Vec<String>,
     id: String,
     last_time: DateTime<Utc>,
+    /// The sender's unclamped time, used for display ordering (see
+    /// [`NewestKey`]). The clamped `last_time` still controls presentation and
+    /// grouping.
+    last_sent_ms: i64,
+    /// The newest event folded in, for the follow and read rules (see
+    /// [`display_item_newest`]).
+    last_message_id: MessageId,
 }
 
 /// The representative timestamp (ms since epoch) for a display item, used to
@@ -209,6 +378,19 @@ fn display_item_time_ms(item: &DisplayItem) -> i64 {
     }
 }
 
+/// The newest display message `item` renders: what the follow rule compares,
+/// and what the read rule marks when the item is the newest one on screen.
+fn display_item_newest(item: &DisplayItem) -> Option<NewestKey> {
+    let (time_ms, id) = match item {
+        DisplayItem::Messages(group) => {
+            let message = group.messages.last()?;
+            (message.sent_ms, message.message_id.clone())
+        }
+        DisplayItem::Event(summary) => (summary.last_sent_ms, summary.last_message_id.clone()),
+    };
+    Some(NewestKey { time_ms, id })
+}
+
 /// The stable per-item key used on the item's rendered root, reused to derive
 /// a unique key for the date separator that precedes it.
 fn display_item_key(item: &DisplayItem) -> String {
@@ -224,7 +406,7 @@ fn display_item_key(item: &DisplayItem) -> String {
 /// renders as a SINGLE keyed node — otherwise Dioxus takes the list key from
 /// the fragment's first root, which would be the keyless separator expression,
 /// silently dropping the whole group list to positional diffing and leaking
-/// per-group component state on mid-list edits (freenet/river#326 review).
+/// per-group component state on mid-list edits (freenet/river#326).
 enum DisplayRow {
     DateSeparator { key: String, label: String },
     Item(DisplayItem),
@@ -271,7 +453,7 @@ enum ReplyStrip {
 /// the message it quotes:
 ///
 ///   * BANNED author — the motivating case. An ENFORCED ban removes the member,
-///     which makes `post_apply_cleanup` purge their messages (step 4b) AND
+///     which makes `post_apply_cleanup` purge their messages (step 5b) AND
 ///     their `member_info` record, so their abusive text would otherwise
 ///     survive verbatim in every reply that quoted it. This CANNOT be keyed on
 ///     looking the quoted author up in `bans`: the snapshot carries no
@@ -344,7 +526,7 @@ fn resolve_reply_strip(
         // `edited_content` BEFORE any content-type decode. So without this a
         // member could post a join event, edit it to arbitrary text, and quote
         // it — surfacing text that is rendered nowhere else in the app, since
-        // events render through `format_event_summary`. Do NOT drop this filter.
+        // events render through `event_summary_parts`. Do NOT drop this filter.
         // Quoting an action or event would also aim scroll-to-original at a
         // `msg-{id}` element that never exists.
         .filter(|target_msg| {
@@ -402,7 +584,7 @@ fn resolve_reply_strip(
 /// simply were not a reply — flashing "Original message unavailable" over every
 /// reply on every page load is the alarming-placeholder failure that
 /// freenet/river#284 was filed to remove. The message body itself takes the
-/// same view, rendering a calm "Decrypting messages…".
+/// same view, rendering a calm "Decrypting messages".
 ///
 /// The discriminator is deliberately "no secrets AT ALL", not "this version is
 /// missing": a rotated-past version is genuinely unavailable and must keep
@@ -494,7 +676,8 @@ fn resolve_member_nickname(
 /// between two ordinary machines is normal. A minute is roughly where the
 /// rendered `HH:MM` would start disagreeing with reality, which is the point at
 /// which telling the reader the timestamp is untrustworthy earns its keep.
-const CLOCK_SKEW_TOLERANCE_SECS: i64 = 60;
+/// DM threads clamp by the same tolerance (`dm_thread_modal::shown_dm_secs`).
+pub(crate) const CLOCK_SKEW_TOLERANCE_SECS: i64 = 60;
 
 /// What a grouping pass knows about time.
 ///
@@ -538,7 +721,7 @@ fn group_messages(
     member_info: &MemberInfoV1,
     // `None` when this build holds no locally-known identity for the room.
     // Every message still renders; the identity-relative cosmetics (the
-    // `is_self` side of the bubble, the "mention of you" chip highlight)
+    // own name colour, the "mention of you" chip highlight)
     // degrade to "not me". Never a mis-attribution: an unknown identity
     // matches nobody.
     self_member_id: Option<MemberId>,
@@ -558,6 +741,7 @@ fn group_messages(
 ) -> Vec<DisplayItem> {
     let mut items: Vec<DisplayItem> = Vec::new();
     let group_threshold = Duration::from_secs(5 * 60); // 5 minutes
+    let reaction_ranks = reaction_order::reaction_ranks_for(messages_state, secrets);
 
     // Inputs to the per-message HTML cache (see MESSAGE_HTML_CACHE). The member
     // fingerprint is computed once per render, not per message.
@@ -569,7 +753,8 @@ fn group_messages(
     for message in messages_state.display_messages() {
         let author_id = message.message.author;
         let message_id = message.id();
-        let raw_time = DateTime::<Utc>::from(message.message.time);
+        let raw_time = crate::util::utc_datetime(message.message.time);
+        let sent_ms = raw_time.timestamp_millis();
         // Clamp target: when we first saw it, else the pass-wide "now".
         let clamp_to = clock.clamp_target(&message_id);
         // `checked_add_signed` rather than `+`: `clamp_to` can come from
@@ -591,12 +776,16 @@ fn group_messages(
                 if let Some(DisplayItem::Event(ref mut summary)) = items.last_mut() {
                     summary.names.push(author_name);
                     summary.last_time = message_time;
+                    summary.last_sent_ms = sent_ms;
+                    summary.last_message_id = message_id;
                 }
             } else {
                 items.push(DisplayItem::Event(EventSummary {
                     names: vec![author_name],
                     id: msg_id_str,
                     last_time: message_time,
+                    last_sent_ms: sent_ms,
+                    last_message_id: message_id,
                 }));
             }
             continue;
@@ -617,7 +806,7 @@ fn group_messages(
             self_member_id,
         );
         // With no locally-known identity nothing is "self", so every group
-        // renders on the other-party side rather than claiming an author.
+        // renders as someone else's rather than claiming an author.
         let is_self = Some(author_id) == self_member_id;
 
         // Get edited status and reactions
@@ -626,6 +815,9 @@ fn group_messages(
             .reactions(&message_id)
             .cloned()
             .unwrap_or_default();
+
+        let reaction_order =
+            reaction_order::order_reactions(&reactions, reaction_ranks.get(&message_id));
 
         // Resolve the reply quote (if any) against live room state.
         let reply_strip = resolve_reply_strip(
@@ -637,19 +829,19 @@ fn group_messages(
         );
 
         // Look up propagation delay (send time → receive time)
-        let send_time_ms = raw_time.timestamp_millis();
-        let receive_delay_secs =
-            get_delay_secs_from(clock.receive_times, &message_id, send_time_ms);
+        let receive_delay_secs = get_delay_secs_from(clock.receive_times, &message_id, sent_ms);
 
         let grouped_message = GroupedMessage {
             content_text: content_text.clone(),
             content_html,
             time: message_time,
+            sent_ms,
             time_clamped,
             id: format!("{:?}", message_id.0),
             message_id,
             edited,
             reactions,
+            reaction_order,
             reply_strip,
             receive_delay_secs,
         };
@@ -668,9 +860,6 @@ fn group_messages(
 
         if should_group {
             if let Some(DisplayItem::Messages(ref mut group)) = items.last_mut() {
-                if time_clamped {
-                    group.time_clamped = true;
-                }
                 group.messages.push(grouped_message);
             }
         } else {
@@ -695,9 +884,9 @@ fn group_messages(
                 author_badge: deputy_badges.get(&author_id).cloned(),
                 author_impersonation,
                 is_self,
+                can_ban_newcomer: false,
+                is_newcomer: false,
                 first_time: message_time,
-                time_clamped,
-                first_delay_secs: receive_delay_secs,
                 messages: vec![grouped_message],
             }));
         }
@@ -710,13 +899,77 @@ fn group_messages(
     items
 }
 
-/// Format an event summary like "Alice joined the room" or "3 people joined the room"
-fn format_event_summary(names: &[String]) -> String {
-    match names.len() {
-        1 => format!("{} joined the room", names[0]),
-        2 => format!("{} and {} joined the room", names[0], names[1]),
-        n => format!("{} people joined the room", n),
+/// What a message's time shows, wherever it shows: beside the author's name on
+/// a group's first row, or in a continuation row's gutter. Both go through
+/// [`time_labels`], so the two places never describe a message differently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TimeLabels {
+    /// `HH:MM` in the viewer's timezone, marked `~` when clamped.
+    shown: String,
+    /// The tooltip: the full local date and time, then why it may be off.
+    title: String,
+    /// The shown time in RFC 3339 (UTC), for `<time datetime>`.
+    datetime: String,
+    /// The sender's clock ran ahead, so the time shown is the arrival time.
+    clamped: bool,
+}
+
+/// The labels for one message shown at `time`: `clamped` when the sender's
+/// timestamp was pulled back to its arrival, `delay_secs` the propagation
+/// delay when it is known.
+fn time_labels(time: DateTime<Utc>, clamped: bool, delay_secs: Option<i64>) -> TimeLabels {
+    let ms = time.timestamp_millis();
+    let full = format_utc_as_full_datetime(ms);
+    let title = if clamped {
+        format!(
+            "{full} (sender's clock may be ahead of yours — their timestamp was later \
+             than when this message reached you, so the time shown is when it \
+             arrived)"
+        )
+    } else if let Some(secs) = delay_secs {
+        format!("{full} (received after {} delay)", format_delay(secs))
+    } else {
+        full
+    };
+    let local = format_utc_as_local_time(ms);
+    TimeLabels {
+        shown: if clamped { format!("~{local}") } else { local },
+        title,
+        datetime: time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        clamped,
     }
+}
+
+/// One message's own time, clamp and delay: a continuation row's gutter time.
+fn row_time_labels(message: &GroupedMessage) -> TimeLabels {
+    time_labels(
+        message.time,
+        message.time_clamped,
+        message.receive_delay_secs,
+    )
+}
+
+/// The time beside a group's author name: the first message it RENDERS, not
+/// the group. A later message's clamp is that message's own, and a pending
+/// delete (`pending_effects.rs`, applied after grouping) can remove the first
+/// message, so nothing cached at grouping describes the header. `None` only
+/// for an empty group, which is never rendered.
+fn header_time_labels(group: &MessageGroup) -> Option<TimeLabels> {
+    group.messages.first().map(row_time_labels)
+}
+
+/// A join notice's names (shown in the secondary colour) and the text after
+/// them: "Alice joined", "Alice and Bob joined", "3 people joined".
+fn event_summary_parts(names: &[String]) -> (Vec<String>, String) {
+    match names.len() {
+        1 | 2 => (names.to_vec(), " joined".to_string()),
+        n => (Vec::new(), format!("{n} people joined")),
+    }
+}
+
+/// Who a folded join notice stands for, in join order: "Alice, Bob, Carol".
+fn join_names_list(names: &[String]) -> String {
+    names.join(", ")
 }
 
 /// The message body's readable text, or `None` when the body is private and
@@ -825,7 +1078,7 @@ pub(crate) fn decrypt_message_content(
                 // (or the rotation fallback) will decrypt the actual
                 // content.
                 //
-                // Wording note (skeptical review M1 on PR #286): the
+                // Wording note (PR #286): the
                 // `secrets` map is `#[serde(skip)]`, so EVERY cold-start
                 // of an established private room transiently lands
                 // here until `repopulate_secrets_from_state` rehydrates
@@ -836,7 +1089,7 @@ pub(crate) fn decrypt_message_content(
                 // accurate for both; an earlier version of this branch
                 // said "Decrypting your invitation" which was wrong for
                 // the reload case.
-                "Decrypting messages — this should only take a moment...".to_string()
+                "Decrypting messages — this should only take a moment.".to_string()
             } else {
                 // We have SOME secrets but not the one this message
                 // was encrypted under. This is the older-message case
@@ -849,71 +1102,6 @@ pub(crate) fn decrypt_message_content(
                     secret_version
                 )
             }
-        }
-    }
-}
-
-/// Clean a quoted reply-preview snapshot for display: resolve `@[name](rv:id)`
-/// mention tokens to plain `@name` (using each member's *current* nickname, with
-/// the token snapshot as fallback) and strip markdown formatting, so the preview
-/// reads as plain text. Caller truncates the result.
-fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String {
-    use river_core::mention::{parse_segments, MentionSegment};
-
-    // Mirrors `river_core::mention::render_plaintext`, except the fallback
-    // display name — the `[name]` snapshot the SENDER embedded in the message
-    // — is sanitised. That snapshot is arbitrary attacker text, so an
-    // unsanitised fallback would let `@[Alice 🛡](rv:…)` paint a shield into a
-    // reply preview for a member id nobody in the room resolves. Names that DO
-    // resolve come from `member_names`, which is already sanitised at source.
-    let mut with_mentions = String::with_capacity(text.len());
-    for seg in parse_segments(text) {
-        match seg {
-            MentionSegment::Text(t) => with_mentions.push_str(&t),
-            MentionSegment::Mention(m) => {
-                let name = member_names
-                    .iter()
-                    .find(|(id, _)| m.member_ref.matches(**id))
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_else(|| sanitize_display_name(&m.display_name));
-                with_mentions.push('@');
-                with_mentions.push_str(&name);
-            }
-        }
-    }
-    strip_markdown(&with_mentions)
-}
-
-/// Reduce markdown to its plain-text content (emphasis/headings/code-fences
-/// removed, links rendered as their visible text). Used for the single-line
-/// reply-preview snapshot, never for the message body (which renders full
-/// markdown). Falls back to the input unchanged if parsing fails.
-fn strip_markdown(text: &str) -> String {
-    match markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        Ok(node) => {
-            let mut out = String::with_capacity(text.len());
-            collect_mdast_text(&node, &mut out);
-            out
-        }
-        Err(_) => text.to_string(),
-    }
-}
-
-/// Depth-first collection of the visible text from a markdown AST node.
-fn collect_mdast_text(node: &markdown::mdast::Node, out: &mut String) {
-    use markdown::mdast::Node;
-    match node {
-        Node::Text(t) => out.push_str(&t.value),
-        Node::InlineCode(c) => out.push_str(&c.value),
-        Node::Code(c) => out.push_str(&c.value),
-        // A hard/soft break or thematic break becomes a space so words on
-        // separate lines don't run together in the single-line preview.
-        Node::Break(_) | Node::ThematicBreak(_) => out.push(' '),
-        _ => {}
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            collect_mdast_text(child, out);
         }
     }
 }
@@ -958,1213 +1146,44 @@ pub(crate) fn extract_reply_target_id(
     }
 }
 
-/// Convert message text to HTML with clickable links that open in new tabs.
-///
-/// Uses GFM autolink literals to linkify plain URLs while correctly
-/// skipping URLs inside code spans and other non-text contexts.
-/// Re-exported as `pub(crate)` so the DM thread renderer can share the
-/// same linkify + Freenet-URL-rewrite path as room messages.
-pub(crate) fn message_to_html(text: &str) -> String {
-    message_to_html_inner(text, running_behind_freenet_gateway())
+/// The room's newest display message, as the follow rule compares it. Ordered
+/// by the sender's unclamped time, then id: display order (the clamped time is
+/// for presentation and grouping only), so a later message, a message folding
+/// into the last author's group and a join folding into the trailing event
+/// summary all compare greater; a deletion of the newest compares less, and an edit equal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct NewestKey {
+    time_ms: i64,
+    id: MessageId,
 }
 
-fn message_to_html_inner(text: &str, behind_gateway: bool) -> String {
-    // Convert single newlines to hard breaks (two spaces + newline)
-    // This preserves line breaks in chat messages as users expect
-    let with_hard_breaks = text.replace("\n", "  \n");
-
-    markdown_to_html(&with_hard_breaks, behind_gateway)
-}
-
-/// Convert markdown text to HTML with clickable links that open in new tabs.
-fn markdown_to_html(text: &str, behind_gateway: bool) -> String {
-    // Convert markdown to HTML using GFM mode, which includes autolink
-    // literals that correctly handle code spans, existing links, etc.
-    let html = markdown::to_html_with_options(text, &markdown::Options::gfm())
-        .unwrap_or_else(|_| markdown::to_html(text));
-
-    finalize_anchors(&html, behind_gateway)
-}
-
-/// Render message text to HTML, turning `@[name](rv:id)` mention tokens into
-/// styled, clickable chips that show each member's *current* nickname.
-///
-/// Mentions are extracted *before* markdown runs — each is replaced by an inert
-/// private-use sentinel, markdown + anchor finalization run over the sentinel'd
-/// text, then the sentinels are swapped for chip HTML. This keeps mention
-/// rendering independent of markdown's link grammar (so a token can never be
-/// mangled by adjacent markdown, and a malicious `[..](javascript:..)` payload
-/// can't masquerade as a mention).
-///
-/// `member_names` maps each member id to their decrypted current nickname (the
-/// `[name]` snapshot in the token is only used as a fallback when the id is not
-/// in the map). `self_member_id` gets a distinct highlight (a mention of you);
-/// `None` (no locally-known identity) simply means no chip is self-highlighted.
-pub(crate) fn message_to_html_with_mentions(
-    text: &str,
-    member_names: &HashMap<MemberId, String>,
-    self_member_id: Option<MemberId>,
-) -> String {
-    use river_core::mention::{parse_segments, MentionSegment};
-
-    let segments = parse_segments(text);
-    // Fast path: no mentions -> byte-identical to the plain renderer.
-    if !segments
-        .iter()
-        .any(|s| matches!(s, MentionSegment::Mention(_)))
-    {
-        return message_to_html(text);
-    }
-
-    // Private-use sentinels that markdown passes through verbatim and that
-    // never legitimately appear in chat text. Strip any pre-existing
-    // occurrences from plain-text runs so a crafted message can't smuggle a
-    // sentinel and hijack the post-markdown substitution.
-    const OPEN: char = '\u{E000}';
-    const CLOSE: char = '\u{E001}';
-
-    let mut working = String::with_capacity(text.len());
-    let mut chips: Vec<String> = Vec::new();
-    for seg in segments {
-        match seg {
-            MentionSegment::Text(t) => {
-                working.extend(t.chars().filter(|c| *c != OPEN && *c != CLOSE));
-            }
-            MentionSegment::Mention(m) => {
-                let idx = chips.len();
-                // The token's reference is the member's short (truncated-base32)
-                // label; recover the full id by matching it against the room's
-                // known members so the chip stays clickable and self-highlighted.
-                // An unknown member yields `None` -> non-clickable snapshot chip.
-                let resolved = m.member_ref.resolve(member_names.keys().copied());
-                // The `[name]` snapshot is sender-controlled text, so an
-                // unresolved mention must be sanitised before it becomes a
-                // chip — otherwise `@[Admin 🛡](rv:…)` paints a shield inside
-                // a message. Resolved names come from `member_names`, which is
-                // already sanitised at source.
-                let name = resolved
-                    .and_then(|id| member_names.get(&id).cloned())
-                    .unwrap_or_else(|| sanitize_display_name(&m.display_name));
-                chips.push(render_mention_chip_html(
-                    resolved,
-                    &name,
-                    // `self_member_id.is_some_and(..)` rather than
-                    // `resolved == self_member_id`: the latter would call an
-                    // UNRESOLVED mention a mention of you when the local
-                    // identity is also unknown (`None == None`).
-                    self_member_id.is_some_and(|me| resolved == Some(me)),
-                ));
-                working.push(OPEN);
-                working.push_str(&idx.to_string());
-                working.push(CLOSE);
-            }
-        }
-    }
-
-    let mut html = message_to_html(&working);
-    // The CLOSE delimiter bounds each index, so `…0␁` never matches inside
-    // `…10␁` — replacement is unambiguous regardless of order.
-    for (idx, chip) in chips.iter().enumerate() {
-        html = html.replace(&format!("{OPEN}{idx}{CLOSE}"), chip);
-    }
-    html
-}
-
-thread_local! {
-    /// Per-message rendered-HTML cache for message bodies.
-    ///
-    /// The `message_groups` memo rebuilds the *entire* visible message list
-    /// whenever `ROOMS` changes — which is on every sync tick, incoming
-    /// message, reaction, and DM. Rendering one body runs a full markdown
-    /// parse + HTML serialize + mention/anchor rewrite (tens of µs natively,
-    /// several-fold more in WASM on a mobile CPU). Re-parsing all
-    /// `max_recent_messages` (default 100) bodies on every update was a major
-    /// source of the mobile jank users reported ("really slows down the mobile
-    /// browser").
-    ///
-    /// This cache keys each body's HTML by `MessageId` plus a fingerprint of
-    /// every input that affects the output, so steady-state message flow
-    /// re-parses only the one new/changed message instead of the whole
-    /// history. It is single-threaded (WASM) / per-thread (native tests) and
-    /// is pruned each render (`prune_message_html_cache`) to the currently
-    /// visible set, so it stays bounded to the current room's messages.
-    static MESSAGE_HTML_CACHE: RefCell<HashMap<MessageId, (u64, String)>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Order-independent fingerprint of the member-name map (mention chips resolve
-/// to members' *current* nicknames, so a rename must invalidate any cached body
-/// that renders a chip). Combining per-entry hashes with `wrapping_add` makes
-/// the result independent of `HashMap` iteration order, so identical logical
-/// content always fingerprints identically. `len()` is folded in to
-/// distinguish an empty map from an all-zero-hash one.
-fn member_names_fingerprint(member_names: &HashMap<MemberId, String>) -> u64 {
-    let mut acc: u64 = member_names.len() as u64;
-    for (id, name) in member_names {
-        let mut h = DefaultHasher::new();
-        id.hash(&mut h);
-        name.hash(&mut h);
-        acc = acc.wrapping_add(h.finish());
-    }
-    acc
-}
-
-/// Fingerprint of every input that determines a message body's rendered HTML.
-///
-/// The body depends on the effective `text` always, and — only when the text
-/// can carry a mention (`rv:` reference scheme present) — on the member-name
-/// map (chip nicknames) and the local member id (self-mention highlight).
-/// `running_behind_freenet_gateway()` is constant per session, so it is not
-/// part of the key. Gating the member inputs on the presence of a mention
-/// means an ordinary (mention-free) message survives member joins/renames in
-/// the cache, while a message that renders a chip is invalidated by them.
-fn message_html_fingerprint(text: &str, members_fp: u64, self_member_id: Option<MemberId>) -> u64 {
-    let mut h = DefaultHasher::new();
-    text.hash(&mut h);
-    if text.contains(river_core::mention::REF_SCHEME) {
-        members_fp.hash(&mut h);
-        self_member_id.hash(&mut h);
-    }
-    h.finish()
-}
-
-/// Cached wrapper around [`message_to_html_with_mentions`]. Returns the cached
-/// HTML on a fingerprint match, otherwise renders it and stores it. The output
-/// is always byte-identical to calling `message_to_html_with_mentions` directly
-/// with the current inputs — the cache only skips redundant re-rendering.
-fn render_message_html_cached(
-    message_id: &MessageId,
-    text: &str,
-    member_names: &HashMap<MemberId, String>,
-    members_fp: u64,
-    self_member_id: Option<MemberId>,
-) -> String {
-    let fp = message_html_fingerprint(text, members_fp, self_member_id);
-    MESSAGE_HTML_CACHE.with(|cache| {
-        if let Some((cached_fp, html)) = cache.borrow().get(message_id) {
-            if *cached_fp == fp {
-                return html.clone();
-            }
-        }
-        let html = message_to_html_with_mentions(text, member_names, self_member_id);
-        cache
-            .borrow_mut()
-            .insert(message_id.clone(), (fp, html.clone()));
-        html
-    })
-}
-
-/// Drop cached entries for messages no longer visible (e.g. after a room
-/// switch or history trim), keeping the cache bounded to the current room's
-/// message set.
-fn prune_message_html_cache(seen: &std::collections::HashSet<MessageId>) {
-    MESSAGE_HTML_CACHE.with(|cache| {
-        cache.borrow_mut().retain(|id, _| seen.contains(id));
-    });
-}
-
-/// Test-only: reset the cache so each test observes a clean cache regardless of
-/// thread reuse across the test binary.
+/// The [`NewestKey`] of the last display item, if any.
 #[cfg(test)]
-fn clear_message_html_cache() {
-    MESSAGE_HTML_CACHE.with(|cache| cache.borrow_mut().clear());
+fn newest_key(items: &[DisplayItem]) -> Option<NewestKey> {
+    items.last().and_then(display_item_newest)
 }
 
-/// Build the inline chip markup for one mention. `name` is the resolved current
-/// nickname (or snapshot fallback) and is HTML-escaped — nicknames are
-/// attacker-controlled and this string goes through `dangerous_inner_html`
-/// (freenet/river#227).
-///
-/// `id` is the resolved member id, or `None` when the token's short reference
-/// names a member this client doesn't know. When present, `data-member-id`
-/// carries the lossless hex id (an in-session, full-precision handoff — NOT the
-/// wire token) so the document-level click interceptor can open the member-info
-/// modal. When absent the chip still renders the `@name` but is inert (nothing
-/// to open), which is the correct degradation for an unknown member.
-fn render_mention_chip_html(id: Option<MemberId>, name: &str, is_self: bool) -> String {
-    let class = if is_self {
-        "river-mention river-mention-self"
-    } else {
-        "river-mention"
-    };
-    let data_member_id = match id {
-        Some(id) => format!(
-            " data-member-id=\"{}\"",
-            river_core::mention::member_id_to_hex(id)
-        ),
-        None => String::new(),
-    };
-    format!(
-        "<span class=\"{class}\" data-river-mention=\"1\"{data_member_id} \
-         role=\"button\" tabindex=\"0\" title=\"@{title}\">@{label}</span>",
-        title = escape_html_attr(name),
-        label = escape_html(name),
-    )
+/// The value a contended read stands in with: the last good one, but only if
+/// it was taken for `room`. Another room's rows never render in this one.
+fn last_good_for_room<K: PartialEq, T: Clone>(cache: &Option<(K, T)>, room: &K) -> Option<T> {
+    cache
+        .as_ref()
+        .filter(|(cached, _)| cached == room)
+        .map(|(_, value)| value.clone())
 }
 
-/// Escape `&<>` for HTML text content.
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escape `&<>"'` for an HTML attribute value (double-quoted).
-fn escape_html_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// True when River is currently being served from a path under
-/// `/v1/contract/web/`, which is what gateway hosting looks like to the
-/// browser. Returning false here suppresses the host-stripping href rewrite
-/// for `dx serve`, `cargo make dev-example`, and the static-server flows
-/// documented in AGENTS.md, where rewriting `https://gw.example/v1/...` to
-/// `/v1/...` would only break the link (the dev server has no gateway
-/// behind it). Label beautification is unconditional — that's purely
-/// cosmetic and doesn't depend on the hosting environment.
-#[cfg(target_arch = "wasm32")]
-fn running_behind_freenet_gateway() -> bool {
-    web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
-        .map(|p| p.starts_with("/v1/contract/web/"))
-        .unwrap_or(false)
-}
-
-/// Native test builds: default to true so existing tests verify the
-/// production (gateway-hosted) behavior. Tests covering the dev-mode path
-/// call `message_to_html_inner` with an explicit `false` flag.
-#[cfg(not(target_arch = "wasm32"))]
-fn running_behind_freenet_gateway() -> bool {
-    true
-}
-
-/// Walk anchor tags in HTML once and:
-///
-/// - Add `target="_blank" rel="noopener noreferrer"` to every anchor.
-/// - When `rewrite_freenet_hrefs` is true, rewrite Freenet web-contract URLs
-///   to a host/port-agnostic same-origin absolute path so the link works for
-///   any reader regardless of which gateway they're connected to. The flag
-///   is only true when River itself is hosted under `/v1/contract/web/...`
-///   (i.e. behind a gateway). In `dx serve` / dev-example / static-server
-///   modes there is no gateway to redirect to, so the original absolute URL
-///   is left in place — letting the user reach the embedded gateway directly.
-/// - For bare Freenet web URLs (where the visible text equals the original
-///   href), shorten the label to `freenet:<id-prefix>[/<path>]` regardless of
-///   hosting. User-supplied link text from `[label](url)` is left alone.
-///
-/// Assumes the markdown crate emits anchors as `<a href="...">...</a>` with
-/// `href` as the first attribute. If that ever changes, target/rel injection
-/// silently no-ops and href rewrite + label beautification are skipped.
-fn finalize_anchors(html: &str, rewrite_freenet_hrefs: bool) -> String {
-    let mut out = String::with_capacity(html.len() + 32);
-    let mut rest = html;
-    while let Some(pos) = rest.find("<a ") {
-        out.push_str(&rest[..pos]);
-        let tag = &rest[pos..];
-        let Some(open_end) = tag.find('>') else {
-            out.push_str(tag);
-            return out;
-        };
-        let opening = &tag[..=open_end];
-        let after_open = &tag[open_end + 1..];
-        let Some(close_pos) = after_open.find("</a>") else {
-            out.push_str(tag);
-            return out;
-        };
-        let inner = &after_open[..close_pos];
-        let tail = &after_open[close_pos + 4..];
-
-        let opening = opening.replacen(
-            "<a href=\"",
-            "<a target=\"_blank\" rel=\"noopener noreferrer\" href=\"",
-            1,
-        );
-        let original_href = extract_href(&opening);
-        let opening = if rewrite_freenet_hrefs {
-            match original_href.as_deref().and_then(rewrite_freenet_href) {
-                Some(new_href) => {
-                    let orig = original_href.as_deref().unwrap();
-                    opening.replacen(
-                        &format!("href=\"{orig}\""),
-                        &format!("href=\"{new_href}\""),
-                        1,
-                    )
-                }
-                None => opening,
-            }
-        } else {
-            opening
-        };
-        let new_inner = match original_href.as_deref() {
-            Some(h) if h == inner => beautify_freenet_label(h).unwrap_or_else(|| inner.to_string()),
-            _ => inner.to_string(),
-        };
-
-        out.push_str(&opening);
-        out.push_str(&new_inner);
-        out.push_str("</a>");
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn extract_href(opening_tag: &str) -> Option<String> {
-    let start = opening_tag.find("href=\"")? + "href=\"".len();
-    let end = opening_tag[start..].find('"')?;
-    Some(opening_tag[start..start + end].to_string())
-}
-
-/// Parsed shape of a Freenet web-contract URL.
-struct FreenetWebUrl<'a> {
-    /// The contract ID — base58-encoded 32-byte BLAKE3 hash (43 or 44 chars).
-    contract_id: &'a str,
-    /// Anything after the contract ID: leading slash + path, query, fragment.
-    /// `""` for `/v1/contract/web/<id>` with nothing after.
-    suffix: &'a str,
-    /// Same-origin absolute path including the marker: `/v1/contract/web/<id><suffix>`.
-    /// Used as a host/port-agnostic href.
-    absolute_path: &'a str,
-}
-
-/// Parse a Freenet web-contract URL, validating the contract ID looks like a
-/// real base58-encoded 32-byte BLAKE3 hash. The hash shape is the reliable
-/// indicator: it rejects same-prefix paths whose ID segment is too short or
-/// uses characters outside the base58 alphabet (e.g. visual-confusion chars
-/// `0OIl`, which a real contract ID can never contain).
-///
-/// The URL must use `http` or `https` (defense in depth — `[label](url)`
-/// markdown can in theory carry other schemes; we don't want to rewrite a
-/// `javascript:`-flavored input even though the rewrite would defang it).
-///
-/// The suffix must not contain `..` path segments. Without this guard, a
-/// pasted `http://attacker/v1/contract/web/<valid-shape-id>/../../foo`
-/// would be rewritten to a same-origin path that the browser normalizes
-/// into `/foo` on the reader's local gateway — sending the click to a
-/// path the attacker chose on the *victim's* gateway, instead of to the
-/// attacker's host where it would have gone before the rewrite.
-fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
-    let scheme_end = url.find("://")?;
-    let scheme = &url[..scheme_end];
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let after_scheme = &url[scheme_end + 3..];
-    let path_offset = after_scheme.find('/')?;
-    let path = &after_scheme[path_offset..];
-    let after_marker = path.strip_prefix("/v1/contract/web/")?;
-
-    let id_end = after_marker
-        .find(|c: char| !is_base58_char(c))
-        .unwrap_or(after_marker.len());
-    if !matches!(id_end, 43 | 44) {
-        return None;
-    }
-    let suffix = &after_marker[id_end..];
-    if suffix_has_dotdot_segment(suffix) {
-        return None;
-    }
-    Some(FreenetWebUrl {
-        contract_id: &after_marker[..id_end],
-        suffix,
-        absolute_path: path,
-    })
-}
-
-/// True if any path segment in `suffix` is exactly `..`. Path segments are
-/// the `/`-separated components before any `?` query or `#` fragment.
-fn suffix_has_dotdot_segment(suffix: &str) -> bool {
-    let path_only = suffix
-        .split_once(['?', '#'])
-        .map(|(p, _)| p)
-        .unwrap_or(suffix);
-    path_only.split('/').any(|seg| seg == "..")
-}
-
-/// Bitcoin-style base58 alphabet: digits and letters minus the visually
-/// ambiguous `0`, `O`, `I`, `l`. A base58 string never contains these four.
-fn is_base58_char(c: char) -> bool {
-    matches!(c,
-        '1'..='9'
-        | 'A'..='H' | 'J'..='N' | 'P'..='Z'
-        | 'a'..='k' | 'm'..='z'
-    )
-}
-
-/// Rewrite a Freenet web-contract URL's href to a same-origin absolute path,
-/// stripping the scheme + host + port. Returns None for non-Freenet URLs.
-///
-/// `http://127.0.0.1:7509/v1/contract/web/<id>/foo` → `/v1/contract/web/<id>/foo`
-/// `https://gw.example/v1/contract/web/<id>/#hash`  → `/v1/contract/web/<id>/#hash`
-///
-/// The browser resolves the absolute path against the current page's origin,
-/// so the rewritten link points at whichever gateway River is loaded from —
-/// fixing pasted links that hard-code the sender's local gateway address.
-fn rewrite_freenet_href(url: &str) -> Option<String> {
-    Some(parse_freenet_web_url(url)?.absolute_path.to_string())
-}
-
-/// If `url` is a Freenet web-contract URL, return a beautified label like
-/// `freenet:UDzGbcWr` or `freenet:UDzGbcWr/index.html`. Returns None for any
-/// other URL so the caller falls back to the original link text.
-fn beautify_freenet_label(url: &str) -> Option<String> {
-    let parsed = parse_freenet_web_url(url)?;
-    // Defense in depth: refuse to beautify if the suffix carries raw HTML
-    // metacharacters. The markdown crate URL-encodes these today, but the
-    // label is rendered via dangerous_inner_html with no further escaping,
-    // so we'd rather skip the rewrite than risk smuggling markup.
-    if parsed.suffix.contains(['<', '>', '"']) {
-        return None;
-    }
-    // A bare trailing slash adds no information; drop it.
-    let suffix = if parsed.suffix == "/" {
-        ""
-    } else {
-        parsed.suffix
-    };
-    let id_prefix = &parsed.contract_id[..8];
-    Some(format!("freenet:{id_prefix}{suffix}"))
-}
-
-/// How close to the end of the history (in px) still counts as "at the bottom".
-///
-/// Shared by the scroll-to-latest button's IntersectionObserver `rootMargin`
-/// and by the pin flag, so the two agree about where the bottom is.
-#[cfg(target_arch = "wasm32")]
-const BOTTOM_THRESHOLD_PX: f64 = 100.0;
-
-/// How many display items (message groups and event summaries) the conversation
-/// renders when a room is opened.
-///
-/// Rendering an entire room at once is what makes a busy room unusable.
-/// Profiling the live "Off Topic" room on 2026-07-26 (1133 messages, 136
-/// members) measured 24,305 DOM nodes and a 1.65 GB WASM heap — and WASM never
-/// returns linear memory to the OS, so that peak is permanent for the tab.
-/// Rendering the tail the reader actually lands on, and backfilling only when
-/// they scroll off the top of it, keeps both bounded by what has been looked at.
-///
-/// Counted in ITEMS, not messages: consecutive messages from one author share a
-/// group, so this is a floor on messages shown, never a cap. A room with fewer
-/// items than this renders exactly as it always did — no sentinel, no
-/// backfill — so the common case carries none of the windowing's behaviour.
-const INITIAL_WINDOW_ITEMS: usize = 60;
-
-/// How many more items each backfill reveals when the reader reaches the top of
-/// the current window. Matching [`INITIAL_WINDOW_ITEMS`] means a reader paging
-/// back through history grows the window at the rate they consume it.
-const WINDOW_GROWTH_ITEMS: usize = 60;
-
-/// Hard ceiling on how many display items arrival-growth can accumulate.
-///
-/// While the reader is pinned to the bottom (or parked mid-history), arrivals
-/// GROW the rendered window instead of sliding it — see
-/// [`HistoryWindow::resolve`] — so a long session in a busy room would
-/// otherwise re-accumulate exactly the unbounded render the window exists to
-/// prevent (freenet/river#498). Four initial windows is the chosen bound:
-/// deep enough that trims are rare (240 items is hours of a busy room, and the
-/// bottom-settle trim usually fires long before), shallow enough that the
-/// worst-case DOM stays ~4x the room-open cost rather than unbounded.
-///
-/// The ceiling caps ARRIVAL growth only. A reader paging back through history
-/// raises `window_items` explicitly, and that requested size always wins over
-/// the ceiling — capping it would make the backfill sentinel a no-op past 240
-/// items and dead-end the history (see the cap in [`HistoryWindow::resolve`]).
-const WINDOW_ITEMS_CEILING: usize = INITIAL_WINDOW_ITEMS * 4;
-
-/// How far into the rendered history the backfill trigger REACHES, in px.
-///
-/// The sentinel is a strip spanning `[0, BACKFILL_LEAD_PX]` from the top of the
-/// history, not a marker at a point. Both halves of that matter:
-///
-/// * Not a 1px marker at the very top: it would only intersect at
-///   `scrollTop == 0`, so the reader hits the end of the rendered history and
-///   *then* watches it grow. Reaching a screenful in means the next page is
-///   already there by the time they get to it — what `BOTTOM_THRESHOLD_PX`
-///   does for the other end via an IntersectionObserver `rootMargin`.
-/// * Not a 1px marker at `top: BACKFILL_LEAD_PX` either. That was the first
-///   attempt and it is worse than doing nothing: on any viewport SHORTER than
-///   the lead, scrolling to the very top puts the marker BELOW the viewport, so
-///   the reader who scrolls straight to the top — the exact case this exists
-///   for — never triggers a backfill and the history dead-ends. A strip is
-///   intersecting for every scroll position in the band, including 0, on every
-///   viewport size.
-const BACKFILL_LEAD_PX: i32 = 800;
-
-/// Where the history's tail window starts, and whether anything is behind it.
-///
-/// Split out from the render so the arithmetic is testable: getting it wrong
-/// either renders an empty history (start past the end) or silently renders
-/// everything (the blow-up the window exists to prevent), and neither is
-/// visible in a unit test of the component.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct HistoryWindow {
-    /// Index of the first display item to render.
-    start: usize,
-    /// Whether older items are held back — drives the backfill sentinel.
-    has_older: bool,
-}
-
-/// The identity of the window's head: which display item the last render
-/// started at, remembered by KEY, with the index it held as a relocation hint.
-///
-/// The anchor is by IDENTITY, not position, because positions are not stable:
-/// `MessagesV1::apply_delta` drains the oldest message once a room exceeds
-/// `max_recent_messages` (the steady state of every busy room), so an arrival
-/// shifts every index down by one. A positional anchor then renders a head one
-/// item LATER in identity — the top rendered row is removed in the same patch
-/// that appends the arrival, which is the #501 slide reproduced in content
-/// space, and with scroll anchoring disabled it crawls a parked reader upward
-/// one row per arrival. Anchoring on the head item's key holds the rendered
-/// set fixed in identity no matter how the indices shift underneath it.
-#[derive(Clone, PartialEq, Debug)]
-struct WindowAnchor {
-    /// `display_item_key` of the first [`WINDOW_ANCHOR_KEYS`] rendered items,
-    /// head first. The spares exist because the head key alone can vanish
-    /// while its NEIGHBORS survive: an at-cap drain that consumes the head
-    /// (or only its first message — a multi-message head group RE-KEYS, since
-    /// a group's key is its first message's id), or a batched delta draining
-    /// many items at once. The first spare still present tells us exactly
-    /// where the surviving remainder of the old window now sits.
-    keys: Vec<String>,
-    /// The index the head held last render — a hint so relocation is
-    /// O(shift), not O(total), in the common case.
-    index: usize,
-}
-
-/// How many leading item keys the anchor remembers (head + spares).
-///
-/// Bounds how large a head-consuming removal can be precisely relocated: a
-/// front drain that consumes the head and ALL spares falls back to index 0,
-/// which for a front-contiguous drain — the only mechanism that can remove
-/// this many contiguous leading items — is exactly the nearest surviving
-/// item anyway.
-const WINDOW_ANCHOR_KEYS: usize = 8;
-
-/// Where the anchored window starts after the item list changed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct RelocatedWindow {
-    /// Start index for the resolve: the head's new position when it survived,
-    /// otherwise derived from the first surviving spare (its position minus
-    /// its offset in the anchor), otherwise 0.
-    start: usize,
-    /// Whether the HEAD itself survived under its own key. False means the
-    /// pre-patch head row is gone or re-keyed, so rendered content above (or
-    /// at) the new head changed and a parked reader needs the measured
-    /// reposition.
-    head_survived: bool,
-}
-
-/// Search for one anchored key after the item list changed.
-///
-/// Front prunes shift every surviving index DOWN, so the hint is checked
-/// first, then the indices below it, then (for completeness — a merge can
-/// insert older history above the head) the indices above. `None` means this
-/// key is gone entirely.
-fn relocate_anchor(total: usize, hint: usize, is_anchor: impl Fn(usize) -> bool) -> Option<usize> {
-    if hint < total && is_anchor(hint) {
-        return Some(hint);
-    }
-    if let Some(i) = (0..hint.min(total)).rev().find(|&i| is_anchor(i)) {
-        return Some(i);
-    }
-    (hint.saturating_add(1)..total).find(|&i| is_anchor(i))
-}
-
-/// Re-locate the anchored window: the head by its own key, else by the first
-/// surviving spare, else index 0.
-///
-/// The index-0 fallback is exact for a front-contiguous drain that consumed
-/// the head and every spare — the oldest remaining item IS then the nearest
-/// survivor. It is a DEGRADED answer for the other way to lose that many
-/// contiguous leading items (a ban purge or bulk delete of >=
-/// [`WINDOW_ANCHOR_KEYS`] display items above the reader): the window jumps
-/// to the front of the room, bounded only by the ceiling, and the reposition
-/// probe finds nothing to measure against. Rare, and it fails toward
-/// rendering MORE history rather than losing the reader's place entirely.
-///
-/// The `head_reposition` effect measures and compensates a parked reader for
-/// the TOP-CONTIGUOUS removals this relocation deals in (at-cap drains,
-/// batched or not, including a re-keyed multi-message head group, and small
-/// leading deletes the spares still cover). It does NOT make every removal
-/// invisible: a bulk MID-window removal (a ban purge) or late-loading media
-/// above the viewport still shifts a parked reader — tracked as follow-up
-/// work, not covered here.
-fn relocate_window(
-    total: usize,
-    anchor: &WindowAnchor,
-    key_at: impl Fn(usize, &str) -> bool,
-) -> RelocatedWindow {
-    for (spare, key) in anchor.keys.iter().enumerate() {
-        let located = relocate_anchor(total, anchor.index + spare, |i| key_at(i, key));
-        if let Some(i) = located {
-            return RelocatedWindow {
-                start: i.saturating_sub(spare),
-                head_survived: spare == 0,
-            };
-        }
-    }
-    RelocatedWindow {
-        start: 0,
-        head_survived: false,
-    }
-}
-
-/// How many rows past the window head the reposition capture will probe for a
-/// row that exists in the PRE-patch DOM.
-///
-/// The new head itself may have no pre-patch row to measure, for two reasons:
-///
-/// * a multi-message head group whose first message was drained RE-KEYS (a
-///   group's key is its first message's id), so its new key is in no
-///   pre-patch row (#505 re-review blocker);
-/// * relocation landing via SPARE `k` sets `start = i - k`, widening the
-///   window backward by `k` items that were not rendered pre-patch at all, so
-///   the first `k` candidates cannot have pre-patch rows either.
-///
-/// A head-only — or too-short — probe dead-fires, and the parked reader is
-/// left uncompensated. Sized to [`WINDOW_ANCHOR_KEYS`] so the walk covers the
-/// SPARE term exactly (`k <= WINDOW_ANCHOR_KEYS - 1`, needing `k + 1`
-/// candidates). The full count of leading candidates without pre-patch rows is
-/// `k + (relocated.start - history_window.start)`, and that second term is
-/// non-zero only when `resolve` pulls the start back below the relocated head
-/// — the bulk mid-window removal `relocate_window` already declares
-/// out of scope. For a top-contiguous removal every surviving row at or below
-/// the head shifts by the same amount, so whichever candidate lands measures
-/// the shift exactly.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-const REPOSITION_PROBE_ROWS: usize = WINDOW_ANCHOR_KEYS;
-
-/// Pick the row the reposition will measure: the first of the leading
-/// `REPOSITION_PROBE_ROWS` post-patch keys that has a PRE-patch row.
-///
-/// `pre_patch_offsets` is handed the whole candidate list at once so the DOM
-/// is scanned a single time (see `first_history_row_offset`) rather than once
-/// per candidate inside the render body.
-///
-/// Only the wasm render path calls this at runtime; natively it is exercised
-/// by the unit tests, hence the targeted allow rather than a cfg that would
-/// hide it from them.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn select_reposition_probe(
-    keys_from_head: impl Iterator<Item = String>,
-    pre_patch_offsets: impl Fn(&[String]) -> Option<(String, i32)>,
-) -> Option<(String, i32)> {
-    let candidates: Vec<String> = keys_from_head.take(REPOSITION_PROBE_ROWS).collect();
-    pre_patch_offsets(&candidates)
-}
-
-/// Does `key` identify `item`, without allocating a key `String`?
-///
-/// The relocation walk compares keys against up to every item on a miss;
-/// building a `String` per probe made that O(total) allocations per render at
-/// the at-cap steady state (#505 re-review).
-fn display_item_key_matches(item: &DisplayItem, key: &str) -> bool {
-    match item {
-        DisplayItem::Messages(group) => group.messages[0].id == key,
-        DisplayItem::Event(summary) => summary.id == key,
-    }
-}
-
-/// What the backfill sentinel captures just before growing the window, so the
-/// restore can put the reader back on the row they were looking at.
-///
-/// Only ever constructed on wasm (the capture reads the DOM), hence the
-/// native allow rather than a cfg that would also hide the type from the
-/// component's non-wasm compile.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[derive(Clone, PartialEq, Debug)]
-struct BackfillAnchor {
-    /// `data-item-key` of the head row at capture time. It survives the
-    /// backfill (revealed rows land ABOVE it), and its `offsetTop` shift
-    /// measures EXACTLY the height prepended above the viewport — unlike the
-    /// raw `scrollHeight` delta, which also counts content appended BELOW the
-    /// viewport when an arrival batches into the same patch, over-shifting
-    /// the reader by that content's height (#505 re-review).
-    probe_key: String,
-    /// The probe row's `offsetTop` at capture time.
-    probe_top: i32,
-    /// `scrollTop` at capture time.
-    scroll_top: i32,
-    /// `scrollHeight` at capture time — the fallback delta if the probe row
-    /// vanishes in the same patch (an at-cap drain re-keying it; rare).
-    scroll_height: i32,
-}
-
-/// Extra estimated px the retained tail must clear beyond "sentinel exactly
-/// out of range" before a bottom-settle trim is allowed. Absorbs the error in
-/// estimating the trimmed height from the average row height.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-const TRIM_HEADROOM_PX: f64 = 200.0;
-
-/// Would trimming the rendered window down to `target` items leave the
-/// backfill sentinel strip inside the bottom viewport?
-///
-/// At the bottom, the sentinel strip `[0, BACKFILL_LEAD_PX]` intersects the
-/// viewport iff `content_height < client_height + BACKFILL_LEAD_PX`. A tail
-/// short enough for that (browser zoom-out, a tall portrait monitor over a
-/// modest window) would re-fire the backfill the moment the trim lands:
-/// grow → snap → settle → trim → grow, a silent render loop at full speed
-/// (#505 re-review). The settle handler skips the trim when the retained
-/// tail's ESTIMATED height (current height scaled by the retained fraction)
-/// would sit within the strip's reach; the window then simply stays grown,
-/// bounded by the ceiling as ever.
-/// Only the wasm settle handler calls this at runtime; natively it is
-/// exercised by the unit tests, hence the targeted allow.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn trim_would_rearm_backfill(
-    scroll_height: i32,
-    client_height: i32,
-    rendered: usize,
-    target: usize,
-) -> bool {
-    if rendered == 0 || target >= rendered {
-        return false;
-    }
-    let estimated_tail = scroll_height as f64 * target as f64 / rendered as f64;
-    estimated_tail < client_height as f64 + BACKFILL_LEAD_PX as f64 + TRIM_HEADROOM_PX
-}
-
-/// The requested window size after one backfill growth step.
-///
-/// Grows from the RENDERED size, not the requested size. Arrivals grow an
-/// anchored window past what was requested (`rendered = total - start` exceeds
-/// `requested` by the number of arrivals), and a growth step computed from the
-/// stale requested size can resolve to a start the anchor already renders —
-/// zero new rows, no DOM change, so the sentinel's IntersectionObserver never
-/// re-fires and paging dead-ends (#505 review, blocker 2). Growing from the
-/// rendered size guarantees every step reveals `WINDOW_GROWTH_ITEMS` more
-/// items than are currently on screen.
-fn grown_window(requested: usize, rendered: usize) -> usize {
-    rendered.max(requested) + WINDOW_GROWTH_ITEMS
-}
-
-impl HistoryWindow {
-    /// Resolve where the rendered tail starts.
-    ///
-    /// `anchor` is the start index the PREVIOUS render used (`None` when the
-    /// room was just opened, or after a trim). It is what keeps the window
-    /// from SLIDING on arrival: without it, every new message advanced `start`
-    /// by one, dropping the oldest rendered row in the same patch that
-    /// appended the new one at the bottom. Removing content above the viewport
-    /// while adding below it is what broke arrival auto-scroll in
-    /// freenet/river#501 — browser scroll anchoring rewrote `scrollTop`, and
-    /// `reader_moved_up_since` attributed the shift to the reader — and it
-    /// visibly shifts a reader parked mid-history now that scroll anchoring is
-    /// disabled on the container. So:
-    ///
-    /// * `start` NEVER moves forward from the anchor on an ordinary render:
-    ///   arrivals grow the rendered count instead (start fixed, new items
-    ///   appended below).
-    /// * `start` moves BACK (upward, revealing older items) when the reader
-    ///   backfills — `window` grew, so the plain tail start is earlier than
-    ///   the anchor.
-    /// * The one exception is [`WINDOW_ITEMS_CEILING`]: past it, `start` is
-    ///   dragged forward to cap arrival growth. `max(window, ...)` keeps the
-    ///   ceiling from ever capping a reader-requested backfill.
-    ///
-    /// Trimming back toward [`INITIAL_WINDOW_ITEMS`] is NOT done here — it is
-    /// an explicit event (the reader's own settle landing at the bottom, or a
-    /// room switch) that clears the anchor and resets `window`, because a trim
-    /// is only invisible when the view is at the bottom, where the browser's
-    /// scrollTop clamp keeps the tail glued in place.
-    fn resolve(total_items: usize, window: usize, anchor: Option<usize>) -> Self {
-        // `max(1)` so the newest item is always on screen: a zero window would
-        // render an empty history that the reader has no way to scroll into.
-        let base = total_items.saturating_sub(window.max(1));
-        // Grow, never slide: keep the anchored start unless a backfill asked
-        // for an even earlier one. `min` also repairs an anchor past the end
-        // (messages pruned out from under it).
-        let mut start = match anchor {
-            None => base,
-            Some(prev) => prev.min(base),
-        };
-        // The ceiling on arrival growth; never on reader-requested backfill.
-        // One growth step of grace above the requested size, so a reader who
-        // parked right after backfilling to the ceiling is not hit with a
-        // ceiling slide on the first arrival — belt-and-braces on top of the
-        // `head_reposition` compensation (#505 review).
-        let cap = (window + WINDOW_GROWTH_ITEMS)
-            .max(WINDOW_ITEMS_CEILING)
-            .max(1);
-        if total_items - start > cap {
-            start = total_items - cap;
-        }
-        Self {
-            start,
-            has_older: start > 0,
-        }
-    }
-}
-
-/// Trailing delay used to spot a scroll settling on browsers with no
-/// `scrollend` event (Safari before 17.4).
-#[cfg(target_arch = "wasm32")]
-const SCROLL_SETTLE_DEBOUNCE_MS: i32 = 120;
-
-/// Read the chat history's scroll container, if it is currently in the DOM.
-#[cfg(target_arch = "wasm32")]
-fn chat_scroll_container() -> Option<web_sys::Element> {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("chat-scroll-container"))
-}
-
-/// Read the wrapper the history's rows are laid out in.
-#[cfg(target_arch = "wasm32")]
-fn chat_content_wrapper() -> Option<web_sys::Element> {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("chat-content"))
-}
-
-/// The furthest down `container` can be scrolled, in px.
-#[cfg(target_arch = "wasm32")]
-fn max_scroll_top(container: &web_sys::Element) -> i32 {
-    (container.scroll_height() - container.client_height()).max(0)
-}
-
-/// The `offsetTop` of the history row carrying `data-item-key == key`, if it
-/// is currently in the DOM.
-///
-/// Matched by comparing attributes rather than an attribute SELECTOR, so a key
-/// never needs CSS escaping. The scan is bounded by the rendered window (≤ a
-/// few hundred rows) and only runs on the rare head-swap paths.
-#[cfg(target_arch = "wasm32")]
-fn history_row_offset_top(key: &str) -> Option<i32> {
-    first_history_row_offset(&[key.to_string()]).map(|(_, top)| top)
-}
-
-/// The first of `keys` (in order) that has a row in the CURRENT DOM, as
-/// `(key, offsetTop)`.
-///
-/// One DOM pass for the whole candidate list rather than one pass per
-/// candidate: the walk can legitimately need to try [`REPOSITION_PROBE_ROWS`]
-/// of them, and the old shape re-ran `querySelectorAll` plus an attribute read
-/// per row for each — `candidates x rows` FFI calls. (Not repeated reflows:
-/// the DOM does not change between scans, so layout stayed cached after the
-/// first `offsetTop`.) Only CANDIDATE rows are measured, so a match on the
-/// first row costs a handful of string compares and a single `offsetTop`.
-#[cfg(target_arch = "wasm32")]
-fn first_history_row_offset(keys: &[String]) -> Option<(String, i32)> {
-    use wasm_bindgen::JsCast;
-    if keys.is_empty() {
-        return None;
-    }
-    let container = chat_scroll_container()?;
-    let rows = container.query_selector_all("[data-item-key]").ok()?;
-    // Candidate key -> offsetTop. Bounded by `keys.len()`, not by the rendered
-    // window: measuring every row cost an `offsetTop` and a map insert per row
-    // (up to the ceiling, 240) on a path that runs per arrival in an at-cap
-    // room. The `String` per row is NOT saved — `get_attribute` allocates one
-    // either way; what this avoids is the layout read and the insert.
-    let mut present: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
-    for i in 0..rows.length() {
-        if present.len() == keys.len() {
-            break;
-        }
-        let Some(node) = rows.item(i) else { continue };
-        let Some(el) = node.dyn_ref::<web_sys::HtmlElement>() else {
-            continue;
-        };
-        if let Some(k) = el.get_attribute("data-item-key") {
-            if keys.iter().any(|c| c == &k) {
-                present.entry(k).or_insert_with(|| el.offset_top());
-            }
-        }
-    }
-    // Priority is the CANDIDATE order (nearest the head first), not DOM order.
-    keys.iter()
-        .find_map(|k| present.get(k).map(|top| (k.clone(), *top)))
-}
-
-/// The first history row carrying a `data-item-key` — the current window head
-/// item's row — as `(key, offsetTop)`. The backfill capture probes it.
-#[cfg(target_arch = "wasm32")]
-fn first_history_row_identity() -> Option<(String, i32)> {
-    use wasm_bindgen::JsCast;
-    let container = chat_scroll_container()?;
-    let el = container.query_selector("[data-item-key]").ok()??;
-    let key = el.get_attribute("data-item-key")?;
-    let html = el.dyn_ref::<web_sys::HtmlElement>()?;
-    Some((key, html.offset_top()))
-}
-
-/// Slack for comparing one scroll offset against another.
-///
-/// `scrollTop` is fractional in every engine while `Element::scroll_top`
-/// rounds, so an exact comparison would report a 1px difference on a view that
-/// never moved. `conversation-autoscroll.spec.ts` is what catches this being
-/// too tight.
-#[cfg(target_arch = "wasm32")]
-const SCROLL_TOP_SLACK_PX: i32 = 2;
-
-/// Has the view moved ABOVE the offset `last_top` records?
-///
-/// `pinned_to_bottom` is only re-measured when a scroll SETTLES, so between the
-/// reader moving the view and their `scrollend` arriving it is stale by design.
-/// Everything that scrolls on the strength of that flag has to consult this
-/// too, or it drags the reader back down inside that window. The interleaving
-/// is ordinary rather than contrived — a message arriving, or a layout settling,
-/// while the reader is scrolling up — and it reproduced on Firefox, WebKit and
-/// mobile Safari, where the reader reached the top of the history and the view
-/// snapped back within a few milliseconds.
-///
-/// This is deliberately NOT a re-measurement of "is the end on screen": that
-/// question is what latched in the first place (#486). It only ever answers
-/// "has the position moved since we last knew what it was", which cannot latch,
-/// because every settle refreshes `last_top`.
-///
-/// Known limit: `last_top` records the offset a scroll ASKED for, so while the
-/// scroll-to-latest button's smooth scroll is animating this reports true and
-/// stands both follow paths down. A message arriving inside that ~300ms window
-/// therefore lands short until the next content change, which corrects it. Only
-/// the button animates; every automatic scroll is instant and lands within the
-/// same task.
-#[cfg(target_arch = "wasm32")]
-fn reader_moved_up_since(last_top: &Rc<std::cell::Cell<i32>>) -> bool {
-    let Some(container) = chat_scroll_container() else {
-        return false;
-    };
-    // Never judge against an offset the container can no longer reach: if the
-    // history shrank, the browser clamped the position down on its own and that
-    // is not the reader moving.
-    let reference = last_top.get().min(max_scroll_top(&container));
-    container.scroll_top() + SCROLL_TOP_SLACK_PX < reference
-}
-
-/// Snap the history to its newest message.
-///
-/// Every programmatic scroll goes through here so two things always happen
-/// together: the pin is re-armed (we are taking the reader to the bottom, so
-/// that is where they now are), and the offset we asked for is recorded. That
-/// offset is what the settle handler compares against to tell OUR scroll's
-/// settle from the reader's, and what a later resize compares against to tell
-/// "content grew underneath us" from "the reader has moved since".
-/// See [`install_scroll_pin_listeners`].
-#[cfg(target_arch = "wasm32")]
-fn scroll_history_to_bottom(
-    pinned: &Rc<std::cell::Cell<bool>>,
-    last_top: &Rc<std::cell::Cell<i32>>,
-    behavior: web_sys::ScrollBehavior,
-) {
-    let Some(container) = chat_scroll_container() else {
-        warn!("chat-scroll-container missing; skipping scroll-to-bottom");
-        return;
-    };
-    pinned.set(true);
-    last_top.set(max_scroll_top(&container));
-    let opts = web_sys::ScrollToOptions::new();
-    opts.set_top(container.scroll_height() as f64);
-    opts.set_behavior(behavior);
-    container.scroll_to_with_scroll_to_options(&opts);
-}
-
-/// Wire up the "the reader is pinned to the newest message" flag.
-///
-/// This flag exists because the scroll-to-latest button's IntersectionObserver
-/// answers a different question: *is the end of the history on screen right
-/// now?* Gating auto-scroll on that answer is freenet/river#486 — anything that
-/// grew the gap past the observer's margin (a burst of arrivals, or merely
-/// growing the composer, which shrinks the container by more than the margin)
-/// switched auto-scroll off, and nothing turned it back on short of a manual
-/// scroll to the bottom or a room switch. The recorded failure ran 54 arrivals
-/// with the view frozen while the gap ratcheted out to roughly three screens.
-///
-/// `pinned` therefore tracks *intent*, and only a settle the reader caused can
-/// clear it. A settle WE caused must not: a smooth auto-scroll that lands short
-/// because more content arrived mid-flight would otherwise read as "the reader
-/// moved away".
-///
-/// Whose settle it is, is decided by POSITION, not by a flag. `last_top` holds
-/// the offset our last scroll asked for; a settle that lands there is ours, and
-/// a settle that lands anywhere else is the reader's. An earlier version raised
-/// a boolean instead, and it could not survive two settles being in flight at
-/// once: clearing a long draft grows the container, the browser clamps
-/// `scrollTop` down on its own, and that clamp's settle was consumed by the
-/// flag our previous scroll had raised. `last_top` then kept pointing at an
-/// offset the view had already left, `reader_moved_up_since` read that as the
-/// reader having scrolled up, and BOTH follow paths stood down — the view sat
-/// 62px short of the newest message and stayed there (observed on mobile
-/// Safari, 12s and counting). A position cannot go stale the way a flag can,
-/// because every settle rewrites it, and it needs no `wheel`/`pointerdown`
-/// listeners to guess at reader intent — which also removes the hole where
-/// Firefox dispatches no pointer event for a native scrollbar drag.
-///
-/// Returns whether the listener was installed; `false` means the container was
-/// not in the DOM yet and the caller should try again.
-#[cfg(target_arch = "wasm32")]
-#[must_use]
-fn install_scroll_pin_listeners(
-    pinned: Rc<std::cell::Cell<bool>>,
-    last_top: Rc<std::cell::Cell<i32>>,
-    window_items: Signal<usize>,
-    window_anchor: Rc<std::cell::RefCell<Option<WindowAnchor>>>,
-    window_overgrown: Rc<std::cell::Cell<bool>>,
-    window_rendered: Rc<std::cell::Cell<usize>>,
-    trim_landed: Rc<std::cell::Cell<bool>>,
-) -> bool {
-    use wasm_bindgen::prelude::*;
-
-    let Some(container) = chat_scroll_container() else {
-        return false;
-    };
-
-    // Passive throughout: none of these handlers call `preventDefault`, and the
-    // jank this replaces (#151) came from doing work on the scroll path.
-    let passive = web_sys::AddEventListenerOptions::new();
-    passive.set_passive(true);
-
-    // One DOM measurement per settle, not per scroll event.
-    let settle = {
-        let pinned = pinned.clone();
-        let last_top = last_top.clone();
-        let window_anchor = window_anchor.clone();
-        let window_overgrown = window_overgrown.clone();
-        let trim_landed = trim_landed.clone();
-        Closure::wrap(Box::new(move || {
-            let Some(container) = chat_scroll_container() else {
-                return;
-            };
-            let settled_at = container.scroll_top();
-            let ours = (settled_at - last_top.get()).abs() <= SCROLL_TOP_SLACK_PX;
-            // Where the view ended up is a fact whoever caused it, and it is
-            // what everything else compares against. Recorded before the
-            // `ours` early-out on purpose: the version that only recorded it
-            // for reader settles is what let a stale offset suppress the
-            // follow indefinitely.
-            last_top.set(settled_at);
-            let distance = container.scroll_height() as f64
-                - settled_at as f64
-                - container.client_height() as f64;
-            // A settle landing AT the bottom is the ONE moment a window trim
-            // is provably invisible: removing rows above the viewport shrinks
-            // `scrollHeight` and the browser clamps `scrollTop` down with it,
-            // so the same tail stays glued to the bottom edge
-            // (`reader_moved_up_since`'s `.min(max_scroll_top(..))` already
-            // treats that clamp as not the reader). Trimming anywhere else
-            // shifts content under the reader now that scroll anchoring is
-            // off, so growth accumulated while parked is bounded by
-            // `WINDOW_ITEMS_CEILING` instead of trimmed.
-            //
-            // Checked BEFORE the `ours` early-out, deliberately: every
-            // followed arrival's snap settles as ours, and so does the
-            // scroll-to-latest button — a touch reader who only ever returns
-            // to the bottom through the button would otherwise never trim
-            // (#505 review). Gated at SCROLL_TOP_SLACK_PX, not
-            // BOTTOM_THRESHOLD_PX: a reader parked up to 100px above the
-            // bottom still counts as pinned, and a trim from there would
-            // clamp their offset to the exact bottom — a visible yank. And
-            // skipped entirely when the trimmed tail would leave the backfill
-            // sentinel in range of the bottom viewport — trimming then
-            // re-fires the backfill and the two oscillate at render speed
-            // (#505 re-review; see `trim_would_rearm_backfill`).
-            //
-            // Deferred: this runs from a raw JS callback with no Dioxus scope,
-            // and `window_items` is a signal the render subscribes to. See
-            // .claude/rules/dioxus-signal-safety.md.
-            if distance <= SCROLL_TOP_SLACK_PX as f64
-                && window_overgrown.get()
-                && !trim_would_rearm_backfill(
-                    container.scroll_height(),
-                    container.client_height(),
-                    window_rendered.get(),
-                    INITIAL_WINDOW_ITEMS,
-                )
-            {
-                window_overgrown.set(false);
-                let window_anchor = window_anchor.clone();
-                let mut window_items = window_items;
-                // The trim removes rows ABOVE a view that is at the bottom, so
-                // the browser clamps `scrollTop` down by their height. That
-                // clamp is OURS, but `last_scroll_top` still holds the
-                // pre-trim bottom, so an arrival that grows the content back
-                // before the clamp's settle lands makes
-                // `reader_moved_up_since` read the clamp as the reader
-                // scrolling up — and the follow stands down, leaving them a
-                // row short of the newest message. Flagged here and repaired
-                // by the effect that watches `window_items`.
-                let trim_landed = trim_landed.clone();
-                crate::util::defer(move || {
-                    *window_anchor.borrow_mut() = None;
-                    // Raised in the SAME task as the write it describes, so
-                    // no other `window_items` writer can run between the two
-                    // and consume a flag meant for this trim.
-                    trim_landed.set(true);
-                    window_items.set(INITIAL_WINDOW_ITEMS);
-                });
-            }
-            if ours {
-                return;
-            }
-            pinned.set(distance <= BOTTOM_THRESHOLD_PX);
-        }) as Box<dyn FnMut()>)
-    };
-    let settle_fn: js_sys::Function = settle.as_ref().unchecked_ref::<js_sys::Function>().clone();
-    // Leaked deliberately, on the same reasoning as the IntersectionObserver
-    // below: `Conversation` mounts once for the app's lifetime (rooms are
-    // swapped by CSS, not by unmount) and `use_effect` has no cleanup hook, so
-    // there is nothing to disconnect these from.
-    settle.forget();
-
-    // `scrollend` fires once, when the position has settled. Where it is
-    // missing, a trailing debounce on `scroll` stands in; that listener still
-    // measures nothing per event, it only resets a timer.
-    let has_scrollend =
-        js_sys::Reflect::has(&container, &JsValue::from_str("onscrollend")).unwrap_or(false);
-    if has_scrollend {
-        let cb = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            let _ = settle_fn.call0(&JsValue::NULL);
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
-            "scrollend",
-            cb.as_ref().unchecked_ref(),
-            &passive,
-        );
-        cb.forget();
-    } else {
-        let pending: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
-        let cb = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            if let Some(handle) = pending.take() {
-                window.clear_timeout_with_handle(handle);
-            }
-            if let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                &settle_fn,
-                SCROLL_SETTLE_DEBOUNCE_MS,
-            ) {
-                pending.set(Some(handle));
-            }
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
-            "scroll",
-            cb.as_ref().unchecked_ref(),
-            &passive,
-        );
-        cb.forget();
-    }
-
-    true
-}
+/// The `message_groups` memo's value: the room's display items, self's member
+/// id, the member names, the impersonation checker, the deputy badges and
+/// the owner's member id. Shared, so the contended-read
+/// cache costs a pointer, not a copy of every rendered message.
+type MessageGroupsValue = Rc<(
+    Vec<DisplayItem>,
+    Option<MemberId>,
+    HashMap<MemberId, String>,
+    ImpersonationChecker,
+    HashMap<MemberId, DeputyBadge>,
+    MemberId,
+)>;
 
 /// The two affordances the no-room screen must offer in EVERY load state
 /// (freenet/river#509).
@@ -2178,7 +1197,7 @@ fn install_scroll_pin_listeners(
 ///   It matters most in the unresolved states: a node that never connects
 ///   leaves `ROOMS_LOAD_STATE` at its `Loading` default forever, because
 ///   `begin_load_attempt` — which arms the 60s backstop — runs only after a
-///   successful connect. Without the pill that user watches a spinner with
+///   successful connect. Without the pill that user watches loading dots with
 ///   nothing on screen saying the socket is down. It is also what makes the
 ///   failed state's "Check your connection and try again" actionable.
 ///
@@ -2201,98 +1220,303 @@ fn NoRoomFooter() -> Element {
     }
 }
 
+/// Classes for the header description. Collapsed is one line: `truncate`
+/// clips it horizontally and `max-h-[calc(1lh+4px)]` vertically, so a list,
+/// a heading or a hard break cannot grow the header either. The 4px lets a
+/// line made taller by inline code or an emoji (17-19px against a 16px line,
+/// measured) without reaching the clamp. A list, a list item or a hard break
+/// is taller than that, so it reaches the clamp and gets the chevron
+/// (`header_description_overflows`). A heading alone renders at the header's
+/// font size and fits. Expanded wraps and scrolls
+/// so a long description stays in the header instead of pushing the messages
+/// off the screen (freenet/river#718).
+pub(crate) fn room_description_class(expanded: bool, interactive: bool) -> &'static str {
+    match (expanded, interactive) {
+        (true, _) => {
+            "prose prose-sm dark:prose-invert max-w-none text-xs text-text-muted [&>p]:m-0 break-words cursor-pointer max-h-48 overflow-y-auto"
+        }
+        (false, true) => {
+            "prose prose-sm dark:prose-invert max-w-none text-xs text-text-muted truncate max-h-[calc(1lh+4px)] [&>*]:m-0 [&>p]:inline cursor-pointer"
+        }
+        (false, false) => {
+            "prose prose-sm dark:prose-invert max-w-none text-xs text-text-muted truncate max-h-[calc(1lh+4px)] [&>*]:m-0 [&>p]:inline"
+        }
+    }
+}
+
+/// The collapsed header line does not fit its box. Measured on the element
+/// itself: a chevron on a line that already fits only makes the header taller
+/// (freenet/river#718 review).
+fn header_description_element() -> Option<web_sys::Element> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id("room-header-description")
+}
+
+pub(crate) fn header_column_element() -> Option<web_sys::Element> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id("room-header-column")
+}
+
+/// Skip while the description is expanded: wrapping makes it fit, and storing
+/// that would hide the chevron on the way back to one line.
+fn header_description_is_expanded() -> bool {
+    header_description_element()
+        .and_then(|element| element.get_attribute("data-expanded"))
+        .is_some_and(|value| value == "true")
+}
+
+/// The description's computed `max-height` in px, `None` for `none`.
+#[cfg(target_arch = "wasm32")]
+fn description_max_height_px(element: &web_sys::Element) -> Option<f64> {
+    web_sys::window()?
+        .get_computed_style(element)
+        .ok()??
+        .get_property_value("max-height")
+        .ok()?
+        .strip_suffix("px")?
+        .parse()
+        .ok()
+}
+
+fn header_description_overflows() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Both axes, against the box the collapsed class clamps to (see
+        // `room_description_class`): a long line overflows sideways, and a
+        // list, a list item or a hard break is taller than the clamp. Downwards
+        // it counts only once the box has reached the clamp: below it, the
+        // box already holds the whole line, and the 1-3px `scrollHeight`
+        // reports past it is an inline box (inline code) hanging below the
+        // line box, not text the clamp hides. The 1px slack: a flex item at a
+        // fractional size can round a pixel apart and look truncated when it
+        // fits.
+        return header_description_element().is_some_and(|element| {
+            let sideways = element.scroll_width() > element.client_width() + 1;
+            let clamped = description_max_height_px(&element)
+                .is_some_and(|max| f64::from(element.client_height()) + 1.0 >= max);
+            sideways || clamped && element.scroll_height() > element.client_height() + 1
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+fn description_click_is_link(evt: &dioxus_core::Event<MouseData>) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return evt
+            .data()
+            .downcast::<web_sys::MouseEvent>()
+            .and_then(|mouse| mouse.target())
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|element| element.closest("a").ok().flatten())
+            .is_some();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = evt;
+        false
+    }
+}
+
+fn description_click_is_multi(evt: &dioxus_core::Event<MouseData>) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return evt
+            .data()
+            .downcast::<web_sys::MouseEvent>()
+            .is_some_and(|mouse| mouse.detail() >= 2);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = evt;
+        false
+    }
+}
+
+fn description_selection_is_collapsed() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|window| window.get_selection().ok().flatten())
+            .is_none_or(|selection| selection.is_collapsed())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
+    }
+}
+
+/// How long a mouse or pen click on the description waits before toggling,
+/// so that the first click of a double-click (which selects a word) can be
+/// cancelled by the second. 500ms is the Windows default double-click time,
+/// the longest common default. A finger toggles at once (a double tap does
+/// not select a word), and so does the chevron.
+const DESCRIPTION_DOUBLE_CLICK_WAIT_MS: u64 = 500;
+// The specs override the wait, so pin the shipped value here: anything shorter
+// than the Windows default lets a slower double-click toggle under the pointer.
+const _: () = assert!(DESCRIPTION_DOUBLE_CLICK_WAIT_MS >= 500);
+
+thread_local! {
+    /// Test-only override of [`DESCRIPTION_DOUBLE_CLICK_WAIT_MS`], set by the
+    /// `setDescriptionClickWaitMs` hook in `test_hooks.rs`, so a spec can make
+    /// the wait long enough that it cannot expire during the steps it checks.
+    static DESCRIPTION_CLICK_WAIT_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[allow(dead_code)] // Only the example-data test hooks call it.
+pub(crate) fn set_description_click_wait_ms(ms: u64) {
+    DESCRIPTION_CLICK_WAIT_OVERRIDE.with(|wait| wait.set(Some(ms)));
+}
+
+fn description_click_wait_ms() -> u64 {
+    DESCRIPTION_CLICK_WAIT_OVERRIDE
+        .with(|wait| wait.get())
+        .unwrap_or(DESCRIPTION_DOUBLE_CLICK_WAIT_MS)
+}
+
+/// Mark the description with a waiting click's state, so a test can tell
+/// "the wait has not ended" from "it ended without toggling": while a click
+/// waits, `data-click-pending` holds its number; when that click's wait ends,
+/// `data-click-outcome` is `toggled` or `cancelled`. Plain DOM attributes,
+/// not rendered state, so they cost no render. Only the example-data build the
+/// specs run sets them.
+fn mark_description_click(armed: u64, outcome: Option<&str>) {
+    if !cfg!(feature = "example-data") {
+        return;
+    }
+    let Some(element) = header_description_element() else {
+        return;
+    };
+    match outcome {
+        None => {
+            let _ = element.remove_attribute("data-click-outcome");
+            let _ = element.set_attribute("data-click-pending", &armed.to_string());
+        }
+        Some(outcome) => {
+            if element.get_attribute("data-click-pending") == Some(armed.to_string()) {
+                let _ = element.remove_attribute("data-click-pending");
+            }
+            let _ = element.set_attribute("data-click-outcome", outcome);
+        }
+    }
+}
+
+pub(crate) fn note_description_overflow(description_overflows: &mut Signal<bool>) {
+    if header_description_is_expanded() {
+        return;
+    }
+    let next = header_description_overflows();
+    let changed = description_overflows
+        .try_read()
+        .is_ok_and(|current| *current != next);
+    if changed {
+        description_overflows.set(next);
+    }
+}
+
+/// Whether the room banner's `SYNC_INFO` read is to fail this time. Never,
+/// except in the offline test build, where `test_hooks` can make one read
+/// fail as a contended `try_read` does, to check the banner recovers.
+fn banner_sync_read_fails() -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+    return crate::test_hooks::take_banner_read_failure();
+    #[cfg(not(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync")))]
+    false
+}
+
 #[component]
 pub fn Conversation() -> Element {
+    // The open room as the last render whose `ROOMS` read succeeded saw it.
+    // See `current_room_data` below.
+    let last_good_room = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(
+            None::<(ed25519_dalek::VerifyingKey, Rc<crate::room_data::RoomData>)>,
+        ))
+    });
     let current_room_data = {
         let current_room = CURRENT_ROOM.read();
         if let Some(key) = current_room.owner_key {
-            // Use try_read() to avoid panic when ROOMS is mutably borrowed.
-            // Dioxus write guard Drop notifies subscribers synchronously on Firefox,
-            // which can re-enter this component while ROOMS is still borrowed.
-            ROOMS
-                .try_read()
-                .ok()
-                .and_then(|rooms| rooms.map.get(&key).cloned())
+            // try_read() so a borrowed ROOMS can't panic the render. A
+            // contended read renders the open room as last seen, never
+            // nothing: with no rows the container collapses, `scrollTop`
+            // drops to 0, and nothing puts the reader back when the rows
+            // return. Only ever the same room's data (`last_good_for_room`).
+            match ROOMS.try_read() {
+                Ok(rooms) => {
+                    let fresh = rooms.map.get(&key).cloned().map(Rc::new);
+                    *last_good_room.borrow_mut() = fresh.clone().map(|room| (key, room));
+                    fresh
+                }
+                Err(_) => {
+                    // This render holds no `ROOMS` subscription; the nudge
+                    // renders it again (freenet/river#555).
+                    crate::util::signal_guard::anchor();
+                    crate::util::signal_guard::schedule_nudge();
+                    last_good_for_room(&last_good_room.borrow(), &key)
+                }
+            }
         } else {
             None
         }
     };
-    // Drives the scroll-to-latest button only: "is the end of the history on
-    // screen right now?". Auto-scroll is gated on `pinned_to_bottom` below,
-    // which answers the different question this one cannot (#486).
-    let mut is_at_bottom = use_signal(|| true);
+    // Render again when this room's pending sends change, not only the
+    // `PendingSends` child: an own send requests the end when its pending row
+    // is added, and this render is what takes the latest range for a reader
+    // in a held range before the scroll effect lands the request.
+    if OUTBOX.try_read().is_err() {
+        crate::util::signal_guard::anchor();
+        crate::util::signal_guard::schedule_nudge();
+    }
+    // Drives the scroll-to-latest button: "is the newest message's bottom on
+    // screen right now?".
+    let mut newest_in_view = use_signal(|| true);
     // How many trailing display items the history renders. Grows only when the
     // reader reaches the top of what is rendered — see `INITIAL_WINDOW_ITEMS`.
     let mut window_items = use_signal(|| INITIAL_WINDOW_ITEMS);
-    // The IDENTITY of the item the last render's window started at, so
-    // arrivals GROW the window instead of sliding it (#501), and so index
-    // shifts from at-cap message pruning cannot move the head in content
-    // space (#505 review, blocker 1) — see `WindowAnchor`. Inter-render
-    // memory written back during render; nothing renders FROM it, so there is
-    // no subscriber to notify.
-    let window_anchor = use_hook(|| Rc::new(std::cell::RefCell::new(None::<WindowAnchor>)));
-    // How many display items the last render actually put on screen. The
-    // backfill growth step reads this instead of the requested size: after
-    // arrivals grow an anchored window, growing from the stale requested size
-    // can reveal zero new rows and dead-end paging (#505 review, blocker 2).
-    let window_rendered = use_hook(|| Rc::new(std::cell::Cell::new(0usize)));
-    // Whether the rendered window currently holds more than a fresh room-open
-    // would render — i.e. whether the bottom-settle trim in
-    // `install_scroll_pin_listeners` has anything to do. Maintained by render,
-    // read from the raw settle callback (which cannot touch signals).
-    let window_overgrown = use_hook(|| Rc::new(std::cell::Cell::new(false)));
-    // Set when the settle handler schedules a trim, cleared once the view has
-    // been re-anchored to the bottom afterwards. See the trim site in
-    // `install_scroll_pin_listeners` for why the re-anchor is required.
-    let trim_landed = use_hook(|| Rc::new(std::cell::Cell::new(false)));
-    // A pending "keep the parked reader's view still" adjustment: when a
-    // render swaps the window head for a LATER item (the head was pruned out
-    // from under the anchor, or a ceiling trim dropped it), the rows above
-    // the viewport shrink, and with scroll anchoring disabled nothing
-    // compensates. The render captures a surviving row's pre-patch
-    // `offsetTop` here (see `select_reposition_probe`); the `head_reposition`
-    // effect below re-measures it after the patch and shifts `scrollTop` by
-    // the difference. `(key, pre_patch_offset_top)`.
-    // `(probe key, its pre-patch offsetTop, the container's pre-patch
-    // scrollTop)`. The scroll offset is captured too because the browser
-    // clamps `scrollTop` down on its own when a patch shortens the content,
-    // and it does so BEFORE the effect runs: computing the target from the
-    // post-clamp offset would apply the shift on top of the clamp and
-    // over-shift the reader (#505 delta review). This is a TRADE, not a
-    // strict improvement — a live read is immune to the reader scrolling
-    // between render and effect, a captured one is immune to the browser's
-    // clamp. The clamp is the far more frequent hazard here (every
-    // head-removing patch that shortens the content), and `BackfillAnchor`
-    // already captures its offset even earlier for the same reason.
-    let reposition_pending =
-        use_hook(|| Rc::new(std::cell::RefCell::new(None::<(String, i32, i32)>)));
-    // The backfill sentinel's capture, consumed by the restore effect. See
-    // `BackfillAnchor`. Not `cfg`-gated — the sentinel's handler is compiled
-    // on every target, only the DOM reads inside it are wasm-only.
-    let backfill_anchor = use_hook(|| Rc::new(std::cell::RefCell::new(None::<BackfillAnchor>)));
+    // See `ReaderPosition`.
+    let reader_position = use_hook(|| Rc::new(ReaderPosition::default()));
+    // After a member-panel toggle has rendered, the column has its new
+    // width: put a parked reader back on their row (`after_panel_render`).
+    {
+        let reader_position = reader_position.clone();
+        use_effect(move || {
+            // A fallible read with a dependency the nudge can wake, so a
+            // contended read cannot leave the effect unsubscribed
+            // (dioxus-signal-safety.md, #555).
+            crate::util::signal_guard::anchor();
+            if MEMBERS_PANEL_OPEN.try_read().is_err() {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+            reader_position.after_panel_render();
+        });
+    }
     // Whether the opening snap for the CURRENT room has landed. The backfill
     // sentinel only mounts once this is true: a freshly-opened >window room
     // renders at `scrollTop = 0` for a beat before the snap runs, and a
     // sentinel mounted during that beat is intersecting, fires, and cascades
-    // the backfill until the whole room is rendered (#501 H2). A signal, not a
-    // `Cell`, because the sentinel's `if` in rsx renders from it.
+    // the backfill until the whole room is rendered (#501). A signal, not a
+    // `Cell`, because the sentinel's `if` in rsx renders from it. Set by
+    // `complete_scroll_request`.
     let mut opening_snap_done = use_signal(|| false);
-    // Set by the room-change effect and the send path to force the next scroll
-    // regardless of the pin (#402), so a room switch or your own outgoing
-    // message always lands at the newest message. A plain `Cell`, not a
-    // signal, so reading it does not subscribe. Declared here (not next to the
-    // scroll effect that consumes it) because the backfill-restore effect
-    // below also has to stand down while a forced snap is in flight.
-    let force_scroll = use_hook(|| Rc::new(std::cell::Cell::new(false)));
 
     // Reset the windowing Cells the moment THIS render is for a different
     // room — not only in the effect below, which runs AFTER the first render
     // of the new room has already resolved against the OLD room's anchor and
     // requested size (cloning and patching up to a fully-backfilled room's
-    // depth for one wasted frame; #505 review). Cells are safe to write
+    // depth for one wasted frame; #505). Cells are safe to write
     // during render; the signals (`window_items`, `opening_snap_done`) still
     // reset in the effect, so this render substitutes `INITIAL_WINDOW_ITEMS`
     // below and keeps the sentinel unmounted until they catch up.
+    // The reaction picker's target and the open reactor list, shared by
+    // every message group without being read by them (`reaction_picker.rs`).
+    let reaction_surfaces = reaction_picker::use_reaction_surfaces();
     let room_changed_this_render = {
         // `Option<Option<..>>` so the very first render (no room recorded yet)
         // also counts as a change and starts from a clean window.
@@ -2305,42 +1529,46 @@ pub fn Conversation() -> Element {
         let changed = prev_render_room.get() != Some(room);
         if changed {
             prev_render_room.set(Some(room));
-            *window_anchor.borrow_mut() = None;
-            window_rendered.set(0);
-            window_overgrown.set(false);
-            trim_landed.set(false);
-            *reposition_pending.borrow_mut() = None;
-            // A capture from the OLD room's geometry must not restore into
-            // the new room (#505 re-review).
-            *backfill_anchor.borrow_mut() = None;
+            *reader_position.window_anchor.borrow_mut() = None;
+            *reader_position.window_tail.borrow_mut() = None;
+            // Never restore the old room's position. `hidden` stays so the
+            // reveal still opens the new room.
+            *reader_position.anchor.borrow_mut() = None;
+            reader_position.has_newer.set(false);
+            // The new room opens at its newest message; this also cancels a
+            // request made in the old room, and drops the captures taken from
+            // the OLD room's geometry, which must not restore into the new
+            // room (#505).
+            reader_position.request_end(room);
+            reader_position.extend_newer.set(false);
+            reader_position
+                .room_epoch
+                .set(reader_position.room_epoch.get().wrapping_add(1));
+            // A picker opened in the old room is for nothing here: a pick
+            // queued in it now does nothing, and it closes.
+            reaction_picker::note_room_shown(room);
+            crate::util::defer(move || reaction_surfaces.close_if_stale());
+            // The old room's hold and range end with it.
+            reader_position.forget_range();
+            reader_position.window_rendered.set(0);
+            reader_position.window_overgrown.set(false);
+        } else if reader_position
+            .request
+            .get()
+            .is_some_and(|request| request.room != room)
+        {
+            // Made for a room this history no longer shows.
+            reader_position.request.set(None);
         }
         changed
     };
-
-    // "The reader wants to stay with the newest message." Plain `Cell`s, not
-    // signals: they are written from raw JS event callbacks that run with no
-    // Dioxus scope on the stack, and nothing renders from them, so there is no
-    // subscriber to notify and no reason to risk the Firefox-mobile panic that
-    // forced the IntersectionObserver's write through `defer` (#402).
-    let pinned_to_bottom = use_hook(|| Rc::new(std::cell::Cell::new(true)));
-    // Where the scroll position was last accounted for: our own scrolls write
-    // the offset they asked for, and every settle overwrites it with where the
-    // view actually came to rest. Two readers depend on it — the settle handler
-    // uses it to tell our own scroll's settle from the reader's, and the
-    // ResizeObserver uses it to tell "content grew underneath us" from "the
-    // reader has moved since", which `pinned_to_bottom` alone cannot answer
-    // until the settle lands. Only the browser has scroll positions, hence the
-    // gate. See `install_scroll_pin_listeners`.
-    #[cfg(target_arch = "wasm32")]
-    let last_scroll_top = use_hook(|| Rc::new(std::cell::Cell::new(0i32)));
 
     // Re-window when the reader opens a DIFFERENT room. The window means "how
     // far back have I looked in THIS room", so carrying it across rooms would
     // render a freshly-opened room to the depth of the last one.
     //
-    // Guarded on an ACTUAL key change for the same reason the force-scroll
-    // effect below is: Dioxus re-runs the effect on any write to
-    // `CURRENT_ROOM`, and re-selecting the already-open room in the sidebar
+    // Guarded on an ACTUAL key change: Dioxus re-runs the effect on any write
+    // to `CURRENT_ROOM`, and re-selecting the already-open room in the sidebar
     // rewrites it with the same key. Without the guard, that would collapse a
     // window the reader had scrolled back through — dropping them to the newest
     // 60 items mid-read.
@@ -2355,135 +1583,15 @@ pub fn Conversation() -> Element {
             if prev_windowed_room.get() != room {
                 prev_windowed_room.set(room);
                 window_items.set(INITIAL_WINDOW_ITEMS);
-                // Re-gate the backfill sentinel until the new room's opening
-                // snap has landed (#501 H2).
+                // Re-gate the backfill sentinel; see `opening_snap_done`.
                 opening_snap_done.set(false);
+                // Hide the scroll-to-latest button until the observer reports
+                // on the new room.
+                newest_in_view.set(true);
             }
         });
     }
 
-    // Re-anchor to the bottom after a TRIM. The trim only ever runs from a
-    // settle that landed at the bottom, so "at the bottom" is where the view
-    // belongs afterwards — but the rows it removes are ABOVE the viewport, so
-    // the browser clamps `scrollTop` down by their height while
-    // `last_scroll_top` still holds the pre-trim bottom. Left alone, that gap
-    // reads as the reader having scrolled up (`reader_moved_up_since`), and
-    // an arrival landing before the clamp's settle is NOT followed — the
-    // reader sits a row short of the newest message, and a taller row would
-    // push them past `BOTTOM_THRESHOLD_PX` and clear the pin for good.
-    // Routing through `scroll_history_to_bottom` fixes both halves: it puts
-    // the view on the bottom and records that offset as ours.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let trim_landed = trim_landed.clone();
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        let last_scroll_top = last_scroll_top.clone();
-        use_effect(move || {
-            // Subscribe, so this runs after the render the trim caused.
-            let _ = window_items();
-            if !trim_landed.get() {
-                return;
-            }
-            trim_landed.set(false);
-            let Some(container) = chat_scroll_container() else {
-                return;
-            };
-            // The trim fired from a settle AT the bottom, but this effect runs
-            // a task later — long enough on a mid-range phone for the reader
-            // to have started swiping up. Re-anchoring then yanks them back,
-            // re-arms the pin, and records their position as ours, so their
-            // own `scrollend` is discarded and nothing self-corrects inside
-            // the gesture. Both halves are needed and neither subsumes the
-            // other: the pin catches a reader whose settle beat this effect,
-            // the distance catches one still inside the pre-settle window.
-            // Same shape as the arrival snap's gate.
-            if !pinned_to_bottom.get()
-                || (max_scroll_top(&container) - container.scroll_top()) as f64
-                    > BOTTOM_THRESHOLD_PX
-            {
-                return;
-            }
-            scroll_history_to_bottom(
-                &pinned_to_bottom,
-                &last_scroll_top,
-                web_sys::ScrollBehavior::Instant,
-            );
-        });
-    }
-
-    // Put the view back where the reader was after a backfill. The revealed
-    // items land ABOVE the current offset, so without this the history jumps by
-    // their full height. Restoring the offset is also what stops the backfill
-    // cascading: the sentinel ends up above the viewport again, so it stops
-    // intersecting until the reader scrolls back up to it.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let backfill_anchor = backfill_anchor.clone();
-        let last_scroll_top = last_scroll_top.clone();
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        let force_scroll = force_scroll.clone();
-        use_effect(move || {
-            // Subscribe, so this runs after the render that added the items.
-            let _ = window_items();
-            let Some(anchor) = backfill_anchor.borrow_mut().take() else {
-                return;
-            };
-            // The restore serves a reader who is up in the history holding
-            // their place. It must never fight the bottom pin or a forced
-            // snap (#501 H3): unconditionally it could park the view at
-            // the anchor over a concurrent arrival — and because it writes
-            // `last_scroll_top`, the settle would read as OURS and the pin
-            // would quietly survive pointing somewhere the reader never
-            // asked to be. The pin alone is not enough, though: a continuous
-            // fling from the bottom into the sentinel band produces no settle
-            // mid-gesture, so `pinned_to_bottom` can still read a stale true —
-            // a reader AT the sentinel has definitionally moved up, which is
-            // exactly what `reader_moved_up_since` detects (#505 review).
-            if (pinned_to_bottom.get() && !reader_moved_up_since(&last_scroll_top))
-                || force_scroll.get()
-            {
-                return;
-            }
-            let Some(container) = chat_scroll_container() else {
-                return;
-            };
-            // Synchronous, not deferred: Dioxus has already patched the DOM
-            // when effects run, and reading layout here forces the reflow the
-            // restore needs. A macrotask hop let the browser paint one frame
-            // of the prepended rows at the wrong offset before the
-            // reposition landed — a flicker native scroll anchoring used to
-            // mask (#505 review).
-            //
-            // MEASURED, not height-delta'd: the probed head row's `offsetTop`
-            // shift is exactly the height prepended ABOVE the viewport. The
-            // raw `scrollHeight` delta also counts an arrival batched into
-            // the same patch BELOW the viewport, and over-shifts the reader
-            // by its height (#505 re-review). The delta method survives only
-            // as the fallback for a probe row pruned in the same patch.
-            let shift = match history_row_offset_top(&anchor.probe_key) {
-                Some(post_top) => post_top - anchor.probe_top,
-                None => container.scroll_height() - anchor.scroll_height,
-            };
-            if shift > 0 {
-                let target = anchor.scroll_top + shift;
-                // Move the reference BY THE SHIFT, for the same reason the
-                // head reposition below does: `last_scroll_top` is what
-                // `reader_moved_up_since` measures against, and writing the
-                // reader's new absolute offset into it erases the fact that
-                // they are up in the history whenever their `scrollend` has
-                // not landed yet — after which the stale-true pin lets both
-                // follow paths drag them to the bottom (#505 delta review).
-                // Relative keeps the gap, and keeps this settle readable as
-                // the reader's so the pin resolves honestly.
-                last_scroll_top.set(last_scroll_top.get() + shift);
-                container.set_scroll_top(target);
-            }
-        });
-    }
-    // Which message's touch action menu (kebab) is open, by message ID string.
-    // Owned by Conversation (not per message group) so only ONE menu is open at
-    // a time across the whole history — opening one closes any other (#402).
-    let open_action_menu: Signal<Option<String>> = use_signal(|| None);
     let mut replying_to: Signal<Option<ReplyContext>> = use_signal(|| None);
 
     // State for delete confirmation modal
@@ -2505,20 +1613,43 @@ pub fn Conversation() -> Element {
                     return "No Room Selected".to_string();
                 };
                 if let Some(room_data) = rooms.map.get(&key) {
-                    let sealed_name = &room_data
-                        .room_state
-                        .configuration
-                        .configuration
-                        .display
-                        .name;
-                    return match unseal_bytes_with_secrets(sealed_name, &room_data.secrets) {
-                        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-                        Err(_) => sealed_name.to_string_lossy(),
-                    };
+                    return room_data.display_name();
                 }
             }
             "No Room Selected".to_string()
         }
+    });
+
+    // The current room's own messages that are in the room but have not been
+    // sent: a sync pass held them because the room is not subscribed yet. They
+    // are marked on the message itself until the change goes out.
+    let held_marks = use_memo(move || {
+        // freenet/river#555: anchor before the fallible reads.
+        crate::util::signal_guard::anchor();
+        let none = Rc::new(HeldMarks::default());
+        let Some(key) = CURRENT_ROOM.read().owner_key else {
+            return none;
+        };
+        let Ok(sync_info) = SYNC_INFO.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return none;
+        };
+        // Nothing held (the usual case): do not read, or subscribe to, ROOMS.
+        if !sync_info.has_held_update(&key) {
+            return none;
+        }
+        let Ok(rooms) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return none;
+        };
+        let Some(room_data) = rooms.map.get(&key) else {
+            return none;
+        };
+        let Some(author) = room_data.self_member_id() else {
+            return none;
+        };
+        let (ids, not_sent) = sync_info.held_messages(&key, &room_data.room_state, author);
+        Rc::new(HeldMarks { ids, not_sent })
     });
 
     // Unread activity waiting behind the mobile rooms panel: rooms OTHER
@@ -2530,20 +1661,16 @@ pub fn Conversation() -> Element {
     let panel_unread = use_memo(count_unread_behind_rooms_panel);
 
     // The current room's notification mode, for the header bell icon + tooltip.
-    // Absent entry means the default (`All`).
+    // Absent entry means the default (`MentionsAndReplies`).
     let current_notification_mode = use_memo(move || {
         // freenet/river#555: anchor before the fallible ROOMS read.
         crate::util::signal_guard::anchor();
         let current_room = CURRENT_ROOM.read();
         let Some(key) = current_room.owner_key else {
-            return NotificationMode::All;
+            return NotificationMode::default();
         };
         match ROOMS.try_read() {
-            Ok(rooms) => rooms
-                .notification_modes
-                .get(&key)
-                .copied()
-                .unwrap_or_default(),
+            Ok(rooms) => rooms.notification_mode(&key),
             Err(_) => {
                 crate::util::signal_guard::schedule_nudge();
                 NotificationMode::default()
@@ -2570,23 +1697,144 @@ pub fn Conversation() -> Element {
                         .display
                         .description
                         .as_ref()?;
-                    let text = match unseal_bytes_with_secrets(sealed_desc, &room_data.secrets) {
-                        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-                        Err(_) => sealed_desc.to_string_lossy(),
-                    };
+                    let text = unseal_text_or_placeholder(sealed_desc, &room_data.secrets);
                     if text.is_empty() {
                         return None;
                     }
-                    return Some(markdown_to_html(&text, running_behind_freenet_gateway()));
+                    return Some(description_to_html(&text, running_behind_freenet_gateway()));
                 }
             }
             None
         }
     });
 
+    // Which room's header description is expanded. Compared to the open room
+    // in render, and cleared there when the open room changes, so coming back
+    // to a room shows its description collapsed again (freenet/river#718).
+    let mut expanded_description_room = use_signal(|| None::<ed25519_dalek::VerifyingKey>);
+    // True when the collapsed line does not fit. Stays true while expanded so
+    // the chevron does not vanish on the way back to one line.
+    let description_overflows = use_signal(|| false);
+    // Bumped by every click on the description, every toggle (chevron, text,
+    // or a waiting click landing) and every room change. A waiting mouse
+    // click toggles only if nothing bumped it meanwhile, so neither a
+    // double-click, nor a chevron press, nor a room switch (even A to B and
+    // back to A) is followed by a stale toggle.
+    let description_toggle_gen = use_hook(|| Rc::new(std::cell::Cell::new(0u64)));
+    let description_seen_room =
+        use_hook(|| Rc::new(std::cell::Cell::new(None::<ed25519_dalek::VerifyingKey>)));
+    let description_pressed_with: PressRecord = use_hook(|| Rc::new(std::cell::RefCell::new(None)));
+    {
+        let mut description_overflows = description_overflows;
+        use_effect(move || {
+            crate::util::signal_guard::anchor();
+            let Ok(_html) = current_room_description_html.try_read() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            // Read so a collapse remeasures. Do not return early when some
+            // OTHER room is the expanded one: that left the flag stuck and
+            // the next room showed a chevron on a line that already fit.
+            let Ok(_expanded_room) = expanded_description_room.try_read() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            crate::util::defer(move || note_description_overflow(&mut description_overflows));
+        });
+    }
+    // Width changes (rotation, a narrow window, the mobile panel coming back)
+    // do not change the description text, so nothing above re-runs. Watch the
+    // header column, not the description: the description's own width
+    // depends on whether the chevron is showing.
+    #[cfg(target_arch = "wasm32")]
+    {
+        type DescriptionWatch = (
+            web_sys::Element,
+            web_sys::ResizeObserver,
+            wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array)>,
+        );
+        let description_overflows = description_overflows;
+        let watch = use_hook(|| Rc::new(std::cell::RefCell::new(None::<DescriptionWatch>)));
+        {
+            // The observer and its callback are owned here, not leaked, so a
+            // header node change replaces them and an unmount releases them.
+            let watch = watch.clone();
+            use_drop(move || {
+                if let Some((_, observer, _)) = watch.borrow_mut().take() {
+                    observer.disconnect();
+                }
+            });
+        }
+        use_effect(move || {
+            use wasm_bindgen::prelude::*;
+
+            crate::util::signal_guard::anchor();
+            let Ok(_html) = current_room_description_html.try_read() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            let Ok(_room) = CURRENT_ROOM.try_read() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            let Some(column) = header_column_element() else {
+                return;
+            };
+            let same = watch
+                .borrow()
+                .as_ref()
+                .is_some_and(|(attached, _, _)| attached == &column);
+            if same {
+                return;
+            }
+            if let Some((_, observer, _)) = watch.borrow_mut().take() {
+                observer.disconnect();
+            }
+            let mut description_overflows = description_overflows;
+            let cb = Closure::wrap(Box::new(move |_: js_sys::Array| {
+                crate::util::defer(move || note_description_overflow(&mut description_overflows));
+            }) as Box<dyn FnMut(js_sys::Array)>);
+            if let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
+                observer.observe(&column);
+                *watch.borrow_mut() = Some((column, observer, cb));
+            }
+        });
+    }
+
+    // Collapse the description when the open room changes. Deferred because
+    // this is render; checked again when it runs so a quick switch back does
+    // not clear the wrong room.
+    if let Ok(open_room) = CURRENT_ROOM.try_read().map(|room| room.owner_key) {
+        if description_seen_room.replace(open_room) != open_room {
+            description_toggle_gen.set(description_toggle_gen.get().wrapping_add(1));
+        }
+        let stale = expanded_description_room
+            .try_read()
+            .is_ok_and(|expanded| expanded.is_some() && *expanded != open_room);
+        if stale {
+            crate::util::defer(move || {
+                let expanded = *expanded_description_room.peek();
+                if expanded.is_some() && expanded != CURRENT_ROOM.peek().owner_key {
+                    expanded_description_room.set(None);
+                }
+            });
+        }
+    }
+
     // Memoize expensive message grouping (decryption + markdown parsing)
     // This prevents re-computing on every render/keystroke
-    // Returns (groups, self_member_id, member_names) so we can highlight user's reactions and show names in tooltips
+    // Returns a `MessageGroupsValue` (groups, self_member_id, member_names,
+    // impersonation checker, deputy badges, owner id) so we can highlight the
+    // user's reactions and show names, warnings and badges by the reactors.
+    //
+    // `last_good_groups` is the memo's last value and the room it was computed
+    // for. A contended pass returns it rather than `None`, which would empty
+    // the history, for the reason `current_room_data` above keeps the room.
+    let last_good_groups = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(
+            None::<(ed25519_dalek::VerifyingKey, Option<MessageGroupsValue>)>,
+        ))
+    });
     let message_groups = use_memo(move || {
         // Anchor FIRST: a contended `ROOMS.try_read()` below registers no
         // subscription (dioxus-signals `signal.rs:409` returns before
@@ -2597,511 +1845,240 @@ pub fn Conversation() -> Element {
         // reloaded -- while rendering "No messages yet. Start the conversation!"
         // into a room full of history. freenet/river#555.
         crate::util::signal_guard::anchor();
-        let current_room = CURRENT_ROOM.read();
-        if let Some(key) = current_room.owner_key {
-            let Ok(rooms) = ROOMS.try_read() else {
-                crate::util::signal_guard::schedule_nudge();
-                return None;
-            };
-            if let Some(room_data) = rooms.map.get(&key) {
-                let room_state = &room_data.room_state;
-                // Check if there are any displayable messages
-                if room_state
-                    .recent_messages
-                    .display_messages()
-                    .next()
-                    .is_some()
-                {
-                    // Only the PUBLIC half is needed here, and only for
-                    // cosmetics: own-reaction highlighting, `is_self` grouping,
-                    // deputy badges. `None` (no locally-known identity) is
-                    // carried through rather than returned: bailing here would
-                    // render "No messages yet. Start the conversation!" over a
-                    // room full of history, which is the exact wrong-render
-                    // freenet/river#555 was about. Nothing is mis-attributed —
-                    // an unknown identity matches no member.
-                    let self_member_id: Option<MemberId> = room_data.self_member_id();
-                    // Build member name lookup (reaction tooltips, @mention chips).
-                    let member_names: HashMap<MemberId, String> = room_state
-                        .member_info
-                        .member_info
-                        .iter()
-                        .map(|ami| {
-                            (
-                                ami.member_info.member_id,
-                                display_nickname(
-                                    &ami.member_info.preferred_nickname,
-                                    &room_data.secrets,
-                                ),
-                            )
-                        })
-                        .collect();
-                    // Which authors show a 🛡 shield in this viewer's view.
-                    // Computed once here, not per message: the maps behind it
-                    // are O(members) to build.
-                    // The badge map is VIEWER-relative (which deputies could
-                    // ban *you*), so with no identity there is no viewer to be
-                    // relative to and the shields degrade to "no badge" — an
-                    // empty map, exactly what a room with no deputies produces.
-                    // The helper keeps its `MemberId` parameter: it has ~30
-                    // call sites, and a fabricated viewer id here would be
-                    // worse than none.
-                    let deputy_badges = match self_member_id {
-                        Some(self_member_id) => deputy_badges_for_viewer(
-                            &room_state.members,
-                            &room_state.member_info,
-                            &room_data.secrets,
-                            MemberId::from(&key),
-                            self_member_id,
-                        ),
-                        None => HashMap::new(),
-                    };
-                    // The ⚠ impersonation checker, from the SAME badge map, so
-                    // "who is a deputy" has one answer across the conversation
-                    // and the member list. Built once here, like the badges.
-                    let impersonation = impersonation_checker_for_viewer(
+        let key = CURRENT_ROOM.read().owner_key?;
+        let Ok(rooms) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            // This room's groups as last computed: another room's never.
+            return last_good_for_room(&last_good_groups.borrow(), &key).flatten();
+        };
+        let groups = rooms.map.get(&key).and_then(|room_data| {
+            let room_state = &room_data.room_state;
+            // Check if there are any displayable messages
+            if room_state
+                .recent_messages
+                .display_messages()
+                .next()
+                .is_some()
+            {
+                // Only the PUBLIC half is needed here, and only for
+                // cosmetics: own-reaction highlighting, `is_self` grouping,
+                // deputy badges. `None` (no locally-known identity) is
+                // carried through rather than returned: bailing here would
+                // render "No messages yet. Start the conversation!" over a
+                // room full of history, which is the exact wrong-render
+                // freenet/river#555 was about. Nothing is mis-attributed —
+                // an unknown identity matches no member.
+                let self_member_id: Option<MemberId> = room_data.self_member_id();
+                // Build member name lookup (reaction tooltips, @mention chips).
+                let member_names: HashMap<MemberId, String> = present_member_infos(room_state)
+                    .into_iter()
+                    .map(|ami| {
+                        (
+                            ami.member_info.member_id,
+                            display_nickname(
+                                &ami.member_info.preferred_nickname,
+                                &room_data.secrets,
+                            ),
+                        )
+                    })
+                    .collect();
+                // Which authors show a 🛡 shield in this viewer's view.
+                // Computed once here, not per message: the maps behind it
+                // are O(members) to build.
+                // The badge map is VIEWER-relative (which deputies could
+                // ban *you*), so with no identity there is no viewer to be
+                // relative to and the shields degrade to "no badge" — an
+                // empty map, exactly what a room with no deputies produces.
+                // The helper keeps its `MemberId` parameter: it has ~30
+                // call sites, and a fabricated viewer id here would be
+                // worse than none.
+                let owner_id = MemberId::from(&key);
+                let deputy_badges = match self_member_id {
+                    Some(self_member_id) => deputy_badges_for_viewer(
+                        &room_state.members,
                         &room_state.member_info,
                         &room_data.secrets,
-                        MemberId::from(&key),
-                        &deputy_badges,
-                    );
-                    // Borrowed once per pass, not once per message. The old
-                    // per-message `get_delay_secs` read the same global from
-                    // inside the loop, so for any room with messages this is
-                    // the same subscription taken once instead of N times. (A
-                    // room with no displayable messages never reached that read
-                    // and so did not subscribe; now it does. Harmless, and
-                    // noted so the claim is not overstated.)
-                    let receive_times = crate::components::app::receive_times::RECEIVE_TIMES.read();
-                    let groups = group_messages(
-                        &room_state.recent_messages,
-                        &room_state.member_info,
+                        owner_id,
                         self_member_id,
-                        &room_data.secrets,
-                        &member_names,
-                        &deputy_badges,
-                        &impersonation,
-                        MemberId::from(&key),
-                        MessageClock {
-                            receive_times: &receive_times,
-                            // One "now" for the whole pass. Only reached by
-                            // messages with no recorded arrival time.
-                            fallback_now: Utc::now(),
-                        },
-                    );
-                    return Some((groups, self_member_id, member_names));
+                    ),
+                    None => HashMap::new(),
+                };
+                // The ⚠ impersonation checker, from the SAME badge map, so
+                // "who is a deputy" has one answer across the conversation
+                // and the member list. Built once here, like the badges.
+                let impersonation = impersonation_checker_for_viewer(
+                    &room_state.member_info,
+                    &room_data.secrets,
+                    owner_id,
+                    &deputy_badges,
+                );
+                // Borrowed once per pass, not once per message. The old
+                // per-message `get_delay_secs` read the same global from
+                // inside the loop, so for any room with messages this is
+                // the same subscription taken once instead of N times. (A
+                // room with no displayable messages never reached that read
+                // and so did not subscribe; now it does. Harmless, and
+                // noted so the claim is not overstated.)
+                let receive_times = crate::components::app::receive_times::RECEIVE_TIMES.read();
+                let mut groups = group_messages(
+                    &room_state.recent_messages,
+                    &room_state.member_info,
+                    self_member_id,
+                    &room_data.secrets,
+                    &member_names,
+                    &deputy_badges,
+                    &impersonation,
+                    owner_id,
+                    MessageClock {
+                        receive_times: &receive_times,
+                        // One "now" for the whole pass. Only reached by
+                        // messages with no recorded arrival time.
+                        fallback_now: Utc::now(),
+                    },
+                );
+                // Who is a newcomer, for every reader (the "new" badge).
+                let newcomer_ids: std::collections::HashSet<MemberId> =
+                    newcomer_ban::newcomers_of(room_state, &key)
+                        .into_iter()
+                        .map(|n| n.id)
+                        .collect();
+                if !newcomer_ids.is_empty() {
+                    for item in groups.iter_mut() {
+                        if let DisplayItem::Messages(group) = item {
+                            group.is_newcomer = newcomer_ids.contains(&group.author_id);
+                        }
+                    }
                 }
+                // Which authors the reader may ban as newcomers. One context
+                // per pass; a reader who may not ban builds nothing per group.
+                if let Some(ctx) = newcomer_ban::ban_context_for(room_data, &key) {
+                    for item in groups.iter_mut() {
+                        if let DisplayItem::Messages(group) = item {
+                            group.can_ban_newcomer = ctx.can_ban(group.author_id);
+                        }
+                    }
+                }
+                // The user's own edits, deletes and reactions still being
+                // signed show at once (`pending_effects.rs`). A contended
+                // read shows the committed state for this pass and nudges.
+                match OUTBOX.try_read() {
+                    Ok(outbox) => {
+                        if let (Some(self_id), Some(self_vk)) =
+                            (self_member_id, room_data.self_verifying_key())
+                        {
+                            let effects = outbox.pending_effects(&key, &self_vk);
+                            apply_pending_effects(&mut groups, &effects, self_id, &member_names);
+                        }
+                    }
+                    Err(_) => crate::util::signal_guard::schedule_nudge(),
+                }
+                return Some(Rc::new((
+                    groups,
+                    self_member_id,
+                    member_names,
+                    impersonation,
+                    deputy_badges,
+                    owner_id,
+                )));
             }
-        }
-        None
+            None
+        });
+        *last_good_groups.borrow_mut() = Some((key, groups.clone()));
+        groups
     });
 
-    // Use IntersectionObserver to track whether the user is near the bottom of the
-    // chat scroll container.  This replaces the old `onscroll` handler that performed
-    // DOM queries (scrollTop / clientHeight / scrollHeight) on every scroll event,
-    // causing visible scroll-bar jank on mobile (issue #151).
-    //
-    // A 1px invisible sentinel div sits at the bottom of the scroll content.
-    // A rootMargin of "0px 0px 100px 0px" expands the detection zone 100px above
-    // the sentinel, so the user is considered "at the bottom" when within 100px of
-    // the end.  The observer fires only on intersection changes, so there is zero
-    // work during normal scrolling.
+    // The Latest observer on `bottom-sentinel` (`observe_newest`).
+    #[cfg(target_arch = "wasm32")]
+    let observer_reader = reader_position.clone();
     #[cfg(target_arch = "wasm32")]
     use_effect(move || {
-        use wasm_bindgen::prelude::*;
-
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let Some(document) = window.document() else {
-            return;
-        };
-        let Some(sentinel) = document.get_element_by_id("bottom-sentinel") else {
-            return;
-        };
-        let Some(root) = document.get_element_by_id("chat-scroll-container") else {
-            return;
-        };
-
-        let cb = Closure::wrap(Box::new(move |entries: js_sys::Array| {
-            if let Some(entry) = entries
-                .get(0)
-                .dyn_ref::<web_sys::IntersectionObserverEntry>()
-            {
-                // Defer the signal write: this raw JS callback runs with no
-                // Dioxus runtime/scope on the stack, and `is_at_bottom` is now
-                // subscribed in render (the scroll-to-latest button), so a
-                // direct `.set()` would fire a subscriber notification from an
-                // empty scope and panic on Firefox mobile. See
-                // .claude/rules/dioxus-signal-safety.md. (#402)
-                let intersecting = entry.is_intersecting();
-                crate::util::defer(move || is_at_bottom.set(intersecting));
+        let reader_position = observer_reader.clone();
+        let observer = observe_newest(&ROOM_HISTORY, newest_in_view, move |intersecting| {
+            // The reader scrolled to the newest message, or it came back
+            // into view: the read rule may mark it.
+            if intersecting {
+                note_newest_seen(&reader_position);
             }
-        }) as Box<dyn FnMut(js_sys::Array)>);
-
-        let options = web_sys::IntersectionObserverInit::new();
-        options.set_root(Some(&root));
-        // Expand the detection zone below the viewport edge so the user counts
-        // as "at bottom" when within `BOTTOM_THRESHOLD_PX` of the sentinel.
-        // Built from the constant rather than written out, so the button and
-        // the pin cannot drift apart: the doc on `BOTTOM_THRESHOLD_PX` claims
-        // they agree, and this is what makes that true.
-        options.set_root_margin(&format!("0px 0px {BOTTOM_THRESHOLD_PX}px 0px"));
-        options.set_threshold(&JsValue::from_f64(0.0));
-
-        if let Ok(observer) =
-            web_sys::IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &options)
-        {
-            observer.observe(&sentinel);
-            // Leak the closure so it lives as long as the observer.  The Conversation
-            // component is mounted once and never unmounted (hidden/shown via CSS),
-            // so this leak is bounded.  Dioxus use_effect has no cleanup return, so
-            // explicit disconnect is not possible here.
-            cb.forget();
-        }
+        });
+        // Leaked, so it never disconnects: the Conversation component is
+        // mounted once and never unmounted (hidden/shown via CSS), so this
+        // leak is bounded, and `use_effect` has no cleanup hook.
+        std::mem::forget(observer);
     });
 
-    // The pin that actually gates auto-scroll. Installed once, in its own
-    // effect, because the listeners must outlive every re-render of the
-    // history. Reading `message_groups` only makes the effect re-runnable, so
-    // a first attempt that found no container yet (nothing rendered) gets
-    // another chance; `installed` is set only on success, so a successful
-    // install is never repeated.
+    // The settle listener and the resize observer. Installed once each, in
+    // one effect, because they must outlive every re-render of the history.
+    // Reading `message_groups` only makes the effect re-runnable, so an
+    // attempt that found no container yet (nothing rendered) gets another
+    // chance; each flag is set only on success.
     #[cfg(target_arch = "wasm32")]
     {
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        let last_scroll_top = last_scroll_top.clone();
-        let window_anchor = window_anchor.clone();
-        let window_overgrown = window_overgrown.clone();
-        let window_rendered = window_rendered.clone();
-        let trim_landed = trim_landed.clone();
-        let installed = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+        let reader = reader_position.clone();
+        let listening = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+        let observing = use_hook(|| Rc::new(std::cell::Cell::new(false)));
         use_effect(move || {
             let _retry_on_content_change = message_groups.read().is_some();
-            if installed.get() {
-                return;
+            if !listening.get() {
+                listening.set(install_scroll_settle_listener(window_items, reader.clone()));
             }
-            if install_scroll_pin_listeners(
-                pinned_to_bottom.clone(),
-                last_scroll_top.clone(),
-                window_items,
-                window_anchor.clone(),
-                window_overgrown.clone(),
-                window_rendered.clone(),
-                trim_landed.clone(),
-            ) {
-                installed.set(true);
+            if !observing.get() {
+                observing.set(observe_history_resize(reader.clone(), opening_snap_done));
             }
         });
     }
 
-    // Keep a PARKED reader's view still when the window head is swapped for a
-    // later item — the head was pruned out from under the anchor (an at-cap
-    // room drains its oldest message on every arrival), or a ceiling trim
-    // dropped it (#505 review, blocker 1). Rows above the viewport shrink,
-    // and with `overflow-anchor: none` the browser no longer compensates, so
-    // this effect is the one piece of scroll anchoring reimplemented under
-    // our own control: the render captured a SURVIVING row's `offsetTop`
-    // BEFORE the patch (into `reposition_pending` — the new head row when it
-    // already existed, else the first row after it that did, since a
-    // re-keyed multi-message head group has no pre-patch row under its new
-    // key; see `select_reposition_probe`). Re-measuring it after the patch
-    // gives exactly how far the content above the viewport shifted,
-    // date-separator churn included — top-contiguous removals shift every
-    // surviving row identically. Synchronous — post-patch, pre-paint — for
-    // the same no-flicker reason as the backfill restore above.
-    //
-    // Known limitation, deliberately accepted: a mid-window removal (a
-    // deletion, a ban purge) or late-loading media above the viewport still
-    // shifts a parked reader — rare events, versus the every-arrival churn
-    // this compensates. Full generality is what browser scroll anchoring
-    // does, and fighting the pin machinery is why it is switched off.
+    // After each render that can move rows: a patch behind a hidden panel is
+    // noted for the reveal, then the patch corrections, which stand down
+    // while a request is pending, then the pending request, then the read
+    // rule against what the render left on screen.
     #[cfg(target_arch = "wasm32")]
     {
-        let reposition_pending = reposition_pending.clone();
-        let last_scroll_top = last_scroll_top.clone();
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        let force_scroll = force_scroll.clone();
+        let reader_position = reader_position.clone();
         use_effect(move || {
-            // Subscribe: head swaps only happen on content changes.
+            // Before the fallible read below (freenet/river#555).
+            crate::util::signal_guard::anchor();
+            // Subscribe: a backfill and a newer page change `window_items`,
+            // and heads swap on content changes too.
             let _ = message_groups.read().is_some();
-            let Some((key, pre_top, pre_scroll_top)) = reposition_pending.borrow_mut().take()
-            else {
-                return;
-            };
-            // A pinned reader needs no compensation — the arrival effect
-            // snaps to the bottom — and a forced snap owns the view outright.
-            // The pin is distrusted mid-gesture exactly as in the restore
-            // above: a reader flinging upward has moved even if their settle
-            // has not landed yet.
-            if force_scroll.get()
-                || (pinned_to_bottom.get() && !reader_moved_up_since(&last_scroll_top))
-            {
-                return;
+            let _ = window_items();
+            // And the outbox: an own send requests the end when its pending
+            // row is added, which changes neither of the above, so without
+            // this the request would wait for the commit (`pending_sends.rs`).
+            if OUTBOX.try_read().is_err() {
+                crate::util::signal_guard::schedule_nudge();
             }
-            let Some(container) = chat_scroll_container() else {
-                return;
-            };
-            // The scroll-to-latest button's SMOOTH scroll is the one animated
-            // scroll in the app, and while it is in flight the state reads
-            // exactly like a parked reader (pinned, position above the
-            // recorded target). Its recorded target is the bottom — so when
-            // the view is PINNED and `last_scroll_top` already points at the
-            // maximum, a scrollTop write here would cancel that animation
-            // mid-flight for a reader who is headed to the bottom anyway
-            // (#505 re-review). Gated on the pin as well as the offset: with
-            // `pinned == false` no animation can be in flight, so an unpinned
-            // reader whose patch pulled `max_scroll_top` under their recorded
-            // offset still gets compensated.
-            if pinned_to_bottom.get() && last_scroll_top.get() >= max_scroll_top(&container) {
-                return;
-            }
-            let Some(post_top) = history_row_offset_top(&key) else {
-                return;
-            };
-            let shift = post_top - pre_top;
-            if shift != 0 {
-                // From the PRE-patch offset, not the live one: when the patch
-                // shortens the content the browser has already clamped
-                // `scrollTop` down by the time this runs, and shifting from
-                // the clamped value applies the clamp twice (#505 delta
-                // review). Clamping the result is left to the browser.
-                let target = (pre_scroll_top + shift).max(0);
-                // Move the reference BY THE SHIFT, not to the new absolute
-                // offset. `last_scroll_top` is what `reader_moved_up_since`
-                // measures against, and it is only meaningful in the window
-                // between the reader moving and their `scrollend` landing —
-                // writing their freshly-compensated position into it collapses
-                // that signal to "has not moved", and with `pinned_to_bottom`
-                // still stale-true BOTH follow paths then yank them to the
-                // bottom (#505 delta review). A relative update preserves
-                // their gap to the reference in both directions, so the guard
-                // keeps answering truthfully. The pin resolves correctly
-                // either way: in the pre-settle window the reference and the
-                // view differ, so this settle reads as the READER's and the
-                // handler re-measures and clears the stale pin; for a reader
-                // whose settle already landed the two move together, so it
-                // reads as ours and leaves their (already correct) pin
-                // alone.
-                last_scroll_top.set(last_scroll_top.get() + shift);
-                container.set_scroll_top(target);
-            }
+            note_patch_while_hidden(&reader_position);
+            correct_view_after_patch(&reader_position);
+            complete_scroll_request(&reader_position, opening_snap_done);
+            note_newest_seen(&reader_position);
         });
     }
 
-    // Keep the newest message in view when the history grows.
-    //
-    // Scroll the chat-scroll-container itself, not the last bubble:
-    // scrollIntoView aligns the bubble's top to the container's top, which can
-    // leave the actual bottom (reactions, sentinel, padding) off-screen. On
-    // page refresh this surfaced as scrolling only ~70% of the way down.
-    //
-    // `force_scroll` (declared with the pin cells above) is what makes a room
-    // switch or your own outgoing message snap regardless of the pin (#402).
-    use_effect({
-        let force_scroll = force_scroll.clone();
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        // Only the wasm arm below scrolls anything, so on native this clone is
-        // genuinely unused rather than accidentally so.
-        #[cfg(target_arch = "wasm32")]
-        let last_scroll_top = last_scroll_top.clone();
-        move || {
-            // Re-run on ANY change to the rendered history, not just a remount
-            // of the last bubble. The old trigger was an `onmounted` on the
-            // last message group, which is silent for every content change
-            // that leaves that row in place: a mid-list insert, a reaction, an
-            // edit, or another join folding into an existing "N people joined"
-            // summary (that summary is keyed on its FIRST event, so absorbing
-            // a new one grows it without remounting anything). Subscribing to
-            // the memo is what makes those cases reach this effect at all.
-            let has_content = message_groups.read().is_some();
-            let forced = force_scroll.get();
-            if !has_content || !(forced || pinned_to_bottom.get()) {
-                return;
-            }
-            force_scroll.set(false);
-            #[cfg(target_arch = "wasm32")]
-            {
-                let pinned_to_bottom = pinned_to_bottom.clone();
-                let last_scroll_top = last_scroll_top.clone();
-                // Which room this snap belongs to. A rapid room switch can
-                // leave the previous room's snap task queued; it must not
-                // un-gate the NEW room's backfill sentinel (#505 review).
-                let room_at_snap = CURRENT_ROOM.peek().owner_key;
-                // Deferred so the scroll measures a container Dioxus has
-                // finished patching, and (per `safe_spawn_local`) so no signal
-                // borrow is live when it runs.
-                crate::util::safe_spawn_local(async move {
-                    // A forced scroll — a room switch, or your own outgoing
-                    // message — is an explicit instruction, and nothing below
-                    // may cancel it. Everything else has to survive two
-                    // separate ways of being out of date by the time this
-                    // deferred task actually runs:
-                    //
-                    // 1. the gate above ran BEFORE this task was queued, and a
-                    //    reader `scrollend` can resolve the pin to false in
-                    //    between (measured on Firefox: the gate saw
-                    //    `pinned = true` at 4791ms, the reader's settle cleared
-                    //    it at 4854ms, and this task ran at 4974ms), so the pin
-                    //    is re-read here rather than trusted from then;
-                    // 2. the reader may have moved with their `scrollend` still
-                    //    in flight, so the pin has not caught up at all yet —
-                    //    which is what `reader_moved_up_since` answers.
-                    //
-                    // Neither check subsumes the other, and dropping either one
-                    // reproduces the yank-back on Firefox, WebKit or mobile
-                    // Safari while Chromium stays green.
-                    if !forced
-                        && (!pinned_to_bottom.get() || reader_moved_up_since(&last_scroll_top))
-                    {
-                        return;
-                    }
-                    scroll_history_to_bottom(
-                        &pinned_to_bottom,
-                        &last_scroll_top,
-                        // Instant, not Smooth. The ResizeObserver below reaches
-                        // the same target as soon as layout settles, so an
-                        // animation here would only ever be overtaken by it —
-                        // and a smooth scroll that lands short because more
-                        // content arrived mid-flight is exactly the race the
-                        // pin has to be defended against. Deliberate scrolls
-                        // the reader asks for (the scroll-to-latest button)
-                        // still animate.
-                        web_sys::ScrollBehavior::Instant,
-                    );
-                    // The opening snap for this room has landed, so the
-                    // backfill sentinel may mount (#501 H2). Deferred, and the
-                    // signal is only written on the transition, so steady-state
-                    // arrivals do not re-notify the render for nothing. The
-                    // room is re-checked because this task can outlive a rapid
-                    // room switch, and a stale set here would un-gate the new
-                    // room's sentinel before ITS snap (#505 review).
-                    crate::util::defer(move || {
-                        if CURRENT_ROOM.peek().owner_key == room_at_snap
-                            && !*opening_snap_done.peek()
-                        {
-                            opening_snap_done.set(true);
-                        }
-                    });
-                });
-            }
-        }
-    });
-
-    // Size changes that no re-render can see still have to keep the newest
-    // message in view. `message_groups` covers state changes; this covers
-    // layout ones, and there are two independent kinds:
-    //
-    // * the CONTENT grows or reflows under a fixed window — a late-loading
-    //   image, a web font swapping in, a markdown block rewrapping on a
-    //   narrower screen;
-    // * the WINDOW shrinks over fixed content — which is what growing the
-    //   composer does. That is freenet/river#486's third cause: the composer
-    //   reaching its 168px maximum takes more than the observer's 100px margin
-    //   off the history in one step, with no network activity at all.
-    //   De-latching the gate stops that freezing auto-scroll for good, but on
-    //   its own it still leaves the newest message below the fold until
-    //   something else happens, so the container has to be watched too.
-    //
-    // Watching only the content wrapper misses the second kind entirely: the
-    // container's `clientHeight` changes while the wrapper's box does not.
+    // Back in the foreground (the tab became visible, a DM thread closed):
+    // whatever is on screen now counts as seen, which nothing else would
+    // notice (no scroll, no resize, no observer change). Never scrolls.
     #[cfg(target_arch = "wasm32")]
     {
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        let last_scroll_top = last_scroll_top.clone();
-        let observed = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+        let reader_position = reader_position.clone();
         use_effect(move || {
-            use wasm_bindgen::prelude::*;
-
-            let _retry_on_content_change = message_groups.read().is_some();
-            if observed.get() {
+            // Anchored before the fallible reads, this effect's only
+            // subscriptions (freenet/river#555).
+            crate::util::signal_guard::anchor();
+            if crate::components::app::document_title::DOCUMENT_VISIBLE
+                .try_read()
+                .is_err()
+            {
+                crate::util::signal_guard::schedule_nudge();
                 return;
             }
-            let (Some(content), Some(container)) =
-                (chat_content_wrapper(), chat_scroll_container())
-            else {
+            if crate::components::direct_messages::OPEN_DM_THREAD
+                .try_read()
+                .is_err()
+            {
+                crate::util::signal_guard::schedule_nudge();
                 return;
-            };
-
-            let pinned_to_bottom = pinned_to_bottom.clone();
-            let last_scroll_top = last_scroll_top.clone();
-            let cb = Closure::wrap(Box::new(move |_: js_sys::Array| {
-                if !pinned_to_bottom.get() {
-                    return;
-                }
-                // Stand down if the reader has moved since we last knew where
-                // the view was; the settle on its way is what decides. Without
-                // this, a resize landing in that window undoes their scroll —
-                // measured on Firefox: reader reaches scrollTop 0, a resize
-                // fires 2ms later, the view snaps back.
-                if reader_moved_up_since(&last_scroll_top) {
-                    return;
-                }
-                // Instant: this fires DURING layout settling, so animating
-                // would chase a target that is still moving.
-                scroll_history_to_bottom(
-                    &pinned_to_bottom,
-                    &last_scroll_top,
-                    web_sys::ScrollBehavior::Instant,
-                );
-            }) as Box<dyn FnMut(js_sys::Array)>);
-
-            if let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
-                observer.observe(&content);
-                observer.observe(&container);
-                // Leaked for the same reason as the observers above.
-                cb.forget();
-                observed.set(true);
             }
-        });
-    }
-
-    // Snap to the newest message whenever the selected room changes (#402). The
-    // Conversation component is mounted once and reused across rooms (hidden or
-    // shown via CSS), so `#chat-scroll-container` and `is_at_bottom` otherwise
-    // persist from the previous room, frequently leaving the user far up the
-    // new room's history. Reading `CURRENT_ROOM` (which holds only `owner_key`)
-    // makes this effect re-run on every room change and nothing else.
-    //
-    // This effect only raises `force_scroll`; the actual scroll runs in the
-    // content-triggered effect above once the new room's groups are rendered
-    // (its trigger, `message_groups`, necessarily changes AFTER this room
-    // change, so the ordering is causal — not dependent on effect scheduling).
-    // Using a persistent `force_scroll` flag means nothing can cancel the snap
-    // in the gap between the two effects.
-    // `is_at_bottom` = true hides the scroll-to-latest button immediately on
-    // switch (the observer reconfirms after the snap).
-    //
-    // Guarded on an ACTUAL key change: Dioxus re-runs the effect on any write
-    // to `CURRENT_ROOM`, and re-selecting the already-open room in the sidebar
-    // rewrites it with the same key. Without the guard that would arm
-    // `force_scroll` with no new content to consume it, so a later message
-    // would snap the reader to the bottom (#402 review).
-    {
-        let force_scroll = force_scroll.clone();
-        let pinned_to_bottom = pinned_to_bottom.clone();
-        #[cfg(target_arch = "wasm32")]
-        let last_scroll_top = last_scroll_top.clone();
-        let prev_room =
-            use_hook(|| Rc::new(std::cell::Cell::new(None::<ed25519_dalek::VerifyingKey>)));
-        use_effect(move || {
-            let room = CURRENT_ROOM.read().owner_key;
-            if prev_room.get() != room {
-                prev_room.set(room);
-                force_scroll.set(true);
-                is_at_bottom.set(true);
-                // Opening a room starts you at its newest message, so the pin
-                // starts armed. Set here rather than left to the snap below,
-                // because a room with no messages produces no scroll at all
-                // and would otherwise inherit the previous room's pin state.
-                pinned_to_bottom.set(true);
-                // Same reason: an offset measured in the room we just left says
-                // nothing about this one, and `reader_moved_up_since` would
-                // read it as "the reader has scrolled up" and stand the follow
-                // down. Zero is the "no constraint yet" value it starts at.
-                #[cfg(target_arch = "wasm32")]
-                last_scroll_top.set(0);
-            }
+            note_newest_seen(&reader_position);
         });
     }
 
@@ -3115,27 +2092,15 @@ pub fn Conversation() -> Element {
             if let (Some(current_room), Some(current_room_data)) =
                 (open_room, current_room_data_snapshot())
             {
-                // Reactions are signed locally. Without the private key we
-                // cannot author one, so the toggle degrades to a no-op rather
-                // than sending an unsigned (contract-rejected) message.
-                let Some(self_sk) = current_room_data.signing_key().cloned() else {
-                    warn!("Cannot toggle reaction: local signing key unavailable for this room");
+                let Some(identity) = ActionIdentity::of(&current_room_data) else {
+                    warn!("Cannot toggle reaction: no identity for this room");
                     return;
                 };
-                let room_state_clone = current_room_data.room_state.clone();
-                let is_private = current_room_data
-                    .room_state
-                    .configuration
-                    .configuration
-                    .privacy_mode
-                    == river_core::room_state::privacy::PrivacyMode::Private;
-                let secret_opt = current_room_data
-                    .get_secret()
-                    .map(|(secret, version)| (*secret, version));
+                let secret_opt = action_secret(&current_room_data);
 
                 // Check user's existing reaction on this message (if any)
                 // Rule: one reaction per user per message
-                let self_member_id = MemberId::from(&self_sk.verifying_key());
+                let self_member_id = MemberId::from(&identity.author_vk);
                 let existing_reaction: Option<String> = current_room_data
                     .room_state
                     .recent_messages
@@ -3149,159 +2114,79 @@ pub fn Conversation() -> Element {
                             }
                         })
                     });
+                drop(current_room_data);
+                // Count this user's reactions still being signed: the chip on
+                // screen already shows them (`pending_effects.rs`), so a second
+                // click must undo the pending one, not add it again.
+                let pending = match OUTBOX.try_read() {
+                    Ok(outbox) => outbox.pending_effects(&current_room, &identity.author_vk),
+                    Err(_) => {
+                        warn!("Outbox busy while toggling a reaction; using committed reactions");
+                        Vec::new()
+                    }
+                };
+                let existing_reaction =
+                    own_reaction_after_pending(existing_reaction, &pending, &target_message_id);
 
+                use river_core::room_state::content::ActionContentV1;
+                // Build list of actions:
+                // - If clicking same emoji: just remove it
+                // - If clicking different emoji: remove old (if any) + add new
                 let clicked_same = existing_reaction.as_ref() == Some(&emoji);
-                let has_existing = existing_reaction.is_some();
-
-                // Retained even though this block no longer awaits anything:
-                // it keeps the body off the event handler's stack. The guard
-                // that actually protects the ROOMS write is the
-                // `crate::util::defer` below (a real setTimeout) — inlining
-                // this block would put everything up to it back on the
-                // handler's stack (freenet/river#512 review).
-                spawn_local(async move {
-                    use crate::util::ecies::encrypt_with_symmetric_key;
-                    use river_core::room_state::content::ActionContentV1;
-                    // Build list of actions:
-                    // - If clicking same emoji: just remove it
-                    // - If clicking different emoji: remove old (if any) + add new
-                    let mut messages_to_send = Vec::new();
-
-                    if clicked_same {
-                        // Remove the existing reaction
-                        let content = if is_private {
-                            if let Some((secret, version)) = &secret_opt {
-                                let action = ActionContentV1::remove_reaction(
-                                    target_message_id.clone(),
-                                    emoji.clone(),
-                                );
-                                let action_bytes = action.encode();
-                                let (ciphertext, nonce) =
-                                    encrypt_with_symmetric_key(secret, &action_bytes);
-                                RoomMessageBody::private_action(ciphertext, nonce, *version)
-                            } else {
-                                warn!("Room is private but no secret available");
-                                return;
-                            }
-                        } else {
-                            RoomMessageBody::remove_reaction(
-                                target_message_id.clone(),
-                                emoji.clone(),
-                            )
-                        };
-                        messages_to_send.push(content);
-                    } else {
-                        // Remove old reaction if exists, then add new one
-                        if let Some(old_emoji) = existing_reaction {
-                            let content = if is_private {
-                                if let Some((secret, version)) = &secret_opt {
-                                    let action = ActionContentV1::remove_reaction(
-                                        target_message_id.clone(),
-                                        old_emoji,
-                                    );
-                                    let action_bytes = action.encode();
-                                    let (ciphertext, nonce) =
-                                        encrypt_with_symmetric_key(secret, &action_bytes);
-                                    RoomMessageBody::private_action(ciphertext, nonce, *version)
-                                } else {
-                                    warn!("Room is private but no secret available");
-                                    return;
-                                }
-                            } else {
-                                RoomMessageBody::remove_reaction(
-                                    target_message_id.clone(),
-                                    old_emoji,
-                                )
-                            };
-                            messages_to_send.push(content);
-                        }
-
-                        // Add new reaction
-                        let content = if is_private {
-                            if let Some((secret, version)) = &secret_opt {
-                                let action = ActionContentV1::reaction(
-                                    target_message_id.clone(),
-                                    emoji.clone(),
-                                );
-                                let action_bytes = action.encode();
-                                let (ciphertext, nonce) =
-                                    encrypt_with_symmetric_key(secret, &action_bytes);
-                                RoomMessageBody::private_action(ciphertext, nonce, *version)
-                            } else {
-                                warn!("Room is private but no secret available");
-                                return;
-                            }
-                        } else {
-                            RoomMessageBody::reaction(target_message_id.clone(), emoji.clone())
-                        };
-                        messages_to_send.push(content);
+                let mut actions = Vec::new();
+                let mut effects = Vec::new();
+                let remove = |emoji: String,
+                              actions: &mut Vec<ActionContentV1>,
+                              effects: &mut Vec<PendingEffect>| {
+                    actions.push(ActionContentV1::remove_reaction(
+                        target_message_id.clone(),
+                        emoji.clone(),
+                    ));
+                    effects.push(PendingEffect::Unreact {
+                        target: target_message_id.clone(),
+                        emoji,
+                    });
+                };
+                if clicked_same {
+                    remove(emoji, &mut actions, &mut effects);
+                } else {
+                    if let Some(old_emoji) = existing_reaction {
+                        remove(old_emoji, &mut actions, &mut effects);
                     }
-
-                    // Sign and collect all messages
-                    let mut auth_messages = Vec::new();
-                    for content in messages_to_send {
-                        let message = MessageV1 {
-                            room_owner: MemberId::from(current_room),
-                            author: MemberId::from(&self_sk.verifying_key()),
-                            content,
-                            time: get_current_system_time(),
-                        };
-
-                        let mut message_bytes = Vec::new();
-                        if let Err(e) = ciborium::ser::into_writer(&message, &mut message_bytes) {
-                            error!("Failed to serialize reaction message: {:?}", e);
-                            return;
-                        }
-
-                        let signature =
-                            crate::signing::sign_message_locally(&message_bytes, &self_sk);
-
-                        auth_messages.push(AuthorizedMessageV1::with_signature(message, signature));
-                    }
-
-                    // Apply all messages in one delta
-                    if !auth_messages.is_empty() {
-                        let (members_delta, member_info_delta) =
-                            try_rejoin_delta(&current_room, "reaction");
-                        let delta = ChatRoomStateV1Delta {
-                            recent_messages: Some(auth_messages),
-                            members: members_delta,
-                            member_info: member_info_delta,
-                            ..Default::default()
-                        };
-                        info!(
-                            "Toggling reaction (clicked_same={}, had_existing={})",
-                            clicked_same, has_existing
-                        );
-                        // Defer ROOMS mutation to a clean execution context to
-                        // prevent RefCell re-entrant borrow panics (see #send handler).
-                        crate::util::defer(move || {
-                            let reaction_applied = ROOMS.with_mut(|rooms| {
-                                if let Some(room_data) = rooms.map.get_mut(&current_room) {
-                                    if let Err(e) = room_data.room_state.apply_delta(
-                                        &room_state_clone,
-                                        &ChatRoomParametersV1 {
-                                            owner: current_room,
-                                        },
-                                        &Some(delta),
-                                    ) {
-                                        error!("Failed to apply reaction delta: {:?}", e);
-                                        false
-                                    } else {
-                                        // See #310 — keep private actions_state intact
-                                        // across the optimistic apply_delta.
-                                        room_data.rebuild_private_actions_state();
-                                        true
-                                    }
-                                } else {
-                                    false
-                                }
-                            });
-                            if reaction_applied {
-                                crate::components::app::mark_needs_sync(current_room);
-                            }
-                        });
-                    }
+                    actions.push(ActionContentV1::reaction(
+                        target_message_id.clone(),
+                        emoji.clone(),
+                    ));
+                    effects.push(PendingEffect::React {
+                        target: target_message_id.clone(),
+                        emoji,
+                    });
+                }
+                let mut messages = Vec::new();
+                for action in actions {
+                    let Some(content) = action_body(action, secret_opt) else {
+                        warn!("Room is private but no secret available");
+                        return;
+                    };
+                    let Some(message) = unsigned_message(current_room, &identity, content) else {
+                        return;
+                    };
+                    messages.push(message);
+                }
+                info!("Toggling reaction (clicked_same={})", clicked_same);
+                // Defer the signal write to a clean execution context to
+                // prevent RefCell re-entrant borrow panics.
+                crate::util::defer(move || {
+                    outbox_commit::submit_now(
+                        current_room,
+                        PendingKind::Action {
+                            label: "reaction",
+                            effects,
+                        },
+                        identity.author_vk,
+                        messages,
+                        identity.fallback_key,
+                    );
                 });
             }
         }
@@ -3315,102 +2200,40 @@ pub fn Conversation() -> Element {
             if let (Some(current_room), Some(current_room_data)) =
                 (open_room, current_room_data_snapshot())
             {
-                // Deletes are signed locally; with no private key there is
-                // nothing valid to send, so the action is a no-op.
-                let Some(self_sk) = current_room_data.signing_key().cloned() else {
-                    warn!("Cannot delete message: local signing key unavailable for this room");
+                let Some(identity) = ActionIdentity::of(&current_room_data) else {
+                    warn!("Cannot delete message: no identity for this room");
                     return;
                 };
-                let room_state_clone = current_room_data.room_state.clone();
-                let is_private = current_room_data
-                    .room_state
-                    .configuration
-                    .configuration
-                    .privacy_mode
-                    == river_core::room_state::privacy::PrivacyMode::Private;
-                let secret_opt = current_room_data
-                    .get_secret()
-                    .map(|(secret, version)| (*secret, version));
+                let secret_opt = action_secret(&current_room_data);
+                drop(current_room_data);
 
-                // Retained even though this block no longer awaits anything:
-                // it keeps the body off the event handler's stack. The guard
-                // that actually protects the ROOMS write is the
-                // `crate::util::defer` below (a real setTimeout) — inlining
-                // this block would put everything up to it back on the
-                // handler's stack (freenet/river#512 review).
-                spawn_local(async move {
-                    use crate::util::ecies::encrypt_with_symmetric_key;
-                    use river_core::room_state::content::ActionContentV1;
-
-                    // Create the action content - encrypt if private room
-                    let content = if is_private {
-                        if let Some((secret, version)) = secret_opt {
-                            let action = ActionContentV1::delete(target_message_id.clone());
-                            let action_bytes = action.encode();
-                            let (ciphertext, nonce) =
-                                encrypt_with_symmetric_key(&secret, &action_bytes);
-                            RoomMessageBody::private_action(ciphertext, nonce, version)
-                        } else {
-                            warn!("Room is private but no secret available, cannot send delete");
-                            return;
-                        }
-                    } else {
-                        RoomMessageBody::delete(target_message_id)
-                    };
-
-                    let message = MessageV1 {
-                        room_owner: MemberId::from(current_room),
-                        author: MemberId::from(&self_sk.verifying_key()),
-                        content,
-                        time: get_current_system_time(),
-                    };
-
-                    let mut message_bytes = Vec::new();
-                    if let Err(e) = ciborium::ser::into_writer(&message, &mut message_bytes) {
-                        error!("Failed to serialize delete message: {:?}", e);
-                        return;
-                    }
-
-                    let signature = crate::signing::sign_message_locally(&message_bytes, &self_sk);
-
-                    let auth_message = AuthorizedMessageV1::with_signature(message, signature);
-                    let (members_delta, member_info_delta) =
-                        try_rejoin_delta(&current_room, "delete");
-                    let delta = ChatRoomStateV1Delta {
-                        recent_messages: Some(vec![auth_message]),
-                        members: members_delta,
-                        member_info: member_info_delta,
-                        ..Default::default()
-                    };
-                    info!("Sending delete action");
-                    // Defer ROOMS mutation to a clean execution context to
-                    // prevent RefCell re-entrant borrow panics.
-                    crate::util::defer(move || {
-                        let delete_applied = ROOMS.with_mut(|rooms| {
-                            if let Some(room_data) = rooms.map.get_mut(&current_room) {
-                                if let Err(e) = room_data.room_state.apply_delta(
-                                    &room_state_clone,
-                                    &ChatRoomParametersV1 {
-                                        owner: current_room,
-                                    },
-                                    &Some(delta),
-                                ) {
-                                    error!("Failed to apply delete delta: {:?}", e);
-                                    false
-                                } else {
-                                    // See #310 — keep private actions_state intact
-                                    // across the optimistic apply_delta.
-                                    room_data.rebuild_private_actions_state();
-                                    true
-                                }
-                            } else {
-                                false
-                            }
-                        });
-                        if delete_applied {
-                            crate::components::app::mark_needs_sync(current_room);
-                        }
-                    });
+                use river_core::room_state::content::ActionContentV1;
+                let effects = vec![PendingEffect::Delete {
+                    target: target_message_id.clone(),
+                }];
+                let Some(content) =
+                    action_body(ActionContentV1::delete(target_message_id), secret_opt)
+                else {
+                    warn!("Room is private but no secret available, cannot send delete");
+                    return;
+                };
+                let Some(message) = unsigned_message(current_room, &identity, content) else {
+                    return;
+                };
+                info!("Sending delete action");
+                // Defer the signal write to a clean execution context to
+                // prevent RefCell re-entrant borrow panics.
+                crate::util::defer(move || {
+                    outbox_commit::submit_now(
+                        current_room,
+                        PendingKind::Action {
+                            label: "delete",
+                            effects,
+                        },
+                        identity.author_vk,
+                        vec![message],
+                        identity.fallback_key,
+                    );
                 });
             }
         }
@@ -3428,22 +2251,12 @@ pub fn Conversation() -> Element {
             if let (Some(current_room), Some(current_room_data)) =
                 (open_room, current_room_data_snapshot())
             {
-                // Edits are signed locally; with no private key there is
-                // nothing valid to send, so the action is a no-op.
-                let Some(self_sk) = current_room_data.signing_key().cloned() else {
-                    warn!("Cannot edit message: local signing key unavailable for this room");
+                let Some(identity) = ActionIdentity::of(&current_room_data) else {
+                    warn!("Cannot edit message: no identity for this room");
                     return;
                 };
-                let room_state_clone = current_room_data.room_state.clone();
-                let is_private = current_room_data
-                    .room_state
-                    .configuration
-                    .configuration
-                    .privacy_mode
-                    == river_core::room_state::privacy::PrivacyMode::Private;
-                let secret_opt = current_room_data
-                    .get_secret()
-                    .map(|(secret, version)| (*secret, version));
+                let is_private = current_room_data.is_private();
+                let secret_opt = action_secret(&current_room_data);
 
                 // Safety net (see the send-path twin): the edit form disables
                 // Save when the encoded action exceeds max_message_size. If
@@ -3454,6 +2267,7 @@ pub fn Conversation() -> Element {
                     .configuration
                     .configuration
                     .max_message_size;
+                drop(current_room_data);
                 let measured =
                     RoomMessageBody::measure_edit(target_message_id.clone(), &new_text, is_private);
                 if measured > max_size {
@@ -3464,88 +2278,35 @@ pub fn Conversation() -> Element {
                     return;
                 }
 
-                // Retained even though this block no longer awaits anything:
-                // it keeps the body off the event handler's stack. The guard
-                // that actually protects the ROOMS write is the
-                // `crate::util::defer` below (a real setTimeout) — inlining
-                // this block would put everything up to it back on the
-                // handler's stack (freenet/river#512 review).
-                spawn_local(async move {
-                    use crate::util::ecies::encrypt_with_symmetric_key;
-                    use river_core::room_state::content::ActionContentV1;
-
-                    // Create the edit action content
-                    let content = if is_private {
-                        if let Some((secret, version)) = secret_opt {
-                            // For private rooms, encrypt the action
-                            let action = ActionContentV1::edit(target_message_id.clone(), new_text);
-                            let action_bytes = action.encode();
-                            let (ciphertext, nonce) =
-                                encrypt_with_symmetric_key(&secret, &action_bytes);
-                            RoomMessageBody::private_action(ciphertext, nonce, version)
-                        } else {
-                            warn!("Room is private but no secret available, cannot send edit");
-                            return;
-                        }
-                    } else {
-                        // For public rooms, use the public edit constructor
-                        RoomMessageBody::edit(target_message_id, new_text)
-                    };
-
-                    let message = MessageV1 {
-                        room_owner: MemberId::from(current_room),
-                        author: MemberId::from(&self_sk.verifying_key()),
-                        content,
-                        time: get_current_system_time(),
-                    };
-
-                    let mut message_bytes = Vec::new();
-                    if let Err(e) = ciborium::ser::into_writer(&message, &mut message_bytes) {
-                        error!("Failed to serialize edit message: {:?}", e);
-                        return;
-                    }
-
-                    let signature = crate::signing::sign_message_locally(&message_bytes, &self_sk);
-
-                    let auth_message = AuthorizedMessageV1::with_signature(message, signature);
-                    let (members_delta, member_info_delta) =
-                        try_rejoin_delta(&current_room, "edit");
-                    let delta = ChatRoomStateV1Delta {
-                        recent_messages: Some(vec![auth_message]),
-                        members: members_delta,
-                        member_info: member_info_delta,
-                        ..Default::default()
-                    };
-                    info!("Sending edit action");
-                    // Defer ROOMS mutation to a clean execution context to
-                    // prevent RefCell re-entrant borrow panics.
-                    crate::util::defer(move || {
-                        let edit_applied = ROOMS.with_mut(|rooms| {
-                            if let Some(room_data) = rooms.map.get_mut(&current_room) {
-                                if let Err(e) = room_data.room_state.apply_delta(
-                                    &room_state_clone,
-                                    &ChatRoomParametersV1 {
-                                        owner: current_room,
-                                    },
-                                    &Some(delta),
-                                ) {
-                                    error!("Failed to apply edit delta: {:?}", e);
-                                    false
-                                } else {
-                                    // See #310 — re-derive private actions_state so the
-                                    // just-made edit shows immediately instead of waiting
-                                    // for the network echo's decrypt-aware rebuild.
-                                    room_data.rebuild_private_actions_state();
-                                    true
-                                }
-                            } else {
-                                false
-                            }
-                        });
-                        if edit_applied {
-                            crate::components::app::mark_needs_sync(current_room);
-                        }
-                    });
+                use river_core::room_state::content::ActionContentV1;
+                let effects = vec![PendingEffect::Edit {
+                    target: target_message_id.clone(),
+                    text: new_text.clone(),
+                }];
+                let Some(content) = action_body(
+                    ActionContentV1::edit(target_message_id, new_text),
+                    secret_opt,
+                ) else {
+                    warn!("Room is private but no secret available, cannot send edit");
+                    return;
+                };
+                let Some(message) = unsigned_message(current_room, &identity, content) else {
+                    return;
+                };
+                info!("Sending edit action");
+                // Defer the signal write to a clean execution context to
+                // prevent RefCell re-entrant borrow panics.
+                crate::util::defer(move || {
+                    outbox_commit::submit_now(
+                        current_room,
+                        PendingKind::Action {
+                            label: "edit",
+                            effects,
+                        },
+                        identity.author_vk,
+                        vec![message],
+                        identity.fallback_key,
+                    );
                 });
             }
         }
@@ -3553,7 +2314,7 @@ pub fn Conversation() -> Element {
 
     // Message sending handler - receives message text from MessageInput component
     let handle_send_message = {
-        let force_scroll = force_scroll.clone();
+        let reader_position = reader_position.clone();
         move |(message_text, reply_ctx): (String, Option<ReplyContext>)| {
             if message_text.is_empty() {
                 warn!("Message is empty");
@@ -3578,243 +2339,258 @@ pub fn Conversation() -> Element {
             if let (Some(current_room), Some(current_room_data)) =
                 (current_room_opt, fresh_room_data)
             {
-                // Clone what we need for the async block.
-                // Sending signs locally: with no private key held for this
-                // room the send degrades to a logged no-op, the same shape as
-                // the "no room selected" / "room not loaded" bails above,
-                // rather than emitting an unsignable message.
-                let Some(self_sk) = current_room_data.signing_key().cloned() else {
-                    error!("Cannot send message: local signing key unavailable for this room");
+                // Everything up to the outbox insert is synchronous: the
+                // message must show, pending, before anything is awaited
+                // (freenet/river#512). Signing happens after, through the
+                // chat delegate (`outbox_commit`).
+                let Some(author_vk) = current_room_data.self_verifying_key() else {
+                    error!("Cannot send message: no identity for this room");
                     return;
                 };
-                let room_state_clone = current_room_data.room_state.clone();
+                // The local fallback while this build still holds the key.
+                let fallback_key = current_room_data.signing_key().cloned();
+                let author_name = own_display_name(&current_room_data, &author_vk);
                 let is_private = current_room_data.is_private();
                 // Copy the secret data (get_secret returns Option<(&[u8; 32], u32)>)
                 let secret_opt: Option<([u8; 32], u32)> = current_room_data
                     .get_secret()
                     .map(|(secret, version)| (*secret, version));
+                let max_size = current_room_data
+                    .room_state
+                    .configuration
+                    .configuration
+                    .max_message_size;
+                drop(current_room_data);
 
-                // Cloned into the async send so `force_scroll` (consumed by the
-                // mount effect when the sent message appears) is raised ONLY
-                // after the delta applies locally — a rejected send (empty,
-                // over-size, serialize/sign/delta failure) then leaves the
-                // scroll position and the scroll-to-latest button untouched
-                // rather than snapping a later unrelated message to the bottom
-                // (#402 review).
-                let force_scroll = force_scroll.clone();
-                // Retained even though this block no longer awaits anything:
-                // it keeps the body off the event handler's stack. The guard
-                // that actually protects the ROOMS write is the
-                // `crate::util::defer` below (a real setTimeout) — inlining
-                // this block would put everything up to it back on the
-                // handler's stack (freenet/river#512 review).
-                spawn_local(async move {
-                    use river_core::room_state::content::{
-                        ReplyContentV1, TextContentV1, CONTENT_TYPE_REPLY, CONTENT_TYPE_TEXT,
-                        REPLY_CONTENT_VERSION, TEXT_CONTENT_VERSION,
-                    };
-
-                    // Build content based on whether this is a reply or regular message
-                    let content = if let Some(reply) = reply_ctx {
-                        // Reply message
-                        if is_private {
-                            if let Some((secret, version)) = secret_opt {
-                                let reply_content = ReplyContentV1::new(
-                                    message_text.clone(),
-                                    reply.message_id,
-                                    reply.author_name,
-                                    reply.content_preview,
-                                );
-                                let content_bytes = reply_content.encode();
-                                let (ciphertext, nonce) =
-                                    encrypt_with_symmetric_key(&secret, &content_bytes);
-                                RoomMessageBody::private(
-                                    CONTENT_TYPE_REPLY,
-                                    REPLY_CONTENT_VERSION,
-                                    ciphertext,
-                                    nonce,
-                                    version,
-                                )
-                            } else {
-                                warn!("Room is private but no secret available, sending reply as public");
-                                RoomMessageBody::reply(
-                                    message_text.clone(),
-                                    reply.message_id,
-                                    reply.author_name,
-                                    reply.content_preview,
-                                )
-                            }
-                        } else {
-                            RoomMessageBody::reply(
-                                message_text.clone(),
-                                reply.message_id,
-                                reply.author_name,
-                                reply.content_preview,
-                            )
-                        }
-                    } else {
-                        // Regular text message
-                        if is_private {
-                            if let Some((secret, version)) = secret_opt {
-                                let text_content = TextContentV1::new(message_text.clone());
-                                let content_bytes = text_content.encode();
-                                let (ciphertext, nonce) =
-                                    encrypt_with_symmetric_key(&secret, &content_bytes);
-                                RoomMessageBody::private(
-                                    CONTENT_TYPE_TEXT,
-                                    TEXT_CONTENT_VERSION,
-                                    ciphertext,
-                                    nonce,
-                                    version,
-                                )
-                            } else {
-                                warn!("Room is private but no secret available, sending as public");
-                                RoomMessageBody::public(message_text.clone())
-                            }
-                        } else {
-                            RoomMessageBody::public(message_text.clone())
-                        }
-                    };
-
-                    // Safety net: check encoded content size before signing.
-                    // Should be unreachable — the input gate measures the same
-                    // encoded size via RoomMessageBody::measure_* (pinned equal
-                    // to content_len() by river-core tests). If this fires, the
-                    // measure helpers have drifted from the body construction
-                    // above and the draft is already cleared: the message is
-                    // LOST, which is the HostFat bug. Fix the drift, don't
-                    // relax this check.
-                    let content_size = content.content_len();
-                    let max_size = room_state_clone
-                        .configuration
-                        .configuration
-                        .max_message_size;
-                    if content_size > max_size {
-                        error!(
-                            "BUG: over-size message passed the input gate ({} encoded bytes, max {}) — measure_* drifted from body construction; message dropped",
-                            content_size, max_size
-                        );
-                        return;
+                // Build content based on whether this is a reply or regular
+                // message. A private body keeps what it was sealed from, so
+                // it can be sealed again if the room's secret rotates while
+                // it is being signed (`seal.rs`).
+                let (content, seal) = match (reply_ctx, is_private) {
+                    (Some(reply), false) => (
+                        RoomMessageBody::reply(
+                            message_text.clone(),
+                            reply.message_id,
+                            reply.author_name,
+                            reply.content_preview,
+                        ),
+                        None,
+                    ),
+                    (None, false) => (RoomMessageBody::public(message_text.clone()), None),
+                    (reply, true) => {
+                        let Some((secret, version)) = secret_opt else {
+                            // The composer is not offered without the
+                            // secret (see `missing_room_secret`); this
+                            // is the backstop. A public body in a private
+                            // room is not admitted.
+                            error!("Cannot send: this private room's secret is not on this device");
+                            return;
+                        };
+                        let seal = match reply {
+                            Some(reply) => SealInput::Reply {
+                                text: message_text.clone(),
+                                message_id: reply.message_id,
+                                author_name: reply.author_name,
+                                content_preview: reply.content_preview,
+                            },
+                            None => SealInput::Text(message_text.clone()),
+                        };
+                        (seal.seal(&secret, version), Some(seal))
                     }
+                };
 
-                    let message = MessageV1 {
-                        room_owner: MemberId::from(current_room),
-                        author: MemberId::from(&self_sk.verifying_key()),
-                        content,
-                        time: get_current_system_time(),
-                    };
+                // Safety net: check encoded content size before signing.
+                // Should be unreachable — the input gate measures the same
+                // encoded size via RoomMessageBody::measure_* (pinned equal
+                // to content_len() by river-core tests). If this fires, the
+                // measure helpers have drifted from the body construction
+                // above and the draft is already cleared: the message is
+                // LOST, which is the HostFat bug. Fix the drift, don't
+                // relax this check.
+                let content_size = content.content_len();
+                if content_size > max_size {
+                    error!(
+                        "BUG: over-size message passed the input gate ({} encoded bytes, max {}) — measure_* drifted from body construction; message dropped",
+                        content_size, max_size
+                    );
+                    return;
+                }
 
-                    // Serialize message to CBOR for signing
-                    let mut message_bytes = Vec::new();
-                    if let Err(e) = ciborium::ser::into_writer(&message, &mut message_bytes) {
-                        error!("Failed to serialize message for signing: {:?}", e);
-                        return;
+                // Stamped now, at Enter, and never restamped: several messages
+                // typed quickly keep their typed order however their
+                // signatures arrive.
+                let message = MessageV1 {
+                    room_owner: MemberId::from(current_room),
+                    author: MemberId::from(&author_vk),
+                    content,
+                    time: get_current_system_time().into(),
+                };
+
+                // Serialize message to CBOR: the bytes the signature covers.
+                let mut message_bytes = Vec::new();
+                if let Err(e) = ciborium::ser::into_writer(&message, &mut message_bytes) {
+                    error!("Failed to serialize message for signing: {:?}", e);
+                    return;
+                }
+
+                let reader_position = reader_position.clone();
+                crate::util::debug_log("[send] queued, signing via the delegate");
+                // Defer the signal writes to a clean execution context to
+                // prevent RefCell re-entrant borrow panics.
+                crate::util::defer(move || {
+                    outbox_commit::submit_now(
+                        current_room,
+                        PendingKind::Send {
+                            text: message_text,
+                            author_name,
+                        },
+                        author_vk,
+                        vec![(message, message_bytes, seal)],
+                        fallback_key,
+                    );
+                    // An own send goes to the end, now, to show the pending
+                    // row; the committed message replaces it in place. Only
+                    // if the user is still in the room this send targeted
+                    // (#402): the defer is a task hop after the keypress.
+                    if CURRENT_ROOM.peek().owner_key == Some(current_room) {
+                        reader_position.request_end(Some(current_room));
                     }
-
-                    // Sign locally and synchronously. Do NOT reinstate a
-                    // delegate round-trip here — see `sign_message_locally`
-                    // (freenet/river#512): it cannot change these bytes, and
-                    // awaiting it is what made a sent message take seconds to
-                    // appear.
-                    crate::util::debug_log("[send] signing message...");
-                    let signature = crate::signing::sign_message_locally(&message_bytes, &self_sk);
-                    crate::util::debug_log("[send] signed OK");
-
-                    let auth_message = AuthorizedMessageV1::with_signature(message, signature);
-
-                    // Re-add ourselves if pruned for inactivity.
-                    // Uses try_read() to avoid RefCell re-entrant borrow panics
-                    // inside spawn_local (see AGENTS.md "Dioxus WASM Signal Safety Rules").
-                    let (members_delta, member_info_delta) =
-                        try_rejoin_delta(&current_room, "send");
-
-                    // Build message list. No join event here — join events are
-                    // published at invitation acceptance time (in get_response.rs).
-                    // This path only fires when re-adding after inactivity pruning.
-                    let messages = vec![auth_message.clone()];
-
-                    let delta = ChatRoomStateV1Delta {
-                        recent_messages: Some(messages),
-                        members: members_delta,
-                        member_info: member_info_delta,
-                        ..Default::default()
-                    };
-                    info!("Sending message: {:?}", auth_message);
-
-                    crate::util::debug_log("[send] applying delta to local state...");
-                    // Defer ROOMS mutation to a clean execution context to
-                    // prevent RefCell re-entrant borrow panics.
-                    crate::util::defer(move || {
-                        let delta_applied = ROOMS.with_mut(|rooms| {
-                            if let Some(room_data) = rooms.map.get_mut(&current_room) {
-                                if let Err(e) = room_data.room_state.apply_delta(
-                                    &room_state_clone,
-                                    &ChatRoomParametersV1 {
-                                        owner: current_room,
-                                    },
-                                    &Some(delta),
-                                ) {
-                                    crate::util::debug_log(&format!(
-                                        "[send] delta FAILED: {:?}",
-                                        e
-                                    ));
-                                    error!("Failed to apply message delta: {:?}", e);
-                                    false
-                                } else {
-                                    crate::util::debug_log("[send] delta applied OK");
-                                    // For private rooms, re-derive actions_state with
-                                    // decrypted payloads. apply_delta's built-in rebuild
-                                    // only handles public actions, so without this the
-                                    // optimistic update wipes private edits/deletes/reactions
-                                    // until the network echo re-applies them (#310).
-                                    room_data.rebuild_private_actions_state();
-                                    true
-                                }
-                            } else {
-                                crate::util::debug_log("[send] room not found in ROOMS!");
-                                false
-                            }
-                        });
-                        if delta_applied {
-                            // Local apply succeeded and a message will mount:
-                            // scroll it into view — but only if the user is still
-                            // viewing the room this send targeted. This runs two
-                            // task hops after the keypress (`spawn_local`, then
-                            // `defer`'s setTimeout), so they may have switched
-                            // rooms; arming the conversation-wide flag then would
-                            // snap the NEW room to the bottom on its next message
-                            // (#402 review). Still required now that signing is
-                            // synchronous — the hops, not the signature, are what
-                            // let a room switch interleave.
-                            if CURRENT_ROOM.peek().owner_key == Some(current_room) {
-                                force_scroll.set(true);
-                            }
-                            crate::util::debug_log("[send] marking NEEDS_SYNC");
-                            crate::components::app::mark_needs_sync(current_room);
-                            #[cfg(target_arch = "wasm32")]
-                            request_permission_on_first_message();
-                        }
-                    });
+                    #[cfg(target_arch = "wasm32")]
+                    request_permission_on_first_message();
                 });
             }
         }
     };
 
+    // The message groups' handlers, created once. An `EventHandler` compares
+    // by pointer, so a closure written in the row loop is a new handler on
+    // every render: no group's props ever compared equal, and every group
+    // re-rendered whenever the conversation did, three or four times on
+    // opening a room. `use_callback` keeps one `Callback` and replaces its
+    // body each render, so a group whose data is unchanged is skipped.
+    let on_group_react = use_callback(move |(msg_id, emoji): (MessageId, String)| {
+        handle_toggle_reaction(msg_id, emoji);
+    });
+    let on_group_request_delete = use_callback(move |msg_id: MessageId| {
+        pending_delete.set(Some(msg_id));
+    });
+    let on_group_edit = use_callback(move |(msg_id, new_text): (MessageId, String)| {
+        handle_edit_message(msg_id, new_text);
+    });
+    let on_group_reply = use_callback(move |ctx: ReplyContext| {
+        replying_to.set(Some(ctx));
+        if let Some(window) = web_sys::window() {
+            if let Some(doc) = window.document() {
+                if let Some(el) = doc.get_element_by_id("message-input") {
+                    if let Some(el) = el.dyn_ref::<web_sys::HtmlElement>() {
+                        let _ = el.focus();
+                    }
+                }
+            }
+        }
+    });
+    // The mobile message sheet's actions (`mobile_message_sheet.rs`), run
+    // after the sheet has closed. Checked here against the messages as they
+    // are now, not as the sheet opened on them: the row must still hold that
+    // message, and Edit and Delete must still be on your own. Each then goes
+    // the way the footer's control does.
+    let on_mobile_action = use_callback(
+        move |(action, row, message): (MobileAction, String, MessageId)| {
+            let groups = message_groups.peek();
+            let Some((items, _, member_names, _, _, _)) = groups.as_deref() else {
+                return;
+            };
+            let Some((group, msg)) = items.iter().find_map(|item| match item {
+                DisplayItem::Messages(group) => group
+                    .messages
+                    .iter()
+                    .find(|m| m.id == row && m.message_id == message)
+                    .map(|m| (group, m)),
+                DisplayItem::Event(_) => None,
+            }) else {
+                return;
+            };
+            match action {
+                MobileAction::Reply => on_group_reply.call(ReplyContext {
+                    message_id: msg.message_id.clone(),
+                    author_name: group.author_name.clone(),
+                    content_preview: reply_preview(&msg.content_text, member_names),
+                }),
+                MobileAction::Edit if group.is_self => {
+                    edit_trigger.set(Some((msg.id.clone(), msg.content_text.clone())));
+                }
+                MobileAction::Delete if group.is_self => {
+                    on_group_request_delete.call(msg.message_id.clone());
+                }
+                MobileAction::BanNewcomer if group.can_ban_newcomer => {
+                    if let Some(room) = CURRENT_ROOM.peek().owner_key {
+                        newcomer_ban::request_ban(room, group.author_id, group.author_name.clone());
+                    }
+                }
+                MobileAction::Edit | MobileAction::Delete | MobileAction::BanNewcomer => {}
+            }
+        },
+    );
+
     rsx! {
-        div { class: "flex-1 flex flex-col min-w-0 bg-bg",
+        div { class: "flex-1 flex flex-col min-w-0 bg-panel",
             // Room header
             {
-                current_room_data.as_ref().map(|_room_data| {
+                current_room_data.as_ref().map(|header_room| {
+                    let open_room_details = move || {
+                        crate::util::defer(move || {
+                            if let Some(current_room) = CURRENT_ROOM.read().owner_key {
+                                EDIT_ROOM_MODAL.with_mut(|modal| {
+                                    modal.room = Some(current_room);
+                                });
+                            }
+                        });
+                    };
+                    let room_key = CURRENT_ROOM.read().owner_key;
+                    // Members in the room: the owner plus every member record,
+                    // the same set the member panel lists.
+                    let member_count = header_room.room_state.members.members.len() + 1;
+                    // What is shown: the stored choice, else automatic by width.
+                    let members_open = crate::components::app::members_panel_shown(
+                        *MEMBERS_PANEL_OPEN.read(),
+                        *crate::components::app::WIDE_VIEWPORT.read(),
+                    );
+                    let description_expanded = expanded_description_room.read().as_ref()
+                        == room_key.as_ref()
+                        && room_key.is_some();
+                    let description_can_toggle =
+                        description_expanded || *description_overflows.read();
+                    let toggle_description = {
+                        let room_key = room_key;
+                        let toggle_gen = description_toggle_gen.clone();
+                        move || {
+                            toggle_gen.set(toggle_gen.get().wrapping_add(1));
+                            crate::util::defer(move || {
+                                // A delayed description click can land after
+                                // a room switch; it belongs to the old room.
+                                if CURRENT_ROOM.peek().owner_key != room_key {
+                                    return;
+                                }
+                                let open = expanded_description_room.peek().as_ref()
+                                    == room_key.as_ref();
+                                expanded_description_room.set(if open { None } else { room_key });
+                            });
+                        }
+                    };
                     rsx! {
-                        div { class: "flex-shrink-0 px-3 md:px-6 py-3 border-b border-border bg-panel",
-                            div { class: "flex items-center justify-between gap-2 md:gap-3 max-w-4xl mx-auto",
+                        // Full width, left-aligned like the rows below it: no
+                        // centred column leaving a void either side.
+                        div { class: "flex-shrink-0 px-3 md:pl-5 md:pr-3 py-3 border-b border-border bg-panel",
+                            div {
+                                "data-testid": "room-header-row",
+                                class: "flex items-center justify-between gap-2 md:gap-3",
                                 // Mobile: hamburger to open rooms panel. `mr-1` plus the row
                                 // `gap-2` keep this switch-rooms button clear of the room-name
                                 // tap target so a touch user does not open the room-details
                                 // modal by mistake when reaching for the room list (#402).
                                 button {
                                     // `relative` anchors the unread badge overlay.
-                                    class: "relative md:hidden flex-shrink-0 mr-1 p-2 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
+                                    class: "relative md:hidden flex-shrink-0 mr-1 p-2 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
                                     "data-testid": "hamburger-rooms-button",
                                     // The button's aria-label overrides descendant text in
                                     // accessible-name computation, so the unread count must
@@ -3824,57 +2600,152 @@ pub fn Conversation() -> Element {
                                     } else {
                                         "Open room list".to_string()
                                     },
-                                    onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Rooms),
-                                    Icon { icon: FaBars, width: 18, height: 18 }
+                                    onclick: {
+                                        let reader_position = reader_position.clone();
+                                        move |_| {
+                                            remember_reading_position(&reader_position);
+                                            crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Rooms)
+                                        }
+                                    },
+                                    {line_icon(MENU_ICON_PATH, 20)}
                                     // Unread-elsewhere badge: new messages in OTHER rooms
                                     // (and DMs) are invisible on mobile while a room fills
                                     // the screen — surface them on the room-list button.
-                                    if panel_unread() > 0 {
-                                        span {
-                                            class: "absolute top-0 right-0 flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none pointer-events-none",
-                                            "data-testid": "hamburger-unread-badge",
-                                            "aria-hidden": "true",
-                                            "{panel_unread}"
-                                        }
-                                    }
+                                    CountBadge { count: panel_unread(), position: "top-0 right-0", testid: "hamburger-unread-badge" }
                                 }
                                 // Description is a sibling of the title button, not a child:
                                 // `<a>` is interactive content and cannot be nested inside
                                 // `<button>` per the HTML spec. Nesting also bubbles link
                                 // clicks to the modal-opening onclick handler.
-                                div { class: "min-w-0 flex-1",
-                                    // Room title + notification bell on one line, so the bell
-                                    // sits right after the (i) and vertically centred with it —
-                                    // NOT at the header's far edge. The bell is a SIBLING of the
-                                    // room-details button (a <button> can't nest another
-                                    // <button>). The title button is content-sized (no `w-full`)
-                                    // so the bell hugs the (i); a long name still truncates via
-                                    // `min-w-0` + `truncate`.
+                                div { id: "room-header-column", class: "min-w-0 flex-1",
+                                    // Title on the left; `ml-auto` on the (i) pushes (i)
+                                    // and the bell to the right edge.
                                     div { class: "flex items-center gap-1 min-w-0",
                                         button {
                                             // `md:-ml-3` pulls only the LEFT hover edge outward on
-                                            // desktop (no adjacent hamburger there); the right edge
-                                            // stays put so the bell sits close to the (i). On mobile
+                                            // desktop (no adjacent hamburger there). On mobile
                                             // the negative margin is dropped so this room-details
                                             // target stays clear of the hamburger (#402).
-                                            class: "flex items-center gap-2 px-3 py-1.5 md:-ml-3 rounded-lg bg-transparent hover:bg-surface transition-colors cursor-pointer min-w-0",
+                                            class: "flex items-center px-3 py-0.5 md:-ml-3 rounded-lg bg-transparent hover:bg-surface transition-colors cursor-pointer min-w-0",
                                             title: "Room details",
-                                            onclick: move |_| {
-                                                crate::util::defer(move || {
-                                                    if let Some(current_room) = CURRENT_ROOM.read().owner_key {
-                                                        EDIT_ROOM_MODAL.with_mut(|modal| {
-                                                            modal.room = Some(current_room);
-                                                        });
-                                                    }
-                                                });
-                                            },
-                                            h2 { class: "text-lg font-semibold text-text truncate",
+                                            "data-testid": "room-title-button",
+                                            onclick: move |_| open_room_details(),
+                                            h2 { class: "text-[16px] leading-6 font-semibold text-text truncate",
                                                 "{current_room_label}"
                                             }
-                                            span {
-                                                class: "text-text-muted flex-shrink-0",
-                                                Icon { icon: FaCircleInfo, width: 16, height: 16 }
+                                        }
+                                    }
+                                    if let Some(desc_html) = current_room_description_html.read().as_ref() {
+                                        div { class: "flex items-start gap-1 min-w-0",
+                                            div {
+                                                id: "room-header-description",
+                                                "data-testid": "room-header-description",
+                                                "data-expanded": if description_expanded { "true" } else { "false" },
+                                                class: room_description_class(
+                                                    description_expanded,
+                                                    description_can_toggle,
+                                                ),
+                                                onpointerdown: {
+                                                    let pressed = description_pressed_with.clone();
+                                                    move |e: PointerEvent| {
+                                                        record_press(&pressed, e.data().pointer_type());
+                                                    }
+                                                },
+                                                onpointercancel: {
+                                                    let pressed = description_pressed_with.clone();
+                                                    move |_| {
+                                                        pressed.borrow_mut().take();
+                                                    }
+                                                },
+                                                onclick: {
+                                                    let toggle_description = toggle_description.clone();
+                                                    let toggle_gen = description_toggle_gen.clone();
+                                                    let pressed = description_pressed_with.clone();
+                                                    move |evt| {
+                                                        // Every click, the second of a
+                                                        // double-click included, cancels a
+                                                        // toggle still waiting below.
+                                                        let armed = toggle_gen.get().wrapping_add(1);
+                                                        toggle_gen.set(armed);
+                                                        let pressed_with = take_fresh_press(&pressed);
+                                                        if description_click_is_link(&evt)
+                                                            || description_click_is_multi(&evt)
+                                                            || !description_selection_is_collapsed()
+                                                            || !*description_overflows.peek()
+                                                                && !description_expanded
+                                                        {
+                                                            return;
+                                                        }
+                                                        // A finger toggles at once: a double tap
+                                                        // does not select a word. A pen waits like
+                                                        // a mouse, since a pen double-tap selects a
+                                                        // word in desktop browsers.
+                                                        if pressed_with.as_deref() == Some("touch") {
+                                                            toggle_description();
+                                                            return;
+                                                        }
+                                                        // The first click of a double-click has
+                                                        // detail 1, so it cannot be told apart
+                                                        // here. Wait out the double-click window:
+                                                        // toggling now would reflow the text under
+                                                        // the pointer, and the second click would
+                                                        // select a different word or none.
+                                                        let toggle_gen = toggle_gen.clone();
+                                                        let toggle_description = toggle_description.clone();
+                                                        let wait_ms = description_click_wait_ms();
+                                                        mark_description_click(armed, None);
+                                                        crate::util::safe_spawn_local(async move {
+                                                            crate::util::sleep(crate::util::millis(wait_ms)).await;
+                                                            let toggles = toggle_gen.get() == armed
+                                                                && description_selection_is_collapsed();
+                                                            mark_description_click(
+                                                                armed,
+                                                                Some(if toggles { "toggled" } else { "cancelled" }),
+                                                            );
+                                                            if toggles {
+                                                                toggle_description();
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                                dangerous_inner_html: "{desc_html}"
                                             }
+                                            if description_can_toggle {
+                                                button {
+                                                    "data-testid": "room-description-toggle",
+                                                    // 24px square (WCAG 2.2 target size) around a
+                                                    // 14px icon. The negative margin keeps its
+                                                    // layout height at 12px, under the 16px line,
+                                                    // so the header does not grow.
+                                                    class: "flex-shrink-0 inline-flex items-center justify-center w-6 h-6 -my-1.5 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
+                                                    "aria-expanded": if description_expanded { "true" } else { "false" },
+                                                    "aria-label": if description_expanded { "Hide room description" } else { "Show room description" },
+                                                    title: if description_expanded { "Hide room description" } else { "Show room description" },
+                                                    onclick: {
+                                                        let toggle_description = toggle_description.clone();
+                                                        move |_| toggle_description()
+                                                    },
+                                                    if description_expanded {
+                                                        {line_icon(CHEVRON_UP_ICON_PATH, 14)}
+                                                    } else {
+                                                        {line_icon(CHEVRON_DOWN_ICON_PATH, 14)}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // The room's actions, right-aligned: details, notifications,
+                                // and the members button (a toggle on desktop, the
+                                // Members view on a phone).
+                                div { class: "flex items-center gap-1 flex-shrink-0",
+                                        button {
+                                            "data-testid": "room-info-button",
+                                            class: "flex-shrink-0 p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
+                                            title: "Room details",
+                                            "aria-label": "Room details",
+                                            onclick: move |_| open_room_details(),
+                                            {line_icon(INFO_ICON_PATH, 19)}
                                         }
                                         // Per-room notification preference. Icon reflects state:
                                         // bell = notifying, bell-slash = muted; the tooltip names
@@ -3896,7 +2767,7 @@ pub fn Conversation() -> Element {
                                             rsx! {
                                         button {
                                             "data-testid": "notification-bell-button",
-                                            class: "relative flex-shrink-0 p-1.5 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
+                                            class: "relative flex-shrink-0 p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
                                             // `title` stays the MODE alone. The blocked state rides
                                             // on `aria-label` and the dot instead, so the tooltip
                                             // keeps naming exactly one thing.
@@ -3916,9 +2787,9 @@ pub fn Conversation() -> Element {
                                                 });
                                             },
                                             if mode == NotificationMode::Muted {
-                                                Icon { icon: FaBellSlash, width: 16, height: 16 }
+                                                {line_icon(BELL_OFF_ICON_PATH, 19)}
                                             } else {
-                                                Icon { icon: FaBell, width: 16, height: 16 }
+                                                {line_icon(BELL_ICON_PATH, 19)}
                                             }
                                             if blocked {
                                                 // Decorative: `aria-hidden` keeps it out of the
@@ -3935,26 +2806,58 @@ pub fn Conversation() -> Element {
                                                     // Tailwind v4 generates no colour utility for it
                                                     // and `ring-1` would fall back to `currentColor`
                                                     // — a grey ring that turns blue on hover.
-                                                    class: "absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-red-500 ring-1 ring-panel",
+                                                    class: "absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-error ring-1 ring-panel",
                                                 }
                                             }
                                         }
                                             }
                                         }
+                                    // 768px and wider: show or hide the member panel, for
+                                    // this session (`MEMBERS_PANEL_OPEN`, no localStorage):
+                                    // the opposite of what is shown now, held at any width.
+                                    button {
+                                        "data-testid": "members-panel-toggle",
+                                        class: "hidden md:inline-flex items-center gap-1 h-8 px-2 rounded-lg text-text-muted hover:text-text hover:bg-surface aria-pressed:bg-surface aria-pressed:text-text transition-colors flex-shrink-0",
+                                        title: if members_open { "Hide members" } else { "Show members" },
+                                        "aria-label": "Members, {member_count}",
+                                        "aria-pressed": if members_open { "true" } else { "false" },
+                                        "aria-controls": "members-rail",
+                                        onclick: {
+                                            let reader_position = reader_position.clone();
+                                            move |_| {
+                                                // The chat column changes width and every row
+                                                // rewraps: keep the reader on their row.
+                                                reader_position.capture_before_reflow();
+                                                let reader_position = reader_position.clone();
+                                                crate::util::defer(move || {
+                                                    reader_position.note_panel_toggle_written();
+                                                    let shown = crate::components::app::members_panel_shown(
+                                                        *MEMBERS_PANEL_OPEN.peek(),
+                                                        *crate::components::app::WIDE_VIEWPORT.peek(),
+                                                    );
+                                                    *MEMBERS_PANEL_OPEN.write() = Some(!shown);
+                                                });
+                                            }
+                                        },
+                                        {line_icon(PEOPLE_ICON_PATH, 19)}
+                                        span { class: "text-[12.5px] font-bold tabular-nums", "{member_count}" }
                                     }
-                                    if let Some(desc_html) = current_room_description_html.read().as_ref() {
-                                        div {
-                                            "data-testid": "room-header-description",
-                                            class: "prose prose-sm dark:prose-invert max-w-none text-xs text-text-muted truncate [&>p]:m-0 [&>p]:inline",
-                                            dangerous_inner_html: "{desc_html}"
-                                        }
+                                    // Phone: open the Members view.
+                                    button {
+                                        "data-testid": "header-members-button",
+                                        class: "md:hidden inline-flex items-center gap-1 h-9 px-2 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors flex-shrink-0",
+                                        title: "Members",
+                                        "aria-label": "Members, {member_count}",
+                                        onclick: {
+                                            let reader_position = reader_position.clone();
+                                            move |_| {
+                                                remember_reading_position(&reader_position);
+                                                crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Members)
+                                            }
+                                        },
+                                        {line_icon(PEOPLE_ICON_PATH, 19)}
+                                        span { class: "text-[12.5px] font-bold tabular-nums", "{member_count}" }
                                     }
-                                }
-                                // Mobile: button to open members panel
-                                button {
-                                    class: "md:hidden p-2 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors flex-shrink-0",
-                                    onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Members),
-                                    Icon { icon: FaUsers, width: 18, height: 18 }
                                 }
                             }
                         }
@@ -3962,39 +2865,49 @@ pub fn Conversation() -> Element {
                 })
             }
 
+            // Launch gate 2: owner notice for an open room under pressure.
+            OwnerNewcomerNotice {}
+
             // Message area with constrained width
             // Outer div handles flex sizing; inner div handles scrolling.
             // Combining flex-1 with overflow on the same element causes the
             // scroll container to shift behind the sidebar during re-renders.
+            // With no room, `hidden` gives the panel to the no-room footer
+            // below; the history stays mounted for the next room's opening.
             div {
-                class: "flex-1 min-h-0 relative",
+                class: if current_room_data.is_some() { "flex-1 min-h-0 relative" } else { "hidden" },
                 div {
-                    // `overflow-x-hidden` is a backstop: a kebab action menu on
-                    // a very short self message can extend a few px past the
-                    // viewport edge; clip it (trailing whitespace only — the
-                    // menu content is left-aligned and stays visible) rather
-                    // than show a horizontal scrollbar in the history. #402.
+                    // `overflow-x-hidden` is a backstop: the popovers open toward
+                    // the roomier side, so at most a few px can pass the edge;
+                    // clip that rather than show a horizontal scrollbar. #402.
                     class: "h-full overflow-y-auto overflow-x-hidden",
-                    // `overflow-anchor: none`: the pin machinery owns this
-                    // container's `scrollTop`. Browser scroll anchoring rewrites
-                    // it whenever rendered rows change above the viewport (a
-                    // window trim, date-separator churn at the window head), and
-                    // `reader_moved_up_since` then attributes the browser's
-                    // adjustment to the reader and stands the follow down —
-                    // freenet/river#501. With anchoring off, `scrollTop` only
-                    // changes through our own scrolls, the reader's, or the
-                    // browser's shrink clamp, which the guard's
-                    // `.min(max_scroll_top(..))` already accounts for. Inline
-                    // style, not a Tailwind arbitrary class, so it cannot depend
-                    // on the class scanner seeing it.
+                    // `overflow-anchor: none`: our own corrections (the
+                    // backfill restore, the head reposition, the reveal restore)
+                    // own this container's `scrollTop`. Safari before 27 has no
+                    // scroll anchoring, so relying on the browser would jump
+                    // every older-history page there by the height it adds, and
+                    // two owners of one job would fight. Inline style, not a
+                    // Tailwind arbitrary class, so it cannot depend on the class
+                    // scanner seeing it.
                     style: "overflow-anchor:none;",
                     id: "chat-scroll-container",
-                    div { class: "max-w-4xl mx-auto px-4 py-4", id: "chat-content",
+                    "data-testid": "chat-scroll-container",
+                    // Rows and their hover band span the conversation column,
+                    // which is centred on a wide window (`.conversation-column`);
+                    // the body text keeps its own 76ch measure.
+                    div { class: "py-4 conversation-column", id: "chat-content",
                     {
                         // Use memoized message groups to avoid expensive re-computation on keystrokes
                         if current_room_data.is_some() {
-                            match message_groups.read().as_ref() {
-                                Some((groups, self_member_id, member_names)) => {
+                            match message_groups.read().as_deref() {
+                                Some((
+                                    groups,
+                                    self_member_id,
+                                    member_names,
+                                    impersonation,
+                                    deputy_badges,
+                                    owner_id,
+                                )) => {
                                     // Render only the tail the reader has asked
                                     // for. Slicing BEFORE the clone is the
                                     // point: `GroupedMessage` carries the
@@ -4012,96 +2925,67 @@ pub fn Conversation() -> Element {
                                     } else {
                                         subscribed_window
                                     };
-                                    // Re-locate the anchored window by
-                                    // IDENTITY: at-cap pruning shifts every
-                                    // index, so the stored index is only a
-                                    // hint, and the head key alone can vanish
-                                    // while its neighbors survive (#505
-                                    // blockers; see `WindowAnchor` and
-                                    // `relocate_window`).
-                                    let prev_anchor = window_anchor.borrow().clone();
-                                    let relocated = prev_anchor.as_ref().map(|a| {
-                                        relocate_window(groups.len(), a, |i, key| {
-                                            display_item_key_matches(&groups[i], key)
-                                        })
-                                    });
-                                    let history_window = HistoryWindow::resolve(
-                                        groups.len(),
-                                        requested_window,
-                                        relocated.as_ref().map(|r| r.start),
+                                    // Before the range resolves, so a follow
+                                    // selects the latest range in this render.
+                                    #[cfg(target_arch = "wasm32")]
+                                    follow_arrival_at_end(
+                                        groups,
+                                        CURRENT_ROOM.peek().owner_key,
+                                        &reader_position,
                                     );
-                                    // Was rendered content at or above the new
-                                    // head removed in this very patch? True
-                                    // when the old head is gone (pruned,
-                                    // deleted, or re-keyed by a drained first
-                                    // message) or now sits BEFORE the window
-                                    // (ceiling trim). A parked reader needs
-                                    // their offset compensated for it — the
-                                    // `head_reposition` effect's job.
-                                    let head_removed = match &relocated {
-                                        None => false,
-                                        Some(r) => {
-                                            !r.head_survived
-                                                || history_window.start > r.start
+                                    let (history_window, head_removed) = resolve_rendered_range(
+                                        groups,
+                                        requested_window,
+                                        CURRENT_ROOM.peek().owner_key,
+                                        &reader_position,
+                                    );
+                                    // A request about to move the view anyway
+                                    // needs no compensation.
+                                    if head_removed && reader_position.request.get().is_none() {
+                                        // The DOM still shows the previous
+                                        // render here.
+                                        #[cfg(target_arch = "wasm32")]
+                                        reader_position.capture_before_patch();
+                                    }
+                                    let withheld_newer = groups.len() - history_window.end;
+                                    let groups =
+                                        groups[history_window.start..history_window.end].to_vec();
+                                    let self_member_id = *self_member_id;
+                                    let owner_id = *owner_id;
+                                    // One copy shared by every group, which clone the pointer.
+                                    let member_names = Rc::new(member_names.clone());
+                                    let impersonation = impersonation.clone();
+                                    let deputy_badges = deputy_badges.clone();
+                                    // This viewer's avatar hue for each author in the
+                                    // rendered range, under the room's salt. No salt
+                                    // (the viewer's seed not read yet, or unreadable)
+                                    // leaves every avatar neutral; there is
+                                    // deliberately no other source (`avatar_salt.rs`).
+                                    let author_hues: HashMap<MemberId, u16> = {
+                                        let owner_vk = CURRENT_ROOM.peek().owner_key;
+                                        let salt = owner_vk.and_then(|vk| {
+                                            crate::avatar_salt::ensure_avatar_salt(vk.to_bytes());
+                                            // A contended read anchors and nudges, so
+                                            // the nudge renders this again (#555).
+                                            crate::avatar_salt::salt_for_render(&vk.to_bytes())
+                                        });
+                                        match (salt, owner_vk, current_room_data.as_ref()) {
+                                            (Some(salt), Some(owner_vk), Some(rd)) => groups
+                                                .iter()
+                                                .filter_map(|item| match item {
+                                                    DisplayItem::Messages(g) => Some(g.author_id),
+                                                    DisplayItem::Event(_) => None,
+                                                })
+                                                .collect::<HashSet<MemberId>>()
+                                                .into_iter()
+                                                .filter_map(|author| {
+                                                    avatar::member_vk_bytes(&rd.room_state, &owner_vk, author)
+                                                        .map(|vk| (author, avatar::display_hue(&salt, &vk)))
+                                                })
+                                                .collect(),
+                                            _ => HashMap::new(),
                                         }
                                     };
-                                    if head_removed {
-                                        // Capture a surviving row's PRE-patch
-                                        // offset, AND the container's
-                                        // pre-patch scrollTop; the DOM still
-                                        // shows the previous render here. The
-                                        // probe row is not necessarily the
-                                        // head itself: a re-keyed head group
-                                        // has no pre-patch row under its new
-                                        // key (#505 re-review blocker; see
-                                        // `select_reposition_probe`). The
-                                        // scroll offset is captured because
-                                        // the browser clamps it down before
-                                        // the effect can read it when the
-                                        // patch shortens the content (#505
-                                        // delta review).
-                                        #[cfg(target_arch = "wasm32")]
-                                        if let (Some((key, pre_top)), Some(container)) = (
-                                            select_reposition_probe(
-                                                groups[history_window.start..]
-                                                    .iter()
-                                                    .map(display_item_key),
-                                                first_history_row_offset,
-                                            ),
-                                            chat_scroll_container(),
-                                        ) {
-                                            *reposition_pending.borrow_mut() =
-                                                Some((key, pre_top, container.scroll_top()));
-                                        }
-                                    }
-                                    // Remember where this render started so the
-                                    // NEXT one grows instead of sliding (#501).
-                                    // Cell/RefCell writes during render are
-                                    // fine: inter-render memory, nothing
-                                    // renders from them, and re-resolving with
-                                    // the values just written is a fixed point.
-                                    *window_anchor.borrow_mut() = Some(WindowAnchor {
-                                        keys: groups[history_window.start..]
-                                            .iter()
-                                            .take(WINDOW_ANCHOR_KEYS)
-                                            .map(display_item_key)
-                                            .collect(),
-                                        index: history_window.start,
-                                    });
-                                    // What the backfill growth step grows FROM
-                                    // (#505 blocker 2; see `grown_window`).
-                                    window_rendered
-                                        .set(groups.len() - history_window.start);
-                                    // Tell the settle handler whether a
-                                    // bottom-settle trim would shrink anything.
-                                    window_overgrown.set(
-                                        requested_window > INITIAL_WINDOW_ITEMS
-                                            || groups.len() - history_window.start
-                                                > INITIAL_WINDOW_ITEMS,
-                                    );
-                                    let groups = groups[history_window.start..].to_vec();
-                                    let self_member_id = *self_member_id;
-                                    let member_names = member_names.clone();
                                     // Room limits for the in-place edit form's
                                     // encoded-size gate (same measure the
                                     // contract enforces on the edit action).
@@ -4147,193 +3031,161 @@ pub fn Conversation() -> Element {
                                         rows
                                     };
                                     Some(rsx! {
-                                        // Backfill trigger, rendered only while
-                                        // older items are held back. Once the
-                                        // whole room is on screen it leaves the
-                                        // DOM, and with it the observer — so a
-                                        // fully-read room behaves exactly as
-                                        // before.
-                                        //
-                                        // Deliberately OUTSIDE the `space-y-4`
-                                        // list: as a child it would take the
-                                        // first row's place, pushing that row
-                                        // down by the 1rem gap and shifting the
-                                        // history by that much every time the
-                                        // sentinel appeared or (on the last
-                                        // backfill) disappeared.
-                                        // Gated on the opening snap having
-                                        // landed as well: a >window room's
-                                        // first render sits at `scrollTop = 0`
-                                        // until the snap runs, and a sentinel
-                                        // mounted during that beat fires from
-                                        // the top of the history and cascades
-                                        // the backfill (#501 H2). Mounting it
-                                        // after the snap means its first
-                                        // observation sees the view at the
-                                        // bottom, far below the strip. The
-                                        // room-change check covers the one
-                                        // render where `opening_snap_done` is
-                                        // still the PREVIOUS room's true —
-                                        // its reset only lands in the effect
-                                        // pass after this render.
+                                        // Backfill trigger while older items
+                                        // are held back; see `BACKFILL_LEAD_PX`.
+                                        // Outside the history list, so it
+                                        // adds no row of its own to the
+                                        // history. Waits for the opening snap
+                                        // (see `opening_snap_done`) and for
+                                        // that signal's room-change reset.
                                         if history_window.has_older
                                             && opening_snap_done()
                                             && !room_changed_this_render
                                         {
-                                            // Zero-height anchor; the sentinel
-                                            // inside it is absolutely
-                                            // positioned, so it contributes no
-                                            // layout at all.
+                                            // Zero-height wrapper: the strip
+                                            // inside adds no layout.
                                             div { style: "position:relative;height:0;",
                                                 div {
                                                     id: "top-backfill-sentinel",
-                                                    // A STRIP spanning the top
-                                                    // BACKFILL_LEAD_PX of the
-                                                    // history, so the backfill
-                                                    // fires as the reader
-                                                    // approaches the end of what
-                                                    // is rendered rather than
-                                                    // when they hit it — and
-                                                    // still fires at scrollTop 0
-                                                    // on a viewport shorter than
-                                                    // the lead. See
-                                                    // `BACKFILL_LEAD_PX` for why
-                                                    // a point marker fails.
-                                                    // Inline style, not a
-                                                    // Tailwind arbitrary value:
-                                                    // the class scanner does not
-                                                    // see class names built
-                                                    // inside rsx.
+                                                    // Inline style: the class
+                                                    // scanner does not see class
+                                                    // names built inside rsx.
                                                     style: "position:absolute;top:0;height:{BACKFILL_LEAD_PX}px;width:1px;",
-                                                    onvisible: move |evt| {
-                                                        if evt.data().is_intersecting().unwrap_or(false) {
-                                                            // Capture BEFORE the re-render so the
-                                                            // restore effect can put the reader back
-                                                            // on the row they were looking at: the
-                                                            // current head row's identity + offset
-                                                            // (the measured probe), plus scroll
-                                                            // geometry (offset to restore from, and
-                                                            // the height-delta fallback). See
-                                                            // `BackfillAnchor`.
-                                                            #[cfg(target_arch = "wasm32")]
-                                                            if let (
-                                                                Some(container),
-                                                                Some((probe_key, probe_top)),
-                                                            ) = (
-                                                                chat_scroll_container(),
-                                                                first_history_row_identity(),
-                                                            ) {
-                                                                *backfill_anchor.borrow_mut() =
-                                                                    Some(BackfillAnchor {
-                                                                        probe_key,
-                                                                        probe_top,
-                                                                        scroll_top: container
-                                                                            .scroll_top(),
-                                                                        scroll_height: container
-                                                                            .scroll_height(),
-                                                                    });
+                                                    onvisible: {
+                                                        let reader_position = reader_position.clone();
+                                                        move |evt: dioxus::prelude::Event<VisibleData>| {
+                                                            if evt.data().is_intersecting().unwrap_or(false) {
+                                                                // Before the re-render; see
+                                                                // `restore_after_patch`.
+                                                                #[cfg(target_arch = "wasm32")]
+                                                                reader_position.capture_before_patch();
+                                                                // See `grown_window`.
+                                                                window_items.with_mut(|n| {
+                                                                    *n = grown_window(*n, reader_position.window_rendered.get())
+                                                                });
                                                             }
-                                                            // Grow from the RENDERED size, not the
-                                                            // requested one: arrivals grow an anchored
-                                                            // window past the request, and growing from
-                                                            // the stale request can reveal zero new rows
-                                                            // — the sentinel then never re-fires and
-                                                            // paging dead-ends (#505 blocker 2; see
-                                                            // `grown_window`).
-                                                            window_items.with_mut(|n| {
-                                                                *n = grown_window(*n, window_rendered.get())
-                                                            });
                                                         }
                                                     },
                                                 }
                                             }
                                         }
                                         div {
-                                            class: "space-y-4",
+                                            // `.msg-history` (main.css) spaces the items and
+                                            // cancels the newest row's bottom padding.
+                                            class: "msg-history",
                                             // Stable automation hook for the
                                             // history rows (AGENTS.md test-id
                                             // rule); additive markup only.
                                             "data-testid": "conversation-history",
+                                            // Newer items withheld below the
+                                            // reader, for tests (additive markup).
+                                            "data-newer-withheld": "{withheld_newer}",
                                             {rows.into_iter().map({
-                                                let handle_toggle_reaction = handle_toggle_reaction.clone();
                                                 let member_names = member_names.clone();
+                                                let impersonation = impersonation.clone();
+                                                let deputy_badges = deputy_badges.clone();
+                                                let author_hues = author_hues.clone();
                                                 move |row| {
-                                                let handle_toggle_reaction = handle_toggle_reaction.clone();
-                                                let handle_edit_message = handle_edit_message.clone();
                                                 let member_names = member_names.clone();
+                                                let impersonation = impersonation.clone();
+                                                let deputy_badges = deputy_badges.clone();
                                                 match row {
                                                     DisplayRow::DateSeparator { key, label } => rsx! {
+                                                        // A hairline with the label (`.msg-day`).
                                                         div {
                                                             key: "{key}",
-                                                            class: "flex justify-center py-2",
-                                                            span {
-                                                                class: "text-xs font-medium text-text-muted bg-surface px-3 py-1 rounded-full",
-                                                                "{label}"
-                                                            }
+                                                            "data-testid": "date-separator",
+                                                            class: "msg-day",
+                                                            "{label}"
                                                         }
                                                     },
                                                     DisplayRow::Item(DisplayItem::Event(summary)) => {
-                                                        let text = format_event_summary(&summary.names);
+                                                        let (names, rest) = event_summary_parts(&summary.names);
+                                                        let time = format_utc_as_local_time(summary.last_time.timestamp_millis());
                                                         let key = summary.id.clone();
                                                         rsx! {
                                                             div {
                                                                 key: "{key}",
-                                                                // Identity tag for the
-                                                                // head-reposition machinery
-                                                                // (`history_row_offset_top`).
                                                                 "data-item-key": "{key}",
-                                                                class: "flex justify-center py-1",
-                                                                span {
-                                                                    class: "text-xs text-text-muted italic",
-                                                                    "{text}"
+                                                                // For `capture_reading_anchor`.
+                                                                "data-anchor-key": "{key}",
+                                                                "data-testid": "join-notice",
+                                                                class: "msg-event",
+                                                                span { class: "msg-gutter", {line_icon(JOIN_ICON_PATH, 14)} }
+                                                                span { class: "min-w-0 [overflow-wrap:anywhere]",
+                                                                    if names.is_empty() {
+                                                                        // "N people joined" names them on
+                                                                        // hover (`title`) and on a tap or
+                                                                        // click, which opens the list
+                                                                        // below. A native `details` keeps
+                                                                        // the open state in the DOM, so a
+                                                                        // re-render does not close it.
+                                                                        details { class: "join-names",
+                                                                            summary {
+                                                                                "data-testid": "join-notice-toggle",
+                                                                                title: "{join_names_list(&summary.names)}",
+                                                                                span { class: "join-names-count", "{rest}" }
+                                                                                " · {time}"
+                                                                            }
+                                                                            // One span per name, the separators
+                                                                            // muted, so a nickname holding ", "
+                                                                            // does not read as two people.
+                                                                            div {
+                                                                                "data-testid": "join-notice-names",
+                                                                                class: "join-names-list",
+                                                                                for (i, name) in summary.names.iter().enumerate() {
+                                                                                    if i > 0 { ", " }
+                                                                                    span { class: "join-name", "{name}" }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        if let Some(first) = names.first() {
+                                                                            span { class: "font-bold text-text-secondary", "{first}" }
+                                                                        }
+                                                                        if let Some(second) = names.get(1) {
+                                                                            " and "
+                                                                            span { class: "font-bold text-text-secondary", "{second}" }
+                                                                        }
+                                                                        "{rest} · {time}"
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     DisplayRow::Item(DisplayItem::Messages(group)) => {
                                                         let key = group.messages[0].id.clone();
+                                                        let author_hue = author_hues.get(&group.author_id).copied();
                                                         rsx! {
                                                             // The wrapper exists to carry
-                                                            // `data-item-key` — the identity
-                                                            // the head-reposition machinery
-                                                            // locates rows by — since a
+                                                            // `data-item-key`, which marks the
+                                                            // item rows the scroll code
+                                                            // measures, since a
                                                             // component cannot carry a DOM
                                                             // attribute directly. It is the
                                                             // keyed list child, so diffing
-                                                            // and `space-y-4` spacing are
-                                                            // unchanged.
+                                                            // is unchanged.
                                                             div {
                                                                 key: "{key}",
                                                                 "data-item-key": "{key}",
+                                                                class: "msg-group",
                                                                 MessageGroupComponent {
                                                                 group: group,
                                                                 self_member_id: self_member_id,
                                                                 member_names: member_names,
+                                                                impersonation: impersonation,
+                                                                deputy_badges: deputy_badges,
+                                                                owner_id: owner_id,
                                                                 max_message_size: edit_max_size,
                                                                 is_private: edit_is_private,
                                                                 edit_trigger: edit_trigger,
-                                                                on_react: move |(msg_id, emoji)| {
-                                                                    handle_toggle_reaction(msg_id, emoji);
-                                                                },
-                                                                on_request_delete: move |msg_id| {
-                                                                    pending_delete.set(Some(msg_id));
-                                                                },
-                                                                on_edit: move |(msg_id, new_text)| {
-                                                                    handle_edit_message(msg_id, new_text);
-                                                                },
-                                                                on_reply: move |ctx: ReplyContext| {
-                                                                    replying_to.set(Some(ctx));
-                                                                    if let Some(window) = web_sys::window() {
-                                                                        if let Some(doc) = window.document() {
-                                                                            if let Some(el) = doc.get_element_by_id("message-input") {
-                                                                                if let Some(el) = el.dyn_ref::<web_sys::HtmlElement>() {
-                                                                                    let _ = el.focus();
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                },
-                                                                open_action_menu: open_action_menu,
+                                                                on_react: on_group_react,
+                                                                on_request_delete: on_group_request_delete,
+                                                                on_edit: on_group_edit,
+                                                                on_reply: on_group_reply,
+                                                                author_hue: author_hue,
+                                                                reactions: reaction_surfaces,
+                                                                held: held_marks.read().clone(),
                                                                 }
                                                             }
                                                         }
@@ -4341,75 +3193,131 @@ pub fn Conversation() -> Element {
                                                 }
                                             }})}
                                         }
+                                        // Newer-history trigger, mirroring the
+                                        // backfill strip at the bottom of a
+                                        // held range. Its rows land below the
+                                        // view; a start slide past the ceiling
+                                        // is compensated by the head reposition.
+                                        if history_window.has_newer
+                                            && opening_snap_done()
+                                            && !room_changed_this_render
+                                        {
+                                            div { style: "position:relative;height:0;",
+                                                div {
+                                                    id: "bottom-newer-sentinel",
+                                                    style: "position:absolute;bottom:0;height:{BACKFILL_LEAD_PX}px;width:1px;",
+                                                    onvisible: {
+                                                        let reader_position = reader_position.clone();
+                                                        move |evt: dioxus::prelude::Event<VisibleData>| {
+                                                            if !evt.data().is_intersecting().unwrap_or(false) {
+                                                                return;
+                                                            }
+                                                            // The reading position bounds the slide.
+                                                            remember_reading_position(&reader_position);
+                                                            reader_position.extend_newer.set(true);
+                                                            // A small `window` lets the ceiling slide
+                                                            // the start behind a reader paging down.
+                                                            window_items.set(INITIAL_WINDOW_ITEMS);
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
                                     })
                                 }
-                                None => Some(rsx! {
-                                    div { class: "flex flex-col items-center justify-center h-64 text-text-muted",
-                                        p { "No messages yet. Start the conversation!" }
-                                    }
-                                })
+                                None => {
+                                    // No rows: nothing to hold at the end.
+                                    reader_position.forget_range();
+                                    Some(rsx! {
+                                        div { class: "flex flex-col items-center justify-center h-64 text-text-muted",
+                                            p { "No messages yet. Start the conversation!" }
+                                        }
+                                    })
+                                }
                             }
                         } else {
+                            reader_position.forget_range();
                             None
                         }
                     }
-                }
-                    // Invisible sentinel near the bottom of the scroll container.
-                    // An IntersectionObserver watches this element instead of using
-                    // onscroll, which avoids per-scroll-event DOM queries that cause
-                    // scroll jank on mobile (see issue #151).
+                    // The sender's own messages still being signed, or that
+                    // failed, below the newest message (`pending_sends.rs`).
+                    // Not under a held range: they belong after the latest
+                    // message, and an own send requests the latest range.
+                    if let Some((room, author)) = current_room_data
+                        .as_ref()
+                        .and_then(|r| Some((r.owner_vk, r.self_verifying_key()?)))
+                    {
+                        if !reader_position.has_newer.get() {
+                            PendingSends { room, author }
+                        }
+                    }
+                    // Invisible sentinel right under the newest rendered row,
+                    // after the history list and above `#chat-content`'s bottom
+                    // padding, so its top edge is that row's bottom (the
+                    // newer-history strip before it has no height). Watched by
+                    // `observe_newest` and measured by `HistoryDom::end_seen`.
                     div {
                         id: "bottom-sentinel",
                         class: "h-px pointer-events-none",
                     }
+                }
             }
-                // Scroll-to-latest button (#402): shown whenever the user is not
-                // pinned to the bottom of the history. Reuses the `is_at_bottom`
-                // IntersectionObserver state, so it appears after scrolling up
-                // (e.g. reading back through a long, multi-room history) and
-                // hides once the newest message is in view. Handy on every
-                // device but especially on touch, where there is no scrollbar
-                // to drag.
-                if !is_at_bottom() {
-                    button {
-                        class: "absolute bottom-4 right-4 z-30 flex items-center justify-center w-10 h-10 rounded-full bg-panel shadow-lg border border-border text-text-muted hover:text-accent transition-colors",
-                        "aria-label": "Scroll to latest messages",
-                        "data-testid": "scroll-to-bottom",
-                        // Do NOT optimistically set `is_at_bottom` here: the
-                        // IntersectionObserver flips it (hiding the button) once
-                        // the sentinel actually reaches view. Setting it eagerly
-                        // would leave the button hidden if the user interrupts
-                        // the smooth scroll before reaching the bottom (the
-                        // observer emits no new change and stays quiet). #402.
-                        onclick: move |_| {
-                            // Asking for the newest message is the clearest
-                            // possible statement of intent, so this re-arms the
-                            // pin (inside `scroll_history_to_bottom`) even
-                            // though the button itself renders off the
-                            // IntersectionObserver.
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let pinned_to_bottom = pinned_to_bottom.clone();
-                                let last_scroll_top = last_scroll_top.clone();
-                                crate::util::safe_spawn_local(async move {
-                                    scroll_history_to_bottom(
-                                        &pinned_to_bottom,
-                                        &last_scroll_top,
-                                        web_sys::ScrollBehavior::Smooth,
-                                    );
+                // Latest (#402): shown while the newest message's bottom is off
+                // screen, or a held range withholds newer items.
+                if !newest_in_view() || reader_position.has_newer.get() {
+                    // In the conversation column's frame, so Latest sits at the
+                    // column's corner on a wide window and the panel's otherwise.
+                    // The frame takes no hits; the button does.
+                    div { class: "absolute inset-0 pointer-events-none",
+                    div { "data-testid": "latest-frame", class: "conversation-column relative h-full",
+                    span { class: "pointer-events-auto",
+                    LatestButton {
+                        aria_label: "Scroll to latest messages",
+                        test_id: "scroll-to-bottom",
+                        onclick: {
+                            let reader_position = reader_position.clone();
+                            move |_| {
+                            // The newest message isn't rendered: request the
+                            // latest range; the request completes after the
+                            // render that swaps it in.
+                            if reader_position.has_newer.get() {
+                                let reader_position = reader_position.clone();
+                                let mut window_items = window_items;
+                                crate::util::defer(move || {
+                                    reader_position.request_end(CURRENT_ROOM.peek().owner_key);
+                                    window_items.set(INITIAL_WINDOW_ITEMS);
                                 });
+                            } else {
+                                #[cfg(target_arch = "wasm32")]
+                                if let Some(container) = ROOM_HISTORY.container() {
+                                    land_at_end(&reader_position, &container);
+                                }
                             }
-                        },
-                        Icon { icon: FaChevronDown, width: 18, height: 18 }
+                        }},
+                    }
+                    }
+                    }
                     }
                 }
+            }
+
+            // The one reaction picker, opened by a message's footer React.
+            ReactionPicker { surfaces: reaction_surfaces, on_react: on_group_react }
+            // Below 48rem: the message sheet a row tap, its + or its entry
+            // opens, and what closes it at 48rem, outside the chat or across
+            // a re-key (`mobile_surface.rs`).
+            MobileMessageSheet { surfaces: reaction_surfaces, on_react: on_group_react, on_action: on_mobile_action }
+            MobileSurfaceGuard {
+                surfaces: reaction_surfaces,
+                contract_key: current_room_data.as_ref().map(|room| room.contract_key),
             }
 
             // Message input or status
             {
                 // Find user's most recent message for up-arrow-to-edit
                 let request_edit_last = move |_| {
-                    if let Some((groups, _, _)) = message_groups.read().as_ref() {
+                    if let Some((groups, _, _, _, _, _)) = message_groups.read().as_deref() {
                         for item in groups.iter().rev() {
                             if let DisplayItem::Messages(group) = item {
                                 if group.is_self {
@@ -4426,52 +3334,85 @@ pub fn Conversation() -> Element {
                 // A room still awaiting its initial sync can reach a terminal
                 // `RoomSyncStatus::Error` — most importantly the bounded
                 // contract-absent case (freenet/river#290), but also a failed
-                // GET/PUT send (WebSocket/API error). The spinner below is gated
+                // GET/PUT send (WebSocket/API error). The loading indicator below is gated
                 // on `is_awaiting_initial_sync()`, which stays true while the
                 // room holds placeholder state — so without this check it would
-                // spin forever. Surface the STORED error message (not a
+                // spin forever. Surface the STORED error report (not a
                 // hardcoded "not found") so WebSocket/API failures are not
-                // misreported as the room being removed.
+                // misreported as the room being removed: its short label,
+                // explained on hover/focus, with its diagnostics a click away.
                 //
                 // Scoped to rooms that are STILL awaiting initial sync: a room
                 // that already synced real state and later hit some other
                 // `Error` (e.g. a transient PUT failure) is handled by the
                 // normal `Some(room_data)` arm below.
-                let initial_sync_error_msg: Option<String> =
+                let initial_sync_error: Option<ErrorReport> =
                     current_room_data.as_ref().and_then(|room_data| {
                         if !room_data.is_awaiting_initial_sync() {
                             return None;
                         }
-                        match SYNC_INFO
-                            .try_read()
-                            .ok()
-                            .and_then(|si| si.get_sync_status(&room_data.owner_vk).cloned())
-                        {
-                            Some(RoomSyncStatus::Error(msg)) => Some(msg),
+                        // A contended read neither returns the status nor
+                        // subscribes to SYNC_INFO, so without a retry the
+                        // banner would show loading dots until something
+                        // unrelated re-rendered (freenet/river#555). The
+                        // anchor keeps this render subscribed to the nudge.
+                        crate::util::signal_guard::anchor();
+                        let read = if banner_sync_read_fails() {
+                            None
+                        } else {
+                            SYNC_INFO.try_read().ok()
+                        };
+                        let status = match read {
+                            Some(si) => si.get_sync_status(&room_data.owner_vk).cloned(),
+                            None => {
+                                #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+                                crate::test_hooks::note_banner_read_failed();
+                                crate::util::signal_guard::schedule_nudge();
+                                None
+                            }
+                        };
+                        match status {
+                            Some(RoomSyncStatus::Error(report)) => Some(report),
                             _ => None,
                         }
                     });
 
                 match current_room_data.as_ref() {
-                    Some(_) if initial_sync_error_msg.is_some() => {
-                        let msg = initial_sync_error_msg.unwrap_or_default();
+                    Some(_) if initial_sync_error.is_some() => {
+                        let report = initial_sync_error.unwrap();
                         rsx! {
-                            div { class: "px-4 py-3 mx-4 mb-4 bg-error-bg rounded-lg text-sm text-red-700 dark:text-red-400 flex items-center gap-3",
-                                Icon { width: 16, height: 16, icon: FaTriangleExclamation }
-                                span { "{msg}" }
+                            div { class: "px-4 mb-4",
+                                WithTooltip {
+                                    tip: report.summary.clone(),
+                                    copy: report.diagnostics(),
+                                    class: "w-full px-4 py-3 bg-error-bg rounded-lg text-sm text-danger flex items-center gap-3 text-left",
+                                    test_id: "room-sync-error",
+                                    Icon { width: 16, height: 16, icon: FaTriangleExclamation }
+                                    span { "{report.label}" }
+                                }
                             }
                         }
                     },
                     Some(room_data) if room_data.is_awaiting_initial_sync() => {
                         rsx! {
                             div { class: "px-4 py-3 mx-4 mb-4 bg-surface rounded-lg text-sm text-text-muted flex items-center gap-3",
-                                div { class: "animate-spin w-4 h-4 border-2 border-accent border-t-transparent rounded-full" }
-                                span { "Syncing room state from the network... You'll be able to send messages once sync completes." }
+                                SmallDots { test_id: "room-sync-banner-dots" }
+                                span { "Syncing room state from the network. You'll be able to send messages once sync completes." }
                             }
                         }
                     },
                     Some(room_data) => {
                         match room_data.can_participate() {
+                            // Same shape as the notices below: a private room's
+                            // messages are encrypted with its secret, and a
+                            // message sent without it would not be admitted.
+                            Ok(()) if room_data.missing_room_secret() => rsx! {
+                                div {
+                                    "data-testid": "missing-room-secret-notice",
+                                    class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
+                                    "This private room's key hasn't reached this device yet, so you can't send messages here until it does."
+                                }
+                            },
                             Ok(()) => {
                                 let max_msg_size = room_data.room_state.configuration.configuration.max_message_size;
                                 let room_is_private = room_data.is_private();
@@ -4482,11 +3423,9 @@ pub fn Conversation() -> Element {
                                 // Option so an absent key would merely leave
                                 // self in the mention list instead of panicking.
                                 let self_id = room_data.self_member_id();
-                                let mut mention_members: Vec<(MemberId, String)> = room_data
-                                    .room_state
-                                    .member_info
-                                    .member_info
-                                    .iter()
+                                let mut mention_members: Vec<(MemberId, String)> =
+                                    present_member_infos(&room_data.room_state)
+                                    .into_iter()
                                     .filter(|ami| Some(ami.member_info.member_id) != self_id)
                                     .map(|ami| {
                                         (
@@ -4505,9 +3444,13 @@ pub fn Conversation() -> Element {
                                 mention_members
                                     .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
                                 rsx! {
+                                    // Only for a newcomer in an open room: what the
+                                    // 2-message limit is, and which of their own
+                                    // messages it dropped (#1119).
+                                    newcomer_limit::NewcomerLimitNotice { room: room_data.owner_vk }
                                     MessageInput {
                                         handle_send_message: move |msg: (String, Option<ReplyContext>)| {
-                                            let mut handle = handle_send_message.clone();
+                                            let handle = handle_send_message.clone();
                                             handle(msg)
                                         },
                                         replying_to: replying_to,
@@ -4524,17 +3467,32 @@ pub fn Conversation() -> Element {
                                 // absent — so this is Some. Matched rather than
                                 // unwrapped so an absent key renders nothing
                                 // instead of panicking the whole conversation.
-                                match room_data.self_verifying_key() {
-                                    Some(user_vk) => rsx! {
+                                // An open-admission member the room pruned: the
+                                // next message re-admits with the same key.
+                                let readmit_note = if room_data.is_pruned_open_member() {
+                                    crate::public_join::readmit_note_for(room_data)
+                                } else {
+                                    None
+                                };
+                                match (readmit_note, room_data.self_verifying_key()) {
+                                    (Some(note), _) => rsx! {
+                                        crate::components::viewed_room::JoinComposer {
+                                            key: "{crate::public_room::owner_key_b58(&room_data.owner_vk)}",
+                                            owner_vk: room_data.owner_vk,
+                                            note,
+                                            readmit: true,
+                                        }
+                                    },
+                                    (None, Some(user_vk)) => rsx! {
                                         NotMemberNotification {
                                             user_verifying_key: user_vk
                                         }
                                     },
-                                    None => rsx! {},
+                                    (None, None) => rsx! {},
                                 }
                             },
                             Err(SendMessageError::UserBanned) => rsx! {
-                                div { class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-red-700 dark:text-red-400 rounded-lg text-sm",
+                                div { class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
                                     "You have been banned from sending messages in this room."
                                 }
                             },
@@ -4543,7 +3501,7 @@ pub fn Conversation() -> Element {
                             // `NotMemberNotification` cannot be used here — it
                             // needs the verifying key, which is what is missing.
                             Err(SendMessageError::IdentityUnavailable) => rsx! {
-                                div { class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-red-700 dark:text-red-400 rounded-lg text-sm",
+                                div { class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
                                     "This device doesn't hold your key for this room, so you can't send messages here."
                                 }
                             },
@@ -4564,18 +3522,11 @@ pub fn Conversation() -> Element {
                                     "Open room list".to_string()
                                 },
                                 onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Rooms),
-                                Icon { icon: FaBars, width: 18, height: 18 }
+                                {line_icon(MENU_ICON_PATH, 20)}
                                 // Same unread-elsewhere badge as the room-header
                                 // hamburger; with no room selected every room's
                                 // unread (plus DMs) counts.
-                                if panel_unread() > 0 {
-                                    span {
-                                        class: "absolute top-0 right-0 flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-accent text-white text-[10px] font-semibold leading-none pointer-events-none",
-                                        "data-testid": "hamburger-unread-badge",
-                                        "aria-hidden": "true",
-                                        "{panel_unread}"
-                                    }
-                                }
+                                CountBadge { count: panel_unread(), position: "top-0 right-0", testid: "hamburger-unread-badge" }
                             }
                         }
                         // freenet/river#509: this panel is the ONLY thing a
@@ -4602,15 +3553,15 @@ pub fn Conversation() -> Element {
                         // its `Loading` default indefinitely — `begin_load_attempt`,
                         // which arms the 60s backstop, runs only after a
                         // successful connect — so without the pill that user
-                        // would watch a spinner with nothing telling them the
-                        // socket is down (#509 review).
+                        // would watch loading dots with nothing telling them the
+                        // socket is down (#509).
                         match crate::components::room_list::current_room_list_display() {
                             crate::components::room_list::RoomListDisplay::Loading => rsx! {
                                 div {
                                     class: "flex-1 flex flex-col items-center justify-center gap-3 text-center p-8",
                                     "data-testid": "conversation-rooms-loading",
-                                    div { class: "animate-spin w-6 h-6 border-2 border-text-muted border-t-transparent rounded-full" }
-                                    span { class: "text-sm text-text-muted", "Loading your rooms…" }
+                                    WaveDots { test_id: "conversation-rooms-loading-dots" }
+                                    span { class: "text-sm text-text-muted", "Loading your rooms" }
                                     NoRoomFooter {}
                                 }
                             },
@@ -4618,8 +3569,8 @@ pub fn Conversation() -> Element {
                                 div {
                                     class: "flex-1 flex flex-col items-center justify-center gap-3 text-center p-8",
                                     "data-testid": "conversation-rooms-migrating",
-                                    div { class: "animate-spin w-6 h-6 border-2 border-text-muted border-t-transparent rounded-full" }
-                                    span { class: "text-sm text-text-muted", "Migrating your rooms…" }
+                                    WaveDots { test_id: "conversation-rooms-migrating-dots" }
+                                    span { class: "text-sm text-text-muted", "Migrating your rooms" }
                                     span { class: "text-xs text-text-muted opacity-70", "(one-time step after an update)" }
                                     NoRoomFooter {}
                                 }
@@ -4675,30 +3626,30 @@ pub fn Conversation() -> Element {
             if pending_delete.read().is_some() {
                 div {
                     class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
-                    onclick: move |_| pending_delete.set(None),
+                    onclick: move |_| crate::util::defer(move || pending_delete.set(None)),
                     div {
-                        class: "bg-panel rounded-lg shadow-xl p-6 max-w-sm mx-4",
+                        class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",
                         onclick: move |e| e.stop_propagation(),
-                        h3 { class: "text-lg font-semibold text-text mb-2",
+                        h3 { class: "text-[16px] font-semibold text-text mb-2",
                             "Delete Message?"
                         }
-                        p { class: "text-text-muted text-sm mb-4",
+                        p { class: "text-text-muted text-[13px] mb-4",
                             "This action cannot be undone. The message will be permanently deleted."
                         }
                         div { class: "flex gap-3 justify-end",
                             button {
-                                class: "px-4 py-2 rounded-lg bg-surface hover:bg-surface/80 text-text transition-colors",
-                                onclick: move |_| pending_delete.set(None),
+                                class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
+                                onclick: move |_| crate::util::defer(move || pending_delete.set(None)),
                                 "Cancel"
                             }
                             button {
-                                class: "px-4 py-2 rounded-lg bg-red-500 hover:bg-red-600 text-white transition-colors",
+                                class: "px-4 py-2 rounded-lg bg-danger hover:bg-danger-hover text-white transition-colors",
                                 onclick: move |_| {
-                                    let msg_id_opt = pending_delete.read().clone();
+                                    let msg_id_opt = pending_delete.peek().clone();
                                     if let Some(msg_id) = msg_id_opt {
                                         handle_delete_message(msg_id);
                                     }
-                                    pending_delete.set(None);
+                                    crate::util::defer(move || pending_delete.set(None));
                                 },
                                 "Delete"
                             }
@@ -4710,6 +3661,496 @@ pub fn Conversation() -> Element {
     }
 }
 
+/// Position of an open reactor list. Stored as one signal so the flip, the
+/// anchor, and the caps update together.
+#[derive(Clone, PartialEq)]
+struct ReactionOwnersPopover {
+    key: String,
+    /// The row's `msg-{id}` suffix, for a focus fallback when the chip is gone.
+    message_id: String,
+    above: bool,
+    align_right: bool,
+    max_h: f64,
+    max_w: f64,
+}
+
+const REACTION_OWNERS_POPOVER_HEIGHT_PX: f64 = 160.0;
+
+/// The last `pointerdown` on a control: its `pointerType`, and when (ms). A
+/// click reads it to learn what pressed it. Not a signal: nothing renders
+/// from it.
+type PressRecord = Rc<std::cell::RefCell<Option<(String, f64)>>>;
+
+/// A press older than this belongs to some other gesture: a press dragged
+/// off the control (no click, and no `pointercancel` either), followed later
+/// by a click that had no press of its own.
+const PRESS_FRESH_MS: f64 = 1500.0;
+
+/// How far a press may wander and still be a tap, in CSS px.
+const TAP_SLOP_PX: f64 = 10.0;
+
+/// Monotonic milliseconds (`performance.now()`), so a wall-clock change
+/// cannot make a press look fresh or stale.
+fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|window| window.performance())
+            .map_or(0.0, |performance| performance.now())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+fn record_press(record: &PressRecord, pointer_type: String) {
+    *record.borrow_mut() = Some((pointer_type, now_ms()));
+}
+
+/// The `pointerType` of the control's own press, if it was recent. Consumes
+/// the record either way, so one press answers one click.
+fn take_fresh_press(record: &PressRecord) -> Option<String> {
+    record
+        .borrow_mut()
+        .take()
+        .filter(|(_, at)| now_ms() - at <= PRESS_FRESH_MS)
+        .map(|(pointer_type, _)| pointer_type)
+}
+
+/// How long a finger rests on a reaction chip before its reactor list opens.
+const CHIP_HOLD_MS: u64 = 500;
+
+/// How long after a hold's lift its click may still come. Past this the
+/// lift sent none, and the next click is a press of its own.
+const CHIP_HOLD_RELEASE_MS: u64 = 400;
+
+/// Whether Enter or Space on a reaction chip opens its reactor list instead
+/// of reacting, as a press does: with Shift, at 48rem and wider. Below 48rem
+/// there is no list.
+fn shift_lists_reactors(narrow: bool, shift: bool) -> bool {
+    shift && !narrow
+}
+
+/// A finger or pen held on a reaction chip, at 48rem and wider, opens its
+/// reactor list (#714): a press reacts, and touch has no hover `title`.
+/// Not a signal: nothing renders from it.
+#[derive(Default)]
+struct ChipHold {
+    /// The chip of the press being timed.
+    pending: Option<String>,
+    /// That press, which a later press outdates.
+    generation: u32,
+    /// The chip whose hold opened the list. The click its lift sends is not
+    /// a press, wherever it lands: on the chip, or on the list's backdrop,
+    /// which by then covers the chip.
+    held: Option<String>,
+}
+
+impl ChipHold {
+    /// A pointer went down on `key`. The generation to time, if this press
+    /// can become a hold.
+    fn press(&mut self, key: &str, pointer_type: &str, narrow: bool) -> Option<u32> {
+        self.held = None;
+        self.pending = None;
+        self.generation = self.generation.wrapping_add(1);
+        if narrow || !matches!(pointer_type, "touch" | "pen") {
+            return None;
+        }
+        self.pending = Some(key.to_string());
+        Some(self.generation)
+    }
+
+    /// The press lifted, left the chip or was cancelled (a scroll) first.
+    fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    /// The timer for `generation` ran out, the window `narrow` or not by
+    /// now. The chip whose list opens, if that press is still down and the
+    /// window is still 48rem or wider.
+    fn fire(&mut self, generation: u32, narrow: bool) -> Option<String> {
+        if self.generation != generation {
+            return None;
+        }
+        let key = self.pending.take()?;
+        if narrow {
+            return None;
+        }
+        self.held = Some(key.clone());
+        Some(key)
+    }
+
+    /// The pointer lifted. If its hold opened the list, the generation to
+    /// [`expire`](Self::expire) should no click follow.
+    fn lift(&mut self) -> Option<u32> {
+        self.pending = None;
+        self.held.as_ref().map(|_| self.generation)
+    }
+
+    /// No click followed the lift of `generation`'s hold.
+    fn expire(&mut self, generation: u32) {
+        if self.generation == generation {
+            self.held = None;
+        }
+    }
+
+    /// A click on `key` or on its list's backdrop: whether it is the lift
+    /// of the hold that opened that chip's list.
+    fn take_release(&mut self, key: &str) -> bool {
+        self.pending = None;
+        self.held.take().is_some_and(|held| held == key)
+    }
+}
+
+/// Where the reactor list for a chip opens, from a point on the chip (its
+/// centre, for a held finger and for Shift+Enter): below unless there is
+/// more room above, and toward whichever side of the window has more room.
+fn reaction_owners_popover_at(
+    key: String,
+    message_id: String,
+    x: f64,
+    y: f64,
+) -> ReactionOwnersPopover {
+    let (above, max_h) = vertical_placement(y, REACTION_OWNERS_POPOVER_HEIGHT_PX);
+    let win_w = web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(400.0);
+    let space_right = (win_w - x - 8.0).max(128.0);
+    let space_left = (x - 8.0).max(128.0);
+    let align_right = space_left > space_right;
+    let max_w = if align_right { space_left } else { space_right };
+    ReactionOwnersPopover {
+        key,
+        message_id,
+        above,
+        align_right,
+        max_h,
+        max_w,
+    }
+}
+
+/// The centre of `element`, in client coordinates.
+fn centre_of(element: &web_sys::Element) -> (f64, f64) {
+    let rect = element.get_bounding_client_rect();
+    (
+        rect.left() + rect.width() / 2.0,
+        rect.top() + rect.height() / 2.0,
+    )
+}
+
+/// The centre of the element with this id, in client coordinates.
+fn element_centre(id: &str) -> Option<(f64, f64)> {
+    let element = web_sys::window()?.document()?.get_element_by_id(id)?;
+    Some(centre_of(&element))
+}
+
+fn reaction_owners_dialog_id(key: &str) -> String {
+    format!("reaction-owners-{key}")
+}
+
+fn reaction_chip_id(key: &str) -> String {
+    format!("reaction-chip-{key}")
+}
+
+/// Focus without scrolling. Moving focus between a chip and its list must not
+/// move the history: only an arrival does (history-scrolling.md).
+#[cfg(target_arch = "wasm32")]
+fn focus_without_scrolling(element: &web_sys::Element) -> bool {
+    let Some(element) = element.dyn_ref::<web_sys::HtmlElement>() else {
+        return false;
+    };
+    let options = web_sys::FocusOptions::new();
+    options.set_prevent_scroll(true);
+    element.focus_with_options(&options).is_ok()
+}
+
+/// Whether a popover of `height` opened at viewport `y` goes above (only when
+/// it doesn't fit below and there is more room above, within the chat
+/// scrollport), and its max height: the space on that side less the 8px gap
+/// each way, so an `overflow-y-auto` popover scrolls instead of clipping (#402).
+fn vertical_placement(y: f64, height: f64) -> (bool, f64) {
+    let (scroll_top, scroll_bottom) = chat_scrollport_bounds();
+    placement_within(scroll_top, scroll_bottom, y, y, height)
+}
+
+/// [`vertical_placement`] for a popover hung off an element spanning viewport
+/// `top..bottom` (it opens below from `bottom`, or above from `top`), inside a
+/// scrollport spanning `scroll_top..scroll_bottom`. Pure for native tests.
+fn placement_within(
+    scroll_top: f64,
+    scroll_bottom: f64,
+    top: f64,
+    bottom: f64,
+    height: f64,
+) -> (bool, f64) {
+    let (below, above_space) = (scroll_bottom - bottom, top - scroll_top);
+    let above = below < height && above_space > below;
+    let max_h = ((if above { above_space } else { below }) - 16.0).max(1.0);
+    (above, max_h)
+}
+
+thread_local! {
+    /// The edit form (by element id) whose next mount brings it into the
+    /// history's view. Set when it opens and taken by its first mount, so a
+    /// later re-mount (a re-render, a group re-key) never moves the reader
+    /// again.
+    static REVEAL_ON_MOUNT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ask the next mount of the element `id` to bring it into view.
+fn request_reveal(id: String) {
+    REVEAL_ON_MOUNT.with(|r| *r.borrow_mut() = Some(id));
+}
+
+/// Whether this mount of `id` is the one its opening asked to reveal; true
+/// at most once per [`request_reveal`].
+fn take_reveal(id: &str) -> bool {
+    REVEAL_ON_MOUNT.with(|r| {
+        let mut r = r.borrow_mut();
+        let wanted = r.as_deref() == Some(id);
+        if wanted {
+            r.take();
+        }
+        wanted
+    })
+}
+
+/// Bring the element `id` into the room history's view, if its opening asked
+/// for that and this is the first mount since ([`request_reveal`]). Only the
+/// history's `scrollTop` moves, by the least that shows it ([`reveal_shift`]):
+/// `scrollIntoView` would also scroll `overflow: hidden` ancestors (the
+/// history's `scrollLeft`, the app root on a short phone view), which nothing
+/// scrolls back. After the mount's task, so the layout is the new one.
+fn reveal_once_in_history(id: String) {
+    if !take_reveal(&id) {
+        return;
+    }
+    crate::util::safe_spawn_local(async move {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let (Some(el), Some(history)) = (
+            document.get_element_by_id(&id),
+            document.get_element_by_id("chat-scroll-container"),
+        ) else {
+            return;
+        };
+        let (r, view) = (
+            el.get_bounding_client_rect(),
+            history.get_bounding_client_rect(),
+        );
+        let shift = reveal_shift(
+            r.top(),
+            r.bottom(),
+            view.top(),
+            view.bottom(),
+            REVEAL_MARGIN_PX,
+        );
+        if shift != 0 {
+            history.set_scroll_top(history.scroll_top() + shift);
+        }
+    });
+}
+
+/// Space kept between a revealed popover and the history's edge.
+const REVEAL_MARGIN_PX: f64 = 8.0;
+
+/// How far to scroll the history (positive: down) so an element spanning
+/// viewport `top..bottom` is inside `view_top..view_bottom` with `margin` to
+/// spare: the least move that shows its bottom, never so far that its top
+/// leaves the view; or up to show its top. Zero when it is already in view.
+fn reveal_shift(top: f64, bottom: f64, view_top: f64, view_bottom: f64, margin: f64) -> i32 {
+    let below = bottom + margin - view_bottom;
+    let above = view_top + margin - top;
+    if below > 0.0 {
+        below.min((top - margin - view_top).max(0.0)).ceil() as i32
+    } else if above > 0.0 {
+        -(above.ceil() as i32)
+    } else {
+        0
+    }
+}
+
+fn chat_scrollport_bounds() -> (f64, f64) {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("chat-scroll-container"))
+        .map(|el| {
+            let rect = el.get_bounding_client_rect();
+            (rect.top(), rect.bottom())
+        })
+        .unwrap_or((60.0, 600.0))
+}
+
+/// A ⚠ or 🛡 beside a name, its tooltip also its accessible label.
+fn name_mark(
+    testid: &'static str,
+    class: &'static str,
+    tooltip: String,
+    glyph: &'static str,
+) -> Element {
+    rsx! {
+        span { "data-testid": testid, class, title: "{tooltip}", "aria-label": "{tooltip}", {glyph} }
+    }
+}
+
+/// A role mark beside a name drawn as a line icon (the deputy's shield, as
+/// in the member list), its tooltip also its accessible label.
+fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str) -> Element {
+    rsx! {
+        span {
+            "data-testid": testid,
+            class: "inline-flex self-center text-text-muted cursor-default",
+            title: "{tooltip}",
+            "aria-label": "{tooltip}",
+            {line_icon(icon_path, 13)}
+        }
+    }
+}
+
+/// What the "new" badge says it is, on hover and to a screen reader.
+pub(crate) const NEWCOMER_BADGE_TOOLTIP: &str =
+    "New: joined without an invitation, limited until a member sponsors them";
+
+/// A role tag after an author's name ("OWNER", "DEPUTY"): small outlined
+/// caps, an optional line icon, its tooltip also its accessible label.
+fn name_tag(
+    testid: &'static str,
+    tooltip: String,
+    icon_path: Option<&'static str>,
+    label: &'static str,
+) -> Element {
+    rsx! {
+        span {
+            "data-testid": testid,
+            class: "self-center inline-flex items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
+            title: "{tooltip}",
+            "aria-label": "{tooltip}",
+            if let Some(path) = icon_path {
+                {line_icon(path, 11)}
+            }
+            {label}
+        }
+    }
+}
+
+/// Someone who reacted, as the row shows them.
+#[derive(Clone, Debug, PartialEq)]
+struct Reactor {
+    /// Their nickname, or "You".
+    name: String,
+    warning: Option<ImpersonationWarning>,
+    badge: Option<DeputyBadge>,
+}
+
+/// One of a message's reactions: the emoji and who made it, in the order
+/// the row's chips show them.
+#[derive(Clone, Debug, PartialEq)]
+struct RowReaction {
+    emoji: String,
+    /// The reader is among them.
+    mine: bool,
+    reactors: Vec<Reactor>,
+}
+
+/// A reactor's ⚠ and 🛡, after their name in a chip's reactor list.
+fn reactor_marks(reactor: &Reactor) -> Element {
+    rsx! {
+        {reactor.warning.as_ref().map(|warning| name_mark("reaction-owner-impersonation-warning", "cursor-default", warning.tooltip(), crate::util::confusable::WARNING_GLYPH))}
+        {reactor.badge.as_ref().map(|badge| name_icon_mark("reaction-owner-deputy-badge", badge.tooltip(), SHIELD_ICON_PATH))}
+    }
+}
+
+/// ⚠ and 🛡 for one reactor. `reactor_id` is the member whose name is shown.
+fn reaction_owner_marks(
+    reactor_id: MemberId,
+    display_name: &str,
+    impersonation: &ImpersonationChecker,
+    owner_id: MemberId,
+    deputy_badges: &HashMap<MemberId, DeputyBadge>,
+) -> (Option<ImpersonationWarning>, Option<DeputyBadge>) {
+    (
+        impersonation_warning_for_display(
+            impersonation,
+            reactor_id,
+            display_name,
+            privilege_in_view(reactor_id, owner_id, deputy_badges),
+        ),
+        deputy_badges.get(&reactor_id).cloned(),
+    )
+}
+
+/// A message's reactions in standing-history order, each with who made it
+/// ("You" for the reader, never checked for impersonation; everyone else
+/// with the same ⚠ / 🛡 as the author line).
+fn reactions_by_emoji(
+    reactions: &HashMap<String, Vec<MemberId>>,
+    order: &[String],
+    self_member_id: Option<MemberId>,
+    member_names: &HashMap<MemberId, String>,
+    impersonation: &ImpersonationChecker,
+    owner_id: MemberId,
+    deputy_badges: &HashMap<MemberId, DeputyBadge>,
+) -> Vec<RowReaction> {
+    order
+        .iter()
+        .filter_map(|emoji| reactions.get_key_value(emoji))
+        .map(|(emoji, reactors)| RowReaction {
+            emoji: emoji.clone(),
+            mine: self_member_id.is_some_and(|me| reactors.contains(&me)),
+            reactors: reactors
+                .iter()
+                .map(|reactor_id| {
+                    let is_you = Some(*reactor_id) == self_member_id;
+                    let name = if is_you {
+                        "You".to_string()
+                    } else {
+                        member_names
+                            .get(reactor_id)
+                            .cloned()
+                            .unwrap_or_else(|| "Unknown".to_string())
+                    };
+                    let (warning, badge) = if is_you {
+                        (None, deputy_badges.get(reactor_id).cloned())
+                    } else {
+                        reaction_owner_marks(
+                            *reactor_id,
+                            &name,
+                            impersonation,
+                            owner_id,
+                            deputy_badges,
+                        )
+                    };
+                    Reactor {
+                        name,
+                        warning,
+                        badge,
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// A reply's snapshot of the message it answers. Cleaned (mentions -> @name,
+/// markdown stripped) BEFORE truncating, so the stored preview is plain text
+/// and no consumer (UI, CLI, old client) ever sees a raw token, even one that
+/// would have crossed the truncation boundary.
+fn reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String {
+    clean_reply_preview(text, member_names)
+        .chars()
+        .take(100)
+        .collect()
+}
+
+/// One author's run of messages. It renders again only when its props change,
+/// not on every render of the conversation: the props compare by value, and the
+/// handlers are `Conversation`'s `use_callback`s, which stay the same. So
+/// anything its render reads must be a prop or a signal; any other input would
+/// go stale.
 #[component]
 fn MessageGroupComponent(
     group: MessageGroup,
@@ -4718,7 +4159,10 @@ fn MessageGroupComponent(
     /// yourself from the @mention list), and each degrades to the "not me"
     /// answer.
     self_member_id: Option<MemberId>,
-    member_names: HashMap<MemberId, String>,
+    member_names: Rc<HashMap<MemberId, String>>,
+    impersonation: ImpersonationChecker,
+    deputy_badges: HashMap<MemberId, DeputyBadge>,
+    owner_id: MemberId,
     /// Room max message size in ENCODED content bytes — bounds the edit
     /// action body (`RoomMessageBody::measure_edit`), not the raw text.
     max_message_size: usize,
@@ -4729,58 +4173,114 @@ fn MessageGroupComponent(
     on_request_delete: EventHandler<MessageId>,
     on_edit: EventHandler<(MessageId, String)>,
     on_reply: EventHandler<ReplyContext>,
-    // Shared across all groups so only one action menu is open at a time (#402).
-    open_action_menu: Signal<Option<String>>,
+    /// The author's avatar hue under this viewer's salt for the room, or
+    /// `None` for the neutral disc (no salt yet, or an author the room no
+    /// longer lists).
+    author_hue: Option<u16>,
+    /// The conversation's reaction picker and open reactor list, passed on
+    /// to the footers and never read here, so the picker opening or closing
+    /// renders no group (#830).
+    reactions: ReactionSurfaces,
+    /// Own messages not sent yet (`held_marks`); empty almost always.
+    held: Rc<HeldMarks>,
 ) -> Element {
-    let mut open_action_menu = open_action_menu;
-    // Per-group: at most one picker per group, and while a picker is open its
-    // raised (z-[60]) backdrop covers every other group's kebabs and "+"
-    // buttons, so tapping one dismisses the picker rather than stacking a
-    // second popover — the single-popover guarantee comes from the z-order, not
-    // a shared signal (#402).
-    let mut open_emoji_picker: Signal<Option<String>> = use_signal(|| None);
-    let timestamp_ms = group.first_time.timestamp_millis();
-    let time_str = format_utc_as_local_time(timestamp_ms);
-    let delay_suffix = group
-        .first_delay_secs
-        .map(|s| format!(" (received after {} delay)", format_delay(s)));
-    let full_time_str = if group.time_clamped {
-        format!(
-            "{} (sender's clock may be ahead of yours — their timestamp was later \
-             than when this message reached you, so the time shown is when it \
-             arrived)",
-            format_utc_as_full_datetime(timestamp_ms)
-        )
-    } else if let Some(ref suffix) = delay_suffix {
-        format!("{}{}", format_utc_as_full_datetime(timestamp_ms), suffix)
-    } else {
-        format_utc_as_full_datetime(timestamp_ms)
-    };
-    let time_clamped = group.time_clamped;
+    #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+    crate::test_hooks::note_message_group_render();
+    let header_time = header_time_labels(&group);
     let is_self = group.is_self;
 
-    // Whether the kebab action menu should open above (true) or below (false)
-    // the kebab. Set from the tap position so the menu for a message near the
-    // bottom of the viewport flips upward instead of being clipped by the
-    // composer — mirrors `picker_show_above` for the emoji picker (#402).
-    let mut menu_show_above: Signal<bool> = use_signal(|| false);
-
-    // Whether the kebab action menu should be left-anchored (open rightward) or
-    // right-anchored (open leftward). Chosen from the tap's horizontal position
-    // so the menu always opens toward the viewport centre regardless of
-    // self/other side or bubble width, and never clips its content off a narrow
-    // screen edge (#402 review).
-    let mut menu_align_left: Signal<bool> = use_signal(|| false);
-
-    // Max height (px) for the kebab action menu, measured at tap time as the
-    // actual space available on the chosen side within the chat scrollport. The
-    // menu is `overflow-y-auto`, so on a very short/landscape viewport where it
-    // fits neither side fully it scrolls internally instead of being clipped by
-    // the scroll container with Edit/Delete unreachable (#402 review).
-    let mut menu_max_h: Signal<f64> = use_signal(|| 0.0);
-
-    // Track if emoji picker should appear above (true) or below (false) the button
-    let mut picker_show_above: Signal<bool> = use_signal(|| false);
+    // This group's open reactor list. At most one list or picker is open in
+    // the conversation: opening a list closes the picker and is recorded in
+    // `reactions`, so that opening the picker closes the list.
+    let mut open_reaction_owners: Signal<Option<ReactionOwnersPopover>> = use_signal(|| None);
+    {
+        let live_owner_keys: HashSet<String> = group
+            .messages
+            .iter()
+            .flat_map(|msg| {
+                let id = msg.id.clone();
+                msg.reactions
+                    .keys()
+                    .map(move |emoji| format!("{id}:{emoji}"))
+            })
+            .collect();
+        let owners_stale = open_reaction_owners
+            .read()
+            .as_ref()
+            .is_some_and(|popup| !live_owner_keys.contains(&popup.key));
+        if owners_stale {
+            let mut open_reaction_owners = open_reaction_owners;
+            crate::util::defer(move || {
+                let still = open_reaction_owners
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|popup| !live_owner_keys.contains(&popup.key));
+                if still {
+                    open_reaction_owners.set(None);
+                }
+            });
+        }
+    }
+    // A finger resting on a reaction chip in this group; see `ChipHold`.
+    let chip_hold = use_hook(|| Rc::new(std::cell::RefCell::new(ChipHold::default())));
+    {
+        // (key, message id) of the list that was open on the last run.
+        let owners_focus = use_hook(|| Rc::new(std::cell::RefCell::new(None::<(String, String)>)));
+        let open_reaction_owners = open_reaction_owners;
+        use_effect(move || {
+            // An infallible read, deliberately. `open_reaction_owners` is this
+            // component's own `use_signal`, written only from `defer()`
+            // callbacks, so no write borrow can be live while this effect
+            // runs, and the render body reads it the same way. `try_read()`
+            // would add a failure path, plus the anchor and nudge
+            // (dioxus-signal-safety.md, freenet/river#555) to keep the effect
+            // subscribed through it, for contention that cannot happen here.
+            let current = open_reaction_owners
+                .read()
+                .as_ref()
+                .map(|popup| (popup.key.clone(), popup.message_id.clone()));
+            let previous = owners_focus.replace(current.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = previous;
+            #[cfg(target_arch = "wasm32")]
+            if current != previous {
+                crate::util::defer(move || {
+                    let Some(document) = web_sys::window().and_then(|window| window.document())
+                    else {
+                        return;
+                    };
+                    if let Some((key, _)) = current {
+                        if let Some(dialog) =
+                            document.get_element_by_id(&reaction_owners_dialog_id(&key))
+                        {
+                            focus_without_scrolling(&dialog);
+                        }
+                        return;
+                    }
+                    let Some((key, message_id)) = previous else {
+                        return;
+                    };
+                    // Closed because the picker or the mobile sheet opened
+                    // (React from the keyboard, a tap below 48rem): focus
+                    // stays where the reader put it, never pulled out of
+                    // either.
+                    if reaction_picker_is_open() || mobile_surface_is_open() {
+                        return;
+                    }
+                    if let Some(chip) = document.get_element_by_id(&reaction_chip_id(&key)) {
+                        focus_without_scrolling(&chip);
+                        return;
+                    }
+                    // The chip is gone: Remove took the only reaction with that
+                    // emoji. Focus stays on the message's reaction line.
+                    reaction_focus::focus_reaction_line(&message_id, None);
+                });
+            }
+        });
+    }
+    // A chip the standing order moves, or its open list, keeps the focus it
+    // had: measured here, before this render's edits reach the DOM.
+    reaction_focus::keep_across_patch(group.messages.iter().map(|msg| msg.id.as_str()));
 
     // Track which message is being edited and its current text
     let mut editing_message: Signal<Option<String>> = use_signal(|| None);
@@ -4793,7 +4293,12 @@ fn MessageGroupComponent(
     // Mentionable members for the edit form's @ autocomplete: every member with
     // a (decrypted) nickname except self, sorted by name — the same shape the
     // composer receives, derived from `member_names` so no extra prop plumbing.
-    let edit_mention_members: Vec<(MemberId, String)> = {
+    // Built only while one of this group's messages is being edited: sorting
+    // every member's name per group per render was a large share of opening a
+    // big room.
+    let edit_mention_members: Vec<(MemberId, String)> = if editing_message.read().is_none() {
+        Vec::new()
+    } else {
         let mut v: Vec<(MemberId, String)> = member_names
             .iter()
             // With no known identity there is no "yourself" to exclude, so the
@@ -4809,6 +4314,9 @@ fn MessageGroupComponent(
         v
     };
 
+    // Shared by every row's reply buttons, which build their preview on click.
+    let preview_names = member_names.clone();
+
     // Watch for external edit requests (e.g. up-arrow in empty input)
     let message_ids: Vec<String> = group.messages.iter().map(|m| m.id.clone()).collect();
     use_effect(move || {
@@ -4816,133 +4324,215 @@ fn MessageGroupComponent(
         if let Some((trigger_id, trigger_text)) = trigger {
             if message_ids.contains(&trigger_id) {
                 edit_text.set(trigger_text);
+                request_reveal(format!("edit-form-{trigger_id}"));
                 editing_message.set(Some(trigger_id));
                 edit_trigger.set(None);
             }
         }
     });
 
+    // Your own name is the link colour; others' names underline on hover
+    // (`.msg-author-name` in main.css) and keep the text colour, so a name
+    // under the pointer never reads as yours.
+    let name_colour = if is_self { "text-link" } else { "text-text" };
+    let author_initials = avatar::initials(&group.author_name);
+    let avatar_class = format!(
+        "msg-avatar{}{}",
+        if author_hue.is_some() {
+            " msg-avatar-hued"
+        } else {
+            ""
+        },
+        if is_self { " msg-avatar-self" } else { "" },
+    );
+    let avatar_style = avatar::avatar_style(author_hue);
+    let author_is_owner = group.author_id == owner_id;
+    let author_id = group.author_id;
+    let can_ban_newcomer = group.can_ban_newcomer;
+    let open_author_info = move |_: MouseEvent| {
+        crate::util::defer(move || {
+            MEMBER_INFO_MODAL.with_mut(|signal| signal.member = Some(author_id));
+        });
+    };
+
     rsx! {
         div {
-            class: format!(
-                "flex min-w-0 {}",
-                if is_self { "justify-end" } else { "justify-start" }
-            ),
-            div {
-                class: format!(
-                    "max-w-[75%] {}",
-                    if is_self { "items-end" } else { "items-start" }
-                ),
-                // Header with name and time (only for others)
-                if !is_self {
-                    div { class: "flex items-baseline gap-2 mb-1 px-1",
-                        span {
-                            class: "text-sm font-medium text-text cursor-pointer hover:text-accent transition-colors",
-                            title: "Member ID: {group.author_id}",
-                            onclick: move |_| {
-                                crate::util::defer(move || {
-                                    MEMBER_INFO_MODAL.with_mut(|signal| {
-                                        signal.member = Some(group.author_id);
-                                    });
-                                });
-                            },
-                            "{group.author_name}"
-                        }
-                        // Impersonation warning. Sits immediately after the
-                        // name, before the shield slot. The two are NOT
-                        // mutually exclusive — two deputies whose names collide
-                        // each carry a shield AND a warning — so these really
-                        // are two badge positions and both can be filled at
-                        // once. Do not collapse them into one slot, and do not
-                        // suppress the warning when a shield is present: a
-                        // deputised sockpuppet carries a genuine shield, and
-                        // suppressing on it is the exact immunity
-                        // `a_deputised_sockpuppet_cannot_suppress_its_own_warning`
-                        // denies.
-                        //
-                        // The nickname above cannot forge this glyph: U+26A0 is
-                        // inside the range `display_name::is_display_hidden`
-                        // strips, so it can never survive into a rendered
-                        // nickname. `the_warning_glyph_cannot_appear_in_a_nickname`
-                        // pins that.
-                        if let Some(warning) = group.author_impersonation.as_ref() {
-                            {
-                                let tooltip = warning.tooltip();
-                                rsx! {
-                                    span {
-                                        "data-testid": "message-author-impersonation-warning",
-                                        class: "text-sm cursor-default",
-                                        title: "{tooltip}",
-                                        "aria-label": "{tooltip}",
-                                        {crate::util::confusable::WARNING_GLYPH}
-                                    }
-                                }
-                            }
-                        }
-                        // Deputy shield. Same glyph, same visibility rule and
-                        // the same tooltip as the member-list row and the
-                        // member-info modal chip, so the three read as one
-                        // badge. The nickname above cannot forge it: nicknames
-                        // are stripped of emoji by `crate::util::display_name`.
-                        if let Some(badge) = group.author_badge.as_ref() {
-                            {
-                                let tooltip = badge.tooltip();
-                                rsx! {
-                                    span {
-                                        "data-testid": "message-author-deputy-badge",
-                                        class: "text-sm cursor-default",
-                                        title: "{tooltip}",
-                                        "aria-label": "{tooltip}",
-                                        "🛡"
-                                    }
-                                }
-                            }
-                        }
-                        span {
-                            class: if time_clamped {
-                                "text-xs text-text-muted cursor-default italic opacity-70"
-                            } else {
-                                "text-xs text-text-muted cursor-default"
-                            },
-                            title: "{full_time_str}",
-                            if time_clamped { "~{time_str}" } else { "{time_str}" }
-                        }
-                    }
-                }
-
-                // Message bubbles
-                div {
-                    class: format!(
-                        "space-y-1 {}",
-                        if is_self { "flex flex-col items-end" } else { "" }
-                    ),
-                    {
-                        let messages_len = group.messages.len();
-                        group.messages.into_iter().enumerate().map(move |(idx, msg)| {
-                        let is_last = idx == messages_len - 1;
+            {
+                group.messages.into_iter().enumerate().map(move |(idx, msg)| {
                         let is_first = idx == 0;
-                        let has_reactions = !msg.reactions.is_empty();
                         let reply_strip_val = msg.reply_strip.clone();
+                        let row_time = row_time_labels(&msg);
+                        // Below 48rem a tap on the row opens its sheet
+                        // (`mobile_message_actions.rs`); a row being edited
+                        // has the form instead.
+                        let row_editing = editing_message.read().as_ref() == Some(&msg.id);
+                        // Not sent yet: marked on the message, like a pending send.
+                        let held_state: Option<&'static str> = held
+                            .ids
+                            .contains(&msg.message_id)
+                            .then_some(if held.not_sent { "failed" } else { "held" });
+                        let press_row = msg.id.clone();
+                        // Its reactions and who made them, once per render,
+                        // as the chips show them.
+                        let row_reactions = reactions_by_emoji(
+                            &msg.reactions,
+                            &msg.reaction_order,
+                            self_member_id,
+                            &member_names,
+                            &impersonation,
+                            owner_id,
+                            &deputy_badges,
+                        );
+                        // The reader's own reaction on it. No known identity
+                        // means none is ours, so nothing is highlighted and
+                        // the picker offers a fresh reaction rather than a
+                        // toggle of someone else's.
+                        let user_reaction: Option<String> =
+                            row_reactions.iter().find(|r| r.mine).map(|r| r.emoji.clone());
+                        // What the row, its + and its entry open the mobile
+                        // sheet for.
+                        let sheet_target = RowTarget {
+                            row: msg.id.clone(),
+                            message: msg.message_id.clone(),
+                            own: is_self,
+                            can_ban_newcomer,
+                            current: user_reaction.clone(),
+                        };
+                        let tap_target = sheet_target.clone();
 
                         rsx! {
-                            // `min-w-0 max-w-full` clamps this per-message wrapper to
-                            // its column (`max-w-[75%]`) width. For a SELF message the
-                            // enclosing bubbles wrapper is `flex flex-col items-end`, so
-                            // without this the wrapper is a non-stretched flex item that
-                            // sizes to the bubble's `max-w-prose` (65ch) content width and
-                            // escapes the column. A self reply whose nowrap reply-strip
-                            // preview holds a long URL then overflows both edges of a
-                            // narrow mobile viewport (clipped, text cut off). `min-w-0`
-                            // lets the flex item shrink below its content's min-size so
-                            // `max-w-full` can actually take effect.
+                            // One row per message (`.msg-row` in main.css): the
+                            // avatar gutter, then the content column.
                             div {
                                 key: "{msg.id}",
                                 id: "msg-{msg.id}",
-                                class: "flex flex-col group min-w-0 max-w-full",
-                                // Container for message bubble + hover actions
+                                // For `capture_reading_anchor`; unlike the
+                                // group key, a message id never re-keys.
+                                "data-anchor-key": "{msg.id}",
+                                "data-testid": "message-row",
+                                "data-message-self": "{is_self}",
+                                "data-pending-state": held_state,
+                                // For main.css: on a desktop with a mouse, a row with no
+                                // reactions puts its controls at the end of its last line
+                                // instead of on a footer line of their own.
+                                "data-has-reactions": "{!msg.reactions.is_empty()}",
+                                class: "msg-row group",
+                                onpointerdown: move |e: PointerEvent| {
+                                    mobile_message_actions::note_row_press(&press_row, &e)
+                                },
+                                onpointercancel: move |e: PointerEvent| {
+                                    mobile_message_actions::note_row_cancel(&e)
+                                },
+                                onclick: move |e: MouseEvent| {
+                                    mobile_message_actions::row_clicked(
+                                        reactions,
+                                        &e,
+                                        tap_target.clone(),
+                                    );
+                                },
                                 div {
-                                    class: "relative",
-                                    // Message bubble (or edit form if editing)
+                                    class: "msg-gutter",
+                                    if is_first {
+                                        // Decorative for assistive tech: the name
+                                        // button beside it is the accessible
+                                        // control, so this is no tab stop either.
+                                        // Its click opens the author's info, not
+                                        // the row's sheet.
+                                        div {
+                                            "data-testid": "message-author-avatar",
+                                            "data-row-actions": "exclude",
+                                            "aria-hidden": "true",
+                                            class: "{avatar_class}",
+                                            style: avatar_style.clone(),
+                                            onclick: open_author_info,
+                                            "{author_initials}"
+                                        }
+                                    } else {
+                                        time {
+                                            "data-testid": "message-gutter-time",
+                                            class: "msg-gutter-time",
+                                            class: if row_time.clamped { "italic" },
+                                            datetime: "{row_time.datetime}",
+                                            title: "{row_time.title}",
+                                            "{row_time.shown}"
+                                        }
+                                    }
+                                }
+                                div {
+                                    "data-testid": "message-content",
+                                    class: "msg-content relative min-w-0",
+                                    if is_first {
+                                        div {
+                                            "data-testid": "message-group-header",
+                                            class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
+                                            // A native button: Enter and Space fire
+                                            // its click, so no key handler.
+                                            button {
+                                                r#type: "button",
+                                                "data-testid": "message-author-name",
+                                                class: "msg-author-name text-[15px] font-bold text-left min-w-0 [overflow-wrap:anywhere] cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-link)] {name_colour}",
+                                                title: "Member ID: {author_id}",
+                                                onclick: open_author_info,
+                                                "{group.author_name}"
+                                            }
+                                            // Role tags. The owner tag reads the room's
+                                            // owner id, the same fact as the member
+                                            // list's crown and its tooltip.
+                                            if author_is_owner {
+                                                {name_tag("message-author-owner-tag", "Room Owner".to_string(), None, "Owner")}
+                                            }
+                                            // Deputy tag. Same visibility rule and the
+                                            // same tooltip as the member-list row and the
+                                            // member-info modal chip, so the three read
+                                            // as one badge. The nickname above cannot
+                                            // forge it: it is styled markup, and
+                                            // nicknames are stripped of emoji by
+                                            // `crate::util::display_name`.
+                                            {group.author_badge.as_ref().map(|badge| name_tag("message-author-deputy-badge", badge.tooltip(), Some(SHIELD_ICON_PATH), "Deputy"))}
+                                            // Newcomer tag: joined without an invitation, so
+                                            // limited until a member sponsors them.
+                                            if group.is_newcomer {
+                                                {name_tag("message-newcomer-badge", NEWCOMER_BADGE_TOOLTIP.to_string(), None, "new")}
+                                            }
+                                            // Impersonation warning, after the tags.
+                                            // The tag and the warning are NOT mutually
+                                            // exclusive — two deputies whose names
+                                            // collide each carry a tag AND a warning —
+                                            // so these really are two positions and
+                                            // both can be filled at once. Do not
+                                            // collapse them into one slot, and do not
+                                            // suppress the warning when a tag is
+                                            // present: a deputised sockpuppet carries a
+                                            // genuine tag, and suppressing on it is the
+                                            // exact immunity
+                                            // `a_deputised_sockpuppet_cannot_suppress_its_own_warning`
+                                            // denies.
+                                            //
+                                            // The nickname above cannot forge this glyph: U+26A0 is
+                                            // inside the range `display_name::is_display_hidden`
+                                            // strips, so it can never survive into a rendered
+                                            // nickname. `the_warning_glyph_cannot_appear_in_a_nickname`
+                                            // pins that. The label after it is decorative
+                                            // for assistive tech: the glyph's own label
+                                            // is the full tooltip.
+                                            if let Some(warning) = group.author_impersonation.as_ref() {
+                                                span { class: "self-center inline-flex items-center gap-1 text-xs font-medium text-warning-text",
+                                                    {name_mark("message-author-impersonation-warning", "cursor-default", warning.tooltip(), crate::util::confusable::WARNING_GLYPH)}
+                                                    span { "aria-hidden": "true", class: "cursor-default", title: warning.tooltip(), "Similar name" }
+                                                }
+                                            }
+                                            if let Some(header_time) = header_time.as_ref() {
+                                                time {
+                                                    "data-testid": "message-header-time",
+                                                    class: "text-xs text-text-muted cursor-default tabular-nums",
+                                                    class: if header_time.clamped { "italic opacity-70" },
+                                                    datetime: "{header_time.datetime}",
+                                                    title: "{header_time.title}",
+                                                    "{header_time.shown}"
+                                                }
+                                            }
+                                        }
+                                    }
                                     {
                                         let is_editing = editing_message.read().as_ref() == Some(&msg.id);
                                         let msg_id_for_save = msg.message_id.clone();
@@ -4959,18 +4549,15 @@ fn MessageGroupComponent(
                                             let input_members = edit_mention_members.clone();
                                             rsx! {
                                                 div {
-                                                    class: format!(
-                                                        "p-3 rounded-2xl {}",
-                                                        if is_self { "bg-accent" } else { "bg-surface" }
-                                                    ),
-                                                    style: "width: 100%; max-width: 550px; overflow: visible;",
+                                                    class: "p-3 rounded-2xl bg-surface",
                                                     tabindex: "0",
-                                                    // Scroll into view when edit dialog appears (#93)
-                                                    onmounted: move |cx| {
-                                                        let el = cx.data();
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            let _ = el.scroll_to(ScrollBehavior::Smooth).await;
-                                                        });
+                                                    id: "edit-form-{msg.id}",
+                                                    // Bring the form into the history's view when it
+                                                    // opens (#93), only as far as needed, once per
+                                                    // opening (`reveal_once_in_history`).
+                                                    onmounted: {
+                                                        let form_id = format!("edit-form-{}", msg.id);
+                                                        move |_| reveal_once_in_history(form_id.clone())
                                                     },
                                                     // Global key bindings on the container (#94): Esc cancels,
                                                     // Enter saves. Kept here (not solely on the textarea) so the
@@ -4983,7 +4570,7 @@ fn MessageGroupComponent(
                                                         let original = original_text.clone();
                                                         move |e: KeyboardEvent| {
                                                             if e.key() == Key::Escape {
-                                                                editing_message.set(None);
+                                                                crate::util::defer(move || editing_message.set(None));
                                                             } else if e.key() == Key::Enter && !e.modifiers().shift() {
                                                                 e.prevent_default();
                                                                 let new_text = edit_text.read().clone();
@@ -4997,10 +4584,14 @@ fn MessageGroupComponent(
                                                                 {
                                                                     return;
                                                                 }
-                                                                if !new_text.is_empty() && new_text != original {
-                                                                    on_edit.call((msg_id.clone(), new_text));
-                                                                }
-                                                                editing_message.set(None);
+                                                                let msg_id = msg_id.clone();
+                                                                let changed = !new_text.is_empty() && new_text != original;
+                                                                crate::util::defer(move || {
+                                                                    if changed {
+                                                                        on_edit.call((msg_id, new_text));
+                                                                    }
+                                                                    editing_message.set(None);
+                                                                });
                                                             }
                                                         }
                                                     },
@@ -5020,16 +4611,25 @@ fn MessageGroupComponent(
                                                         }
                                                         textarea {
                                                             id: "{edit_id}",
-                                                            class: format!(
-                                                                "w-full min-h-[240px] p-2 rounded-lg text-sm resize-y focus:outline-none {}",
-                                                                if is_self { "bg-white/10 text-white placeholder-white/50 border border-white/20" } else { "bg-bg text-text border border-border" }
-                                                            ),
+                                                            class: "w-full min-h-[240px] p-2 rounded-lg text-sm resize-y focus:outline-none bg-bg text-text border border-border",
                                                             value: "{edit_text}",
-                                                            onmounted: move |cx| {
-                                                                let element = cx.data();
-                                                                wasm_bindgen_futures::spawn_local(async move {
-                                                                    let _ = element.set_focus(true).await;
-                                                                });
+                                                            // Focus without scrolling: a plain focus scrolls
+                                                            // every ancestor to the textarea (overflow-hidden
+                                                            // ones too); the form's reveal moves only the
+                                                            // history (`reveal_once_in_history`).
+                                                            onmounted: {
+                                                                let focus_id = edit_id.clone();
+                                                                move |_| {
+                                                                    #[cfg(target_arch = "wasm32")]
+                                                                    if let Some(el) = web_sys::window()
+                                                                        .and_then(|w| w.document())
+                                                                        .and_then(|d| d.get_element_by_id(&focus_id))
+                                                                    {
+                                                                        focus_without_scrolling(&el);
+                                                                    }
+                                                                    #[cfg(not(target_arch = "wasm32"))]
+                                                                    let _ = &focus_id;
+                                                                }
                                                             },
                                                             oninput: move |e| {
                                                                 let value = e.value().to_string();
@@ -5080,9 +4680,7 @@ fn MessageGroupComponent(
                                                             if near_limit {
                                                                 div {
                                                                     class: if over_limit {
-                                                                        "text-xs text-right mt-1 pr-1 text-red-600 dark:text-red-400 font-medium"
-                                                                    } else if is_self {
-                                                                        "text-xs text-right mt-1 pr-1 text-white/70"
+                                                                        "text-xs text-right mt-1 pr-1 text-danger font-medium"
                                                                     } else {
                                                                         "text-xs text-right mt-1 pr-1 text-text-muted"
                                                                     },
@@ -5096,21 +4694,17 @@ fn MessageGroupComponent(
                                                             div { class: "flex justify-end gap-3 mt-3",
                                                                 style: "overflow: visible;",
                                                                 button {
-                                                                    class: if is_self {
-                                                                        "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg bg-white/20 text-white hover:bg-white/30"
-                                                                    } else {
-                                                                        "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg bg-surface text-text hover:bg-border"
-                                                                    },
-                                                                    onclick: move |_| editing_message.set(None),
+                                                                    "data-testid": "edit-cancel-button",
+                                                                    class: "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
+                                                                    onclick: move |_| crate::util::defer(move || editing_message.set(None)),
                                                                     "Cancel (Esc)"
                                                                 }
+                                                                // The dialogs' primary: raised neutral with a
+                                                                // hairline, never a solid accent fill (white on
+                                                                // the dark accent is 2.15:1).
                                                                 button {
-                                                                    class: "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg font-medium hover:opacity-90",
-                                                                    style: if over_limit {
-                                                                        "background-color: #9ca3af; color: white; cursor: not-allowed; opacity: 0.6;"
-                                                                    } else {
-                                                                        "background-color: #2563eb; color: white;"
-                                                                    },
+                                                                    "data-testid": "edit-save-button",
+                                                                    class: "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg font-semibold bg-panel hover:bg-surface-hover border border-border-hover text-text transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                                                                     disabled: over_limit,
                                                                     title: if over_limit {
                                                                         format!("Edited message exceeds the {} byte limit", max_message_size)
@@ -5132,10 +4726,14 @@ fn MessageGroupComponent(
                                                                         {
                                                                             return;
                                                                         }
-                                                                        if !new_text.is_empty() && new_text != save_original {
-                                                                            on_edit.call((save_msg_id.clone(), new_text));
-                                                                        }
-                                                                        editing_message.set(None);
+                                                                        let msg_id = save_msg_id.clone();
+                                                                        let changed = !new_text.is_empty() && new_text != save_original;
+                                                                        crate::util::defer(move || {
+                                                                            if changed {
+                                                                                on_edit.call((msg_id, new_text));
+                                                                            }
+                                                                            editing_message.set(None);
+                                                                        });
                                                                     },
                                                                     "Save (Enter)"
                                                                 }
@@ -5147,63 +4745,17 @@ fn MessageGroupComponent(
                                         } else {
                                             let reply_strip_inner = reply_strip_val.clone();
                                             rsx! {
-                                                // Message bubble. The reply strip (if any) is rendered as
-                                                // the first child INSIDE the bubble so it shares the
-                                                // bubble's width and its intrinsic size cannot reflow
-                                                // the parent (fixes #206 and #207).
-                                                div {
-                                                    class: format!(
-                                                        "flex flex-col text-sm overflow-hidden {} {} {}",
-                                                        if is_self {
-                                                            "bg-accent text-white"
-                                                        } else {
-                                                            "bg-surface text-text"
-                                                        },
-                                                        // Rounded corners based on position
-                                                        if is_self {
-                                                            if is_first && is_last && !has_reactions {
-                                                                "rounded-2xl"
-                                                            } else if is_first {
-                                                                "rounded-t-2xl rounded-bl-2xl rounded-br-md"
-                                                            } else if is_last && !has_reactions {
-                                                                "rounded-b-2xl rounded-tl-2xl rounded-tr-md"
-                                                            } else {
-                                                                "rounded-l-2xl rounded-r-md"
-                                                            }
-                                                        } else if is_first && is_last && !has_reactions {
-                                                            "rounded-2xl"
-                                                        } else if is_first {
-                                                            "rounded-t-2xl rounded-br-2xl rounded-bl-md"
-                                                        } else if is_last && !has_reactions {
-                                                            "rounded-b-2xl rounded-tr-2xl rounded-tl-md"
-                                                        } else {
-                                                            "rounded-r-2xl rounded-l-md"
-                                                        },
-                                                        // Max width for readability; overflow-hidden on
-                                                        // parent + min-w-0 on the reply strip prevents
-                                                        // the nowrap strip from widening the bubble.
-                                                        "max-w-prose"
-                                                    ),
-                                                    // Reply-quote strip (inside bubble, first child).
-                                                    // Exactly one arm renders, enforced by the type: an
-                                                    // unverifiable quote is `Unavailable`, which carries no
-                                                    // author or preview to render.
-                                                    //
-                                                    // Self bubbles use a white-tinted overlay so the strip
-                                                    // stays legible against the accent background; other
-                                                    // bubbles use a dark-tinted overlay against the surface
-                                                    // background. The previous `bg-accent/40 text-accent`
-                                                    // was invisible on self bubbles because the strip
-                                                    // composited to the same colour as the bubble.
-                                                    {
+                                                // Reply-quote strip, above the body. Exactly one arm
+                                                // renders, enforced by the type: an unverifiable quote
+                                                // is `Unavailable`, which carries no author or preview
+                                                // to render.
+                                                {
                                                         match reply_strip_inner {
                                                             ReplyStrip::NotAReply => rsx! {},
-                                                            // Deliberately inert — no `role`/`tabindex`/
-                                                            // `onclick` — because there is no original
-                                                            // message to scroll to. It therefore carries
-                                                            // its own class rather than `reply-strip`,
-                                                            // whose hover/focus-expand rules assume a
-                                                            // focusable element with ellipsized text.
+                                                            // Deliberately inert, not a button, because
+                                                            // there is no original message to jump to. It
+                                                            // therefore carries its own class rather than
+                                                            // `reply-strip`, the button's.
                                                             //
                                                             // The wording stays neutral: absence cannot
                                                             // distinguish a ban from an ordinary aged-out
@@ -5212,555 +4764,481 @@ fn MessageGroupComponent(
                                                             ReplyStrip::Unavailable => rsx! {
                                                                 div {
                                                                     "data-testid": "reply-strip-unavailable",
-                                                                    class: format!(
-                                                                        "reply-strip-unavailable min-w-0 w-full text-[11px] leading-normal px-3 pt-1.5 pb-1.5 italic {}",
-                                                                        if is_self { "bg-white/25 text-white/90" } else { "bg-black/[0.12] text-text-muted" }
-                                                                    ),
+                                                                    class: "reply-strip-unavailable min-w-0 w-full max-w-[76ch] text-[13px] leading-[18px] mb-[3px] italic text-text-quote",
                                                                     // The arrow is decorative; the sentence
                                                                     // after it is what a screen reader needs.
-                                                                    span { "aria-hidden": "true", "\u{21a9} " }
+                                                                    span { "aria-hidden": "true", class: "inline-block align-[-2px] mr-1.5 not-italic", {line_icon(REPLY_TARGET_ICON_PATH, 13)} }
                                                                     "Original message unavailable"
                                                                 }
                                                             },
                                                             ReplyStrip::Quote { author, preview, target_id } => {
-                                                                let target_id_str = format!("{:?}", target_id.0);
-                                                                // Clone the target id so we can own one copy in the
-                                                                // onclick handler and one in the onkeydown handler.
-                                                                let target_id_for_key = target_id_str.clone();
+                                                                let target_row = format!("msg-{:?}", target_id.0);
+                                                                // A native button: Enter and Space fire its
+                                                                // click. Its name is the quote; the title
+                                                                // says what it does. One line, cut with an
+                                                                // ellipsis (`.reply-strip` in main.css).
                                                                 rsx! {
-                                                                    div {
+                                                                    button {
+                                                                        r#type: "button",
                                                                         "data-testid": "reply-strip",
-                                                                        class: format!(
-                                                                            "reply-strip min-w-0 w-full text-[11px] leading-normal px-3 pt-1.5 pb-1.5 cursor-pointer {}",
-                                                                            if is_self { "bg-white/25 text-white/90" } else { "bg-black/[0.12] text-text-muted" }
-                                                                        ),
-                                                                        title: "Scroll to original message (Enter or Space to activate)",
-                                                                        role: "button",
-                                                                        tabindex: "0",
-                                                                        "aria-label": "Scroll to the message this is a reply to",
-                                                                        onclick: move |_| {
-                                                                            if let Some(window) = web_sys::window() {
-                                                                                if let Some(doc) = window.document() {
-                                                                                    if let Some(el) = doc.get_element_by_id(&format!("msg-{}", target_id_str)) {
-                                                                                        el.scroll_into_view();
-                                                                                        let _ = el.class_list().add_1("reply-highlight");
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                        onkeydown: move |e: KeyboardEvent| {
-                                                                            // Activate the same scroll-to-original
-                                                                            // behaviour via Enter or Space so keyboard
-                                                                            // users can reach it without a mouse.
-                                                                            if e.key() == Key::Enter || e.key() == Key::Character(" ".to_string()) {
-                                                                                e.prevent_default();
-                                                                                if let Some(window) = web_sys::window() {
-                                                                                    if let Some(doc) = window.document() {
-                                                                                        if let Some(el) = doc.get_element_by_id(&format!("msg-{}", target_id_for_key)) {
-                                                                                            el.scroll_into_view();
-                                                                                            let _ = el.class_list().add_1("reply-highlight");
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                        span { class: "font-medium", "\u{21a9} @{author}: " }
-                                                                        span { "{preview}" }
+                                                                        "data-reply-target": "{target_row}",
+                                                                        class: "reply-strip block min-w-0 w-full max-w-[76ch] text-left text-[13px] leading-[18px] mb-[3px] rounded-sm cursor-pointer text-text-quote",
+                                                                        title: "Jump to the original message",
+                                                                        // DOM only (`reply_highlight.rs`): it
+                                                                        // writes no signal, so needs no `defer`.
+                                                                        onclick: move |_| reply_highlight::jump_to_reply_target(&target_row),
+                                                                        span { class: "reply-strip-text",
+                                                                            span { "aria-hidden": "true", class: "inline-block align-[-2px] mr-1.5", {line_icon(REPLY_TARGET_ICON_PATH, 13)} }
+                                                                            span { class: "font-bold text-text-secondary mr-1", "{author}" }
+                                                                            " "
+                                                                            span { "{preview}" }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
                                                         }
                                                     }
-                                                    // Message body, wrapped in a padding container so the
-                                                    // "(edited)" indicator can sit inline at the trailing
-                                                    // edge of the body text rather than as a separate
-                                                    // flex-column row. `[overflow-wrap:anywhere]` ensures
-                                                    // long URLs and unbreakable tokens wrap instead of
-                                                    // forcing the bubble past `max-w-prose`. `anywhere` is
-                                                    // stricter than `break-word`: it also lowers the
-                                                    // element's min-content so flex/grid parents can shrink
-                                                    // the bubble to fit.
+                                                // Message body, with "(edited)" after it. `[overflow-wrap:anywhere]`
+                                                // breaks a long URL only where it would overflow the column.
+                                                div {
+                                                    "data-testid": "message-body",
+                                                    class: if held_state.is_some() {
+                                                        "msg-body text-[15px] leading-[22px] text-text-muted max-w-[76ch]"
+                                                    } else {
+                                                        "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]"
+                                                    },
                                                     div {
-                                                        class: "px-3 py-2 min-w-0",
-                                                        div {
-                                                            class: "prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere]",
-                                                            dangerous_inner_html: "{msg.content_html}"
-                                                        }
-                                                        if msg.edited {
-                                                            span {
-                                                                class: format!(
-                                                                    "text-xs ml-2 {}",
-                                                                    if is_self { "text-white/70" } else { "text-text-muted" }
-                                                                ),
-                                                                "(edited)"
-                                                            }
+                                                        class: "prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere]",
+                                                        dangerous_inner_html: "{msg.content_html}"
+                                                    }
+                                                    if msg.edited {
+                                                        span { class: "text-xs ml-2 text-text-muted", "(edited)" }
+                                                    }
+                                                    // Held back from the network: "Sending" while it
+                                                    // will go out by itself, "Not sent" when it will not.
+                                                    if let Some(state) = held_state {
+                                                        span {
+                                                            "data-testid": "held-message-status",
+                                                            role: "status",
+                                                            class: if state == "failed" { "text-xs ml-2 text-danger" } else { "text-xs ml-2 text-text-muted" },
+                                                            if state == "failed" { "Not sent" } else { "Sending" }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    // Hover action bar (reply for all, edit/delete for own)
+                                    // The footer: the reaction chips and React, then Reply,
+                                    // and Edit and Delete on your own (`.msg-footer` in
+                                    // main.css). Its line is kept whether or not the
+                                    // controls show, except on a desktop with a mouse when
+                                    // the message has no reactions: there the controls sit
+                                    // at the end of its last line instead (main.css,
+                                    // "Controls at the end of the last line"). Their handlers
+                                    // are this group's, and
+                                    // Conversation's stable `use_callback`s (#830).
                                     {
+                                        // `msg.id` is the row's DOM id suffix (`msg-{id}`);
+                                        // `msg.message_id` is the signed message's id.
+                                        let row_id_for_chips = msg.id.clone();
+                                        let msg_id_react = msg.message_id.clone();
+                                        // A row being edited has the form's own buttons.
+                                        let show_actions = !row_editing;
                                         let msg_id_str_for_edit = msg.id.clone();
                                         let msg_id_for_delete = msg.message_id.clone();
                                         let msg_id_for_reply = msg.message_id.clone();
                                         let current_text = msg.content_text.clone();
-                                        // Clean the snapshot (mentions -> @name, markdown stripped)
-                                        // BEFORE truncating, so the stored preview is plain text and
-                                        // no consumer (UI, CLI, old client) ever sees a raw token —
-                                        // even one that would have crossed the truncation boundary.
-                                        let reply_text_preview = clean_reply_preview(&msg.content_text, &member_names)
-                                            .chars()
-                                            .take(100)
-                                            .collect::<String>();
+                                        // Built on click, not per render: it parses the
+                                        // message's markdown.
+                                        let reply_preview_source = msg.content_text.clone();
+                                        let reply_preview_names = preview_names.clone();
                                         let reply_author_name = group.author_name.clone();
+                                        let ban_author_name = group.author_name.clone();
+
+                                        let invoker_target = sheet_target.clone();
+
                                         rsx! {
                                             div {
-                                                // `.hover-actions` (main.css) makes this invisible
-                                                // (opacity-0) bar `pointer-events:none` ONLY on touch
-                                                // devices (@media hover:none), so it can't intercept a
-                                                // gutter tap there — while leaving it fully hit-testable on
-                                                // desktop, where the pointer must cross an empty gap to
-                                                // reach it (a Tailwind `group-hover:pointer-events` gate
-                                                // would drop hover mid-gap and make it unreachable). #402.
-                                                class: format!(
-                                                    "hover-actions absolute top-1/2 -translate-y-1/2 transition-opacity z-50 flex flex-col items-start bg-panel rounded-lg shadow-md border border-border px-2 py-1.5 opacity-0 group-hover:opacity-100 {} {}",
-                                                    if is_self { "left-0 -translate-x-full -ml-2" } else { "right-0 translate-x-full ml-2" },
-                                                    ""
-                                                ),
-                                                // Reply button - available for all messages
-                                                button {
-                                                    class: "text-xs text-text-muted hover:text-accent transition-colors",
-                                                    title: "Reply",
-                                                    onclick: move |_| {
-                                                        on_reply.call(ReplyContext {
-                                                            message_id: msg_id_for_reply.clone(),
-                                                            author_name: reply_author_name.clone(),
-                                                            content_preview: reply_text_preview.clone(),
-                                                        });
-                                                    },
-                                                    "reply"
-                                                }
-                                                // Edit/Delete buttons - only for own messages
-                                                if is_self {
-                                                    button {
-                                                        class: "text-xs text-text-muted hover:text-text transition-colors",
-                                                        title: "Edit message",
-                                                        onclick: move |_| {
-                                                            edit_text.set(current_text.clone());
-                                                            editing_message.set(Some(msg_id_str_for_edit.clone()));
-                                                        },
-                                                        "edit"
-                                                    }
-                                                    button {
-                                                        class: "text-xs text-text-muted hover:text-red-500 transition-colors",
-                                                        title: "Delete message",
-                                                        onclick: move |_| {
-                                                            on_request_delete.call(msg_id_for_delete.clone());
-                                                        },
-                                                        "delete"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    // Touch-only kebab action menu (#402). The hover
-                                    // action bar above is wrapped by Tailwind in
-                                    // `@media (hover:hover)`, so it can never appear on a
-                                    // touch device. `.touch-actions` (main.css) reveals
-                                    // this kebab only where there is no hover pointer;
-                                    // tapping it opens a menu with the same Reply / React /
-                                    // Edit / Delete actions.
-                                    {
-                                        let msg_id_kebab = msg.id.clone();
-                                        let msg_id_kebab_toggle = msg.id.clone();
-                                        let msg_id_menu_reply = msg.message_id.clone();
-                                        let msg_id_menu_delete = msg.message_id.clone();
-                                        let msg_id_menu_edit = msg.id.clone();
-                                        let msg_id_menu_react = msg.id.clone();
-                                        let edit_text_kebab = msg.content_text.clone();
-                                        let reply_author_kebab = group.author_name.clone();
-                                        let reply_preview_kebab = clean_reply_preview(&msg.content_text, &member_names)
-                                            .chars()
-                                            .take(100)
-                                            .collect::<String>();
-                                        let menu_open = open_action_menu.read().as_deref()
-                                            == Some(msg_id_kebab.as_str());
-                                        rsx! {
+                                                "data-testid": "message-footer",
+                                                class: "msg-footer",
                                             div {
-                                                // Positioned in the gutter beside the bubble with
-                                                // `right-full`/`left-full` (NOT `translate`): a transform
-                                                // would become the containing block for the `fixed`
-                                                // dismiss backdrop below, shrinking it to this element
-                                                // instead of the viewport (#402 review).
-                                                // Raise the OPEN wrapper above sibling kebabs: every
-                                                // `.touch-actions` is z-50, and later ones paint above an
-                                                // open popover, so without this a nearby message's kebab
-                                                // could sit over the menu rows and steal the tap. `z-[60]`
-                                                // lifts the whole open popover+backdrop above them (and its
-                                                // backdrop then covers those kebabs, so a tap on one just
-                                                // dismisses). (#402 review)
-                                                class: format!(
-                                                    "touch-actions absolute top-1 {} {}",
-                                                    if menu_open { "z-[60]" } else { "z-50" },
-                                                    if is_self { "right-full mr-1" } else { "left-full ml-1" }
-                                                ),
-                                                // Kebab toggle button
-                                                button {
-                                                    class: "flex items-center justify-center w-8 h-8 rounded-full bg-panel shadow-md border border-border text-text-muted",
-                                                    "aria-label": "Message actions",
-                                                    "aria-haspopup": "menu",
-                                                    "aria-expanded": "{menu_open}",
-                                                    "data-testid": "message-kebab",
-                                                    onclick: move |e: MouseEvent| {
-                                                        e.stop_propagation();
-                                                        let is_open = open_action_menu.peek().as_deref()
-                                                            == Some(msg_id_kebab_toggle.as_str());
-                                                        if is_open {
-                                                            crate::util::defer(move || open_action_menu.set(None));
+                                                "data-testid": "message-reaction-row",
+                                                // The chips, which react with their emoji, then
+                                                // React: the message's one way into the picker
+                                                // or the sheet. Taps here (a chip, its reactor
+                                                // list and that list's backdrop, React) never
+                                                // open the row's sheet.
+                                                class: "msg-reaction-row",
+                                                "data-row-actions": "exclude",
+                                                {
+                                                    row_reactions.iter().map(|reaction| {
+                                                        let emoji = &reaction.emoji;
+                                                        let count = reaction.reactors.len();
+                                                        let is_user_reaction = reaction.mine;
+                                                        let emoji_for_click = emoji.clone();
+                                                        let msg_id_for_click = msg_id_react.clone();
+                                                        let names_str = reaction
+                                                            .reactors
+                                                            .iter()
+                                                            .map(|reactor| reactor.name.as_str())
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ");
+                                                        let tooltip = if is_user_reaction {
+                                                            format!("{names_str} (click to remove)")
                                                         } else {
-                                                            // Position the menu from the tap coordinates: flip it
-                                                            // above the kebab when the tap is in the bottom ~40% of
-                                                            // the viewport (so the composer doesn't clip it), and
-                                                            // open it toward the viewport centre (left-anchored when
-                                                            // the kebab is on the left half, right-anchored on the
-                                                            // right half) so its content never runs off a screen edge.
-                                                            let coords = e.client_coordinates();
-                                                            let win_w = web_sys::window()
-                                                                .and_then(|w| w.inner_width().ok())
-                                                                .and_then(|v| v.as_f64())
-                                                                .unwrap_or(400.0);
-                                                            // Choose the flip direction from the space available in
-                                                            // BOTH directions within the chat scrollport (which lives
-                                                            // inside an overflow-y-auto container whose bounds sit
-                                                            // above the composer and below the header). Open downward
-                                                            // when the menu fits below; only flip up when it doesn't
-                                                            // fit below AND there's more room above. A received menu
-                                                            // (2 rows) is shorter than an own menu (4 rows), so it
-                                                            // stays down in cases where an own menu would flip.
-                                                            // (#402 review)
-                                                            let (sp_top, sp_bottom) = web_sys::window()
-                                                                .and_then(|w| w.document())
-                                                                .and_then(|d| {
-                                                                    d.get_element_by_id("chat-scroll-container")
-                                                                })
-                                                                .map(|el| {
-                                                                    let r = el.get_bounding_client_rect();
-                                                                    (r.top(), r.bottom())
-                                                                })
-                                                                .unwrap_or((60.0, 600.0));
-                                                            let menu_height = if is_self { 200.0 } else { 110.0 };
-                                                            let space_below = sp_bottom - coords.y;
-                                                            let space_above = coords.y - sp_top;
-                                                            let above =
-                                                                space_below < menu_height && space_above > space_below;
-                                                            let align_left = coords.x < win_w * 0.5;
-                                                            // Cap the menu to the actual space on the chosen side
-                                                            // (minus a small gap) so it scrolls internally rather
-                                                            // than being clipped by the scroll container when it
-                                                            // fits neither side. Floor so it never collapses.
-                                                            // Exactly the space on the chosen side (minus the
-                                                            // mt-1/mb-1 gap): never larger, so the overflow-y-auto
-                                                            // menu can't exceed the scrollport and clip its own
-                                                            // rows. `above` already selects the roomier side, so
-                                                            // this is realistically ample; the 1px floor only
-                                                            // guards a degenerate near-zero measurement.
-                                                            let max_h = ((if above { space_above } else { space_below })
-                                                                - 16.0)
-                                                                .max(1.0);
-                                                            let id = msg_id_kebab_toggle.clone();
-                                                            // Defer signal writes out of the event handler per
-                                                            // .claude/rules/dioxus-signal-safety.md (Firefox-mobile
-                                                            // re-entrant borrow crashes).
-                                                            crate::util::defer(move || {
-                                                                menu_show_above.set(above);
-                                                                menu_align_left.set(align_left);
-                                                                menu_max_h.set(max_h);
-                                                                // Dismiss any open reaction picker so the two
-                                                                // popovers can't stack (#402 review).
-                                                                open_emoji_picker.set(None);
-                                                                open_action_menu.set(Some(id));
-                                                            });
-                                                        }
-                                                    },
-                                                    Icon { icon: FaEllipsisVertical, width: 16, height: 16 }
-                                                }
-                                                // Action menu popover + dismiss backdrop. The backdrop is
-                                                // `fixed inset-0` (covers the viewport now that no transformed
-                                                // ancestor clips it) so a tap anywhere else dismisses.
-                                                if menu_open {
-                                                    div {
-                                                        class: "fixed inset-0 z-40",
-                                                        onclick: move |_| crate::util::defer(move || open_action_menu.set(None)),
-                                                    }
-                                                    div {
-                                                        // Opens toward the bubble/centre (self: right of the
-                                                        // left-gutter kebab; other: left of the right-gutter
-                                                        // kebab); `max-w` clamps it to the viewport as a
-                                                        // backstop against a narrow-screen overflow.
-                                                        class: format!(
-                                                            "absolute z-50 min-w-[8rem] max-w-[calc(100vw-1rem)] overflow-y-auto bg-panel rounded-lg shadow-lg border border-border py-1 flex flex-col {} {}",
-                                                            if *menu_show_above.read() { "bottom-full mb-1" } else { "top-full mt-1" },
-                                                            if *menu_align_left.read() { "left-0" } else { "right-0" }
-                                                        ),
-                                                        style: format!("max-height: {}px", *menu_max_h.read()),
-                                                        "data-testid": "message-action-menu",
-                                                        button {
-                                                            class: "flex items-center gap-2 px-3 py-2 text-sm text-text hover:bg-surface text-left",
-                                                            onclick: move |_| {
-                                                                let id = msg_id_menu_reply.clone();
-                                                                let author = reply_author_kebab.clone();
-                                                                let preview = reply_preview_kebab.clone();
-                                                                crate::util::defer(move || {
-                                                                    on_reply.call(ReplyContext {
-                                                                        message_id: id,
-                                                                        author_name: author,
-                                                                        content_preview: preview,
-                                                                    });
-                                                                    open_action_menu.set(None);
-                                                                });
-                                                            },
-                                                            Icon { icon: FaReply, width: 14, height: 14 }
-                                                            "Reply"
-                                                        }
-                                                        button {
-                                                            class: "flex items-center gap-2 px-3 py-2 text-sm text-text hover:bg-surface text-left",
-                                                            onclick: move |_| {
-                                                                let picker_id = format!("inline-{}", msg_id_menu_react);
-                                                                // Inherit the kebab's flip direction so the picker
-                                                                // for a bottom message also opens upward, not
-                                                                // clipped by the composer (#402 review).
-                                                                let above = *menu_show_above.peek();
-                                                                crate::util::defer(move || {
-                                                                    picker_show_above.set(above);
-                                                                    open_emoji_picker.set(Some(picker_id));
-                                                                    open_action_menu.set(None);
-                                                                });
-                                                            },
-                                                            Icon { icon: FaFaceSmile, width: 14, height: 14 }
-                                                            "React"
-                                                        }
-                                                        if is_self {
-                                                            button {
-                                                                class: "flex items-center gap-2 px-3 py-2 text-sm text-text hover:bg-surface text-left",
-                                                                onclick: move |_| {
-                                                                    let t = edit_text_kebab.clone();
-                                                                    let id = msg_id_menu_edit.clone();
-                                                                    crate::util::defer(move || {
-                                                                        edit_text.set(t);
-                                                                        editing_message.set(Some(id));
-                                                                        open_action_menu.set(None);
-                                                                    });
-                                                                },
-                                                                Icon { icon: FaPenToSquare, width: 14, height: 14 }
-                                                                "Edit"
-                                                            }
-                                                            button {
-                                                                class: "flex items-center gap-2 px-3 py-2 text-sm text-red-500 hover:bg-error-bg text-left",
-                                                                onclick: move |_| {
-                                                                    let id = msg_id_menu_delete.clone();
-                                                                    crate::util::defer(move || {
-                                                                        on_request_delete.call(id);
-                                                                        open_action_menu.set(None);
-                                                                    });
-                                                                },
-                                                                Icon { icon: FaTrashCan, width: 14, height: 14 }
-                                                                "Delete"
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                // Reactions display with inline add button
-                                {
-                                    let msg_id_for_inline = msg.id.clone();
-                                    let msg_id_react = msg.message_id.clone();
-                                    let is_inline_picker_open = open_emoji_picker.read().as_ref() == Some(&format!("inline-{}", msg_id_for_inline));
+                                                            names_str
+                                                        };
+                                                        let owners_key = format!("{row_id_for_chips}:{emoji}");
+                                                        let (
+                                                            owners_open,
+                                                            owners_above,
+                                                            owners_align_right,
+                                                            owners_max_h,
+                                                            owners_max_w,
+                                                        ) = {
+                                                            let open = open_reaction_owners.read();
+                                                            let mine = open.as_ref().filter(|popup| popup.key == owners_key);
+                                                            (
+                                                                mine.is_some(),
+                                                                mine.is_some_and(|popup| popup.above),
+                                                                mine.is_some_and(|popup| popup.align_right),
+                                                                mine.map(|popup| popup.max_h).unwrap_or(REACTION_OWNERS_POPOVER_HEIGHT_PX),
+                                                                mine.map(|popup| popup.max_w).unwrap_or(240.0),
+                                                            )
+                                                        };
+                                                        let msg_id_for_remove = msg_id_for_click.clone();
+                                                        let emoji_for_remove = emoji_for_click.clone();
+                                                        let owners_key_for_click = owners_key.clone();
+                                                        let owners_key_for_key = owners_key.clone();
+                                                        let owners_key_for_press = owners_key.clone();
+                                                        let row_id_for_click = row_id_for_chips.clone();
+                                                        let row_id_for_owners_key = row_id_for_chips.clone();
+                                                        let chip_id = reaction_chip_id(&owners_key);
+                                                        let chip_id_for_click = chip_id.clone();
+                                                        let chip_id_for_key = chip_id.clone();
+                                                        let chip_id_for_hold = chip_id.clone();
+                                                        let row_id_for_hold = row_id_for_chips.clone();
+                                                        let chip_hold_down = chip_hold.clone();
+                                                        let chip_hold_up = chip_hold.clone();
+                                                        let chip_hold_leave = chip_hold.clone();
+                                                        let chip_hold_cancel = chip_hold.clone();
+                                                        let chip_hold_click = chip_hold.clone();
+                                                        let chip_hold_backdrop = chip_hold.clone();
+                                                        let owners_key_for_backdrop = owners_key.clone();
+                                                        let owners_dialog_id = reaction_owners_dialog_id(&owners_key);
 
-                                    // Find user's current reaction on this message (if any)
-                                    // No known identity ⇒ no reaction is ours,
-                                    // so nothing is highlighted and the picker
-                                    // offers a fresh reaction rather than a
-                                    // toggle of someone else's.
-                                    let user_reaction: Option<String> = msg.reactions.iter().find_map(|(emoji, reactors)| {
-                                        if self_member_id.is_some_and(|me| reactors.contains(&me)) {
-                                            Some(emoji.clone())
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                    let user_reaction_for_picker = user_reaction.clone();
-
-                                    rsx! {
-                                        div {
-                                            class: format!(
-                                                "flex flex-wrap items-center gap-1 mt-0.5 {}",
-                                                if is_self { "justify-end" } else { "justify-start" }
-                                            ),
-                                            // Existing reactions (clickable to toggle if user has reacted)
-                                            {
-                                                let mut sorted_reactions: Vec<_> = msg.reactions.iter().collect();
-                                                sorted_reactions.sort_by_key(|(emoji, _)| emoji.as_str());
-                                                sorted_reactions.into_iter().map(|(emoji, reactors)| {
-                                                    let count = reactors.len();
-                                                    let is_user_reaction = self_member_id.is_some_and(|me| reactors.contains(&me));
-                                                    let emoji_for_click = emoji.clone();
-                                                    let msg_id_for_click = msg_id_react.clone();
-
-                                                    // Build list of reactor names for tooltip
-                                                    let reactor_names: Vec<String> = reactors.iter().map(|reactor_id| {
-                                                        // Unknown identity ⇒ nobody is
-                                                        // labelled "You"; every reactor
-                                                        // falls through to their nickname.
-                                                        if Some(*reactor_id) == self_member_id {
-                                                            "You".to_string()
-                                                        } else {
-                                                            member_names.get(reactor_id)
-                                                                .cloned()
-                                                                .unwrap_or_else(|| "Unknown".to_string())
-                                                        }
-                                                    }).collect();
-                                                    let names_str = reactor_names.join(", ");
-
-                                                    let tooltip = if is_user_reaction {
-                                                        format!("{} (click to remove)", names_str)
-                                                    } else {
-                                                        names_str
-                                                    };
-
-                                                    rsx! {
-                                                        span {
-                                                            key: "{emoji}",
-                                                            class: format!(
-                                                                "inline-flex items-center gap-0.5 text-base transition-transform {}",
-                                                                if is_user_reaction {
-                                                                    // Subtle indicator: underline for user's reaction
-                                                                    "cursor-pointer hover:scale-110 underline decoration-accent decoration-2 underline-offset-4"
-                                                                } else {
-                                                                    "cursor-default hover:scale-110"
+                                                        rsx! {
+                                                            div {
+                                                                key: "{emoji}",
+                                                                class: format!(
+                                                                    "relative inline-flex items-center {}",
+                                                                    if owners_open { "z-[60]" } else { "" }
+                                                                ),
+                                                                if owners_open {
+                                                                    div {
+                                                                        class: "fixed inset-0 z-40",
+                                                                        onclick: move |_| {
+                                                                            // The finger whose hold opened the list
+                                                                            // lifts over this backdrop: not a dismissal.
+                                                                            if chip_hold_backdrop.borrow_mut().take_release(&owners_key_for_backdrop) {
+                                                                                return;
+                                                                            }
+                                                                            crate::util::defer(move || open_reaction_owners.set(None));
+                                                                        },
+                                                                    }
+                                                                    div {
+                                                                        id: "{owners_dialog_id}",
+                                                                        "data-testid": "reaction-owners",
+                                                                        role: "dialog",
+                                                                        tabindex: "-1",
+                                                                        "aria-label": "Who reacted",
+                                                                        class: format!(
+                                                                            "absolute z-50 w-max min-w-[8rem] overflow-y-auto bg-panel rounded-lg shadow-lg border border-border py-1 flex flex-col {} {}",
+                                                                            if owners_above { "bottom-full mb-1" } else { "top-full mt-1" },
+                                                                            if owners_align_right { "right-0" } else { "left-0" }
+                                                                        ),
+                                                                        style: format!("max-height: {owners_max_h}px; max-width: {owners_max_w}px"),
+                                                                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                                                                        onkeydown: move |e: KeyboardEvent| {
+                                                                            if e.key() == Key::Escape {
+                                                                                e.prevent_default();
+                                                                                crate::util::defer(move || open_reaction_owners.set(None));
+                                                                            }
+                                                                        },
+                                                                        if is_user_reaction {
+                                                                            button {
+                                                                                "data-testid": "reaction-remove",
+                                                                                class: "px-3 py-2 text-sm text-left text-danger hover:bg-error-bg",
+                                                                                onclick: move |_| {
+                                                                                    let id = msg_id_for_remove.clone();
+                                                                                    let emoji = emoji_for_remove.clone();
+                                                                                    crate::util::defer(move || {
+                                                                                        on_react.call((id, emoji));
+                                                                                        open_reaction_owners.set(None);
+                                                                                    });
+                                                                                },
+                                                                                "Remove"
+                                                                            }
+                                                                        }
+                                                                        {reaction.reactors.iter().enumerate().map(|(index, reactor)| {
+                                                                            rsx! {
+                                                                                div {
+                                                                                    key: "{index}",
+                                                                                    class: "flex items-baseline gap-1 px-3 py-1.5 text-sm text-text text-left",
+                                                                                    span {
+                                                                                        "data-testid": "reaction-owner",
+                                                                                        class: "[overflow-wrap:anywhere]",
+                                                                                        "{reactor.name}"
+                                                                                    }
+                                                                                    {reactor_marks(reactor)}
+                                                                                }
+                                                                            }
+                                                                        })}
+                                                                    }
                                                                 }
-                                                            ),
-                                                            title: "{tooltip}",
-                                                            onclick: move |_| {
-                                                                if is_user_reaction {
-                                                                    on_react.call((msg_id_for_click.clone(), emoji_for_click.clone()));
-                                                                }
-                                                            },
-                                                            "{emoji}"
-                                                            if count > 1 {
-                                                                span { class: "text-xs text-text-muted", "{count}" }
-                                                            }
-                                                        }
-                                                    }
-                                                })
-                                            }
-                                            // Inline add reaction button (same line height as reactions)
-                                            div {
-                                                // Raise the whole picker (grid + z-40 backdrop) above the
-                                                // z-50 message kebabs while it's open, so a nearby closed
-                                                // kebab can't paint over the emoji grid and steal a tap
-                                                // (mirrors the action menu's z-[60] behaviour). (#402 review)
-                                                class: format!(
-                                                    "relative group/react inline-flex items-center {}",
-                                                    if is_inline_picker_open { "z-[60]" } else { "" }
-                                                ),
-                                                // Invisible backdrop when picker is open
-                                                if is_inline_picker_open {
-                                                    div {
-                                                        class: "fixed inset-0 z-40",
-                                                        onclick: move |_| open_emoji_picker.set(None),
-                                                    }
-                                                }
-                                                button {
-                                                    class: format!(
-                                                        "add-reaction-btn inline-flex items-center justify-center text-xl leading-none hover:scale-110 {}",
-                                                        if has_reactions || is_inline_picker_open { "has-reactions" } else { "" }
-                                                    ),
-                                                    title: "Add reaction",
-                                                    onclick: {
-                                                        let picker_id = format!("inline-{}", msg_id_for_inline);
-                                                        move |e: MouseEvent| {
-                                                            e.stop_propagation();
-                                                            let current = open_emoji_picker.read().clone();
-                                                            if current.as_ref() == Some(&picker_id) {
-                                                                open_emoji_picker.set(None);
-                                                            } else {
-                                                                // Determine if picker should appear above or below based on click position
-                                                                // If click is in bottom 40% of viewport, show picker above
-                                                                let click_y = e.client_coordinates().y;
-                                                                let viewport_height = web_sys::window()
-                                                                    .and_then(|w| w.inner_height().ok())
-                                                                    .and_then(|h| h.as_f64())
-                                                                    .unwrap_or(800.0);
-                                                                picker_show_above.set(click_y > viewport_height * 0.6);
-                                                                open_emoji_picker.set(Some(picker_id.clone()));
-                                                            }
-                                                        }
-                                                    },
-                                                    "+"
-                                                }
-                                                // Emoji picker for inline button (flips based on viewport position)
-                                                if is_inline_picker_open {
-                                                    div {
-                                                        class: format!(
-                                                            "absolute p-1.5 bg-panel rounded-xl shadow-xl border border-border z-50 grid {} {}",
-                                                            if *picker_show_above.read() { "bottom-full mb-1" } else { "top-full mt-1" },
-                                                            if is_self { "right-0" } else { "left-0" }
-                                                        ),
-                                                        style: "grid-template-columns: repeat(4, 1fr); gap: 2px;",
-                                                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                                                        {FREQUENT_EMOJIS.iter().map(|emoji| {
-                                                            let emoji_str = emoji.to_string();
-                                                            let msg_id = msg_id_react.clone();
-                                                            let is_current = user_reaction_for_picker.as_ref() == Some(&emoji_str);
-                                                            rsx! {
                                                                 button {
-                                                                    key: "{emoji}",
+                                                                    r#type: "button",
+                                                                    id: "{chip_id}",
+                                                                    "data-testid": "reaction-chip",
+                                                                    "data-emoji": "{emoji}",
+                                                                    // A toggle: a press reacts with this emoji.
+                                                                    "aria-pressed": if is_user_reaction { "true" } else { "false" },
+                                                                    // Only while its list is open: the row's band
+                                                                    // keys on it (main.css).
+                                                                    "aria-expanded": owners_open.then_some("true"),
+                                                                    // A pill; your own reaction is the link
+                                                                    // colour on the soft accent, like a mention.
                                                                     class: format!(
-                                                                        "p-1 rounded hover:bg-surface transition-colors text-xl leading-none {}",
-                                                                        if is_current { "bg-accent/20 ring-2 ring-accent" } else { "" }
+                                                                        "reaction-chip inline-flex items-center gap-1 h-6 px-2 rounded-full border text-[13px] font-bold cursor-pointer select-none [-webkit-touch-callout:none] {}",
+                                                                        if is_user_reaction {
+                                                                            "border-[color-mix(in_srgb,var(--color-link)_50%,transparent)] bg-accent-soft text-link"
+                                                                        } else {
+                                                                            "border-border bg-rail text-text-secondary"
+                                                                        }
                                                                     ),
-                                                                    title: if is_current {
-                                                                        format!("Remove {} reaction", emoji)
-                                                                    } else {
-                                                                        format!("React with {}", emoji)
+                                                                    title: "{tooltip}",
+                                                                    onpointerdown: move |e: PointerEvent| {
+                                                                        let pointer_type = e.data().pointer_type();
+                                                                        let started = chip_hold_down.borrow_mut().press(
+                                                                            &owners_key_for_press,
+                                                                            &pointer_type,
+                                                                            mobile_surface::narrow_now(),
+                                                                        );
+                                                                        let Some(generation) = started else {
+                                                                            return;
+                                                                        };
+                                                                        let hold = chip_hold_down.clone();
+                                                                        let row = row_id_for_hold.clone();
+                                                                        // The chip this press is on, not whichever
+                                                                        // has its id later.
+                                                                        let chip = web_sys::window()
+                                                                            .and_then(|w| w.document())
+                                                                            .and_then(|d| d.get_element_by_id(&chip_id_for_hold));
+                                                                        crate::util::safe_spawn_local(async move {
+                                                                            crate::util::sleep(crate::util::millis(CHIP_HOLD_MS)).await;
+                                                                            // Gone, or its group remounted under the
+                                                                            // finger: no hold.
+                                                                            let Some(chip) = chip.filter(|chip| chip.is_connected()) else {
+                                                                                return;
+                                                                            };
+                                                                            let fired = hold.borrow_mut().fire(generation, mobile_surface::narrow_now());
+                                                                            let Some(key) = fired else {
+                                                                                return;
+                                                                            };
+                                                                            let (x, y) = centre_of(&chip);
+                                                                            let popover = reaction_owners_popover_at(key, row, x, y);
+                                                                            crate::util::defer(move || {
+                                                                                reactions.open_owner_list(open_reaction_owners, popover)
+                                                                            });
+                                                                        });
                                                                     },
-                                                                    onclick: move |_| {
-                                                                        on_react.call((msg_id.clone(), emoji_str.clone()));
-                                                                        open_emoji_picker.set(None);
+                                                                    onpointerup: move |_| {
+                                                                        let Some(generation) = chip_hold_up.borrow_mut().lift() else {
+                                                                            return;
+                                                                        };
+                                                                        let hold = chip_hold_up.clone();
+                                                                        crate::util::safe_spawn_local(async move {
+                                                                            crate::util::sleep(crate::util::millis(CHIP_HOLD_RELEASE_MS)).await;
+                                                                            hold.borrow_mut().expire(generation);
+                                                                        });
                                                                     },
-                                                                    "{emoji}"
+                                                                    onpointerleave: move |_| chip_hold_leave.borrow_mut().cancel(),
+                                                                    onpointercancel: move |_| {
+                                                                        // A scroll that starts on the chip ends here.
+                                                                        chip_hold_cancel.borrow_mut().cancel();
+                                                                    },
+                                                                    onclick: move |e: MouseEvent| {
+                                                                        // The lift of the hold that opened the list is
+                                                                        // not a press.
+                                                                        if chip_hold_click.borrow_mut().take_release(&owners_key_for_click) {
+                                                                            return;
+                                                                        }
+                                                                        // The reader's chip with no one else on it
+                                                                        // leaves with the reaction. Focus it holds from
+                                                                        // a key press stays on the message's reaction
+                                                                        // line; a pointer press's leaves with the chip.
+                                                                        if is_user_reaction && count == 1
+                                                                            && !reaction_focus::click_is_pointer_press(&e)
+                                                                            && reaction_focus::element_has_focus(&chip_id_for_click)
+                                                                        {
+                                                                            reaction_focus::focus_reaction_line(&row_id_for_click, Some(chip_id_for_click.as_str()));
+                                                                        }
+                                                                        let id = msg_id_for_click.clone();
+                                                                        let emoji = emoji_for_click.clone();
+                                                                        crate::util::defer(move || on_react.call((id, emoji)));
+                                                                    },
+                                                                    onkeydown: move |e: KeyboardEvent| {
+                                                                        let key = e.key();
+                                                                        // A held Enter repeats, and each repeat would
+                                                                        // click the chip that took focus when the reader's
+                                                                        // own chip left with its reaction: no click.
+                                                                        if key == Key::Enter && e.is_auto_repeating() {
+                                                                            e.prevent_default();
+                                                                            return;
+                                                                        }
+                                                                        if key == Key::Escape {
+                                                                            // Only this chip's own list: an Escape
+                                                                            // with none open is left to close the
+                                                                            // reaction picker.
+                                                                            if owners_open {
+                                                                                e.prevent_default();
+                                                                                crate::util::defer(move || open_reaction_owners.set(None));
+                                                                            }
+                                                                            return;
+                                                                        }
+                                                                        // A button answers Enter and Space with a click,
+                                                                        // which reacts, as a press does: neither is
+                                                                        // handled here. With Shift, at 48rem and wider,
+                                                                        // they open the list instead: a key press has no
+                                                                        // hover title to say who reacted.
+                                                                        let space = matches!(&key, Key::Character(c) if c == " ");
+                                                                        if key != Key::Enter && !space {
+                                                                            return;
+                                                                        }
+                                                                        if !shift_lists_reactors(mobile_surface::narrow_now(), e.modifiers().shift()) {
+                                                                            return;
+                                                                        }
+                                                                        // No click for this key press, so it does not
+                                                                        // react as well: a button clicks for Enter or
+                                                                        // Space only when their keydown is not
+                                                                        // prevented (Chromium, Firefox and WebKit,
+                                                                        // checked 2026-11-17).
+                                                                        e.prevent_default();
+                                                                        let (x, y) = element_centre(&chip_id_for_key).unwrap_or((0.0, 0.0));
+                                                                        let popover = reaction_owners_popover_at(
+                                                                            owners_key_for_key.clone(),
+                                                                            row_id_for_owners_key.clone(),
+                                                                            x,
+                                                                            y,
+                                                                        );
+                                                                        crate::util::defer(move || {
+                                                                            reactions.open_owner_list(open_reaction_owners, popover)
+                                                                        });
+                                                                    },
+                                                                    span { class: "text-[15px] leading-none", "{emoji}" }
+                                                                    span { "data-testid": "reaction-chip-count", class: "tabular-nums", "{count}" }
                                                                 }
                                                             }
-                                                        })}
+                                                        }
+                                                    })
+                                                }
+                                                if show_actions {
+                                                    ReactionInvoker {
+                                                        surfaces: reactions,
+                                                        target: invoker_target,
                                                     }
                                                 }
+                                            }
+                                            if show_actions {
+                                                // Below 48rem the cluster is hidden: a tap on the
+                                                // row opens its sheet, and this hidden button is
+                                                // the keyboard's way in.
+                                                MobileActionsEntry {
+                                                    surfaces: reactions,
+                                                    target: sheet_target,
+                                                }
+                                                // Reply, Edit and Delete: one unit, which wraps
+                                                // onto its own line when it does not fit.
+                                                div {
+                                                    "data-testid": "message-action-cluster",
+                                                    class: "msg-action-cluster",
+                                                    button {
+                                                        r#type: "button",
+                                                        "data-testid": "message-reply-button",
+                                                        class: "msg-action",
+                                                        title: "Reply",
+                                                        "aria-label": "Reply",
+                                                        onclick: move |_| {
+                                                            let ctx = ReplyContext {
+                                                                message_id: msg_id_for_reply.clone(),
+                                                                author_name: reply_author_name.clone(),
+                                                                content_preview: reply_preview(
+                                                                    &reply_preview_source,
+                                                                    &reply_preview_names,
+                                                                ),
+                                                            };
+                                                            crate::util::defer(move || on_reply.call(ctx));
+                                                        },
+                                                        {line_icon(REPLY_ICON_PATH, 18)}
+                                                    }
+                                                    if can_ban_newcomer {
+                                                        button {
+                                                            r#type: "button",
+                                                            "data-testid": "message-ban-newcomer-button",
+                                                            class: "msg-action",
+                                                            title: "Ban newcomer",
+                                                            "aria-label": "Ban newcomer",
+                                                            onclick: move |_| {
+                                                                if let Some(room) = CURRENT_ROOM.peek().owner_key {
+                                                                    newcomer_ban::request_ban(
+                                                                        room,
+                                                                        author_id,
+                                                                        ban_author_name.clone(),
+                                                                    );
+                                                                }
+                                                            },
+                                                            {line_icon(BAN_ICON_PATH, 17)}
+                                                        }
+                                                    }
+                                                    if is_self {
+                                                        button {
+                                                            r#type: "button",
+                                                            "data-testid": "message-edit-button",
+                                                            class: "msg-action",
+                                                            title: "Edit message",
+                                                            "aria-label": "Edit message",
+                                                            onclick: move |_| {
+                                                                let (t, id) = (current_text.clone(), msg_id_str_for_edit.clone());
+                                                                crate::util::defer(move || {
+                                                                    edit_text.set(t);
+                                                                    request_reveal(format!("edit-form-{id}"));
+                                                                    editing_message.set(Some(id));
+                                                                });
+                                                            },
+                                                            {line_icon(EDIT_ICON_PATH, 17)}
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            "data-testid": "message-delete-button",
+                                                            class: "msg-action",
+                                                            title: "Delete message",
+                                                            "aria-label": "Delete message",
+                                                            onclick: move |_| {
+                                                                let id = msg_id_for_delete.clone();
+                                                                crate::util::defer(move || on_request_delete.call(id));
+                                                            },
+                                                            {line_icon(DELETE_ICON_PATH, 17)}
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    })
-                    }
-                }
-
-                // Time for self messages (shown at the end)
-                if is_self {
-                    div {
-                        class: if time_clamped {
-                            "text-xs text-text-muted mt-1 px-1 cursor-default italic opacity-70"
-                        } else {
-                            "text-xs text-text-muted mt-1 px-1 cursor-default"
-                        },
-                        title: "{full_time_str}",
-                        if time_clamped { "~{time_str}" } else { "{time_str}" }
-                    }
-                }
+                })
             }
         }
     }
@@ -5769,6 +5247,242 @@ fn MessageGroupComponent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chip_key_reacts_except_shift_at_48rem_and_wider() {
+        assert!(!shift_lists_reactors(false, false));
+        assert!(
+            shift_lists_reactors(false, true),
+            "Shift, at 48rem and wider"
+        );
+        assert!(!shift_lists_reactors(true, false));
+        assert!(!shift_lists_reactors(true, true), "below 48rem: no list");
+    }
+
+    #[test]
+    fn chip_hold_times_a_finger_or_pen_at_48rem_and_wider_only() {
+        let mut hold = ChipHold::default();
+        assert!(hold.press("a", "touch", false).is_some());
+        assert!(hold.press("a", "pen", false).is_some());
+        assert!(hold.press("a", "mouse", false).is_none());
+        assert!(hold.press("a", "touch", true).is_none());
+    }
+
+    #[test]
+    fn chip_hold_that_fires_swallows_its_own_release_once() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        assert_eq!(hold.fire(generation, false), Some("a".to_string()));
+        assert!(hold.take_release("a"));
+        assert!(!hold.take_release("a"), "only once");
+    }
+
+    #[test]
+    fn chip_hold_release_belongs_to_the_held_chip_only() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        hold.fire(generation, false);
+        assert!(!hold.take_release("b"));
+    }
+
+    #[test]
+    fn chip_hold_ended_early_never_fires() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        hold.cancel();
+        assert_eq!(hold.fire(generation, false), None);
+        assert!(!hold.take_release("a"), "its click is a press");
+    }
+
+    #[test]
+    fn chip_hold_timer_of_an_earlier_press_does_not_fire_a_later_one() {
+        let mut hold = ChipHold::default();
+        let first = hold.press("a", "touch", false).unwrap();
+        hold.cancel();
+        let second = hold.press("a", "touch", false).unwrap();
+        assert_eq!(hold.fire(first, false), None);
+        assert_eq!(hold.fire(second, false), Some("a".to_string()));
+    }
+
+    #[test]
+    fn chip_hold_release_expires_when_no_click_follows_the_lift() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        hold.fire(generation, false);
+        let lifted = hold.lift().expect("a fired hold's lift is timed");
+        hold.expire(lifted);
+        assert!(!hold.take_release("a"), "a later click is a press");
+    }
+
+    #[test]
+    fn chip_hold_lift_of_a_plain_tap_is_not_timed() {
+        let mut hold = ChipHold::default();
+        hold.press("a", "touch", false).unwrap();
+        assert_eq!(hold.lift(), None);
+        assert_eq!(hold.fire(1, false), None, "the lift ended the press");
+    }
+
+    #[test]
+    fn chip_hold_expiry_of_an_earlier_hold_leaves_a_later_one() {
+        let mut hold = ChipHold::default();
+        let first = hold.press("a", "touch", false).unwrap();
+        hold.fire(first, false);
+        let lifted = hold.lift().unwrap();
+        assert!(hold.take_release("a"));
+        let second = hold.press("a", "touch", false).unwrap();
+        hold.fire(second, false);
+        hold.expire(lifted);
+        assert!(
+            hold.take_release("a"),
+            "the second hold's release still counts"
+        );
+    }
+
+    #[test]
+    fn chip_hold_a_new_press_forgets_an_unclaimed_release() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        hold.fire(generation, false);
+        hold.press("a", "mouse", false);
+        assert!(!hold.take_release("a"));
+    }
+
+    #[test]
+    fn chip_hold_begun_wide_does_not_fire_once_narrow() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch", false).unwrap();
+        assert_eq!(hold.fire(generation, true), None);
+        assert!(!hold.take_release("a"), "its click is a press");
+    }
+
+    /// A popover is revealed on the first mount after it opens, never on a
+    /// re-mount, and another popover's mount does not use up the request.
+    #[test]
+    fn a_reveal_is_taken_once_per_opening() {
+        request_reveal("edit-form-a".into());
+        assert!(!take_reveal("edit-form-b"), "another element's mount");
+        assert!(take_reveal("edit-form-a"), "the first mount");
+        assert!(!take_reveal("edit-form-a"), "a re-mount");
+        request_reveal("edit-form-a".into());
+        assert!(take_reveal("edit-form-a"), "a new opening");
+    }
+
+    /// The reveal scrolls only as far as needed, and never past the top.
+    #[test]
+    fn reveal_shift_is_the_least_move() {
+        // In view: nothing.
+        assert_eq!(reveal_shift(200.0, 300.0, 100.0, 700.0, 8.0), 0);
+        // Below the fold: just enough to show the bottom with the margin.
+        assert_eq!(reveal_shift(650.0, 790.0, 100.0, 700.0, 8.0), 98);
+        // Wholly below: the same rule.
+        assert_eq!(reveal_shift(900.0, 1040.0, 100.0, 700.0, 8.0), 348);
+        // Taller than the view: its top stays in view.
+        assert_eq!(reveal_shift(400.0, 1400.0, 100.0, 700.0, 8.0), 292);
+        // Above the view: up, to show the top.
+        assert_eq!(reveal_shift(40.0, 180.0, 100.0, 700.0, 8.0), -68);
+    }
+
+    /// The popover side rule at its edges: a scrollport from 100 to 700,
+    /// a 140px popover.
+    #[test]
+    fn popover_placement_edges() {
+        let place = |top: f64, bottom: f64| placement_within(100.0, 700.0, top, bottom, 140.0);
+        // Fits below: below, whatever the room above.
+        assert_eq!(place(500.0, 520.0), (false, 164.0));
+        // Exactly fits below (140px to the scrollport's foot): below.
+        assert_eq!(place(540.0, 560.0), (false, 124.0));
+        // One pixel short of fitting below, more room above: above.
+        assert_eq!(place(541.0, 561.0), (true, 425.0));
+        // Fits neither side: the roomier one, its max height the space less 16.
+        let short = |top: f64, bottom: f64| placement_within(100.0, 300.0, top, bottom, 140.0);
+        assert_eq!(short(180.0, 200.0), (false, 84.0));
+        assert_eq!(short(230.0, 250.0), (true, 114.0));
+        // Equal room either side, neither enough: below.
+        assert_eq!(short(190.0, 210.0), (false, 74.0));
+        // The anchor below the scrollport (a tall message's foot): above,
+        // with the whole view to use.
+        assert_eq!(place(900.0, 920.0), (true, 784.0));
+        // Above it: below.
+        assert_eq!(place(20.0, 40.0), (false, 644.0));
+        // No room at all: the max height never drops below 1px.
+        assert_eq!(
+            placement_within(100.0, 100.0, 100.0, 100.0, 140.0),
+            (false, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_join_notice_names_at_most_two_members() {
+        let names = |n: usize| (0..n).map(|i| format!("M{i}")).collect::<Vec<_>>();
+        assert_eq!(
+            event_summary_parts(&names(1)),
+            (names(1), " joined".to_string())
+        );
+        assert_eq!(
+            event_summary_parts(&names(2)),
+            (names(2), " joined".to_string())
+        );
+        assert_eq!(
+            event_summary_parts(&names(3)),
+            (vec![], "3 people joined".to_string())
+        );
+        assert_eq!(join_names_list(&names(3)), "M0, M1, M2");
+    }
+
+    /// The @mention pickers and name lookup offer the owner and present
+    /// members, not identities held only as ban evidence.
+    #[test]
+    fn present_member_infos_leaves_out_evidence_only_records() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        use river_core::room_state::member_info::MemberInfo;
+        let owner = SigningKey::from_bytes(&[1u8; 32]);
+        let present = SigningKey::from_bytes(&[2u8; 32]);
+        let removed = SigningKey::from_bytes(&[3u8; 32]);
+        let owner_id = MemberId::from(&owner.verifying_key());
+        let record = |sk: &SigningKey| {
+            AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner_id,
+                    invited_by: owner_id,
+                    member_vk: sk.verifying_key(),
+                },
+                &owner,
+            )
+        };
+        let info = |sk: &SigningKey| {
+            AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(MemberId::from(&sk.verifying_key()), 1, "n".into()),
+                sk,
+            )
+        };
+        let mut state = river_core::room_state::ChatRoomStateV1::default();
+        state.configuration.configuration.owner_member_id = owner_id;
+        state.members.members.push(record(&present));
+        state.ban_evidence.members.push(record(&removed));
+        state.member_info.member_info = vec![info(&owner), info(&present), info(&removed)];
+        let mut ids: Vec<MemberId> = present_member_infos(&state)
+            .iter()
+            .map(|i| i.member_info.member_id)
+            .collect();
+        ids.sort();
+        let mut expected = vec![owner_id, MemberId::from(&present.verifying_key())];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    /// Both @mention name sources read `present_member_infos`, not the raw
+    /// `member_info` vector.
+    #[test]
+    fn mention_name_sources_read_present_member_infos() {
+        let src = include_str!("conversation.rs");
+        for needle in [
+            "let mut mention_members: Vec<(MemberId, String)> =\n                                    present_member_infos(&room_data.room_state)",
+            "let member_names: HashMap<MemberId, String> = present_member_infos(room_state)",
+        ] {
+            assert!(src.contains(needle), "missing: {needle}");
+        }
+    }
 
     /// Source-grep pin: the message-action handlers must LOOK UP the open
     /// room's data when they run, never CAPTURE it.
@@ -5814,27 +5528,21 @@ mod tests {
     }
 
     /// Source-grep pin (freenet/river#512): nothing may be awaited between the
-    /// user acting on a message and that message reaching `ROOMS`.
+    /// user acting on a message and that message entering the outbox.
     ///
-    /// All four handlers — send, reaction, delete, edit — render optimistically:
-    /// the composer (or the reaction pill) updates the instant the delta is
-    /// applied to `ROOMS`, and nothing waits for the network echo. So every
-    /// suspension point before that write is dead air, with the composer
-    /// already cleared and no message in its place.
-    ///
-    /// The one that shipped was a delegate signing round-trip. On a hosted node
-    /// that is a WAN hop queued behind contract merges on a serial WASM
-    /// executor, with a 10s timeout before the local fallback. It cost seconds
-    /// and could not change the produced bytes — see
-    /// `signing::a_delegate_signature_can_never_differ_from_the_local_one`.
+    /// Messages are signed by the chat delegate, which usually answers in a
+    /// millisecond but sometimes takes seconds (delegate requests queue behind
+    /// contract WASM on the node). A sent message shows as a pending row from
+    /// the outbox meanwhile, so the outbox insert is the write the user sees,
+    /// and every suspension point before it is dead air with the composer
+    /// already cleared.
     ///
     /// It is also invisible in development: with `--features no-sync` the
-    /// delegate request fails instantly, so `dev-example` and every Playwright
-    /// spec only ever exercise the fast path. Nothing but this pin stands
-    /// between a future `.await` here and another silent multi-second
-    /// regression.
+    /// delegate request fails instantly. `pending-send.spec.ts` holds signing
+    /// open through a test hook to see the pending row; this pin covers the
+    /// edit, delete and reaction paths that spec does not drive.
     #[test]
-    fn nothing_is_awaited_between_acting_on_a_message_and_it_appearing() {
+    fn nothing_is_awaited_between_acting_on_a_message_and_it_entering_the_outbox() {
         let source = include_str!("conversation.rs");
         // Same cut as the pins around it — see
         // `author_deputy_badge_uses_the_shared_helper` for why it must be this
@@ -5842,12 +5550,10 @@ mod tests {
         let prod = &source[..source
             .find("#[cfg(test)]\nmod tests {")
             .expect("conversation.rs should have a `#[cfg(test)] mod tests` block")];
-        // Drop whole-line comments, so prose about awaiting (this file has
-        // plenty) cannot satisfy the search. Deliberately NOT `split_once`,
-        // which would also truncate a line at a `//` inside a string literal
-        // (`"https://…"`) and could hide a real trailing `.await`. A trailing
-        // comment that happens to contain the needle now fails the test
-        // instead, which is the safe direction: loud, not silent.
+        // Drop whole-line comments, so prose about awaiting cannot satisfy the
+        // search. Deliberately NOT `split_once("//")`, which would also cut a
+        // line at a `//` inside a string literal and could hide a real
+        // trailing `.await`.
         let code: String = prod
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -5856,9 +5562,6 @@ mod tests {
         // Whitespace-stripped so a rustfmt re-wrap cannot silently disarm it.
         let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
 
-        // Every optimistic-render handler, not just the one #512 was reported
-        // against: they are the same shape, and all four carried the same await.
-        // Each ends at the `defer` that performs its `ROOMS` write.
         for handler in [
             "lethandle_send_message={",
             "lethandle_toggle_reaction={",
@@ -5871,51 +5574,65 @@ mod tests {
                      this pin on whatever replaced it, do not delete it"
                 )
             });
-            // Anchored on the ROOMS write itself, not on the `defer` that
-            // wraps it: a future edit adding an EARLIER defer to a handler (a
-            // scroll defer, a focus defer) would otherwise shrink the region
-            // and quietly let an await through behind it.
             let end = squashed[start..]
-                .find("ROOMS.with_mut(")
+                .find("outbox_commit::submit_now(")
                 .map(|i| start + i)
                 .unwrap_or_else(|| {
                     panic!(
-                        "`{handler}` no longer applies its result to ROOMS \
-                         optimistically — re-anchor this pin, do not delete it"
+                        "`{handler}` no longer puts its message in the outbox — \
+                         re-anchor this pin, do not delete it"
                     )
                 });
             let region = &squashed[start..end];
-
             assert!(
                 !region.contains(".await"),
-                "`{handler}` awaits something before its optimistic ROOMS \
-                 write. The UI is already committed to the action by then, so \
-                 the user waits with nothing on screen for as long as that \
-                 future takes — which is what freenet/river#512 was. Do the \
-                 work after the local apply, or off this path entirely."
+                "`{handler}` awaits something before its message enters the \
+                 outbox, so the user waits with nothing on screen for as long \
+                 as that future takes (freenet/river#512)"
             );
-            // Per-region, so it also fails if signing moves INTO the deferred
-            // closure (outside the scanned region) or switches to another key.
+            // Signing belongs after the insert, in `outbox_commit`.
             assert!(
-                region.contains("sign_message_locally(&message_bytes,&self_sk)"),
-                "`{handler}` must sign with the room's own key, synchronously, \
-                 before the message reaches ROOMS"
+                !region.contains("sign_message") && !region.contains(".sign("),
+                "`{handler}` signs before the outbox insert"
             );
-            // The write must still be deferred to a clean execution context —
-            // that `setTimeout`, not `spawn_local`, is what keeps the Dioxus
-            // signal write off the event handler's stack.
+            // The insert is a global signal write: it must run in `defer`'s
+            // clean execution context, not on the event handler's stack. So
+            // the last `defer` before it must still be open at the insert.
+            let opened = region
+                .rfind("crate::util::defer(move||{")
+                .unwrap_or_else(|| {
+                    panic!("`{handler}`'s outbox insert must be inside `crate::util::defer`")
+                });
             assert!(
-                region.contains("crate::util::defer(move||{"),
-                "`{handler}`'s ROOMS write must stay inside `crate::util::defer`"
+                !region[opened..].contains("});"),
+                "`{handler}`'s outbox insert is after its `defer` closed, so it \
+                 runs on the event handler's stack"
             );
         }
-
-        // No path may fall back to asking the delegate. Split so the needle
-        // cannot match its own text via `include_str!`.
+        // An own send requests the end when its pending row is added. That
+        // write changes neither `message_groups` nor `window_items`, so both
+        // the render (which takes the latest range for a held reader) and the
+        // post-render scroll effect (which lands the request) must subscribe
+        // to the outbox, or the view waits for the commit.
+        let body = &squashed[squashed.find("pubfnConversation()->Element{").unwrap()..];
+        let render = &body[..body.find("letmutnewest_in_view=").unwrap()];
         assert!(
-            !squashed.contains(concat!("sign_message_", "with_fallback")),
-            "message signing must not go through the delegate on any path \
-             (freenet/river#512)"
+            render.contains("OUTBOX.try_read()"),
+            "the Conversation render must subscribe to OUTBOX"
+        );
+        let effect_end = body
+            .find("complete_scroll_request(&reader_position")
+            .unwrap();
+        let effect = &body[body[..effect_end].rfind("use_effect(").unwrap()..effect_end];
+        assert!(
+            effect.contains("OUTBOX.try_read()"),
+            "the scroll effect must subscribe to OUTBOX"
+        );
+        // Every path into the outbox is one of the four above.
+        assert_eq!(
+            squashed.matches("outbox_commit::submit_now(").count(),
+            4,
+            "a new path puts messages in the outbox: add it to this pin"
         );
     }
 
@@ -5996,439 +5713,22 @@ mod tests {
         );
     }
 
-    /// The newest item is on screen for ANY window size — including the
-    /// degenerate zero, which would otherwise render a history the reader
-    /// cannot scroll into (the window only ever grows upward from the bottom).
     #[test]
-    fn the_window_always_renders_the_newest_item() {
-        for total in 1..200usize {
-            for window in [0, 1, 2, 59, 60, 61, 199, 200, 5000] {
-                for anchor in [None, Some(0), Some(30), Some(total)] {
-                    let w = HistoryWindow::resolve(total, window, anchor);
-                    assert!(
-                        w.start < total,
-                        "total {total}, window {window}, anchor {anchor:?}: \
-                         start {} skips every item",
-                        w.start
-                    );
-                }
-            }
-        }
-    }
-
-    /// A room that fits in the window renders exactly as it did before the
-    /// window existed: every item, and no backfill sentinel to observe.
-    #[test]
-    fn a_room_inside_the_window_is_rendered_whole() {
-        for total in 0..=INITIAL_WINDOW_ITEMS {
-            let w = HistoryWindow::resolve(total, INITIAL_WINDOW_ITEMS, None);
-            assert_eq!(
-                w.start, 0,
-                "total {total} should render from the first item"
-            );
-            assert!(!w.has_older, "total {total} has nothing to backfill");
-        }
-    }
-
-    /// Past the window, only the tail renders and the sentinel appears. The
-    /// counts here are the live "Off Topic" room's shape.
-    #[test]
-    fn a_room_past_the_window_renders_only_its_tail() {
-        let w = HistoryWindow::resolve(1133, INITIAL_WINDOW_ITEMS, None);
-        assert_eq!(w.start, 1133 - INITIAL_WINDOW_ITEMS);
-        assert!(w.has_older, "1133 items must offer a backfill");
-
-        // Each backfill reveals exactly one growth step more... (the anchor is
-        // carried the way the render carries it, and moving it BACK for a
-        // backfill is allowed — only forward movement is the #501 slide)
-        let grown = HistoryWindow::resolve(
-            1133,
-            INITIAL_WINDOW_ITEMS + WINDOW_GROWTH_ITEMS,
-            Some(w.start),
-        );
-        assert_eq!(w.start - grown.start, WINDOW_GROWTH_ITEMS);
-
-        // ...until the window covers the room, at which point the sentinel goes.
-        let all = HistoryWindow::resolve(1133, 1133, Some(grown.start));
-        assert_eq!(all.start, 0);
-        assert!(!all.has_older);
-    }
-
-    /// Arrivals GROW an anchored window instead of sliding it (#501): with the
-    /// reader pinned to the bottom, the start index stays put as the total
-    /// climbs, so nothing is removed above the viewport in the same patch that
-    /// appends below it.
-    #[test]
-    fn arrivals_grow_an_anchored_window_instead_of_sliding_it() {
-        let opened = HistoryWindow::resolve(100, INITIAL_WINDOW_ITEMS, None);
-        assert_eq!(opened.start, 40);
-
-        let mut anchor = Some(opened.start);
-        for arrivals in 1..=50usize {
-            let w = HistoryWindow::resolve(100 + arrivals, INITIAL_WINDOW_ITEMS, anchor);
-            assert_eq!(
-                w.start, opened.start,
-                "arrival {arrivals} slid the window instead of growing it"
-            );
-            anchor = Some(w.start);
-        }
-    }
-
-    /// The trim — the settle handler clearing the anchor and resetting the
-    /// requested window once the reader's own settle lands at the bottom —
-    /// resolves back to the plain tail.
-    #[test]
-    fn a_trim_resolves_back_to_the_plain_tail() {
-        // 40 arrivals grew the anchored window to 100 rendered items...
-        let grown = HistoryWindow::resolve(140, INITIAL_WINDOW_ITEMS, Some(40));
-        assert_eq!(grown.start, 40);
-        // ...and the trim (anchor cleared, window back to INITIAL) collapses
-        // it to the newest INITIAL_WINDOW_ITEMS.
-        let trimmed = HistoryWindow::resolve(140, INITIAL_WINDOW_ITEMS, None);
-        assert_eq!(trimmed.start, 140 - INITIAL_WINDOW_ITEMS);
-        assert!(trimmed.has_older);
-    }
-
-    /// The ceiling bounds what arrival growth can accumulate — a reader pinned
-    /// through a very long burst must not re-accumulate the unbounded render
-    /// the window exists to prevent — but it NEVER caps a reader-requested
-    /// backfill, which would dead-end paging through history.
-    #[test]
-    fn the_ceiling_caps_arrival_growth_but_never_reader_backfill() {
-        // Anchored at 100 while the room ran away to 1000 items: capped.
-        let w = HistoryWindow::resolve(1000, INITIAL_WINDOW_ITEMS, Some(100));
-        assert_eq!(w.start, 1000 - WINDOW_ITEMS_CEILING);
-        assert!(w.has_older);
-
-        // A reader who backfilled PAST the ceiling keeps everything they asked
-        // for: the requested window wins over the ceiling.
-        let requested = WINDOW_ITEMS_CEILING + WINDOW_GROWTH_ITEMS;
-        let w = HistoryWindow::resolve(1000, requested, Some(1000 - requested));
-        assert_eq!(w.start, 1000 - requested);
-
-        // Arrival-grace headroom: a reader who backfilled TO the ceiling and
-        // parked is not hit with a ceiling slide by the next few arrivals —
-        // the cap sits one growth step above the request (#505 review).
-        let at_ceiling = WINDOW_ITEMS_CEILING;
-        let anchor = 1000 - at_ceiling;
-        let w = HistoryWindow::resolve(1010, at_ceiling, Some(anchor));
-        assert_eq!(
-            w.start, anchor,
-            "10 arrivals within the grace must not slide a ceiling-deep window"
-        );
-    }
-
-    /// Anchor carrying the head + spare keys the way the render does.
-    fn anchor_of(keys: &[String], start: usize) -> WindowAnchor {
-        WindowAnchor {
-            keys: keys[start..]
-                .iter()
-                .take(WINDOW_ANCHOR_KEYS)
-                .cloned()
-                .collect(),
-            index: start,
-        }
-    }
-
-    /// #505 blocker 1: the anchor is re-located by IDENTITY. An at-cap room
-    /// prunes its oldest message per arrival, shifting every index down — the
-    /// walk below is that steady state, and the head must stay the same ITEM
-    /// (its index marching toward 0), not the same index.
-    #[test]
-    fn the_anchor_follows_the_item_through_at_cap_pruning() {
-        // A 100-item room at cap: items are identified by these keys.
-        let mut keys: Vec<String> = (0..100).map(|i| format!("m{i}")).collect();
-        let opened = HistoryWindow::resolve(keys.len(), INITIAL_WINDOW_ITEMS, None);
-        assert_eq!(opened.start, 40);
-        let head_key = keys[opened.start].clone();
-        let mut anchor = anchor_of(&keys, opened.start);
-
-        for arrival in 0..40usize {
-            // apply_delta at cap: drain the oldest, append the new.
-            keys.remove(0);
-            keys.push(format!("new{arrival}"));
-            let relocated = relocate_window(keys.len(), &anchor, |i, key| keys[i] == key);
-            assert!(relocated.head_survived, "arrival {arrival}: head survives");
-            let start =
-                HistoryWindow::resolve(keys.len(), INITIAL_WINDOW_ITEMS, Some(relocated.start))
-                    .start;
-            assert_eq!(
-                keys[start], head_key,
-                "arrival {arrival}: the window head changed identity — the \
-                 #501 slide reproduced in content space"
-            );
-            assert_eq!(start, opened.start - (arrival + 1), "start marches down");
-            anchor = anchor_of(&keys, start);
-        }
-
-        // One more prune consumes the head itself: the head key is gone, but
-        // the FIRST SPARE (the item right after the old head) survives at
-        // index 0, so the relocation lands on the nearest surviving item and
-        // reports the head as removed — which is what arms the measured
-        // reposition for a parked reader.
-        keys.remove(0);
-        keys.push("new40".into());
-        let relocated = relocate_window(keys.len(), &anchor, |i, key| keys[i] == key);
-        assert!(!relocated.head_survived, "the head itself was pruned");
-        assert_eq!(
-            relocated.start, 0,
-            "the first surviving spare pins the window to the nearest \
-             surviving item"
-        );
-    }
-
-    /// #505 re-review blocker: a MULTI-message head group RE-KEYS when an
-    /// at-cap drain consumes its first message (a group's key is its first
-    /// message's id). The old key is gone while the group itself survives —
-    /// the spares must still pin the window to the survivors, and the
-    /// reposition probe must skip the un-measurable new head key and land on
-    /// a row that existed pre-patch.
-    #[test]
-    fn a_rekeyed_multi_message_head_group_is_still_anchored_and_measurable() {
-        // Window head at index 0: a group keyed by its first message "m0",
-        // followed by neighbors. The at-cap drain consumes "m0"; the group
-        // survives RE-KEYED as "m1". (Modelled at the key level — exactly
-        // what `display_item_key` exposes to this machinery.)
-        let anchor = WindowAnchor {
-            keys: vec!["m0".into(), "b".into(), "c".into(), "d".into()],
-            index: 0,
-        };
-        let post_keys = ["m1", "b", "c", "d", "e"];
-        let relocated = relocate_window(post_keys.len(), &anchor, |i, key| post_keys[i] == key);
-        assert!(
-            !relocated.head_survived,
-            "the re-keyed head must count as removed — its row is replaced \
-             and its height changed"
-        );
-        assert_eq!(
-            relocated.start, 0,
-            "the first spare (\"b\", found at index 1, offset 1 in the \
-             anchor) pins the window back to the re-keyed group"
-        );
-
-        // The measured probe: the new head key "m1" has NO pre-patch row —
-        // a head-only probe dead-fires and the parked reader crawls one
-        // intra-group line per arrival. The walk lands on "b", which does.
-        let probe = select_reposition_probe(
-            post_keys.iter().map(|k| k.to_string()),
-            pre_patch_dom(&[("m0", 100), ("b", 160), ("c", 220)]),
-        );
-        assert_eq!(
-            probe,
-            Some(("b".to_string(), 160)),
-            "the probe must walk past the un-measurable re-keyed head to the \
-             first row that existed pre-patch"
-        );
-    }
-
-    /// A pre-patch DOM as a `first_history_row_offset`-shaped lookup: the
-    /// first candidate key that has a row, with its offset.
-    fn pre_patch_dom(rows: &[(&'static str, i32)]) -> impl Fn(&[String]) -> Option<(String, i32)> {
-        let rows = rows.to_vec();
-        move |keys: &[String]| {
-            keys.iter().find_map(|k| {
-                rows.iter()
-                    .find(|(rk, _)| rk == k)
-                    .map(|(_, top)| (k.clone(), *top))
+    fn a_join_folding_into_the_trailing_summary_raises_the_newest_key() {
+        let summary = |last_time_ms: i64, seed: &[u8]| {
+            DisplayItem::Event(EventSummary {
+                names: vec!["Ann".into()],
+                id: "summary".into(),
+                last_time: DateTime::from_timestamp_millis(last_time_ms).unwrap(),
+                last_sent_ms: last_time_ms,
+                last_message_id: MessageId(freenet_scaffold::util::fast_hash(seed)),
             })
-        }
-    }
-
-    /// The probe walk must outlast the DEEPEST spare the anchor can relocate
-    /// through. Landing via spare `k` sets `start = i - k`, widening the
-    /// window backward by `k` items that were never rendered pre-patch, so
-    /// the first `k` candidates cannot have pre-patch rows. A walk shorter
-    /// than `WINDOW_ANCHOR_KEYS` dead-fires exactly when the removal is
-    /// biggest — a bulk delete of several contiguous leading items above a
-    /// parked reader (#505 delta review).
-    #[test]
-    fn the_probe_walk_outlasts_the_deepest_spare() {
-        assert!(
-            REPOSITION_PROBE_ROWS >= WINDOW_ANCHOR_KEYS,
-            "the probe walk must cover every spare the anchor can land on"
-        );
-
-        // Anchor: head + 7 spares. A bulk delete removes the head and the
-        // first 6 spares; relocation lands on spare 7 ("s7"), so the window
-        // widens back by 7 items that have no pre-patch rows.
-        let anchor = WindowAnchor {
-            keys: (0..WINDOW_ANCHOR_KEYS)
-                .map(|i| {
-                    if i == 0 {
-                        "head".to_string()
-                    } else {
-                        format!("s{i}")
-                    }
-                })
-                .collect(),
-            index: 20,
         };
-        let post_keys: Vec<String> = (0..7)
-            .map(|i| format!("older{i}"))
-            .chain(std::iter::once("s7".to_string()))
-            .chain((0..10).map(|i| format!("rest{i}")))
-            .collect();
-        let relocated = relocate_window(post_keys.len(), &anchor, |i, key| post_keys[i] == key);
-        assert!(!relocated.head_survived);
-        assert_eq!(
-            relocated.start, 0,
-            "spare 7 found at index 7, offset 7 in the anchor → start 0"
-        );
-
-        // Only the 8th candidate ("s7") has a pre-patch row; the seven
-        // widened-in rows above it do not. A 4-row walk finds nothing.
-        let probe = select_reposition_probe(
-            post_keys.iter().map(|k| k.to_string()),
-            pre_patch_dom(&[("s7", 480), ("rest0", 540)]),
-        );
-        assert_eq!(
-            probe,
-            Some(("s7".to_string(), 480)),
-            "the walk must reach the deepest spare's row, or the compensation \
-             silently dead-fires on the largest removals"
-        );
-    }
-
-    /// A batched drain that consumes the head AND several spares (the
-    /// `appendMessages` burst crossing the anchor) still lands on the first
-    /// surviving spare, offset back to where the head would have been.
-    #[test]
-    fn a_batched_drain_past_the_head_lands_on_the_first_surviving_spare() {
-        // 100 items, window head at 25 with spares 25..33.
-        let keys: Vec<String> = (0..100).map(|i| format!("m{i}")).collect();
-        let anchor = anchor_of(&keys, 25);
-        // A 30-item drain + 30 arrivals: items 0..30 gone, head (25) and
-        // spares 25..29 with it; spare "m30" (offset 5) survives at index 0.
-        let post_keys: Vec<String> = (30..100)
-            .map(|i| format!("m{i}"))
-            .chain((0..30).map(|i| format!("new{i}")))
-            .collect();
-        let relocated = relocate_window(post_keys.len(), &anchor, |i, key| post_keys[i] == key);
-        assert!(!relocated.head_survived);
-        assert_eq!(
-            relocated.start, 0,
-            "spare m30 found at index 0, offset 5 in the anchor → start 0: \
-             the whole surviving remainder of the old window stays rendered"
-        );
-
-        // And when the drain consumes every spare too, the only safe answer
-        // for a front-contiguous drain is index 0 — the oldest survivor.
-        let post_keys: Vec<String> = (40..100)
-            .map(|i| format!("m{i}"))
-            .chain((0..40).map(|i| format!("new{i}")))
-            .collect();
-        let relocated = relocate_window(post_keys.len(), &anchor, |i, key| post_keys[i] == key);
-        assert!(!relocated.head_survived);
-        assert_eq!(relocated.start, 0);
-    }
-
-    /// The case where the spares are load-bearing and no fallback can stand
-    /// in for them: the head alone vanishes MID-window (its whole group
-    /// deleted), the neighbors survive in place. The first spare pins the
-    /// window one slot back from where it sits — a head-only relocation
-    /// would fall back to index 0 and blow the window open across the whole
-    /// room (ceiling-bounded, but a ~180-item over-render and a torn view).
-    #[test]
-    fn a_mid_window_head_deletion_reanchors_on_the_next_survivor() {
-        let keys: Vec<String> = (0..100).map(|i| format!("m{i}")).collect();
-        let anchor = anchor_of(&keys, 40);
-        // The head item "m40" is deleted outright; everything else survives,
-        // shifted down by one from index 41 on.
-        let post_keys: Vec<String> = keys
-            .iter()
-            .filter(|k| k.as_str() != "m40")
-            .cloned()
-            .collect();
-        let relocated = relocate_window(post_keys.len(), &anchor, |i, key| post_keys[i] == key);
-        assert!(!relocated.head_survived);
-        assert_eq!(
-            relocated.start, 39,
-            "spare m41 (offset 1) found at index 40 → start 39: the window \
-             re-anchors one slot back, not at the front of the room"
-        );
-    }
-
-    /// The trim guard: skip the bottom-settle trim when the retained tail
-    /// would leave the backfill sentinel strip inside the bottom viewport —
-    /// trimming then re-fires the backfill and the two oscillate at render
-    /// speed (#505 re-review).
-    #[test]
-    fn the_trim_skips_when_the_tail_would_rearm_the_sentinel() {
-        // Ordinary desktop shape: 120 rendered items ~8000px tall, 900px
-        // viewport. Trimming to 60 retains ~4000px >> 900 + 800 + slack.
-        assert!(!trim_would_rearm_backfill(8000, 900, 120, 60));
-
-        // Tall portrait monitor / zoomed out: the same 120 items are only
-        // ~2600px tall over a 2000px viewport. The retained ~1300px tail sits
-        // entirely within client + BACKFILL_LEAD reach — trimming would
-        // re-fire the sentinel immediately.
-        assert!(trim_would_rearm_backfill(2600, 2000, 120, 60));
-
-        // Degenerate inputs never divide by zero or "trim" upward.
-        assert!(!trim_would_rearm_backfill(8000, 900, 0, 60));
-        assert!(!trim_would_rearm_backfill(8000, 900, 50, 60));
-    }
-
-    /// `relocate_anchor` search order and fallbacks.
-    #[test]
-    fn relocate_anchor_finds_shifted_heads_and_reports_lost_ones() {
-        let keys = ["a", "b", "c", "d", "e"];
-        let find =
-            |key: &'static str, hint: usize| relocate_anchor(keys.len(), hint, |i| keys[i] == key);
-        // Unshifted: found at the hint.
-        assert_eq!(find("c", 2), Some(2));
-        // Front prune shifted it down: found below the hint.
-        assert_eq!(find("c", 3), Some(2));
-        // Older history merged in above: found above the hint.
-        assert_eq!(find("c", 0), Some(2));
-        // Hint out of range entirely: still found.
-        assert_eq!(find("e", 400), Some(4));
-        // Gone: None, and `relocate_window` moves on to the next spare.
-        assert_eq!(find("zz", 2), None);
-        assert_eq!(relocate_anchor(0, 0, |_| true), None, "empty list");
-    }
-
-    /// #505 blocker 2: one backfill growth step must always reveal more than
-    /// what is RENDERED — growing from the stale requested size can resolve to
-    /// a start the anchor already renders (zero new rows, sentinel never
-    /// re-fires, paging dead-ends). The trace is the review's: open at 1000
-    /// items, 61 arrivals, page up.
-    #[test]
-    fn a_growth_step_reveals_rows_even_after_arrivals_grew_the_window() {
-        let opened = HistoryWindow::resolve(1000, INITIAL_WINDOW_ITEMS, None);
-        assert_eq!(opened.start, 940);
-        // 61 arrivals: the anchored start holds, rendered = 121.
-        let grown = HistoryWindow::resolve(1061, INITIAL_WINDOW_ITEMS, Some(opened.start));
-        assert_eq!(grown.start, opened.start);
-        let rendered = 1061 - grown.start;
-        assert_eq!(rendered, 121);
-
-        // The regression this pins: growing from the REQUESTED size reveals
-        // nothing (min(anchor, 1061-120) = anchor).
-        let dead = HistoryWindow::resolve(
-            1061,
-            INITIAL_WINDOW_ITEMS + WINDOW_GROWTH_ITEMS,
-            Some(grown.start),
-        );
-        assert_eq!(
-            dead.start, grown.start,
-            "premise: the naive growth really does dead-end — if this stops \
-             holding, the whole scenario needs rebuilding"
-        );
-
-        // The fix: grow from the rendered size.
-        let requested = grown_window(INITIAL_WINDOW_ITEMS, rendered);
-        assert_eq!(requested, rendered + WINDOW_GROWTH_ITEMS);
-        let paged = HistoryWindow::resolve(1061, requested, Some(grown.start));
-        assert!(
-            paged.start < grown.start,
-            "a growth step must strictly decrease start"
-        );
-        assert_eq!(
-            grown.start - paged.start,
-            WINDOW_GROWTH_ITEMS,
-            "and by exactly one growth step"
-        );
+        let before = newest_key(&[summary(1_000, b"join-1")]);
+        // The same summary item, now holding a second join.
+        let after = newest_key(&[summary(2_000, b"join-2")]);
+        assert!(is_arrival(before.as_ref(), after.as_ref(), false));
+        assert_eq!(newest_key(&[]), None);
     }
 
     /// Source-grep pin: the history must render through the window. Rendering
@@ -6437,14 +5737,27 @@ mod tests {
     /// opens a room with a thousand messages in it.
     #[test]
     fn the_history_renders_through_the_window() {
-        let source = include_str!("conversation.rs");
-        let prod = &source[..source
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("conversation.rs should have a `#[cfg(test)] mod tests` block")];
-        let squashed: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        // The render, and the range resolution in `history_scroll.rs`.
+        let squashed: String = [
+            ("conversation.rs", include_str!("conversation.rs")),
+            (
+                "history_scroll.rs",
+                include_str!("conversation/history_scroll.rs"),
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(file, source)| {
+            source[..source
+                .find("#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("{file} should have a `#[cfg(test)] mod tests` block"))]
+                .chars()
+        })
+        .filter(|c| !c.is_whitespace())
+        .collect();
 
         assert!(
-            squashed.contains("HistoryWindow::resolve(groups.len(),requested_window,"),
+            squashed.contains("resolve_rendered_range(groups,requested_window,")
+                && squashed.contains("HistoryWindow::resolve_held(groups.len(),requested_window,"),
             "the history must slice its display items through `HistoryWindow`"
         );
         assert!(
@@ -6455,23 +5768,24 @@ mod tests {
              blocker 1)"
         );
         assert!(
-            squashed.contains("*window_anchor.borrow_mut()=Some(WindowAnchor{"),
+            squashed.contains("*reader.window_anchor.borrow_mut()=Some(WindowAnchor{"),
             "the render must write the resolved head's identity back so the \
              NEXT render grows instead of sliding (#501)"
         );
         assert!(
-            squashed.contains("window_rendered.set(groups.len()-history_window.start);"),
+            squashed
+                .contains("reader.window_rendered.set(history_window.end-history_window.start);"),
             "the render must record the RENDERED size — the backfill growth \
              step grows from it, or paging dead-ends after arrivals (#505 \
              blocker 2)"
         );
         assert!(
-            squashed.contains("*n=grown_window(*n,window_rendered.get())"),
+            squashed.contains("*n=grown_window(*n,reader_position.window_rendered.get())"),
             "the backfill sentinel must grow through `grown_window`, from the \
              rendered size (#505 blocker 2)"
         );
         assert!(
-            squashed.contains("groups[history_window.start..].to_vec()"),
+            squashed.contains("groups[history_window.start..history_window.end].to_vec()"),
             "the render must clone only the windowed tail — cloning all groups \
              re-introduces the per-render cost the window exists to avoid"
         );
@@ -6483,9 +5797,11 @@ mod tests {
         // Anchored on needles unique to the ROOM-SWITCH reset. The obvious
         // needle — `window_items.set(INITIAL_WINDOW_ITEMS)` — also matches
         // the bottom-settle trim, so deleting the room reset would have
-        // false-passed against it (#505 review).
+        // false-passed against it (#505).
         assert!(
-            squashed.contains("prev_render_room.set(Some(room));*window_anchor.borrow_mut()=None;"),
+            squashed.contains(
+                "prev_render_room.set(Some(room));*reader_position.window_anchor.borrow_mut()=None;"
+            ),
             "the windowing Cells must reset inline in the render on a room \
              switch — the effect-based reset runs one render too late, so \
              the new room's first frame would render at the old room's depth"
@@ -6545,712 +5861,6 @@ mod tests {
         for spoof in ["Mallory 🛡", "Mallory 👑", "Mallory \u{1F6E1}\u{FE0F}"] {
             assert_eq!(sanitize_display_name(spoof), "Mallory");
         }
-    }
-
-    /// A mention token carries a `[name]` SNAPSHOT written by the sender. When
-    /// the member reference doesn't resolve, that snapshot is what renders —
-    /// so `@[Admin 🛡](rv:<nobody>)` would paint a shield inside a message with
-    /// no nickname involved at all. Any member can type this into any message,
-    /// which makes it a broader vector than the nickname one.
-    #[test]
-    fn unresolved_mention_chip_snapshot_is_sanitised() {
-        let unknown = MemberId(freenet_scaffold::util::FastHash(0xDEAD_BEEF));
-        let me = MemberId(freenet_scaffold::util::FastHash(1));
-        let token = river_core::mention::encode_mention(unknown, "Admin 🛡");
-
-        let html = message_to_html_with_mentions(&token, &HashMap::new(), Some(me));
-        assert!(
-            !html.contains('\u{1F6E1}'),
-            "an unresolved mention rendered a badge glyph from its snapshot: {html}"
-        );
-        assert!(
-            html.contains("Admin"),
-            "the name itself must survive: {html}"
-        );
-    }
-
-    /// Same snapshot, the other renderer: the quoted reply preview resolves
-    /// mention tokens to plain `@name` and falls back to the sender-written
-    /// snapshot for an unknown member.
-    #[test]
-    fn reply_preview_sanitises_an_unresolved_mention_snapshot() {
-        let unknown = MemberId(freenet_scaffold::util::FastHash(0xDEAD_BEEF));
-        let token = river_core::mention::encode_mention(unknown, "Admin 🛡");
-
-        let preview = clean_reply_preview(&token, &HashMap::new());
-        assert!(
-            !preview.contains('\u{1F6E1}'),
-            "reply preview rendered a badge glyph from a mention snapshot: {preview}"
-        );
-        assert!(preview.contains("@Admin"), "got: {preview}");
-    }
-
-    // A previous revision of this branch sanitised
-    // `ReplyContentV1.target_author_name` on both decode paths, because the
-    // reply strip rendered that sender-written snapshot. freenet/river#480
-    // removed the field from the decoder's return type entirely, so there is
-    // no longer a value to sanitise: the quote author comes from
-    // `resolve_member_nickname` on live state, covered by
-    // `resolve_reply_strip_tests::quote_author_label_is_sanitised`.
-
-    /// Issue #315 — pin that the markdown renderer never passes raw HTML
-    /// through to the DOM. `markdown_to_html` feeds attacker-controlled
-    /// message text into `markdown::to_html_with_options(_, Options::gfm())`,
-    /// whose output is then injected via `dangerous_inner_html` at three
-    /// sites (room description, message body, DM body). GFM mode defaults
-    /// `allow_dangerous_html = false`, so raw HTML is escaped rather than
-    /// emitted as live markup. This test fails loudly if a future `markdown`
-    /// upgrade or an `Options` change ever flips that on — which would
-    /// re-open the stored-XSS hole closed alongside #227 / #314.
-    #[test]
-    fn raw_html_is_escaped_not_executed() {
-        // Each payload is a classic stored-XSS vector. With
-        // allow_dangerous_html=false the leading `<` must be escaped to
-        // `&lt;`, so the markup survives as inert text instead of a live
-        // element.
-        //
-        // `<img>` and `<svg>` are deliberately chosen: they are NOT on the
-        // GFM tagfilter's neutralization list, so if `allow_dangerous_html`
-        // were ever flipped on they would pass through as live `<img …>` /
-        // `<svg …>` tags — making these the payloads that actually trip the
-        // tripwire. (`<script>`/`<iframe>` are masked by the tagfilter even
-        // with dangerous HTML enabled, so they can't distinguish the flip;
-        // they're covered below only for the escaping guarantee.)
-        let live_tag_vectors = ["<img src=x onerror=alert(1)>", "<svg onload=alert(1)>"];
-        for payload in live_tag_vectors {
-            let html = message_to_html(payload);
-            assert!(
-                html.contains("&lt;"),
-                "raw HTML payload should be HTML-escaped (expected `&lt;`): \
-                 input={payload:?} output={html:?}"
-            );
-            assert!(
-                !html.contains("<img")
-                    && !html.contains("<svg")
-                    && !html.contains("<iframe")
-                    && !html.contains("<script"),
-                "raw HTML payload must not survive as an executable tag: \
-                 input={payload:?} output={html:?}"
-            );
-        }
-
-        // `<script>`/`<iframe>` must still be escaped on the safe path.
-        for payload in ["<script>alert(1)</script>", "<iframe></iframe>"] {
-            let html = message_to_html(payload);
-            assert!(
-                html.contains("&lt;"),
-                "raw HTML should be HTML-escaped (expected `&lt;`): \
-                 input={payload:?} output={html:?}"
-            );
-        }
-    }
-
-    /// Issue #315 — pin that the markdown renderer never emits a dangerous
-    /// URL scheme in an `href`. GFM mode defaults
-    /// `allow_dangerous_protocol = false`, so `javascript:` / `vbscript:` /
-    /// `data:` links (whether autolinked `<scheme:...>` or `[text](scheme:...)`)
-    /// have their `href` neutralized to empty rather than carrying the
-    /// executable scheme into the DOM. This fails loudly if that protection
-    /// is ever switched off.
-    #[test]
-    fn dangerous_url_schemes_are_neutralized() {
-        let cases = [
-            "<javascript:alert(1)>",
-            "[click](javascript:alert(1))",
-            "[x](vbscript:msgbox(1))",
-            "[d](data:text/html,<script>alert(1)</script>)",
-        ];
-        for payload in cases {
-            let html = message_to_html(payload);
-            assert!(
-                !html.contains("href=\"javascript:")
-                    && !html.contains("href=\"vbscript:")
-                    && !html.contains("href=\"data:"),
-                "dangerous URL scheme must not reach an href: \
-                 input={payload:?} output={html:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bare_url_is_linkified() {
-        let html = message_to_html("check out https://freenet.org for more info");
-        assert!(
-            html.contains(
-                r#"<a target="_blank" rel="noopener noreferrer" href="https://freenet.org">"#
-            ),
-            "bare URL should be linkified with target=_blank: {html}"
-        );
-    }
-
-    #[test]
-    fn url_in_code_span_not_linkified() {
-        let html = message_to_html("did you do `curl -fsSL https://freenet.org/install.sh | sh`?");
-        assert!(
-            !html.contains("<a "),
-            "URL inside backticks should NOT be linkified: {html}"
-        );
-    }
-
-    #[test]
-    fn url_in_fenced_code_block_not_linkified() {
-        let html = message_to_html("```\ncurl https://freenet.org/install.sh\n```");
-        assert!(
-            !html.contains("<a "),
-            "URL in code block should NOT be linkified: {html}"
-        );
-    }
-
-    #[test]
-    fn markdown_link_preserved() {
-        let html = message_to_html("see [Freenet](https://freenet.org)");
-        assert!(
-            html.contains(r#"href="https://freenet.org">"#),
-            "markdown link should be preserved: {html}"
-        );
-        assert!(
-            html.contains(">Freenet</a>"),
-            "markdown link text should be preserved: {html}"
-        );
-    }
-
-    #[test]
-    fn newlines_become_hard_breaks() {
-        let html = message_to_html("line one\nline two");
-        assert!(
-            html.contains("<br"),
-            "newlines should become hard breaks: {html}"
-        );
-    }
-
-    /// Issue #158: a blank line between two blocks of text is a paragraph
-    /// break, and the Markdown renderer must emit a separate `<p>` for each
-    /// so the stylesheet can space them apart. This is the HTML-structure
-    /// half of the fix; the CSS half is pinned by
-    /// `prose_paragraph_spacing_css_present` below.
-    #[test]
-    fn blank_line_produces_separate_paragraphs() {
-        let html = message_to_html("First paragraph.\n\nSecond paragraph.");
-        let paragraphs = html.matches("<p>").count();
-        assert_eq!(
-            paragraphs, 2,
-            "blank-line-separated text should render as two <p> blocks: {html}"
-        );
-    }
-
-    /// Issue #158 root cause: Tailwind v4's Preflight reset zeroes the
-    /// margin on every element, so the `<p>` blocks above collapse into a
-    /// single wall of text unless the stylesheet re-adds paragraph spacing.
-    /// The message body is rendered inside a `.prose` container, so the
-    /// `.prose p` margin rule is what actually makes paragraph breaks
-    /// visible. Pin its presence in the source stylesheet so a future
-    /// Tailwind bump or CSS refactor that silently drops it fails CI rather
-    /// than regressing the rendering. `styles.css` (the compiled output) is
-    /// a gitignored build artifact, so we assert against the tracked source.
-    #[test]
-    fn prose_paragraph_spacing_css_present() {
-        const TAILWIND_CSS: &str = include_str!("../../assets/tailwind.css");
-        assert!(
-            TAILWIND_CSS.contains(".prose p {"),
-            "tailwind.css must keep a `.prose p` rule so Markdown paragraph \
-             breaks are visible (issue #158); the Tailwind reset zeroes <p> \
-             margins otherwise"
-        );
-    }
-
-    /// The `> quoted` Markdown a reader types has to reach the stylesheet as a
-    /// `<blockquote>` for any of the blockquote rules below to apply at all.
-    /// `message_to_html` rewrites every single newline to a hard break
-    /// (`"  \n"`) before Markdown runs, so pin that the block construct still
-    /// parses through that rewrite.
-    #[test]
-    fn markdown_quote_renders_as_blockquote() {
-        let html = message_to_html("> quoted line\n\nnormal line");
-        assert!(
-            html.contains("<blockquote>"),
-            "`> …` must render as a <blockquote> for the blockquote CSS to \
-             apply: {html}"
-        );
-    }
-
-    /// Extract the declaration body of a CSS rule by its exact selector text.
-    ///
-    /// Anchored on a LINE START (`"\n{selector} {{"`), not a bare substring:
-    /// `.prose blockquote {` is a suffix of `.bg-accent .prose blockquote {`,
-    /// so a substring search would silently return the wrong rule's body if
-    /// the two were ever reordered in the file.
-    fn css_rule_body<'a>(css: &'a str, selector: &str) -> &'a str {
-        let needle = format!("\n{selector} {{");
-        let start = css
-            .find(&needle)
-            .unwrap_or_else(|| panic!("tailwind.css should contain a `{selector}` rule"))
-            + needle.len();
-        let end = start
-            + css[start..]
-                .find('}')
-                .unwrap_or_else(|| panic!("`{selector}` rule should be closed"));
-        &css[start..end]
-    }
-
-    /// A quote inside the local user's own bubble must take the bubble's own
-    /// text colour, not a hardcoded one.
-    ///
-    /// `.bg-accent` is the solid brand-blue sent-message bubble, whose text is
-    /// `text-white`, and it is the SAME blue in light and dark mode. The rule
-    /// used to paint the quote `rgba(0, 0, 0, 0.8)`, so quoted text rendered
-    /// near-black inside a bubble of white text — 3.52:1 against the bubble,
-    /// under the 4.5:1 WCAG AA floor, in BOTH colour schemes. Pinning
-    /// `color: inherit` is what keeps the quote tied to the bubble's palette
-    /// instead of drifting from it again.
-    ///
-    /// The browser-side counterpart, which measures the real composited
-    /// contrast in both colour schemes rather than the declaration text, is
-    /// `ui/tests/blockquote-contrast.spec.ts`.
-    #[test]
-    fn sent_bubble_blockquote_inherits_bubble_text_colour() {
-        const TAILWIND_CSS: &str = include_str!("../../assets/tailwind.css");
-        let body = css_rule_body(TAILWIND_CSS, ".bg-accent .prose blockquote");
-
-        // Check the LAST `color:` declaration, not merely that `inherit`
-        // appears somewhere in the body. CSS is last-one-wins within a rule,
-        // so `color: inherit; color: #111;` reintroduces the bug in full while
-        // a `contains("color: inherit")` check happily passes — a substring
-        // search cannot model the cascade. Take the final declaration, which
-        // is the one that actually paints.
-        //
-        // `border-left-color:` also ends in `color:`, hence the `-` guard.
-        let last_color = body
-            .split(';')
-            .map(str::trim)
-            .filter(|d| d.starts_with("color:"))
-            .next_back()
-            .unwrap_or_else(|| {
-                panic!("`.bg-accent .prose blockquote` should declare a colour. Found: {body}")
-            });
-
-        assert_eq!(
-            last_color, "color: inherit",
-            "the winning `color` declaration in `.bg-accent .prose blockquote` \
-             must be `inherit` so the quote takes the sent bubble's own text \
-             colour; a hardcoded colour is what made quoted text render \
-             black-on-blue beside white text. Full rule: {body}"
-        );
-    }
-
-    /// Quotes outside the sent bubble use a dedicated `--color-text-quote`
-    /// token rather than the app-wide `--color-text-muted`.
-    ///
-    /// The muted token is tuned for glanceable metadata (timestamps, field
-    /// labels) and falls under 4.5:1 on two of the backgrounds a quote
-    /// actually appears over, both in LIGHT mode: `--color-surface` (4.47:1)
-    /// and the `bg-accent/20` outgoing DM bubble (3.96:1, the worst quote
-    /// surface in the app). The dark-mode equivalents were already fine.
-    ///
-    /// The token must be declared in BOTH colour schemes, and the two ways to
-    /// break that fail DIFFERENTLY — which is why this counts declarations
-    /// instead of asserting either symptom:
-    ///
-    /// - Drop the DARK value and `:root`'s light value still resolves, so
-    ///   every dark-mode quote silently paints the light colour (2.49:1 on a
-    ///   dark received bubble — worse than the bug this PR fixes).
-    /// - Drop the LIGHT value and the token is undefined everywhere `:root`
-    ///   would have supplied it, so `var()` is invalid at computed-value time,
-    ///   `color` inherits the body text colour, and the muted look vanishes
-    ///   entirely while contrast stays high enough that no AA floor notices.
-    #[test]
-    fn blockquote_uses_dedicated_quote_colour_token_in_both_schemes() {
-        const TAILWIND_CSS: &str = include_str!("../../assets/tailwind.css");
-
-        let body = css_rule_body(TAILWIND_CSS, ".prose blockquote");
-        assert!(
-            body.contains("color: var(--color-text-quote)"),
-            "`.prose blockquote` must use `--color-text-quote`, not the \
-             app-wide muted token, so a quote stays above the WCAG AA floor \
-             without repainting every timestamp and label. Found: {body}"
-        );
-
-        // `:root` carries the light-mode values; the dark-mode overrides live
-        // in the `prefers-color-scheme: dark` block. Both must define the
-        // token, so count declarations rather than merely finding one.
-        let declarations = TAILWIND_CSS.matches("--color-text-quote:").count();
-        assert_eq!(
-            declarations, 2,
-            "`--color-text-quote` must be declared exactly twice — once in \
-             `:root` (light) and once under `prefers-color-scheme: dark` — \
-             found {declarations}"
-        );
-    }
-
-    const SAMPLE_ID: &str = "UDzGbcWrKN748tYbhvbPCCCQrZc9r9xkN3tUuun5Rts";
-    /// Real-shape 44-char base58 ID for tests that need a second distinct ID.
-    const SAMPLE_ID_2: &str = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
-
-    #[test]
-    fn freenet_web_url_label_shortened() {
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!("href=\"/v1/contract/web/{SAMPLE_ID}/\"")),
-            "href should be rewritten to absolute path: {html}"
-        );
-        assert!(
-            !html.contains("href=\"http://127.0.0.1:7509/"),
-            "host/port must be stripped from href: {html}"
-        );
-        assert!(
-            html.contains(">freenet:UDzGbcWr</a>"),
-            "label should be shortened to 8-char prefix: {html}"
-        );
-        assert!(
-            !html.contains(&format!(">{url}</a>")),
-            "raw URL should not appear as link text: {html}"
-        );
-    }
-
-    #[test]
-    fn freenet_web_url_with_path_keeps_path() {
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/index.html");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(">freenet:UDzGbcWr/index.html</a>"),
-            "label should include path: {html}"
-        );
-    }
-
-    #[test]
-    fn freenet_web_url_https_handled() {
-        let url = format!("https://nova.locut.us/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(">freenet:UDzGbcWr</a>"),
-            "https URL should also be beautified: {html}"
-        );
-    }
-
-    #[test]
-    fn freenet_web_url_with_query_kept() {
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/?invite=abc");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(">freenet:UDzGbcWr/?invite=abc</a>"),
-            "query string should be kept: {html}"
-        );
-    }
-
-    #[test]
-    fn custom_markdown_link_text_preserved() {
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&format!("see [my room]({url}) here"));
-        assert!(
-            html.contains(">my room</a>"),
-            "user-supplied link text should be preserved: {html}"
-        );
-        assert!(
-            !html.contains("freenet:UDzGbcWr"),
-            "should not rewrite label when link text is custom: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"/v1/contract/web/{SAMPLE_ID}/\"")),
-            "href should still be rewritten so the link works for any reader: {html}"
-        );
-    }
-
-    #[test]
-    fn non_freenet_url_unchanged() {
-        let html = message_to_html("https://example.com/foo/bar");
-        assert!(
-            html.contains(">https://example.com/foo/bar</a>"),
-            "unrelated URLs should keep their full text: {html}"
-        );
-    }
-
-    #[test]
-    fn freenet_url_in_code_span_unchanged() {
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&format!("run `curl {url}`"));
-        assert!(
-            !html.contains("<a "),
-            "URL inside backticks should not be linkified: {html}"
-        );
-        assert!(
-            !html.contains("freenet:UDzGbcWr"),
-            "URL inside backticks should not be beautified: {html}"
-        );
-    }
-
-    #[test]
-    fn non_web_contract_path_left_alone() {
-        // /v1/contract/<id>/ (no /web/) is not a real browsable route; leave the
-        // link text as-is rather than pretend we beautified it.
-        let url = format!("http://127.0.0.1:7509/v1/contract/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!(">{url}</a>")),
-            "non-web contract URL should keep its full text: {html}"
-        );
-    }
-
-    #[test]
-    fn marker_in_query_string_not_beautified() {
-        // External redirect URLs that happen to embed the marker in a query
-        // parameter must NOT be presented as Freenet links — that would be a
-        // phishing vector (caught by Codex review of #223).
-        let url = format!("https://evil.example/redirect?next=/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "marker buried in query must not produce a freenet: label: {html}"
-        );
-    }
-
-    #[test]
-    fn marker_after_userinfo_or_path_segment_not_beautified() {
-        // Marker buried deeper in the path must not match either.
-        let url = format!("https://evil.example/foo/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "marker as a deeper path segment must not match: {html}"
-        );
-    }
-
-    #[test]
-    fn multiple_freenet_links_in_one_message() {
-        let url_a = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
-        let url_b = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID_2}/foo.html");
-        let html = message_to_html(&format!("see {url_a} and also {url_b} thanks"));
-        assert!(
-            html.contains(">freenet:UDzGbcWr</a>"),
-            "first link should be shortened: {html}"
-        );
-        assert!(
-            html.contains(">freenet:EqJ5YpEE/foo.html</a>"),
-            "second link should be shortened: {html}"
-        );
-        assert!(
-            html.matches("<a ").count() == 2,
-            "both anchors should be present: {html}"
-        );
-    }
-
-    #[test]
-    fn empty_contract_id_not_beautified() {
-        // /v1/contract/web// has no id — bail out and leave the original.
-        let url = "http://127.0.0.1:7509/v1/contract/web//".to_string();
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "empty contract id must not produce a label: {html}"
-        );
-    }
-
-    #[test]
-    fn ampersand_in_query_keeps_full_url() {
-        // GFM HTML-escapes `&` to `&amp;` in BOTH href and text content, so the
-        // h == inner equality still holds and beautification proceeds with the
-        // entity-encoded suffix.
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/?a=1&b=2");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(">freenet:UDzGbcWr/?a=1&amp;b=2</a>"),
-            "ampersand-bearing query should be kept (entity-encoded): {html}"
-        );
-    }
-
-    #[test]
-    fn href_rewritten_strips_host_and_port() {
-        // The whole point of this fix: a link pasted with `127.0.0.1:7509`
-        // by user A must still resolve for user B, who is connected to
-        // their own gateway on a different host/port.
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/index.html");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!("href=\"/v1/contract/web/{SAMPLE_ID}/index.html\"")),
-            "href should be rewritten to a same-origin absolute path: {html}"
-        );
-        assert!(
-            !html.contains("127.0.0.1:7509"),
-            "the original host:port must not survive anywhere in the output: {html}"
-        );
-    }
-
-    #[test]
-    fn href_rewrite_preserves_fragment() {
-        // Lukas's report (matrix, 2026-04-27): pasted River room URLs include a
-        // fragment like `#AWPjDQdKey/1/home`. Stripping the host but losing the
-        // fragment would still break navigation, so this guards the suffix path.
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID_2}/#AWPjDQdKey/1/home");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!(
-                "href=\"/v1/contract/web/{SAMPLE_ID_2}/#AWPjDQdKey/1/home\""
-            )),
-            "fragment should be carried through the rewrite: {html}"
-        );
-    }
-
-    #[test]
-    fn href_rewrite_handles_https() {
-        let url = format!("https://gw.example.com/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!("href=\"/v1/contract/web/{SAMPLE_ID}/\"")),
-            "https URLs should also have host stripped: {html}"
-        );
-    }
-
-    #[test]
-    fn invalid_base58_mid_id_not_rewritten() {
-        // The id_end scan stops at the first non-base58 char. Construct a
-        // string where an `O` sits 20 chars in: id_end == 20 falls outside
-        // the 43|44 length window, so the URL must not be rewritten. This
-        // exercises the "valid base58 chars surround a forbidden char"
-        // path, not the "first char is forbidden" path that returns id_end=0.
-        let mid_bogus = format!(
-            "{}O{}",
-            &SAMPLE_ID[..20],
-            &SAMPLE_ID[21..] // total = 20 + 1 + 22 = 43 chars, but with `O` at position 20
-        );
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{mid_bogus}/index.html");
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "bogus ID with mid-string non-base58 char must not be beautified: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "bogus ID must leave href alone (host/port preserved): {html}"
-        );
-    }
-
-    #[test]
-    fn short_id_segment_not_rewritten() {
-        // ID segments shorter than 43 chars cannot be BLAKE3 hashes.
-        let url = "http://127.0.0.1:7509/v1/contract/web/tooshort/page.html".to_string();
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "short ID must not be beautified: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "short ID must leave href alone: {html}"
-        );
-    }
-
-    #[test]
-    fn overlong_id_segment_not_rewritten() {
-        // ID segments longer than 44 chars also cannot be BLAKE3 hashes.
-        let too_long = "a".repeat(45);
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{too_long}/");
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "overlong ID must not be beautified: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "overlong ID must leave href alone: {html}"
-        );
-    }
-
-    #[test]
-    fn id_segment_42_chars_not_rewritten() {
-        // 42-char base58 segment: one char short of the lower bound.
-        // Pins the lower edge of the `matches!(id_end, 43 | 44)` predicate.
-        let too_short = "a".repeat(42);
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{too_short}/");
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("freenet:"),
-            "42-char ID is one short of lower bound, must not be beautified: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "42-char ID must leave href alone: {html}"
-        );
-    }
-
-    #[test]
-    fn dev_mode_does_not_rewrite_href_but_still_beautifies_label() {
-        // When River is served outside a gateway (e.g. `dx serve`,
-        // `cargo make dev-example`, or `python -m http.server`), there is no
-        // gateway behind the dev server to redirect to. Stripping the host
-        // would turn a working `https://gw.example/v1/contract/web/<id>/`
-        // link into a 404 against the dev server. Leave the href intact;
-        // the label can still be shortened (purely cosmetic).
-        let url = format!("https://gw.example.com/v1/contract/web/{SAMPLE_ID}/");
-        let html = message_to_html_inner(&url, /* behind_gateway = */ false);
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "dev-mode must preserve the original gateway-qualified href: {html}"
-        );
-        assert!(
-            !html.contains("href=\"/v1/contract/web/"),
-            "dev-mode must not produce a same-origin absolute path: {html}"
-        );
-        assert!(
-            html.contains(">freenet:UDzGbcWr</a>"),
-            "label beautification still applies in dev mode (cosmetic only): {html}"
-        );
-    }
-
-    #[test]
-    fn path_traversal_in_suffix_not_rewritten() {
-        // Defense against an attacker pasting a URL whose suffix contains
-        // `..` segments. Without this guard, the same-origin rewrite would
-        // hand the browser a path that normalizes onto unrelated endpoints
-        // on the reader's local gateway — turning a paste into a CSRF-style
-        // redirect. (Caught in skeptical review of #224.)
-        let url = format!(
-            "http://attacker.example/v1/contract/web/{SAMPLE_ID}/../../v1/peer/diagnostics"
-        );
-        let html = message_to_html(&url);
-        assert!(
-            !html.contains("href=\"/v1/contract/web/"),
-            "URL with `..` segments in suffix must NOT be rewritten to same-origin: {html}"
-        );
-        assert!(
-            !html.contains("freenet:"),
-            "URL with `..` segments in suffix must not be beautified either: {html}"
-        );
-        assert!(
-            html.contains(&format!("href=\"{url}\"")),
-            "original URL must be left intact so the click goes to attacker.example, \
-             not to the reader's own gateway: {html}"
-        );
-    }
-
-    #[test]
-    fn dotdot_in_query_or_fragment_is_fine() {
-        // `..` is only dangerous as a path segment — the browser normalizes
-        // path segments before the `?` or `#`. A literal `..` inside a query
-        // value or fragment is just data and should not block the rewrite.
-        let url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/?next=../foo");
-        let html = message_to_html(&url);
-        assert!(
-            html.contains(&format!(
-                "href=\"/v1/contract/web/{SAMPLE_ID}/?next=../foo\""
-            )),
-            "`..` in query string should not block the rewrite: {html}"
-        );
-    }
-
-    #[test]
-    fn non_http_scheme_not_rewritten() {
-        // `parse_freenet_web_url` must restrict to http/https. Defense in
-        // depth: if the markdown crate (or a future change) ever surfaces a
-        // `[label](javascript:...)` link, we want the parser to refuse to
-        // touch it rather than trust the upstream sanitizer alone.
-        // Markdown autolinks won't normally produce non-http(s) URLs from
-        // bare text, so we exercise this via the explicit-link form.
-        let html = message_to_html(&format!(
-            "[click](ftp://x.example/v1/contract/web/{SAMPLE_ID}/)"
-        ));
-        assert!(
-            !html.contains("href=\"/v1/contract/web/"),
-            "non-http(s) scheme must not be rewritten to same-origin: {html}"
-        );
     }
 
     // -----------------------------------------------------------------
@@ -7336,362 +5946,6 @@ mod tests {
              version number, got: {rendered}"
         );
     }
-
-    // --- @mention rendering ---------------------------------------------
-
-    fn mid_from(hex: &str) -> MemberId {
-        river_core::mention::member_id_from_hex(hex).unwrap()
-    }
-
-    fn msg_id(seed: &[u8]) -> MessageId {
-        MessageId(freenet_scaffold::util::fast_hash(seed))
-    }
-
-    /// The cached renderer must always return exactly what the uncached
-    /// renderer would for the *current* inputs — a repeat call (hit) and a
-    /// content edit (same id) must each reflect current state.
-    #[test]
-    fn cached_message_html_matches_uncached_across_input_changes() {
-        clear_message_html_cache();
-        let id = msg_id(b"m-cache-1");
-        let alice = mid_from("00000000000000aa");
-        let me = mid_from("00000000000000bb");
-        let mut names = HashMap::new();
-        names.insert(alice, "Alice".to_string());
-        let fp = member_names_fingerprint(&names);
-
-        // Plain (mention-free) body: repeat call returns identical HTML.
-        let text = "hello **world** https://freenet.org";
-        let first = render_message_html_cached(&id, text, &names, fp, Some(me));
-        let second = render_message_html_cached(&id, text, &names, fp, Some(me));
-        assert_eq!(first, second, "cache hit is identical");
-        assert_eq!(
-            first,
-            message_to_html_with_mentions(text, &names, Some(me)),
-            "cached output equals uncached"
-        );
-
-        // Editing the body (same id) invalidates and re-renders.
-        let edited = "goodbye **world**";
-        let after_edit = render_message_html_cached(&id, edited, &names, fp, Some(me));
-        assert_eq!(
-            after_edit,
-            message_to_html_with_mentions(edited, &names, Some(me)),
-            "edited content re-rendered"
-        );
-        assert_ne!(after_edit, first, "edit changed the HTML");
-    }
-
-    /// A mention chip renders the member's *current* nickname; renaming the
-    /// member must invalidate the cached body even though its text is unchanged.
-    #[test]
-    fn cached_message_html_reflects_member_rename_for_mentions() {
-        clear_message_html_cache();
-        let id = msg_id(b"m-cache-2");
-        let alice = mid_from("00000000000000aa");
-        let me = mid_from("00000000000000bb");
-        let token = river_core::mention::encode_mention(alice, "Alice");
-        let text = format!("hey {token}!");
-
-        let mut names = HashMap::new();
-        names.insert(alice, "Alice".to_string());
-        let fp1 = member_names_fingerprint(&names);
-        let before = render_message_html_cached(&id, &text, &names, fp1, Some(me));
-        assert!(
-            before.contains("Alice"),
-            "chip shows current name: {before}"
-        );
-
-        // Rename Alice -> Roberta (not a substring of the old name). Same
-        // message text, new member map.
-        names.insert(alice, "Roberta".to_string());
-        let fp2 = member_names_fingerprint(&names);
-        assert_ne!(fp1, fp2, "rename changes the member fingerprint");
-        let after = render_message_html_cached(&id, &text, &names, fp2, Some(me));
-        assert_eq!(
-            after,
-            message_to_html_with_mentions(&text, &names, Some(me)),
-            "rename invalidated the cached chip"
-        );
-        assert!(after.contains("Roberta"), "chip shows new name: {after}");
-        assert!(!after.contains("Alice"), "old name gone: {after}");
-    }
-
-    /// A mention-free body must fingerprint the same regardless of the member
-    /// map, so ordinary messages survive member joins/renames in the cache; a
-    /// body carrying a mention token must incorporate the member fingerprint.
-    #[test]
-    fn message_html_fingerprint_gates_member_inputs_on_mentions() {
-        let me = mid_from("00000000000000bb");
-        let plain = "just a normal message, no mentions here";
-        assert_eq!(
-            message_html_fingerprint(plain, 111, Some(me)),
-            message_html_fingerprint(plain, 222, Some(me)),
-            "mention-free fingerprint ignores member fp"
-        );
-
-        let alice = mid_from("00000000000000aa");
-        let token = river_core::mention::encode_mention(alice, "Alice");
-        let mentioned = format!("ping {token}");
-        assert_ne!(
-            message_html_fingerprint(&mentioned, 111, Some(me)),
-            message_html_fingerprint(&mentioned, 222, Some(me)),
-            "mention fingerprint depends on member fp"
-        );
-    }
-
-    /// `prune_message_html_cache` drops entries for messages no longer visible
-    /// (e.g. after a room switch) while keeping the still-visible ones.
-    #[test]
-    fn prune_message_html_cache_bounds_to_visible_set() {
-        clear_message_html_cache();
-        let me = mid_from("00000000000000bb");
-        let names = HashMap::new();
-        let fp = member_names_fingerprint(&names);
-        let keep = msg_id(b"keep");
-        let drop = msg_id(b"drop");
-        render_message_html_cached(&keep, "keep me", &names, fp, Some(me));
-        render_message_html_cached(&drop, "drop me", &names, fp, Some(me));
-        assert_eq!(MESSAGE_HTML_CACHE.with(|c| c.borrow().len()), 2);
-
-        let mut visible = std::collections::HashSet::new();
-        visible.insert(keep.clone());
-        prune_message_html_cache(&visible);
-
-        MESSAGE_HTML_CACHE.with(|c| {
-            let c = c.borrow();
-            assert!(c.contains_key(&keep), "visible entry kept");
-            assert!(!c.contains_key(&drop), "off-screen entry pruned");
-        });
-    }
-
-    #[test]
-    fn strip_markdown_removes_formatting_and_keeps_link_text() {
-        let s = strip_markdown("**bold** and `code` and [a link](http://x.example) end");
-        assert!(!s.contains('*'), "emphasis markers removed: {s}");
-        assert!(!s.contains('`'), "code fences removed: {s}");
-        assert!(!s.contains("http://x.example"), "link url dropped: {s}");
-        assert!(s.contains("bold") && s.contains("code") && s.contains("end"));
-        assert!(s.contains("a link"), "link visible text kept: {s}");
-    }
-
-    #[test]
-    fn clean_reply_preview_resolves_mention_to_current_name_and_strips_markdown() {
-        let id = mid_from("00000000000000aa");
-        let mut names = HashMap::new();
-        names.insert(id, "Alice".to_string());
-        // Token snapshot is "OldAlice"; the live map says "Alice".
-        let token = river_core::mention::encode_mention(id, "OldAlice");
-        let cleaned = clean_reply_preview(&format!("hey {token}, **see** this"), &names);
-        assert!(
-            cleaned.contains("@Alice"),
-            "current nickname used: {cleaned}"
-        );
-        assert!(
-            !cleaned.contains("OldAlice"),
-            "snapshot overridden: {cleaned}"
-        );
-        assert!(
-            !cleaned.contains("rv:"),
-            "no raw mention token syntax: {cleaned}"
-        );
-        assert!(
-            !cleaned.contains("**") && !cleaned.contains("]("),
-            "markdown stripped: {cleaned}"
-        );
-        assert!(cleaned.contains("see"));
-    }
-
-    #[test]
-    fn mention_chip_uses_current_name_not_snapshot() {
-        let id = mid_from("00000000000000aa");
-        let mut names = HashMap::new();
-        names.insert(id, "CurrentName".to_string());
-        let token = river_core::mention::encode_mention(id, "OldName");
-        let html = message_to_html_with_mentions(
-            &format!("hi {token}!"),
-            &names,
-            Some(mid_from("00000000000000ff")),
-        );
-        assert!(
-            html.contains("data-member-id=\"00000000000000aa\""),
-            "chip must carry the lossless member id: {html}"
-        );
-        assert!(
-            html.contains(">@CurrentName</span>"),
-            "chip must show the CURRENT name, following renames: {html}"
-        );
-        assert!(
-            !html.contains("OldName"),
-            "stale snapshot name must be overridden: {html}"
-        );
-    }
-
-    #[test]
-    fn mention_chip_falls_back_to_snapshot_for_unknown_member() {
-        let id = mid_from("0000000000000abc");
-        let names = HashMap::new(); // member not resolvable
-        let token = river_core::mention::encode_mention(id, "Ghost");
-        let html =
-            message_to_html_with_mentions(&token, &names, Some(mid_from("0000000000000001")));
-        assert!(
-            html.contains(">@Ghost</span>"),
-            "unknown member falls back to the token's snapshot name: {html}"
-        );
-    }
-
-    #[test]
-    fn mention_chip_escapes_attacker_controlled_nickname() {
-        // Nicknames are attacker-controlled and the chip enters the DOM via
-        // dangerous_inner_html (freenet/river#227) — must be escaped.
-        let id = mid_from("0000000000000001");
-        let mut names = HashMap::new();
-        names.insert(id, "<img src=x onerror=alert(1)>".to_string());
-        let token = river_core::mention::encode_mention(id, "snap");
-        let html =
-            message_to_html_with_mentions(&token, &names, Some(mid_from("0000000000000002")));
-        assert!(
-            !html.contains("<img"),
-            "raw markup must not survive: {html}"
-        );
-        assert!(
-            html.contains("&lt;img"),
-            "nickname must be HTML-escaped: {html}"
-        );
-    }
-
-    #[test]
-    fn mention_of_self_gets_distinct_highlight_class() {
-        let me = mid_from("0000000000000007");
-        let mut names = HashMap::new();
-        names.insert(me, "Me".to_string());
-        let token = river_core::mention::encode_mention(me, "Me");
-        let html = message_to_html_with_mentions(&token, &names, Some(me));
-        assert!(
-            html.contains("river-mention-self"),
-            "a mention of the local user must get the self class: {html}"
-        );
-    }
-
-    #[test]
-    fn text_without_mentions_renders_identically_to_plain() {
-        let names = HashMap::new();
-        let text = "a normal *markdown* msg with a https://example.com link";
-        let any = mid_from("0000000000000001");
-        assert_eq!(
-            message_to_html_with_mentions(text, &names, Some(any)),
-            message_to_html(text),
-            "the no-mention fast path must match the plain renderer byte-for-byte"
-        );
-    }
-
-    #[test]
-    fn multiple_mentions_each_resolve_independently() {
-        let a = mid_from("000000000000000a");
-        let b = mid_from("000000000000000b");
-        let mut names = HashMap::new();
-        names.insert(a, "Ann".to_string());
-        names.insert(b, "Bob".to_string());
-        let text = format!(
-            "{} and {}",
-            river_core::mention::encode_mention(a, "x"),
-            river_core::mention::encode_mention(b, "y")
-        );
-        let html = message_to_html_with_mentions(&text, &names, Some(mid_from("00000000000000ff")));
-        assert!(html.contains(">@Ann</span>"), "{html}");
-        assert!(html.contains(">@Bob</span>"), "{html}");
-        assert!(
-            html.contains("data-member-id=\"000000000000000a\""),
-            "{html}"
-        );
-        assert!(
-            html.contains("data-member-id=\"000000000000000b\""),
-            "{html}"
-        );
-    }
-
-    #[test]
-    fn current_token_chip_carries_full_id_resolved_from_short_ref() {
-        // The wire token now carries only the 8-char short ref; the chip must
-        // still recover the FULL id (for the click interceptor) by matching the
-        // short ref against the known members.
-        let id = mid_from("00000000000000aa");
-        let mut names = HashMap::new();
-        names.insert(id, "Alice".to_string());
-        let token = river_core::mention::encode_mention(id, "Alice");
-        assert!(
-            token.contains(&format!(
-                "rv:{}",
-                river_core::mention::member_id_to_short(id)
-            )),
-            "token uses the short base32 ref: {token}"
-        );
-        let html =
-            message_to_html_with_mentions(&token, &names, Some(mid_from("00000000000000ff")));
-        assert!(
-            html.contains("data-member-id=\"00000000000000aa\""),
-            "chip recovers the lossless id from the short ref: {html}"
-        );
-    }
-
-    #[test]
-    fn legacy_hex_mention_chip_is_clickable_even_when_member_unknown() {
-        // A legacy `rv:<hex>` token carries the full id, so its chip stays
-        // clickable (data-member-id present) even for a member we can't name.
-        let id = mid_from("0000000000000abc");
-        let names = HashMap::new(); // member not resolvable by name
-        let legacy = format!(
-            "hi @[Bob]({}{})!",
-            river_core::mention::REF_SCHEME,
-            river_core::mention::member_id_to_hex(id)
-        );
-        let html =
-            message_to_html_with_mentions(&legacy, &names, Some(mid_from("0000000000000001")));
-        assert!(
-            html.contains("data-member-id=\"0000000000000abc\""),
-            "legacy chip keeps the full id: {html}"
-        );
-        assert!(html.contains(">@Bob</span>"), "snapshot name used: {html}");
-    }
-
-    #[test]
-    fn unknown_short_mention_renders_inert_chip_without_member_id() {
-        // A current (short) token naming a member this client doesn't know
-        // cannot recover a full id, so the chip renders the snapshot name but
-        // carries no data-member-id (nothing for the interceptor to open).
-        let id = mid_from("0000000000000abc");
-        let names = HashMap::new();
-        let token = river_core::mention::encode_mention(id, "Ghost");
-        let html =
-            message_to_html_with_mentions(&token, &names, Some(mid_from("0000000000000001")));
-        assert!(
-            html.contains(">@Ghost</span>"),
-            "snapshot name shown: {html}"
-        );
-        assert!(
-            !html.contains("data-member-id"),
-            "unknown short ref must not fabricate a member id: {html}"
-        );
-    }
-
-    #[test]
-    fn legacy_hex_self_mention_gets_highlight() {
-        // A self-mention in an OLD (hex) message must still resolve to self and
-        // get the self-highlight class, just like the current short form.
-        let me = mid_from("0000000000000007");
-        let mut names = HashMap::new();
-        names.insert(me, "Me".to_string());
-        let legacy = format!(
-            "@[Me]({}{})",
-            river_core::mention::REF_SCHEME,
-            river_core::mention::member_id_to_hex(me)
-        );
-        let html = message_to_html_with_mentions(&legacy, &names, Some(me));
-        assert!(
-            html.contains("river-mention-self"),
-            "legacy self-mention must get the self class: {html}"
-        );
-    }
 }
 
 /// Tests for [`resolve_reply_strip`] — the rule that a reply's quoted
@@ -7728,7 +5982,7 @@ mod resolve_reply_strip_tests {
             MessageV1 {
                 room_owner: owner,
                 author: member_id_of(sk),
-                time: SystemTime::UNIX_EPOCH + Duration::from_secs(at_secs),
+                time: (SystemTime::UNIX_EPOCH + Duration::from_secs(at_secs)).into(),
                 content,
             },
             sk,
@@ -8320,7 +6574,7 @@ mod resolve_reply_strip_tests {
     }
 
     /// The preview is truncated so a long quoted message cannot dominate the
-    /// bubble. Truncation happens after mention/markdown cleaning.
+    /// row. Truncation happens after mention/markdown cleaning.
     #[test]
     fn quote_preview_is_truncated() {
         let owner_sk = signing_key(1);
@@ -8576,7 +6830,9 @@ mod group_messages_clock_tests {
             MessageV1 {
                 room_owner: owner,
                 author: member_id_of(sk),
-                time: UNIX_EPOCH + StdDuration::from_millis(sent.timestamp_millis().max(0) as u64),
+                time: (UNIX_EPOCH
+                    + StdDuration::from_millis(sent.timestamp_millis().max(0) as u64))
+                .into(),
                 content: RoomMessageBody::public("hello".to_string()),
             },
             sk,
@@ -8748,7 +7004,10 @@ mod group_messages_clock_tests {
         );
         let g = only_group(&items);
 
-        assert!(g.time_clamped, "a future timestamp must be flagged clamped");
+        assert!(
+            g.messages[0].time_clamped,
+            "a future timestamp must be flagged clamped"
+        );
         assert_eq!(
             g.messages[0].time, first_seen,
             "the clamp target must be when we first saw the message, not the \
@@ -8821,7 +7080,7 @@ mod group_messages_clock_tests {
         );
         let g = only_group(&items);
 
-        assert!(g.time_clamped);
+        assert!(g.messages[0].time_clamped);
         assert_eq!(g.messages[0].time, now);
     }
 
@@ -8858,7 +7117,7 @@ mod group_messages_clock_tests {
         let g = only_group(&items);
 
         assert!(
-            g.time_clamped,
+            g.messages[0].time_clamped,
             "a send time an hour after arrival is skew, even though it is in \
              the past relative to this render"
         );
@@ -8897,7 +7156,7 @@ mod group_messages_clock_tests {
         let g = only_group(&items);
 
         assert!(
-            !g.time_clamped,
+            !g.messages[0].time_clamped,
             "a few seconds of clock skew is normal and must not put a \
              \"sender's clock may be wrong\" marker on the message"
         );
@@ -8938,367 +7197,347 @@ mod group_messages_clock_tests {
         );
         let g = only_group(&items);
 
-        assert!(!g.time_clamped);
+        assert!(!g.messages[0].time_clamped);
         assert_eq!(g.messages[0].time, sent);
     }
-}
 
-/// Source-grep pins for the auto-scroll wiring in [`Conversation`].
-///
-/// The behaviour these guard is only observable in a browser (it is measured
-/// by `ui/tests/conversation-autoscroll.spec.ts`), so these exist to make a
-/// silent revert in a refactor fail at `cargo test` rather than in the field.
-/// freenet/river#486 is what a silent revert costs: the view stopped following
-/// the conversation for 54 consecutive arrivals.
-#[cfg(test)]
-mod autoscroll_wiring_pins {
-    /// The production half of this file, cut at the first test module.
-    ///
-    /// Cut by a needle that cannot match itself — it contains an escaped
-    /// newline in the source, not a literal one. `rfind` would land on
-    /// whichever test module was appended most recently and quietly put these
-    /// needles inside the scanned text, making every assertion below
-    /// self-satisfying (freenet/river#471).
-    fn production_source() -> &'static str {
-        let source = include_str!("conversation.rs");
-        &source[..source
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("conversation.rs should have a `#[cfg(test)] mod tests` block")]
+    /// A tail stamped far ahead with no arrival time is clamped to the pass's
+    /// "now", which moves on every pass; its arrival identity must not.
+    #[test]
+    fn the_newest_key_ignores_the_fallback_clock() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
+
+        let now = at(1_700_000_000_000);
+        let messages = state(vec![message_at(
+            owner_id,
+            &alice,
+            now + chrono::Duration::minutes(10),
+        )]);
+        let member_info = info(&alice, "Alice");
+        let receive_times = ReceiveTimes::new();
+
+        let first = group(&messages, &member_info, owner_id, &receive_times, now);
+        let later = group(
+            &messages,
+            &member_info,
+            owner_id,
+            &receive_times,
+            now + chrono::Duration::seconds(30),
+        );
+        assert_ne!(
+            only_group(&first).messages[0].time,
+            only_group(&later).messages[0].time,
+            "premise: the display time follows the fallback clock"
+        );
+
+        assert_eq!(newest_key(&first), newest_key(&later));
     }
 
-    /// `is_at_bottom` answers "is the end of the history on screen right now?".
-    /// Gating auto-scroll on it is the #486 latch: once the gap exceeded the
-    /// observer's margin the gate read false and nothing re-armed it. The
-    /// signal may still drive the scroll-to-latest button, so this pins the
-    /// narrow thing — it must not appear in the auto-scroll effect's condition.
+    /// A new tail clamped to an arrival earlier than the previous tail's
+    /// unclamped time is still later in display order: an arrival.
     #[test]
-    fn autoscroll_is_not_gated_on_the_intersection_observer() {
-        let prod = production_source();
-        for forbidden in [
-            "forced || *is_at_bottom.peek()",
-            "*is_at_bottom.peek() || forced",
-            "forced || is_at_bottom()",
-        ] {
-            assert!(
-                !prod.contains(forbidden),
-                "auto-scroll must be gated on the user-intent pin, not on the \
-                 scroll-to-latest button's IntersectionObserver: found `{forbidden}`"
-            );
-        }
-        assert!(
-            prod.contains("forced || pinned_to_bottom.get()"),
-            "the auto-scroll gate must read the user-intent pin"
-        );
-    }
+    fn a_new_tail_clamped_below_the_previous_one_is_an_arrival() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
 
-    /// The pin is only meaningful if something maintains it. Removing the
-    /// listener install would freeze it at its initial `true`, which looks
-    /// fine until the reader scrolls up to read history and gets yanked back.
-    #[test]
-    fn the_pin_is_maintained_by_scroll_listeners() {
-        let prod = production_source();
-        assert!(
-            prod.contains("fn install_scroll_pin_listeners"),
-            "the user-intent pin needs a listener that maintains it"
+        let received = at(1_700_000_000_000);
+        let a = message_at(owner_id, &alice, received + chrono::Duration::seconds(50));
+        let b = message_at(owner_id, &alice, received + chrono::Duration::seconds(130));
+        let mut receive_times = ReceiveTimes::new();
+        receive_times.insert(a.id().0 .0, received.timestamp_millis() as f64);
+        receive_times.insert(
+            b.id().0 .0,
+            (received + chrono::Duration::seconds(10)).timestamp_millis() as f64,
         );
-        assert!(
-            prod.contains("if install_scroll_pin_listeners("),
-            "`install_scroll_pin_listeners` must actually be called from `Conversation`"
+        let member_info = info(&alice, "Alice");
+        let now = received + chrono::Duration::seconds(20);
+
+        let before = group(
+            &state(vec![a.clone()]),
+            &member_info,
+            owner_id,
+            &receive_times,
+            now,
         );
-        assert!(
-            prod.contains("\"scrollend\""),
-            "the pin is re-evaluated once per settle, via `scrollend`"
+        let after = group(
+            &state(vec![a, b]),
+            &member_info,
+            owner_id,
+            &receive_times,
+            now,
         );
-        // Safari before 17.4 has no `scrollend`, so the settle is spotted by a
-        // trailing debounce on `scroll` instead. Every engine Playwright drives
-        // exposes `scrollend`, so that branch NEVER executes in CI and could be
-        // deleted or broken without a single test going red.
-        assert!(
-            prod.contains("SCROLL_SETTLE_DEBOUNCE_MS") && prod.contains("\"scroll\""),
-            "browsers without `scrollend` need the debounced `scroll` fallback; \
-             nothing in the browser suite covers it, so it is pinned here"
-        );
-        // Whose settle it is, is decided by comparing where it landed against
-        // the offset our last scroll asked for — and `last_top` is refreshed
-        // for EVERY settle, including our own, BEFORE the early-out. Recording
-        // it only for the reader's settles is what let a stale offset suppress
-        // the follow indefinitely, so the ORDER of these three is the thing
-        // being pinned, not merely their presence.
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        let at = |needle: &str| {
-            dense
-                .find(needle)
-                .unwrap_or_else(|| panic!("the settle handler must contain `{needle}`"))
+        let tail = |items: &[DisplayItem]| match items.last() {
+            Some(DisplayItem::Messages(g)) => g.messages.last().expect("a message").time,
+            _ => panic!("expected a message group last"),
         };
-        let decide = at("letours=(settled_at-last_top.get()).abs()<=SCROLL_TOP_SLACK_PX;");
-        let record = at("last_top.set(settled_at);");
-        let early_out = at("ifours{return;}");
         assert!(
-            decide < record && record < early_out,
-            "the settle handler must decide whose settle it is by POSITION, then \
-             record that position, and only THEN skip the pin update for our own \
-             scroll"
+            tail(&after) < tail(&before),
+            "premise: the new tail displays earlier than the previous one"
         );
+
+        assert!(is_arrival(
+            newest_key(&before).as_ref(),
+            newest_key(&after).as_ref(),
+            false
+        ));
     }
 
-    /// The pin is resolved by a `scrollend`, which arrives milliseconds after
-    /// the reader actually moves. Both things that scroll on the strength of
-    /// the pin must therefore also check that the reader has not moved since —
-    /// otherwise a message (or a resize) landing inside that window drags them
-    /// back down. Dropping either call site is silent: the suite still passes
-    /// on Chromium, where the `scrollend` happens to win the race, and fails
-    /// only on Firefox, WebKit and mobile Safari.
-    #[test]
-    fn both_scroll_paths_defer_to_a_reader_scroll_the_pin_has_not_seen_yet() {
-        let prod = production_source();
-        assert!(
-            prod.contains("fn reader_moved_up_since"),
-            "the stale-pin window needs an explicit guard"
-        );
-        assert_eq!(
-            prod.matches("reader_moved_up_since(&last_scroll_top)")
-                .count(),
-            4,
-            "the guard has exactly four consumers: the content-change effect \
-             and the ResizeObserver (which scroll on the strength of the pin), \
-             plus the backfill restore and the head reposition (which distrust \
-             a stale-true pin mid-fling, #505 review); found a different \
-             number of call sites"
-        );
-        // Whitespace-insensitive: `cargo fmt` decides how this condition wraps,
-        // and a pin that a reformat can break is a pin that gets deleted.
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            dense.contains(
-                "if!forced&&(!pinned_to_bottom.get()||reader_moved_up_since(&last_scroll_top))"
-            ),
-            "the deferred scroll must RE-READ the pin (a reader settle can clear \
-             it between the gate and the scroll) as well as consult the guard, \
-             and a forced scroll must override both"
-        );
-    }
-
-    /// The trigger, not just the gate. An `onmounted` on the last bubble is
-    /// silent for every content change that leaves that row in place, so the
-    /// effect has to subscribe to the grouped-message memo instead.
-    #[test]
-    fn autoscroll_is_triggered_by_content_change_not_by_a_remount() {
-        let prod = production_source();
-        assert!(
-            !prod.contains("last_chat_element"),
-            "the last-bubble mount handle is not a content-change trigger; it \
-             misses mid-list inserts, merged join summaries, reactions and edits"
-        );
-        // Whitespace-insensitive, like the sibling pin below: `cargo fmt`
-        // decides how this wraps, and a pin a reformat can break gets deleted.
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            dense.contains("lethas_content=message_groups.read().is_some();"),
-            "the auto-scroll effect must subscribe to `message_groups` so any \
-             content change re-runs it"
-        );
-        assert!(
-            prod.contains("ResizeObserver::new"),
-            "content-height changes with no re-render (late-loading images, \
-             font swaps) must also reach the scroll"
-        );
-        // Two observations, not one. The content wrapper sees the history
-        // growing or reflowing; only the container sees the WINDOW shrinking,
-        // which is what growing the composer does — #486's third cause.
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            dense.contains("observer.observe(&content);observer.observe(&container);"),
-            "the resize follow must watch BOTH the content wrapper and the \
-             scroll container; watching only the wrapper misses the composer \
-             taking height away from the history"
-        );
-    }
-
-    /// The scroll container must opt out of browser scroll anchoring (#501).
-    /// With anchoring on, any change to rendered rows above the viewport (a
-    /// window trim, date-separator churn) makes the browser rewrite
-    /// `scrollTop` behind the pin machinery's back, and
-    /// `reader_moved_up_since` attributes the browser's adjustment to the
-    /// reader — which is exactly how the windowed tail latched the follow.
-    #[test]
-    fn the_scroll_container_disables_scroll_anchoring() {
-        let dense: String = production_source()
-            .chars()
-            .filter(|c| !c.is_whitespace())
+    /// One same-author run: each message from `alice`, with the sender's
+    /// time and when this client first saw it, both relative to `base`.
+    fn timed_run(
+        owner_id: MemberId,
+        alice: &SigningKey,
+        base: DateTime<Utc>,
+        times: &[(i64, i64)],
+    ) -> (MessagesV1, ReceiveTimes, Vec<MessageId>) {
+        let mut receive_times = ReceiveTimes::new();
+        let mut ids = Vec::new();
+        let messages = times
+            .iter()
+            .map(|&(sent, received)| {
+                let msg = message_at(owner_id, alice, base + chrono::Duration::seconds(sent));
+                receive_times.insert(
+                    msg.id().0 .0,
+                    (base + chrono::Duration::seconds(received)).timestamp_millis() as f64,
+                );
+                ids.push(msg.id());
+                msg
+            })
             .collect();
+        (state(messages), receive_times, ids)
+    }
+
+    fn rfc3339(time: DateTime<Utc>) -> String {
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    const CLAMP_NOTE: &str = "sender's clock may be ahead of yours";
+
+    fn header_of(group: &MessageGroup) -> TimeLabels {
+        header_time_labels(group).expect("a rendered group has a first message")
+    }
+
+    /// The header beside the name describes the group's FIRST message, not
+    /// the group: a later message from a fast clock must not mark the first
+    /// one's time as clamped. The continuation row says so itself.
+    #[test]
+    fn a_clamped_later_message_does_not_mark_the_header_clamped() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
+        let base = at(1_700_000_000_000);
+        // Accurate, 2s in transit; then an hour ahead, pulled back to arrival.
+        let (messages, receive_times, _) =
+            timed_run(owner_id, &alice, base, &[(-120, -118), (3600, -60)]);
+
+        let items = group(
+            &messages,
+            &info(&alice, "Alice"),
+            owner_id,
+            &receive_times,
+            base,
+        );
+        let g = only_group(&items);
+        assert_eq!(g.messages.len(), 2, "premise: one group of two");
+        assert!(g.messages[1].time_clamped, "premise: the second is clamped");
+
+        let header = header_of(g);
+        assert!(!header.clamped, "the accurate first message is not clamped");
+        assert!(!header.shown.starts_with('~'), "no clamp mark: {header:?}");
+        assert!(!header.title.contains(CLAMP_NOTE), "{header:?}");
         assert!(
-            dense.contains(concat!("style:\"overflow-", "anchor:none;\"")),
-            "#chat-scroll-container must set `overflow-anchor: none` — browser \
-             scroll anchoring rewriting scrollTop is #501's H1"
+            header.title.ends_with(" (received after 2s delay)"),
+            "{header:?}"
+        );
+        assert_eq!(
+            header.datetime,
+            rfc3339(base - chrono::Duration::seconds(120))
+        );
+
+        let second = row_time_labels(&g.messages[1]);
+        assert!(second.clamped, "the continuation carries its own clamp");
+        assert!(second.shown.starts_with('~'), "{second:?}");
+        assert!(second.title.contains(CLAMP_NOTE), "{second:?}");
+        assert_eq!(
+            second.datetime,
+            rfc3339(base - chrono::Duration::seconds(60))
         );
     }
 
-    /// The #501/#505 windowing contract: trims happen at a settle landing AT
-    /// the bottom — ours included, so the scroll-to-latest button trims too —
-    /// gated at the slack, not the threshold, so a reader parked inside the
-    /// 100px band is never clamped to the exact bottom; the backfill restore
-    /// stands down while the view is pinned (unless the reader has visibly
-    /// moved — the fling case) or a forced snap is in flight (H3); the
-    /// backfill sentinel waits for the opening snap (H2) and for the
-    /// room-switch reset to catch up. Each of these is a one-line edit away
-    /// from silently reverting, and none is visible to `cargo test` except
-    /// through these pins.
+    /// The other order: a clamped first message marks the header, and an
+    /// accurate continuation is neither marked nor explained as clamped.
     #[test]
-    fn the_window_trims_at_the_bottom_and_backfill_defers_to_the_pin() {
-        let prod = production_source();
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            dense.contains("ifdistance<=SCROLL_TOP_SLACK_PXasf64&&window_overgrown.get()"),
-            "the settle handler must trim the grown window when a settle — \
-             the reader's or ours — lands at the exact bottom"
+    fn an_accurate_continuation_after_a_clamped_first_message_is_its_own() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
+        let base = at(1_700_000_000_000);
+        let (messages, receive_times, _) =
+            timed_run(owner_id, &alice, base, &[(3600, -120), (-60, -53)]);
+
+        let items = group(
+            &messages,
+            &info(&alice, "Alice"),
+            owner_id,
+            &receive_times,
+            base,
         );
+        let g = only_group(&items);
+        assert_eq!(g.messages.len(), 2, "premise: one group of two");
+
+        let header = header_of(g);
         assert!(
-            dense.contains("trim_landed.set(true);"),
-            "a trim must flag itself so the view is re-anchored to the bottom \
-             afterwards: the rows it removes are above the viewport, and the \
-             browser's clamp otherwise reads as the reader scrolling up, so \
-             the next arrival is not followed"
+            header.clamped && header.shown.starts_with('~'),
+            "{header:?}"
         );
-        assert!(
-            dense.contains("if!trim_landed.get(){return;}"),
-            "the re-anchor effect must consume the trim flag"
+        assert!(header.title.contains(CLAMP_NOTE), "{header:?}");
+        assert_eq!(
+            header.datetime,
+            rfc3339(base - chrono::Duration::seconds(120))
         );
-        // Consuming the flag is not the repair — SCROLLING is. Deleting the
-        // scroll call leaves the assertions above passing with the fix gone,
-        // so the repair itself is pinned here.
+
+        let second = row_time_labels(&g.messages[1]);
         assert!(
-            dense.contains("trim_landed.set(false);letSome(container)=chat_scroll_container()"),
-            "the re-anchor effect must go on to measure the container after \
-             consuming the flag"
+            !second.clamped && !second.shown.starts_with('~'),
+            "{second:?}"
         );
+        assert!(!second.title.contains(CLAMP_NOTE), "{second:?}");
         assert!(
-            dense.contains(
-                "if!pinned_to_bottom.get()||(max_scroll_top(&container)-container.scroll_top())asf64>BOTTOM_THRESHOLD_PX"
-            ),
-            "the re-anchor must stand down for a reader who has started \
-             moving inside the flag-to-effect window — it is otherwise the \
-             one unguarded programmatic scroll in the file"
+            second.title.ends_with(" (received after 7s delay)"),
+            "{second:?}"
         );
         assert_eq!(
-            dense
-                .matches(
-                    "scroll_history_to_bottom(&pinned_to_bottom,&last_scroll_top,web_sys::ScrollBehavior::Instant,);"
-                )
-                .count(),
-            2,
-            "both the arrival snap and the trim re-anchor must scroll through \
-             `scroll_history_to_bottom`, which is what records the offset as \
-             ours; consuming the trim flag without scrolling silently reverts \
-             the fix"
-        );
-        // Without the read the effect never re-runs — it would fire once at
-        // mount and then go silent, which no other assertion can see.
-        assert_eq!(
-            dense.matches("let_=window_items();").count(),
-            2,
-            "the trim re-anchor and the backfill restore must each subscribe \
-             to `window_items`"
-        );
-        assert!(
-            dense.contains("&&!trim_would_rearm_backfill("),
-            "the trim must be geometry-gated: on a viewport tall enough that \
-             the trimmed tail leaves the sentinel strip in range, trim and \
-             backfill oscillate at render speed (#505 re-review)"
-        );
-        let trim_at = dense
-            .find("ifdistance<=SCROLL_TOP_SLACK_PXasf64&&window_overgrown.get()")
-            .expect("asserted above");
-        let ours_early_out = dense
-            .find("ifours{return;}")
-            .expect("the settle handler early-outs for our own settles");
-        assert!(
-            trim_at < ours_early_out,
-            "the trim check must run BEFORE the `ours` early-out, or a touch \
-             reader who only returns to the bottom via the scroll-to-latest \
-             button (whose settle is ours) never trims (#505 review)"
-        );
-        assert!(
-            dense.contains(
-                "if(pinned_to_bottom.get()&&!reader_moved_up_since(&last_scroll_top))||force_scroll.get(){return;}"
-            ),
-            "the backfill restore must stand down while the view is pinned — \
-             unless the reader has visibly moved up (a fling into the sentinel \
-             band settles no pin) — or a forced snap is in flight (#501 H3, \
-             #505 review)"
-        );
-        assert!(
-            dense.contains(
-                "ifhistory_window.has_older&&opening_snap_done()&&!room_changed_this_render"
-            ),
-            "the backfill sentinel must not mount until the room-open snap has \
-             landed (#501 H2), including the one render where the previous \
-             room's `opening_snap_done` is still true"
+            second.datetime,
+            rfc3339(base - chrono::Duration::seconds(60))
         );
     }
 
-    /// The #505 blocker-1 compensation wiring: rows carry their item identity,
-    /// the render captures the new head's pre-patch offset when rendered
-    /// content above it is removed, and the reposition effect shifts a parked
-    /// reader's offset by the measured difference. Removing any leg silently
-    /// reverts to "parked readers crawl upward one row per arrival in every
-    /// at-cap room".
+    /// Each row explains its own propagation delay; the header's is the first
+    /// message's only.
     #[test]
-    fn head_swaps_reposition_a_parked_reader() {
-        let prod = production_source();
-        let dense: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            dense.contains("\"data-item-key\":\"{key}\""),
-            "history rows must carry `data-item-key` — the reposition \
-             machinery locates rows by item identity"
+    fn each_message_shows_its_own_receive_delay() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
+        let base = at(1_700_000_000_000);
+        let (messages, receive_times, _) =
+            timed_run(owner_id, &alice, base, &[(-120, -118), (-60, -49)]);
+
+        let items = group(
+            &messages,
+            &info(&alice, "Alice"),
+            owner_id,
+            &receive_times,
+            base,
         );
+        let g = only_group(&items);
+        assert_eq!(g.messages.len(), 2, "premise: one group of two");
+
+        let header = header_of(g);
         assert!(
-            dense.contains("fnhistory_row_offset_top"),
-            "the reposition machinery needs the row-offset lookup"
+            header.title.ends_with(" (received after 2s delay)"),
+            "{header:?}"
         );
+        let second = row_time_labels(&g.messages[1]);
         assert!(
-            dense.contains("reposition_pending.borrow_mut().take()"),
-            "the head-reposition effect must consume the render's pre-patch \
-             capture and shift the parked reader's offset"
+            second.title.ends_with(" (received after 11s delay)"),
+            "{second:?}"
         );
-        assert!(
-            dense.contains("letshift=post_top-pre_top;"),
-            "the reposition must be BY MEASUREMENT (post-patch minus pre-patch \
-             offset of a surviving row), not a guess"
-        );
-        // The reference moves BY THE SHIFT. Writing the reader's new absolute
-        // offset instead collapses `reader_moved_up_since` to false while the
-        // pin is still stale-true, and both follow paths then yank a parked
-        // reader to the bottom (#505 delta review). Two call sites: the head
-        // reposition and the backfill restore.
         assert_eq!(
-            dense
-                .matches("last_scroll_top.set(last_scroll_top.get()+shift);")
-                .count(),
-            2,
-            "both the head reposition and the backfill restore must update \
-             `last_scroll_top` RELATIVELY — an absolute write erases the \
-             reader's movement and the follow paths drag them to the bottom"
+            row_time_labels(&g.messages[0]),
+            header,
+            "the header and the first row's labels are one formatter's"
+        );
+    }
+
+    /// An own delete still being signed removes the group's first message
+    /// after grouping (`pending_effects.rs`). The header then describes the
+    /// message now first, not the removed one; when the delete fails and its
+    /// effect goes, the next pass shows the original first message again.
+    #[test]
+    fn a_pending_delete_of_the_first_message_moves_the_header_to_the_next() {
+        let owner = signing_key(1);
+        let me = signing_key(2);
+        let owner_id = member_id_of(&owner);
+        let my_id = member_id_of(&me);
+        let base = at(1_700_000_000_000);
+        // A clamped first message, then an accurate one 7s in transit, so the
+        // header's clamp and delay both change with the first message.
+        let (messages, receive_times, ids) =
+            timed_run(owner_id, &me, base, &[(3600, -120), (-60, -53)]);
+        let member_info = info(&me, "Me");
+        let pass = |effects: &[outbox::PendingEffect]| {
+            let mut items = group_messages(
+                &messages,
+                &member_info,
+                Some(my_id),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &ImpersonationChecker::default(),
+                owner_id,
+                MessageClock {
+                    receive_times: &receive_times,
+                    fallback_now: base,
+                },
+            );
+            apply_pending_effects(&mut items, effects, my_id, &HashMap::new());
+            items
+        };
+        let committed = pass(&[]);
+        let first = only_group(&committed);
+        assert_eq!(first.messages.len(), 2, "premise: one group of two");
+        let original = header_of(first);
+        assert!(original.clamped, "premise: {original:?}");
+
+        let deleting = pass(&[outbox::PendingEffect::Delete {
+            target: ids[0].clone(),
+        }]);
+        let g = only_group(&deleting);
+        assert_eq!(g.messages.len(), 1, "premise: the first message is hidden");
+        let header = header_of(g);
+        assert!(
+            !header.clamped && !header.shown.starts_with('~'),
+            "{header:?}"
         );
         assert!(
-            dense.contains("lettarget=(pre_scroll_top+shift).max(0);"),
-            "the reposition target must be computed from the PRE-patch scroll \
-             offset — the browser clamps `scrollTop` down before the effect \
-             runs when a patch shortens the content, and shifting from the \
-             clamped value applies the clamp twice (#505 delta review)"
+            header.title.ends_with(" (received after 7s delay)"),
+            "{header:?}"
         );
-        assert!(
-            dense.contains("select_reposition_probe("),
-            "the capture must pick its probe through the forward walk — a \
-             head-only probe dead-fires when an at-cap drain re-keys a \
-             multi-message head group, and the parked reader crawls one \
-             intra-group line per arrival (#505 re-review blocker)"
+        assert_eq!(
+            header.datetime,
+            rfc3339(base - chrono::Duration::seconds(60))
         );
-        assert!(
-            dense.contains("matchhistory_row_offset_top(&anchor.probe_key)"),
-            "the backfill restore must reposition by the measured probe row, \
-             not the raw scrollHeight delta — the delta counts arrivals \
-             appended BELOW the viewport in the same patch and over-shifts \
-             the reader (#505 re-review)"
+
+        let rolled_back = pass(&[]);
+        assert_eq!(
+            header_of(only_group(&rolled_back)),
+            original,
+            "the failed delete's rollback restores the first message's time"
         );
+    }
+
+    #[test]
+    fn time_labels_mark_only_a_clamped_time_and_explain_a_delay() {
+        let t = at(1_700_000_000_000);
+        let plain = time_labels(t, false, None);
+        assert_eq!(plain.shown, format_utc_as_local_time(t.timestamp_millis()));
+        assert_eq!(
+            plain.title,
+            format_utc_as_full_datetime(t.timestamp_millis())
+        );
+        assert_eq!(plain.datetime, "2023-11-14T22:13:20.000Z");
+        let delayed = time_labels(t, false, Some(90));
+        assert_eq!(delayed.shown, plain.shown);
+        assert_eq!(
+            delayed.title,
+            format!("{} (received after 1m delay)", plain.title)
+        );
+        let clamped = time_labels(t, true, None);
+        assert_eq!(clamped.shown, format!("~{}", plain.shown));
+        assert!(clamped.title.starts_with(&plain.title) && clamped.title.contains(CLAMP_NOTE));
     }
 }

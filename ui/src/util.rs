@@ -3,7 +3,31 @@
 pub mod confusable;
 pub mod display_name;
 pub mod ecies;
+pub mod open_admission;
+pub mod share_link;
 pub mod signal_guard;
+
+#[cfg(test)]
+pub(crate) mod source_scan;
+
+/// Set a signal that may already be dropped. Results of work that outlives a
+/// dialog (a configuration edit being signed while the dialog closes) must
+/// not write a dead component's signal: `Signal::set` on one panics, and the
+/// release build aborts. A dropped signal is left alone. Returns whether the
+/// value was written.
+pub fn try_set<T: 'static>(mut signal: dioxus::prelude::Signal<T>, value: T) -> bool {
+    use dioxus::prelude::WritableExt;
+    match signal.try_write() {
+        Ok(mut slot) => {
+            *slot = value;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// When this UI was built (ISO 8601), set by `ui/build.rs`.
+pub const BUILD_TIMESTAMP_ISO: &str = env!("BUILD_TIMESTAMP_ISO", "Build timestamp not set");
 
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::prelude::{ContractCode, ContractKey, Parameters};
@@ -71,6 +95,24 @@ pub fn defer(f: impl FnOnce() + 'static) {
         .ok();
 }
 
+/// Run `f` with the captured Dioxus runtime on the stack, so a `GlobalSignal`
+/// read is safe from a task that did not start inside the runtime (a
+/// `safe_spawn_local` future polled from the browser's microtask queue).
+/// `GlobalSignal` access calls `Runtime::current()`, which panics without one.
+#[cfg(target_arch = "wasm32")]
+pub fn in_runtime<T>(f: impl FnOnce() -> T) -> T {
+    match CAPTURED_RUNTIME.with(|rt| rt.borrow().clone()) {
+        Some(rt) => rt.in_scope(dioxus::dioxus_core::ScopeId::ROOT, f),
+        None => f(),
+    }
+}
+
+/// Non-WASM fallback: runs the closure as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn in_runtime<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// Non-WASM fallback — runs the closure immediately.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn defer(f: impl FnOnce() + 'static) {
@@ -101,13 +143,32 @@ pub fn capture_runtime() {
 export function get_current_time() {
     return Date.now();
 }
+// One formatter each, built on first use. `toLocaleTimeString` and
+// `toLocaleString` with options build a new `Intl.DateTimeFormat` on every
+// call, and a room's history formats several times per message per render:
+// that was a large share of opening a busy room. The output is the same, since
+// both methods format through such a formatter with these options. A formatter
+// keeps the time zone it was built in, so a zone change shows in times after a
+// reload (day separators, from `local_date_key`, follow it at once).
+// One difference: `format` throws on an invalid date where the methods return
+// 'Invalid Date', so an invalid date takes the method, which keeps that answer
+// rather than throwing out of a render.
+let time_format = null;
+let full_datetime_format = null;
 export function format_time_local(timestamp_ms) {
     const date = new Date(timestamp_ms);
-    return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+    if (isNaN(date.getTime())) {
+        return date.toLocaleTimeString();
+    }
+    time_format ??= new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+    return time_format.format(date);
 }
 export function format_full_datetime_local(timestamp_ms) {
     const date = new Date(timestamp_ms);
-    return date.toLocaleString(undefined, {
+    if (isNaN(date.getTime())) {
+        return date.toLocaleString();
+    }
+    full_datetime_format ??= new Intl.DateTimeFormat(undefined, {
         weekday: 'short',
         year: 'numeric',
         month: 'short',
@@ -117,6 +178,7 @@ export function format_full_datetime_local(timestamp_ms) {
         second: '2-digit',
         hour12: false
     });
+    return full_datetime_format.format(date);
 }
 export function local_date_key(timestamp_ms) {
     // Local calendar date (viewer's timezone) as a zero-padded YYYY-MM-DD
@@ -156,6 +218,68 @@ pub fn copy_to_clipboard(text: &str) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = text;
+    }
+}
+
+/// Whether the media query `query` matches now; `None` where there is no
+/// `matchMedia` (and off the web).
+pub fn media_matches(query: &str) -> Option<bool> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()?
+            .match_media(query)
+            .ok()
+            .flatten()
+            .map(|list| list.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = query;
+        None
+    }
+}
+
+/// Keep `signal` equal to whether `query` matches, from a `matchMedia` change
+/// listener that lives as long as the page. The write is deferred, and made
+/// only on a change (dioxus-signal-safety.md). Installs once per query.
+pub fn watch_media(query: &'static str, signal: &'static dioxus::prelude::GlobalSignal<bool>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use dioxus::prelude::ReadableExt;
+        use wasm_bindgen::JsCast;
+        thread_local! {
+            static WATCHED: std::cell::RefCell<Vec<&'static str>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let installed = WATCHED.with(|watched| {
+            let mut watched = watched.borrow_mut();
+            let installed = watched.contains(&query);
+            if !installed {
+                watched.push(query);
+            }
+            installed
+        });
+        if installed {
+            return;
+        }
+        let Some(list) = web_sys::window().and_then(|w| w.match_media(query).ok().flatten()) else {
+            return;
+        };
+        let watched = list.clone();
+        let on_change = Closure::<dyn FnMut()>::new(move || {
+            let matches = watched.matches();
+            defer(move || {
+                if *signal.peek() != matches {
+                    *signal.write() = matches;
+                }
+            });
+        });
+        let _ = list.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref());
+        on_change.forget();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (query, signal);
     }
 }
 
@@ -333,6 +457,33 @@ pub async fn sleep(duration: Duration) {
     }
 }
 
+/// Let the browser run its other tasks (input, painting, messages), then
+/// continue. Unlike `setTimeout(0)` a `MessageChannel` message is not held to
+/// the 4 ms minimum Chromium applies to nested timers, so a solver that yields
+/// often does not idle between slices. Works on the page and in a worker.
+pub async fn yield_now() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Ok(channel) = web_sys::MessageChannel::new() else {
+            return sleep(Duration::from_millis(0)).await;
+        };
+        let port = channel.port1();
+        let promise = js_sys::Promise::new(&mut |resolve, _| {
+            port.set_onmessage(Some(&resolve));
+        });
+        let _ = channel.port2().post_message(&wasm_bindgen::JsValue::NULL);
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        port.set_onmessage(None);
+        port.close();
+        channel.port2().close();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = futures_timer::Delay::new(Duration::from_millis(0)).await;
+    }
+}
+
 #[cfg(feature = "example-data")]
 mod name_gen;
 #[cfg(all(test, feature = "example-data"))]
@@ -371,6 +522,24 @@ pub fn strip_upgrade_pointer(
     let mut cleaned = state.clone();
     cleaned.upgrade = river_core::room_state::upgrade::OptionalUpgradeV1(None);
     cleaned
+}
+
+/// The bytes of a whole state sent to the room `owner_vk` owns, as a PUT or
+/// as a full-state UPDATE: the state normalized by
+/// `ChatRoomStateV1::normalized`. The room contract's `validate_state`
+/// accepts only states cleanup leaves unchanged, and freenet-core validates
+/// every incoming whole state before it merges it, so a raw local snapshot
+/// cleanup would still change is refused on every path. A failed cleanup is
+/// an error: the caller does not send, as riverctl does not.
+pub fn whole_state_put_bytes(
+    owner_vk: &VerifyingKey,
+    state: &river_core::room_state::ChatRoomStateV1,
+) -> Result<Vec<u8>, String> {
+    let parameters = ChatRoomParametersV1 { owner: *owner_vk };
+    state
+        .normalized(&parameters)
+        .map(|normalized| to_cbor_vec(&normalized))
+        .map_err(|e| format!("room state cleanup failed: {e}"))
 }
 
 pub fn from_cbor_slice<T: serde::de::DeserializeOwned>(data: &[u8]) -> T {
@@ -553,9 +722,255 @@ pub fn owner_vk_to_legacy_contract_keys(owner_vk: &VerifyingKey) -> Vec<Contract
 }
 
 #[cfg(test)]
+/// Source text with `//` and (nested) `/* */` comments removed, outside string,
+/// raw-string and quote-char literals, so commented-out code cannot satisfy a
+/// wiring pin. Newlines inside block comments are kept so line structure
+/// survives.
+pub(crate) fn strip_comments(src: &str) -> String {
+    let out = src
+        .bytes()
+        .zip(lex(src))
+        .filter(|&(c, kind)| kind != Lexeme::Comment || c == b'\n')
+        .map(|(c, _)| c)
+        .collect();
+    String::from_utf8(out).expect("only ASCII-delimited ranges are removed")
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Lexeme {
+    Code,
+    Literal,
+    Comment,
+}
+
+/// What each byte of `src` is part of, for the source-scan pins: code, a
+/// string / raw-string / quote-char literal, or a comment. A comment's
+/// trailing newline counts as code.
+#[cfg(test)]
+pub(crate) fn lex(src: &str) -> Vec<Lexeme> {
+    let b = src.as_bytes();
+    let mut kinds = vec![Lexeme::Code; b.len()];
+    let mut i = 0;
+    while i < b.len() {
+        let rest = &b[i..];
+        let (kind, len) = if rest.starts_with(b"//") {
+            let len = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            (Lexeme::Comment, len)
+        } else if rest.starts_with(b"/*") {
+            (Lexeme::Comment, block_comment_len(rest))
+        } else if let Some(len) = char_literal_len(rest) {
+            (Lexeme::Literal, len)
+        } else if let Some(len) = raw_string_len(b, i) {
+            (Lexeme::Literal, len)
+        } else if b[i] == b'"' {
+            (Lexeme::Literal, string_len(rest))
+        } else {
+            (Lexeme::Code, 1)
+        };
+        kinds[i..i + len].fill(kind);
+        i += len;
+    }
+    kinds
+}
+
+/// Length of the char literal `rest` starts with (`'x'`, `'é'`, `'{'`, or an
+/// escape: `'\''`, `'\\'`, `'\n'`, `'\x41'`, `'\u{1F600}'`), or `None` when the
+/// `'` opens a lifetime or a loop label (`'a`, `'static`, `'outer:`), which
+/// are code. A `'{'` or `'}'` read as code would shift every brace count after
+/// it. A byte literal `b'x'` lexes as the code `b` and this literal.
+#[cfg(test)]
+fn char_literal_len(rest: &[u8]) -> Option<usize> {
+    if rest.first() != Some(&b'\'') {
+        return None;
+    }
+    let body = if rest.get(1) == Some(&b'\\') {
+        match rest.get(2)? {
+            b'u' => {
+                if rest.get(3) != Some(&b'{') {
+                    return None;
+                }
+                rest[3..].iter().position(|&c| c == b'}')? + 4
+            }
+            b'x' => 5,
+            _ => 3,
+        }
+    } else {
+        let lead = *rest.get(1)?;
+        if lead == b'\'' || lead == b'\n' {
+            return None;
+        }
+        // The UTF-8 width of the char, from its leading byte.
+        1 + match lead {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            _ => 4,
+        }
+    };
+    (rest.get(body) == Some(&b'\'')).then_some(body + 1)
+}
+
+/// Length of the (nested) block comment `rest` starts with, or all of `rest`
+/// if it never closes.
+#[cfg(test)]
+fn block_comment_len(rest: &[u8]) -> usize {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if rest[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    rest.len()
+}
+
+/// Length of the `"`-delimited string `rest` starts with, escapes included.
+#[cfg(test)]
+fn string_len(rest: &[u8]) -> usize {
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    rest.len()
+}
+
+/// Length of the raw string (`r"…"`, `r#"…"#`, with an optional `b` or `c`
+/// prefix) starting at `b[i]`, if one does. Escapes mean nothing inside a raw
+/// string, so treating `r"\"` as a normal string would leave the scanner
+/// believing a string is still open (freenet/river#716).
+#[cfg(test)]
+fn raw_string_len(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+        return None;
+    }
+    let rest = &b[i..];
+    let prefix = if rest.starts_with(b"r") {
+        1
+    } else if rest.starts_with(b"br") || rest.starts_with(b"cr") {
+        2
+    } else {
+        return None;
+    };
+    let hashes = rest[prefix..].iter().take_while(|&&c| c == b'#').count();
+    if rest.get(prefix + hashes) != Some(&b'"') {
+        return None;
+    }
+    let body = prefix + hashes + 1;
+    let close: Vec<u8> = std::iter::once(b'"')
+        .chain(std::iter::repeat_n(b'#', hashes))
+        .collect();
+    Some(
+        rest[body..]
+            .windows(close.len())
+            .position(|w| w == close.as_slice())
+            .map_or(rest.len(), |p| body + p + close.len()),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    /// The kind `lex` gives the byte at the first occurrence of `needle`.
+    fn kind_at(src: &str, needle: &str) -> Lexeme {
+        lex(src)[src.find(needle).expect(needle)]
+    }
+
+    /// Char literals are literals, braces and quotes inside them included, so
+    /// a brace count over `lex` is not shifted by `'{'` or `'}'`.
+    #[test]
+    fn lex_reads_char_literals() {
+        for (src, inner) in [
+            ("let c = '{'; x();", "{'"),
+            ("let c = '}'; x();", "}'"),
+            ("let c = '\"'; x();", "\"'"),
+            (r"let c = '\''; x();", r"\''"),
+            (r"let c = '\\'; x();", r"\\'"),
+            (r"let c = '\n'; x();", r"\n'"),
+            (r"let c = '\x7B'; x();", r"\x7B'"),
+            (r"let c = '\u{1F600}'; x();", r"\u{1F600}'"),
+            ("let c = 'é'; x();", "é'"),
+            ("let c = b'{'; x();", "{'"),
+        ] {
+            assert_eq!(kind_at(src, inner), Lexeme::Literal, "{src}");
+            assert_eq!(kind_at(src, "x();"), Lexeme::Code, "{src}: code after it");
+        }
+    }
+
+    /// A lifetime or a loop label is code, and does not swallow what follows.
+    #[test]
+    fn lex_does_not_take_lifetimes_or_labels_for_char_literals() {
+        for (src, code) in [
+            ("fn f<'a>(x: &'a str) -> &'a str { x }", "x }"),
+            ("const S: &'static str = \"s\"; fn g() {}", "fn g"),
+            ("'outer: loop { break 'outer; } h();", "h();"),
+            ("fn f<'a, 'b>(x: &'a u8, y: &'b u8) { y; }", "y; }"),
+            ("impl<'de> Visitor<'de> for V { fn k() {} }", "fn k"),
+        ] {
+            assert_eq!(kind_at(src, code), Lexeme::Code, "{src}");
+            assert_eq!(kind_at(src, "'"), Lexeme::Code, "{src}: the quote itself");
+        }
+        // A brace right after a lifetime stays a brace.
+        let src = "impl<'a> T for S<'a> { fn f() {} }";
+        assert_eq!(kind_at(src, "{ fn"), Lexeme::Code);
+    }
+
+    /// freenet/river#716: a raw string ending in a backslash used to leave the
+    /// scanner inside a string, so a later `"/*"` literal opened a phantom
+    /// block comment that hid real code from the pins.
+    #[test]
+    fn strip_comments_keeps_code_after_raw_strings() {
+        let src = r##"let _ = seal_for_room(is_private, room_secret_ref, Vec::new());
+let _a = r"\";
+let _b = "/*";
+let s = Some(SealedBytes::public(new_name.clone().into_bytes()));
+let _c = "*/";
+let h = r#"quote " and // and /* inside"#; a();
+let bs = br"\"; b(); // c();
+let cs = cr#"\"#; d();
+let r#type = 1; let bar = "x"; e(); // f();
+let esc = "\"/*"; k(); // m();
+let id = ar"\"; // n();
+";
+/* g(); */ h();"##;
+        let out = strip_comments(src);
+        for kept in [
+            "SealedBytes::public(new_name",
+            r##"r#"quote " and // and /* inside"#"##,
+            "a();",
+            "b();",
+            "d();",
+            "e();",
+            "h();",
+            "k();",
+            // `ar"` is not a raw string, so `n();` is still inside the string.
+            "n();",
+        ] {
+            assert!(out.contains(kept), "`{kept}` must survive: {out}");
+        }
+        for dropped in ["c();", "f();", "g();", "m();"] {
+            assert!(
+                !out.contains(dropped),
+                "`{dropped}` must be stripped: {out}"
+            );
+        }
+        assert_eq!(out.lines().count(), src.lines().count());
+    }
 
     fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -577,18 +992,8 @@ mod tests {
     /// them individually would not have stopped the eighth.
     #[test]
     fn event_handlers_never_write_a_global_signal_without_defer() {
-        use std::path::{Path, PathBuf};
-
-        fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("readable source dir") {
-                let path = entry.expect("readable dir entry").path();
-                if path.is_dir() {
-                    rust_files(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
-        }
+        use crate::util::source_scan::rust_files;
+        use std::path::Path;
 
         /// `IDENT.write(` / `IDENT.with_mut(` where IDENT is SCREAMING_CASE,
         /// i.e. a `GlobalSignal`. Local `use_signal` handles are lowercase and
@@ -620,8 +1025,7 @@ mod tests {
         }
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        rust_files(&src, &mut files);
+        let files = rust_files(&src);
         assert!(files.len() > 20, "source walk found suspiciously few files");
 
         let mut offenders: Vec<String> = Vec::new();
@@ -1025,7 +1429,9 @@ mod tests {
             self_member_info: None,
             self_nickname: None,
             previous_contract_key: None,
-            invitation_secrets: HashMap::new(),
+            rekey_merge: Default::default(),
+            own_purges: Default::default(),
+            invitation_secrets: std::collections::BTreeMap::new(),
         };
         room_data.regenerate_contract_key();
 
@@ -1156,5 +1562,38 @@ mod tests {
             "ui/build.rs must not blanket-allow a missing registry — an empty \
              LEGACY_DELEGATES is silent total migration failure"
         );
+    }
+}
+
+/// `t` as a `chrono` time, for display. A time past chrono's range (a peer can sign any
+/// `u64` of seconds) becomes the latest time chrono holds: `DateTime::from(SystemTime)`
+/// panics there.
+pub fn utc_datetime(t: river_core::SignedTime) -> chrono::DateTime<chrono::Utc> {
+    let secs = i64::try_from(t.secs()).unwrap_or(i64::MAX);
+    chrono::DateTime::from_timestamp(secs, t.nanos())
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+}
+
+#[cfg(test)]
+mod utc_datetime_tests {
+    use super::utc_datetime;
+    use river_core::SignedTime;
+
+    #[test]
+    fn out_of_range_times_clamp_instead_of_panicking() {
+        for t in [
+            SignedTime::MAX,
+            SignedTime::new(1 << 63, 0).unwrap(),
+            SignedTime::new(i64::MAX as u64, 5).unwrap(),
+        ] {
+            assert_eq!(utc_datetime(t), chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        }
+        let t = SignedTime::new(1_700_000_000, 123_456_789).unwrap();
+        assert_eq!(utc_datetime(t).timestamp(), 1_700_000_000);
+        assert_eq!(utc_datetime(t).timestamp_subsec_nanos(), 123_456_789);
+        assert_eq!(utc_datetime(SignedTime::UNIX_EPOCH).timestamp(), 0);
+        // In chrono's range: exact.
+        let far = SignedTime::new(u32::MAX as u64 * 1000, 0).unwrap();
+        assert_eq!(utc_datetime(far).timestamp(), u32::MAX as i64 * 1000);
     }
 }

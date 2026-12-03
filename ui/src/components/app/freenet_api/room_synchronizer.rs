@@ -1,17 +1,20 @@
 #![allow(dead_code)]
 
 use super::error::SynchronizerError;
+use super::error_report::ErrorReport;
 use crate::components::app::chat_delegate::save_rooms_to_delegate;
-use crate::components::app::document_title::{
-    mark_current_room_as_read, update_document_title, DOCUMENT_VISIBLE,
-};
+use crate::components::app::document_title::update_document_title;
+use crate::components::app::freenet_api::backward_probe::{start_rekey_merge, RekeyStart};
 use crate::components::app::freenet_api::constants::INVITATION_TIMEOUT_MS;
+use crate::components::app::freenet_api::response_handler::get_response::request_seed_put;
 use crate::components::app::notifications::{
     mark_initial_sync_complete, notify_new_messages, INITIAL_SYNC_COMPLETE,
 };
 use crate::components::app::receive_times::record_receive_times;
-use crate::components::app::sync_info::{now_ms, RoomSyncStatus, SYNC_INFO};
-use crate::components::app::{CURRENT_ROOM, PENDING_INVITES, ROOMS, WEB_API};
+use crate::components::app::sync_info::{
+    now_ms, subscribe_request_sent_in, RoomSyncStatus, SubscribeRoute, SYNC_INFO,
+};
+use crate::components::app::{PENDING_INVITES, ROOMS, WEB_API};
 use crate::constants::ROOM_CONTRACT_WASM;
 use crate::invites::PendingRoomStatus;
 use crate::util::{owner_vk_to_contract_key, strip_upgrade_pointer, to_cbor_vec};
@@ -26,10 +29,9 @@ use freenet_stdlib::{
         Parameters, UpdateData, WrappedContract, WrappedState,
     },
 };
-use river_core::room_state::direct_messages::{DirectMessagesSummary, DmRetentionHorizon};
 use river_core::room_state::member::MemberId;
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfoV1};
-use river_core::room_state::message::{AuthorizedMessageV1, MessagesSummary, RetentionHorizon};
+use river_core::room_state::message::AuthorizedMessageV1;
 use river_core::room_state::privacy::PrivacyMode;
 use river_core::room_state::{
     ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta, ChatRoomStateV1Summary,
@@ -44,9 +46,16 @@ use std::sync::Arc;
 /// `merge` passes ONE `parent_state` to all three legs, and the three legs want
 /// different things.
 ///
-/// * `summarize` must see the SUMMARIZING peer's own state.
+/// * `summarize` must see the SUMMARIZING peer's own state, with the
+///   configuration the merge will end with
+///   (`ChatRoomStateV1::merge_through_summary`, which summarizes as
+///   `summarize_with_merged_configuration` does and applies every incoming
+///   record, as the room's own whole-state merge does).
 ///   `MessagesV1::summarize` reads `max_recent_messages` from it to size its
-///   retention horizon; hand it anything else and the horizon is wrong.
+///   retention horizon (and the DM summary its global cap); hand it anything
+///   else and the horizon is wrong. With the PRE-merge configuration, an
+///   incoming configuration that raises a cap withheld messages the merged
+///   room keeps (freenet/river#703).
 /// * `delta` deliberately reads nothing from it (the default `merge` would hand
 ///   the SENDER's `delta` the RECEIVER's state, so anything read there would be
 ///   the wrong peer's), but passing `incoming` keeps the argument honest.
@@ -54,6 +63,11 @@ use std::sync::Arc;
 ///   `#[composable]` macro clones `self` per field — so the cheap default
 ///   sentinel stays, saving a full-state clone per network event
 ///   (freenet/river#246).
+///
+/// Unlike `ChatRoomStateV1::merge`, this keeps the retention horizons: it runs
+/// on every network event, and a horizon that occasionally costs an extra
+/// round is cheaper here than re-verifying older messages on each one. The
+/// local copy is not what the merge laws judge; the contract's merge is.
 ///
 /// Returning the delta lets tests assert on what was actually pulled over,
 /// which is the only way to catch a regression that produces the right final
@@ -63,18 +77,20 @@ fn merge_incoming_state(
     params: &ChatRoomParametersV1,
     incoming: &ChatRoomStateV1,
 ) -> Result<Option<ChatRoomStateV1Delta>, String> {
-    let summary = local.summarize(local, params);
-    let delta = incoming.delta(incoming, params, &summary);
-    let parent_sentinel = ChatRoomStateV1::default();
-    local.apply_delta(&parent_sentinel, params, &delta)?;
-    Ok(delta)
+    // The summary is read with the incoming configuration merged in, and
+    // every incoming record is applied, as the room's own whole-state merge
+    // does (freenet/river#703).
+    local.merge_through_summary(params, incoming)
 }
 
-fn compute_update_data(
+/// What to send for `state` against `baseline`: `Ok(None)` when there is
+/// nothing to send, `Err` when the full state could not be normalized (the
+/// caller sends nothing and does NOT advance its baseline).
+pub(crate) fn compute_update_data(
     state: &ChatRoomStateV1,
     baseline: Option<&ChatRoomStateV1>,
     params: &ChatRoomParametersV1,
-) -> Option<UpdateData<'static>> {
+) -> Result<Option<UpdateData<'static>>, String> {
     // Sanitize the upgrade pointer OUT of every generic sync write
     // (freenet/river#427 P2-2). The ONLY legitimate upgrade publish is the
     // owner's pointer on the OLD contract, sent via a dedicated path in
@@ -87,11 +103,32 @@ fn compute_update_data(
     let state = strip_upgrade_pointer(state);
     if let Some(baseline) = baseline {
         let summary = outbound_summary(baseline, params);
-        let delta = state.delta(baseline, params, &summary)?;
-        Some(UpdateData::Delta(to_cbor_vec(&delta).into()))
+        Ok(state
+            .delta(baseline, params, &summary)
+            .map(|delta| UpdateData::Delta(to_cbor_vec(&delta).into())))
     } else {
-        Some(UpdateData::State(to_cbor_vec(&state).into()))
+        // A full state is validated before it is merged, so it must be the
+        // normalized one (`whole_state_put_bytes`).
+        crate::util::whole_state_put_bytes(&params.owner, &state)
+            .map(|bytes| Some(UpdateData::State(bytes.into())))
     }
+}
+
+/// The state `process_rooms` sends for a room, and what it sends: `state`
+/// normalized ONCE, and the update computed from that same value. The caller
+/// persists the returned state to ROOMS and, after a successful send, stores
+/// it as the room's baseline, so later deltas are computed against exactly
+/// what was sent. `Err` when cleanup failed: send nothing, keep the baseline.
+pub(crate) fn prepare_room_update(
+    state: &ChatRoomStateV1,
+    baseline: Option<&ChatRoomStateV1>,
+    params: &ChatRoomParametersV1,
+) -> Result<(ChatRoomStateV1, Option<UpdateData<'static>>), String> {
+    let normalized = state
+        .normalized(params)
+        .map_err(|e| format!("room state cleanup failed: {e}"))?;
+    let data = compute_update_data(&normalized, baseline, params)?;
+    Ok((normalized, data))
 }
 
 /// The baseline summary for an OUTGOING update, with every retention horizon
@@ -138,87 +175,17 @@ fn outbound_summary(
     baseline: &ChatRoomStateV1,
     params: &ChatRoomParametersV1,
 ) -> ChatRoomStateV1Summary {
-    // EXHAUSTIVE DESTRUCTURE, deliberately — do not replace this with
-    // `let mut summary = ...; summary.x = ...`.
-    //
-    // This function is a hand-maintained mirror of "which summary fields are
-    // horizon-shaped", and nothing else in the codebase links it to the horizon
-    // definitions. Binding every field by name makes adding a field to
-    // `ChatRoomStateV1Summary` a COMPILE ERROR *at exactly the site that has to
-    // make the keep-or-clear decision*, instead of a silent default-to-keep.
-    //
-    // That is not hypothetical. `MembersV1` (`remove_excess_members`) and
-    // `BansV1` (`max_user_bans`) have the same non-monotonic defect and are
-    // deferred to a follow-up — see "Not fixed here".
-    //
-    // Scope of the guard, stated precisely because overstating it is what let
-    // freenet/river#519 through: the top-level destructure catches a new field
-    // on `ChatRoomStateV1Summary` ITSELF, and the two leaf destructures below
-    // catch one added to `MessagesSummary` or `DirectMessagesSummary`. The other
-    // seven leaf summaries — `members`, `bans`, `member_info`, `secrets`,
-    // `configuration`, `upgrade`, `version` — are bound whole and are NOT
-    // guarded. So when the `MembersV1` follow-up adds `MembersSummary.horizon`,
-    // nothing here will fail to compile; whoever writes it must remember to
-    // neutralise it and destructure that leaf too.
-    let ChatRoomStateV1Summary {
-        configuration,
-        bans,
-        members,
-        member_info,
-        secrets,
-        recent_messages,
-        direct_messages,
-        upgrade,
-        version,
-    } = baseline.summarize(baseline, params);
-
-    // The LEAF summaries are destructured too, for the same reason and against
-    // a failure that already happened: freenet/river#519 added a THIRD
-    // horizon-shaped field, `DirectMessagesSummary::global_horizon`. Because it
-    // was nested one level below `ChatRoomStateV1Summary`, the top-level
-    // destructure above bound it inside `direct_messages` and this file
-    // compiled clean — silently reintroducing the exact bug the guard exists to
-    // prevent, on the new field. Binding leaf fields by name makes the next
-    // nested horizon a compile error here as well.
-    //
-    // "Horizon-shaped" means the field makes the SENDER withhold something it
-    // holds and the receiver lacks; every other field is a pure have-statement
-    // (an id set, a version, a digest map), which is safe — indeed required —
-    // to feed from the sender's own baseline, because that is what makes the
-    // delta "what changed since I last synced".
-    let MessagesSummary {
-        message_ids,
-        horizon: _drop_message_horizon,
-    } = recent_messages;
-    let recent_messages = MessagesSummary {
-        message_ids,
-        horizon: RetentionHorizon::Open,
-    };
-
-    let DirectMessagesSummary {
-        message_signatures,
-        purge_versions,
-        pair_horizons: _drop_pair_horizons,
-        global_horizon: _drop_global_horizon,
-    } = direct_messages;
-    let direct_messages = DirectMessagesSummary {
-        message_signatures,
-        purge_versions,
-        pair_horizons: Vec::new(),
-        global_horizon: DmRetentionHorizon::Open,
-    };
-
-    ChatRoomStateV1Summary {
-        configuration,
-        bans,
-        members,
-        member_info,
-        secrets,
-        recent_messages,
-        direct_messages,
-        upgrade,
-        version,
-    }
+    // The keep-or-clear decision for each summary field, and the exhaustive
+    // destructure that makes a new horizon-shaped field a compile error,
+    // live in `ChatRoomStateV1Summary::without_retention_horizons` (shared
+    // with the contract's whole-state merge, freenet/river#703). Note what it
+    // does NOT guard: only `MessagesSummary` and `DirectMessagesSummary` are
+    // destructured leaf by leaf, so when the `MembersV1` follow-up adds
+    // `MembersSummary.horizon` (see "Not fixed here"), nothing will fail to
+    // compile; whoever writes it must neutralise it there (freenet/river#519).
+    baseline
+        .summarize(baseline, params)
+        .without_retention_horizons()
 }
 
 /// Send a member-info self-heal as a standalone, member_info-only UPDATE.
@@ -370,6 +337,10 @@ impl RoomSynchronizer {
         // private-room secret lets us finally seal & publish our own
         // member_info. Sent as a standalone UPDATE AFTER the borrow releases.
         let mut pending_member_info_heal: Option<AuthorizedMemberInfo> = None;
+        // Set inside with_mut when a DM purge this device signed was missing
+        // from the room's winning envelope and was re-signed into local state
+        // (`RoomData::heal_own_purges`); the room is marked for sync after.
+        let mut purges_healed = false;
 
         ROOMS.with_mut(|rooms| {
             if let Some(room_data) = rooms.map.get_mut(&owner_vk) {
@@ -489,6 +460,8 @@ impl RoomSynchronizer {
                         // Keep cached self membership data up to date
                         room_data.capture_self_membership_data(&params);
 
+                        purges_healed = room_data.heal_own_purges();
+
                         // Issue freenet/river#267: compute newly-landed
                         // INBOUND DM senders by diffing the post-merge
                         // signature set against the pre-merge snapshot.
@@ -539,8 +512,10 @@ impl RoomSynchronizer {
                             }
                         }
 
-                        // Persist to delegate so state survives refresh
-                        wasm_bindgen_futures::spawn_local(async {
+                        // Persist to delegate so state survives refresh.
+                        // `safe_spawn_local`: spawned from inside a signal
+                        // write (dioxus-signal-safety), and a no-op natively.
+                        crate::util::safe_spawn_local(async {
                             if let Err(e) = save_rooms_to_delegate().await {
                                 error!("Failed to save rooms to delegate after delta: {}", e);
                             }
@@ -587,6 +562,9 @@ impl RoomSynchronizer {
         if let Some(heal_info) = pending_member_info_heal {
             send_member_info_heal_update(owner_vk, heal_info);
         }
+        if purges_healed {
+            crate::components::app::mark_needs_sync(owner_vk);
+        }
 
         // Update document title after ROOMS.with_mut completes (update_document_title calls ROOMS.read())
         update_document_title();
@@ -600,14 +578,116 @@ impl RoomSynchronizer {
                 &member_info,
                 &room_secrets,
             );
-
-            // If user is viewing this room with tab visible, mark as read
-            let is_visible = *DOCUMENT_VISIBLE.read();
-            let is_current_room = CURRENT_ROOM.read().owner_key == Some(owner_vk);
-            if is_visible && is_current_room {
-                mark_current_room_as_read();
-            }
         }
+    }
+}
+
+/// The request that seeds a room's contract on the network: the room-contract
+/// WASM, its parameters and the full local state, with `subscribe: true`.
+///
+/// This is the re-seed that recovers a room whose state the network has lost
+/// (a77bfe76), and how a room created on this device first reaches the network.
+/// It is expensive (the WASM alone is ~800 KB), so a room the network should
+/// already hold subscribes with [`subscribe_get_request`] instead and only
+/// falls back to this when that finds nothing (freenet/river#757).
+pub(crate) fn seed_put_request(
+    owner_vk: &VerifyingKey,
+    state: &ChatRoomStateV1,
+) -> Result<ContractRequest<'static>, String> {
+    let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
+    let parameters = ChatRoomParametersV1 { owner: *owner_vk };
+    let parameters = Parameters::from(to_cbor_vec(&parameters));
+    let contract_container = ContractContainer::from(ContractWasmAPIVersion::V1(
+        WrappedContract::new(Arc::new(contract_code), parameters),
+    ));
+    // Strip any absorbed upgrade pointer before this FORWARD seed PUT onto the
+    // current contract, so an imported room that carried a backward pointer
+    // does not poison the current generation (freenet/river#427 P2-2).
+    // Normalized: `validate_state` accepts only states cleanup leaves
+    // unchanged, and a local snapshot need not be one.
+    let wrapped_state = WrappedState::new(crate::util::whole_state_put_bytes(
+        owner_vk,
+        &strip_upgrade_pointer(state),
+    )?);
+    Ok(ContractRequest::Put {
+        contract: contract_container,
+        state: wrapped_state,
+        related_contracts: Default::default(),
+        subscribe: true,
+        blocking_subscribe: false,
+    })
+}
+
+/// The older key a room `merge_from_source` reported as re-keyed must merge
+/// in before its seed PUT (freenet/river#769), if any.
+///
+/// The room's own marker decides, not the reported old key: a stale copy from
+/// a legacy delegate also lands in `migrated_rooms` while the copy in `ROOMS`
+/// was migrated long ago, and a merge still owed from an earlier re-key names
+/// an older key than the one just replaced. A placeholder (an imported room
+/// not yet synced) has nothing of its own to seed; it takes the GET path,
+/// whose empty or missing answer probes the older generations itself.
+pub(crate) fn owed_rekey_merge(
+    room: &crate::room_data::RoomData,
+) -> Option<Vec<freenet_stdlib::prelude::ContractInstanceId>> {
+    if room.is_awaiting_initial_sync() || room.rekey_merge.owed.is_empty() {
+        return None;
+    }
+    Some(room.rekey_merge.owed.iter().map(|k| *k.id()).collect())
+}
+
+/// The merge a room `merge_from_source` just reported as re-keyed off
+/// `old_contract_key` must run before its seed PUT (freenet/river#769): its
+/// owed keys, if the re-key is fresh, i.e. the room owes a merge from the very
+/// key just replaced. A stale copy from a legacy delegate also lands in
+/// `migrated_rooms` for a room whose copy in `ROOMS` moved on long ago.
+pub(crate) fn fresh_rekey_merge(
+    room: &crate::room_data::RoomData,
+    old_contract_key: &freenet_stdlib::prelude::ContractKey,
+) -> Option<Vec<freenet_stdlib::prelude::ContractInstanceId>> {
+    owed_rekey_merge(room).filter(|_| room.rekey_merge.owed.contains(old_contract_key))
+}
+
+/// Run `ProcessRooms` once `INVITATION_TIMEOUT_MS` has passed since an
+/// invitation's GET went out, so the stuck-invite reset in `process_rooms`
+/// actually gets evaluated. That reset is only checked when something runs
+/// `process_rooms`, and on a fresh profile with one pending invite nothing
+/// else does: a GET that never answers left the invite `Subscribing` for the
+/// rest of the session. One check per GET sent, so it is bounded.
+fn schedule_invite_timeout_check() {
+    crate::util::safe_spawn_local(async move {
+        crate::util::sleep(std::time::Duration::from_millis(
+            INVITATION_TIMEOUT_MS + 1000,
+        ))
+        .await;
+        crate::util::defer(|| {
+            let tx = crate::components::app::SYNCHRONIZER
+                .read()
+                .get_message_sender();
+            if let Err(e) =
+                tx.unbounded_send(super::freenet_synchronizer::SynchronizerMessage::ProcessRooms)
+            {
+                error!("Failed to schedule invitation timeout check: {}", e);
+            }
+        });
+    });
+}
+
+/// The code-free subscribe for a room the network should already hold
+/// (freenet/river#757).
+///
+/// `return_contract_code: false` keeps the WASM off the client socket; the node
+/// still fetches and caches the code itself when it does not have it, which a
+/// later `Update` needs. `subscribe: true` registers this client's subscription
+/// on the node and the node's own upstream one. The reply is a `GetResponse`
+/// (completed in `handle_get_response`) or, when no peer has the contract, a
+/// `NotFound` (which re-seeds with [`seed_put_request`]).
+pub(crate) fn subscribe_get_request(owner_vk: &VerifyingKey) -> ContractRequest<'static> {
+    ContractRequest::Get {
+        key: *owner_vk_to_contract_key(owner_vk).id(),
+        return_contract_code: false,
+        subscribe: true,
+        blocking_subscribe: false,
     }
 }
 
@@ -629,49 +709,29 @@ impl RoomSynchronizer {
 
         // Reset stuck invitations that have been in Subscribing state too long
         if web_api_available {
-            let stuck_invites: Vec<VerifyingKey> = {
-                let pending = PENDING_INVITES.read();
-                let now = now_ms();
-                pending
-                    .map
-                    .iter()
-                    .filter(|(_, join)| {
-                        matches!(join.status, PendingRoomStatus::Subscribing)
-                            && join
-                                .subscribing_since
-                                .is_none_or(|since| now - since > INVITATION_TIMEOUT_MS as f64)
-                    })
-                    .map(|(vk, _)| *vk)
-                    .collect()
-            };
-            for vk in stuck_invites {
-                warn!(
-                    "Invitation for {:?} stuck in Subscribing, resetting for retry",
-                    MemberId::from(vk)
-                );
-                PENDING_INVITES.with_mut(|pending| {
-                    if let Some(join) = pending.map.get_mut(&vk) {
-                        join.status = PendingRoomStatus::PendingSubscription;
-                        join.subscribing_since = None;
-                        join.retry_count += 1;
-                    }
-                });
-                SYNC_INFO
-                    .write()
-                    .update_sync_status(&vk, RoomSyncStatus::Disconnected);
+            let stuck = PENDING_INVITES.with_mut(|pending| pending.reset_stuck(now_ms()));
+            for (vk, requeued) in stuck {
+                if requeued {
+                    warn!(
+                        "Invitation for {:?} stuck in Subscribing, resetting for retry",
+                        MemberId::from(vk)
+                    );
+                    SYNC_INFO
+                        .write()
+                        .update_sync_status(&vk, RoomSyncStatus::Disconnected);
+                } else {
+                    warn!(
+                        "Invitation for {:?} out of retries, showing an error",
+                        MemberId::from(vk)
+                    );
+                }
             }
         }
 
         // First, check for pending invitations that need subscription
         // Collect keys that need subscription without holding the read lock
         let invites_to_subscribe: Vec<VerifyingKey> = if web_api_available {
-            let pending_invites = PENDING_INVITES.read();
-            pending_invites
-                .map
-                .iter()
-                .filter(|(_, join)| matches!(join.status, PendingRoomStatus::PendingSubscription))
-                .map(|(key, _)| *key)
-                .collect()
+            PENDING_INVITES.read().awaiting_get()
         } else {
             // WebAPI not available, skip invitation processing until connection established
             Vec::new()
@@ -700,22 +760,23 @@ impl RoomSynchronizer {
                     contract_key.id()
                 );
 
+                // Update pending invite status to prevent re-processing on concurrent calls
+                // and read the retry count. A refused invitation (budget spent) sends
+                // nothing and is not marked Subscribing in SYNC_INFO.
+                let Some(retry_count) =
+                    PENDING_INVITES.with_mut(|pending| pending.begin_get(&owner_vk, now_ms()))
+                else {
+                    warn!(
+                        "Invitation for {:?} out of retries, showing an error",
+                        MemberId::from(owner_vk)
+                    );
+                    continue;
+                };
+
                 // Use with_mut to scope the borrow properly and avoid AlreadyBorrowed errors
                 SYNC_INFO.with_mut(|sync_info| {
                     sync_info.register_new_room(owner_vk);
                     sync_info.update_sync_status(&owner_vk, RoomSyncStatus::Subscribing);
-                });
-
-                // Update pending invite status to prevent re-processing on concurrent calls
-                // and read the retry count to decide whether to request contract code
-                let retry_count = PENDING_INVITES.with_mut(|pending| {
-                    if let Some(join) = pending.map.get_mut(&owner_vk) {
-                        join.status = PendingRoomStatus::Subscribing;
-                        join.subscribing_since = Some(now_ms());
-                        join.retry_count
-                    } else {
-                        0
-                    }
                 });
 
                 // Always request contract code so the node caches the WASM locally.
@@ -740,6 +801,7 @@ impl RoomSynchronizer {
                     match web_api.send(client_request).await {
                         Ok(_) => {
                             info!("Sent GetRequest for room {:?}", MemberId::from(owner_vk));
+                            schedule_invite_timeout_check();
                         }
                         Err(e) => {
                             error!(
@@ -767,162 +829,19 @@ impl RoomSynchronizer {
             }
         }
 
-        info!("Checking for rooms that need to be subscribed");
-
-        // Only check rooms_awaiting_subscription if WebAPI is available
-        let rooms_to_subscribe = if web_api_available {
-            SYNC_INFO.with_mut(|sync_info| sync_info.rooms_awaiting_subscription())
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        if !rooms_to_subscribe.is_empty() {
-            for (owner_vk, state) in &rooms_to_subscribe {
-                let contract_key = owner_vk_to_contract_key(owner_vk);
-                let contract_id = contract_key.id();
-
-                // Imported rooms have default state with an invalid configuration
-                // signature (only the owner can sign it). GET the real state first,
-                // then the GET response handler will PUT+subscribe with valid state.
-                let needs_get_first = ROOMS
-                    .read()
-                    .map
-                    .get(owner_vk)
-                    .is_some_and(|rd| rd.is_awaiting_initial_sync());
-
-                if needs_get_first {
-                    // Imported room with default state — GET the real state from the
-                    // network first. PUTting the default state would fail because its
-                    // configuration signature is invalid (only the owner can sign it).
-                    // The GET response handler will merge the retrieved state and then
-                    // PUT+subscribe with valid state.
-                    info!(
-                        "Room {:?} has default state (import), sending GET instead of PUT",
-                        MemberId::from(*owner_vk)
-                    );
-
-                    SYNC_INFO.with_mut(|sync_info| {
-                        sync_info.register_new_room(*owner_vk);
-                    });
-
-                    let get_request = ContractRequest::Get {
-                        key: *contract_id,
-                        return_contract_code: true,
-                        subscribe: false,
-                        blocking_subscribe: false,
-                    };
-
-                    if let Some(web_api) = WEB_API.write().as_mut() {
-                        match web_api.send(ClientRequest::ContractOp(get_request)).await {
-                            Ok(_) => {
-                                info!("Sent GET for imported room {:?}", MemberId::from(*owner_vk));
-                                SYNC_INFO.with_mut(|sync_info| {
-                                    sync_info
-                                        .update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
-                                });
-                            }
-                            Err(e) => {
-                                error!(
-                                    "Failed to send GET for imported room {:?}: {}",
-                                    MemberId::from(*owner_vk),
-                                    e
-                                );
-                                SYNC_INFO.with_mut(|sync_info| {
-                                    sync_info.update_sync_status(
-                                        owner_vk,
-                                        RoomSyncStatus::Error(e.to_string()),
-                                    );
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                info!("Subscribing to room: {:?}", MemberId::from(*owner_vk));
-
-                let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
-                let parameters = ChatRoomParametersV1 { owner: *owner_vk };
-                let params_bytes = to_cbor_vec(&parameters);
-                let parameters = Parameters::from(params_bytes);
-
-                let contract_container = ContractContainer::from(ContractWasmAPIVersion::V1(
-                    WrappedContract::new(Arc::new(contract_code), parameters),
-                ));
-
-                // Strip any absorbed upgrade pointer before this FORWARD seed PUT
-                // onto the current contract, so an imported room that carried a
-                // backward pointer does not poison the current generation
-                // (freenet/river#427 P2-2).
-                let wrapped_state = WrappedState::new(to_cbor_vec(&strip_upgrade_pointer(state)));
-
-                info!(
-                    "Preparing PutRequest for room {:?} with contract ID: {}",
-                    MemberId::from(*owner_vk),
-                    contract_id
-                );
-
-                let put_request = ContractRequest::Put {
-                    contract: contract_container,
-                    state: wrapped_state,
-                    related_contracts: Default::default(),
-                    subscribe: true,
-                    blocking_subscribe: false,
-                };
-
-                let client_request = ClientRequest::ContractOp(put_request);
-
-                info!(
-                    "Sending PutRequest for room {:?} with contract ID: {}",
-                    MemberId::from(*owner_vk),
-                    contract_id
-                );
-
-                if let Some(web_api) = WEB_API.write().as_mut() {
-                    match web_api.send(client_request).await {
-                        Ok(_) => {
-                            info!("Sent PutRequest for room {:?}", MemberId::from(*owner_vk));
-                            // Update the sync status to subscribing using with_mut
-                            SYNC_INFO.with_mut(|sync_info| {
-                                sync_info.update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
-                            });
-                        }
-                        Err(e) => {
-                            // Don't fail the entire process if one room fails
-                            error!(
-                                "Error sending PutRequest to room {:?}: {}",
-                                MemberId::from(*owner_vk),
-                                e
-                            );
-                            // Update sync status to error using with_mut
-                            SYNC_INFO.with_mut(|sync_info| {
-                                sync_info.update_sync_status(
-                                    owner_vk,
-                                    RoomSyncStatus::Error(e.to_string()),
-                                );
-                            });
-                        }
-                    }
-                } else {
-                    // This shouldn't happen since we checked at the start
-                    warn!("WebAPI became unavailable during processing");
-                }
-            }
-        }
-
-        // Handle migrated rooms (freenet/river#292, Task 2).
+        // Handle migrated rooms (freenet/river#292, Task 2; freenet/river#769).
         //
-        // Previously this block force-PUT the device's *local* `room_state`
-        // snapshot onto the new contract key. That re-introduced stale
-        // state — old member IDs, pruned members — whenever the new key
-        // already carried fresher state from the network. Instead we now
-        // route the migrated room through the normal GET+subscribe path:
-        // GET the new contract key, and let `handle_get_response` CRDT-
-        // merge whatever the network has. If the new key turns out to be
-        // empty, `handle_get_response` itself triggers the backward
-        // probe (Task 3), which recovers the room's last-active state
-        // from an older generation and only seeds the new key with the
-        // local snapshot as a genuine last resort.
+        // The bundled room-contract WASM changed since this device last saved
+        // the room, so its key moved and the new key is empty on the network
+        // until someone seeds it. Seeding it with the local snapshot alone
+        // loses every message that reached the OLD key after this device last
+        // saved, so the room is held out of the subscribe sweep below while
+        // `start_rekey_merge` reads the older key(s), merges them into ROOMS,
+        // and then seeds the new key with the merged state, once. A PUT onto a
+        // key another member already seeded merges, so it never clobbers.
+        //
+        // This runs BEFORE the subscribe sweep: a re-keyed room must not go
+        // out as a code-free GET (whose NotFound would seed the snapshot alone).
         //
         // The owner still sends the `OptionalUpgradeV1` pointer on the
         // OLD contract so old clients can find the new key.
@@ -931,58 +850,67 @@ impl RoomSynchronizer {
                 ROOMS.with_mut(|rooms| std::mem::take(&mut rooms.migrated_rooms));
 
             for (owner_vk, old_contract_key) in &migrated_rooms {
-                let (new_contract_key, is_owner) = {
+                let (new_contract_key, is_owner, owed_merge, room_state) = {
                     let rooms = ROOMS.read();
                     if let Some(room_data) = rooms.map.get(owner_vk) {
                         let is_owner = room_data.self_verifying_key() == Some(*owner_vk);
-                        (room_data.contract_key, is_owner)
+                        (
+                            room_data.contract_key,
+                            is_owner,
+                            fresh_rekey_merge(room_data, old_contract_key),
+                            room_data.room_state.clone(),
+                        )
                     } else {
                         continue;
                     }
                 };
 
                 info!(
-                    "Migrating room {:?} from old contract {} to new contract {} \
-                     (GET+subscribe — network state is authoritative)",
+                    "Migrating room {:?} from old contract {} to new contract {}",
                     MemberId::from(*owner_vk),
                     old_contract_key.id(),
                     new_contract_key.id()
                 );
 
-                // Register the new contract id so the GET response
-                // resolves back to this owner.
-                SYNC_INFO.with_mut(|sync_info| {
-                    sync_info.register_new_room(*owner_vk);
+                // Register the new contract id so responses resolve back to
+                // this owner, with the same baseline the subscribe sweep's own
+                // registration would have recorded.
+                let already_syncing = SYNC_INFO.with_mut(|sync_info| {
+                    let status = sync_info.get_sync_status(owner_vk).cloned();
+                    if status.is_none() {
+                        sync_info.register_new_room(*owner_vk);
+                        sync_info.update_last_synced_state(owner_vk, &room_state);
+                    }
+                    matches!(
+                        status,
+                        Some(RoomSyncStatus::Subscribing | RoomSyncStatus::Subscribed)
+                    )
                 });
-
-                // Any client: GET+subscribe the new contract key. The
-                // GET response handler merges network state and, when
-                // the new key is empty, fans out to the backward probe.
-                let get_request = ContractRequest::Get {
-                    key: *new_contract_key.id(),
-                    return_contract_code: true,
-                    subscribe: true,
-                    blocking_subscribe: false,
-                };
-
-                if let Some(web_api) = WEB_API.write().as_mut() {
-                    match web_api.send(ClientRequest::ContractOp(get_request)).await {
-                        Ok(_) => {
-                            info!(
-                                "Sent GET+subscribe to new contract for migrated room {:?}",
-                                MemberId::from(*owner_vk)
-                            );
-                            SYNC_INFO.with_mut(|sync_info| {
-                                sync_info.update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
-                            });
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to GET new contract for migrated room {:?}: {}",
-                                MemberId::from(*owner_vk),
-                                e
-                            );
-                        }
+                // No merge owed, or a placeholder: the room needs nothing
+                // special. The subscribe sweep below picks it up like any other
+                // room, and its subscribe GET's empty or missing answer runs the
+                // #292 probe of the older generations.
+                if let Some(owed) = owed_merge.clone().filter(|_| already_syncing) {
+                    // A room already subscribing or subscribed this session (a
+                    // second copy reporting the re-key late) is not pulled
+                    // back, and the sweep below skips it, so its merge runs in
+                    // the background from here.
+                    start_rekey_merge(*owner_vk, owed, room_state.clone(), false).await;
+                } else if let Some(owed) = owed_merge {
+                    // `Subscribing` keeps the sweep away while the walk holds
+                    // the seed: each probe hop refreshes it, for at most
+                    // `REKEY_SEED_WAIT`, after which (or once the walk ends)
+                    // the seed PUT takes it from there.
+                    SYNC_INFO.with_mut(|sync_info| {
+                        sync_info.update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
+                    });
+                    if start_rekey_merge(*owner_vk, owed, room_state, true).await
+                        == RekeyStart::AlreadyAttempted
+                    {
+                        // Already merged on this load (a second copy of the
+                        // room reported the re-key again): seed what we hold.
+                        SYNC_INFO.with_mut(|sync_info| sync_info.require_seed_put(owner_vk));
+                        request_seed_put(*owner_vk);
                     }
                 }
 
@@ -1070,6 +998,223 @@ impl RoomSynchronizer {
             }
         }
 
+        info!("Checking for rooms that need to be subscribed");
+
+        // Only check rooms_awaiting_subscription if WebAPI is available
+        let rooms_to_subscribe = if web_api_available {
+            SYNC_INFO.with_mut(|sync_info| sync_info.rooms_awaiting_subscription())
+        } else {
+            std::collections::HashMap::new()
+        };
+        if web_api_available {
+            // The rooms that were due are settled: wake once more for the
+            // earliest one still waiting (a pause, or a later request).
+            super::response_handler::arm_next_timeout_pass();
+        }
+
+        if !rooms_to_subscribe.is_empty() {
+            for (owner_vk, state) in &rooms_to_subscribe {
+                let contract_key = owner_vk_to_contract_key(owner_vk);
+                let contract_id = contract_key.id();
+
+                // Imported rooms have default state with an invalid configuration
+                // signature (only the owner can sign it). GET the real state first,
+                // then the GET response handler will PUT+subscribe with valid state.
+                let needs_get_first = ROOMS
+                    .read()
+                    .map
+                    .get(owner_vk)
+                    .is_some_and(|rd| rd.is_awaiting_initial_sync());
+
+                if needs_get_first {
+                    // Imported room with default state — GET the real state from the
+                    // network first. PUTting the default state would fail because its
+                    // configuration signature is invalid (only the owner can sign it).
+                    // The GET response handler will merge the retrieved state and then
+                    // PUT+subscribe with valid state.
+                    info!(
+                        "Room {:?} has default state (import), sending GET instead of PUT",
+                        MemberId::from(*owner_vk)
+                    );
+
+                    SYNC_INFO.with_mut(|sync_info| {
+                        sync_info.register_new_room(*owner_vk);
+                    });
+
+                    let get_request = ContractRequest::Get {
+                        key: *contract_id,
+                        return_contract_code: true,
+                        subscribe: false,
+                        blocking_subscribe: false,
+                    };
+
+                    if let Some(web_api) = WEB_API.write().as_mut() {
+                        match web_api.send(ClientRequest::ContractOp(get_request)).await {
+                            Ok(_) => {
+                                info!("Sent GET for imported room {:?}", MemberId::from(*owner_vk));
+                                SYNC_INFO.with_mut(|sync_info| {
+                                    sync_info
+                                        .update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
+                                });
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Failed to send GET for imported room {:?}: {}",
+                                    MemberId::from(*owner_vk),
+                                    e
+                                );
+                                SYNC_INFO.with_mut(|sync_info| {
+                                    sync_info.update_sync_status(
+                                        owner_vk,
+                                        RoomSyncStatus::Error(
+                                            ErrorReport::from_client_error_during(
+                                                "Couldn't fetch this room",
+                                                &e,
+                                            ),
+                                        ),
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // A re-key merge still owed from an earlier load (its older key
+                // did not answer then, freenet/river#769), or the one-time
+                // merge from the key the room last re-keyed off (#771): run it
+                // alongside the subscribe, asking only the owed keys. Once per
+                // load; the room already has state under its current key, so
+                // nothing waits on it. Fallible, as in `rooms_awaiting_subscription`: a contended
+                // ROOMS skips the retry this time, never panics.
+                let owed_merge = ROOMS
+                    .try_read()
+                    .ok()
+                    .and_then(|rooms| rooms.map.get(owner_vk).and_then(owed_rekey_merge));
+                if let Some(owed) = owed_merge {
+                    start_rekey_merge(*owner_vk, owed, state.clone(), false).await;
+                }
+
+                // A room the network should already hold subscribes with a
+                // code-free GET instead of re-uploading the contract WASM and
+                // its full state on every load (freenet/river#757). The
+                // re-seeding PUT below stays the fallback: a GET that finds
+                // nothing flips the room to `needs_seed_put`.
+                let route = SYNC_INFO.read().subscribe_route(owner_vk);
+                if route == SubscribeRoute::Get {
+                    info!(
+                        "Subscribing to room {:?} via GET (no contract upload)",
+                        MemberId::from(*owner_vk)
+                    );
+                    if let Some(web_api) = WEB_API.write().as_mut() {
+                        // Marked outstanding BEFORE the send, so no reply can
+                        // ever arrive for a GET not yet recorded as ours.
+                        SYNC_INFO.with_mut(|sync_info| sync_info.note_subscribe_get_sent(owner_vk));
+                        match web_api
+                            .send(ClientRequest::ContractOp(subscribe_get_request(owner_vk)))
+                            .await
+                        {
+                            Ok(_) => {
+                                SYNC_INFO.with_mut(|sync_info| {
+                                    sync_info
+                                        .update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
+                                    // This GET subscribes, and nothing else
+                                    // runs a pass if its reply never comes.
+                                    subscribe_request_sent_in(sync_info, *owner_vk);
+                                });
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Error sending subscribe GET for room {:?}: {}",
+                                    MemberId::from(*owner_vk),
+                                    e
+                                );
+                                SYNC_INFO.with_mut(|sync_info| {
+                                    sync_info.take_subscribe_get(owner_vk);
+                                    sync_info.update_sync_status(
+                                        owner_vk,
+                                        RoomSyncStatus::Error(
+                                            ErrorReport::from_client_error_during(
+                                                "Couldn't fetch this room",
+                                                &e,
+                                            ),
+                                        ),
+                                    );
+                                });
+                            }
+                        }
+                    } else {
+                        warn!("WebAPI became unavailable during processing");
+                    }
+                    continue;
+                }
+
+                info!("Subscribing to room: {:?}", MemberId::from(*owner_vk));
+
+                let put_request = match seed_put_request(owner_vk, state) {
+                    Ok(put_request) => put_request,
+                    Err(e) => {
+                        error!("Not seeding room {:?}: {e}", MemberId::from(*owner_vk));
+                        let owner_vk = *owner_vk;
+                        SYNC_INFO.with_mut(|sync_info| {
+                            sync_info.update_sync_status(
+                                &owner_vk,
+                                RoomSyncStatus::Error(ErrorReport::new(
+                                    super::error_report::LABEL_INVALID_OPERATION,
+                                    "Couldn't publish this room: its state could not be normalized",
+                                    e,
+                                )),
+                            );
+                        });
+                        continue;
+                    }
+                };
+                let client_request = ClientRequest::ContractOp(put_request);
+
+                info!(
+                    "Sending PutRequest for room {:?} with contract ID: {}",
+                    MemberId::from(*owner_vk),
+                    contract_id
+                );
+
+                if let Some(web_api) = WEB_API.write().as_mut() {
+                    match web_api.send(client_request).await {
+                        Ok(_) => {
+                            info!("Sent PutRequest for room {:?}", MemberId::from(*owner_vk));
+                            // Update the sync status to subscribing using with_mut
+                            SYNC_INFO.with_mut(|sync_info| {
+                                sync_info.update_sync_status(owner_vk, RoomSyncStatus::Subscribing);
+                                // The re-PUT subscribes too: arm its own pass,
+                                // so a missing reply cannot strand a held change.
+                                subscribe_request_sent_in(sync_info, *owner_vk);
+                            });
+                        }
+                        Err(e) => {
+                            // Don't fail the entire process if one room fails
+                            error!(
+                                "Error sending PutRequest to room {:?}: {}",
+                                MemberId::from(*owner_vk),
+                                e
+                            );
+                            // Update sync status to error using with_mut
+                            SYNC_INFO.with_mut(|sync_info| {
+                                sync_info.update_sync_status(
+                                    owner_vk,
+                                    RoomSyncStatus::Error(ErrorReport::from_client_error_during(
+                                        "Couldn't publish this room",
+                                        &e,
+                                    )),
+                                );
+                            });
+                        }
+                    }
+                } else {
+                    // This shouldn't happen since we checked at the start
+                    warn!("WebAPI became unavailable during processing");
+                }
+            }
+        }
+
         info!("Checking for rooms to update");
 
         // Only check for rooms needing updates if WebAPI is available
@@ -1096,6 +1241,8 @@ impl RoomSynchronizer {
             let params = ChatRoomParametersV1 { owner: room_vk };
             let removed = crate::signing::remove_unverifiable_messages(&mut state, &params);
             if removed > 0 {
+                // Removing messages bypasses cleanup; `prepare_room_update`
+                // below normalizes before anything is sent or stored.
                 warn!(
                     "Removed {} message(s) with invalid signatures before sync for room {:?}",
                     removed,
@@ -1146,8 +1293,35 @@ impl RoomSynchronizer {
 
             let contract_key = owner_vk_to_contract_key(&room_vk);
 
-            let update_data = match compute_update_data(&state, last_synced_state.as_ref(), &params)
-            {
+            // Normalize once: the state sent, the state persisted and the
+            // baseline stored after the send are this one value.
+            let (normalized, update_data) =
+                match prepare_room_update(&state, last_synced_state.as_ref(), &params) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        error!("Not syncing room {:?}: {e}", MemberId::from(room_vk));
+                        SYNC_INFO.with_mut(|sync_info| {
+                            sync_info.update_sync_status(
+                                &room_vk,
+                                RoomSyncStatus::Error(ErrorReport::new(
+                                    super::error_report::LABEL_INVALID_OPERATION,
+                                    "Couldn't sync this room: its state could not be normalized",
+                                    e,
+                                )),
+                            );
+                        });
+                        continue;
+                    }
+                };
+            if to_cbor_vec(&normalized) != to_cbor_vec(&state) {
+                ROOMS.with_mut(|rooms| {
+                    if let Some(rd) = rooms.map.get_mut(&room_vk) {
+                        rd.room_state = normalized.clone();
+                    }
+                });
+            }
+            let state = normalized;
+            let update_data = match update_data {
                 Some(data) => {
                     match &data {
                         UpdateData::Delta(d) => info!(
@@ -1314,6 +1488,10 @@ impl RoomSynchronizer {
         // local in apply_delta_inner — a newly-arrived private-room secret may
         // let us finally seal & publish our own member_info.
         let mut pending_member_info_heal: Option<AuthorizedMemberInfo> = None;
+        // Set inside with_mut when a DM purge this device signed was missing
+        // from the room's winning envelope and was re-signed into local state
+        // (`RoomData::heal_own_purges`); the room is marked for sync after.
+        let mut purges_healed = false;
         let room_owner_copy = room_owner_vk;
 
         ROOMS.with_mut(|rooms| {
@@ -1417,6 +1595,8 @@ impl RoomSynchronizer {
                         let params = ChatRoomParametersV1 { owner: room_owner_vk };
                         room_data.capture_self_membership_data(&params);
 
+                        purges_healed = room_data.heal_own_purges();
+
                         // Issue freenet/river#267 (full-state path):
                         // diff post-merge DM signatures against the
                         // pre-merge snapshot to find genuinely new
@@ -1510,8 +1690,10 @@ impl RoomSynchronizer {
                             }
                         }
 
-                        // Persist to delegate so state survives refresh
-                        wasm_bindgen_futures::spawn_local(async {
+                        // Persist to delegate so state survives refresh.
+                        // `safe_spawn_local`: spawned from inside a signal
+                        // write (dioxus-signal-safety), and a no-op natively.
+                        crate::util::safe_spawn_local(async {
                             if let Err(e) = save_rooms_to_delegate().await {
                                 error!("Failed to save rooms to delegate after state update: {}", e);
                             }
@@ -1568,6 +1750,9 @@ impl RoomSynchronizer {
         if let Some(heal_info) = pending_member_info_heal {
             send_member_info_heal_update(room_owner_vk, heal_info);
         }
+        if purges_healed {
+            crate::components::app::mark_needs_sync(room_owner_vk);
+        }
 
         // Update document title after ROOMS.with_mut completes (update_document_title calls ROOMS.read())
         update_document_title();
@@ -1587,13 +1772,6 @@ impl RoomSynchronizer {
                 &member_info,
                 &room_secrets,
             );
-
-            // If user is viewing this room with tab visible, mark as read
-            let is_visible = *DOCUMENT_VISIBLE.read();
-            let is_current_room = CURRENT_ROOM.read().owner_key == Some(room_owner_copy);
-            if is_visible && is_current_room {
-                mark_current_room_as_read();
-            }
         }
     }
 
@@ -1721,7 +1899,12 @@ impl RoomSynchronizer {
                 }
                 Err(e) => {
                     error!("Failed to send subscription request: {}", e);
-                    Err(SynchronizerError::SubscribeError(e.to_string()))
+                    let parts = super::error_report::analyse_client_error(&e);
+                    Err(SynchronizerError::SubscribeSendFailed {
+                        summary: parts.summary,
+                        raw: e.to_string(),
+                        detail: parts.detail,
+                    })
                 }
             }
         } else {
@@ -1742,6 +1925,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use freenet_scaffold::util::FastHash;
+    use river_core::room_state::direct_messages::DmRetentionHorizon;
     use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
     use std::time::SystemTime;
 
@@ -1801,7 +1985,7 @@ mod tests {
         state.bans = BansV1(vec![AuthorizedUserBan::new(
             UserBan {
                 owner_member_id: owner_id,
-                banned_at: SystemTime::UNIX_EPOCH + Duration::from_secs(4_000),
+                banned_at: (SystemTime::UNIX_EPOCH + Duration::from_secs(4_000)).into(),
                 banned_user: banned,
             },
             owner_id,
@@ -1822,23 +2006,208 @@ mod tests {
             room_owner: state.configuration.configuration.owner_member_id,
             author: MemberId::from(&author_sk.verifying_key()),
             content: RoomMessageBody::public(content.to_string()),
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
         };
         let authorized = AuthorizedMessageV1::new(msg, author_sk);
         state.recent_messages.messages.push(authorized);
     }
 
+    /// A local snapshot with its messages out of order: `verify` accepts it,
+    /// cleanup sorts it.
+    fn unsorted_room() -> (ChatRoomStateV1, ChatRoomParametersV1) {
+        use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        let (mut state, params, owner_sk) = create_test_room();
+        state.configuration = AuthorizedConfigurationV1::new(
+            Configuration {
+                owner_member_id: params.owner_id(),
+                ..Default::default()
+            },
+            &owner_sk,
+        );
+        for (secs, text) in [(20, "second"), (10, "first")] {
+            state
+                .recent_messages
+                .messages
+                .push(AuthorizedMessageV1::new(
+                    MessageV1 {
+                        room_owner: params.owner_id(),
+                        author: params.owner_id(),
+                        content: RoomMessageBody::public(text.to_string()),
+                        time: (SystemTime::UNIX_EPOCH
+                            + std::time::Duration::from_secs(1_700_000_000 + secs))
+                        .into(),
+                    },
+                    &owner_sk,
+                ));
+        }
+        state.verify(&state, &params).unwrap();
+        (state, params)
+    }
+
+    /// `whole_state_put_bytes` sends the normalized state, not the raw one.
+    #[test]
+    fn whole_state_put_bytes_sends_the_normalized_state() {
+        let (raw, params) = unsorted_room();
+        let bytes = crate::util::whole_state_put_bytes(&params.owner, &raw).unwrap();
+        assert_ne!(bytes, to_cbor_vec(&raw), "the raw state was sent");
+        assert_eq!(bytes, to_cbor_vec(&raw.normalized(&params).unwrap()));
+    }
+
+    /// `process_rooms` stores as the baseline the state `prepare_room_update`
+    /// returns, so the baseline is byte-identical to the full state it sent,
+    /// and the next delta against it carries only what is new.
+    #[test]
+    fn the_stored_baseline_is_the_state_that_was_sent() {
+        let (raw, params) = unsorted_room();
+        let (baseline, data) = prepare_room_update(&raw, None, &params).unwrap();
+        let Some(UpdateData::State(sent)) = data else {
+            panic!("expected a full-state update");
+        };
+        assert_eq!(sent.as_ref(), to_cbor_vec(&baseline).as_slice());
+        assert_ne!(
+            to_cbor_vec(&raw),
+            to_cbor_vec(&baseline),
+            "the raw state was kept"
+        );
+        let (_, next) = prepare_room_update(&baseline, Some(&baseline), &params).unwrap();
+        assert!(
+            next.is_none(),
+            "nothing new to send against the stored baseline"
+        );
+    }
+
+    /// `process_rooms` sends, persists and stores as the baseline the one
+    /// value `prepare_room_update` returned (source pin: the store after the
+    /// send must use the rebound, normalized `state`).
+    #[test]
+    fn process_rooms_uses_one_normalized_state() {
+        let src = include_str!("room_synchronizer.rs");
+        let body: String = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let prepare = body
+            .find("matchprepare_room_update(&state,last_synced_state.as_ref(),&params)")
+            .expect("process_rooms must prepare the update from the room state");
+        let rebind = body[prepare..]
+            .find("letstate=normalized;")
+            .map(|i| prepare + i)
+            .expect("process_rooms must continue with the normalized state");
+        let stored = body[rebind..]
+            .find("sync_info.state_updated(&room_vk,state.clone());")
+            .expect("the baseline must be stored after the send");
+        assert!(stored > 0);
+    }
+
+    /// A full-state UPDATE (no baseline) carries the normalized state:
+    /// freenet-core validates it before merging.
+    #[test]
+    fn a_full_state_update_carries_the_normalized_state() {
+        let (raw, params) = unsorted_room();
+        let Some(UpdateData::State(bytes)) = compute_update_data(&raw, None, &params).unwrap()
+        else {
+            panic!("expected a full-state update");
+        };
+        assert_eq!(
+            bytes.as_ref(),
+            to_cbor_vec(&strip_upgrade_pointer(&raw).normalized(&params).unwrap()).as_slice()
+        );
+    }
+
+    /// An incoming state under an older configuration with a higher
+    /// `max_user_bans`, into a local state already on the lowered cap: within
+    /// one delta's bound it merges and the lowered cap keeps what it keeps;
+    /// over it, it is refused, as the whole-state merge refuses it
+    /// (freenet/river#703).
+    #[test]
+    fn merge_incoming_state_holds_a_lower_ranked_state_to_the_local_bounds() {
+        use river_core::room_state::ban::{
+            AuthorizedUserBan, BansV1, UserBan, MIN_BANS_DELTA_BOUND,
+        };
+        use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        let (_, params, owner_sk) = create_test_room();
+        let owner_id = params.owner_id();
+        let config = |version: u32, max_user_bans: usize| {
+            AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    configuration_version: version,
+                    max_user_bans,
+                    ..Default::default()
+                },
+                &owner_sk,
+            )
+        };
+        let held = MIN_BANS_DELTA_BOUND;
+        let bans = (0..held as u64)
+            .map(|i| {
+                let target = SigningKey::from_bytes(&{
+                    let mut b = [9u8; 32];
+                    b[..8].copy_from_slice(&i.to_le_bytes());
+                    b
+                });
+                AuthorizedUserBan::new(
+                    UserBan {
+                        owner_member_id: owner_id,
+                        banned_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i))
+                            .into(),
+                        banned_user: MemberId::from(&target.verifying_key()),
+                    },
+                    owner_id,
+                    &owner_sk,
+                )
+            })
+            .collect();
+        let mut incoming = ChatRoomStateV1 {
+            configuration: config(1, held),
+            bans: BansV1(bans),
+            ..Default::default()
+        };
+        incoming.post_apply_cleanup(&params).unwrap();
+        let mut local = ChatRoomStateV1 {
+            configuration: config(2, 2),
+            ..Default::default()
+        };
+        let base = local.clone();
+        merge_incoming_state(&mut local, &params, &incoming)
+            .expect("an incoming state within the bound merges");
+        assert_eq!(local.bans.0.len(), 2);
+        local.verify(&local, &params).unwrap();
+
+        let mut over = incoming.clone();
+        over.configuration = config(1, held + 3);
+        over.bans.0.extend((0..3u64).map(|i| {
+            AuthorizedUserBan::new(
+                UserBan {
+                    owner_member_id: owner_id,
+                    banned_at: (SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_secs(10_000 + i))
+                    .into(),
+                    banned_user: MemberId::from(
+                        &SigningKey::from_bytes(&[200 + i as u8; 32]).verifying_key(),
+                    ),
+                },
+                owner_id,
+                &owner_sk,
+            )
+        }));
+        let mut refused = base.clone();
+        assert!(merge_incoming_state(&mut refused, &params, &over).is_err());
+    }
+
     #[test]
     fn no_baseline_returns_full_state() {
         let (state, params, _) = create_test_room();
-        let result = compute_update_data(&state, None, &params);
+        let result = compute_update_data(&state, None, &params).unwrap();
         assert!(matches!(result, Some(UpdateData::State(_))));
     }
 
     #[test]
     fn identical_states_returns_none() {
         let (state, params, _) = create_test_room();
-        let result = compute_update_data(&state, Some(&state), &params);
+        let result = compute_update_data(&state, Some(&state), &params).unwrap();
         assert!(result.is_none());
     }
 
@@ -1850,7 +2219,7 @@ mod tests {
         let mut current = state;
         add_message(&mut current, &owner_sk, "hello");
 
-        let result = compute_update_data(&current, Some(&baseline), &params);
+        let result = compute_update_data(&current, Some(&baseline), &params).unwrap();
         assert!(matches!(result, Some(UpdateData::Delta(_))));
     }
 
@@ -1865,8 +2234,12 @@ mod tests {
         let mut current = state;
         add_message(&mut current, &owner_sk, "new message");
 
-        let delta = compute_update_data(&current, Some(&baseline), &params).unwrap();
-        let full = compute_update_data(&current, None, &params).unwrap();
+        let delta = compute_update_data(&current, Some(&baseline), &params)
+            .unwrap()
+            .unwrap();
+        let full = compute_update_data(&current, None, &params)
+            .unwrap()
+            .unwrap();
 
         let delta_size = match &delta {
             UpdateData::Delta(d) => d.as_ref().len(),
@@ -1911,6 +2284,7 @@ mod tests {
         current.upgrade = owner_upgrade_pointer(&owner_sk, [9u8; 32]);
 
         let data = compute_update_data(&current, Some(&baseline), &params)
+            .unwrap()
             .expect("a changed state must yield an update");
         let UpdateData::Delta(bytes) = data else {
             panic!("expected a delta");
@@ -1935,7 +2309,9 @@ mod tests {
         add_message(&mut current, &owner_sk, "hello");
         current.upgrade = owner_upgrade_pointer(&owner_sk, [9u8; 32]);
 
-        let data = compute_update_data(&current, None, &params).expect("full state");
+        let data = compute_update_data(&current, None, &params)
+            .unwrap()
+            .expect("full state");
         let UpdateData::State(bytes) = data else {
             panic!("expected a full state");
         };
@@ -1984,6 +2360,23 @@ mod tests {
             src.contains("upgrade: Some(authorized_upgrade)"),
             "the owner-only OLD-contract upgrade delta must still publish the pointer \
              (the one legitimate publish — #427 P2-2)"
+        );
+        // freenet/river#974 design section 7: never write policy-bearing state
+        // to an old key. An old WASM drops `public_admission` on decode, so a
+        // configuration carrying one would fail its owner signature there. The
+        // write to the old contract must carry the upgrade pointer and nothing
+        // else.
+        // The needle is assembled from two pieces so this test's own text
+        // does not contain it (a plain literal here would match itself).
+        let squashed: String = src.split_whitespace().collect();
+        let needle = [
+            "ChatRoomStateV1Delta{",
+            "upgrade:Some(authorized_upgrade),..Default::default()}",
+        ]
+        .concat();
+        assert!(
+            squashed.contains(&needle),
+            "the OLD-contract write must be a delta holding only the upgrade pointer"
         );
     }
 
@@ -2067,6 +2460,245 @@ mod tests {
         format!("{}{}", "unhide_dm_thread", "(")
     }
 
+    /// freenet/river#757: the re-seed PUT must still upload the contract code
+    /// and the full state and subscribe — it is what recovers a room the
+    /// network lost — while the code-free subscribe GET must not ask for the
+    /// code back and must subscribe.
+    #[test]
+    fn seed_put_and_subscribe_get_requests_have_the_right_shape() {
+        let (state, params, _sk) = create_test_room();
+        let owner = params.owner;
+        let expected_id = *owner_vk_to_contract_key(&owner).id();
+
+        match seed_put_request(&owner, &state).expect("a test room normalizes") {
+            ContractRequest::Put {
+                contract,
+                state: put_state,
+                subscribe,
+                ..
+            } => {
+                assert!(subscribe, "the seed PUT must subscribe");
+                assert_eq!(*contract.key().id(), expected_id);
+                assert_eq!(
+                    contract.data(),
+                    ROOM_CONTRACT_WASM,
+                    "the seed PUT must carry the room-contract WASM"
+                );
+                let sent: ChatRoomStateV1 =
+                    ciborium::de::from_reader(put_state.as_ref()).expect("state decodes");
+                assert_eq!(sent, strip_upgrade_pointer(&state));
+            }
+            other => panic!("expected a Put, got {other:?}"),
+        }
+
+        match subscribe_get_request(&owner) {
+            ContractRequest::Get {
+                key,
+                return_contract_code,
+                subscribe,
+                ..
+            } => {
+                assert_eq!(key, expected_id);
+                assert!(
+                    !return_contract_code,
+                    "the subscribe GET must not pull the ~800 KB WASM to the client"
+                );
+                assert!(subscribe, "the subscribe GET must register a subscription");
+            }
+            other => panic!("expected a Get, got {other:?}"),
+        }
+    }
+
+    /// freenet/river#757: after a subscribe GET, local state that the network
+    /// lacks must be detected (and so pushed as a delta), identical state must
+    /// not, and a difference only in the locally rebuilt `actions_state` must
+    /// not either: a decoded network state never has one.
+    #[test]
+    fn local_state_ahead_detects_only_what_an_update_would_carry() {
+        use crate::components::app::freenet_api::response_handler::get_response::local_state_ahead;
+        let (network, params, owner_sk) = create_test_room();
+        let owner = params.owner;
+
+        assert!(!local_state_ahead(&network, &network, &owner));
+
+        let mut offline = network.clone();
+        add_message(&mut offline, &owner_sk, "sent while offline");
+        assert!(local_state_ahead(&offline, &network, &owner));
+
+        let mut rebuilt = network.clone();
+        rebuilt
+            .recent_messages
+            .actions_state
+            .deleted
+            .insert(river_core::room_state::message::MessageId(FastHash(7)));
+        assert_ne!(rebuilt, network, "fixture: only actions_state differs");
+        assert!(!local_state_ahead(&rebuilt, &network, &owner));
+    }
+
+    /// Each request the subscribe sweep sends that subscribes (the code-free
+    /// GET and the seeding PUT) must arm its own timeout pass and note itself
+    /// as requested, after setting `Subscribing`: nothing else runs a pass if
+    /// its reply never comes.
+    #[test]
+    fn every_subscribing_request_of_the_sweep_arms_its_own_pass() {
+        let body = process_rooms_source();
+        let sent = "subscribe_request_sent_in(sync_info,*owner_vk)";
+        assert_eq!(body.matches(sent).count(), 2, "the GET arm and the PUT arm");
+        let status = "update_sync_status(owner_vk,RoomSyncStatus::Subscribing);";
+        for (name, start) in [
+            ("GET", body.find("subscribe_get_request(owner_vk)").unwrap()),
+            ("PUT", body.find("SentPutRequestforroom").unwrap()),
+        ] {
+            let tail = &body[start..];
+            let set = tail.find(status).expect("status set after the send");
+            let arm = tail.find(sent).expect("request noted");
+            assert!(set < arm, "{name}: noted after Subscribing is set");
+        }
+    }
+
+    /// `process_rooms`' body, comments and whitespace stripped, test module cut.
+    fn process_rooms_source() -> String {
+        let src = include_str!("room_synchronizer.rs");
+        let production = src.split("mod tests {").next().unwrap();
+        let stripped: String = crate::util::strip_comments(production)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let start = stripped
+            .find("pubasyncfnprocess_rooms(")
+            .expect("process_rooms must exist");
+        let body = &stripped[start..];
+        body[..body
+            .find("pub(crate)fnupdate_room_state(")
+            .expect("update_room_state follows process_rooms")]
+            .to_string()
+    }
+
+    /// freenet/river#757 wiring. The GET route must record the GET as this
+    /// room's outstanding subscribe BEFORE sending it (the fallback PUT keys
+    /// off that flag: without it a NotFound is ignored and a timeout retries
+    /// the GET forever), send the code-free GET, and `continue` so it never
+    /// also sends the PUT. The PUT route must still build the seed PUT.
+    #[test]
+    fn process_rooms_routes_get_then_falls_through_to_the_seed_put() {
+        let body = process_rooms_source();
+        let route = body
+            .find("ifroute==SubscribeRoute::Get{")
+            .expect("process_rooms must branch on the subscribe route");
+        let get_arm = &body[route..];
+        let get_arm = &get_arm[..get_arm
+            .find("continue;")
+            .expect("the GET arm must end in `continue;`")];
+        let noted = get_arm
+            .find("note_subscribe_get_sent(owner_vk)")
+            .expect("the GET arm must mark the subscribe GET outstanding");
+        let sent = get_arm
+            .find("subscribe_get_request(owner_vk)")
+            .expect("the GET arm must send the code-free subscribe GET");
+        assert!(noted < sent, "mark it outstanding before the send");
+        assert!(
+            !get_arm.contains("seed_put_request"),
+            "the GET arm must not also PUT"
+        );
+        let put = body
+            .find("seed_put_request(owner_vk,state)")
+            .expect("process_rooms must send seed_put_request on the PUT route");
+        assert!(
+            put > route + get_arm.len(),
+            "the seed PUT must be the fallthrough after the GET arm"
+        );
+    }
+
+    #[test]
+    fn an_invitation_get_arms_its_own_timeout_check() {
+        // Fresh-profile invite stall: the stuck-invite reset only runs inside
+        // `process_rooms`, so sending the invite's GET must schedule the
+        // `ProcessRooms` that evaluates it.
+        let body = process_rooms_source();
+        assert!(
+            body.contains(
+                "Ok(_)=>{info!(\"SentGetRequestforroom{:?}\",MemberId::from(owner_vk));schedule_invite_timeout_check();}"
+            ),
+            "a sent invitation GET must arm the invitation timeout check"
+        );
+        // The invite pass runs through the `PendingInvites` methods the
+        // budget tests drive, so those tests cover this code path.
+        for call in [
+            "PENDING_INVITES.with_mut(|pending|pending.reset_stuck(now_ms()))",
+            "PENDING_INVITES.read().awaiting_get()",
+        ] {
+            assert!(body.contains(call), "process_rooms must call {call}");
+        }
+        // A refused GET (budget spent) is skipped, and only an accepted one
+        // marks the room Subscribing in SYNC_INFO.
+        let gate = body
+            .find("letSome(retry_count)=PENDING_INVITES.with_mut(|pending|pending.begin_get(&owner_vk,now_ms()))else{")
+            .expect("process_rooms must gate the invite GET on begin_get");
+        let after = &body[gate..];
+        let else_end = after.find("};").expect("the else block ends");
+        assert!(
+            after[..else_end].contains("continue;"),
+            "a refused invite GET must be skipped"
+        );
+        let register = body
+            .find("sync_info.register_new_room(owner_vk);sync_info.update_sync_status(&owner_vk,RoomSyncStatus::Subscribing);")
+            .expect("process_rooms registers the invited room");
+        assert!(
+            gate < register,
+            "SYNC_INFO is set only after begin_get accepts"
+        );
+        let src: String = crate::util::strip_comments(include_str!("room_synchronizer.rs"))
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let helper = &src[src
+            .find("fnschedule_invite_timeout_check(){")
+            .expect("helper exists")..];
+        let helper = &helper[..helper.find("pub(crate)fnsubscribe_get_request(").unwrap()];
+        assert!(
+            helper.contains("from_millis(INVITATION_TIMEOUT_MS+1000")
+                && helper.contains("SynchronizerMessage::ProcessRooms"),
+            "the check runs ProcessRooms after INVITATION_TIMEOUT_MS"
+        );
+    }
+
+    /// freenet/river#769 wiring. A re-keyed room is taken out of the
+    /// subscribe sweep (`Subscribing`) and handed to the re-key merge, which
+    /// seeds it, BEFORE the sweep runs: otherwise the sweep sends a code-free
+    /// GET whose NotFound seeds this device's snapshot alone. A merge still
+    /// owed from an earlier load is retried in the background from the sweep.
+    #[test]
+    fn process_rooms_merges_a_rekeyed_room_before_the_subscribe_sweep() {
+        let body = process_rooms_source();
+        let subscribing = body
+            .find("ifletSome(owed)=owed_merge{SYNC_INFO.with_mut(|sync_info|{sync_info.update_sync_status(owner_vk,RoomSyncStatus::Subscribing);});ifstart_rekey_merge(*owner_vk,owed,room_state,true).await")
+            .expect("a re-keyed room is held Subscribing, then merged with seed");
+        let sweep = body
+            .find("sync_info.rooms_awaiting_subscription()")
+            .expect("process_rooms runs the subscribe sweep");
+        assert!(
+            subscribing < sweep,
+            "the re-key merge starts before the sweep"
+        );
+        assert!(
+            body[..subscribing].contains("fresh_rekey_merge(room_data,old_contract_key)"),
+            "only a fresh re-key blocks the room on its merge"
+        );
+        // A room already syncing this session is skipped by the sweep, so its
+        // merge must start from here, in the background (#771 review).
+        let syncing = body
+            .find("ifletSome(owed)=owed_merge.clone().filter(|_|already_syncing){start_rekey_merge(*owner_vk,owed,room_state.clone(),false).await;}")
+            .expect("an already-syncing room merges in the background");
+        assert!(syncing < subscribing);
+        let retry = body
+            .find("start_rekey_merge(*owner_vk,owed,state.clone(),false)")
+            .expect("an owed merge is retried in the background");
+        assert!(
+            retry > sweep,
+            "the retry rides the sweep, it does not block it"
+        );
+    }
+
     /// This file's source with the test module and all whitespace removed.
     ///
     /// Cutting at `mod tests` (not `#[cfg(test)]`) is what keeps these pins
@@ -2079,6 +2711,169 @@ mod tests {
             .find("mod tests {")
             .expect("this file must have a `mod tests {` to cut at");
         src[..cut].chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// A room in `ROOMS`, held as bob, with bob's recorded purge of token 1,
+    /// and the network state in which bob's other device's envelope (token 7)
+    /// won.
+    fn purge_heal_room() -> (VerifyingKey, ChatRoomStateV1) {
+        use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        use river_core::room_state::direct_messages::{
+            advance_recipient_purges, DirectMessagesDelta, PurgeToken,
+        };
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        let owner_sk = SigningKey::from_bytes(&[61u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[62u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let owner_id = MemberId::from(owner_vk);
+        let params = ChatRoomParametersV1 { owner: owner_vk };
+        let base = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    ..Default::default()
+                },
+                &owner_sk,
+            ),
+            members: river_core::room_state::member::MembersV1 {
+                members: vec![AuthorizedMember::new(
+                    Member {
+                        owner_member_id: owner_id,
+                        invited_by: owner_id,
+                        member_vk: bob_sk.verifying_key(),
+                    },
+                    &owner_sk,
+                )],
+            },
+            ..Default::default()
+        };
+        let other_device =
+            advance_recipient_purges(&bob_sk, &owner_vk, None, [PurgeToken([7; 16])]).unwrap();
+        let mut network = base.clone();
+        network
+            .apply_delta(
+                &base,
+                &params,
+                &Some(ChatRoomStateV1Delta {
+                    direct_messages: Some(DirectMessagesDelta {
+                        new_messages: vec![],
+                        advanced_purges: vec![other_device],
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let mut rd = crate::room_data::test_minimal_room_data(owner_vk);
+        rd.self_sk = Some(bob_sk.clone());
+        rd.room_state = base;
+        rd.own_purges.record(
+            MemberId::from(bob_sk.verifying_key()),
+            [PurgeToken([1; 16])],
+        );
+        ROOMS.with_mut(|rooms| rooms.map.insert(owner_vk, rd));
+        (owner_vk, network)
+    }
+
+    fn held_tombstones(
+        owner_vk: &VerifyingKey,
+    ) -> Vec<river_core::room_state::direct_messages::PurgeToken> {
+        ROOMS.read().map[owner_vk]
+            .room_state
+            .direct_messages
+            .purges
+            .iter()
+            .flat_map(|p| p.state.purged.clone())
+            .collect()
+    }
+
+    /// An incoming full state whose winning purge envelope omits a purge
+    /// this device recorded leaves the room holding the re-signed union.
+    #[test]
+    fn a_full_state_ingestion_re_signs_a_lost_purge() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let dom = dioxus::prelude::VirtualDom::new(|| rsx! {});
+        dom.in_scope(dioxus::prelude::ScopeId::ROOT, || {
+            let (owner_vk, network) = purge_heal_room();
+            RoomSynchronizer::update_room_state_inner(owner_vk, network);
+            assert_eq!(
+                held_tombstones(&owner_vk),
+                vec![PurgeToken([1; 16]), PurgeToken([7; 16])]
+            );
+        });
+    }
+
+    /// The same for an incoming delta.
+    #[test]
+    fn a_delta_ingestion_re_signs_a_lost_purge() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let dom = dioxus::prelude::VirtualDom::new(|| rsx! {});
+        dom.in_scope(dioxus::prelude::ScopeId::ROOT, || {
+            let (owner_vk, network) = purge_heal_room();
+            let delta = ChatRoomStateV1Delta {
+                direct_messages: Some(
+                    river_core::room_state::direct_messages::DirectMessagesDelta {
+                        new_messages: vec![],
+                        advanced_purges: network.direct_messages.purges.clone(),
+                    },
+                ),
+                ..Default::default()
+            };
+            RoomSynchronizer::apply_delta_inner(owner_vk, delta);
+            assert_eq!(
+                held_tombstones(&owner_vk),
+                vec![PurgeToken([1; 16]), PurgeToken([7; 16])]
+            );
+        });
+    }
+
+    /// Both inbound-sync paths re-sign a DM purge this device signed that the
+    /// winning envelope omits, and mark the room for sync when they do
+    /// (behaviour pinned by `a_device_whose_purge_lost_re_signs_the_union`
+    /// in `room_data.rs`).
+    #[test]
+    fn both_ingestion_paths_heal_own_purges() {
+        let src = production_source_whitespace_stripped();
+        let delta_at = src.find("fnapply_delta_inner(").expect("apply_delta_inner");
+        let state_at = src
+            .find("fnupdate_room_state_inner(")
+            .expect("update_room_state_inner");
+        let (first, second) = if delta_at < state_at {
+            (&src[delta_at..state_at], &src[state_at..])
+        } else {
+            (&src[state_at..delta_at], &src[delta_at..])
+        };
+        for body in [first, second] {
+            assert!(body.contains("purges_healed=room_data.heal_own_purges();"));
+            assert!(body.contains("ifpurges_healed{crate::components::app::mark_needs_sync("));
+        }
+    }
+
+    /// Every GET path that brings network state into a held room re-signs a
+    /// lost DM purge after the state lands: the re-accept refresh, the join,
+    /// the imported-room replacement, the refresh merge and the recovered
+    /// state of a backward probe, and the two whose sync is not otherwise
+    /// marked mark it. None of the calls sits behind a constant condition.
+    #[test]
+    fn every_get_ingestion_path_heals_own_purges() {
+        let raw = include_str!("response_handler/get_response.rs");
+        let cut = raw.find("mod tests {").expect("a tests module to cut at");
+        // Comment lines are dropped, so a commented-out call does not count.
+        let src: String = raw[..cut]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(src.matches("room_data.heal_own_purges()").count(), 5);
+        assert_eq!(
+            src.matches("ifpurges_healed{crate::components::app::mark_needs_sync(owner_vk);}")
+                .count(),
+            2
+        );
+        assert!(
+            !src.contains("iffalse"),
+            "no call behind a constant condition"
+        );
     }
 
     /// Issue freenet/river#526 regression guard.
@@ -2255,7 +3050,7 @@ mod tests {
                 room_owner: state.configuration.configuration.owner_member_id,
                 author: MemberId::from(&owner_sk.verifying_key()),
                 content: RoomMessageBody::public(body.to_string()),
-                time: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                time: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)).into(),
             };
             state
                 .recent_messages
@@ -2309,6 +3104,61 @@ mod tests {
         assert_eq!(
             room_state.recent_messages.messages, before,
             "and, consistently, the retained window must be untouched"
+        );
+    }
+
+    /// freenet/river#703: the incoming state's configuration outranks the
+    /// room's and raises `max_recent_messages` from 5 to 10. The room is at
+    /// its old cap with newer messages; the incoming state holds older ones.
+    /// The merged room has room for them, so `merge_incoming_state` must pull
+    /// them over: its horizon is read against the MERGED configuration
+    /// (`summarize_with_merged_configuration`). Read against the room's own
+    /// cap, the horizon withholds them and the delta carries no messages.
+    #[test]
+    fn merge_incoming_state_reads_a_raised_cap_from_the_incoming_configuration() {
+        use river_core::room_state::configuration::AuthorizedConfigurationV1;
+
+        let (mut room_state, params, owner_sk) = create_test_room();
+        let mut cfg = room_state.configuration.configuration.clone();
+        cfg.owner_member_id = params.owner_id();
+        cfg.max_recent_messages = 5;
+        room_state.configuration = AuthorizedConfigurationV1::new(cfg.clone(), &owner_sk);
+        let at = |state: &mut ChatRoomStateV1, secs: u64| {
+            let msg = MessageV1 {
+                room_owner: params.owner_id(),
+                author: params.owner_id(),
+                content: RoomMessageBody::public(format!("m{secs}")),
+                time: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)).into(),
+            };
+            state
+                .recent_messages
+                .messages
+                .push(AuthorizedMessageV1::new(msg, &owner_sk));
+        };
+        let mut incoming = room_state.clone();
+        cfg.configuration_version += 1;
+        cfg.max_recent_messages = 10;
+        incoming.configuration = AuthorizedConfigurationV1::new(cfg, &owner_sk);
+        for i in 0..3u64 {
+            at(&mut incoming, 1_000 + i);
+        }
+        for i in 0..5u64 {
+            at(&mut room_state, 2_000 + i);
+        }
+
+        let applied =
+            merge_incoming_state(&mut room_state, &params, &incoming).expect("merge must succeed");
+        assert!(
+            applied
+                .as_ref()
+                .and_then(|d| d.recent_messages.as_ref())
+                .is_some_and(|m| m.len() == 3),
+            "the merge withheld older messages the raised cap keeps"
+        );
+        assert_eq!(room_state.recent_messages.messages.len(), 8);
+        assert_eq!(
+            room_state.configuration.configuration.max_recent_messages,
+            10
         );
     }
 
@@ -2382,7 +3232,7 @@ mod tests {
         let ban = AuthorizedUserBan::new(
             UserBan {
                 owner_member_id: owner_id,
-                banned_at: SystemTime::UNIX_EPOCH + Duration::from_secs(9_000),
+                banned_at: (SystemTime::UNIX_EPOCH + Duration::from_secs(9_000)).into(),
                 banned_user: banned_id,
             },
             owner_id,
@@ -2395,7 +3245,7 @@ mod tests {
                     room_owner: owner_id,
                     author: MemberId::from(&sk.verifying_key()),
                     content: RoomMessageBody::public(body.to_string()),
-                    time: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+                    time: (SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).into(),
                 },
                 sk,
             )
@@ -2550,7 +3400,7 @@ mod tests {
                     room_owner: room_state.configuration.configuration.owner_member_id,
                     author: MemberId::from(&owner_sk.verifying_key()),
                     content: RoomMessageBody::public(body.to_string()),
-                    time: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+                    time: (SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).into(),
                 },
                 &owner_sk,
             )
@@ -2559,6 +3409,7 @@ mod tests {
         // BASELINE: cap 3, exactly 3 messages, so it publishes a real horizon.
         let mut baseline = room_state.clone();
         let mut cfg = baseline.configuration.configuration.clone();
+        cfg.owner_member_id = MemberId::from(&owner_sk.verifying_key());
         cfg.max_recent_messages = 3;
         baseline.configuration = AuthorizedConfigurationV1::new(cfg.clone(), &owner_sk);
         for i in 0..3u64 {
@@ -2602,6 +3453,7 @@ mod tests {
         );
 
         let update = compute_update_data(&current, Some(&baseline), &params)
+            .unwrap()
             .expect("a locally-retained message must produce an outgoing update");
 
         let bytes = match update {
@@ -2748,6 +3600,7 @@ mod tests {
         );
 
         let update = compute_update_data(&current, Some(&baseline), &params)
+            .unwrap()
             .expect("a locally-retained DM must produce an outgoing update");
         let bytes = match update {
             UpdateData::Delta(d) => d.into_bytes(),
@@ -2849,6 +3702,7 @@ mod tests {
         current.direct_messages.messages.push(newer.clone());
 
         let update = compute_update_data(&current, Some(&baseline), &params)
+            .unwrap()
             .expect("a newly composed DM must produce an outgoing update");
         let bytes = match update {
             UpdateData::Delta(d) => d.into_bytes(),

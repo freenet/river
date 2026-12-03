@@ -1,15 +1,19 @@
+use crate::components::app::freenet_api::error_report::ErrorReport;
 use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerStatus;
 use crate::components::app::{
-    MobileView, CURRENT_ROOM, MEMBER_INFO_MODAL, MOBILE_VIEW, ROOMS, SYNC_STATUS,
+    CURRENT_ROOM, LAST_CONNECTION_ERROR, MEMBER_INFO_MODAL, ROOMS, SYNC_STATUS,
 };
+use crate::components::back_to_chat::BackToChatButton;
+use crate::components::connection_activity::use_background_reason;
+use crate::components::icons::*;
+use crate::components::loading_dots::SmallDots;
+use crate::components::tooltip::WithTooltip;
 use crate::util::confusable::{
     ConfusableTier, ImpersonationChecker, ImpersonationWarning, ProtectedName, ProtectedRole,
 };
 use crate::util::display_name::display_nickname;
 use crate::util::ecies::unseal_bytes_with_secrets;
 use dioxus::prelude::*;
-use dioxus_free_icons::icons::fa_solid_icons::{FaArrowLeft, FaFileExport, FaUserPlus, FaUsers};
-use dioxus_free_icons::Icon;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use river_core::room_state::identity::IdentityExport;
 use river_core::room_state::member::MembersV1;
@@ -22,6 +26,25 @@ use crate::constants::ROOM_CONTRACT_WASM;
 use crate::util::to_cbor_vec;
 use freenet_stdlib::prelude::{ContractCode, ContractKey, Parameters};
 
+/// Move focus back to the Members control after Escape closes the
+/// search. The button stays mounted; the field does not.
+fn focus_member_search_toggle() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(button) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id("member-search-toggle"))
+        else {
+            return;
+        };
+        let _ = button
+            .dyn_ref::<web_sys::HtmlElement>()
+            .map(|element| element.focus());
+    }
+}
+
+pub(crate) mod invitation_builder;
 pub mod invite_member_modal;
 pub mod member_info_modal;
 use self::invite_member_modal::InviteMemberModal;
@@ -34,55 +57,101 @@ use self::invite_member_modal::InviteMemberModal;
 /// when no room is selected, leaving brand-new users with no signal
 /// that their node WebSocket was broken.
 ///
-/// Signal-safety note (AGENTS.md "Dioxus WASM Signal Safety Rules"):
-/// `SYNC_STATUS` is read via `try_read()` and the value is snapshotted
-/// once per render. The synchronizer writes to `SYNC_STATUS` from
-/// places that can fire subscriber notifications during the write
-/// guard's Drop on Firefox mobile; an infallible `.read()` here would
-/// risk the documented `RefCell already borrowed` panic. If the read
-/// fails (signal currently mid-write), we fall back to "Connecting..."
-/// — the same neutral state used on initial app boot — and the next
-/// render will pick up the real value.
+/// Short labels only: Connected, Connecting, Disconnected, or an error
+/// report's label ("Invalid operation", "Refreshing"). When there is an
+/// error report, the current one or the last one kept through a reconnect
+/// (`LAST_CONNECTION_ERROR`, cleared on Connected), hovering or focusing the
+/// pill explains it and clicking copies its diagnostics. Its accessible name
+/// carries the label shown ("WebSocket connection status: Connecting"),
+/// even while the report it explains and copies is an earlier one.
+///
+/// Signal safety: both signals are read with `try_read()`. A contended read
+/// keeps this instance's last good snapshot (never a made-up state, and the
+/// copy button is not swapped out from under a click) and nudges, because a
+/// failed `try_read` does not subscribe (freenet/river#555).
 #[component]
 pub fn ConnectionStatusIndicator() -> Element {
-    // Snapshot the status once per render. `try_read()` returns Err if
-    // another writer holds the RefCell; fall back to a neutral state.
-    let status: SynchronizerStatus = SYNC_STATUS
-        .try_read()
-        .map(|r| r.clone())
-        .unwrap_or(SynchronizerStatus::Connecting);
-
-    let (pill_classes, dot_classes, label) = match &status {
-        SynchronizerStatus::Connected => (
-            "bg-success-bg text-green-700 dark:text-green-400 border border-green-200 dark:border-green-800",
-            "bg-green-500",
-            "Connected".to_string(),
-        ),
-        SynchronizerStatus::Connecting => (
-            "bg-warning-bg text-yellow-700 dark:text-yellow-400 border border-yellow-200 dark:border-yellow-800",
-            "bg-yellow-500",
-            "Connecting...".to_string(),
-        ),
-        SynchronizerStatus::Disconnected => (
-            "bg-error-bg text-red-700 dark:text-red-400 border border-red-200 dark:border-red-800",
-            "bg-red-500",
-            "Disconnected".to_string(),
-        ),
-        SynchronizerStatus::Error(msg) => (
-            "bg-error-bg text-red-700 dark:text-red-400 border border-red-200 dark:border-red-800",
-            "bg-red-500",
-            format!("Error: {}", msg),
-        ),
+    let snapshot: std::rc::Rc<std::cell::RefCell<(SynchronizerStatus, Option<ErrorReport>)>> =
+        use_hook(|| {
+            std::rc::Rc::new(std::cell::RefCell::new((
+                SynchronizerStatus::Connecting,
+                None,
+            )))
+        });
+    crate::util::signal_guard::anchor();
+    let status = match SYNC_STATUS.try_read() {
+        Ok(status) => status.clone(),
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            snapshot.borrow().0.clone()
+        }
     };
+    let last_error = match LAST_CONNECTION_ERROR.try_read() {
+        Ok(last) => last.clone(),
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            snapshot.borrow().1.clone()
+        }
+    };
+    *snapshot.borrow_mut() = (status.clone(), last_error.clone());
+
+    let reason = use_background_reason(&status);
+    let (pill_classes, dot_classes, label) = match &status {
+        SynchronizerStatus::Connected => ("text-text-muted", "bg-success", "Connected"),
+        SynchronizerStatus::Connecting => ("text-text-muted", "bg-warning", "Connecting"),
+        SynchronizerStatus::Disconnected => ("text-danger", "bg-error", "Disconnected"),
+        SynchronizerStatus::Error(report) if report.is_progress() => {
+            ("text-text-muted", "bg-warning", report.label)
+        }
+        SynchronizerStatus::Error(report) => ("text-danger", "bg-error", report.label),
+    };
+    // `retained_error`'s rule, applied here too: if one read above fell back
+    // to the snapshot, the two values can be a render apart, and this keeps a
+    // Connected pill from offering a stale error.
+    let report = match status {
+        SynchronizerStatus::Error(report) => Some(report),
+        SynchronizerStatus::Connected => None,
+        SynchronizerStatus::Connecting | SynchronizerStatus::Disconnected => last_error,
+    };
+    let name = format!("WebSocket connection status: {label}");
+    let tip = report
+        .as_ref()
+        .map(|r| r.summary.clone())
+        .or_else(|| reason.map(|r| r.text().1.to_owned()));
+    let copy = report.as_ref().map(ErrorReport::diagnostics);
 
     rsx! {
-        div { class: "px-3 pb-3 flex-shrink-0",
+        div { class: "tooltip-frame px-4 flex-shrink-0",
             div {
-                "aria-label": "WebSocket connection status",
+                class: "connection-pill {pill_classes}",
+                role: "group",
+                "aria-label": "{name}",
+                "aria-busy": if reason.is_some() { "true" } else { "false" },
+                "data-busy-reason": reason.map(|r| r.text().0),
                 "data-testid": "connection-status-indicator",
-                class: "w-full px-3 py-1.5 rounded-full flex items-center justify-center text-xs font-medium {pill_classes}",
-                div { class: "w-2 h-2 rounded-full mr-2 {dot_classes}" }
-                span { "{label}" }
+                // The visual stays mounted while the control above it changes
+                // between an explanation, a copy button and an idle status.
+                span { class: "connection-pill-face", "aria-hidden": "true",
+                    span {
+                        class: "block w-[7px] h-[7px] rounded-full flex-shrink-0 {dot_classes}",
+                        "data-testid": "connection-status-dot",
+                    }
+                    span { class: "connection-activity", "data-testid": "connection-activity-dots",
+                        span { class: "connection-activity-clip", SmallDots {} }
+                    }
+                    span { class: "ml-2", "data-testid": "connection-status-label", "{label}" }
+                }
+                if let Some(tip) = tip {
+                    WithTooltip {
+                        tip,
+                        copy,
+                        class: "connection-pill-details tooltip-host--framed text-left",
+                        test_id: "connection-status-details",
+                        "aria-label": "{name}",
+                        role: if report.is_none() { Some("group") } else { None },
+                        tabindex: "0",
+                    }
+                }
             }
         }
     }
@@ -241,6 +310,12 @@ fn did_you_invite_member(member_id: MemberId, members: &MembersV1, self_id: Memb
 struct MemberDisplayParts {
     nickname: String,
     tags: Vec<MemberTag>,
+    /// The avatar's text (`conversation::avatar::initials`).
+    initials: String,
+    /// The avatar's hue under this viewer's salt for the room, or `None` for
+    /// the neutral disc. Same rule as the conversation's avatars.
+    avatar_hue: Option<u16>,
+    is_self: bool,
 }
 
 /// One badge in a member row.
@@ -265,6 +340,36 @@ impl MemberTag {
             tooltip,
             test_id,
         }
+    }
+}
+
+/// The line icon a relationship glyph is drawn as. `None` for the self
+/// marker (drawn as "you") and the impersonation warning (drawn as itself, in
+/// the warning colour); `member_tag_glyphs_all_have_a_drawing` pins that
+/// nothing else falls through.
+fn marker_icon(glyph: &str) -> Option<&'static str> {
+    match glyph {
+        "👑" => Some(CROWN_ICON_PATH),
+        "🛡" => Some(SHIELD_ICON_PATH),
+        "🔑" => Some(KEY_ICON_PATH),
+        "🌐" => Some(GLOBE_ICON_PATH),
+        "🎪" => Some(JOIN_ICON_PATH),
+        "🔭" => Some(LINK_ICON_PATH),
+        _ => None,
+    }
+}
+
+/// A member-row marker, drawn from its glyph (the tag's meaning): the ⚠ stays
+/// its glyph, in the warning colour; "you" is a muted word; every other mark
+/// is a monochrome line icon. Its span carries the tooltip and label.
+fn member_marker(glyph: &str) -> Element {
+    let icon = marker_icon(glyph);
+    match (glyph, icon) {
+        ("⭐", _) => rsx! { span { class: "text-[12.5px] text-text-muted", "you" } },
+        (_, Some(path)) => {
+            rsx! { span { class: "text-text-muted inline-flex", {line_icon(path, 14)} } }
+        }
+        (other, None) => rsx! { span { class: "text-warning-text", "{other}" } },
     }
 }
 
@@ -328,6 +433,9 @@ fn member_display_parts(member: &MemberDisplay) -> MemberDisplayParts {
     MemberDisplayParts {
         nickname: member.nickname.clone(),
         tags,
+        initials: crate::components::conversation::avatar::initials(&member.nickname),
+        avatar_hue: None,
+        is_self: member.is_self,
     }
 }
 
@@ -600,6 +708,11 @@ fn relevant_deputizers(
 /// unioning deputies across ALL of a member's duplicate records (rather than
 /// reading only the converged/canonical one) can keep a revoked deputy grant
 /// showing even after the revoke has won (freenet/river#411 round 8).
+///
+/// Since freenet/river#702 `member_info` also holds the records of members kept
+/// as ban evidence, so this map can name removed appointers. Every caller
+/// intersects it with [`viewer_relevant_deputizer_set`] (the owner, the viewer
+/// and the viewer's strict ancestors, all present), which leaves them out.
 pub(crate) fn build_deputizers_of(
     member_info: &river_core::room_state::member_info::MemberInfoV1,
 ) -> HashMap<MemberId, Vec<MemberId>> {
@@ -630,7 +743,7 @@ pub(crate) fn build_deputizers_of(
             // on their own messages for their whole subtree — the same
             // impersonation this file's badge exists to make trustworthy,
             // achieved with a real badge instead of an emoji. It also grants
-            // nothing: `is_ban_authorized` step 5 only consults a STRICT
+            // nothing: `is_ban_authorized` step 4 only consults a STRICT
             // ancestor's deputy list, so a self-grant is already inert for
             // authority. Ignore it for display too.
             if *deputy == appointer {
@@ -755,16 +868,14 @@ pub(crate) fn relevant_appointers(
 /// Everyone a ban of `target` would remove from the room: `target` themselves
 /// PLUS their entire transitive invite subtree.
 ///
-/// This mirrors what the contract actually does. `MembersV1::check_banned_members`
-/// inserts the banned user and then extends with `get_downstream_members`, which
-/// is private to the contract crate, so the walk is recomputed here rather than
-/// approximated. (`cli/src/deputies.rs::invite_subtrees` is riverctl's mirror of
+/// This mirrors what the contract actually does: a ban reaches the banned user
+/// and their whole invite subtree (`reach_in`, read by
+/// `MembersV1::resolve_bans`), which is private to the contract crate, so the
+/// walk is recomputed here rather than approximated. (`cli/src/deputies.rs::invite_subtrees` is riverctl's mirror of
 /// the same thing.)
 ///
-/// One deliberate difference from the contract's version: a visited-set guard.
-/// The contract can rely on `verify` having rejected circular invite chains; the
-/// UI walks whatever state it currently holds and must not hang on a malformed
-/// one.
+/// Like the contract's version it carries a visited-set guard: the UI walks
+/// whatever state it currently holds and must not hang on a malformed one.
 pub(crate) fn ban_removal_set(members: &MembersV1, target: MemberId) -> HashSet<MemberId> {
     let mut children: HashMap<MemberId, Vec<MemberId>> = HashMap::new();
     for m in &members.members {
@@ -796,17 +907,14 @@ pub(crate) fn ban_removal_set(members: &MembersV1, target: MemberId) -> HashSet<
 /// invite ancestor of `banner`, so the cascade sweeps the banner up with them)
 /// as the single case they are — do NOT split this back into two special cases.
 ///
-/// The CONTRACT permits both: `is_ban_authorized` has no self-check, and step 3
-/// (owner-appointed global moderator) fires before anything that would stop it,
-/// so an owner-appointed deputy is authorized to ban themselves AND to ban their
-/// own ancestors. Such a ban is fully valid: `verify` accepts it, and
-/// `check_banned_members` then cascades removal to `get_downstream_members`,
-/// taking the banner's ENTIRE INVITE SUBTREE with them. On the Official room
-/// that is ~105 members for one misclick.
-///
-/// This is therefore a gate at the interaction layer, not a contract fix. Do NOT
-/// "simplify" it away on the assumption that the contract prevents it: it does
-/// not.
+/// `is_ban_authorized` has no self-check, and step 3 (owner-appointed global
+/// moderator) fires before anything that would stop it, so an owner-appointed
+/// deputy is authorized to ban themselves AND their own ancestors. Before
+/// freenet/river#702 such a ban took effect and took the banner's ENTIRE INVITE
+/// SUBTREE with them (~105 members on the Official room for one misclick).
+/// `MembersV1::resolve_bans` now voids a ban whose reach contains its issuer,
+/// so the gate here spares the user a ban that would do nothing, and still
+/// protects clients talking to an older room contract.
 ///
 /// Returns the user-visible reason when the ban is refused, `None` when the rule
 /// does not apply. The wording differs between the two routes because they read
@@ -829,6 +937,14 @@ pub(crate) fn self_removing_ban_reason(
     })
 }
 
+/// Why a viewer with ban authority but too deep in the invite tree is not
+/// offered Ban (the contract would drop the ban).
+pub(crate) const ISSUER_TOO_DEEP_REASON: &str =
+    "Bans only take effect from members at most four invites below the room \
+     owner (fewer in rooms with a very small member limit). You joined further \
+     down, so a ban from you would have no effect. Ask a moderator closer to \
+     the owner.";
+
 /// Whether the Ban action is offered for one (viewer, target) pair, and if not,
 /// whether the viewer is owed an explanation.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -840,6 +956,10 @@ pub(crate) enum BanGate {
     /// the action is withheld from someone who would otherwise have had it, so
     /// silently hiding it would read as a bug.
     WouldRemoveViewer(&'static str),
+    /// The viewer holds ban authority, but sits deeper in the invite tree than
+    /// the room counts bans from, so a ban they signed would take no effect
+    /// (`BansV1::issuer_within_depth_cap`). Carries the user-visible reason.
+    IssuerTooDeep(&'static str),
     /// The viewer has no ban authority over this target. Nothing is owed — the
     /// action has never been offered here, so an explanation would just be noise
     /// for a capability they never had.
@@ -856,19 +976,28 @@ pub(crate) enum BanGate {
 ///
 /// Then the self-removal rule, applied to the OUTPUT of `is_ban_authorized`
 /// rather than inside it. That placement is load-bearing: `is_ban_authorized`
-/// grants owner-appointed global moderators authority at step 3, ahead of the
-/// step-4 guardrail, so a check wired into the wrong branch of that ladder would
-/// not fire for exactly the deputies who can reach the most members.
+/// grants owner-appointed global moderators authority at step 3, which reaches
+/// a member's own ancestors, so a check wired into only one branch of that
+/// ladder would not fire for exactly the deputies who can reach the most members.
 pub(crate) fn ban_gate(
     members: &MembersV1,
     member_info: &river_core::room_state::member_info::MemberInfoV1,
     viewer: MemberId,
     target: MemberId,
     owner_id: MemberId,
+    max_members: usize,
 ) -> BanGate {
     let members_by_id = members.members_by_member_id();
     if !MembersV1::is_ban_authorized(viewer, target, &members_by_id, member_info, owner_id) {
         return BanGate::NoAuthority;
+    }
+    if !river_core::room_state::ban::BansV1::issuer_within_depth_cap(
+        viewer,
+        members,
+        owner_id,
+        max_members,
+    ) {
+        return BanGate::IssuerTooDeep(ISSUER_TOO_DEEP_REASON);
     }
     match self_removing_ban_reason(members, viewer, target) {
         Some(reason) => BanGate::WouldRemoveViewer(reason),
@@ -894,9 +1023,10 @@ pub(crate) fn ban_gate(
 /// * `can_ban_viewer` decides only the **tooltip wording**, and is the real
 ///   contract-level answer from [`MembersV1::is_ban_authorized`] rather than an
 ///   approximation of it. The two can legitimately disagree: a deputy the
-///   viewer appointed themselves shows the shield but cannot ban the viewer
-///   (the "cannot ban the member who deputized you" guardrail in
-///   `is_ban_authorized` step 4).
+///   viewer appointed themselves shows the shield, but the viewer's grant
+///   covers only the viewer's own subtree, so it gives no authority over the
+///   viewer. They can ban the viewer only if another grant applies (a strict
+///   ancestor of the viewer, or the owner, also deputized them).
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct DeputyBadge {
     /// Viewer-relevant appointers. Never empty: an empty result means no badge
@@ -1379,7 +1509,7 @@ fn badge_for_target(
     }
     let can_ban_viewer = (target != self_member_id).then(|| {
         // A ban CASCADES to the banned member's whole invite subtree
-        // (`MembersV1::get_downstream_members`), so "can they ban you" is not
+        // (the ban's reach in `MembersV1::resolve_bans`), so "can they ban you" is not
         // just `is_ban_authorized(target, viewer)`: someone who can ban anyone
         // the viewer descends from removes the viewer too. `viewer_relevant`
         // is exactly {owner} ∪ the viewer's strict ancestors ∪ {viewer}, which
@@ -1395,10 +1525,121 @@ fn badge_for_target(
     })
 }
 
+/// One row of the members panel's Newcomers group.
+#[derive(Clone, PartialEq)]
+struct NewcomerRow {
+    id: MemberId,
+    name: String,
+    initials: String,
+    hue: Option<u16>,
+    is_self: bool,
+    /// The ⚠ impersonation warning, from the same check member rows and the
+    /// conversation's authors use: a newcomer may take any name.
+    warning: Option<ImpersonationWarning>,
+    /// Offer the Ban button: the reader is the owner or an owner deputy, this
+    /// device can sign the ban, and the contract would take it (`BanContext`).
+    can_ban: bool,
+}
+
+/// The rows whose name contains the search text (already lowercased); all of
+/// them for an empty search.
+fn filter_newcomer_rows(rows: Vec<NewcomerRow>, needle: &str) -> Vec<NewcomerRow> {
+    rows.into_iter()
+        .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(needle))
+        .collect()
+}
+
+/// The newcomers of the room as panel rows: the reader's own row first, then
+/// the room's order. Names come from the member info the newcomer signed; a
+/// newcomer who has not published one reads as an unknown member.
+fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -> Vec<NewcomerRow> {
+    use crate::components::conversation::{avatar, newcomer_ban};
+    let state = &room_data.room_state;
+    let newcomers = newcomer_ban::newcomers_of(state, owner);
+    if newcomers.is_empty() {
+        return Vec::new();
+    }
+    let me = room_data.self_member_id();
+    // The same rule as the message menu: the owner or a deputy, with a key to sign.
+    let ban = newcomer_ban::ban_context_for(room_data, owner);
+    let salt = crate::avatar_salt::salt_for_render(&owner.to_bytes());
+    // The ⚠ checker, built ONCE before the rows, exactly as `MemberList` builds it.
+    let owner_id = MemberId::from(owner);
+    let deputy_badges = match me {
+        Some(me) => deputy_badges_for_viewer(
+            &state.members,
+            &state.member_info,
+            &room_data.secrets,
+            owner_id,
+            me,
+        ),
+        None => HashMap::new(),
+    };
+    let impersonation = impersonation_checker_for_viewer(
+        &state.member_info,
+        &room_data.secrets,
+        owner_id,
+        &deputy_badges,
+    );
+    let mut rows: Vec<NewcomerRow> = newcomers
+        .into_iter()
+        .map(|n| {
+            let name = state
+                .member_info
+                .canonical(n.id)
+                .map(|mi| display_nickname(&mi.member_info.preferred_nickname, &room_data.secrets))
+                .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string());
+            let warning = impersonation_warning_for_display(
+                &impersonation,
+                n.id,
+                &name,
+                privilege_in_view(n.id, owner_id, &deputy_badges),
+            );
+            NewcomerRow {
+                id: n.id,
+                initials: avatar::initials(&name),
+                hue: salt
+                    .as_ref()
+                    .map(|s| avatar::display_hue(s, &n.vk.to_bytes())),
+                is_self: Some(n.id) == me,
+                warning,
+                can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
+                name,
+            }
+        })
+        .collect();
+    // Stable: your own row first, the rest in the room's order.
+    rows.sort_by_key(|r| !r.is_self);
+    rows
+}
+
 #[component]
 pub fn MemberList() -> Element {
     let mut invite_modal_active = use_signal(|| false);
     let mut export_modal_active = use_signal(|| false);
+    // Hidden until the Members heading is clicked, so a quiet room
+    // does not spend a row on a box nobody is using (freenet/river#493).
+    let mut member_search_open = use_signal(|| false);
+    let mut member_query = use_signal(String::new);
+    // `MemberList` stays mounted across room switches, so without this the
+    // last room's query would filter the next room. Compared in render and
+    // reset through `defer()`, like the description in `conversation.rs`.
+    let mut member_search_room = use_signal(|| None::<VerifyingKey>);
+    if let Ok(open_room) = CURRENT_ROOM.try_read().map(|room| room.owner_key) {
+        let moved = member_search_room
+            .try_read()
+            .is_ok_and(|searched| *searched != open_room);
+        if moved {
+            crate::util::defer(move || {
+                let open_room = CURRENT_ROOM.peek().owner_key;
+                if *member_search_room.peek() != open_room {
+                    member_search_room.set(open_room);
+                    member_search_open.set(false);
+                    member_query.set(String::new());
+                }
+            });
+        }
+    }
 
     let members = use_memo(move || {
         // freenet/river#555: keep a dependency the nudge can wake, so a contended
@@ -1413,6 +1654,12 @@ pub fn MemberList() -> Element {
         };
         let room_data = rooms_read.map.get(&room_owner)?;
         let room_state = room_data.room_state.clone();
+        // The avatar salt, a second fallible read: on contention the list
+        // still renders, with neutral avatars, and the nudge re-runs the memo
+        // (dioxus-signal-safety.md). Asked for here too, not only by the
+        // history: a room with no messages renders no history rows.
+        crate::avatar_salt::ensure_avatar_salt(room_owner.to_bytes());
+        let avatar_salt = crate::avatar_salt::salt_for_render(&room_owner.to_bytes());
         // `None` when this build holds no locally-known identity for the room.
         // The roster is public room state and stays fully readable; only the
         // per-row "relationship to me" flags (is_self, invited_you, sponsor,
@@ -1545,7 +1792,16 @@ pub fn MemberList() -> Element {
                 impersonation: impersonation_warning,
             };
 
-            all_members.push((member_display_parts(&member_display), member_id));
+            let mut parts = member_display_parts(&member_display);
+            parts.avatar_hue = avatar_salt.as_ref().and_then(|salt| {
+                crate::components::conversation::avatar::member_vk_bytes(
+                    &room_state,
+                    &room_owner,
+                    member_id,
+                )
+                .map(|vk| crate::components::conversation::avatar::display_hue(salt, &vk))
+            });
+            all_members.push((parts, member_id));
         }
 
         // freenet/river#584: your own row goes to the top, so finding yourself
@@ -1557,8 +1813,36 @@ pub fn MemberList() -> Element {
         }
 
         Some(all_members)
-    })()
-    .unwrap_or_default();
+    })();
+    // The room's newcomers (provisional members, #1120): their own group after
+    // the members. A newcomer has no member record, so the rows above never
+    // include them.
+    let newcomers = use_memo(move || {
+        crate::util::signal_guard::anchor();
+        let room_owner = CURRENT_ROOM.read().owner_key?;
+        let Ok(rooms_read) = ROOMS.try_read() else {
+            crate::util::signal_guard::schedule_nudge();
+            return None;
+        };
+        let room_data = rooms_read.map.get(&room_owner)?;
+        Some((room_owner, newcomer_rows(room_data, &room_owner)))
+    })();
+    // `None` while the room's state is still loading (or a read was
+    // contended). "No matching members" must not show then.
+    let members_loaded = members.is_some();
+    let members = members.unwrap_or_default();
+    let members_total = members.len();
+
+    let needle = member_query.read().trim().to_lowercase();
+    let (newcomer_room, newcomer_list): (Option<VerifyingKey>, Vec<NewcomerRow>) = match newcomers {
+        Some((room, rows)) => (Some(room), rows),
+        None => (None, Vec::new()),
+    };
+    let newcomer_list = filter_newcomer_rows(newcomer_list, &needle);
+    let members: Vec<_> = members
+        .into_iter()
+        .filter(|(parts, _)| needle.is_empty() || parts.nickname.to_lowercase().contains(&needle))
+        .collect();
 
     let handle_member_click = move |member_id| {
         crate::util::defer(move || {
@@ -1567,6 +1851,13 @@ pub fn MemberList() -> Element {
             });
         });
     };
+
+    let search_open = *member_search_open.read();
+    // Before the search filter: the room's member count, not the matches.
+    let member_total = members_total;
+    // A matching newcomer is a match: "No matching members" is for no row at all.
+    let no_match =
+        members_loaded && members.is_empty() && newcomer_list.is_empty() && !needle.is_empty();
 
     // Don't show members panel if no room is selected
     let has_room = CURRENT_ROOM.read().owner_key.is_some();
@@ -1580,29 +1871,106 @@ pub fn MemberList() -> Element {
             // (freenet/river#274): the members rail is the PRE-FIX location
             // of the connection pill (Bug #5). Tests assert this rail
             // carries no indicator, anchoring on the testid instead of the
-            // brittle visible text "Active Members".
+            // brittle visible text "Members".
             "data-testid": "members-rail",
-            class: "w-full md:w-56 flex-shrink-0 bg-panel border-l border-border flex flex-col",
+            // The header's members toggle controls this panel.
+            id: "members-rail",
+            class: "w-full md:w-62 flex-shrink-0 bg-rail border-l border-border flex flex-col",
             // Header
-            div { class: "px-4 py-3 border-b border-border flex-shrink-0",
-                div { class: "flex items-center gap-2",
+            div { class: "pl-4 pr-2.5 py-3 border-b border-border flex-shrink-0",
+                div { class: "flex items-center gap-2 min-h-9",
                     // Mobile back button
-                    button {
-                        class: "md:hidden p-1 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
-                        onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Chat),
-                        Icon { icon: FaArrowLeft, width: 14, height: 14 }
+                    BackToChatButton {
+                        class: "md:hidden p-1",
+                        icon_size: 14,
+                        testid: "members-back-to-chat-button",
+                        current_room_badge: "members-current-room-unread-badge",
                     }
-                    h2 { class: "text-sm font-semibold text-text-muted uppercase tracking-wide flex items-center gap-2",
-                        Icon { icon: FaUsers, width: 16, height: 16 }
-                        span { "Active Members" }
+                    // The heading stays a heading for screen-reader
+                    // navigation; the search control is the button inside it.
+                    h2 { class: "flex-1 min-w-0",
+                        button {
+                            id: "member-search-toggle",
+                            "data-testid": "member-search-toggle",
+                            r#type: "button",
+                            // `min-h-6`: a 24px target (WCAG 2.2) for a 20px line.
+                            class: "w-full min-h-6 text-[14.5px] font-bold text-text flex items-center gap-2 text-left",
+                            "aria-expanded": if search_open { "true" } else { "false" },
+                            "aria-controls": "member-search-input",
+                            onclick: move |_| {
+                                crate::util::defer(move || {
+                                    let open = !*member_search_open.peek();
+                                    member_search_open.set(open);
+                                    if !open {
+                                        member_query.set(String::new());
+                                    }
+                                });
+                            },
+                            span { class: "truncate", "Members" }
+                            span { class: "text-xs font-medium text-text-muted tabular-nums", "{member_total}" }
+                            span { class: "ml-auto flex-shrink-0 inline-flex p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface",
+                                {line_icon(SEARCH_ICON_PATH, 18)}
+                            }
+                        }
                     }
                 }
+                if search_open {
+                    // 16px text so iOS does not zoom the page when the field
+                    // is focused. The members panel is full width on a phone.
+                    input {
+                        id: "member-search-input",
+                        "data-testid": "member-search-input",
+                        class: "mt-2 w-full px-3 py-2 bg-surface border border-border rounded-xl text-base text-text",
+                        r#type: "search",
+                        placeholder: "Search members",
+                        "aria-label": "Search members by name",
+                        value: "{member_query}",
+                        // `autofocus` only runs on the first page load. This
+                        // field is mounted later, when the heading is clicked.
+                        // `safe_spawn_local`, not `spawn_local`: see
+                        // dioxus-signal-safety.md.
+                        onmounted: move |cx| {
+                            let element = cx.data();
+                            crate::util::safe_spawn_local(async move {
+                                let _ = element.set_focus(true).await;
+                            });
+                        },
+                        // Written synchronously: the controlled-input exception
+                        // in dioxus-signal-safety.md (a local signal bound to
+                        // `value:`; deferring it would drop keystrokes).
+                        oninput: move |evt| member_query.set(evt.value()),
+                        onkeydown: move |evt: KeyboardEvent| {
+                            if evt.key() != Key::Escape {
+                                return;
+                            }
+                            evt.prevent_default();
+                            crate::util::defer(move || {
+                                member_search_open.set(false);
+                                member_query.set(String::new());
+                                focus_member_search_toggle();
+                            });
+                        },
+                    }
+                }
+            }
+
+            // Always in the DOM, so a screen reader is already watching it when
+            // its text changes: a live region that appears together with its
+            // message is often not announced.
+            div {
+                "data-testid": "member-search-status",
+                role: "status",
+                class: "sr-only",
+                if no_match { "No matching members" }
             }
 
             // Member list - scrollable independently
             ul {
                 "data-testid": "member-list",
                 class: "flex-1 px-2 py-2 space-y-0.5 overflow-y-auto min-h-0",
+                if no_match {
+                    li { class: "px-3 py-2 text-sm text-text-muted", "No matching members" }
+                }
                 for (parts, member_id) in members {
                     li {
                         key: "{member_id}",
@@ -1622,13 +1990,25 @@ pub fn MemberList() -> Element {
                         // and every badge is `flex-shrink-0` so it can never be
                         // clipped, whatever the name's length.
                         button {
-                            class: "w-full text-left px-3 py-1.5 rounded-lg text-sm text-text hover:bg-surface transition-colors flex items-center min-w-0",
+                            class: "w-full text-left h-10 px-2 gap-2.5 rounded-lg text-[14px] text-text-secondary hover:text-text hover:bg-surface transition-colors flex items-center min-w-0",
                             title: "Member ID: {member_id}",
                             onclick: move |_| handle_member_click(member_id),
+                            // Decorative: the row's own text names the member.
+                            span {
+                                "aria-hidden": "true",
+                                class: format!(
+                                    "msg-avatar member-avatar{}{}",
+                                    if parts.avatar_hue.is_some() { " msg-avatar-hued" } else { "" },
+                                    if parts.is_self { " msg-avatar-self" } else { "" },
+                                ),
+                                style: crate::components::conversation::avatar::avatar_style(parts.avatar_hue),
+                                "{parts.initials}"
+                            }
                             // Nickname rendered as a plain text node — attacker-controlled
                             // bytes from `MemberInfoV1.preferred_nickname` MUST NOT be
                             // routed through `dangerous_inner_html` (freenet/river#227).
-                            span { class: "truncate min-w-0", "{parts.nickname}" }
+                            span { "data-testid": "member-name", class: "truncate min-w-0", "{parts.nickname}" }
+                            span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
                             for tag in parts.tags {
                                 span {
                                     // Addressable from a browser test — see
@@ -1638,13 +2018,86 @@ pub fn MemberList() -> Element {
                                     // only thing that can check it renders at
                                     // all at narrow widths.
                                     "data-testid": "{tag.test_id}",
-                                    class: "member-icon flex-shrink-0",
+                                    class: "member-icon flex-shrink-0 inline-flex items-center",
                                     title: "{tag.tooltip}",
                                     // The glyph alone means nothing to a
                                     // screen reader, and the deputy shield is
                                     // now a security-relevant signal.
                                     "aria-label": "{tag.tooltip}",
-                                    " {tag.glyph}"
+                                    {member_marker(tag.glyph)}
+                                }
+                            }
+                            }
+                        }
+                    }
+                }
+                // Newcomers: joined without an invitation, limited until a member
+                // sponsors them. Hidden when there are none.
+                if !newcomer_list.is_empty() {
+                    li {
+                        "data-testid": "newcomers-group-heading",
+                        class: "px-3 pt-3 pb-1 text-xs font-semibold uppercase tracking-wide text-text-muted flex items-center gap-2",
+                        span { "Newcomers" }
+                        span { class: "font-medium tabular-nums", "{newcomer_list.len()}" }
+                    }
+                }
+                for row in newcomer_list {
+                    li {
+                        key: "newcomer-{row.id}",
+                        "data-testid": "newcomer-item-{row.id}",
+                        class: "w-full h-10 px-2 gap-2.5 rounded-lg text-[14px] text-text-secondary flex items-center min-w-0",
+                        title: "Member ID: {row.id}",
+                        span {
+                            "aria-hidden": "true",
+                            class: format!(
+                                "msg-avatar member-avatar{}{}",
+                                if row.hue.is_some() { " msg-avatar-hued" } else { "" },
+                                if row.is_self { " msg-avatar-self" } else { "" },
+                            ),
+                            style: crate::components::conversation::avatar::avatar_style(row.hue),
+                            "{row.initials}"
+                        }
+                        span { "data-testid": "newcomer-name", class: "truncate min-w-0", "{row.name}" }
+                        span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
+                            if let Some(warning) = row.warning.as_ref() {
+                                span {
+                                    "data-testid": "newcomer-impersonation-warning",
+                                    class: "member-icon flex-shrink-0 inline-flex items-center",
+                                    title: "{warning.tooltip()}",
+                                    "aria-label": "{warning.tooltip()}",
+                                    {member_marker(crate::util::confusable::WARNING_GLYPH)}
+                                }
+                            }
+                            span {
+                                "data-testid": "newcomer-badge",
+                                class: "self-center inline-flex items-center px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
+                                title: "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
+                                "aria-label": "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
+                                "new"
+                            }
+                            if row.is_self {
+                                span { class: "text-[12.5px] text-text-muted", "you" }
+                            }
+                        }
+                        if row.can_ban {
+                            if let Some(room) = newcomer_room {
+                                button {
+                                    "data-testid": "newcomer-ban-button",
+                                    r#type: "button",
+                                    class: "ml-auto flex-shrink-0 px-2 py-1 text-xs font-medium text-danger hover:bg-surface rounded-lg",
+                                    title: "Ban newcomer",
+                                    "aria-label": "Ban newcomer {row.name}",
+                                    onclick: {
+                                        let (id, name) = (row.id, row.name.clone());
+                                        move |_| {
+                                            crate::components::conversation::newcomer_ban::request_ban(
+                                                room,
+                                                id,
+                                                name.clone(),
+                                            )
+                                        }
+                                    },
+                                    "Ban"
                                 }
                             }
                         }
@@ -1653,24 +2106,27 @@ pub fn MemberList() -> Element {
             }
 
             // Action buttons - fixed at bottom
-            div { class: "p-3 border-t border-border flex-shrink-0 space-y-2",
+            div { class: "px-3 pt-2.5 pb-3 flex-shrink-0 space-y-1.5",
+                // Outlined, not a solid accent fill: the accent is kept for
+                // your own name, links and counts.
                 button {
                     "data-testid": "invite-member-button",
-                    class: "w-full flex items-center justify-center gap-2 px-3 py-2 bg-accent hover:bg-accent-hover text-white text-sm font-medium rounded-lg transition-colors",
+                    class: "w-full h-[38px] flex items-center justify-center gap-2 px-3 bg-transparent hover:bg-surface text-text text-[14px] font-medium rounded-xl border border-border-hover transition-colors",
                     onclick: move |_| invite_modal_active.set(true),
-                    Icon { icon: FaUserPlus, width: 14, height: 14 }
-                    span { "Invite Member" }
+                    {line_icon(INVITE_ICON_PATH, 18)}
+                    span { "Invite someone" }
                 }
                 // The "Direct Messages" button used to live here, but
                 // zorolin (#244 feedback, 2026-05-16) and Ian agreed it
                 // belonged in the left rail next to Rooms — that's where
                 // it now lives via `DmRailSection`. Per-room and
                 // cross-room DM discovery are both surfaced there.
+                // Quiet and secondary, below the invite.
                 button {
                     "data-testid": "export-id-button",
-                    class: "w-full flex items-center justify-center gap-1.5 px-2 py-1.5 bg-surface hover:bg-surface-hover text-text-muted text-xs font-medium rounded-lg transition-colors border border-border",
+                    class: "w-full flex items-center justify-center gap-1.5 px-2 py-1 text-text-muted hover:text-text text-xs font-medium rounded-lg transition-colors",
                     onclick: move |_| export_modal_active.set(true),
-                    Icon { icon: FaFileExport, width: 12, height: 12 }
+                    {line_icon(EXPORT_ICON_PATH, 13)}
                     span { "Export ID" }
                 }
             }
@@ -1712,9 +2168,18 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     // Generate the export token when modal opens
     use_effect(move || {
         if *is_active.read() {
+            // freenet/river#559: anchor before the fallible ROOMS read below.
+            // `is_active` and `CURRENT_ROOM` are both read infallibly first,
+            // so a contended pass degrades rather than latches — but anchor
+            // and nudge anyway for the same reason as the `use_memo` sites
+            // this mirrors (freenet/river#555): consistency, and so a
+            // contended pass retries promptly instead of waiting on an
+            // unrelated `is_active`/`CURRENT_ROOM` change.
+            crate::util::signal_guard::anchor();
             let room_owner = CURRENT_ROOM.read().owner_key;
             if let Some(owner_key) = room_owner {
                 let Ok(rooms_read) = ROOMS.try_read() else {
+                    crate::util::signal_guard::schedule_nudge();
                     return;
                 };
                 if let Some(room_data) = rooms_read.map.get(&owner_key) {
@@ -1810,7 +2275,14 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                             // useful `room_secrets` via new invitations
                             // (freenet/river#306). Empty for public rooms and
                             // for owners.
-                            invitation_secrets: room_data.invitation_secrets.clone(),
+                            // `IdentityExport` keeps a `HashMap` (it lives in river-core, which is
+                            // published — bumping it would force a contract migration), so
+                            // convert at the boundary rather than changing the shared type.
+                            invitation_secrets: room_data
+                                .invitation_secrets
+                                .iter()
+                                .map(|(k, v)| (*k, *v))
+                                .collect(),
                         };
                         token_text.set(export.to_armored_string());
                     } else {
@@ -1842,28 +2314,28 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
             div {
                 class: "bg-panel border border-border rounded-xl shadow-lg p-6 max-w-xl w-full mx-4",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-lg font-semibold text-text mb-4",
+                h3 { class: "text-[16px] font-semibold text-text mb-4",
                     "Export Identity"
                 }
-                p { class: "text-sm text-text-muted mb-3",
+                p { class: "text-[13px] text-text-muted mb-3",
                     "Copy this token and import it in another River client (UI or riverctl) to use the same identity."
                 }
-                p { class: "text-sm text-yellow-500 font-medium mb-3",
+                p { class: "text-[13px] text-text font-medium mb-3 px-3 py-2 rounded-lg bg-warning-bg border-l-[3px] border-warning",
                     "⚠ This token contains your private key. Treat it like a password — do not share it publicly."
                 }
                 textarea {
-                    class: "w-full h-40 bg-surface border border-border rounded-lg p-3 text-xs font-mono text-text resize-none",
+                    class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
                     readonly: true,
                     value: "{token_text}",
                 }
                 div { class: "flex justify-end gap-3 mt-4",
                     button {
-                        class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text text-sm rounded-lg transition-colors border border-border",
+                        class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                         onclick: move |_| is_active.set(false),
                         "Close"
                     }
                     button {
-                        class: "px-4 py-2 bg-accent hover:bg-accent-hover text-white text-sm font-medium rounded-lg transition-colors",
+                        class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] font-medium rounded-lg transition-colors",
                         onclick: handle_copy,
                         "{copy_button_text}"
                     }
@@ -1947,12 +2419,14 @@ fn build_imported_room_data(export: IdentityExport) -> crate::room_data::RoomDat
         // of minting a generated default (freenet/river#298).
         self_nickname: export.self_nickname,
         previous_contract_key: None,
+        rekey_merge: Default::default(),
+        own_purges: Default::default(),
         // Restore the invitation-carried room secrets so a non-owner of a
         // private room keeps the secret across a device migration
         // (freenet/river#306). Folded into the `#[serde(skip)]` `secrets` map
         // by `repopulate_secrets_from_state` on the next sync. Empty for
         // public rooms, owners, and pre-#306 exports.
-        invitation_secrets: export.invitation_secrets,
+        invitation_secrets: export.invitation_secrets.into_iter().collect(),
     }
 }
 
@@ -1979,6 +2453,8 @@ fn build_imported_room_data(export: IdentityExport) -> crate::room_data::RoomDat
 /// self_member_info        REPLACE different-key / MERGE-keep-newer same-key
 /// self_nickname           REPLACE different-key / MERGE-keep-if-absent same-key
 /// previous_contract_key   KEEP (room-scoped #292 migration pointer)
+/// rekey_merge             KEEP (room-scoped #769 re-key merge marker)
+/// own_purges              KEEP (keyed by the recipient id each purge was signed as)
 /// invitation_secrets      REPLACE different-key / MERGE-union(existing wins) same-key
 /// ```
 #[allow(dead_code)]
@@ -1999,6 +2475,8 @@ fn _room_data_swap_classification(rd: crate::room_data::RoomData) {
         self_member_info: _,
         self_nickname: _,
         previous_contract_key: _,
+        rekey_merge: _,
+        own_purges: _,
         invitation_secrets: _,
     } = rd;
 }
@@ -2090,7 +2568,7 @@ fn swap_room_identity_in_place(
         existing.secrets.clear();
         existing.current_secret_version = None;
         existing.last_secret_rotation = None;
-        existing.invitation_secrets = export.invitation_secrets;
+        existing.invitation_secrets = export.invitation_secrets.into_iter().collect();
     } else {
         // SAME identity re-import (the user re-importing their OWN token, e.g. a
         // legacy/stale one). A backward-compat decode of an old token yields
@@ -2299,6 +2777,7 @@ fn complete_identity_import(
             );
         }
 
+        crate::public_room::close();
         CURRENT_ROOM.with_mut(|current| {
             current.owner_key = Some(owner_key);
         });
@@ -2423,18 +2902,37 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     // ALSO re-renders when #345 recovery hydrates a room (recovery leaves
     // `ROOMS_LOAD_STATE == Loaded` throughout). `saw_fetch_failure()` and
     // `rooms_recovery_in_progress()` are read alongside (non-signal sources).
-    let _ = ROOMS.try_read(); // subscribe: re-render when recovery hydrates rooms
-    let saw_fetch_failure = crate::components::app::chat_delegate::saw_fetch_failure();
-    let rooms_hydrated = crate::components::app::chat_delegate::ROOMS_LOAD_STATE
+    // Anchor FIRST, before any fallible read (dioxus-signal-safety.md,
+    // freenet/river#555): a contended `try_read` that returns `Err` registers
+    // no subscription, so without the anchor and a nudge this modal could stop
+    // re-rendering for good and keep Import disabled (#768 review A7).
+    crate::util::signal_guard::anchor();
+    if ROOMS.try_read().is_err() {
+        // subscribe: re-render when recovery hydrates rooms
+        crate::util::signal_guard::schedule_nudge();
+    }
+    // ...and when the migration journal's answer changes (freenet/river#763):
+    // its gate is not a signal, so this version counter is.
+    if crate::components::app::freenet_api::migration_journal::JOURNAL_GATE_VERSION
         .try_read()
-        .map(|g| {
-            rooms_load_is_authoritative(
-                *g,
-                saw_fetch_failure,
-                crate::components::app::chat_delegate::rooms_recovery_in_progress(),
-            )
-        })
-        .unwrap_or(false);
+        .is_err()
+    {
+        crate::util::signal_guard::schedule_nudge();
+    }
+    let journal_gate =
+        crate::components::app::freenet_api::migration_journal::current_import_gate();
+    let saw_fetch_failure = crate::components::app::chat_delegate::saw_fetch_failure();
+    let rooms_hydrated = match crate::components::app::chat_delegate::ROOMS_LOAD_STATE.try_read() {
+        Ok(g) => rooms_load_is_authoritative(
+            *g,
+            saw_fetch_failure,
+            crate::components::app::chat_delegate::rooms_recovery_in_progress(),
+        ),
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            false
+        }
+    };
 
     // Reset-and-close, matching the deferred pattern in `join_with_code_modal`
     // and `.claude/rules/dioxus-signal-safety.md`: signal mutations from event
@@ -2547,19 +3045,22 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 
     rsx! {
         div {
-            class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
+            // z-[60] over the composer: mounted in the rooms rail, before the
+            // conversation in the DOM (see `JoinWithCodeModal`).
+            "data-testid": "import-identity-backdrop",
+            class: "fixed inset-0 bg-black/50 flex items-center justify-center z-[60]",
             onclick: move |_| reset_and_close(),
             div {
                 class: "bg-panel border border-border rounded-xl shadow-lg p-6 max-w-lg w-full mx-4",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-lg font-semibold text-text mb-4",
+                h3 { class: "text-[16px] font-semibold text-text mb-4",
                     "Import Identity"
                 }
-                p { class: "text-sm text-text-muted mb-3",
+                p { class: "text-[13px] text-text-muted mb-3",
                     "Paste a River identity token exported from another client."
                 }
                 textarea {
-                    class: "w-full h-40 bg-surface border border-border rounded-lg p-3 text-xs font-mono text-text resize-none",
+                    class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
                     placeholder: "-----BEGIN RIVER IDENTITY-----\n...\n-----END RIVER IDENTITY-----",
                     value: "{token_input}",
                     // Controlled input: set the value signal synchronously (the
@@ -2584,12 +3085,12 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                     },
                 }
                 if let Some(err) = &*error_msg.read() {
-                    div { class: "mt-2 text-sm text-red-400",
+                    div { class: "mt-2 text-sm text-danger",
                         "{err}"
                     }
                 }
                 if let Some(msg) = &*success_msg.read() {
-                    div { class: "mt-2 text-sm text-green-400",
+                    div { class: "mt-2 text-sm text-success",
                         "{msg}"
                     }
                 }
@@ -2597,7 +3098,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                     // A room identity already exists — warn before replacing it.
                     div {
                         "data-testid": "import-identity-replace-warning",
-                        class: "mt-3 text-sm text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3",
+                        class: "mt-3 text-sm text-text bg-warning-bg border-l-[3px] border-warning rounded-lg p-3",
                         "This room already has an identity. Importing will REPLACE it \u{2014} you'll lose access to your current identity for this room unless you've exported it first."
                     }
                     // Multi-tab reversal caveat (freenet/river#420): another
@@ -2605,19 +3106,19 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                     // the switch on next load, so tell the user to close them first.
                     div {
                         "data-testid": "import-identity-replace-multitab-warning",
-                        class: "mt-2 text-sm text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3",
+                        class: "mt-2 text-sm text-text bg-warning-bg border-l-[3px] border-warning rounded-lg p-3",
                         "Close any other tabs or devices open to this room first. A session still using the old identity can write it back and undo the switch."
                     }
                     div { class: "flex justify-end gap-3 mt-4",
                         button {
                             "data-testid": "import-identity-replace-cancel",
-                            class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text text-sm rounded-lg transition-colors border border-border",
+                            class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                             onclick: handle_replace_cancel,
                             "Cancel"
                         }
                         button {
                             "data-testid": "import-identity-replace-confirm",
-                            class: "px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-medium rounded-lg transition-colors",
+                            class: "px-4 py-2 bg-danger hover:bg-danger-hover text-white text-sm font-medium rounded-lg transition-colors",
                             onclick: handle_replace_confirm,
                             "Replace identity"
                         }
@@ -2637,7 +3138,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                             // the missing rooms hydrate (freenet/river#414 round-10 P2).
                             div {
                                 "data-testid": "import-identity-load-failed",
-                                class: "mt-3 text-sm text-amber-400",
+                                class: "mt-3 text-sm text-warning-text",
                                 "Some rooms didn't finish loading, so importing is paused to avoid overwriting one. Retry loading your rooms to continue."
                             }
                             div { class: "flex justify-end mt-2",
@@ -2650,23 +3151,73 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                                     "Retry loading rooms"
                                 }
                             }
+                        } else if journal_gate
+                            == crate::components::app::freenet_api::migration_journal::ImportGate::Blocked
+                        {
+                            // The migration journal cannot confirm every room
+                            // moved over from an earlier River version (an
+                            // interrupted move, items it could not read, or the
+                            // record itself unreadable), and that can last if an
+                            // old copy is unreachable on this node. The user may
+                            // go ahead knowingly; this ignores the journal's
+                            // answer for this session and resolves nothing
+                            // (freenet/river#763; a real way to give up on an
+                            // entry is freenet-migrate#39).
+                            div {
+                                "data-testid": "import-identity-migration-incomplete",
+                                class: "mt-3 text-sm text-warning-text",
+                                "Some rooms from an earlier version of River may not have finished moving over. Importing now could overwrite one of them. River keeps trying on each load; import anyway only if you know the room is not one of them."
+                            }
+                            div { class: "flex justify-end mt-2",
+                                button {
+                                    "data-testid": "import-identity-override-migration",
+                                    class: "px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-xs rounded-lg transition-colors border border-border",
+                                    onclick: move |_| {
+                                        crate::components::app::freenet_api::migration_journal::override_import_gate();
+                                    },
+                                    "Import anyway"
+                                }
+                            }
+                        } else if journal_gate
+                            == crate::components::app::freenet_api::migration_journal::ImportGate::Unresolved
+                        {
+                            // An earlier River version's data on this node has
+                            // not answered yet: an identity imported now would
+                            // win over the one it brings later. It may never
+                            // answer (a version this node cannot run), so the
+                            // user may go ahead knowingly (#768).
+                            div {
+                                "data-testid": "import-identity-migration-unresolved",
+                                class: "mt-3 text-sm text-warning-text",
+                                "Rooms from an earlier version of River on this node haven't answered yet. Importing now could replace the identity one of them brings back. River keeps checking on each load; import anyway only if you know the room is not one of them."
+                            }
+                            div { class: "flex justify-end mt-2",
+                                button {
+                                    "data-testid": "import-identity-override-unresolved",
+                                    class: "px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-xs rounded-lg transition-colors border border-border",
+                                    onclick: move |_| {
+                                        crate::components::app::freenet_api::migration_journal::override_import_gate();
+                                    },
+                                    "Import anyway"
+                                }
+                            }
                         } else {
                             div {
                                 "data-testid": "import-identity-loading-rooms",
-                                class: "mt-3 text-sm text-text-muted",
-                                "Loading your rooms\u{2026} the import will be available in a moment."
+                                class: "mt-3 text-[13px] text-text-muted",
+                                "Loading your rooms. The import will be available in a moment."
                             }
                         }
                     }
                     div { class: "flex justify-end gap-3 mt-4",
                         button {
-                            class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text text-sm rounded-lg transition-colors border border-border",
+                            class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
                             onclick: move |_| reset_and_close(),
                             "Cancel"
                         }
                         button {
                             "data-testid": "import-identity-submit",
-                            class: "px-4 py-2 bg-accent hover:bg-accent-hover text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                            class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                             disabled: !rooms_hydrated,
                             onclick: handle_import,
                             "Import"
@@ -2680,6 +3231,44 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 
 #[cfg(test)]
 mod tests {
+
+    /// Every glyph a `MemberTag` is built with is drawn as a line icon, as
+    /// "you", or (only the impersonation warning) as itself in the warning
+    /// colour. A new tag glyph without an icon would otherwise render as a
+    /// bare emoji in the warning colour, reading as a warning.
+    #[test]
+    fn member_tag_glyphs_all_have_a_drawing() {
+        let raw = include_str!("members.rs");
+        let src = &raw[..raw.find("mod tests {").expect("a test module")];
+        let mut glyphs = Vec::new();
+        for (at, _) in src.match_indices("MemberTag::new(") {
+            let rest = src[at + "MemberTag::new(".len()..].trim_start();
+            if let Some(lit) = rest.strip_prefix('"') {
+                glyphs.push(lit[..lit.find('"').expect("a closed literal")].to_string());
+            } else {
+                // The only non-literal glyph is the shared warning glyph.
+                assert!(
+                    rest.starts_with("crate::util::confusable::WARNING_GLYPH"),
+                    "a MemberTag built from an unexpected glyph: {}",
+                    &rest[..rest.len().min(60)]
+                );
+            }
+        }
+        assert!(
+            glyphs.len() >= 7,
+            "premise: the scan found the tags: {glyphs:?}"
+        );
+        for glyph in &glyphs {
+            assert!(
+                glyph == "⭐" || super::marker_icon(glyph).is_some(),
+                "MemberTag glyph {glyph:?} has no line icon in `marker_icon`"
+            );
+        }
+        assert_eq!(
+            super::marker_icon(crate::util::confusable::WARNING_GLYPH),
+            None
+        );
+    }
     use super::*;
     use river_core::room_state::member::Member;
 
@@ -4033,7 +4622,7 @@ mod tests {
     // freenet/river#478: nobody may ban themselves OUT OF THE ROOM.
     //
     // One rule, two routes to the same damage: ban yourself, or ban a member
-    // you joined through (the cascade to `get_downstream_members` sweeps you
+    // you joined through (the ban's reach, `reach_in`, sweeps you
     // and your whole subtree up with them). The fixture below is shared by
     // every case so the ALLOWED cases are proved against the same room as the
     // REFUSED ones — an over-broad guard cannot hide behind a friendlier
@@ -4043,9 +4632,8 @@ mod tests {
     /// owner → alpha → beta → deputy → child, plus an unrelated `stranger`
     /// invited by the owner. `deputy` is an OWNER-APPOINTED GLOBAL MODERATOR,
     /// which is the whole point: that is the only grant in `is_ban_authorized`
-    /// that reaches a member's own ancestors, and it is granted at step 3,
-    /// ahead of the step-4 guardrail. A guard wired into the wrong branch of
-    /// that ladder would not fire for this deputy.
+    /// that reaches a member's own ancestors (step 3). A guard wired into only
+    /// one branch of that ladder would not fire for this deputy.
     struct BanChain {
         members: MembersV1,
         member_info: river_core::room_state::member_info::MemberInfoV1,
@@ -4123,6 +4711,7 @@ mod tests {
                 viewer,
                 target,
                 self.owner_id,
+                200,
             )
         }
 
@@ -4167,7 +4756,7 @@ mod tests {
 
     /// The transitive route: a deputy may not ban anyone ABOVE them in the
     /// invite chain, at any depth. Same blast radius as a self-ban, because
-    /// `get_downstream_members` is the full transitive closure.
+    /// a ban's reach (`reach_in`) is the full transitive closure.
     #[test]
     fn ban_is_refused_for_every_strict_ancestor() {
         let c = ban_chain();
@@ -4254,7 +4843,7 @@ mod tests {
     }
 
     /// The removal set is the target PLUS their whole transitive subtree —
-    /// the same set `check_banned_members` builds. A one-level-only walk (the
+    /// the same set the contract's ban reach (`reach_in`) covers. A one-level-only walk (the
     /// easy mistake) would miss the grandchild and let the grandparent ban
     /// through.
     #[test]
@@ -4278,10 +4867,8 @@ mod tests {
         );
     }
 
-    /// The contract's `get_downstream_members` has no visited guard — it can
-    /// rely on `verify` having rejected circular invite chains. This mirror
-    /// walks whatever state the UI currently holds, including a half-applied
-    /// or hostile one, so it must terminate. (Test hangs rather than fails if
+    /// This mirror walks whatever state the UI currently holds, including a
+    /// half-applied or hostile one, so it must terminate. (Test hangs rather than fails if
     /// this regresses, which is still a loud CI signal.)
     #[test]
     fn ban_removal_set_terminates_on_a_cycle() {
@@ -4310,6 +4897,19 @@ mod tests {
         assert!(
             prod.contains("ban_gate("),
             "the modal must gate Ban through `ban_gate` (#478)"
+        );
+        // ...with the room's own member limit, which sets the depth cap a
+        // ban's issuer must be within (the contract drops a ban from deeper).
+        let gate_at = prod.find("ban_gate(").expect("checked above");
+        let gate_args: String = prod[gate_at..]
+            .split_once("})")
+            .map(|(args, _)| args)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert!(
+            gate_args.contains("room_state.room_state.configuration.configuration.max_members"),
+            "the modal must pass the room's max_members to `ban_gate`: {gate_args}"
         );
         // The reason must be RENDERED, not merely computed. Checking only that
         // the gate is destructured would let someone delete the explanation
@@ -4397,8 +4997,8 @@ mod tests {
     }
 
     /// Production slice of a source file for the pins above: everything before
-    /// the test module (the whole file when it has none), with line comments
-    /// stripped.
+    /// the test module (the whole file when it has none), with comments
+    /// stripped by the string-aware `crate::util::strip_comments`.
     ///
     /// Stripping comments matters — a guard that was DELETED but is still
     /// QUOTED in a comment would otherwise satisfy a `contains`/`rfind`, the
@@ -4412,11 +5012,7 @@ mod tests {
     /// against that with [`assert_prod_only`].
     fn prod_source(source: &str) -> String {
         let end = source.find("#[cfg(test)]").unwrap_or(source.len());
-        source[..end]
-            .lines()
-            .map(|line| line.split_once("//").map(|(code, _)| code).unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::util::strip_comments(&source[..end])
     }
 
     /// Fails if a [`prod_source`] slice still contains test code, which would
@@ -4556,8 +5152,9 @@ mod tests {
             "a deputy of an unrelated subtree must not show the shield here"
         );
 
-        // 3. Viewer is immune (they appointed this deputy themselves, so
-        //    `is_ban_authorized` step 4 denies the ban) → the badge STILL
+        // 3. Viewer is immune (they appointed this deputy themselves, and no
+        //    strict ancestor of the viewer or the owner did, so no grant in
+        //    `is_ban_authorized` covers the viewer) → the badge STILL
         //    shows. This is the half Ian called out explicitly; only the
         //    tooltip reflects the immunity.
         let mine = badges
@@ -4567,7 +5164,7 @@ mod tests {
         assert_eq!(
             mine.can_ban_viewer,
             Some(false),
-            "a deputy cannot ban the member who deputized them"
+            "the viewer's own grant gives this deputy no authority over the viewer"
         );
         assert_eq!(mine.tooltip(), "Deputy (appointed by you). Cannot ban you.");
 
@@ -4698,18 +5295,13 @@ mod tests {
         assert!(!badges.contains_key(&id(&their_deputy_sk)));
     }
 
-    /// "Cannot ban you" must not lie. A ban cascades to the banned member's
-    /// whole invite subtree, so a deputy who cannot ban the viewer DIRECTLY but
-    /// can ban the viewer's inviter still gets the viewer removed.
-    ///
-    /// Room: `owner -> alpha -> parent -> viewer`. `alpha` deputizes `mod`, and
-    /// the viewer ALSO deputizes `mod` — which is exactly the configuration the
-    /// badge advertises as "you're protected". `is_ban_authorized(mod, viewer)`
-    /// denies (step 4 guardrail), but `is_ban_authorized(mod, parent)` grants
-    /// (step 5, alpha is parent's ancestor), and banning `parent` sweeps the
-    /// viewer out with them.
+    /// "Cannot ban you" must not lie. Room: `owner -> alpha -> parent ->
+    /// viewer`. `alpha` deputizes `mod`, and the viewer ALSO deputizes `mod`.
+    /// The viewer's own grant does not affect alpha's: `mod` can ban the
+    /// viewer directly (step 4, alpha is the viewer's ancestor) and can ban
+    /// `parent`, whose ban cascades to the viewer. The tooltip must say so.
     #[test]
-    fn can_ban_viewer_accounts_for_cascading_bans() {
+    fn viewer_deputizing_a_moderator_is_not_protected_from_them() {
         use river_core::room_state::member::MembersV1;
         use river_core::room_state::member_info::MemberInfoV1;
 
@@ -4737,8 +5329,7 @@ mod tests {
                 signed_member_info(&owner_sk, "Owner", vec![]),
                 signed_member_info(&alpha_sk, "Alpha", vec![id(&mod_sk)]),
                 signed_member_info(&parent_sk, "Parent", vec![]),
-                // The viewer deputizes the moderator, which under the contract
-                // makes a DIRECT ban of the viewer inert.
+                // The viewer also deputizes the moderator; alpha's grant stands.
                 signed_member_info(&viewer_sk, "Viewer", vec![id(&mod_sk)]),
                 signed_member_info(&mod_sk, "Mod", vec![]),
             ],
@@ -4746,19 +5337,18 @@ mod tests {
         let secrets: HashMap<u32, [u8; 32]> = HashMap::new();
         let members_by_id = members.members_by_member_id();
 
-        // Precondition: the direct ban really is denied. Without this the test
-        // would pass for the wrong reason.
+        // The direct ban is authorized by alpha's grant...
         assert!(
-            !MembersV1::is_ban_authorized(
+            MembersV1::is_ban_authorized(
                 id(&mod_sk),
                 viewer_id,
                 &members_by_id,
                 &member_info,
                 owner_id
             ),
-            "precondition: a direct ban of the viewer must be denied here"
+            "the viewer listing mod does not void alpha's grant over the viewer"
         );
-        // ...but the ancestor ban is not.
+        // ...and so is the ban of the viewer's inviter, which cascades.
         assert!(MembersV1::is_ban_authorized(
             id(&mod_sk),
             id(&parent_sk),
@@ -4773,8 +5363,8 @@ mod tests {
         assert_eq!(
             badge.can_ban_viewer,
             Some(true),
-            "the tooltip must not promise safety from someone who can remove \
-             the viewer by banning their inviter"
+            "the tooltip must not promise safety from someone who can ban \
+             the viewer"
         );
     }
 
@@ -5132,7 +5722,8 @@ mod tests {
             .iter()
             .position(|l| l.contains("\"data-testid\": \"member-item-"))
             .expect("the row");
-        let row_lines = &lines[row_start..(row_start + 40).min(lines.len())];
+        // The row, its avatar, name and badges, with their comments.
+        let row_lines = &lines[row_start..(row_start + 60).min(lines.len())];
 
         let button_line = row_lines
             .iter()
@@ -7147,6 +7738,45 @@ mod tests {
             &src[start..end]
         }
 
+        // --- Newcomer rows -----------------------------------------------
+        // The Newcomers group asks the same question for the same reason: a
+        // newcomer may take any name, so one named like the owner or a deputy
+        // must carry the warning. Scoped to `newcomer_rows`.
+        let newcomer_rows_src = between(
+            members_src,
+            "fn newcomer_rows(",
+            "#[component]\npub fn MemberList()",
+            "newcomer_rows",
+        );
+        assert!(
+            squashed(newcomer_rows_src).contains(
+                "impersonation_warning_for_display( &impersonation, n.id, &name, \
+                 privilege_in_view(n.id, owner_id, &deputy_badges), )"
+            ),
+            "newcomer rows no longer pass the newcomer's own id (and privilege) \
+             to `impersonation_warning_for_display`"
+        );
+        let checker_at = newcomer_rows_src
+            .find("impersonation_checker_for_viewer(")
+            .expect("newcomer_rows builds an impersonation checker");
+        assert!(
+            checker_at
+                < newcomer_rows_src
+                    .find(".map(|n|")
+                    .expect("the per-newcomer loop"),
+            "the checker must be built once, before the per-newcomer loop"
+        );
+        let render = between(
+            members_src,
+            "for row in newcomer_list {",
+            "// Action buttons - fixed at bottom",
+            "newcomer row render",
+        );
+        assert!(
+            render.contains("newcomer-impersonation-warning") && render.contains("row.warning"),
+            "the newcomer row no longer renders its impersonation warning"
+        );
+
         // --- Member list -------------------------------------------------
         let member_memo = between(
             members_src,
@@ -7236,7 +7866,7 @@ mod tests {
         let group_fn = between(
             conversation,
             "fn group_messages(",
-            "\n/// Format an event summary",
+            "\n/// A join notice's names",
             "group_messages",
         );
         assert!(
@@ -7265,20 +7895,17 @@ mod tests {
             conversation.contains("impersonation_checker_for_viewer("),
             "the conversation no longer builds an impersonation checker"
         );
-        // The rendered element, anchored on its test id.
-        assert!(
-            conversation.contains("\"data-testid\": \"message-author-impersonation-warning\""),
-            "the message author line no longer renders the warning element"
+        // The rendered element, anchored on its call, and the glyph it renders
+        // (the browser side is impersonation-warning.spec.ts).
+        let author_warning = between(
+            conversation,
+            "name_mark(\"message-author-impersonation-warning\"",
+            "\n",
+            "author-line warning element",
         );
         assert!(
-            between(
-                conversation,
-                "\"data-testid\": \"message-author-impersonation-warning\"",
-                "// Deputy shield.",
-                "author-line warning element",
-            )
-            .contains("WARNING_GLYPH"),
-            "the author-line warning element no longer renders the warning glyph"
+            author_warning.contains("WARNING_GLYPH"),
+            "the message author line no longer renders the warning glyph"
         );
 
         // --- Member-info modal -------------------------------------------
@@ -7309,5 +7936,197 @@ mod tests {
             "the member-info modal no longer renders the warning's explanation \
              element"
         );
+
+        // --- Reaction owner list (freenet/river#714) ---------------------
+        let marks = between(
+            conversation,
+            "fn reaction_owner_marks(",
+            "\n#[component]\nfn MessageGroupComponent(",
+            "reaction_owner_marks",
+        );
+        assert!(
+            squashed(marks).contains(
+                "impersonation_warning_for_display( impersonation, reactor_id, display_name, \
+                 privilege_in_view(reactor_id, owner_id, deputy_badges), )"
+            ),
+            "the reactor list helper no longer passes the reactor's own id"
+        );
+        assert!(
+            squashed(conversation).contains(
+                "reaction_owner_marks( *reactor_id, &name, impersonation, owner_id, \
+                 deputy_badges, )"
+            ),
+            "the reactor list call site no longer passes `*reactor_id`. Passing \
+             the viewer id would flag the real owner"
+        );
+        // The element is rendered by `reactor_marks`, which a chip's reactor
+        // list calls.
+        let reactor_marks = between(conversation, "fn reactor_marks(", "\n}\n", "reactor_marks");
+        assert!(
+            reactor_marks.contains("name_mark(\"reaction-owner-impersonation-warning\""),
+            "the reactor list no longer renders the warning element"
+        );
+        assert!(
+            conversation.contains("{reactor_marks(reactor)}"),
+            "a reaction chip's reactor list no longer renders a reactor's marks"
+        );
+    }
+
+    /// #768 review A7: the import modal's fallible signal reads follow
+    /// dioxus-signal-safety.md: the anchor first, a nudge on every degraded
+    /// branch (ROOMS, the journal-gate version, the load state). Otherwise a
+    /// contended read leaves the modal unsubscribed and Import disabled.
+    #[test]
+    fn the_import_modal_anchors_and_nudges_its_fallible_reads() {
+        let src: String = crate::util::strip_comments(include_str!("members.rs"))
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let anchor = src
+            .find("crate::util::signal_guard::anchor();ifROOMS.try_read().is_err(){")
+            .expect("anchor before the ROOMS read");
+        let body = &src[anchor..anchor + 1200];
+        assert!(body.contains("JOURNAL_GATE_VERSION.try_read().is_err(){crate::util::signal_guard::schedule_nudge();}"));
+        assert!(body.contains("Err(_)=>{crate::util::signal_guard::schedule_nudge();false}"));
+        assert!(
+            body.matches("schedule_nudge();").count() >= 3,
+            "every fallible read nudges"
+        );
+    }
+
+    mod newcomer_rows_tests {
+        use super::super::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+
+        fn key(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+
+        fn id(n: u8) -> MemberId {
+            MemberId::from(&key(n).verifying_key())
+        }
+
+        fn entry(sk: &SigningKey) -> AuthorizedProvisionalMember {
+            AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: sk.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: sk.sign(b"test"),
+            }
+        }
+
+        /// A public room owned by key 1, nicknamed "Nick", with newcomers 5, 6 and
+        /// 7 in that order. Everyone is nameless except where a test names them.
+        fn room() -> (crate::room_data::RoomData, VerifyingKey) {
+            let owner = key(1);
+            let mut rooms = crate::room_data::Rooms {
+                map: HashMap::new(),
+                current_room_key: None,
+                removed_rooms: HashSet::new(),
+                notification_modes: HashMap::new(),
+                migrated_rooms: Vec::new(),
+                room_order: Vec::new(),
+            };
+            let vk =
+                rooms.create_new_room_with_name(owner.clone(), "R".into(), "Nick".into(), false);
+            let mut room = rooms.map.remove(&vk).expect("the room");
+            for n in [5, 6, 7] {
+                room.room_state.provisional.entries.push(entry(&key(n)));
+            }
+            (room, vk)
+        }
+
+        fn name(room: &mut crate::room_data::RoomData, n: u8, text: &str) {
+            room.room_state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new(
+                    MemberInfo::new_public(id(n), 1, text.into()),
+                    &key(n),
+                ));
+        }
+
+        /// `newcomer_rows` reads the avatar salt, a global signal.
+        fn in_runtime(f: impl FnOnce()) {
+            let dom = VirtualDom::new(|| rsx! {});
+            dom.in_scope(ScopeId::ROOT, f);
+        }
+
+        fn ids(rows: &[NewcomerRow]) -> Vec<MemberId> {
+            rows.iter().map(|r| r.id).collect()
+        }
+
+        /// The reader's own row first, the rest in the room's order, and a
+        /// newcomer who published no name reads as an unknown member.
+        #[test]
+        fn own_row_first_then_the_rooms_order_and_nameless_newcomers_are_unknown() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                room.self_sk = Some(key(7));
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(ids(&rows), vec![id(7), id(5), id(6)]);
+                assert!(rows[0].is_self && !rows[1].is_self && !rows[2].is_self);
+                assert!(rows
+                    .iter()
+                    .all(|r| r.name == crate::util::display_name::UNKNOWN_MEMBER));
+                // A newcomer is not offered a ban, on anyone.
+                assert!(rows.iter().all(|r| !r.can_ban));
+            });
+        }
+
+        /// Only the owner (or the owner's deputy) with a key to sign with is offered
+        /// the ban: a device that holds just the public key is not.
+        #[test]
+        fn the_ban_needs_the_owner_or_a_deputy_and_a_signing_key() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                room.self_sk = Some(key(1));
+                let rows = newcomer_rows(&room, &owner);
+                assert!(rows.iter().all(|r| r.can_ban && !r.is_self));
+                // The same owner, but this device holds only the public half.
+                room.self_sk = None;
+                room.self_vk = Some(key(1).verifying_key());
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(rows.len(), 3);
+                assert!(rows.iter().all(|r| !r.can_ban), "no key to sign with");
+            });
+        }
+
+        #[test]
+        fn the_search_keeps_the_newcomers_whose_name_matches() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                name(&mut room, 5, "Alice");
+                name(&mut room, 6, "Bob");
+                let rows = newcomer_rows(&room, &owner);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "")), ids(&rows));
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "ali")), vec![id(5)]);
+                assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "b")), vec![id(6)]);
+                assert!(filter_newcomer_rows(rows, "zzz").is_empty());
+            });
+        }
+
+        /// A newcomer named like the room owner is warned about, exactly as a member
+        /// or a conversation author would be; an honest name is not.
+        #[test]
+        fn a_newcomer_named_like_the_owner_carries_the_impersonation_warning() {
+            in_runtime(|| {
+                let (mut room, owner) = room();
+                name(&mut room, 5, "Nick"); // the owner's own nickname
+                name(&mut room, 6, "Somebody Else");
+                room.self_sk = Some(key(7));
+                let rows = newcomer_rows(&room, &owner);
+                let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row");
+                assert!(by_id(5).warning.is_some(), "named like the owner");
+                assert!(by_id(6).warning.is_none());
+                assert!(by_id(7).warning.is_none());
+            });
+        }
     }
 }

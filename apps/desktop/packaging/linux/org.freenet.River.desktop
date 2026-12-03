@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=River
+GenericName=Chat
+Comment=Decentralized group chat on Freenet
+Exec=river
+Icon=river
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+# The window's app id (set in src/main.rs), so panels match the window to this entry.
+StartupWMClass=org.freenet.River

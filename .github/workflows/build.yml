@@ -9,12 +9,41 @@ on:
       - develop
       - 'releases/**'
 
+# Least-privilege floor for the whole workflow: these jobs need to read the
+# repo and nothing else. Without this block they inherit the org default,
+# which is `write` (see /orgs/freenet/actions/permissions/workflow), so every
+# job gets a GITHUB_TOKEN able to push contents, packages and deployments.
+# That blast radius is worth closing now the jobs run on a third-party runner.
+# Same idiom as release-riverctl.yml: set a read-only floor here and elevate
+# per-job where a job genuinely needs more (see `claude-ci-analysis` below,
+# which declares its own block and is unaffected by this floor).
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# Cancel a pull request's run when a newer push to the same PR supersedes it;
+# only the newest commit's result can gate a merge. In Oct-Nov 2026, 206 of 516
+# PR runs were superseded while still running (freenet/freenet-core#6244).
+# Every other event gets a group of its own (run_id), so pushes to main and
+# release branches are never cancelled or queued behind one another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
-    runs-on: freenet-default-runner
+    # Ubicloud, NOT a GitHub-hosted larger runner. GitHub bills larger
+    # runners (`freenet-default-runner`, an 8-core/32GB org runner) at
+    # $0.022/min even on PUBLIC repos -- the free-minutes discount that zeroes
+    # every other line on our bill never applies to them. In July 2026 that one
+    # label was the ONLY billed item on the whole org invoice: $221.25 of a
+    # $1,767.51 gross usage figure, all of it from this repo, while
+    # freenet-core's $1,525.77 of gross usage billed $0 because it runs on
+    # Ubicloud. Same 8-core class of machine, off GitHub's meter.
+    # Do not move these jobs back to a larger-runner label.
+    runs-on: ubicloud-standard-8
 
     steps:
     - uses: actions/checkout@v3
@@ -33,40 +62,60 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target/
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-cargo-
     
-    - name: Cache cargo-make
-      uses: actions/cache@v3
-      with:
-        path: ~/.cargo/bin/cargo-make
-        key: ${{ runner.os }}-cargo-make
-    
+    # Prebuilt binary rather than `cargo install`: compiling cargo-make from
+    # source broke when its `zip ^2` dependency was yanked from crates.io, and
+    # `--force` meant every run recompiled it regardless of the cache.
     - name: Install cargo-make
-      uses: actions-rs/cargo@v1
+      uses: taiki-e/install-action@v2
       with:
-        command: install
-        args: --force cargo-make
+        tool: cargo-make@0.37.24
+        # Fail loudly if no prebuilt binary exists rather than silently
+        # falling back to the source build this step exists to avoid.
+        fallback: none
 
     - name: Install cargo-binstall
       uses: taiki-e/install-action@cargo-binstall
+
+    - name: Read the locked dioxus version
+      id: dioxus-version
+      # `dx` must match the dioxus crate exactly. A newer or older CLI prints
+      # "dx and dioxus versions are incompatible" and then builds anyway, so
+      # the suite would test a bundle the publish (made with the matching dx)
+      # never ships. Read the RESOLVED version from Cargo.lock, not the
+      # requirement in ui/Cargo.toml. The build tasks' check-dx-version
+      # (Makefile.toml) then fails if the installed dx differs.
+      run: |
+        version=$(awk '/^name = "dioxus"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+        if [ "$(printf '%s\n' "$version" | grep -c .)" != 1 ]; then
+          echo "::error::expected exactly one dioxus entry in Cargo.lock, found: ${version:-none}"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Cache Dioxus CLI
       id: cache-dioxus-cli
       uses: actions/cache@v3
       with:
         path: ~/.cargo/bin/dx
-        # Re-key on ui/Cargo.toml so a dioxus version bump invalidates the
-        # cached `dx` rather than pinning it to a stale CLI version forever.
-        key: ${{ runner.os }}-dioxus-cli-${{ hashFiles('ui/Cargo.toml') }}
+        # Keyed on the locked dioxus version, so a bump installs the matching
+        # CLI rather than restoring a stale one.
+        key: ${{ runner.os }}-dioxus-cli-${{ steps.dioxus-version.outputs.version }}
 
     - name: Install Dioxus CLI
-      # Gate on the cache *result*, not on whether the file exists:
-      # freenet-default-runner is self-hosted, so a stale ~/.cargo/bin/dx can
-      # persist from an earlier job even when this key misses (e.g. after a
-      # dioxus bump). A file-existence check would then skip the install and
-      # use the stale CLI; a cache-key miss must always (re)install.
+      # Gate on the cache *result*, not on whether the file exists: a
+      # `dx` on disk is not evidence that it matches THIS key. It may have
+      # been restored by another cache step, shipped in the runner image, or
+      # left by an earlier step, so after a dioxus bump a file-existence check
+      # would skip the install and use the stale CLI. A cache-key miss must
+      # always (re)install. This held on `freenet-default-runner` and still
+      # holds on Ubicloud; it was never a consequence of the runner being
+      # self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
+      # runner, and believing otherwise is what let a billed 8-core machine
+      # sit in this file unnoticed. See the runs-on comment above.
       #
       # Pass GITHUB_TOKEN so binstall makes authenticated GitHub API requests
       # (5000/hr) instead of unauthenticated ones (60/hr). The unauthenticated
@@ -75,10 +124,10 @@ jobs:
       if: steps.cache-dioxus-cli.outputs.cache-hit != 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: cargo binstall -y --force dioxus-cli
+      run: cargo binstall -y --force "dioxus-cli@${{ steps.dioxus-version.outputs.version }}"
 
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '20'
 
@@ -88,10 +137,12 @@ jobs:
 
     # `--locked` asserts the committed Cargo.lock is complete and consistent
     # before any build runs (freenet/river#2776 A1). The lock is the single
-    # source of truth for the dependency graph — including the
-    # rustc-1.94.1-compatible pins (constant_time_eq 0.4.2, which feeds the
-    # contract/delegate WASM via blake3; time 0.3.51, so cookie 0.18.1 in the
-    # room-contract `net` dev-deps compiles). This replaced the old per-run
+    # source of truth for the dependency graph. Two locked versions matter:
+    # constant_time_eq 0.4.2 is kept because it feeds the contract/delegate
+    # WASM via blake3 (a different version could change the WASM bytes); time
+    # 0.3.51 is only in the room-contract `net` dev-deps (not in any WASM). It
+    # was locked so cookie 0.18.1 compiles on a newer rustc; it still builds on
+    # current stable (checked), and nothing caps it, so it may be updated freely. This replaced the old per-run
     # `cargo update --precise` workarounds, which existed only because the lock
     # was gitignored and CI re-resolved every run.
     - name: Prefetch dependencies
@@ -147,6 +198,18 @@ jobs:
       # newly-added file. The named steps are kept for failure attribution.
       run: cargo test -p river-core --tests
 
+    - name: Test fork merges never hit the cleanup pass bound
+      env:
+        RUST_MIN_STACK: 8388608
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target/cleanup-counters
+      # The room contract's validate_state refuses a state cleanup would still
+      # change, so a merge whose cleanup stops at MAX_CLEANUP_PASSES without
+      # converging would be refused. `--cfg river_cleanup_counters` compiles
+      # the pass counter this test asserts on; it is not in any published
+      # build. Own target dir so the changed RUSTFLAGS do not invalidate the
+      # main one.
+      run: RUSTFLAGS="--cfg river_cleanup_counters" cargo test -p river-core --test fork_merge_closure_test
+
     - name: Test riverctl (CLI crate unit tests, incl. #292 recovery)
       env:
         RUST_MIN_STACK: 8388608
@@ -154,6 +217,14 @@ jobs:
       # riverctl carries native unit tests (legacy-key derivation parity,
       # upgrade-chain cycle guards). No prior step ran or even compiled them.
       run: cargo test -p riverctl --lib
+
+    - name: Clippy riverctl (no unrounded clock in signed values)
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # cli/clippy.toml bans SystemTime::now: a signed time must go through
+      # signed_time::now so Windows clients can verify it (freenet/river#971).
+      # Only that lint is denied here; nothing else in clippy gates this crate.
+      run: cargo clippy -p riverctl --all-targets --locked -- -A clippy::all -D clippy::disallowed_methods
 
     - name: Test river-core lib (room_state, crypto, CRDT unit tests)
       env:
@@ -205,7 +276,9 @@ jobs:
       # example-data feature, so the featureless run above never executes
       # them. Without this step a fixture regression that vacuates the
       # windowing Playwright specs would pass CI silently.
-      run: cargo test -p river-ui --bins --features example-data,no-sync
+      run: |
+        cargo test -p river-ui --bins --features example-data,no-sync
+        cargo test -p river-ui --bins --features example-data,no-sync,open-admission-ui
 
     - name: Test chat-delegate (delegate dispatch, CAS envelopes, room subscription)
       env:
@@ -253,13 +326,42 @@ jobs:
       # tool and the verifying contract agree on the parameter encoding.
       run: cargo test -p web-container-contract -p web-container-tool
 
+    - name: Test publish guards (forward-only counter + read-back)
+      # The publish path is shell inside cargo-make script blocks, so its
+      # tests are shell too. This asserts that no publish task rolls the
+      # web-container version counter back on a failed publish -- the step
+      # that handed a retry an already-used version and forked the site on
+      # 2026-08-04 -- and that the post-publish read-back classifies what the
+      # network answered without ever failing the publish. A guard no job runs
+      # is a guard that passes by default (freenet/river#614).
+      run: ./scripts/tests/publish-guards-test.sh
+
+    - name: Test the desktop release gate (verify-release.sh)
+      # The gate that decides whether a river-desktop-v* tag may be released
+      # runs only when a tag is pushed, so this is the only place it runs
+      # before a release. It checks the tag version, main ancestry, that the
+      # baked-in WASM matches the last published web UI, and that the WASM
+      # hashes match pointer-records.toml. Same reasoning as above
+      # (freenet/river#614).
+      run: ./scripts/tests/verify-release-test.sh
+
+    - name: Test release-notes previous-tag selection
+      # --notes-start-tag for the riverctl and desktop releases; also tag-only.
+      run: ./scripts/tests/previous-tag-test.sh
+
   ui-playwright-tests:
-    runs-on: freenet-default-runner
+    # Ubicloud, NOT a GitHub-hosted larger runner -- see the `build` job above.
+    runs-on: ubicloud-standard-8
 
     steps:
     - uses: actions/checkout@v3
       with:
         submodules: recursive
+
+    - name: Test Playwright bundle provenance guards
+      # Guards against serving cached target/ output as this build's; runs
+      # before the expensive installs because it needs none of them.
+      run: ./scripts/tests/playwright-bundle-provenance-test.sh
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -273,40 +375,60 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target/
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-cargo-
 
-    - name: Cache cargo-make
-      uses: actions/cache@v3
-      with:
-        path: ~/.cargo/bin/cargo-make
-        key: ${{ runner.os }}-cargo-make
-
+    # Prebuilt binary rather than `cargo install`: compiling cargo-make from
+    # source broke when its `zip ^2` dependency was yanked from crates.io, and
+    # `--force` meant every run recompiled it regardless of the cache.
     - name: Install cargo-make
-      uses: actions-rs/cargo@v1
+      uses: taiki-e/install-action@v2
       with:
-        command: install
-        args: --force cargo-make
+        tool: cargo-make@0.37.24
+        # Fail loudly if no prebuilt binary exists rather than silently
+        # falling back to the source build this step exists to avoid.
+        fallback: none
 
     - name: Install cargo-binstall
       uses: taiki-e/install-action@cargo-binstall
+
+    - name: Read the locked dioxus version
+      id: dioxus-version
+      # `dx` must match the dioxus crate exactly. A newer or older CLI prints
+      # "dx and dioxus versions are incompatible" and then builds anyway, so
+      # the suite would test a bundle the publish (made with the matching dx)
+      # never ships. Read the RESOLVED version from Cargo.lock, not the
+      # requirement in ui/Cargo.toml. The build tasks' check-dx-version
+      # (Makefile.toml) then fails if the installed dx differs.
+      run: |
+        version=$(awk '/^name = "dioxus"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+        if [ "$(printf '%s\n' "$version" | grep -c .)" != 1 ]; then
+          echo "::error::expected exactly one dioxus entry in Cargo.lock, found: ${version:-none}"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Cache Dioxus CLI
       id: cache-dioxus-cli
       uses: actions/cache@v3
       with:
         path: ~/.cargo/bin/dx
-        # Re-key on ui/Cargo.toml so a dioxus version bump invalidates the
-        # cached `dx` rather than pinning it to a stale CLI version forever.
-        key: ${{ runner.os }}-dioxus-cli-${{ hashFiles('ui/Cargo.toml') }}
+        # Keyed on the locked dioxus version, so a bump installs the matching
+        # CLI rather than restoring a stale one.
+        key: ${{ runner.os }}-dioxus-cli-${{ steps.dioxus-version.outputs.version }}
 
     - name: Install Dioxus CLI
-      # Gate on the cache *result*, not on whether the file exists:
-      # freenet-default-runner is self-hosted, so a stale ~/.cargo/bin/dx can
-      # persist from an earlier job even when this key misses (e.g. after a
-      # dioxus bump). A file-existence check would then skip the install and
-      # use the stale CLI; a cache-key miss must always (re)install.
+      # Gate on the cache *result*, not on whether the file exists: a
+      # `dx` on disk is not evidence that it matches THIS key. It may have
+      # been restored by another cache step, shipped in the runner image, or
+      # left by an earlier step, so after a dioxus bump a file-existence check
+      # would skip the install and use the stale CLI. A cache-key miss must
+      # always (re)install. This held on `freenet-default-runner` and still
+      # holds on Ubicloud; it was never a consequence of the runner being
+      # self-hosted. `freenet-default-runner` was a GitHub-HOSTED larger
+      # runner, and believing otherwise is what let a billed 8-core machine
+      # sit in this file unnoticed. See the runs-on comment above.
       #
       # Pass GITHUB_TOKEN so binstall makes authenticated GitHub API requests
       # (5000/hr) instead of unauthenticated ones (60/hr). The unauthenticated
@@ -315,10 +437,10 @@ jobs:
       if: steps.cache-dioxus-cli.outputs.cache-hit != 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: cargo binstall -y --force dioxus-cli
+      run: cargo binstall -y --force "dioxus-cli@${{ steps.dioxus-version.outputs.version }}"
 
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '20'
 
@@ -337,33 +459,24 @@ jobs:
     # Build from the committed Cargo.lock (freenet/river#2776 A1). The old
     # `cargo generate-lockfile` + `cargo update --precise` dance re-resolved the
     # graph from scratch every run; it existed only because the lock was
-    # gitignored. The committed lock now carries the rustc-1.94.1-compatible
-    # pins, so no per-run patching is needed.
+    # gitignored. The committed lock carries the reviewed versions, so no
+    # per-run patching is needed.
     - name: Build UI with example data
       run: cargo make build-ui-example-no-sync
 
-    - name: Start dev server and wait for readiness
-      run: |
-        cd ui && dx serve --port 8082 --features example-data,no-sync &
-        echo "Waiting for dev server to serve the app..."
-        SERVER_READY=false
-        for i in $(seq 1 90); do
-          if curl -s http://localhost:8082 2>/dev/null | grep -q "river-ui"; then
-            echo "Server ready after $((i * 3))s"
-            sleep 5
-            SERVER_READY=true
-            break
-          fi
-          sleep 3
-        done
-        if [ "$SERVER_READY" != "true" ]; then
-          echo "ERROR: Dev server failed to start within 270s"
-          exit 1
-        fi
+    # Serves the build just made and checks it is this build's output; see
+    # scripts/serve-playwright-ui.sh and the provenance suite run earlier.
+    - name: Serve the built UI and wait for readiness
+      run: ./scripts/serve-playwright-ui.sh
 
     - name: Run Playwright tests
       run: npx playwright test
       working-directory: ./ui/tests
+      env:
+        PLAYWRIGHT_BASE_URL: http://127.0.0.1:8082
+        # The bundle above is built with `open-admission-ui`; the "Anyone can join"
+        # specs fail rather than skip if it is missing.
+        RIVER_EXPECT_OPEN_ADMISSION_UI: "1"
 
     # `always()`, not `failure()`: with `retries: 2` an intermittent test is
     # reported as "flaky" and the job still succeeds, so a `failure()` guard
@@ -374,7 +487,7 @@ jobs:
     # this is a no-op.
     - name: Upload test results
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: playwright-report
         path: ui/tests/test-results/

@@ -1,6 +1,7 @@
 use crate::room_state::member::MemberId;
 use crate::room_state::privacy::{PrivacyMode, SecretVersion};
 use crate::room_state::ChatRoomParametersV1;
+use crate::signed_time::SignedTime;
 use crate::util::sign_struct;
 use crate::util::{truncated_base64, verify_struct};
 use crate::ChatRoomStateV1;
@@ -10,7 +11,6 @@ use freenet_scaffold::ComposableState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::time::SystemTime;
 
 /// Ciphertext overhead added by AES-256-GCM (`encrypt_with_symmetric_key`):
 /// the 16-byte authentication tag appended to the plaintext. The nonce lives
@@ -39,15 +39,16 @@ pub struct MessagesV1 {
     pub actions_state: MessageActionsState,
 }
 
-/// The total order [`MessagesV1::apply_delta`] retains by: it sorts ascending
-/// on `(time, id)` and keeps the newest `max_recent_messages`, so this key
-/// alone decides whether a message survives a merge.
+/// The total order the `max_recent_messages` cap retains by: messages sort
+/// ascending on `(time, id)` and `post_apply_cleanup` keeps the newest
+/// `max_recent_messages` of those whose authors it keeps, so this key
+/// decides which of them survives a merge.
 ///
 /// `id` breaks ties deterministically; without it two messages sharing a
 /// timestamp would order differently on different peers.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct MessageOrderKey {
-    pub time: SystemTime,
+    pub time: SignedTime,
     pub id: MessageId,
 }
 
@@ -57,8 +58,8 @@ pub struct MessageOrderKey {
 ///
 /// # Why this exists
 ///
-/// `apply_delta` DROPS the oldest messages over `max_recent_messages`, which
-/// makes the merge non-monotonic: without a horizon, `delta` is a pure
+/// The merge (`post_apply_cleanup`) DROPS the oldest messages over
+/// `max_recent_messages`, which makes the merge non-monotonic: without a horizon, `delta` is a pure
 /// "everything you don't have" set-difference, so a peer holding an older
 /// window re-offers the same messages on every fan-out, the receiver re-prunes
 /// them, and neither side's summary ever changes. `delta` never returns `None`,
@@ -91,9 +92,9 @@ pub enum RetentionHorizon {
     OldestRetained(MessageOrderKey),
     /// `max_recent_messages == 0`: the peer retains no messages at all.
     ///
-    /// `AuthorizedConfigurationV1::apply_delta` rejects a zero cap, but
-    /// `verify` does not, so an owner-signed zero can still arrive on the
-    /// full-state path. Represented explicitly rather than folded into
+    /// A configuration with a zero cap fails the value checks and ranks below
+    /// every valid one, but `verify` does not check it, so an owner-signed
+    /// zero can still be held after a full-state PUT. Represented explicitly rather than folded into
     /// `OldestRetained` so the sender suppresses the delta instead of looping
     /// against a peer that keeps nothing.
     Closed,
@@ -114,6 +115,16 @@ pub struct MessagesSummary {
     pub horizon: RetentionHorizon,
 }
 
+/// One delta may carry `max(max_recent_messages, MIN_MESSAGES_DELTA_BOUND)`
+/// messages. See `MessagesV1::apply_delta`.
+const MIN_MESSAGES_DELTA_BOUND: usize = 1_000;
+
+/// The most NEW messages one delta may carry under `max_recent_messages`:
+/// `max(max_recent_messages, 1000)`. See `MessagesV1::apply_delta`.
+pub fn messages_work_bound(max_recent_messages: usize) -> usize {
+    max_recent_messages.max(MIN_MESSAGES_DELTA_BOUND)
+}
+
 impl ComposableState for MessagesV1 {
     type ParentState = ChatRoomStateV1;
     type Summary = MessagesSummary;
@@ -127,6 +138,9 @@ impl ComposableState for MessagesV1 {
     ) -> Result<(), String> {
         let members_by_id = parent_state.members.members_by_member_id();
         let owner_id = parameters.owner_id();
+        // A provisional author (freenet/river#974): an id with no `members`
+        // record resolves to the key its held entries share.
+        let provisional_keys = parent_state.provisional.key_map();
 
         for message in &self.messages {
             let verifying_key = if message.message.author == owner_id {
@@ -135,6 +149,8 @@ impl ComposableState for MessagesV1 {
             } else if let Some(member) = members_by_id.get(&message.message.author) {
                 // Regular member messages are validated against their member key
                 &member.member.member_vk
+            } else if let Some(Some(key)) = provisional_keys.get(&message.message.author) {
+                key
             } else {
                 return Err(format!(
                     "Message author not found: {:?}",
@@ -211,100 +227,101 @@ impl ComposableState for MessagesV1 {
     ) -> Result<(), String> {
         let max_recent_messages = parent_state.configuration.configuration.max_recent_messages;
         let max_message_size = parent_state.configuration.configuration.max_message_size;
-        let privacy_mode = &parent_state.configuration.configuration.privacy_mode;
+
+        // A new message is kept only if its signature verifies against its
+        // author's key: the owner's for the owner, otherwise the member's in
+        // `parent_state.members` (final by field order). Others are dropped,
+        // as `DirectMessagesV1::apply_delta` does, before the checks below
+        // can reject the delta over them. Held messages are not re-checked,
+        // so the cost follows the delta.
+        let members_by_id = parent_state.members.members_by_member_id();
+        let owner_id = parameters.owner_id();
+        // The provisional field as held at this point of the apply (every
+        // entry that passed arrival, including one in this same delta), so a
+        // new member's first message is accepted with its entry
+        // (freenet/river#974). A non-owner message is accepted when it
+        // verifies under its author's `members` record or under any held
+        // entry for the id that passes the current policy, and skipped
+        // otherwise, never an error. Which of those keys the id ends with is
+        // decided by cleanup (C1, C2, C3) from the merged records, so an
+        // arrival is never skipped over a key cleanup drops.
+        let provisional_keys = parent_state
+            .provisional
+            .admitted_keys(&parent_state.configuration.configuration, &parameters.owner);
+        let has_author_key = |author: &MemberId| {
+            *author == owner_id
+                || members_by_id.contains_key(author)
+                || provisional_keys.contains_key(author)
+        };
+        let signed_by_author = |msg: &AuthorizedMessageV1| {
+            let author = &msg.message.author;
+            if *author == owner_id {
+                return msg.validate(&parameters.owner).is_ok();
+            }
+            members_by_id
+                .get(author)
+                .map(|m| &m.member.member_vk)
+                .into_iter()
+                .chain(provisional_keys.get(author).into_iter().flatten())
+                .any(|key| msg.validate(key).is_ok())
+        };
 
         // Validate message constraints before adding
         if let Some(delta) = delta {
-            for msg in delta {
-                let content = &msg.message.content;
-
-                match content {
-                    RoomMessageBody::Private { secret_version, .. } => {
-                        // In private mode, accept any secret_version that has a
-                        // corresponding signed record in `parent_state.secrets.versions`.
-                        //
-                        // Previously this required `secret_version == current_version`
-                        // AND `has_complete_distribution` to be true for every current
-                        // member. That was too strict in two ways:
-                        //
-                        // 1. **Strict-version mismatch (Bug #3, Ivvor's repro):** if the
-                        //    owner has rotated to v_new (e.g. after a ban or membership
-                        //    churn) and sends a message at v_new, but the invitee's
-                        //    secrets-state hasn't caught up yet (still at v_old, or has
-                        //    v_old + v_new but `current_version` is still v_old), the
-                        //    composable `apply_delta` short-circuited via `?` and dropped
-                        //    the entire delta — including the message itself,
-                        //    membership updates, and any secrets-delta in the same
-                        //    payload. The invitee's UI would never even see the
-                        //    encrypted message; back-fill became impossible.
-                        //
-                        // 2. **Complete-distribution freeze:** a single member missing a
-                        //    blob at `current_version` froze the entire room for
-                        //    messages, with no recovery path unless that member came
-                        //    online and the owner re-issued blobs.
-                        //
-                        // Author safety is already enforced by `MessagesV1::verify`'s
-                        // member-or-owner signature check (see lines 47-66 above) and by
-                        // `ChatRoomStateV1::post_apply_cleanup`'s ban sweep. The
-                        // secret_version → version-record cross-check below ensures
-                        // the message references a real, owner-signed version, so a
-                        // malicious peer can't inject ciphertext at a fabricated
-                        // version number.
-                        //
-                        // **Trade-off acknowledged (Codex review, 2026-05-17):** this
-                        // relaxation permits a member with a stale client to send a
-                        // message encrypted at an older `secret_version` AFTER the
-                        // room has rotated. Members previously holding that older
-                        // secret (e.g. banned members) could still decrypt such a
-                        // message. We accept this because:
-                        //   - banned members already hold the plaintext of ALL
-                        //     messages sent during the old version's tenure, so the
-                        //     marginal post-rotation exposure is small and bounded
-                        //     by how quickly senders catch up to the latest version;
-                        //   - the alternative (`secret_version == current_version`,
-                        //     i.e. the pre-fix rule) is what produced Bug #3 in the
-                        //     first place — receivers whose own state lagged the
-                        //     sender's `current_version` dropped every message they
-                        //     received, including legitimate ones from non-stale
-                        //     senders;
-                        //   - confidentiality of post-rotation messages is properly
-                        //     enforced at the SENDER, not the contract: senders
-                        //     should always encrypt with the latest secret they
-                        //     have. PR B will add the UI back-fill needed for
-                        //     stragglers to rotate forward.
-                        if *privacy_mode == PrivacyMode::Private
-                            && !parent_state
-                                .secrets
-                                .versions
-                                .iter()
-                                .any(|v| v.record.version == *secret_version)
-                        {
-                            return Err(format!(
-                                "Private message references unknown secret version {}",
-                                secret_version
-                            ));
-                        }
-                    }
-                    RoomMessageBody::Public { .. } => {
-                        // In private mode, reject public messages (everything must be encrypted)
-                        // Exception: event messages (joins, etc.) contain no sensitive content
-                        if *privacy_mode == PrivacyMode::Private && !content.is_event() {
-                            return Err("Cannot send public messages in private room".to_string());
-                        }
-                    }
-                }
+            // A bound on the compute work one delta can cause, not a room
+            // rule: each message costs a signature check. A delta derived
+            // from a peer's held messages never exceeds that peer's
+            // `max_recent_messages`. A peer still holding more from before a
+            // big `max_recent_messages` reduction offers only messages above
+            // this peer's retention horizon, and is refused at worst until it
+            // receives the new configuration and trims its own set.
+            //
+            // Only NEW messages count: one this peer already holds (by id,
+            // which is what the summary and `delta` compare) costs no check,
+            // so a re-delivered message never pushes a delta over the bound
+            // (freenet/river#703). A raw length past held + bound is refused
+            // before any per-record work.
+            let work_bound = messages_work_bound(max_recent_messages);
+            if !crate::room_state::work_bounds::lifted()
+                && delta.len() > self.messages.len().saturating_add(work_bound)
+            {
+                return Err(format!(
+                    "Messages delta of {} exceeds {}",
+                    delta.len(),
+                    work_bound
+                ));
             }
-
-            // Deduplicate by message ID to prevent duplicate messages from race conditions
-            let existing_ids: std::collections::HashSet<_> =
+            let held_ids: std::collections::HashSet<MessageId> =
                 self.messages.iter().map(|m| m.id()).collect();
-            self.messages.extend(
-                delta
-                    .iter()
-                    .filter(|msg| !existing_ids.contains(&msg.id()))
-                    .cloned(),
-            );
+            let new_count = delta.iter().filter(|m| !held_ids.contains(&m.id())).count();
+            if !crate::room_state::work_bounds::lifted() && new_count > work_bound {
+                return Err(format!(
+                    "Messages delta of {} new messages exceeds {}",
+                    new_count, work_bound
+                ));
+            }
+            // Held messages (by id, as the summary and `delta` compare them)
+            // and repeats inside this delta are filtered before any
+            // signature is checked; a message this room cannot admit (see
+            // `admissible_in_room`) is skipped, not an error, and one already
+            // held is dropped below.
+            let mut in_delta = std::collections::HashSet::new();
+            let admitted: Vec<&AuthorizedMessageV1> = delta
+                .iter()
+                .filter(|msg| !held_ids.contains(&msg.id()))
+                .filter(|msg| in_delta.insert(crate::util::record_digest(*msg)))
+                .filter(|msg| signed_by_author(msg))
+                .filter(|msg| admissible_in_room(msg, parent_state))
+                .collect();
+            self.messages.extend(admitted.into_iter().cloned());
         }
+
+        // A message held twice (a state `verify` accepts but no apply
+        // produces) is kept once, so a peer holding the copy and one that
+        // does not end in the same state (freenet/river#703).
+        let mut seen = std::collections::HashSet::new();
+        self.messages
+            .retain(|m| seen.insert(crate::util::record_digest(m)));
 
         // Always enforce message constraints
         // Ensure there are no messages over the size limit
@@ -312,11 +329,11 @@ impl ComposableState for MessagesV1 {
             .retain(|m| m.message.content.content_len() <= max_message_size);
 
         // Ensure all messages are signed by a valid member or the room owner, remove if not
-        let members_by_id = parent_state.members.members_by_member_id();
-        let owner_id = MemberId::from(&parameters.owner);
-        self.messages.retain(|m| {
-            members_by_id.contains_key(&m.message.author) || m.message.author == owner_id
-        });
+        self.messages.retain(|m| has_author_key(&m.message.author));
+
+        // The same admission rule as for arrivals above.
+        self.messages
+            .retain(|m| admissible_in_room(m, parent_state));
 
         // Sort messages by time, with MessageId as secondary sort for deterministic ordering
         // (CRDT convergence requirement - without this, ties produce non-deterministic order)
@@ -327,22 +344,50 @@ impl ComposableState for MessagesV1 {
                 .then_with(|| a.id().cmp(&b.id()))
         });
 
-        // Remove oldest messages if there are too many.
-        //
-        // This removal is what makes the merge non-monotonic, so it MUST stay
+        // The `max_recent_messages` cap is not applied here:
+        // `post_apply_cleanup` applies it after bans and pruning, keeping the
+        // newest by `(time, id)` among the messages whose authors it keeps,
+        // so a message of a member cleanup removes never takes a slot. That
+        // truncation is what makes the merge non-monotonic, so it MUST stay
         // paired with the retention horizon that `summarize` publishes and
-        // `delta` filters on — see [`RetentionHorizon`]. Changing the retention
-        // rule here (a different sort key, a cap on a different axis) without
-        // teaching `retention_horizon` about it re-opens the resend loop.
-        if self.messages.len() > max_recent_messages {
-            self.messages
-                .drain(0..self.messages.len() - max_recent_messages);
-        }
+        // `delta` filters on — see [`RetentionHorizon`].
 
         // Rebuild computed state from action messages
         self.rebuild_actions_state();
 
         Ok(())
+    }
+}
+
+/// Whether `msg`'s body is one this room admits. In a private room: a private
+/// body must cite a secret version the room holds an owner-signed record
+/// for, and a public body must be an event (joins and the like carry nothing
+/// sensitive). A public room admits every body.
+///
+/// `apply_delta` skips arrivals that fail this and drops held messages that
+/// fail it, rather than rejecting the delta. `verify` does not check it, so a
+/// state can hold such a message, and an error on arrival would fail every
+/// merge with a peer holding one (freenet/river#703). Dropping it
+/// where held makes both sides of a merge agree.
+///
+/// History of the private-version rule (Bug #3, Ivvor's repro, and the
+/// Codex review of 2026-05-17): any version with a record is accepted, not
+/// only the current one, because a receiver whose secrets lagged the
+/// sender's otherwise dropped every legitimate message; confidentiality of
+/// post-rotation messages is enforced at the SENDER, which encrypts with the
+/// newest secret it has. The version check stops a message citing a version
+/// that has no owner-signed record.
+fn admissible_in_room(msg: &AuthorizedMessageV1, room: &ChatRoomStateV1) -> bool {
+    if room.configuration.configuration.privacy_mode != PrivacyMode::Private {
+        return true;
+    }
+    match &msg.message.content {
+        RoomMessageBody::Private { secret_version, .. } => room
+            .secrets
+            .versions
+            .iter()
+            .any(|v| v.record.version == *secret_version),
+        content @ RoomMessageBody::Public { .. } => content.is_event(),
     }
 }
 
@@ -976,7 +1021,7 @@ impl fmt::Display for RoomMessageBody {
 pub struct MessageV1 {
     pub room_owner: MemberId,
     pub author: MemberId,
-    pub time: SystemTime,
+    pub time: SignedTime,
     pub content: RoomMessageBody,
 }
 
@@ -985,7 +1030,7 @@ impl Default for MessageV1 {
         Self {
             room_owner: MemberId(FastHash(0)),
             author: MemberId(FastHash(0)),
-            time: SystemTime::UNIX_EPOCH,
+            time: SignedTime::UNIX_EPOCH,
             content: RoomMessageBody::public(String::new()),
         }
     }
@@ -1060,12 +1105,13 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
     use std::time::Duration;
+    use std::time::SystemTime;
 
     fn create_test_message(owner_id: MemberId, author_id: MemberId) -> MessageV1 {
         MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Test message".to_string()),
         }
     }
@@ -1122,7 +1168,7 @@ mod tests {
             MessageV1 {
                 room_owner: owner_id,
                 author: author_id,
-                time: SystemTime::now(),
+                time: SystemTime::now().into(),
                 content: RoomMessageBody::public("original text".to_string()),
             },
             &signing_key,
@@ -1134,7 +1180,7 @@ mod tests {
                 MessageV1 {
                     room_owner: owner_id,
                     author: author_id,
-                    time: SystemTime::now() + Duration::from_secs(1),
+                    time: (SystemTime::now() + Duration::from_secs(1)).into(),
                     content: legacy_action_body(&action),
                 },
                 &signing_key,
@@ -1382,19 +1428,19 @@ mod tests {
         let message1 = MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: base,
+            time: base.into(),
             content: RoomMessageBody::public("Message 1".to_string()),
         };
         let message2 = MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: base + Duration::from_millis(1),
+            time: (base + Duration::from_millis(1)).into(),
             content: RoomMessageBody::public("Message 2".to_string()),
         };
         let message3 = MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: base + Duration::from_millis(2),
+            time: (base + Duration::from_millis(2)).into(),
             content: RoomMessageBody::public("Message 3".to_string()),
         };
 
@@ -1451,6 +1497,9 @@ mod tests {
 
     #[test]
     fn test_messages_apply_delta() {
+        use crate::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        use crate::room_state::ChatRoomStateV1Delta;
+
         // Setup
         let owner_signing_key = SigningKey::generate(&mut OsRng);
         let owner_verifying_key = owner_signing_key.verifying_key();
@@ -1460,17 +1509,30 @@ mod tests {
         let author_verifying_key = author_signing_key.verifying_key();
         let author_id = MemberId::from(&author_verifying_key);
 
-        let mut parent_state = ChatRoomStateV1::default();
-        parent_state.configuration.configuration.max_recent_messages = 3;
-        parent_state.configuration.configuration.max_message_size = 100;
-        parent_state.members.members = vec![crate::room_state::member::AuthorizedMember {
-            member: crate::room_state::member::Member {
+        // The `max_recent_messages` cap is a room rule applied by
+        // `post_apply_cleanup`, so deltas are applied to the whole room. The
+        // author is a member with a valid invitation, so cleanup keeps them
+        // (as the author of the kept messages).
+        let mut room = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: owner_id,
+                    max_recent_messages: 3,
+                    max_message_size: 100,
+                    ..Configuration::default()
+                },
+                &owner_signing_key,
+            ),
+            ..Default::default()
+        };
+        room.members.members = vec![crate::room_state::member::AuthorizedMember::new(
+            crate::room_state::member::Member {
                 owner_member_id: owner_id,
                 invited_by: owner_id,
                 member_vk: author_verifying_key,
             },
-            signature: owner_signing_key.try_sign(&[0; 32]).unwrap(),
-        }];
+            &owner_signing_key,
+        )];
 
         let parameters = ChatRoomParametersV1 {
             owner: owner_verifying_key,
@@ -1481,7 +1543,7 @@ mod tests {
             let message = MessageV1 {
                 room_owner: owner_id,
                 author: author_id,
-                time,
+                time: time.into(),
                 content: RoomMessageBody::public("Test message".to_string()),
             };
             AuthorizedMessageV1::new(message, &author_signing_key)
@@ -1494,16 +1556,19 @@ mod tests {
         let message4 = create_message(now);
 
         // Initial room_state with 2 messages
-        let mut messages = MessagesV1 {
+        room.recent_messages = MessagesV1 {
             messages: vec![message1.clone(), message2.clone()],
             ..Default::default()
         };
 
         // Apply delta with 2 new messages
-        let delta = vec![message3.clone(), message4.clone()];
-        assert!(messages
-            .apply_delta(&parent_state, &parameters, &Some(delta))
-            .is_ok());
+        let delta = ChatRoomStateV1Delta {
+            recent_messages: Some(vec![message3.clone(), message4.clone()]),
+            ..Default::default()
+        };
+        let parent = room.clone();
+        assert!(room.apply_delta(&parent, &parameters, &Some(delta)).is_ok());
+        let messages = &room.recent_messages;
 
         // Check results
         assert_eq!(
@@ -1530,10 +1595,13 @@ mod tests {
 
         // Apply delta with an older message
         let old_message = create_message(now - Duration::from_secs(4));
-        let delta = vec![old_message.clone()];
-        assert!(messages
-            .apply_delta(&parent_state, &parameters, &Some(delta))
-            .is_ok());
+        let delta = ChatRoomStateV1Delta {
+            recent_messages: Some(vec![old_message.clone()]),
+            ..Default::default()
+        };
+        let parent = room.clone();
+        assert!(room.apply_delta(&parent, &parameters, &Some(delta)).is_ok());
+        let messages = &room.recent_messages;
 
         // Check results
         assert_eq!(messages.messages.len(), 3, "Should still have 3 messages");
@@ -1584,7 +1652,7 @@ mod tests {
             MessageV1 {
                 room_owner: owner_id,
                 author: author_id,
-                time: SystemTime::now(),
+                time: SystemTime::now().into(),
                 content: RoomMessageBody::public("short".to_string()),
             },
             &author_sk,
@@ -1593,7 +1661,7 @@ mod tests {
             MessageV1 {
                 room_owner: owner_id,
                 author: author_id,
-                time: SystemTime::now(),
+                time: SystemTime::now().into(),
                 content: RoomMessageBody::public("x".repeat(100)),
             },
             &author_sk,
@@ -1644,14 +1712,14 @@ mod tests {
             room_owner: owner_id,
             author: user1_id,
             content: RoomMessageBody::public("Message from user1".to_string()),
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
         };
 
         let msg2 = MessageV1 {
             room_owner: owner_id,
             author: user2_id,
             content: RoomMessageBody::public("Message from user2".to_string()),
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
         };
 
         let auth_msg1 = AuthorizedMessageV1::new(msg1.clone(), &user1_sk);
@@ -1707,7 +1775,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Original content".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &signing_key);
@@ -1717,7 +1785,7 @@ mod tests {
         let edit_msg = MessageV1 {
             room_owner: owner_id,
             author: author_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::edit(original_id.clone(), "Edited content".to_string()),
         };
         let auth_edit = AuthorizedMessageV1::new(edit_msg, &signing_key);
@@ -1752,7 +1820,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Original content".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &owner_sk);
@@ -1762,7 +1830,7 @@ mod tests {
         let edit_msg = MessageV1 {
             room_owner: owner_id,
             author: other_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::edit(original_id.clone(), "Hacked content".to_string()),
         };
         let auth_edit = AuthorizedMessageV1::new(edit_msg, &other_sk);
@@ -1789,7 +1857,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Will be deleted".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &signing_key);
@@ -1799,7 +1867,7 @@ mod tests {
         let delete_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::delete(original_id.clone()),
         };
         let auth_delete = AuthorizedMessageV1::new(delete_msg, &signing_key);
@@ -1832,7 +1900,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: user1_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("React to me!".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &user1_sk);
@@ -1842,7 +1910,7 @@ mod tests {
         let reaction_msg = MessageV1 {
             room_owner: owner_id,
             author: user2_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::reaction(original_id.clone(), "👍".to_string()),
         };
         let auth_reaction = AuthorizedMessageV1::new(reaction_msg, &user2_sk);
@@ -1851,7 +1919,7 @@ mod tests {
         let reaction_msg2 = MessageV1 {
             room_owner: owner_id,
             author: user1_id,
-            time: SystemTime::now() + Duration::from_secs(2),
+            time: (SystemTime::now() + Duration::from_secs(2)).into(),
             content: RoomMessageBody::reaction(original_id.clone(), "👍".to_string()),
         };
         let auth_reaction2 = AuthorizedMessageV1::new(reaction_msg2, &user1_sk);
@@ -1880,7 +1948,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: user_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Test message".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &user_sk);
@@ -1890,7 +1958,7 @@ mod tests {
         let reaction_msg = MessageV1 {
             room_owner: owner_id,
             author: user_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::reaction(original_id.clone(), "❤️".to_string()),
         };
         let auth_reaction = AuthorizedMessageV1::new(reaction_msg, &user_sk);
@@ -1899,7 +1967,7 @@ mod tests {
         let remove_msg = MessageV1 {
             room_owner: owner_id,
             author: user_id,
-            time: SystemTime::now() + Duration::from_secs(2),
+            time: (SystemTime::now() + Duration::from_secs(2)).into(),
             content: RoomMessageBody::remove_reaction(original_id.clone(), "❤️".to_string()),
         };
         let auth_remove = AuthorizedMessageV1::new(remove_msg, &user_sk);
@@ -1938,7 +2006,7 @@ mod tests {
             MessageV1 {
                 room_owner: owner_id,
                 author: user_id,
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
                 content: RoomMessageBody::public("React to me!".to_string()),
             },
             &user_sk,
@@ -1955,7 +2023,7 @@ mod tests {
                 MessageV1 {
                     room_owner: owner_id,
                     author: user_id,
-                    time,
+                    time: time.into(),
                     content,
                 },
                 &user_sk,
@@ -2014,7 +2082,7 @@ mod tests {
         let original_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Will be deleted".to_string()),
         };
         let auth_original = AuthorizedMessageV1::new(original_msg, &signing_key);
@@ -2024,7 +2092,7 @@ mod tests {
         let delete_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::delete(original_id.clone()),
         };
         let auth_delete = AuthorizedMessageV1::new(delete_msg, &signing_key);
@@ -2033,7 +2101,7 @@ mod tests {
         let edit_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now() + Duration::from_secs(2),
+            time: (SystemTime::now() + Duration::from_secs(2)).into(),
             content: RoomMessageBody::edit(original_id.clone(), "Too late!".to_string()),
         };
         let auth_edit = AuthorizedMessageV1::new(edit_msg, &signing_key);
@@ -2059,7 +2127,7 @@ mod tests {
         let msg1 = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now(),
+            time: SystemTime::now().into(),
             content: RoomMessageBody::public("Hello".to_string()),
         };
         let auth_msg1 = AuthorizedMessageV1::new(msg1, &signing_key);
@@ -2069,7 +2137,7 @@ mod tests {
         let reaction_msg = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now() + Duration::from_secs(1),
+            time: (SystemTime::now() + Duration::from_secs(1)).into(),
             content: RoomMessageBody::reaction(msg1_id, "👍".to_string()),
         };
         let auth_reaction = AuthorizedMessageV1::new(reaction_msg, &signing_key);
@@ -2078,7 +2146,7 @@ mod tests {
         let msg2 = MessageV1 {
             room_owner: owner_id,
             author: owner_id,
-            time: SystemTime::now() + Duration::from_secs(2),
+            time: (SystemTime::now() + Duration::from_secs(2)).into(),
             content: RoomMessageBody::public("World".to_string()),
         };
         let auth_msg2 = AuthorizedMessageV1::new(msg2, &signing_key);
@@ -2113,7 +2181,7 @@ mod measure_tests {
     fn samples() -> Vec<String> {
         vec![
             String::new(),
-            "a".repeat(1),
+            "a".to_string(),
             "a".repeat(23),
             "a".repeat(24),
             "a".repeat(255),

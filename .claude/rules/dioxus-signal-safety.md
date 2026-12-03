@@ -2,6 +2,8 @@
 description: When working on UI components, signal mutations, or Dioxus runtime interactions — required reading for any change under ui/src/components/ or ui/src/util.rs
 globs:
   - ui/src/**/*.rs
+paths:
+  - "ui/src/**/*.rs"
 ---
 
 # Dioxus WASM Signal Safety Rules
@@ -75,10 +77,14 @@ signal that failed.
 Still read an infallible signal before the fallible one where you can. It
 costs nothing and leaves a backup if the nudge channel is ever broken.
 
-`signal_guard`'s pin test enforces the ordering for the memos it lists, but
-it only scans `use_memo(` bodies in an explicit file list — it cannot see
-effects, helper functions, or unlisted files. Do not treat a green pin as
-proof your new site is covered.
+`signal_guard`'s pin tests scan the `use_memo(` and `use_effect(` bodies in
+the files listed in `GUARDED_MEMO_SITES` and `GUARDED_EFFECT_SITES`. In
+every body that calls `try_read(` they check that `signal_guard::anchor`
+comes before the first one and that `schedule_nudge` appears at least as
+often as `try_read(`, and they pin the exact number of such bodies. That is
+a count, not a proof that each nudge sits on its read's failure branch. They
+do not see unlisted files, or a fallible read made inside a helper the body
+calls. Do not treat a green pin as proof your new site is covered.
 
 What actually holds a borrow across a recompute is **not diagnosed**. The
 explanation this file used to give (a write's Drop firing notifications that
@@ -295,3 +301,64 @@ re-renders when the signal driving its open/close state changes), or
 reset per-open `use_signal` scratch state with a `use_effect` keyed on
 that open/close signal. freenet/river#291 (the invite-via-DM picker
 showing the previous invitee's name) was exactly this bug.
+
+## A readiness latch must flip from inside the same macrotask as the work it certifies
+
+A boolean "is X ready" flag that gates a later read of some state MUST be
+set from WITHIN the same deferred macrotask that actually performs the
+write making X ready — never set synchronously alongside code that only
+SCHEDULES that write via `defer()`/`safe_spawn_local()`.
+
+`defer()`'s `setTimeout(0)` guarantees FIFO ordering only among macrotasks
+registered against the SAME event-loop queue. It says nothing about a
+MICROTASK-resumed continuation (an already-suspended `.await` on a channel,
+a promise, another future) — that can run in between "a macrotask was
+registered" and "that macrotask actually executed," because microtasks
+drain before the next macrotask, not before the current synchronous call
+returns. Setting the flag synchronously, "because anything checking it must
+run later," conflates "runs later" with "runs after every already-scheduled
+macrotask" — those are not the same thing.
+
+The fix: schedule the flag-flip itself via `defer()`, positioned textually
+AFTER the `defer()` calls whose work it depends on, in the same synchronous
+function. Then the flag literally cannot become `true` until those merges
+have executed — the invariant is structural (a precondition of the flip
+existing at all), not an argument about scheduling order that has to be
+re-derived by every future reader.
+
+freenet/river#530 (PR #670, round 2 of review) hit exactly this: an
+outbound-DM hydration latch was set synchronously in
+`handle_outbound_dms_get_response`, in the same call as merely scheduling
+(not performing) the disk-baseline merge. `LiveImportSeam::flush` — already
+suspended on an unrelated `.await` — could resume via a microtask, observe
+the latch as `true`, and read the signals before the merge had landed,
+truncating the saved blob. See `direct-messages.md`'s "Hydration gate"
+section for the concrete fix and `chat_delegate.rs`'s
+`mark_outbound_dms_hydrated` doc comment for the full reasoning.
+
+**Test consequence:** a source-scrape pin that only checks a flag-setting
+call EXISTS and is gated correctly is not enough — also check it is
+scheduled via `defer()` (not called bare) AND that, textually, it comes
+AFTER the `defer()` calls for the work it depends on. A pin that misses the
+ordering check passes even after the ordering is silently broken by a later
+edit (e.g. hoisting the flag-flip above the merge calls "for readability").
+
+## Pass a list item's handlers from `use_callback`, not inline closures
+
+A component's derived props compare every field, and an `EventHandler` (or
+`Callback`) compares by pointer. A closure written at the call site is a new
+handler on every render of the parent, so the child's props never compare
+equal and the child renders again with every parent render, data unchanged or
+not. For one component that is a small cost. For a list it multiplies: every
+message group re-rendered three or four times when a room opened, which was
+most of the delay on clicking a busy room (freenet/river#830).
+
+Create the handler once in the parent with `use_callback`, which keeps one
+`Callback` and replaces its body on each render, and pass that. A skipped child
+still calls the latest body (the derived `memoize` also re-points a skipped
+child's handlers at the new ones). `message-rows.spec.ts`'s "Message group renders"
+tests count renders through the `takeMessageGroupRenders` test hook, and fail
+on all five projects if one handler goes back to an inline closure.
+
+The child then renders only when its props or its own signals change, so
+anything its render reads must be one of those.

@@ -7,10 +7,20 @@
 
 /* Design tokens for River chat UI */
 @theme {
-  /* Brand accent - dolphin blue */
-  --color-accent: #0265e7;
-  --color-accent-hover: #0255c7;
-  --color-accent-soft: oklch(from #0265e7 l c h / 12%);
+  /* The accent, a muted blue used thinly. Every accent colour in the app is
+     one of the tokens here and in the two `:root` blocks below; nothing else
+     names an accent hex, so a new accent is a change to these lines.
+     - --color-accent: the accent itself (rings, borders, the faint
+       `bg-accent/N` tints). Lighter in the dark theme. Nothing in the app
+       is a solid accent fill carrying white text any more, so it no longer
+       has to stay dark there.
+     - --color-link (`:root`): accent TEXT and lines — your own name, links,
+       mentions, focus rings, your avatar's ring, your rows' tint. Lighter in
+       the dark theme, so it clears 4.5:1 on the dark panel.
+     - --color-accent-soft (`:root`): the faint fill under accent text
+       (mention chips, your reactions). */
+  --color-accent: oklch(0.50 0.11 262);
+  --color-accent-hover: oklch(0.44 0.11 262);
 
   /* Status colors */
   --color-success: #22c55e;
@@ -21,8 +31,9 @@
   --spacing-message-gap: 0.25rem;
   --spacing-block-gap: 1rem;
 
-  /* Font settings */
-  --font-family-sans: 'Lato', system-ui, sans-serif;
+  /* Lato is bundled (ui/src/fonts.rs). `--font-sans` is the token Tailwind's
+     `font-sans` utility reads, and the body rule below uses it too. */
+  --font-sans: 'Lato', system-ui, sans-serif;
 }
 
 /* Light mode colors (default) */
@@ -37,10 +48,45 @@
   --color-text-muted: #6b6b6b;
   --color-text-quote: #5c5c5c;
   --color-text-inverse: #ffffff;
+  /* Accent text (see @theme): 4.5:1 on the row, its hover band, your rows'
+     tint and a mention chip, in both themes (message-contrast.spec.ts). */
+  --color-link: var(--color-accent);
+  --color-link-hover: oklch(0.42 0.11 262);
   --color-success-bg: #f0fdf4;
   --color-warning-bg: #fefce8;
   --color-error-bg: #fef2f2;
-  --color-accent-soft: oklch(from #0265e7 l c h / 12%);
+  --color-accent-soft: color-mix(in srgb, var(--color-link) 9%, transparent);
+  /* Message-row hover band. Derived from the surface token, so the dark
+     value follows the dark --color-surface below. */
+  --color-row-hover: color-mix(in srgb, var(--color-surface) 40%, transparent);
+  /* The side rails sit darker than the conversation, which is the lifted
+     --color-panel surface. */
+  --color-rail: #f4f4f6;
+  /* Secondary text (names in a join notice, a reply strip's author, tags). */
+  --color-text-secondary: #484850;
+  /* The similar-name warning's text; 4.5:1 on every row surface and on
+     --color-warning-bg. */
+  --color-warning-text: #8a5800;
+  /* Status, all through tokens (no raw palette classes): a destructive
+     action's fill (white text 4.5:1 and more in both themes) and its hover;
+     error and success TEXT, 4.5:1 on the panel and on their own *-bg
+     callout. Pinned in both themes by status-contrast.spec.ts (the rendered
+     surfaces and the token pairs). A callout's colour is carried by a left rule
+     (`border-warning` / `border-danger`); its body text stays --color-text. */
+  --color-danger: #b42318;
+  --color-danger-hover: #912018;
+  --color-danger-text: #b42318;
+  --color-success-text: #067647;
+  /* Your own rows: a faint tint of the link colour over the conversation
+     surface, stronger under the pointer. Opaque, so the hover band (which is
+     translucent) never has to be layered over it. */
+  --color-row-self: color-mix(in srgb, var(--color-link) 6%, var(--color-panel));
+  --color-row-self-hover: color-mix(in srgb, var(--color-link) 10%, var(--color-panel));
+  /* Avatar discs: oklch(L C hue). The hue is per member (`--avatar-hue`, set
+     inline); a disc without one is the neutral grey. */
+  --avatar-l: 0.90;
+  --avatar-c: 0.05;
+  --avatar-text-l: 0.37;
 }
 
 /* Dark mode colors */
@@ -56,10 +102,24 @@
     --color-text-muted: #9a9a9e;
     --color-text-quote: #b4b4b9;
     --color-text-inverse: #1a1a1a;
+    --color-accent: oklch(0.76 0.075 262);
+    --color-accent-hover: oklch(0.84 0.075 262);
+    --color-link: var(--color-accent);
+    --color-link-hover: var(--color-accent-hover);
     --color-success-bg: #052e16;
     --color-warning-bg: #422006;
     --color-error-bg: #450a0a;
-    --color-accent-soft: oklch(from #0265e7 l c h / 20%);
+    --color-accent-soft: color-mix(in srgb, var(--color-link) 15%, transparent);
+    --color-rail: #0f0f11;
+    --color-text-secondary: #b4b4bb;
+    --color-warning-text: #e3a845;
+    --color-danger: #b42318;
+    --color-danger-hover: #c8331f;
+    --color-danger-text: #f97066;
+    --color-success-text: #47cd89;
+    --avatar-l: 0.42;
+    --avatar-c: 0.07;
+    --avatar-text-l: 0.93;
   }
 }
 
@@ -69,16 +129,29 @@
 @utility bg-surface { background-color: var(--color-surface); }
 @utility bg-surface-hover { background-color: var(--color-surface-hover); }
 @utility bg-accent-soft { background-color: var(--color-accent-soft); }
+@utility bg-rail { background-color: var(--color-rail); }
 @utility bg-success-bg { background-color: var(--color-success-bg); }
 @utility bg-warning-bg { background-color: var(--color-warning-bg); }
 @utility bg-error-bg { background-color: var(--color-error-bg); }
 
 @utility text-text { color: var(--color-text); }
 @utility text-text-muted { color: var(--color-text-muted); }
+@utility text-text-quote { color: var(--color-text-quote); }
+@utility text-text-secondary { color: var(--color-text-secondary); }
+@utility text-warning-text { color: var(--color-warning-text); }
+@utility text-danger { color: var(--color-danger-text); }
+@utility text-success { color: var(--color-success-text); }
+@utility bg-danger { background-color: var(--color-danger); }
+@utility bg-danger-hover { background-color: var(--color-danger-hover); }
+@utility border-danger { border-color: var(--color-danger-text); }
+@utility ring-danger { --tw-ring-color: var(--color-danger-text); }
+@utility text-link { color: var(--color-link); }
+@utility text-link-hover { color: var(--color-link-hover); }
 @utility text-text-inverse { color: var(--color-text-inverse); }
 
 @utility border-border { border-color: var(--color-border); }
 @utility border-border-hover { border-color: var(--color-border-hover); }
+@utility border-text { border-color: var(--color-text); }
 
 /* `--color-panel` lives on `:root`, not in `@theme`, so Tailwind generates no
    colour utilities for it automatically — every panel/surface/text utility above
@@ -91,10 +164,14 @@
 }
 
 /* Base styles */
+/* `overflow: hidden`: the fixed `.app-root` is the whole page and nothing
+   outside it scrolls, which is what its `width: 100vw` relies on (see
+   .claude/rules/history-scrolling.md). */
 html, body {
   height: 100%;
   margin: 0;
-  font-family: var(--font-family-sans);
+  overflow: hidden;
+  font-family: var(--font-sans);
   background-color: var(--color-bg);
   color: var(--color-text);
 }
@@ -104,7 +181,7 @@ html, body {
    <p> blocks the Markdown renderer emits for blank-line-separated
    paragraphs collapse into a single wall of text (freenet/river#158).
    Re-add vertical spacing between paragraphs, but trim the outer edges
-   so a message bubble has no dangling gap above its first paragraph or
+   so a message body has no dangling gap above its first paragraph or
    below its last. Single newlines are already preserved as <br> by
    message_to_html, so this rule only affects true paragraph breaks. */
 .prose p {
@@ -117,28 +194,17 @@ html, body {
 
 /* Link styling for prose content (Markdown messages) */
 .prose a {
-  color: var(--color-accent);
+  color: var(--color-link);
   text-decoration: underline;
   text-underline-offset: 2px;
   transition: color 0.15s ease;
 }
 
 .prose a:hover {
-  color: var(--color-accent-hover);
+  color: var(--color-link-hover);
 }
 
-/* Links in self-messages (blue background, white text) */
-.bg-accent .prose a {
-  color: white;
-  text-decoration: underline;
-  opacity: 0.95;
-}
-
-.bg-accent .prose a:hover {
-  opacity: 1;
-}
-
-/* Inline code in prose (received messages) */
+/* Inline code in prose */
 .prose code {
   background-color: rgba(0, 0, 0, 0.08);
   padding: 0.125rem 0.25rem;
@@ -152,13 +218,7 @@ html, body {
   }
 }
 
-/* Inline code in sent messages (blue background) */
-.bg-accent .prose code {
-  background-color: rgba(255, 255, 255, 0.2);
-  color: inherit;
-}
-
-/* Code blocks in prose (received messages) */
+/* Code blocks in prose */
 .prose pre {
   background-color: rgba(0, 0, 0, 0.08);
   padding: 0.75rem 1rem;
@@ -172,71 +232,30 @@ html, body {
   }
 }
 
-/* Code blocks in sent messages (blue background) */
-.bg-accent .prose pre {
-  background-color: rgba(0, 0, 0, 0.15);
-  color: inherit;
-}
-
 .prose pre code {
   background-color: transparent;
   padding: 0;
 }
 
-/* Blockquotes in prose (received bubbles, DM bubbles, room descriptions).
+/* Blockquotes in prose (message rows, DM bubbles, room descriptions).
  *
  * `--color-text-quote` rather than `--color-text-muted`: a quote must stay
- * READABLE while reading as secondary, and the muted token — which is tuned
- * for timestamps and field labels, i.e. glanceable metadata — falls under the
- * 4.5:1 WCAG AA floor on two of the backgrounds a quote actually appears over,
- * BOTH of them in light mode: 4.47:1 on `--color-surface` (a received bubble)
- * and 3.96:1 on the `bg-accent/20` outgoing DM bubble, which is the worst
- * quote surface in the app. The dark-mode equivalents were already fine
- * (5.93:1 and 5.56:1). The quote token is one step further from the background
- * in each mode, which clears AA on every quote surface (5.61:1 / 4.97:1 light,
- * 8.05:1 / 7.55:1 dark) while staying well clear of `--color-text` so the
- * muted look survives. It is deliberately a SEPARATE token: nudging
- * `--color-text-muted` itself would repaint every timestamp, placeholder and
- * label in the app.
+ * READABLE while reading as secondary, and the muted token (tuned for
+ * timestamps and labels) falls under the 4.5:1 WCAG AA floor on the light
+ * `bg-accent/20` outgoing DM bubble, the worst quote surface in the app.
+ * message-contrast.spec.ts and blockquote-contrast.spec.ts measure the row
+ * and DM-bubble surfaces in both themes.
+ * It is deliberately a SEPARATE token: nudging `--color-text-muted` itself
+ * would repaint every timestamp, placeholder and label in the app.
  *
- * Those numbers are measured against the REAL DM modal, not a stand-in. An
- * earlier revision of this comment claimed "4.40:1 on a dark-mode DM bubble",
- * which was wrong in both the scheme and the value: it came from a synthetic
- * page that put the bubble on `--color-bg` instead of the modal's panel, read
- * through a colour helper that un-premultiplied an already-straight-alpha
- * canvas readback. Both errors inflated a translucent background. Measure a
- * translucent surface where it actually renders. */
+ * Measure a translucent surface where it renders (the DM bubble over the
+ * modal panel, not `--color-bg`). */
 .prose blockquote {
-  border-left: 3px solid var(--color-accent);
+  border-left: 3px solid var(--color-link);
   padding-left: 1rem;
   margin-left: 0;
   color: var(--color-text-quote);
   font-style: italic;
-}
-
-/* Blockquotes in own message bubbles (solid brand-blue bg, white text).
- *
- * This rule used to paint the quote `rgba(0, 0, 0, 0.8)` — near-black text in
- * a bubble whose every other word is white. That is the same failure the
- * `.bg-accent .river-mention` / `.bg-accent .prose a` overrides in main.css
- * exist to prevent, just for a different element: `.bg-accent` is the SAME
- * brand blue in light and dark mode, so the quote read as black-on-blue in
- * BOTH (3.52:1, under the 4.5:1 WCAG AA floor, against 5.23:1 for the normal
- * text right beside it). The `--color-accent-hover` border made it worse — at
- * 1.29:1 against the accent background it was invisible, so a quote in a sent
- * bubble had no marker at all beyond the indent.
- *
- * Take the bubble's own text colour (`inherit` → white) rather than a
- * hardcoded one, so the quote can never drift from the bubble's palette again.
- * Dimming is deliberately NOT how the quote is distinguished here: white on
- * the accent blue is only 5.23:1 to begin with, so any meaningful reduction
- * drops under AA. The affordance is carried by the border + the inherited
- * `font-style: italic` instead — the same convention `.bg-accent .prose a`
- * (white + underline) and the reply strip (`bg-white/25 text-white/90`) use
- * for sent bubbles. */
-.bg-accent .prose blockquote {
-  border-left-color: rgba(255, 255, 255, 0.7);
-  color: inherit;
 }
 
 /* Lists in prose (Tailwind reset strips list-style) */
@@ -264,12 +283,6 @@ html, body {
   list-style-type: square;
 }
 
-/* Lists in own message bubbles (blue bg) */
-.bg-accent .prose ul,
-.bg-accent .prose ol {
-  color: inherit;
-}
-
 /* iOS Safari viewport and touch fixes */
 
 /* Use fixed positioning for the app root to prevent iOS Safari's
@@ -280,6 +293,10 @@ html, body {
 .app-root {
   position: fixed;
   inset: 0;
+  /* The width the breakpoints read: narrowing the window, Chromium briefly
+     lays `inset: 0` out at the old width, and that one reflow moved a reader
+     held at the end. The root never scrolls, so 100vw is the viewport. */
+  width: 100vw;
 }
 
 /* Disable 300ms tap delay on all interactive elements.
@@ -299,7 +316,7 @@ button, a, input, textarea, select, [role="button"] {
   /* Shrink sidebar widths on narrow desktop/tablet viewports.
      Scoped to .app-root to avoid affecting unrelated elements. */
   .app-root .md\:w-64 { width: clamp(140px, 18vw, 256px) !important; }
-  .app-root .md\:w-56 { width: clamp(120px, 15vw, 224px) !important; }
+  .app-root .md\:w-62 { width: clamp(120px, 15vw, 248px) !important; }
 }
 
 /* ── Mobile: ensure full-width panels and readable text ── */

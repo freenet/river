@@ -1,0 +1,1266 @@
+//! Building the chat screen's elements from a [`Chat`]: the frame, the room list and the members
+//! panel. The conversation in the middle is in `conversation.rs`. Sizes and colours follow the
+//! web UI (`ui/src/components/`, `ui/assets/tailwind.css`).
+
+use rune::tok::TextStyle;
+use rune::{Color, Cx, El, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, ScrollBar, ScrollBarStyle, TextInput};
+
+use super::conversation::{avatar, conversation, mention_overlay, picker_overlay};
+use super::dialog_kit::{self as dk, DialogSpec};
+use super::icons;
+use super::member_modal::Imitations;
+use super::model::{self, Member, Role, Room};
+use super::style::{self as st, Palette};
+use super::visual_fold;
+use super::{Chat, DialogKind, InviteState, JoinPreview, LinkStatus, Source};
+use crate::RiverApp;
+use crate::rooms::work::{WorkState, WorkView};
+
+/// Below this window width the members panel gives way to the conversation, as the web UI
+/// shows it beside the conversation only from 1024 pixels.
+pub const NARROW_WIDTH: f32 = 1024.0;
+
+const ROOMS_W: f32 = 256.0;
+const ROOMS_NARROW_W: f32 = 216.0;
+const MEMBERS_W: f32 = 248.0;
+const BRAND_H: f32 = 60.0;
+pub(super) const HEADER_H: f32 = 64.0;
+
+/// The tooltip on controls that are drawn but do nothing yet.
+pub(super) const NOT_YET: &str = "Not available yet";
+
+pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
+    let p = st::palette();
+    let k = Kit::neutral(st::is_dark());
+    let narrow = cx
+        .layout_with("chat", |r| r[2] < NARROW_WIDTH)
+        .unwrap_or(false);
+    let mut screen = row()
+        .key("chat")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        // The narrow layout's members overlay is modal. A frame laid out wide shows no
+        // overlay, so close it then: otherwise it would come back, and take focus from the
+        // composer, the next time the window narrows.
+        .on_layout(|s: &mut RiverApp, r: [f32; 4]| {
+            s.chat.narrow = r[2] < NARROW_WIDTH;
+            if r[2] >= NARROW_WIDTH {
+                s.chat.members_overlay = false;
+            }
+        })
+        .child(rooms(chat, logo, narrow, &p, &k));
+    let mut layer = Vec::new();
+    dialogs(chat, &k, &mut layer);
+    super::identity::export_dialog(chat, &k, &mut layer);
+    super::node_status::dialog(chat, &k, &mut layer);
+    super::dm_purge::confirm_dialog(chat, &k, &mut layer);
+    super::dm_picker::dialog(chat, &k, &mut layer);
+    super::node_ui::node_dialog(chat, &k, &mut layer);
+    {
+        let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
+        super::settings::dialog(chat, narrow, win_h, &k, &mut layer);
+    }
+    super::switcher::switcher_dialog(chat, &k, &mut layer);
+    super::overview::overview_dialog(chat, &k, &mut layer);
+    if chat.shortcuts_open {
+        let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
+        super::shortcuts::shortcuts_dialog(chat, win_h, &k, &mut layer);
+    }
+    screen = screen.child(link_menu(chat, &k, &mut layer));
+    screen = screen.child(room_menu(chat, &k, &mut layer));
+    let Some(room) = chat.room() else {
+        return rune_kit::root(screen.child(no_rooms(chat, &p)), layer);
+    };
+    // A direct-message thread takes the conversation's place and the members panel's.
+    if chat.dm.is_open() {
+        screen = screen.child(super::dm_view::thread_pane(chat, narrow, &p, &k));
+        return rune_kit::root(screen, layer);
+    }
+    let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
+    // The composer's field grows with the draft, and the search panel gives way to it.
+    let field_h = cx.layout_with("composer-field", |r| r[3]).unwrap_or(24.0);
+    if let Some(uid) = &chat.member_modal {
+        super::member_modal::member_modal(chat, room, uid, &k, &mut layer);
+    }
+    if let Some(open) = &chat.notify_dialog
+        && let Some(room) = chat.rooms().iter().find(|r| &r.key == open)
+    {
+        super::notify_dialog::notify_dialog(room, chat.mode_of(&room.key), &k, &mut layer);
+    }
+    if let Some(form) = &chat.details {
+        super::details::details_modal(chat, room, form, narrow, win_h, &k, &mut layer);
+    }
+    screen = screen.child(conversation(chat, room, narrow, win_h, field_h, &p, &k));
+    picker_overlay(chat, room, &p, &k, &mut layer);
+    mention_overlay(chat, &k, &mut layer);
+    super::shortcodes::shortcode_overlay(chat, &k, &mut layer);
+    if chat.members_shown(narrow) {
+        let panel = members(chat, room, narrow, &p, &k);
+        if narrow {
+            // Dim everything under the panel, the room list too: while it is open the panel
+            // is modal, and a press anywhere outside it only closes it.
+            screen = screen.child(
+                el().key("members-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(p.scrim),
+            );
+        }
+        screen = screen.child(if narrow {
+            // Over the conversation, against the window's right edge. Modal: Tab stays inside
+            // it, and Escape or a press outside closes it.
+            panel
+                .key("members-overlay")
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .modal(true, |s: &mut RiverApp| s.chat.members_overlay = false)
+        } else {
+            panel
+        });
+    }
+    rune_kit::root(screen, layer)
+}
+
+/// The menu a right-click on a link opens: Open it, or copy its address. The returned element
+/// is the zero-size trigger the menu hangs from.
+fn link_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
+    let (url, press) = match &chat.link_menu {
+        Some((url, press)) => (url.clone(), Some(*press)),
+        None => (String::new(), None),
+    };
+    let (open_url, copy_url) = (url.clone(), url);
+    rune_kit::context_menu(
+        "link-menu",
+        el().key("link-menu-anchor").size(0.0, 0.0),
+        press,
+    )
+    .item(rune_kit::MenuItem::new("Open link").on_select_tx(
+        move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            let _ = tx.open_url(&open_url);
+            s.chat.link_menu = None;
+        },
+    ))
+    .item(rune_kit::MenuItem::new("Copy link address").on_select_tx(
+        move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            tx.copy(copy_url.clone());
+            s.chat.link_menu = None;
+        },
+    ))
+    .on_close(|s: &mut RiverApp| s.chat.link_menu = None)
+    .build(k, layer)
+}
+
+/// The menu a right-click on a room in the list opens: move it up or down, as the web UI's drag
+/// does. The returned element is the zero-size trigger the menu hangs from.
+fn room_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
+    let (key, press) = match &chat.room_menu {
+        Some((key, press)) => (key.clone(), Some(*press)),
+        None => (String::new(), None),
+    };
+    let (can_up, can_down) = chat.can_move(&key);
+    // Each item names its room, so the target is said as well as the move.
+    let name = chat
+        .rooms()
+        .iter()
+        .find(|r| r.key == key)
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    let (up_key, down_key) = (key.clone(), key);
+    rune_kit::context_menu(
+        "room-menu",
+        el().key("room-menu-anchor").size(0.0, 0.0),
+        press,
+    )
+    .item(
+        rune_kit::MenuItem::new("Move up")
+            .description(name.clone())
+            .disabled(!can_up)
+            .on_select(move |s: &mut RiverApp| s.chat.move_room(&up_key, -1)),
+    )
+    .item(
+        rune_kit::MenuItem::new("Move down")
+            .description(name)
+            .disabled(!can_down)
+            .on_select(move |s: &mut RiverApp| s.chat.move_room(&down_key, 1)),
+    )
+    .on_close(|s: &mut RiverApp| s.chat.room_menu = None)
+    .build(k, layer)
+}
+
+type Get = fn(&mut RiverApp) -> &mut rune::TextEdit;
+
+/// The join dialog's invite code box. Each edit decides what the code is
+/// ([`Chat::join_code_edited`]). The word keys edit without the field's change hook, so the
+/// change is noticed there, as in the import dialog.
+fn join_code_field(chat: &Chat, k: &Kit) -> El {
+    TextInput::new(&chat.form.code)
+        .label("Invite code")
+        .placeholder("Invite code or link")
+        .width(None)
+        .on_edit(|s: &mut RiverApp| &mut s.chat.form.code)
+        .on_change(|s: &mut RiverApp, _| s.chat.join_code_edited())
+        .on_submit(|s: &mut RiverApp, _| s.chat.submit_join())
+        .build(k)
+        .key("invite-code")
+        .w_full()
+}
+
+/// The create and join dialogs, asking what the web UI's `CreateRoomModal` and
+/// `JoinWithCodeModal` ask: a name, a nickname and whether the room is private; or an invite
+/// code (or link) and a nickname.
+fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
+    let Some(kind) = chat.form.open else {
+        return;
+    };
+    if kind == DialogKind::Import {
+        return super::identity::import_dialog(chat, k, layer);
+    }
+    let (key, title, description, submit_label, submit): (_, _, _, _, fn(&mut RiverApp)) =
+        match kind {
+            DialogKind::Create => (
+                "create-room",
+                "Create a room",
+                "You own the room you create. People join it with an invitation from a member.",
+                "Create room",
+                |s| s.chat.submit_create(),
+            ),
+            DialogKind::Join => (
+                "join-room",
+                "Join a room",
+                "Paste the invite code or link someone sent you.",
+                "Join room",
+                |s| s.chat.submit_join(),
+            ),
+            DialogKind::Import => unreachable!("handled above"),
+        };
+    let field = |key: &str, label: &str, placeholder: &str, edit: &rune::TextEdit, get: Get| {
+        TextInput::new(edit)
+            .label(label.to_owned())
+            .placeholder(placeholder.to_owned())
+            .width(None)
+            .on_edit(get)
+            .on_submit(move |s: &mut RiverApp, _| submit(s))
+            .build(k)
+            .key(key.to_owned())
+            .w_full()
+    };
+    let mut body = DialogSpec::new(key, title, |s: &mut RiverApp| s.chat.close_dialog())
+        .subtitle(description)
+        .body_key("form")
+        .width(440.0);
+    match kind {
+        DialogKind::Import => unreachable!("handled above"),
+        DialogKind::Create => {
+            body = body
+                .child(field(
+                    "room-name",
+                    "Room name",
+                    "Room name",
+                    &chat.form.name,
+                    |s| &mut s.chat.form.name,
+                ))
+                .child(field(
+                    "room-nickname",
+                    "Your nickname",
+                    "Your nickname in this room",
+                    &chat.form.nickname,
+                    |s| &mut s.chat.form.nickname,
+                ))
+                .child(
+                    Checkbox::new(chat.form.private)
+                        .label("Private room")
+                        .description("Messages and names are encrypted for members only.")
+                        .on_toggle(|s: &mut RiverApp| s.chat.form.private = !s.chat.form.private)
+                        .build(k)
+                        .key("room-private"),
+                );
+        }
+        DialogKind::Join => {
+            body = body.child(join_code_field(chat, k));
+            let note = |s: String| {
+                text(s)
+                    .font(k.ty.ui)
+                    .color(st::palette().text_secondary)
+                    .wrap()
+                    .w_full()
+                    .key("join-note")
+            };
+            match &chat.form.join {
+                JoinPreview::Empty => {}
+                JoinPreview::Refused(why) => {
+                    body = body.child(
+                        text(why.clone())
+                            .font(k.ty.ui)
+                            .color(st::palette().danger)
+                            .wrap()
+                            .w_full()
+                            .key("join-note"),
+                    );
+                }
+                JoinPreview::New { room } => {
+                    // An invitation carries no room name, only the owner's key.
+                    let id: String = room.chars().take(8).collect();
+                    body = body.child(note(format!(
+                        "This invitation is for a new room, not one you have (room id {id}…). \
+                         Choose the nickname you will have there."
+                    )));
+                }
+                JoinPreview::Member { name, .. } => {
+                    body = body.child(note(format!(
+                        "You are already a member of “{}”. This invitation is not needed.",
+                        crate::rooms::create::room_name_or_standin(name)
+                    )));
+                }
+                JoinPreview::Have { name, .. } => {
+                    body = body.child(note(format!(
+                        "You already have “{}” in your list, but you are not a current member \
+                         of it. This invitation is not used for it; open the room to see why.",
+                        crate::rooms::create::room_name_or_standin(name)
+                    )));
+                }
+            }
+            if !matches!(
+                chat.form.join,
+                JoinPreview::Member { .. } | JoinPreview::Have { .. }
+            ) {
+                body = body.child(field(
+                    "join-nickname",
+                    "Your nickname",
+                    "Your nickname in this room",
+                    &chat.form.nickname,
+                    |s| &mut s.chat.form.nickname,
+                ));
+            }
+            body = body.child(
+                row()
+                    .key("join-import-row")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        label(
+                            "Have an identity from another device?",
+                            st::SMALL,
+                            st::palette().text_secondary,
+                        )
+                        .wrap()
+                        .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Import it")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut RiverApp| s.chat.open_import())
+                            .build(k)
+                            .key("join-import-id"),
+                    ),
+            );
+        }
+    }
+    // A refusal the preview already shows is not said twice.
+    let said = matches!(&chat.form.join, JoinPreview::Refused(why) if Some(why) == chat.form.error.as_ref());
+    if let Some(error) = chat.form.error.as_ref().filter(|_| !said) {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.ui)
+                .color(st::palette().danger)
+                .wrap()
+                .w_full()
+                .key("form-error"),
+        );
+    }
+    let submit_text = if kind == DialogKind::Join
+        && matches!(
+            chat.form.join,
+            JoinPreview::Member { .. } | JoinPreview::Have { .. }
+        ) {
+        "Open room"
+    } else {
+        submit_label
+    };
+    body.footer(dk::footer(
+        Vec::new(),
+        vec![
+            dk::quiet_button(k, "Cancel", "form-cancel", |s: &mut RiverApp| {
+                s.chat.close_dialog()
+            }),
+            Button::new(submit_text)
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut RiverApp| submit(s))
+                .build(k)
+                .key("form-submit"),
+        ],
+    ))
+    .build(k, layer);
+}
+
+pub(super) fn vline(p: &Palette) -> El {
+    el().w(1.0).h_full().fill(p.line)
+}
+
+pub(super) fn hline(p: &Palette) -> El {
+    el().w_full().h(1.0).fill(p.line)
+}
+
+pub(super) fn label(s: impl Into<String>, style: TextStyle, color: Color) -> El {
+    text(s.into()).font(style).color(color)
+}
+
+/// A control that is drawn but does nothing yet: dimmed, reported as disabled, no hover and no
+/// pointer cursor, with a tooltip that says so.
+pub(super) fn not_yet(e: El) -> El {
+    e.disabled(true).opacity(0.45).help(NOT_YET)
+}
+
+/// A small square button holding an icon.
+fn icon_button(key: &str, name: &str, glyph: &'static rune::Icon, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .center()
+        .child(icon(glyph, 15.0).color(p.text_muted))
+}
+
+/// A full-width outlined button, as the rails' footers use.
+fn outlined(key: &str, name: &str, glyph: &'static rune::Icon, h: f32, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .w_full()
+        .h(h)
+        .gap(8.0)
+        .radius(if h > 36.0 { 12.0 } else { 8.0 })
+        .center()
+        .border(1.0, p.line_strong)
+        .child(icon(glyph, 15.0).color(p.text_secondary))
+        .child(label(name.to_owned(), st::ROOM, p.text_secondary))
+}
+
+/// The footer's quiet Do not disturb row: the moon, and the state in two words. Pressing it
+/// flips the switch (see `Chat::quick_dnd`); the schedule and the rest are in Settings >
+/// Notifications. A switch to assistive technology, named "Do not disturb", on when it is on
+/// whatever the reason. While on the row takes the accent colour.
+fn dnd_entry(chat: &Chat, p: &Palette) -> El {
+    let on = chat.dnd.active();
+    let shown = super::dnd::quick_label(on);
+    let ink = if on { p.accent } else { p.text_secondary };
+    row()
+        .key("dnd")
+        .role("switch")
+        .checked(on)
+        .label("Do not disturb")
+        .help(super::dnd::quick_help(chat))
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(6.0)
+        .center_y()
+        .child(icon(&icons::MOON, 14.0).color(ink))
+        .child(label(shown, st::SMALL_STRONG, ink).key("dnd-text"))
+        .hover(p.surface_hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut RiverApp| s.chat.quick_dnd())
+}
+
+/// What the room list says after the schedule's times were left as something that is not a
+/// time: one line and a Dismiss button, above the Do not disturb row.
+fn dnd_notice(chat: &Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let text = chat.dnd.notice.as_ref()?;
+    Some(
+        col()
+            .key("dnd-notice-block")
+            .w_full()
+            .px(4.0)
+            .gap(4.0)
+            .child(
+                label(text.clone(), st::SMALL, p.warning_text)
+                    .wrap()
+                    .w_full()
+                    .key("dnd-notice"),
+            )
+            .child(
+                rune_kit::Button::new("Dismiss")
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .on_press(|s: &mut RiverApp| s.chat.dnd.notice = None)
+                    .build(k)
+                    .key("dnd-notice-dismiss"),
+            ),
+    )
+}
+
+// The room list -------------------------------------------------------------------------------
+
+fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit) -> El {
+    let mark = match logo {
+        Some(px) => el().key("logo").size(30.0, 30.0).pixels(px),
+        None => el().key("logo").size(30.0, 30.0),
+    };
+    let brand = row()
+        .key("brand")
+        .h(BRAND_H)
+        .px(18.0)
+        .gap(10.0)
+        .center_y()
+        .child(mark)
+        .child(label("River", st::BRAND, p.text))
+        .child(spacer())
+        .child(
+            icon_button("settings", "Settings", &icons::GEAR, p)
+                .help(format!(
+                    "Settings ({})",
+                    super::shortcuts::shown("Mod+,", cfg!(target_os = "macos"))
+                ))
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RiverApp| {
+                    s.chat.open_settings();
+                }),
+        );
+    let heading = row()
+        .pl(18.0)
+        .pr(12.0)
+        .pt(14.0)
+        .pb(6.0)
+        .center_y()
+        .child(label("Rooms", st::SECTION, p.text_muted))
+        .child(spacer())
+        .children(super::zoom::badge(chat))
+        .child(if chat.can_change_rooms() {
+            icon_button("create-room", "Create room", &icons::PLUS, p)
+                .help("Create room")
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RiverApp| s.chat.open_dialog(DialogKind::Create))
+        } else {
+            not_yet(icon_button("create-room", "Create room", &icons::PLUS, p))
+        });
+    let width = if narrow { ROOMS_NARROW_W } else { ROOMS_W };
+    let mut list = col().key("room-list").gap(2.0).px(10.0).pb(10.0);
+    if !chat.rooms().is_empty() {
+        list = list.child(super::overview::entry(chat, p));
+    }
+    // One Tab stop for the rooms, on the open one; Up and Down move among them without opening.
+    let mut rooms = col()
+        .key("room-rows")
+        .role("list")
+        .focus_group()
+        .w_full()
+        .gap(2.0);
+    for room in chat.rooms() {
+        // While a direct-message thread is open, no room is the one in front.
+        let selected = chat.visible_room().is_some_and(|r| r.key == room.key);
+        rooms = rooms.child(room_row(room, chat.unread_of(room), selected, width, p));
+    }
+    list = list.child(rooms);
+    list = list.children(super::dm_view::rail(chat, p));
+    let enter = outlined("enter-invite", "Enter invite code", &icons::INVITE, 34.0, p);
+    let mut footer = col()
+        .key("rooms-footer")
+        .px(12.0)
+        .pt(12.0)
+        .pb(14.0)
+        .gap(12.0)
+        .child(if chat.can_change_rooms() {
+            enter
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RiverApp| s.chat.open_dialog(DialogKind::Join))
+        } else {
+            not_yet(enter)
+        });
+    if let Some(n) = dnd_notice(chat, p, k) {
+        footer = footer.child(n);
+    }
+    footer = footer.child(dnd_entry(chat, p));
+    for w in &chat.work {
+        footer = footer.child(work_row(w, p, k));
+    }
+    if let Some(card) = super::background::first_run_card(chat, p, k) {
+        footer = footer.child(card);
+    }
+    if let Some(block) = super::update_view::update_block(&chat.update, chat.settings.open, p, k) {
+        footer = footer.child(block);
+    }
+    let footer = footer.child(source_status(chat, p, k));
+    let column = col()
+        .key("rooms")
+        .w(width)
+        .h_full()
+        .fill(p.rail)
+        .child(brand)
+        .child(heading)
+        .child(
+            list.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .grow(1.0)
+            .min_h(0.0)
+            .pr(ScrollBarStyle::from_kit(k).strip())
+            .scroll_bar(k),
+        )
+        .child(hline(p))
+        .child(footer);
+    row()
+        .key("rooms-panel")
+        .h_full()
+        .child(column)
+        .child(vline(p))
+}
+
+/// A room being created or joined: working, or failed with why, Try again and Dismiss.
+fn work_row(w: &WorkView, p: &Palette, k: &Kit) -> El {
+    let id = w.id;
+    let mut r = col()
+        .key(format!("work-{id}"))
+        .w_full()
+        .px(4.0)
+        .gap(4.0)
+        .child(
+            label(w.what.clone(), st::SMALL, p.text_secondary)
+                .wrap()
+                .w_full(),
+        );
+    match &w.state {
+        WorkState::Working => {
+            r = r.child(label("Working on it…", st::SMALL, p.text_muted).key("work-status"));
+        }
+        // Stored; it shows here once the stored rooms are read again. Should that not happen
+        // (a read that keeps failing), the row can still be put away.
+        WorkState::Done { .. } => {
+            r = r
+                .child(
+                    label(
+                        "Saved. It will show in your rooms in a moment.",
+                        st::SMALL,
+                        p.text_muted,
+                    )
+                    .wrap()
+                    .w_full()
+                    .key("work-status"),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut RiverApp| s.chat.dismiss_work(id))
+                        .build(k)
+                        .key(format!("work-dismiss-{id}")),
+                );
+        }
+        WorkState::Failed { why, retry } => {
+            r = r.child(
+                text(why.clone())
+                    .font(st::SMALL)
+                    .color(st::palette().danger)
+                    .wrap()
+                    .w_full()
+                    .key("work-why"),
+            );
+            let mut choices = row().gap(8.0);
+            if *retry {
+                choices = choices.child(
+                    Button::new("Try again")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut RiverApp| s.chat.retry_work(id))
+                        .build(k)
+                        .key(format!("work-retry-{id}")),
+                );
+            }
+            r = r.child(
+                choices.child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut RiverApp| s.chat.dismiss_work(id))
+                        .build(k)
+                        .key(format!("work-dismiss-{id}")),
+                ),
+            );
+        }
+    }
+    r
+}
+
+/// How the connection to Freenet is shown: the dot, the words, their colour and the tooltip.
+pub(super) struct Pill {
+    pub dot: rune::Color,
+    pub text: String,
+    pub color: rune::Color,
+    pub tip: String,
+}
+
+/// The web UI's connection pill (`ConnectionStatusIndicator`): a green dot and "Connected", an
+/// amber dot and "Connecting...", a red dot and "Disconnected" in the error colour. The app
+/// has no per-attempt error report to explain, so the tooltip says what the state means.
+pub(super) fn connection_pill(source: Source, remote: bool, p: &Palette) -> Pill {
+    // The node's address is never shown here: it is in Settings, Connection, and in the node
+    // status. A node on another computer says so in one word.
+    let named = |plain: &str| {
+        if remote {
+            format!("{plain} (remote)")
+        } else {
+            plain.to_owned()
+        }
+    };
+    match source {
+        Source::Example => Pill {
+            dot: p.text_muted,
+            text: "Example rooms, not connected to Freenet".into(),
+            color: p.text_muted,
+            tip: "These are example rooms. River is not connected to Freenet.".into(),
+        },
+        Source::Node(LinkStatus::Loading) => Pill {
+            dot: p.warning,
+            text: named("Connecting..."),
+            color: p.text_muted,
+            tip: "Showing your stored rooms while River catches up with Freenet.".into(),
+        },
+        Source::Node(LinkStatus::Live) => Pill {
+            dot: p.success,
+            text: named("Connected"),
+            color: p.text_muted,
+            tip: "Connected to Freenet.".into(),
+        },
+        Source::Node(LinkStatus::Reconnecting) => Pill {
+            dot: p.error,
+            text: named("Disconnected"),
+            color: p.danger,
+            tip: "Connection to Freenet lost. The rooms shown are as last seen. River is reconnecting."
+                .into(),
+        },
+    }
+}
+
+/// Where the rooms come from, at the foot of the room list, and for rooms from the node the
+/// connection's state, as the web UI's connection pill shows it.
+fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
+    let pill = connection_pill(chat.source, !chat.node.choice.address.is_loopback(), p);
+    let pill_row = row()
+        .key("connection-pill")
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .help(format!("{} Press for node status.", pill.tip))
+        .role("button")
+        // The state is in the name, so a screen reader announces it without the status dialog.
+        .label(format!("Node status: {}", pill.text))
+        .focusable(true)
+        .py(6.0)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut RiverApp| s.chat.status.open())
+        // Space presses a focused control; Enter does too, as on a button.
+        .on_key(|s: &mut RiverApp, ev, _| {
+            let enter = ev.key == rune::Key::Enter;
+            if enter {
+                s.chat.status.open();
+            }
+            enter
+        })
+        .child(
+            el().key("connection-dot")
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(pill.dot),
+        )
+        .child(
+            label(pill.text.clone(), st::SMALL_STRONG, pill.color)
+                .key("connection-label")
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    // One row whatever the state, so nothing below it moves when the connection changes. While
+    // connected the row is only the status: the node's address and "Change node" are in
+    // Settings, Connection. Otherwise, which is when a person needs to change the node, a quiet
+    // "Change node" link sits at the end of the same row.
+    let connected = matches!(chat.source, Source::Node(LinkStatus::Live));
+    let mut status_row = row()
+        .key("connection-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(pill_row);
+    if !connected {
+        status_row = status_row.child(super::node_ui::change_link(p));
+    }
+    let mut status = col()
+        .key("source-status")
+        .px(4.0)
+        .gap(4.0)
+        .child(status_row);
+    if matches!(chat.source, Source::Node(_)) {
+        for banner in super::node_ui::banners(&chat.node, false, p) {
+            status = status.child(banner);
+        }
+    }
+    let issues = &chat.issues;
+    let mut notes: Vec<(&str, String)> = Vec::new();
+    if issues.update_required {
+        notes.push((
+            "update-required",
+            "A newer version of River is out. Update this app to send messages and to create \
+             or join rooms. Until then it only shows your rooms. Download the new version \
+             from github.com/freenet/river/releases."
+                .into(),
+        ));
+    }
+    if !issues.not_updated.is_empty() {
+        notes.push((
+            "not-updated",
+            format!(
+                "Couldn't apply the latest from Freenet to: {}. Showing an older copy.",
+                issues.not_updated.join(", ")
+            ),
+        ));
+    }
+    if !issues.not_following.is_empty() {
+        notes.push((
+            "not-following",
+            format!(
+                "Not getting new messages yet for: {}. River keeps trying.",
+                issues.not_following.join(", ")
+            ),
+        ));
+    }
+    match issues.unreadable {
+        0 => {}
+        1 => notes.push((
+            "unreadable",
+            "One of your rooms couldn't be read on this computer.".into(),
+        )),
+        n => notes.push((
+            "unreadable",
+            format!("{n} of your rooms couldn't be read on this computer."),
+        )),
+    }
+    for (key, note) in notes {
+        status = status.child(
+            label(note, st::SMALL, p.text_secondary)
+                .key(key)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if issues.update_required {
+        status = status.child(
+            Button::new("Get the new version")
+                .variant(ButtonVariant::Contrast)
+                .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(crate::rooms::generation::RELEASES_URL);
+                })
+                .build(k)
+                .key("get-new-version"),
+        );
+    }
+    status
+}
+
+/// About how many characters of 12 point text fit in a room row's second line.
+fn preview_chars(row_width: f32, badge: bool) -> usize {
+    let text_w = row_width - 40.0 - if badge { 30.0 } else { 0.0 };
+    (text_w / 6.4).max(8.0) as usize
+}
+
+/// A row in the room list: keyboard focusable, Enter or Space opens the room, and Shift+F10 or the
+/// Menu key open its menu, as a right-click does.
+fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Palette) -> El {
+    let key = room.key.clone();
+    let menu_key = room.key.clone();
+    let unread = unread_count > 0 && !selected;
+    let strong = unread || selected;
+    let preview = room.last_message().map_or_else(
+        || "No messages yet".into(),
+        |m| {
+            model::preview(
+                &format!("{}: {}", room.nickname(m.author), m.text),
+                preview_chars(width, unread),
+            )
+        },
+    );
+    let mut name = row().gap(6.0).center_y().min_w(0.0).child(
+        label(
+            room.name.clone(),
+            if strong { st::ROOM_STRONG } else { st::ROOM },
+            if strong { p.text } else { p.text_secondary },
+        )
+        .truncate()
+        .shrink(),
+    );
+    if room.private {
+        name = name.child(
+            icon(&icons::LOCK, 13.0)
+                .color(p.text_muted)
+                .label("Private"),
+        );
+    }
+    let mut r = row()
+        .key(format!("room-{}", room.key))
+        .role("button")
+        .label(room.name.clone())
+        .w_full()
+        .h(50.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .focusable(true)
+        .focus_selected(selected)
+        // A press must not focus the row (rune focuses a focusable element on press): focus ends
+        // where it does for a click on any other list row, i.e. dropped. A keyboard activation
+        // keeps the row focused.
+        .keeps_text_selection()
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            s.chat.select(&key);
+            if !tx.focus_visible() {
+                tx.blur();
+            }
+        })
+        .on_secondary_press(
+            move |s: &mut RiverApp, press: rune::PointerPress, _: &mut rune::Tx| {
+                s.chat.open_room_menu(&menu_key, press)
+            },
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(name)
+                .child(label(preview, st::SMALL, p.text_muted).truncate()),
+        );
+    if unread {
+        r = r.child(
+            el().key("unread")
+                .h(18.0)
+                .min_w(20.0)
+                .px(6.0)
+                .radius(9.0)
+                .center()
+                .fill(p.accent_soft)
+                .child(label(unread_count.to_string(), st::BADGE, p.accent)),
+        );
+    }
+    if selected {
+        r.fill(p.surface)
+    } else {
+        r.hover(p.row_hover)
+    }
+}
+
+/// What the empty room list says, by where the rooms come from.
+pub(super) fn no_rooms_hint(chat: &Chat) -> &'static str {
+    match chat.source {
+        Source::Example => "Create a room, or enter an invite code to join one.",
+        // River has moved to a newer delegate or room contract: this build writes nothing.
+        Source::Node(_) if chat.issues.update_required => {
+            "A newer version of River is out. Update this app to create or join rooms: download \
+             it from github.com/freenet/river/releases."
+        }
+        // Checking River's version before setting up its storage on a node River never ran on.
+        Source::Node(_) if chat.issues.setting_up => "Setting up River's storage on this computer…",
+        // The node has no chat delegate under the key this build carries, though River
+        // registered it: the node refused or lost it.
+        Source::Node(_) if chat.issues.store_missing => {
+            "River couldn't set up its storage on this computer's Freenet, so it can't show or \
+             save rooms. Restart Freenet and then this app. If it keeps happening, update this \
+             app."
+        }
+        Source::Node(_) => {
+            "Create a room, or enter an invite code to join one. Rooms you create or join in \
+             River in your browser, on this computer, show up here too."
+        }
+    }
+}
+
+fn no_rooms(chat: &Chat, p: &Palette) -> El {
+    let hint = no_rooms_hint(chat);
+    col()
+        .key("no-rooms")
+        .grow(1.0)
+        .h_full()
+        .center()
+        .gap(8.0)
+        .child(label("No rooms yet", st::TITLE, p.text))
+        .child(
+            label(hint, st::BODY, p.text_secondary)
+                .key("no-rooms-hint")
+                .wrap()
+                .max_w(460.0),
+        )
+}
+
+// Members -------------------------------------------------------------------------------------
+
+fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El {
+    // The web UI's order: you first, then the invite tree from the owner down with deputies
+    // under who appointed them, narrowed by the search box (see `member_list`).
+    let rows = chat.member_rows();
+    let imitations = chat.imitations();
+    let searching = chat.member_search.open;
+    let mut list = col().key("member-list").gap(2.0).px(8.0).pt(8.0);
+    for &i in rows.iter() {
+        list = list.child(member_row(room, &room.members[i], &imitations, p));
+    }
+    if rows.is_empty() && searching && !chat.member_search.query.text.trim().is_empty() {
+        list = list.child(
+            label("No matching members", st::SMALL, p.text_muted)
+                .key("member-search-empty")
+                .px(8.0)
+                .py(6.0),
+        );
+    }
+    let mut header = row()
+        .h(HEADER_H)
+        .pl(16.0)
+        .pr(10.0)
+        .gap(8.0)
+        .center_y()
+        .child(label("Members", st::HEADER_SMALL, p.text))
+        .child(label(
+            room.members.len().to_string(),
+            st::SMALL,
+            p.text_muted,
+        ))
+        .child(spacer())
+        .child(
+            icon_button(
+                "member-search-toggle",
+                if searching {
+                    "Close member search"
+                } else {
+                    "Search members"
+                },
+                &rune_kit::glyphs::SEARCH,
+                p,
+            )
+            .expanded(searching)
+            .fill(if searching {
+                p.surface_hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.surface_hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut RiverApp| s.chat.toggle_member_search()),
+        );
+    if overlay {
+        // Over the conversation the panel covers the header's toggle, so it closes itself.
+        header = header.child(
+            icon_button(
+                "close-members",
+                "Close members",
+                &rune_kit::glyphs::CLOSE,
+                p,
+            )
+            .hover(p.surface_hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut RiverApp| s.chat.toggle_members(true)),
+        );
+    }
+    let invite = outlined("invite", "Invite someone", &icons::INVITE, 38.0, p);
+    let mut footer = col().key("members-footer").padding(12.0).gap(8.0);
+    footer = footer.child(if chat.can_change_rooms() {
+        invite
+            .hover(p.surface_hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut RiverApp| s.chat.invite())
+    } else {
+        not_yet(invite)
+    });
+    match chat.open_invite() {
+        None => {}
+        Some(InviteState::Making) => {
+            footer = footer.child(
+                label("Making an invitation…", st::SMALL, p.text_muted).key("invite-status"),
+            );
+        }
+        Some(InviteState::Copied(link)) => {
+            let link = link.clone();
+            footer = footer
+                .child(
+                    label(
+                        "Invite link copied. Send it only to the person you're inviting: anyone \
+                         who has it can join as them.",
+                        st::SMALL,
+                        p.text_secondary,
+                    )
+                    .wrap()
+                    .w_full()
+                    .key("invite-status"),
+                )
+                .child(
+                    label(link.clone(), st::SMALL, p.text_muted)
+                        .truncate()
+                        .w_full()
+                        .key("invite-link"),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Copy link")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press_tx({
+                                    let link = link.clone();
+                                    move |_: &mut RiverApp, tx: &mut rune::Tx| tx.copy(link.clone())
+                                })
+                                .build(k)
+                                .key("invite-copy"),
+                        )
+                        .child(
+                            Button::new("Copy message")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press_tx(|s: &mut RiverApp, tx: &mut rune::Tx| {
+                                    if let Some(message) = s.chat.invite_message() {
+                                        tx.copy(message);
+                                    }
+                                })
+                                .build(k)
+                                .key("invite-copy-message"),
+                        ),
+                );
+        }
+        Some(InviteState::Failed(why)) => {
+            footer = footer.child(
+                text(why.clone())
+                    .font(st::SMALL)
+                    .color(st::palette().danger)
+                    .wrap()
+                    .w_full()
+                    .key("invite-status"),
+            );
+        }
+    }
+    row().key("members-panel").h_full().child(vline(p)).child(
+        col()
+            .key("members")
+            .w(MEMBERS_W)
+            .h_full()
+            .fill(p.rail)
+            .child(header)
+            .child(hline(p))
+            .children(member_search_box(chat, p, k))
+            .child(
+                list.scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .grow(1.0)
+                .min_h(0.0)
+                .pr(ScrollBarStyle::from_kit(k).strip())
+                .scroll_bar(k),
+            )
+            .child(footer),
+    )
+}
+
+/// The members box under the header, while open: the field and a button that clears it.
+fn member_search_box(chat: &Chat, p: &Palette, k: &Kit) -> Option<El> {
+    let s = &chat.member_search;
+    if !s.open {
+        return None;
+    }
+    let input = TextInput::new(&s.query)
+        .placeholder("Search members")
+        .width(None)
+        .on_edit(|s: &mut RiverApp| &mut s.chat.member_search.query)
+        .on_key(|s: &mut RiverApp, ev, _| ev.key == rune::Key::Escape && s.chat.escape())
+        .build(k)
+        .key("member-search-input")
+        .grow(1.0)
+        .min_w(0.0);
+    let mut line = row().w_full().gap(6.0).center_y().child(input);
+    if !s.query.text.is_empty() {
+        line = line.child(
+            icon_button(
+                "member-search-clear",
+                "Clear member search",
+                &rune_kit::glyphs::CLOSE,
+                p,
+            )
+            .hover(p.surface_hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut RiverApp| s.chat.clear_member_query()),
+        );
+    }
+    Some(
+        col()
+            .key("member-search")
+            .role("search")
+            .label("Search members")
+            .w_full()
+            .px(8.0)
+            .py(8.0)
+            .child(line),
+    )
+}
+
+fn member_row(room: &Room, m: &Member, imitations: &Imitations, p: &Palette) -> El {
+    let uid = m.full_id;
+    let imitated = imitations.get(room, m.id);
+    let mut r = row()
+        .key(format!("member-{}", m.id))
+        .h(40.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(8.0)
+        .center_y()
+        .role("button")
+        // A screen reader reads the row's label, not its children, so the warning is in it.
+        .label(match &imitated {
+            Some(i) => format!("Member info: {}, {}", m.nickname, i.label()),
+            None => format!("Member info: {}", m.nickname),
+        })
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid))
+        .hover(p.surface)
+        .child(avatar(Some(m), m.id, 28.0))
+        .child(
+            label(m.nickname.clone(), st::BODY, p.text_secondary)
+                .truncate()
+                .shrink(),
+        );
+    // The web UI shows every member whose name is nothing but symbols as "Unnamed", the same
+    // for each; the Member ID in their dialog is what tells them apart, so it is offered here.
+    if m.nickname == visual_fold::UNNAMED {
+        r = r.help(format!("Member ID {}", m.uid));
+    }
+    // The web UI's `member-list-impersonation-warning`: the warning sign straight after the
+    // name, before the other marks, its tooltip the full sentence.
+    if let Some(i) = imitated {
+        r = r.child(
+            label("\u{26a0}".to_owned(), st::BODY, p.warning_text)
+                .key(format!("member-impersonation-{}", m.id))
+                .label(i.text)
+                .help(i.text),
+        );
+    }
+    if m.id == room.me {
+        r = r.child(label("you", st::SMALL, p.text_muted));
+    }
+    if m.role == Role::Owner {
+        r = r.child(
+            icon(&icons::CROWN, 14.0)
+                .color(p.text_muted)
+                .label("Owner")
+                .help("Room owner"),
+        );
+    } else if let Some(tooltip) = m.deputy_tooltip() {
+        // The web UI's member-list shield: an icon after the name, the tooltip saying who
+        // appointed them and whether they can ban you.
+        r = r.child(
+            icon(&icons::SHIELD, 14.0)
+                .color(p.text_muted)
+                .key(format!("member-deputy-{}", m.id))
+                .label(tooltip.clone())
+                .help(tooltip),
+        );
+    }
+    r
+}

@@ -2,6 +2,201 @@
 
 All notable changes to riverctl will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- `room short-link` and `room resolve-handle`: short room handles resolved through the
+  freenet-shortkey contract. The full link stays the canonical share link; the short link
+  is optional and its resolver entry is published only by `room short-link --publish`
+  (freenet/river#973). The published River UI resolves short links (#1054).
+
+## [0.2.32] - 2026-12-02
+
+### Added
+- `message list --format json` and `message stream` events carry a `mentions`
+  array: for each mention in `content`, `{start, end, member_id, verifying_key,
+  name_source}`. `start`/`end` are byte offsets into the rendered `content`
+  string (the `@` and the name); `verifying_key` is `null` when the member is
+  not known; `name_source` is `"nickname"` for the member's current public
+  nickname and `"snapshot"` for the name the message's author wrote into the
+  mention. Additive; existing fields are unchanged.
+- `member list --format json` reports `invited_by` (the inviter's member ID) and
+  `invited_by_verifying_key` (the inviter's full key) for each member. Both are
+  `null` for the owner and for provisional rows. Decide trust by the key, not the
+  8-character ID.
+
+## [0.2.31] - 2026-11-25
+
+Built against river-core 0.6.0 and the new room contract. Rooms migrate to the
+new contract automatically. (This file has no entries between 0.2.23 and this
+one.)
+
+### Changed
+- Times that a room signs (messages, bans) keep their exact signed value
+  (`SignedTime`) through encoding and decoding, instead of being rounded
+  (freenet/river#1018).
+- The room contract validates a delta incrementally rather than re-checking the
+  whole room state (freenet/river#1031), and opts in to `update_validates`, so
+  a host that supports it does not validate an update's result a second time.
+- Open (public) rooms: the provisional-member ceilings are raised, each author
+  has a cap on provisional messages, and when a room is over its provisional
+  ban cap the newest bans are kept (freenet/river#982, #1037, #1041).
+
+- Opening public admission with `room config --public-admission true` now
+  starts from conservative defaults: 8 open members (was 16) and 10% of the
+  room's message window for their messages (was half the window); difficulty
+  stays 20 bits and bans 16. It needs an acknowledgement that an unattended
+  open room can be spammed: a y/N on a terminal, or `--unattended-ok` in a
+  script (without a terminal and without the flag it refuses). This applies to
+  every re-open as well, since closing clears the policy; explicit flags still
+  win. Closing is never gated. (freenet/river#1052)
+
+### Fixed
+- The chat delegate reports a failed secret write during key rotation instead
+  of dropping it (freenet/river#1006, #1038).
+
+river-core 0.6.0: adds `SignedTime`, the room-state changes above, and the
+contract opt-in. Any river-core version change re-keys the room contract and
+the chat delegate; the outgoing generation is registered.
+
+## [0.2.23] - Unreleased
+
+### Changed
+- Built against river-core 0.3.0 and the new room contract (freenet/river#703).
+  Rooms migrate to the new contract automatically.
+- Room merges no longer depend on which side merges: two owner devices that
+  changed room settings at the same version now settle on one configuration,
+  and a merge that raises the message cap or bans a member keeps every message
+  the merged room has room for.
+- A room update that repeats records the room already holds, or is computed
+  against an out-of-date view of it, now applies instead of being rejected.
+- `room config` refuses a configuration the room would not take (for example
+  a zero limit, or a nickname limit over 1000 bytes) instead of reporting
+  success for an edit that does nothing.
+- `member set-nickname`, `invite accept` and `room create` refuse a nickname
+  (or room name) longer than the room's limit. The room no longer drops existing nicknames when
+  the owner lowers that limit.
+
+### Fixed
+- A DM purge made with `dm purge` is no longer lost when another device of the
+  same member purged a different DM at the same time: riverctl records its own
+  purges and, on the next read of the room, re-publishes any the room's purge
+  list is missing.
+- `debug bans` judges each ban record by its own signature. A record that
+  copies another ban's signature was reported with that ban's status
+  (freenet/river#797 follow-up). Display only: the contract already drops
+  such records.
+
+## [0.2.22] - 2026-10-16
+
+### Changed
+- Built against river-core 0.2.1 and the new room contract (freenet/river#796).
+  Rooms migrate to the new contract automatically.
+- When the ban list is over `max_user_bans`, bans that take no effect are
+  removed first, then the oldest. Owner bans and all other bans are each
+  guaranteed half the cap, rounded down (so nothing at a cap of 1), and either
+  can use slots the other leaves free.
+  Before, a list full of owner bans removed every new deputy ban as soon as it
+  was made. Now, while owner bans fill more than half the cap, each new ban
+  lifts the oldest owner ban, and the person it named can rejoin.
+- Known limit: a ban's date is set by whoever signs it, so a member who floods
+  the list with future-dated bans can still push out other members' bans, and
+  owner bans beyond the newest half of the cap. Banning that member makes their
+  bans dead, but bans already pushed out are not restored. To protect every
+  owner ban, set `max_user_bans` to at least twice the number of owner bans.
+
+## [0.2.21] - 2026-10-15
+
+### Changed
+- Built against river-core 0.2.0 and the new room contract (freenet/river#702).
+  Rooms migrate to the new contract automatically.
+- Ban rules follow the new contract: in a mutual ban between moderators both
+  bans stand and both are removed, an owner ban overrides everything, and a ban
+  that would remove its own issuer has no effect.
+- Every send path, including accepting an invitation, refuses to post as a
+  banned member and reports a message the room would drop. A refused accept
+  stores nothing, so it can be retried.
+- `member list` shows only current members, and `member deputies` reports a
+  removed moderator whose ban authority the room still honours as active.
+
+## [0.2.20] - 2026-10-15
+
+### Fixed
+- Migrating a room to a new contract no longer mistakes another room's
+  subscription notification for the answer to its own migration PUT. The node
+  multiplexes every subscription onto one connection, so a notification for an
+  unrelated room arriving during the wait was counted as success: the wrong
+  contract key was returned for that run, and the old state's merge was not
+  retried. The migration now waits only for the PUT's own answer, always records
+  the new contract's key, and refuses to start if the bundled contract does not
+  match it. (freenet/river#689)
+
+## [0.2.18] - 2026-09-12
+
+### Fixed
+- `message stream` no longer goes silently deaf when River re-keys the room
+  contract while it is running. It used to look up the room's address once at
+  startup and never again, so after a re-key it kept listening to a contract
+  nobody writes to: no error, no output, just a room that appeared to go quiet
+  until the bot was restarted. It now re-checks every few minutes and, when
+  River's pointer names a different generation, **exits with status 75** so a
+  supervisor restarts it. A restarted riverctl uses the current generation.
+  (freenet/river#694)
+
+  **If you run a bot, run it under something that restarts it on any failure,
+  with a short delay** (systemd `Restart=on-failure` plus `RestartSec=`), and
+  note that a restart with `--initial-messages N` re-emits the last N messages.
+  See "Running `message stream` as a long-lived bot" in the README.
+- `message stream` without `--subscribe` no longer re-emits the room's recent
+  history when it starts. It recorded only the messages it displayed, so with the
+  default `--initial-messages 0` the first poll reported every recent message as
+  new, and with `-i N` it reported all but N of them. It now records everything
+  already in the room and shows only the last N, as `--subscribe` always has.
+  This matters more now that streams restart on every re-key.
+- A polling `message stream` whose `--poll-interval` is longer than the re-check
+  interval (a few minutes) now also polls at each re-check, so a long interval
+  cannot delay noticing a re-key.
+
+## [0.2.15] - 2026-09-06
+
+### Fixed
+- `message stream --format json` now includes `author_verifying_key` on every
+  event (`message`, `edit`, `delete`, `reaction`), matching `message list`.
+  Previously only the `message list` backfill carried the author's full key, so a
+  bot driven off the live stream had to fall back to a `message list` call per
+  event to recover it, or trust the 8-character `author` short id (a 40-bit
+  truncation of a 64-bit non-cryptographic hash, which two members can share) or
+  the member-controlled `nickname`. Both stream modes are covered (polling and
+  `--subscribe`). Resolution and base58 encoding now come from a single shared
+  helper, so the backfill and the live feed cannot drift. The value is `null`
+  when the author is not in the room state riverctl holds — departed, pruned, or
+  a members delta not yet merged — and never a wrong key. On a `reaction` event
+  it names the author of the message reacted to, not the reactor; `reactors`
+  remains short ids only. (freenet/river#679)
+
+## [0.2.14] - 2026-08-31
+
+### Added
+- Member-targeting commands (`member ban`, `member deputize`,
+  `member revoke-deputy`, `member deputies`, `member deputized-by`) now accept a
+  member's full base58 verifying key in place of the 8-character short ID. A
+  full key names exactly one member (the short ID is a 40-bit truncation that
+  two members can share), so it resolves unambiguously and satisfies
+  `--require-exact-member-id` by construction.
+- `message list --format json` now includes an `author_verifying_key` field
+  (base58, or `null` when the author is no longer in room state), so a bot can
+  identify a message's author by their collision-proof key.
+
+## [0.2.13] - 2026-08-31
+
+### Added
+- `member list` now shows each member's full ed25519 verifying key (base58) —
+  in human output as an indented `key:` line, and in `--format json` as a
+  `verifying_key` field. The 8-character short id is only a 40-bit truncation
+  and is cheap to collide on a targeted basis, so use the full verifying key
+  (which matches `identity whoami`'s `verifying_key`) as the collision-proof
+  identity when trusting a member, e.g. a bot allow-list.
+
 ## [0.1.8] - 2025-08-09
 
 ### Fixed

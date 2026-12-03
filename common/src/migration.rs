@@ -109,8 +109,48 @@ mod tests {
         // V31 registers the pre-summary-digest generation (freenet/river#571,
         // `MemberInfoV1::Summary` carrying a raw `Signature` per member), which
         // re-keys the contract.
-        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 31);
-        assert_eq!(&hasher.finalize().to_hex()[..16], "b5f02d45b6370b4d");
+        //
+        // V32 registers the pre-held-set-sweep generation (freenet/river#671):
+        // `DirectMessagesV1::apply_delta` left held DMs with a non-member
+        // endpoint in the global-cap ranking, so a DM destined for deletion
+        // could evict a legitimate one. Fixing it re-keys the contract, and
+        // rooms on the old key need the backward probe to still find them.
+        //
+        // V33 registers the generation before the river-core 0.1.22
+        // room-contract fixes.
+        //
+        // V34 registers the generation before bans were resolved from
+        // converged state (freenet/river#423, PR #702): `BansV1::apply_delta`
+        // rejected a WHOLE delta on the orphaned-ban rule judged against the
+        // pre-update member set, which could fork a room permanently.
+        //
+        // V35 registers the generation before the `max_user_bans` cap
+        // evicted by age within owner and other pools (freenet/river#796):
+        // a list full of owner bans evicted every new deputy ban at once.
+        //
+        // V36 registers the generation before the merge-law fixes
+        // (freenet/river#703): its whole-state merge read retention horizons,
+        // its configuration summary carried only the version, and its
+        // apply_delta rejected re-delivered records.
+        //
+        // V37 registers the generation before the cleanup merge-law change:
+        // its ban cap evicted over the uncapped ban set, and its member,
+        // message and direct-message caps ran in the field applies.
+        //
+        // V38 registers the last generation built against freenet-stdlib
+        // 0.8.5, before the stdlib 0.12.1 / river-core 0.4.0 upgrade.
+        //
+        // V39 registers the last generation before open admission to public
+        // rooms (freenet/river#974): no `provisional` state field and no
+        // `public_admission` policy.
+        //
+        // V40 registers the open-admission generation, before member content
+        // was checked against the key that holds the id.
+        //
+        // V41 registers the last generation that re-verified the whole state
+        // on every update, before deltas were validated incrementally.
+        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 41);
+        assert_eq!(&hasher.finalize().to_hex()[..16], "e41ceadd739b65e1");
     }
 
     #[test]

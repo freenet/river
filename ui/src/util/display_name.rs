@@ -97,7 +97,7 @@
 //!   at all (Nerd Fonts map a large PUA range to icons, including shields), so
 //!   a PUA nickname renders as a badge on any machine with such a font
 //!   installed. River *also* uses `U+E000`/`U+E001` as internal sentinels in
-//!   [`crate::components::conversation::message_to_html_with_mentions`], so
+//!   [`crate::components::conversation::markdown::message_to_html_with_mentions`], so
 //!   stripping PUA additionally keeps a nickname from smuggling a sentinel
 //!   into the mention-chip substitution.
 //!
@@ -897,22 +897,11 @@ mod tests {
     /// files on purpose (see the comment on `source` below).
     #[test]
     fn nickname_render_paths_go_through_display_nickname() {
-        use std::path::{Path, PathBuf};
-
-        fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("readable source dir") {
-                let path = entry.expect("readable dir entry").path();
-                if path.is_dir() {
-                    rust_files(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
-        }
+        use crate::util::source_scan::rust_files;
+        use std::path::Path;
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        rust_files(&src, &mut files);
+        let files = rust_files(&src);
         assert!(files.len() > 20, "source walk found suspiciously few files");
 
         let mut offenders: Vec<String> = Vec::new();
@@ -968,18 +957,22 @@ mod tests {
             }
             // An unseal whose argument is the nickname field. The window is
             // generous because rustfmt often breaks the call across lines.
-            let mut rest = production;
-            while let Some(idx) = rest.find("unseal_bytes_with_secrets(") {
-                let after = &rest[idx..];
-                // Take CHARS, not bytes: these files are full of multi-byte
-                // characters (em-dashes and emoji in comments), and a byte
-                // slice would panic on a char boundary and be blamed on
-                // whichever unrelated change happened to move the text.
-                let window: String = after.chars().take(160).collect();
-                if window.contains("preferred_nickname") {
-                    offenders.push(format!("{rel}: unseal of preferred_nickname"));
+            // `unseal_text_or_placeholder` wraps the same unseal, so it is a
+            // second way to render a nickname without the sanitiser.
+            for needle in ["unseal_bytes_with_secrets(", "unseal_text_or_placeholder("] {
+                let mut rest = production;
+                while let Some(idx) = rest.find(needle) {
+                    let after = &rest[idx..];
+                    // Take CHARS, not bytes: these files are full of multi-byte
+                    // characters (em-dashes and emoji in comments), and a byte
+                    // slice would panic on a char boundary and be blamed on
+                    // whichever unrelated change happened to move the text.
+                    let window: String = after.chars().take(160).collect();
+                    if window.contains("preferred_nickname") {
+                        offenders.push(format!("{rel}: unseal of preferred_nickname"));
+                    }
+                    rest = &after[1..];
                 }
-                rest = &after[1..];
             }
         }
 

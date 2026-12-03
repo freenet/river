@@ -728,20 +728,22 @@ async fn execute_list(
             let mut peers: Vec<_> = by_peer.keys().copied().collect();
             peers.sort();
             for peer in peers {
+                // `nicknames` is shared with the JSON branch below (and stays
+                // raw there — JSON escaping already makes it safe); escape
+                // only for this terminal line.
                 let nickname = nicknames
                     .get(&peer)
                     .cloned()
+                    .map(|n| crate::deputies::display_nickname(&n))
                     .unwrap_or_else(|| short_member_id(&peer));
                 println!("--- DM thread with {} ({}) ---", nickname, peer);
-                let mut idx = 1usize;
-                for dm in by_peer.get(&peer).unwrap() {
+                for (idx, dm) in (1usize..).zip(by_peer.get(&peer).unwrap()) {
                     let local_time = format_unix_local(dm.timestamp);
                     let direction = if dm.outgoing { "->" } else { "<-" };
                     println!("[{:>3}] {} [{}] {}", idx, direction, local_time, dm.body);
                     if !dm.outgoing {
                         println!("        purge token: {}", hex_token(&dm.token));
                     }
-                    idx += 1;
                 }
                 println!();
             }
@@ -767,10 +769,7 @@ async fn execute_list(
                             .into_iter()
                             .map(|dm| {
                                 let datetime: DateTime<Utc> =
-                                    SystemTime::UNIX_EPOCH
-                                        .checked_add(std::time::Duration::from_secs(dm.timestamp))
-                                        .map(DateTime::<Utc>::from)
-                                        .unwrap_or_else(Utc::now);
+                                    crate::signed_time::utc_datetime_from_unix_secs(dm.timestamp);
                                 json!({
                                     "direction": if dm.outgoing { "outgoing" } else { "incoming" },
                                     "timestamp": datetime.to_rfc3339(),
@@ -867,6 +866,16 @@ async fn execute_purge(
     };
 
     api.send_state_delta(&room_owner_key, &delta).await?;
+    // Recorded so a concurrent envelope from another device of this member
+    // cannot drop it for good (`ApiClient::heal_own_purges`), under the
+    // room's stored identity only. The purge is already sent, so a failure
+    // to record it is reported but does not fail the command.
+    if let Some(warning) = record_sent_purge(|| {
+        api.storage()
+            .record_own_purges(&room_owner_key, &signing_key, [resolved_token])
+    }) {
+        eprintln!("{warning}");
+    }
 
     match format {
         OutputFormat::Human => println!(
@@ -885,6 +894,15 @@ async fn execute_purge(
         ),
     }
     Ok(())
+}
+
+/// Record a purge that was already sent as this client's own (`record`
+/// stores it under the room's stored identity). A failure to record it is
+/// returned as a warning, never an error: the purge itself went out.
+fn record_sent_purge(record: impl FnOnce() -> Result<bool>) -> Option<String> {
+    record()
+        .err()
+        .map(|e| format!("Warning: the purge was sent, but recording it locally failed: {e}"))
 }
 
 /// `dm accept` — join a room from an invitation that arrived as a DM.
@@ -1186,6 +1204,27 @@ fn resolve_recipient_vk(
     // error even though both matches resolve to the same destination
     // key (Skeptical-review #4 on pass 3).
     let owner_id = MemberId::from(room_owner_key);
+
+    // Exact fast path: a full base58 verifying key (from `member list`) names one
+    // recipient directly, so resolve it without the ambiguous prefix match.
+    if let Some(target) = crate::deputies::member_id_from_key_input(needle) {
+        if target == owner_id {
+            return Ok(*room_owner_key);
+        }
+        if let Some(m) = state
+            .members
+            .members
+            .iter()
+            .find(|m| m.member.id() == target)
+        {
+            return Ok(m.member.member_vk);
+        }
+        return Err(anyhow!(
+            "No member with verifying key '{}' is in this room (try `riverctl member list`).",
+            needle
+        ));
+    }
+
     let mut matches: Vec<(MemberId, VerifyingKey)> = state
         .members
         .members
@@ -1372,6 +1411,8 @@ fn prune_outbound_cache_for_room(
     })
 }
 
+// Unix seconds for a DM envelope, not a SystemTime that is signed.
+#[allow(clippy::disallowed_methods)]
 fn unix_now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1409,19 +1450,83 @@ fn format_dm_body_for_cli(
 }
 
 fn format_unix_local(unix_secs: u64) -> String {
-    SystemTime::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_secs(unix_secs))
-        .map(|st| {
-            let dt: DateTime<Utc> = st.into();
-            let local: DateTime<Local> = dt.into();
-            local.format("%Y-%m-%d %H:%M:%S").to_string()
-        })
-        .unwrap_or_else(|| "<bad timestamp>".to_string())
+    let dt = crate::signed_time::utc_datetime_from_unix_secs(unix_secs);
+    let local: DateTime<Local> = dt.into();
+    local.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 #[cfg(test)]
 mod tests {
+    /// A purge that was sent and cannot be recorded locally gives a
+    /// warning, not an error; one that is recorded gives nothing.
+    #[test]
+    fn a_sent_purge_that_cannot_be_recorded_is_a_warning() {
+        assert_eq!(record_sent_purge(|| Ok(true)), None);
+        assert_eq!(record_sent_purge(|| Ok(false)), None);
+        let warning = record_sent_purge(|| Err(anyhow!("rooms.json is read-only")));
+        assert!(
+            warning.is_some_and(|w| w.starts_with("Warning: the purge was sent")
+                && w.contains("rooms.json is read-only"))
+        );
+    }
+
     use super::*;
+
+    /// `dm list`'s counterparty nickname is attacker-controlled (any room
+    /// member sets their own) — freenet/river#474. The HUMAN thread-header
+    /// println must escape it via `display_nickname` (ANSI/CR/bell must not
+    /// reach the terminal), while the JSON arm's `counterparty_nickname` must
+    /// stay raw: escaping it there would corrupt the value for a bridge, since
+    /// JSON's own string escaping already makes it safe. Both read the same
+    /// shared `nicknames` lookup map, so the escaping has to happen at each
+    /// print site, not at the map's construction.
+    ///
+    /// Source-scrape rather than behavioural: this file has no stdout-capture
+    /// harness. Anchored on `for peer in peers {` (unique, the loop that
+    /// computes AND prints the escaped nickname in the human branch) so the
+    /// human/json regions cannot be confused with the unrelated Human/Json
+    /// arms of other `dm` subcommands elsewhere in this file.
+    ///
+    /// The plain `.find("mod tests")` cut below (rather than the
+    /// `production_source` brace-aware stripper used elsewhere in this repo)
+    /// is only equivalent to it because this file has exactly ONE
+    /// `#[cfg(test)] mod tests` block, at the very end, with no earlier
+    /// `#[cfg(test)]` item. If an earlier `#[cfg(test)]` item is ever added
+    /// above this point, this cut would stop excluding it and the pin could
+    /// silently start matching against test-only code.
+    #[test]
+    fn dm_list_escapes_nickname_for_human_and_keeps_json_raw() {
+        let src = include_str!("dm.rs");
+        let production = &src[..src.find("mod tests").unwrap_or(src.len())];
+        let after_anchor = production
+            .split_once("for peer in peers {")
+            .map(|(_, after)| after)
+            .expect("loop anchor not found; the pin would scan nothing");
+        assert_eq!(
+            after_anchor.matches("OutputFormat::Json => {").count(),
+            1,
+            "split anchor must be unique past this point or the pin scrapes \
+             the wrong region"
+        );
+        let (human_region, json_region) = after_anchor
+            .split_once("OutputFormat::Json => {")
+            .expect("anchor not found; the pin would scan nothing");
+
+        assert!(
+            human_region.contains("display_nickname("),
+            "the dm list HUMAN branch must escape the counterparty nickname"
+        );
+        assert!(
+            json_region.contains("counterparty_nickname"),
+            "the dm list JSON branch must still emit the nickname field; \
+             the pin would pass vacuously otherwise"
+        );
+        assert!(
+            !json_region.contains("display_nickname("),
+            "the dm list JSON branch's nickname must stay raw — escaping it \
+             here would corrupt the value for a bridge/consumer"
+        );
+    }
 
     /// The DM send path must NOT carry a client-side per-pair cap guard.
     ///
@@ -1623,6 +1728,52 @@ mod tests {
                 .to_string();
             assert!(err.contains("ambiguous"), "got: {err}");
         }
+    }
+
+    #[test]
+    fn resolve_recipient_vk_accepts_a_full_verifying_key() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        use river_core::room_state::member::{AuthorizedMember, Member, MembersV1};
+        use river_core::ChatRoomStateV1;
+
+        let owner_sk = SigningKey::from_bytes(&[1u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        let owner_id = MemberId::from(&owner_vk);
+        let alice_sk = SigningKey::from_bytes(&[2u8; 32]);
+        let stranger_sk = SigningKey::from_bytes(&[9u8; 32]);
+
+        let alice = AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: alice_sk.verifying_key(),
+            },
+            &owner_sk,
+        );
+        let state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(Configuration::default(), &owner_sk),
+            members: MembersV1 {
+                members: vec![alice],
+            },
+            ..Default::default()
+        };
+        let full = |sk: &SigningKey| bs58::encode(sk.verifying_key().as_bytes()).into_string();
+
+        // A member's full key resolves to their vk exactly; the owner's too.
+        assert_eq!(
+            resolve_recipient_vk(&state, &owner_vk, &full(&alice_sk)).unwrap(),
+            alice_sk.verifying_key()
+        );
+        assert_eq!(
+            resolve_recipient_vk(&state, &owner_vk, &full(&owner_sk)).unwrap(),
+            owner_vk
+        );
+        // A well-formed key for a non-member errors, never a wrong recipient.
+        let err = resolve_recipient_vk(&state, &owner_vk, &full(&stranger_sk))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verifying key"), "got: {err}");
     }
 
     /// `apply_per_pair_cap` must drop the oldest entries for any

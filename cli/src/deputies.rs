@@ -50,6 +50,10 @@ pub struct DeputyParty {
     /// `members.members`, **or** the room owner (who is never in that list —
     /// see `MembersV1::is_ban_authorized`).
     pub in_room: bool,
+    /// Not in the room, but the room keeps their record as ban evidence and
+    /// no ban removes them, so the contract still honours their bans and the
+    /// grants they hold (freenet/river#702). Always `false` when `in_room`.
+    pub retains_ban_authority: bool,
 }
 
 /// How far a grant reaches, when it is active.
@@ -107,16 +111,18 @@ pub struct DeputyGrant {
     /// plainly ban the whole subtree, which is the same class of false negative
     /// this field exists to avoid. It also counts DIRECT targets: a ban
     /// cascades to the target's own invite subtree
-    /// (`MembersV1::get_downstream_members`), so the number understates removal
+    /// (the ban's reach in `MembersV1::resolve_bans`), so the number understates removal
     /// blast radius for every target, not just the excluded self.
     pub members_deputy_can_ban: usize,
-    /// Whether the grant is structurally live: both parties are currently in the
-    /// room. The load-bearing half is the DEPUTY: `is_ban_authorized` gates both
-    /// deputy branches on the banner being a current member, so a grant naming a
-    /// pruned deputy is honoured by nobody. The deputizer half is
-    /// defence-in-depth: `MemberInfoV1::verify` rejects a `member_info` record
-    /// whose member is neither the owner nor a current member, so a deputizer
-    /// absent from the room cannot occur in a state the contract accepted.
+    /// Whether the contract honours the grant: the deputy is in the room or
+    /// retains ban authority (held as ban evidence, removed by no ban), and the
+    /// deputizer is in the room or held as ban evidence. The load-bearing half
+    /// is the DEPUTY: `is_ban_authorized` gates both deputy branches on the
+    /// banner's record being known (members plus ban evidence), and
+    /// `MembersV1::resolve_bans` gives no effect to a ban whose issuer a ban
+    /// removes. A deputizer's `deputies` count for their own invite subtree
+    /// while their `member_info` is kept, which `MemberInfoV1::verify` allows
+    /// only for the owner, current members and ban evidence.
     ///
     /// `active` does NOT mean the deputy can ban a given person; see
     /// [`Self::members_deputy_can_ban`] and [`Self::scope`] for how far it goes.
@@ -157,8 +163,70 @@ pub struct RoomDeputies<'a> {
     /// `member -> the members they invited, directly or indirectly`, for every
     /// member with a non-empty subtree.
     subtrees: HashMap<MemberId, HashSet<MemberId>>,
-    /// Index required by `MembersV1::is_ban_authorized`, built once.
+    /// Index required by `MembersV1::is_ban_authorized`, built once: members
+    /// plus ban evidence, exactly what the contract's ban resolution reads.
     members_by_id: HashMap<MemberId, &'a AuthorizedMember>,
+    /// Members the room's bans remove (`MembersV1::resolve_bans`).
+    removed: HashSet<MemberId>,
+    /// The room owner's verifying key. The owner is never in `members_by_id`
+    /// (they are not in `members.members`), so their key is held separately to
+    /// answer [`Self::verifying_key`] for the owner.
+    owner_vk: VerifyingKey,
+}
+
+/// Resolve a member id to the ed25519 verifying key this room state carries for
+/// it: the room owner, or a current member of `members.members`. `None` for any
+/// other id — a since-departed author, or an id appearing only in a deputizer's
+/// signed `deputies` record — for whom no key is stored. Never a *wrong* key.
+///
+/// The single definition of this resolution. [`RoomDeputies::verifying_key`]
+/// delegates here, and so does riverctl's JSON output (`message list`'s and
+/// `message stream`'s `author_verifying_key`), so the backfill and the live
+/// stream cannot drift apart.
+///
+/// Scans rather than indexing a map, so a caller emitting one event at a time
+/// pays no index-construction. It walks in REVERSE deliberately: the map form
+/// (`members_by_member_id`) is a `collect()` into a `HashMap`, where a duplicate
+/// id is won by the LAST entry, and this must answer identically to it.
+pub(crate) fn verifying_key_of(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    id: MemberId,
+) -> Option<VerifyingKey> {
+    if id == MemberId::from(owner_vk) {
+        // The owner is never in `members.members`, so they are resolved here or
+        // not at all.
+        return Some(*owner_vk);
+    }
+    state
+        .members
+        .members
+        .iter()
+        .rev()
+        .find(|m| m.member.id() == id)
+        .map(|m| m.member.member_vk)
+        .or_else(|| provisional_key_of(state, id))
+}
+
+/// The key a provisional (proof-of-work admitted) entry holds for `id`, or
+/// `None` when no entry holds it or the held entries disagree on the key
+/// (the same rule as `ProvisionalV1::key_map`). Checked only after `members`,
+/// so a real member's key always wins.
+pub(crate) fn provisional_key_of(state: &ChatRoomStateV1, id: MemberId) -> Option<VerifyingKey> {
+    let mut found: Option<VerifyingKey> = None;
+    for e in state
+        .provisional
+        .entries
+        .iter()
+        .filter(|e| e.member_id() == id)
+    {
+        match found {
+            None => found = Some(e.provisional.member_vk),
+            Some(vk) if vk == e.provisional.member_vk => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 impl<'a> RoomDeputies<'a> {
@@ -212,7 +280,16 @@ impl<'a> RoomDeputies<'a> {
         }
 
         let subtrees = invite_subtrees(state);
-        let members_by_id = state.members.members_by_member_id();
+        let members_by_id = state.ban_evidence.lookup(&state.members, owner_id);
+        let removed = state
+            .members
+            .resolve_bans(
+                &state.ban_evidence,
+                &state.bans,
+                &state.member_info,
+                &river_core::room_state::ChatRoomParametersV1 { owner: *owner_vk },
+            )
+            .removed;
 
         Self {
             state,
@@ -223,7 +300,34 @@ impl<'a> RoomDeputies<'a> {
             known_ids,
             subtrees,
             members_by_id,
+            removed,
+            owner_vk: *owner_vk,
         }
+    }
+
+    /// The member's ed25519 verifying key — their cryptographic identity — when
+    /// this room state carries it: the room owner, or a current member of
+    /// `members.members`. Returns `None` for any other id — for example one that
+    /// appears only in a deputizer's signed `deputies` record with no member of
+    /// its own — for whom no key is stored.
+    ///
+    /// This is the identifier to make a trust decision on. The `member_id` label
+    /// printed elsewhere is a 40-bit truncation of a 64-bit NON-cryptographic
+    /// hash, so anything trusting a member (e.g. a bot allow-list) MUST compare
+    /// this key, never the short label. See the note on `MemberId` in
+    /// `river-core` (`room_state::member`).
+    ///
+    /// What makes the answer trustworthy is not that the lookup key is unguessable
+    /// — it is a 64-bit FastHash and a determined attacker can collide it. It is
+    /// that `MessagesV1::verify` checks each message's signature against an entry
+    /// from *this same* member map, so the key reported here is provably the key
+    /// the message was verified under, collision or not.
+    ///
+    /// Delegates to [`verifying_key_of`], the single definition of this
+    /// resolution, so a caller that has no [`RoomDeputies`] to hand cannot end up
+    /// with a second, subtly different one.
+    pub fn verifying_key(&self, id: MemberId) -> Option<VerifyingKey> {
+        verifying_key_of(self.state, &self.owner_vk, id)
     }
 
     fn member_info(&self) -> &MemberInfoV1 {
@@ -242,6 +346,15 @@ impl<'a> RoomDeputies<'a> {
     pub fn resolve_short_id(&self, short: &str) -> Result<MemberId, ResolveError> {
         if short.is_empty() {
             return Err(ResolveError::NotFound);
+        }
+        // Exact, collision-proof fast path: a full base58 verifying key resolves
+        // directly to its member, bypassing the ambiguous 8-char prefix match.
+        if let Some(target) = member_id_from_key_input(short) {
+            return if self.known_ids.contains(&target) {
+                Ok(target)
+            } else {
+                Err(ResolveError::NotFound)
+            };
         }
         let matches: Vec<MemberId> = self
             .known_ids
@@ -271,14 +384,48 @@ impl<'a> RoomDeputies<'a> {
         id == self.owner_id || self.current_members.contains(&id)
     }
 
-    /// Every member holding a `member_info` record, deduplicated and ordered.
+    /// Whether `id` is out of the room but held as ban evidence.
+    fn held_as_evidence(&self, id: MemberId) -> bool {
+        !self.in_room(id) && self.members_by_id.contains_key(&id)
+    }
+
+    /// Whether `id` is out of the room but the contract still honours their
+    /// bans: held as ban evidence, and no ban removes them.
+    fn retains_ban_authority(&self, id: MemberId) -> bool {
+        self.held_as_evidence(id) && !self.removed.contains(&id)
+    }
+
+    /// Every member in the room holding a `member_info` record (the owner
+    /// included), deduplicated and ordered.
     ///
     /// This is the canonical row set for a member listing: the raw
     /// `member_info.member_info` vector can hold several records for one member
     /// (`MemberInfoV1::verify` accepts duplicates for migration-safety), so
     /// iterating it directly yields duplicate rows carrying losing nicknames.
+    /// It also holds records of members kept only as ban evidence, who are
+    /// not in the room and are left out.
     pub fn members_with_info(&self) -> impl Iterator<Item = MemberId> + '_ {
-        self.deputies_by_deputizer.keys().copied()
+        self.deputies_by_deputizer
+            .keys()
+            .copied()
+            .filter(|id| self.in_room(*id))
+    }
+
+    /// Provisional (proof-of-work admitted) members, deduplicated and ordered,
+    /// leaving out the owner and anyone who is also a regular member. These are
+    /// not in `members_with_info`, which lists invited members only.
+    pub fn provisional_members(&self) -> Vec<MemberId> {
+        let mut ids: Vec<MemberId> = self
+            .state
+            .provisional
+            .entries
+            .iter()
+            .map(|e| e.member_id())
+            .filter(|id| !self.in_room(*id))
+            .collect();
+        ids.sort_by_key(|id| id.to_string());
+        ids.dedup();
+        ids
     }
 
     /// Resolve one member for display.
@@ -296,6 +443,7 @@ impl<'a> RoomDeputies<'a> {
             nickname,
             is_owner: id == self.owner_id,
             in_room: self.in_room(id),
+            retains_ban_authority: self.retains_ban_authority(id),
         }
     }
 
@@ -303,12 +451,10 @@ impl<'a> RoomDeputies<'a> {
     ///
     /// The per-target decision is `MembersV1::is_ban_authorized`, the contract's
     /// OWN public predicate, never a local re-derivation of its rules. That
-    /// matters: the rules do not compose the way a summary would suggest. The
-    /// "you cannot ban the member who deputized you" guardrail is step 4,
-    /// checked AFTER the absolute grants, so a target who deputized this deputy
-    /// is still bannable when the deputy is that target's own invite ancestor,
-    /// or is an owner-appointed global moderator. An earlier version of this
-    /// function approximated the guardrail by hand and undercounted both cases.
+    /// matters: the rules do not compose the way a summary would suggest, and
+    /// an earlier version of this function approximated them by hand and
+    /// undercounted. Routing every target through the predicate keeps this
+    /// count identical to what the contract enforces.
     ///
     /// ONE local narrowing is applied on top: targets whose ban would remove the
     /// deputy themselves are not counted (see the filter below). Scope is the
@@ -363,7 +509,8 @@ impl<'a> RoomDeputies<'a> {
 
     /// Build the resolved view of a single `deputizer -> deputy` grant.
     pub fn grant(&self, deputizer: MemberId, deputy: MemberId) -> DeputyGrant {
-        let active = self.in_room(deputizer) && self.in_room(deputy);
+        let active = (self.in_room(deputizer) || self.held_as_evidence(deputizer))
+            && (self.in_room(deputy) || self.retains_ban_authority(deputy));
         DeputyGrant {
             scope: if deputizer == self.owner_id {
                 DeputyScope::RoomWide
@@ -442,12 +589,11 @@ impl<'a> RoomDeputies<'a> {
 /// `member -> the members they invited, directly or indirectly`, for every
 /// member with a non-empty invite subtree.
 ///
-/// Computes the same set `MembersV1::get_downstream_members` does (which is
-/// private to the contract crate), so the reach reported here matches the
-/// subtree `is_ban_authorized` grants authority over. It additionally carries a
-/// visited-set guard that the contract's version omits: the contract can rely on
-/// `verify` having rejected circular invite chains, whereas this reads a fetched
-/// state directly and must not hang on a malformed one.
+/// Computes the same set as the contract's `reach_in` (private to the contract
+/// crate, used by `MembersV1::resolve_bans`), so the reach reported here matches the
+/// subtree `is_ban_authorized` grants authority over. Like the contract's
+/// version it carries a visited-set guard, so it does not hang on a fetched
+/// state with circular invite chains.
 ///
 /// The owner gets an entry like anyone else (they are the `invited_by` of the
 /// members they invited), but [`RoomDeputies::reach_of`] does not consult it:
@@ -482,10 +628,26 @@ fn invite_subtrees(state: &ChatRoomStateV1) -> HashMap<MemberId, HashSet<MemberI
     subtrees
 }
 
+/// If `input` is a full base58-encoded 32-byte ed25519 verifying key, the
+/// [`MemberId`] it derives to; otherwise `None`.
+///
+/// This is the precise way to name a member on the command line: unlike the
+/// 8-character short id (a 40-bit truncation that two members can share), a full
+/// verifying key resolves via its derived 64-bit `MemberId` — the same id the
+/// room keys every member by, so it names exactly one member of any given room
+/// (two distinct members cannot occupy one `MemberId`). A caller uses this as a
+/// fast path and falls back to short-id matching when it returns `None`. The
+/// base58 form matches what `member list` / `identity whoami` print as
+/// `verifying_key`, so a key copied from either resolves here.
+pub fn member_id_from_key_input(input: &str) -> Option<MemberId> {
+    let bytes = bs58::decode(input.trim()).into_vec().ok()?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    VerifyingKey::from_bytes(&arr).ok().map(MemberId::from)
+}
+
 /// Everyone a ban of `target` would remove from the room: `target` themselves
-/// PLUS their entire transitive invite subtree — exactly what the contract's
-/// `check_banned_members` inserts (the banned user) and then extends with
-/// (`get_downstream_members`).
+/// PLUS their entire transitive invite subtree — exactly the ban's reach in
+/// the contract (`reach_in`, read by `MembersV1::resolve_bans`).
 ///
 /// Builds every subtree to read one, which is deliberate: [`invite_subtrees`] is
 /// the already-tested walk, carries the cycle guard the contract omits, and a
@@ -562,14 +724,44 @@ pub fn display_nickname(nickname: &str) -> String {
     format!("{:?}", nickname)
 }
 
+/// Like [`display_nickname`], but WITHOUT the surrounding quote pair — for
+/// splicing an escaped name into the MIDDLE of other text (e.g. an
+/// `@mention` substituted inline into a message or reply preview,
+/// freenet/river#474), rather than presenting it as a standalone row/column.
+///
+/// The quoting `display_nickname` adds is there to defend a COLUMN or LABEL
+/// site: a nickname of purely printable characters can otherwise forge a
+/// plausible second output row (see its doc comment). That defense does not
+/// transfer inline — inside a message body the attacker already controls
+/// every surrounding byte and can type a fake row as plain prose with no
+/// mention at all — so quoting there buys no security and costs legibility
+/// on every ordinary, non-hostile mention (`hey @"Alice" can you review?`).
+///
+/// Reuses the EXACT SAME escape table as `display_nickname` (`str`'s
+/// `Debug`), so this is not a second, hand-maintained escaping scheme: it is
+/// `display_nickname`'s output with the outer quote character trimmed off
+/// each end. `{:?}` on a `&str` always emits exactly one ASCII `"` at each
+/// end (never doubled, never omitted), so trimming one byte from each side is
+/// exact — including on an empty name, where the two quote bytes are all
+/// there is.
+pub fn escape_nickname_inline(nickname: &str) -> String {
+    let quoted = display_nickname(nickname);
+    quoted[1..quoted.len() - 1].to_string()
+}
+
 /// Render a party as `"Nickname" (SHORTID)`, or `(unknown) (SHORTID)` when they
 /// have no `member_info` record in this room. The nickname is escaped and quoted
 /// by [`display_nickname`]; `(unknown)` is unquoted precisely so it cannot be
 /// confused with a member whose nickname is literally `unknown`.
 pub fn party_label(party: &DeputyParty) -> String {
-    match &party.nickname {
+    let label = match &party.nickname {
         Some(nickname) => format!("{} ({})", display_nickname(nickname), party.member_id),
         None => format!("(unknown) ({})", party.member_id),
+    };
+    if party.retains_ban_authority {
+        format!("{label} [removed, ban authority retained]")
+    } else {
+        label
     }
 }
 
@@ -715,6 +907,176 @@ mod tests {
 
     fn no_secrets() -> HashMap<u32, [u8; 32]> {
         HashMap::new()
+    }
+
+    /// A record of `sk` invited by the owner, held as ban evidence (not in
+    /// `members`).
+    fn push_evidence(state: &mut ChatRoomStateV1, owner: &SigningKey, sk: &SigningKey) {
+        let member = Member {
+            owner_member_id: id(owner),
+            invited_by: id(owner),
+            member_vk: sk.verifying_key(),
+        };
+        state
+            .ban_evidence
+            .members
+            .push(AuthorizedMember::new(member, owner));
+    }
+
+    /// A member listing does not include an identity the room holds only as
+    /// ban evidence, though it keeps a `member_info` record for it.
+    #[test]
+    fn members_with_info_leaves_out_evidence_only_identities() {
+        let owner = key(1);
+        let alice = key(2);
+        let bob = key(3);
+        let mut state = room(&owner, &[&alice]);
+        push_evidence(&mut state, &owner, &bob);
+        push_info(&mut state, &alice, 1, "alice", vec![]);
+        push_info(&mut state, &bob, 1, "bob", vec![]);
+        push_info(&mut state, &owner, 1, "owner", vec![]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let mut listed: Vec<MemberId> = d.members_with_info().collect();
+        listed.sort();
+        let mut expected = vec![id(&owner), id(&alice)];
+        expected.sort();
+        assert_eq!(listed, expected);
+    }
+
+    /// An owner-appointed moderator the room holds as ban evidence, removed by
+    /// no ban, keeps the authority the contract honours: the grant is active,
+    /// reaches every other member, and is labelled as such. Once a ban removes
+    /// them, the grant is inactive.
+    #[test]
+    fn an_evidence_backed_moderator_keeps_an_active_grant() {
+        use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+        let owner = key(1);
+        let moderator = key(2);
+        let (t, u) = (key(3), key(4));
+        let mut state = room(&owner, &[&t, &u]);
+        push_evidence(&mut state, &owner, &moderator);
+        push_info(&mut state, &owner, 1, "owner", vec![id(&moderator)]);
+        push_info(&mut state, &moderator, 1, "mod", vec![]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let grant = d.grant(id(&owner), id(&moderator));
+        assert!(grant.active);
+        assert!(!grant.deputy.in_room && grant.deputy.retains_ban_authority);
+        assert_eq!(grant.members_deputy_can_ban, 2);
+        assert!(
+            grant_status_line(&grant).contains("removed, ban authority retained")
+                || party_label(&grant.deputy).contains("removed, ban authority retained")
+        );
+        assert!(!d.members_with_info().any(|m| m == id(&moderator)));
+
+        state.bans = BansV1(vec![AuthorizedUserBan::new(
+            UserBan {
+                owner_member_id: id(&owner),
+                banned_at: std::time::UNIX_EPOCH.into(),
+                banned_user: id(&moderator),
+            },
+            id(&owner),
+            &owner,
+        )]);
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let grant = d.grant(id(&owner), id(&moderator));
+        assert!(!grant.active && !grant.deputy.retains_ban_authority);
+        assert_eq!(grant.members_deputy_can_ban, 0);
+    }
+
+    /// A provisional (proof-of-work admitted) entry for `k`, as the room holds it.
+    fn push_provisional(state: &mut ChatRoomStateV1, owner: &SigningKey, k: &SigningKey) {
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+        state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &owner.verifying_key(),
+                ProvisionalMember {
+                    member_vk: k.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                k,
+            ));
+    }
+
+    #[test]
+    fn verifying_key_and_provisional_members_cover_open_admission_entries() {
+        let owner = key(1);
+        let alice = key(2);
+        let spam = key(8);
+        let mut state = room(&owner, &[&alice]);
+        push_provisional(&mut state, &owner, &spam);
+        // An entry whose key also belongs to a regular member is not listed twice.
+        push_provisional(&mut state, &owner, &alice);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        // Resolved by the provisional entry (this was null before #1004).
+        assert_eq!(d.verifying_key(id(&spam)), Some(spam.verifying_key()));
+        assert_eq!(d.verifying_key(id(&alice)), Some(alice.verifying_key()));
+        assert_eq!(d.provisional_members(), vec![id(&spam)]);
+        // Never read as an invited member.
+        assert!(!d.members_with_info().any(|m| m == id(&spam)));
+    }
+
+    #[test]
+    fn verifying_key_resolves_owner_and_members_and_is_none_for_unknown() {
+        let owner = key(1);
+        let alice = key(2);
+        let bob = key(3);
+        let stranger = key(9); // never a member of this room
+        let state = room(&owner, &[&alice, &bob]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+
+        // Owner: keyed separately since the owner is never in `members.members`.
+        assert_eq!(d.verifying_key(id(&owner)), Some(owner.verifying_key()));
+        // Current members resolve to their real signing identity.
+        assert_eq!(d.verifying_key(id(&alice)), Some(alice.verifying_key()));
+        assert_eq!(d.verifying_key(id(&bob)), Some(bob.verifying_key()));
+        // An id with no member/owner record yields None, never a wrong key.
+        assert_eq!(d.verifying_key(id(&stranger)), None);
+    }
+
+    #[test]
+    fn member_id_from_key_input_parses_full_keys_and_rejects_non_keys() {
+        let alice = key(2);
+        let alice_key = bs58::encode(alice.verifying_key().as_bytes()).into_string();
+        // A full base58 verifying key derives its member id.
+        assert_eq!(member_id_from_key_input(&alice_key), Some(id(&alice)));
+        // The 8-char short id, empty input, and non-base58 garbage are not keys.
+        assert_eq!(member_id_from_key_input(&id(&alice).to_string()), None);
+        assert_eq!(member_id_from_key_input(""), None);
+        assert_eq!(member_id_from_key_input("not a key 0OIl"), None);
+        // A base58 blob of the wrong length is not a 32-byte key.
+        assert_eq!(
+            member_id_from_key_input(&bs58::encode([1u8; 31]).into_string()),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_short_id_accepts_a_full_verifying_key_exactly() {
+        let owner = key(1);
+        let alice = key(2);
+        let bob = key(3);
+        let stranger = key(9);
+        let state = room(&owner, &[&alice, &bob]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let full = |sk: &SigningKey| bs58::encode(sk.verifying_key().as_bytes()).into_string();
+
+        // A member's full key resolves to their exact id (owner included).
+        assert_eq!(d.resolve_short_id(&full(&alice)), Ok(id(&alice)));
+        assert_eq!(d.resolve_short_id(&full(&owner)), Ok(id(&owner)));
+        // A well-formed key for a non-member is NotFound, never a wrong member.
+        assert_eq!(
+            d.resolve_short_id(&full(&stranger)),
+            Err(ResolveError::NotFound)
+        );
     }
 
     #[test]
@@ -1121,10 +1483,8 @@ mod tests {
 
     #[test]
     fn invite_subtrees_survives_a_cycle_and_a_self_invite() {
-        // The contract's own `get_downstream_members` has NO visited guard (it
-        // relies on `verify` rejecting circular invite chains). This mirror
-        // reads a fetched state directly, so it must not hang on a malformed
-        // one.
+        // This mirror reads a fetched state directly, so it must not hang on
+        // a malformed one with circular invite chains.
         let owner = key(1);
         let alice = key(2);
         let bob = key(3);
@@ -1315,12 +1675,57 @@ mod tests {
         assert_eq!(display_nickname("emoji \u{1f600}"), "\"emoji \u{1f600}\"");
     }
 
+    /// `escape_nickname_inline` (freenet/river#474) must escape exactly the
+    /// same control/format/separator bytes as `display_nickname` — it is
+    /// `display_nickname`'s output with the outer quote pair trimmed, not a
+    /// second hand-maintained escaping scheme — but must NOT wrap the result
+    /// in quotes, since it is meant to sit inline inside other text (an
+    /// `@mention` substituted into a message or reply preview) rather than
+    /// stand as a labelled column.
     #[test]
-    fn reach_excludes_subtree_members_who_deputized_this_deputy() {
-        // `is_ban_authorized` step 4 denies a ban whose TARGET lists the banner
-        // in their own deputies ("you cannot ban the member who deputized
-        // you"). Those subtree members are not reachable, so counting them
-        // would overstate the authority the grant confers.
+    fn escape_nickname_inline_matches_display_nickname_minus_quotes() {
+        let hostile = "\u{1b}[2J\rEve\u{7}";
+        let quoted = display_nickname(hostile);
+        let inline = escape_nickname_inline(hostile);
+
+        assert!(
+            quoted.starts_with('"') && quoted.ends_with('"'),
+            "sanity: display_nickname always wraps in exactly one quote pair"
+        );
+        assert_eq!(
+            inline,
+            quoted[1..quoted.len() - 1],
+            "escape_nickname_inline must be display_nickname's escaping with \
+             only the surrounding quotes removed"
+        );
+        assert!(
+            !inline.starts_with('"') && !inline.ends_with('"'),
+            "escape_nickname_inline must not add its own quoting: {inline:?}"
+        );
+        for forbidden in ['\u{1b}', '\r', '\u{7}'] {
+            assert!(
+                !inline.contains(forbidden),
+                "{forbidden:?} must not survive into inline terminal output: {inline:?}"
+            );
+        }
+
+        // Ordinary names round-trip with no visible change at all — this is
+        // the property that makes it safe for EVERY ordinary @mention, not
+        // just hostile ones.
+        assert_eq!(escape_nickname_inline("Alice"), "Alice");
+
+        // The empty name is a genuine edge case (an empty nickname is a
+        // degenerate but not impossible resolved value): `display_nickname`
+        // produces exactly two quote characters and nothing else, so the
+        // inline form must be empty, not panic on an out-of-bounds slice.
+        assert_eq!(escape_nickname_inline(""), "");
+    }
+
+    #[test]
+    fn reach_counts_subtree_members_who_deputized_this_deputy() {
+        // The grant comes from Alice, a strict ancestor of both subtree
+        // members, so a target listing the deputy in their own deputies does
+        // not change whether the deputy can ban them: both are counted.
         let owner = key(1);
         let alice = key(2);
         let target = key(3);
@@ -1335,7 +1740,7 @@ mod tests {
 
         push_info(&mut state, &owner, 0, "Room Owner", vec![]);
         push_info(&mut state, &alice, 0, "Alice", vec![id(&deputy)]);
-        // `target` has ALSO deputized `deputy`, so `deputy` cannot ban them.
+        // `target` has ALSO deputized `deputy`; that does not remove Alice's grant.
         push_info(&mut state, &target, 0, "Target", vec![id(&deputy)]);
         push_info(&mut state, &other, 0, "Other", vec![]);
         push_info(&mut state, &deputy, 0, "Deputy", vec![]);
@@ -1345,23 +1750,21 @@ mod tests {
 
         let grant = d.grant(id(&alice), id(&deputy));
         assert_eq!(
-            grant.members_deputy_can_ban, 1,
-            "Alice's subtree is {{target, other}}, but target deputized this \
-             deputy so only `other` is reachable"
+            grant.members_deputy_can_ban, 2,
+            "Alice's subtree is {{target, other}}, and Alice's grant covers both"
         );
     }
 
     #[test]
-    fn the_guardrail_does_not_apply_where_an_absolute_grant_already_does() {
-        // The guardrail is `is_ban_authorized` step 4, checked AFTER the
-        // absolute grants, so it must NOT be applied as a blanket exclusion.
-        // Two cases where a target who deputized the deputy is STILL bannable:
+    fn a_target_who_deputized_the_deputy_is_counted_under_every_grant() {
+        // A target listing the deputy in their own deputies is still bannable
+        // wherever a grant covers them:
         //
         //   (a) the deputy is that target's own invite ancestor (step 2)
         //   (b) the owner has appointed the deputy globally (step 3)
         //
-        // Approximating step 4 by hand undercounted both. The reach now routes
-        // through the contract's own predicate, so it cannot drift from it.
+        // The reach routes through the contract's own predicate, so it cannot
+        // drift from it.
         let owner = key(1);
         let alice = key(2);
         let deputy = key(3);
@@ -1375,7 +1778,7 @@ mod tests {
         push_info(&mut state, &owner, 0, "Room Owner", vec![]);
         push_info(&mut state, &alice, 0, "Alice", vec![id(&deputy)]);
         push_info(&mut state, &deputy, 0, "Deputy", vec![]);
-        // The target deputized the deputy, which would trip a naive guardrail.
+        // The target also deputized the deputy.
         push_info(&mut state, &target, 0, "Target", vec![id(&deputy)]);
 
         let secrets = no_secrets();
@@ -1385,8 +1788,7 @@ mod tests {
             1,
             "Alice's subtree is {{deputy, target}}; the deputy does not count \
              themselves, and the target IS counted because the deputy is their \
-             own invite ancestor, so step 2 authorizes the ban despite the \
-             target having deputized them"
+             own invite ancestor, so step 2 authorizes the ban"
         );
 
         // (b) the same shape, but authority comes from the owner appointing the
@@ -1404,8 +1806,8 @@ mod tests {
         assert_eq!(
             d.grant(id(&alice), id(&deputy)).members_deputy_can_ban,
             1,
-            "Alice's subtree is {{target}}; the owner's global appointment is \
-             absolute (step 3), so the target's own grant cannot block it"
+            "Alice's subtree is {{target}}; the owner's global appointment \
+             (step 3) covers it"
         );
 
         // The owner's own grant reaches every member.
@@ -1428,7 +1830,7 @@ mod tests {
         // LOAD-BEARING: the deputizer has left, but still names a child via
         // that child's `invited_by`, so they still have a subtree, and the
         // deputy is a current member the contract would otherwise authorize
-        // (step 5, via the departed inviter as a strict ancestor). Without the
+        // (step 4, via the departed inviter as a strict ancestor). Without the
         // gate this reports 1. A fixture where the DEPUTY is the absent party
         // would report 0 either way and pin nothing.
         let owner = key(1);
@@ -1696,8 +2098,7 @@ mod tests {
     //
     // owner -> alpha -> beta -> deputy -> child, plus an unrelated stranger.
     // `deputy` is an OWNER-APPOINTED GLOBAL MODERATOR, which is the only grant
-    // in `is_ban_authorized` that reaches a member's own ancestors — and it is
-    // granted at step 3, ahead of the step-4 guardrail.
+    // in `is_ban_authorized` that reaches a member's own ancestors (step 3).
     // ------------------------------------------------------------------
 
     /// The chain above, with `deputy` deputized by the owner.

@@ -89,7 +89,12 @@ fn verify_matches_built_artifact(dest_path: &Path) {
         panic!(
             "room_contract.wasm is out of date.\n\
              The CLI is bundling {}, but the freshly built artifact at {}\n\
-             differs. Run `cargo make sync-cli-wasm` to refresh the bundled WASM.",
+             differs. That artifact is a local target/ build, which is not the\n\
+             key-defining build, so a difference is expected after a compiler change.\n\
+             To clear it, delete the artifact, or set RIVER_SKIP_CONTRACT_CHECK=1.\n\
+             `cargo make sync-cli-wasm` will NOT clear it (it copies ui -> cli, and\n\
+             this compares against target/). Only if you INTENDED to change the\n\
+             contract: run `cargo make sync-wasm` (re-keys; needs a migration entry).",
             dest_path.display(),
             expected_built_wasm.display()
         );

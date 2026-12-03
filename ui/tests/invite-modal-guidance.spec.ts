@@ -1,4 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
+import { waitForApp, selectRoom } from "./example-room";
+import { callRiverTest } from "./river-test";
 
 // Copy test for the invite-member modal's guidance blocks.
 //
@@ -12,27 +14,12 @@ import { test, expect, Page } from "@playwright/test";
 // of this modal can't silently drop the recommendation and leave
 // copy-the-link as the only documented path.
 
-async function waitForApp(page: Page) {
-  await page.waitForSelector(".app-root", { timeout: 30_000 });
-  await expect(page.locator("aside, .app-root button")).not.toHaveCount(0);
-}
-
 // A room where the test user is a member, so "Invite Member" can generate
 // an invitation (matches the portable-invite-code spec).
 const ROOM_NAME = "Public Discussion Room";
 
 async function openInviteModal(page: Page) {
-  const vp = page.viewportSize();
-  if (vp && vp.width < 1024) {
-    await page.setViewportSize({ width: 1280, height: vp.height });
-  }
-  const roomBtn = page.getByRole("button", { name: ROOM_NAME });
-  await expect(roomBtn).toBeVisible({ timeout: 5_000 });
-  await roomBtn.click();
-  await expect(page.getByRole("heading", { name: ROOM_NAME })).toBeVisible({
-    timeout: 5_000,
-  });
-
+  await selectRoom(page, ROOM_NAME);
   await page.getByTestId("invite-member-button").click();
   await expect(page.getByTestId("invite-member-modal")).toBeVisible({
     timeout: 5_000,
@@ -44,10 +31,10 @@ async function openInviteModal(page: Page) {
   });
 }
 
-test.describe("Invite-member modal guidance copy", () => {
+test.describe("Invite-member modal guidance copy", { tag: "@chromium-only" }, () => {
   test.use({ viewport: { width: 1280, height: 800 } });
 
-  test("recommends sending the invitation via DM, naming Share invite", async ({
+  test("recommends a DM invite above the one-person-only link warning", async ({
     page,
   }) => {
     await page.goto("/");
@@ -58,37 +45,107 @@ test.describe("Invite-member modal guidance copy", () => {
     await expect(rec).toBeVisible();
     await expect(rec).toContainText(/in a DM/i);
     await expect(rec).toContainText(/Share invite/);
-  });
-
-  test("still warns that the link or code is for one person only", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await openInviteModal(page);
 
     const warning = page.getByTestId("invite-share-warning");
     await expect(warning).toBeVisible();
     await expect(warning).toContainText(/one person only/i);
     await expect(warning).toContainText(/New Invitation/);
+
+    // Recommended path first — the fallback warning sits below it.
+    const recBox = await rec.boundingBox();
+    const warnBox = await warning.boundingBox();
+    expect(recBox).not.toBeNull();
+    expect(warnBox).not.toBeNull();
+    expect(recBox!.y).toBeLessThan(warnBox!.y);
+  });
+});
+
+test.describe("Invite-member modal lifecycle", { tag: "@chromium-only" }, () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+
+  // Records every needle that ever appears in the page text, however briefly.
+  async function watchForText(page: Page, needles: string[]) {
+    await page.evaluate((needles) => {
+      const seen: string[] = ((window as any).__seenText = []);
+      new MutationObserver(() => {
+        const text = document.body.innerText;
+        for (const n of needles) if (text.includes(n) && !seen.includes(n)) seen.push(n);
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    }, needles);
+    return () => page.evaluate(() => (window as any).__seenText as string[]);
+  }
+
+  // The invitation resource used to run while the modal was closed, so opening it first showed that run's error.
+  test("opening it never shows a stale error", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    const seen = await watchForText(page, ["Modal closed", "Try Again"]);
+    await openInviteModal(page); // waits for the link
+    expect(await seen()).toEqual([]);
   });
 
-  test("shows the DM recommendation above the link-sharing warning", async ({
-    page,
-  }) => {
+  test("New Invitation replaces the link", async ({ page }) => {
     await page.goto("/");
     await waitForApp(page);
     await openInviteModal(page);
+    const link = page.getByTestId("invite-link-input");
+    const first = await link.inputValue();
+    await page.getByTestId("invite-new-invitation-button").click();
+    await expect(link).not.toHaveValue(first, { timeout: 10_000 });
+  });
 
-    const recBox = await page
-      .getByTestId("invite-dm-recommendation")
-      .boundingBox();
-    const warnBox = await page
-      .getByTestId("invite-share-warning")
-      .boundingBox();
-    expect(recBox).not.toBeNull();
-    expect(warnBox).not.toBeNull();
-    // Recommended path first — the fallback warning sits below it.
-    expect(recBox!.y).toBeLessThan(warnBox!.y);
+  test("an arriving message does not replace the link", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await openInviteModal(page);
+    const link = page.getByTestId("invite-link-input");
+    const first = await link.inputValue();
+    await callRiverTest(page, "appendMessage", "arrived while inviting");
+    await expect(page.getByText("arrived while inviting")).toBeAttached({ timeout: 5_000 });
+    // Fixed hold: proving the link does NOT change needs a wait; a local re-mint lands well inside it.
+    await page.waitForTimeout(600);
+    await expect(link).toHaveValue(first);
+  });
+
+  // A notification click switches CURRENT_ROOM with this modal still open. The
+  // modal closes, and until it does the message never names the new room over
+  // the old room's link.
+  test("a room switch closes the modal without naming the new room", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await openInviteModal(page);
+    const link = page.getByTestId("invite-link-input");
+    const message = page.getByTestId("invite-message-text");
+    const first = await link.inputValue();
+    await expect(message).toContainText(ROOM_NAME);
+
+    // Every (message, link) pair ever rendered, however briefly.
+    await page.evaluate(() => {
+      const seen: { message: string; link: string }[] = ((window as any).__invitePairs = []);
+      const record = () => {
+        const m = document.querySelector('[data-testid="invite-message-text"]');
+        const l = document.querySelector('[data-testid="invite-link-input"]') as HTMLInputElement | null;
+        if (m && l) seen.push({ message: m.textContent ?? "", link: l.value });
+      };
+      new MutationObserver(record).observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+      });
+    });
+
+    await callRiverTest(page, "switchRoom", "Team Chat Room");
+    await expect(page.getByTestId("invite-member-modal")).toHaveCount(0, { timeout: 5_000 });
+    // The switch really happened: the header now shows the new room.
+    await expect(page.getByTestId("room-title-button")).toContainText("Team Chat Room");
+
+    const pairs = (await page.evaluate(() => (window as any).__invitePairs)) as {
+      message: string;
+      link: string;
+    }[];
+    const mismatched = pairs.filter((p) => p.message.includes("Team Chat Room"));
+    expect(mismatched, "the invite message named the room switched to").toEqual([]);
+    expect(pairs.every((p) => p.link === first), "the link was re-minted").toBe(true);
   });
 });

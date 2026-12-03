@@ -19,7 +19,7 @@
 //! back as unread on every page load.
 
 mod dm_thread_modal;
-mod invite_via_dm_picker_modal;
+pub(crate) mod invite_via_dm_picker_modal;
 
 pub use dm_thread_modal::DmThreadModal;
 pub use invite_via_dm_picker_modal::InviteViaDmPickerModal;
@@ -39,6 +39,8 @@ pub static OPEN_DM_THREAD: GlobalSignal<Option<(VerifyingKey, MemberId)>> = Glob
 /// user has actually viewed in [`DmThreadModal`]. Anything in
 /// `room.direct_messages.messages` addressed to the local user with
 /// `timestamp > last_seen` counts as unread.
+/// Known limitation: DMs from the same peer in the same Unix second are
+/// read together, even if one arrives later or remains below the fold (#764).
 pub static DM_LAST_SEEN: GlobalSignal<HashMap<(VerifyingKey, MemberId), u64>> =
     Global::new(HashMap::new);
 
@@ -46,42 +48,37 @@ pub static DM_LAST_SEEN: GlobalSignal<HashMap<(VerifyingKey, MemberId), u64>> =
 /// actually advance the stored cutoff? `current` is the existing
 /// `DM_LAST_SEEN` entry for the `(room, peer)` pair (`None` = no entry
 /// yet, which reads as cutoff 0 everywhere else).
-///
-/// Split out because the answer gates whether `mark_thread_read`
-/// touches the signal at all: `DmThreadModalBody` calls
-/// `mark_thread_read` from its render body on every render while a
-/// thread is open, and `with_mut` notifies subscribers even when the
-/// mutation changed nothing — so an unconditional write turned an open
-/// DM thread into a continuous write pulse on `DM_LAST_SEEN`, widening
-/// the contention window that blanked the DM rail (issue #499).
-/// Pinned by the `thread_read_needs_write_*` tests plus the wiring pin
-/// `mark_thread_read_write_is_gated_pinned`.
-pub(crate) fn thread_read_needs_write(current: Option<u64>, up_to_ts: u64) -> bool {
+fn thread_read_needs_write(current: Option<u64>, up_to_ts: u64) -> bool {
     up_to_ts > current.unwrap_or(0)
 }
 
-/// Mark every DM from `peer` in `room` as seen up to (and including) the
-/// most recent inbound message timestamp known to the synchronizer.
-pub fn mark_thread_read(room: VerifyingKey, peer: MemberId, up_to_ts: u64) {
+/// Mark every DM from `peer` in `room` as seen up to (and including)
+/// `up_to_ts`. The open thread calls it only with an inbound DM the reader
+/// has had on screen with the tab visible; see
+/// `ThreadSeenWitness` in `dm_thread_modal.rs`.
+///
+/// The write is gated on [`thread_read_needs_write`]. The open thread calls
+/// this from every read-rule trigger, and `with_mut` notifies subscribers
+/// even when the mutation changed nothing, so an unconditional write turned
+/// an open DM thread into a continuous write pulse on `DM_LAST_SEEN`,
+/// widening the contention window that blanked the DM rail (issue #499).
+// Its one caller measures the DOM, so it exists only on wasm32.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn mark_thread_read(room: VerifyingKey, peer: MemberId, up_to_ts: u64) {
     crate::util::defer(move || {
-        // Skip the write when the stored cutoff would not advance —
-        // `with_mut` notifies subscribers even for a no-op mutation and
-        // this runs on every render of an open thread (issue #499
-        // write-pulse). `try_peek` registers no subscription; it fails
-        // ONLY while a live WRITE borrow exists on `DM_LAST_SEEN` — and
-        // on that same synchronous stack `with_mut` (which is
-        // `f(&mut *self.write())`, a panicking borrow) would be a
-        // GUARANTEED panic. So a contended peek must SKIP, never fall
-        // through to the write. Skipping is harmless: this function
-        // re-fires on every render of the open thread and again on the
-        // next inbound message, so a skipped advance self-heals on the
-        // next clean pass. The `false` fallback below is load-bearing —
-        // a `true` fallback is the panic path. Pinned by
-        // `mark_thread_read_write_is_gated_pinned`.
-        let needs_write = DM_LAST_SEEN
+        // `try_peek` registers no subscription; it fails ONLY while a live
+        // WRITE borrow exists on `DM_LAST_SEEN` — and on that same
+        // synchronous stack `with_mut` (which is `f(&mut *self.write())`, a
+        // panicking borrow) would be a GUARANTEED panic. So a contended peek
+        // must SKIP, never fall through to the write, and nudge: the nudge
+        // re-runs the thread's witness effect, which calls this again.
+        let Ok(needs_write) = DM_LAST_SEEN
             .try_peek()
             .map(|seen| thread_read_needs_write(seen.get(&(room, peer)).copied(), up_to_ts))
-            .unwrap_or(false);
+        else {
+            crate::util::signal_guard::schedule_nudge();
+            return;
+        };
         if !needs_write {
             return;
         }
@@ -94,8 +91,9 @@ pub fn mark_thread_read(room: VerifyingKey, peer: MemberId, up_to_ts: u64) {
     });
 }
 
-/// Open the DM thread modal for `(room, peer)`. Closes any other open
-/// thread first.
+/// Open the DM thread modal on `(room, peer)`, deferred. There is one modal,
+/// so this replaces whichever thread is open, and the modal mounts a fresh
+/// body for the new one.
 pub fn open_dm_thread(room: VerifyingKey, peer: MemberId) {
     crate::util::defer(move || {
         *OPEN_DM_THREAD.write() = Some((room, peer));
@@ -107,25 +105,6 @@ pub fn open_dm_thread(room: VerifyingKey, peer: MemberId) {
 /// for ANOTHER room and pre-fill a DM to `peer` in `room` with the invite
 /// URL. See issue #252.
 pub static INVITE_VIA_DM_PICKER: GlobalSignal<Option<(VerifyingKey, MemberId)>> =
-    Global::new(|| None);
-
-/// Currently in-flight pick generated by [`InviteViaDmPickerModal`]'s row
-/// click. Lives at module scope (not `use_signal` inside the picker)
-/// because a watchdog task can outlive the picker's unmount on the
-/// success path; reading a use_signal whose owning component has been
-/// dropped panics in Dioxus. The `generation` field lets stale
-/// watchdogs short-circuit immediately when a newer pick has taken over
-/// (Codex P2 + Skeptical M1/L3 on PR #260).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct InvitePickInflight {
-    /// Monotonic counter — every fresh row-click bumps this. Watchdogs
-    /// capture it at scheduling time and no-op if it has moved on.
-    pub generation: u64,
-    /// Which candidate room the user picked, for the row spinner.
-    pub room_vk: VerifyingKey,
-}
-
-pub static INVITE_VIA_DM_PICKER_INFLIGHT: GlobalSignal<Option<InvitePickInflight>> =
     Global::new(|| None);
 
 /// Body to pre-fill into the DM composer the next time
@@ -142,7 +121,7 @@ pub static DM_DRAFT: GlobalSignal<Option<(VerifyingKey, MemberId, String)>> = Gl
 /// `(room_owner_vk, recipient, purge_token)`. Hydrated from the chat
 /// delegate on app startup and re-written on every send / purge. Used
 /// by [`DmThreadModal`] (and CLI/`riverctl dm list` via the equivalent
-/// CLI cache) to render the sender's own outbound bubbles as plaintext
+/// CLI cache) to render the sender's own outbound DMs as plaintext
 /// instead of "sent — ciphertext only". See issue freenet/river#256.
 ///
 /// Miss on lookup → caller falls back to the placeholder, so DMs sent
@@ -171,7 +150,7 @@ impl OutboundDmsCache {
     /// Insert an entry — exposed so unit tests can construct a
     /// populated cache without depending on the delegate I/O path.
     /// Production callers should go through
-    /// `chat_delegate::save_outbound_dm` to also get per-pair cap
+    /// `chat_delegate::save_outbound_dm_now` to also get per-pair cap
     /// eviction and a delegate save.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, entry: OutboundDmEntry) {
@@ -215,7 +194,7 @@ pub fn is_thread_hidden_for(
         .is_some_and(|h| max_message_ts <= h.hidden_at_ts)
 }
 
-/// Pure helper: decide how to render an outbound DM bubble given the
+/// Pure helper: decide how to render an outbound DM row given the
 /// loaded plaintext cache.
 ///
 /// `Ok(plaintext)` — render as user-supplied prose (markdown / linkify
@@ -350,7 +329,7 @@ pub async fn send_structured_dm(
     peer: MemberId,
     body: river_core::room_state::dm_body::DirectMessageBody,
 ) -> SendDmOutcome {
-    use crate::components::app::chat_delegate::{save_outbound_dm, unhide_dm_thread};
+    use crate::components::app::chat_delegate::{save_outbound_dm_now, unhide_dm_thread};
     use crate::components::app::{mark_needs_sync, ROOMS};
     use freenet_scaffold::ComposableState;
     use river_core::room_state::direct_messages::{compose_direct_message, DirectMessagesDelta};
@@ -528,7 +507,7 @@ pub async fn send_structured_dm(
 
         if matches!(outcome, SendDmOutcome::Sent) {
             mark_needs_sync(room);
-            save_outbound_dm(
+            save_outbound_dm_now(
                 room,
                 self_id,
                 peer,
@@ -537,16 +516,14 @@ pub async fn send_structured_dm(
                 plaintext_for_cache,
             );
             unhide_dm_thread(room, peer);
-            // Scroll an open thread to the message we just sent, exactly as
-            // the thread's own composer does. Without this, an invitation
-            // sent from the DM thread produced NO feedback at all for a user
-            // who had scrolled up: the picker's success banner lives inside
-            // the picker and is torn down in the same defer block that closes
-            // it, so it renders for zero frames, and the thread simply looked
-            // unchanged. This send adds a message, so a fresh bubble mounts
-            // and re-runs the auto-scroll effect — the condition
-            // `note_outbound_send`'s docs require of any caller.
-            dm_thread_modal::note_outbound_send();
+            // The invite picker reports success with the app-wide toast. Also
+            // scroll an open thread to the DM just sent, as its own composer
+            // does, or a reader scrolled up in that thread is left away from
+            // the invitation. This send adds the DM and bumps
+            // `OUTBOUND_SENDS` in the same deferred block, so the `ROOMS`
+            // change triggers the render that observes the counter: the
+            // condition `OUTBOUND_SENDS`'s docs require of any caller.
+            dm_thread_modal::note_outbound_send(room, peer);
         }
         let _ = tx.send(outcome);
     });
@@ -560,7 +537,7 @@ pub async fn send_structured_dm(
 
 /// Marks a cached outbound summary as an invitation rather than ordinary
 /// text. The sender cannot decrypt their own outbound DM (it is ECIES-sealed
-/// to the recipient), so this cached string is the ONLY thing their own bubble
+/// to the recipient), so this cached string is the ONLY thing their own row
 /// can be rendered from — this prefix is what lets the renderer tell a sent
 /// invitation from an ordinary message.
 pub(crate) const OUTBOUND_INVITE_SENTINEL: &str = "[Invitation]";
@@ -573,14 +550,14 @@ pub(crate) struct OutboundInviteSummary {
 }
 
 /// Compute the plaintext string we cache for the sender's own outbound
-/// bubble rendering. For `Text` bodies that's just the text; for `Invite`
+/// row rendering. For `Text` bodies that's just the text; for `Invite`
 /// it's a human-readable summary so the sender's list view doesn't
 /// render a blank "Invite (binary payload)" placeholder. The recipient
 /// decodes the wire body directly — they never look at this string.
 ///
 /// **This format is deliberately unchanged, and is not a data channel.**
 /// The obvious improvement — recording the invited ROOM's name here, so the
-/// sender's bubble can name it the way the recipient's card does — was tried
+/// sender's row can name it the way the recipient's card does — was tried
 /// and reverted, because this one `String` is a shared display field:
 /// `riverctl dm list` prints it as a single line per message
 /// (`cli/src/commands/dm.rs`), so a second line there becomes an orphan row
@@ -661,6 +638,230 @@ pub(crate) fn compute_dm_last_seen(
     updates
 }
 
+/// The inbound DMs a copy of the user's rooms carried into a merge, captured
+/// BEFORE the merge consumes it (freenet/river#801). Resolved afterwards by
+/// [`dm_cutoff_plan`].
+pub(crate) struct SnapshotDmSeen {
+    /// Per room: the identity the copy held it under, and its inbound DMs as
+    /// `(purge token, sender, timestamp)`.
+    rooms: HashMap<VerifyingKey, (VerifyingKey, Vec<(PurgeToken, MemberId, u64)>)>,
+}
+
+impl SnapshotDmSeen {
+    pub(crate) fn of(snapshot: &crate::room_data::Rooms) -> Self {
+        let rooms = snapshot
+            .map
+            .iter()
+            .filter_map(|(room, data)| {
+                // Without an identity, inbound cannot be told from outbound.
+                let identity = data.self_verifying_key()?;
+                let self_id = MemberId::from(&identity);
+                let inbound = data
+                    .room_state
+                    .direct_messages
+                    .messages
+                    .iter()
+                    .filter(|m| m.message.recipient == self_id)
+                    .map(|m| (m.purge_token(), m.message.sender, m.message.timestamp))
+                    .collect();
+                Some((*room, (identity, inbound)))
+            })
+            .collect();
+        Self { rooms }
+    }
+
+    /// The cutoffs implied by the copy's inbound DMs that actually LANDED in
+    /// `merged`: the room is held under the SAME identity the copy had (a
+    /// losing identity's DMs describe another identity's threads), and the DM
+    /// itself is present. So a room whose merge failed, or a DM the merge
+    /// dropped (ban sweep, caps), contributes nothing it did not deliver.
+    fn landed_in(
+        &self,
+        merged: &crate::room_data::Rooms,
+    ) -> HashMap<(VerifyingKey, MemberId), u64> {
+        let mut updates: HashMap<(VerifyingKey, MemberId), u64> = HashMap::new();
+        for (room, (identity, inbound)) in &self.rooms {
+            let Some(held) = merged.map.get(room) else {
+                continue;
+            };
+            if held.self_verifying_key() != Some(*identity) {
+                continue;
+            }
+            let present: std::collections::HashSet<PurgeToken> = held
+                .room_state
+                .direct_messages
+                .messages
+                .iter()
+                .map(|m| m.purge_token())
+                .collect();
+            for (token, sender, ts) in inbound {
+                if present.contains(token) {
+                    let entry = updates.entry((*room, *sender)).or_insert(0);
+                    *entry = (*entry).max(*ts);
+                }
+            }
+        }
+        updates
+    }
+}
+
+/// The identity each room is held under, taken just before a merge, so rooms
+/// whose identity the merge REPLACED (a higher-ranked copy adopted another
+/// `self_sk`) can be told apart afterwards.
+pub(crate) struct IdentityWatch(HashMap<VerifyingKey, VerifyingKey>);
+
+impl IdentityWatch {
+    pub(crate) fn before(rooms: &crate::room_data::Rooms) -> Self {
+        Self(
+            rooms
+                .map
+                .iter()
+                .filter_map(|(room, data)| Some((*room, data.self_verifying_key()?)))
+                .collect(),
+        )
+    }
+
+    /// Rooms held before AND after under two different known identities.
+    fn replaced_in(&self, after: &crate::room_data::Rooms) -> Vec<VerifyingKey> {
+        self.0
+            .iter()
+            .filter(|(room, was)| {
+                after
+                    .map
+                    .get(room)
+                    .and_then(|r| r.self_verifying_key())
+                    .is_some_and(|now| now != **was)
+            })
+            .map(|(room, _)| *room)
+            .collect()
+    }
+}
+
+/// What one delegate-load merge does to [`DM_LAST_SEEN`] (freenet/river#801).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct DmCutoffPlan {
+    /// Max-merged into the existing cutoffs.
+    advance: HashMap<(VerifyingKey, MemberId), u64>,
+    /// Rooms whose cutoffs are REPLACED wholesale by `reseed`'s entries.
+    replaced: Vec<VerifyingKey>,
+    reseed: HashMap<(VerifyingKey, MemberId), u64>,
+}
+
+/// Decide a merge's effect on the DM read cutoffs from the incoming copy
+/// (captured before the merge), the identities held before it, and the merged
+/// map.
+///
+/// **Advance (OlderSnapshot only).** [`seed_dm_last_seen_if_needed`] treats
+/// every inbound DM in the FIRST non-empty `ROOMS` as already seen, once per
+/// session. During a migration that first observation was usually the OLDEST
+/// legacy generation's snapshot (probes went out oldest-first until
+/// freenet/river#809), so DMs only a newer generation held all showed as
+/// unread. Any generation can still answer first. A copy merged as
+/// `OlderSnapshot` (a legacy generation, the crate walk's import, the current
+/// delegate's pre-per-room `rooms_data` blob) was written by an EARLIER
+/// session, so its DMs that landed count as seen: the seed's own
+/// approximation, applied to that copy too. An `Authoritative` copy never
+/// advances: a reload of the current delegate's own copy may hold DMs this
+/// session received and saved unread.
+///
+/// **Re-seed (identity replaced; NOT gated on authority).** `DM_LAST_SEEN` is
+/// keyed by `(room, peer)` only and every other write max-merges, so cutoffs
+/// seeded or advanced under the replaced identity would otherwise hide the
+/// adopted identity's unread DMs. ALL of the replaced room's cutoffs are reset
+/// to the adopted copy's landed DMs (none, if nothing landed) — never DMs the
+/// room already held from the network. That is, approximately, the seed the
+/// adopting copy would have produced had it arrived first (it omits DMs the
+/// merge dropped). Adoption needs a strictly higher-ranked copy arriving after
+/// a lower one. Legacy probes fire when the current delegate holds nothing, or
+/// (interrupted-migration recovery) after its rooms have already merged at
+/// the current delegate's rank, above every legacy generation; and the walk
+/// imports only once the current load has merged. So in practice the adopting
+/// copy is a newer legacy generation (`OlderSnapshot`). An `Authoritative` adoption is
+/// handled the same way for completeness, which is the one case an
+/// `Authoritative` copy can mark DMs seen: the cutoffs it replaces belonged to
+/// another identity and carry no information about this one.
+///
+/// Ordering: the plan is committed through `crate::util::defer`
+/// (`setTimeout(0)`) from inside the merge. Same-delay timers run in the
+/// order queued, so plans apply in merge order. (Browsers clamp timers nested
+/// more than 5 deep to 4 ms, which could reorder a deeply nested write; none of
+/// these chains nest that deep.) If the one-shot first-hydration seed reads `ROOMS` after an
+/// adoption, it max-merges the adopted room's DMs (network-held ones too) as
+/// seen, exactly as it does on main. If it read before, its write is queued
+/// first and the re-seed then replaces it.
+///
+/// A cutoff is a timestamp maximum per `(room, peer)`, so, exactly like the
+/// first-hydration seed, it also covers any DM from that peer stamped at or
+/// below it: a DM delivered live this session with an older timestamp than a
+/// snapshot's (delay, clock skew), and later DMs from a peer whose snapshot DM
+/// is stamped in the future, until real time passes that stamp.
+///
+/// Residual: a tab still open on the previous build keeps writing to the
+/// newest predecessor. Anything that re-reads it this session (the crate
+/// walk's post-resolve top-up, or a legacy re-probe after a reconnect via
+/// `arm_legacy_migration_recovery`) marks a DM that tab saved unread as seen,
+/// even one this session also received live. The first-hydration seed has the
+/// same blind spot.
+pub(crate) fn dm_cutoff_plan(
+    incoming: &SnapshotDmSeen,
+    watch: &IdentityWatch,
+    authority: crate::room_data::MergeAuthority,
+    merged: &crate::room_data::Rooms,
+) -> DmCutoffPlan {
+    let landed = incoming.landed_in(merged);
+    let replaced = watch.replaced_in(merged);
+    let (reseed, rest): (HashMap<_, _>, HashMap<_, _>) = landed
+        .into_iter()
+        .partition(|((room, _), _)| replaced.contains(room));
+    let advance = if authority == crate::room_data::MergeAuthority::OlderSnapshot {
+        rest
+    } else {
+        HashMap::new()
+    };
+    DmCutoffPlan {
+        advance,
+        replaced,
+        reseed,
+    }
+}
+
+/// Apply a [`DmCutoffPlan`] to the cutoffs. Pure.
+pub(crate) fn apply_dm_cutoff_plan(
+    seen: &mut HashMap<(VerifyingKey, MemberId), u64>,
+    plan: DmCutoffPlan,
+) {
+    apply_dm_last_seen_advance(seen, plan.advance);
+    for room in plan.replaced {
+        apply_dm_last_seen_reseed(seen, room, &plan.reseed);
+    }
+}
+
+/// Apply a [`DmCutoffPlan`] to [`DM_LAST_SEEN`]. Everything is computed by the
+/// caller from data it already holds; only the write is deferred (the caller
+/// is inside `ROOMS.with_mut`).
+pub(crate) fn commit_dm_cutoff_plan(plan: DmCutoffPlan) {
+    if plan == DmCutoffPlan::default() {
+        return;
+    }
+    crate::util::defer(move || {
+        DM_LAST_SEEN.with_mut(|seen| apply_dm_cutoff_plan(seen, plan));
+    });
+}
+
+/// Raise each `(room, peer)` cutoff in `seen` to the one in `updates` where
+/// that is later. Never lowers one.
+pub(crate) fn apply_dm_last_seen_advance(
+    seen: &mut HashMap<(VerifyingKey, MemberId), u64>,
+    updates: HashMap<(VerifyingKey, MemberId), u64>,
+) {
+    for (key, ts) in updates {
+        let entry = seen.entry(key).or_insert(0);
+        if ts > *entry {
+            *entry = ts;
+        }
+    }
+}
+
 /// Re-seed [`DM_LAST_SEEN`] for a single room after an identity swap
 /// (freenet/river#414 round-10 P2).
 ///
@@ -689,8 +890,9 @@ pub fn reseed_dm_last_seen_for_room(owner_vk: VerifyingKey) {
 
 /// Pure re-seed step for [`reseed_dm_last_seen_for_room`]: drop every existing
 /// last-seen cutoff for `owner_vk` (the replaced identity's) and set the new
-/// identity's from `updates` (already computed by `compute_dm_last_seen`, so
-/// keyed on the swapped-in `self_sk`), leaving other rooms untouched. Pure so
+/// identity's from `updates` (keyed on the swapped-in identity: computed by
+/// `compute_dm_last_seen`, or by `dm_cutoff_plan`), leaving other rooms
+/// untouched. Pure so
 /// the re-seed is unit-testable without the `ROOMS`/`DM_LAST_SEEN` signals.
 pub(crate) fn apply_dm_last_seen_reseed(
     seen: &mut HashMap<(VerifyingKey, MemberId), u64>,
@@ -746,28 +948,17 @@ pub fn seed_dm_last_seen_if_needed() {
     let updates = compute_dm_last_seen(&rooms);
     drop(rooms);
 
-    // Latch the seeded flag synchronously so any parallel re-run of this
-    // effect (before the deferred write hits) immediately early-exits.
-    // Doing the latch BEFORE the deferred write also avoids the
-    // one-render-frame "every historical DM looks unread" window the
-    // skeptical reviewer (#258 M3) flagged — consumers reading
-    // DM_LAST_SEEN_SEEDED see "seeded, write in flight" rather than
-    // "not seeded".
+    // The flag is latched in the SAME deferred closure as the write, so the
+    // two land together. That leaves a one-macrotask window: a re-run of this
+    // effect before the closure runs seeds again from the later `ROOMS`, so
+    // anything that arrived in between also counts as seen. Same as before
+    // #801; the writes max-merge, so the second seed never lowers the first.
     //
-    // Safety: a same-tick re-entry doesn't lose the seed because we
-    // already computed `updates` from the just-read rooms snapshot and
-    // captured it into the defer closure. The flag latch and the write
-    // are conceptually one operation.
+    // `updates` is computed now, from the rooms snapshot just read, and
+    // captured into the closure, so a later `ROOMS` change cannot alter it.
     crate::util::defer(move || {
         *DM_LAST_SEEN_SEEDED.write() = true;
-        DM_LAST_SEEN.with_mut(|seen| {
-            for (key, ts) in updates {
-                let entry = seen.entry(key).or_insert(0);
-                if ts > *entry {
-                    *entry = ts;
-                }
-            }
-        });
+        DM_LAST_SEEN.with_mut(|seen| apply_dm_last_seen_advance(seen, updates));
     });
 }
 
@@ -787,7 +978,7 @@ mod tests {
     }
 
     /// A sent invitation must be recognisable in the sender's own thread —
-    /// it is the only signal their bubble has, since the outbound copy is
+    /// it is the only signal their row has, since the outbound copy is
     /// sealed to the recipient.
     #[test]
     fn a_sent_invite_is_recognisable_in_the_senders_own_thread() {
@@ -862,7 +1053,7 @@ mod tests {
             parsed.note.as_deref(),
             Some("to the pub at 7"),
             "the user's words must survive into the card, so a mislabelled \
-             bubble still shows what they actually wrote"
+             row still shows what they actually wrote"
         );
     }
 
@@ -949,7 +1140,7 @@ mod tests {
     #[test]
     fn dm_send_path_has_no_client_side_pair_cap_guard() {
         let src = include_str!("direct_messages.rs");
-        let body = &src[..src.find("mod tests").unwrap_or(src.len())];
+        let body = crate::util::source_scan::production_only(src);
         for symbol in ["pair_message_count(", "MAX_DM_MESSAGES_PER_PAIR"] {
             assert!(
                 !body.contains(symbol),
@@ -961,24 +1152,20 @@ mod tests {
         }
     }
 
-    /// Issue #499 write-pulse: `mark_thread_read` is called from
-    /// `DmThreadModalBody`'s render body on every render while a thread
-    /// is open, and `with_mut` notifies subscribers even when the
-    /// mutation is a no-op — so the `with_mut` MUST stay gated on
-    /// `thread_read_needs_write`. Source-scrape (the function needs a
-    /// Dioxus runtime to exercise): match whitespace-stripped source so
-    /// rustfmt reflowing can't fake a failure; cut at `mod tests` (this
-    /// file has exactly one) so these needles can't satisfy their own
-    /// check; bound the segment by the NEXT function head so a gate
-    /// elsewhere in the file can't vacuously pass.
+    /// `mark_thread_read`'s `with_mut` stays gated on
+    /// `thread_read_needs_write` (see its doc). Source-scrape (the function
+    /// needs a Dioxus runtime to exercise): match whitespace-stripped source
+    /// so rustfmt reflowing can't fake a failure; cut at `mod tests` so these
+    /// needles can't satisfy their own check; bound the segment by the NEXT
+    /// function head so a gate elsewhere in the file can't vacuously pass.
     #[test]
     fn mark_thread_read_write_is_gated_pinned() {
         let src = include_str!("direct_messages.rs");
-        let body = &src[..src.find("mod tests").unwrap_or(src.len())];
+        let body = crate::util::source_scan::production_only(src);
         let stripped: String = body.chars().filter(|c| !c.is_whitespace()).collect();
 
         let start = stripped
-            .find("pubfnmark_thread_read")
+            .find("fnmark_thread_read(")
             .expect("mark_thread_read not found");
         let end = stripped[start..]
             .find("pubfnopen_dm_thread")
@@ -999,37 +1186,34 @@ mod tests {
             decide < gate && gate < write,
             "mark_thread_read's with_mut must come AFTER the needs-write gate \
              (decide at {decide}, gate at {gate}, write at {write}) — an ungated \
-             with_mut notifies DM rail subscribers on every render of an open \
-             thread (issue #499 write-pulse)"
+             with_mut notifies DM rail subscribers each time an open thread \
+             re-applies its read rule (issue #499 write-pulse)"
         );
 
-        // The contended-peek fallback must be FALSE (skip the write).
-        // `try_peek` fails only while a live WRITE borrow exists on
-        // DM_LAST_SEEN, and on that same synchronous stack `with_mut`
-        // is a panicking borrow — so a `true` fallback converts every
-        // contended peek into a guaranteed RefCell panic. `false` is
-        // safe: mark_thread_read re-fires on every render of the open
-        // thread, so a skipped advance self-heals on the next clean
-        // pass. (Needles built with concat! so this comment and the
-        // assertion literals cannot drift into matching themselves —
-        // they sit inside the cut anyway, belt and braces.)
-        let fallback_false = concat!(".unwrap_or(", "false)");
-        let fallback_true = concat!(".unwrap_or(", "true)");
+        // A contended peek must SKIP the write and nudge (see the comment in
+        // `mark_thread_read`). Needles built with concat! so the assertion
+        // literals cannot match themselves.
+        let skip_on_contention = concat!(
+            "else{crate::util::signal_guard::",
+            "schedule_nudge();return;};"
+        );
+        let skip = seg.find(skip_on_contention).unwrap_or_else(|| {
+            panic!(
+                "mark_thread_read's contended try_peek must `else {{ schedule_nudge(); \
+                 return; }}`: skip the write (with_mut would panic) and nudge to retry it"
+            )
+        });
         assert!(
-            seg.contains(fallback_false),
-            "mark_thread_read's try_peek fallback must be `false` (skip on \
-             contention) — a contended peek means a live write borrow, and \
-             falling through to with_mut on that stack panics"
+            seg.contains(concat!("letOk(needs_write)=DM_LAST_SEEN", ".try_peek()")),
+            "mark_thread_read must bind the peeked decision with `let Ok(needs_write)`"
         );
         assert!(
-            !seg.contains(fallback_true),
-            "mark_thread_read must NOT fall back to `true` on a contended \
-             try_peek — that is the guaranteed-panic path (with_mut on a \
-             signal whose write borrow is live)"
+            skip < gate,
+            "mark_thread_read's contended-peek skip must come before the gated write"
         );
     }
 
-    /// Decision table for the issue #499 write-pulse gate.
+    /// Decision table for `thread_read_needs_write`.
     #[test]
     fn thread_read_needs_write_only_when_cutoff_advances() {
         // No stored entry: any positive timestamp advances the cutoff…
@@ -1124,7 +1308,9 @@ mod tests {
                 self_member_info: None,
                 self_nickname: None,
                 previous_contract_key: None,
-                invitation_secrets: std::collections::HashMap::new(),
+                rekey_merge: Default::default(),
+                own_purges: Default::default(),
+                invitation_secrets: std::collections::BTreeMap::new(),
             },
         );
         rooms
@@ -1241,6 +1427,265 @@ mod tests {
         assert_eq!(updates.get(&(owner_vk, alice_id)), Some(&1_000));
     }
 
+    use crate::room_data::MergeAuthority::{Authoritative, OlderSnapshot};
+
+    /// The plan for merging `incoming` into `before`, producing `merged`.
+    fn plan(
+        incoming: &Rooms,
+        before: &Rooms,
+        authority: crate::room_data::MergeAuthority,
+        merged: &Rooms,
+    ) -> DmCutoffPlan {
+        dm_cutoff_plan(
+            &SnapshotDmSeen::of(incoming),
+            &IdentityWatch::before(before),
+            authority,
+            merged,
+        )
+    }
+
+    fn applied(
+        mut seen: HashMap<(VerifyingKey, MemberId), u64>,
+        plan: DmCutoffPlan,
+    ) -> HashMap<(VerifyingKey, MemberId), u64> {
+        apply_dm_cutoff_plan(&mut seen, plan);
+        seen
+    }
+
+    /// freenet/river#801: the session seeded its cutoffs from a STALE legacy
+    /// snapshot (Alice's DM at 100). A newer generation's snapshot, merged
+    /// later, holds her DMs up to 300 — all from earlier sessions. They must
+    /// count as seen, and the merge must never pull a cutoff back.
+    #[test]
+    fn a_later_snapshot_advances_dm_cutoffs_and_never_lowers_them() {
+        let owner = fixed_sk(21);
+        let me = fixed_sk(22);
+        let alice = fixed_sk(23);
+        let bob = fixed_sk(24);
+        let owner_vk = owner.verifying_key();
+        let alice_id: MemberId = (&alice.verifying_key()).into();
+        let bob_id: MemberId = (&bob.verifying_key()).into();
+
+        let mut stale = make_rooms(&owner, &me, &[&alice, &bob]);
+        push_dm(&mut stale, &owner_vk, &alice, &me.verifying_key(), 100);
+        push_dm(&mut stale, &owner_vk, &bob, &me.verifying_key(), 500);
+        let seed = compute_dm_last_seen(&stale); // the first-hydration seed
+
+        let mut newer = make_rooms(&owner, &me, &[&alice, &bob]);
+        push_dm(&mut newer, &owner_vk, &alice, &me.verifying_key(), 100);
+        push_dm(&mut newer, &owner_vk, &alice, &me.verifying_key(), 300);
+        push_dm(&mut newer, &owner_vk, &bob, &me.verifying_key(), 200);
+        // The merged map holds both copies' DMs.
+        let mut merged = newer.clone();
+        push_dm(&mut merged, &owner_vk, &bob, &me.verifying_key(), 500);
+
+        let seen = applied(seed, plan(&newer, &stale, OlderSnapshot, &merged));
+        assert_eq!(seen.get(&(owner_vk, alice_id)), Some(&300));
+        assert_eq!(
+            seen.get(&(owner_vk, bob_id)),
+            Some(&500),
+            "an older snapshot must never lower a cutoff"
+        );
+    }
+
+    /// An `Authoritative` merge (the current delegate's own copy on a reload)
+    /// may hold DMs received unread THIS session: it advances nothing.
+    #[test]
+    fn an_authoritative_merge_never_advances_dm_cutoffs() {
+        let owner = fixed_sk(51);
+        let me = fixed_sk(52);
+        let alice = fixed_sk(53);
+        let owner_vk = owner.verifying_key();
+        let mut rooms = make_rooms(&owner, &me, &[&alice]);
+        push_dm(&mut rooms, &owner_vk, &alice, &me.verifying_key(), 900);
+        assert_eq!(
+            plan(&rooms, &rooms, Authoritative, &rooms),
+            DmCutoffPlan::default()
+        );
+    }
+
+    /// A snapshot whose identity lost the merge described ANOTHER identity's
+    /// inbound DMs, so it advances nothing; nor does a room the merge did not
+    /// keep.
+    #[test]
+    fn a_snapshot_advances_only_rooms_held_under_its_identity() {
+        let owner = fixed_sk(31);
+        let old_me = fixed_sk(32);
+        let me = fixed_sk(33);
+        let alice = fixed_sk(34);
+        let owner_vk = owner.verifying_key();
+
+        let mut snapshot = make_rooms(&owner, &old_me, &[&alice]);
+        push_dm(
+            &mut snapshot,
+            &owner_vk,
+            &alice,
+            &old_me.verifying_key(),
+            900,
+        );
+        // The held room carries the very same DM, so only the identity check
+        // can keep it from counting.
+        let mut held = make_rooms(&owner, &me, &[&alice]);
+        held.map
+            .get_mut(&owner_vk)
+            .unwrap()
+            .room_state
+            .direct_messages = snapshot.map[&owner_vk].room_state.direct_messages.clone();
+        assert_eq!(
+            plan(&snapshot, &held, OlderSnapshot, &held),
+            DmCutoffPlan::default(),
+            "a different identity's DMs must not touch this identity's cutoffs"
+        );
+        assert_eq!(
+            plan(&snapshot, &empty_rooms(), OlderSnapshot, &empty_rooms()),
+            DmCutoffPlan::default(),
+            "a room the merge did not keep advances nothing"
+        );
+    }
+
+    /// A DM the merge did not deliver (the room's merge failed, or the merge
+    /// dropped it) is not "already there at load", so it advances nothing.
+    #[test]
+    fn a_snapshot_dm_that_did_not_land_advances_nothing() {
+        let owner = fixed_sk(61);
+        let me = fixed_sk(62);
+        let alice = fixed_sk(63);
+        let owner_vk = owner.verifying_key();
+        let alice_id: MemberId = (&alice.verifying_key()).into();
+
+        let mut snapshot = make_rooms(&owner, &me, &[&alice]);
+        push_dm(&mut snapshot, &owner_vk, &alice, &me.verifying_key(), 100);
+        push_dm(&mut snapshot, &owner_vk, &alice, &me.verifying_key(), 900);
+        // The merged room kept only the earlier DM (e.g. its merge failed and
+        // the local copy, which had only that one, stayed).
+        let mut merged = make_rooms(&owner, &me, &[&alice]);
+        push_dm(&mut merged, &owner_vk, &alice, &me.verifying_key(), 100);
+        let seen = applied(
+            HashMap::new(),
+            plan(&snapshot, &merged, OlderSnapshot, &merged),
+        );
+        assert_eq!(seen.get(&(owner_vk, alice_id)), Some(&100));
+    }
+
+    /// When a merge REPLACES a room's identity (A -> B), the
+    /// cutoffs seeded or advanced under A must not survive to hide B's unread
+    /// DMs. They are replaced by the adopted copy's landed DMs only — not by
+    /// DMs to B the room already held from the network — whichever authority
+    /// the adopting copy has.
+    #[test]
+    fn a_replaced_identity_reseeds_from_the_adopted_copy_only() {
+        let owner = fixed_sk(81);
+        let a = fixed_sk(82);
+        let b = fixed_sk(83);
+        let alice = fixed_sk(84);
+        let carol = fixed_sk(85);
+        let owner_vk = owner.verifying_key();
+        let alice_id: MemberId = (&alice.verifying_key()).into();
+        let carol_id: MemberId = (&carol.verifying_key()).into();
+
+        let before = make_rooms(&owner, &a, &[&alice, &carol]);
+        let seen_under_a: HashMap<_, _> =
+            [((owner_vk, alice_id), 900), ((owner_vk, carol_id), 50)].into();
+        // The adopted copy (identity B) carries Alice -> B at 200.
+        let mut incoming = make_rooms(&owner, &b, &[&alice, &carol]);
+        push_dm(&mut incoming, &owner_vk, &alice, &b.verifying_key(), 200);
+        // The merged room also holds Carol -> B at 700, which only the network
+        // delivered: it must stay unread.
+        let mut merged = incoming.clone();
+        push_dm(&mut merged, &owner_vk, &carol, &b.verifying_key(), 700);
+
+        for authority in [Authoritative, OlderSnapshot] {
+            let seen = applied(
+                seen_under_a.clone(),
+                plan(&incoming, &before, authority, &merged),
+            );
+            assert_eq!(seen.get(&(owner_vk, alice_id)), Some(&200), "{authority:?}");
+            assert_eq!(
+                seen.get(&(owner_vk, carol_id)),
+                None,
+                "{authority:?}: A's cutoff must not survive, and the \
+                 network-only DM must not be marked seen"
+            );
+        }
+    }
+
+    /// A room that gains an identity it lacked, or keeps the same one, is not
+    /// "replaced", so its cutoffs are only ever max-merged.
+    #[test]
+    fn only_a_changed_known_identity_counts_as_replaced() {
+        let owner = fixed_sk(71);
+        let a = fixed_sk(73);
+        let rooms = make_rooms(&owner, &a, &[]);
+        assert!(IdentityWatch::before(&rooms).replaced_in(&rooms).is_empty());
+        let mut unknown = rooms.clone();
+        for r in unknown.map.values_mut() {
+            r.self_sk = None;
+            r.self_vk = None;
+        }
+        assert!(IdentityWatch::before(&unknown)
+            .replaced_in(&rooms)
+            .is_empty());
+        assert!(IdentityWatch::before(&empty_rooms())
+            .replaced_in(&rooms)
+            .is_empty());
+    }
+
+    /// Both delegate-load merge sites must capture the incoming copy BEFORE
+    /// the merge, watch identities before it, and commit the plan AFTER it
+    /// with their own authority. A tripwire, not behaviour coverage: a source
+    /// pin scoped to each site's function body, because the wiring lives in
+    /// signal-bound code with no native harness. The decisions themselves are
+    /// behaviour-tested above.
+    #[test]
+    fn dm_cutoff_plan_is_applied_at_both_merge_sites() {
+        // The function's own body: from its signature to the first closing
+        // brace at the signature's indentation.
+        fn body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src.find(signature).expect(signature);
+            let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+            let indent = &src[line_start..start];
+            let indent = &indent[..indent.len() - indent.trim_start().len()];
+            let close = format!("\n{indent}}}\n");
+            let rest = &src[start..];
+            &rest[..rest.find(&close).expect("function end")]
+        }
+        fn squash(s: &str) -> String {
+            s.chars().filter(|c| !c.is_whitespace()).collect()
+        }
+        // The production seam, not one of the test mocks implementing the
+        // same trait further down the file.
+        fn live_import_seam(src: &str) -> &str {
+            &src[src
+                .find("impl RiverImportSeam for LiveImportSeam {")
+                .expect("the live seam")..]
+        }
+        for (src, signature, capture, watch, merge, commit) in [
+            (
+                include_str!("app/freenet_api/response_handler.rs"),
+                "fn hydrate_loaded_rooms_with_authority(",
+                "SnapshotDmSeen::of(&loaded_rooms)",
+                "IdentityWatch::before(current_rooms)",
+                "current_rooms.merge_from_source(",
+                "dm_cutoff_plan(&incoming_dms,&identity_watch,authority,current_rooms",
+            ),
+            (
+                live_import_seam(include_str!("app/freenet_api/delegate_migration.rs")),
+                "async fn merge_rooms(",
+                "SnapshotDmSeen::of(&rooms)",
+                "IdentityWatch::before(current)",
+                "apply_recovered_rooms(current,rooms,source_rank,ranks)",
+                "dm_cutoff_plan(&incoming_dms,&identity_watch,crate::room_data::MergeAuthority::OlderSnapshot,current",
+            ),
+        ] {
+            let b = squash(body(src, signature));
+            let at = |needle: &str| b.find(needle).unwrap_or_else(|| panic!("{signature}: {needle}"));
+            assert!(at(capture) < at(merge), "{signature}: capture before merge");
+            assert!(at(watch) < at(merge), "{signature}: watch before merge");
+            assert!(at(merge) < at(commit), "{signature}: plan after merge");
+            assert!(b.contains("commit_dm_cutoff_plan("), "{signature}: plan committed");
+        }
+    }
+
     fn sample_outbound_entry(
         room_vk: VerifyingKey,
         recipient: MemberId,
@@ -1259,7 +1704,7 @@ mod tests {
 
     /// Issue freenet/river#256 regression: a cache hit on
     /// `(room, recipient, purge_token)` MUST return the original
-    /// plaintext so the sender's own outbound bubble renders as
+    /// plaintext so the sender's own outbound row renders as
     /// markdown prose instead of the "sent — ciphertext only"
     /// placeholder. Pins the load-bearing lookup tuple — any future
     /// refactor that drops a field from the key (or swaps key order)

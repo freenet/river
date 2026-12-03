@@ -1,13 +1,18 @@
 use crate::config::Config;
 use crate::output::OutputFormat;
+use crate::pointer::{
+    anchor_from_report, floor_key, probe_plan, river_author_vk, KeyIntent, ProbePlan,
+    ResolveReport, RoomAnchor, StoredFloor, ROOM_CONTRACT_APP_ID,
+};
 use crate::storage::Storage;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use freenet_migrate::pointer::{resolve_app_pointer, PointerFetch, PointerFloor, PointerIo};
 use freenet_migrate::{NewestFirst, Outcome, ProbeDriver, ProbeStateOps, SelectionPolicy, Step};
 use freenet_scaffold::ComposableState;
 use freenet_stdlib::client_api::{
-    ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
+    ClientError, ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi,
 };
 use freenet_stdlib::prelude::{
     ContractCode, ContractContainer, ContractInstanceId, ContractKey, ContractWasmAPIVersion,
@@ -45,6 +50,130 @@ const UPGRADE_HOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum upgrade-pointer hops to follow before giving up — guards against a
 /// cyclic or runaway chain.
 const MAX_UPGRADE_HOPS: usize = 32;
+/// Timeout for the single GET that resolves River's room-contract pointer.
+///
+/// Short on purpose. Every command that opens a node connection pays it once,
+/// and a node that cannot reach the pointer must not turn every riverctl
+/// invocation into a 30-second wait. The record is ~100 bytes and the GET does
+/// not request contract code, so a reachable pointer answers well inside this.
+const POINTER_GET_TIMEOUT: Duration = Duration::from_secs(10);
+/// Responses to step over while waiting for the pointer's `GetResponse`.
+///
+/// The node multiplexes every response onto one connection, so an
+/// `UpdateNotification` for an already-subscribed room can overtake the answer
+/// we asked for (freenet-core#4970 is the same race on the SUBSCRIBE
+/// acknowledgement). Bounded so a chatty subscription cannot starve the wait.
+const MAX_UNRELATED_RESPONSES_DURING_POINTER_GET: usize = 16;
+/// How long to wait for the node to answer an update we sent.
+const UPDATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for the node to answer a PUT we sent.
+const PUT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for the room-state GET behind `accept invitation`.
+const ACCEPT_INVITATION_GET_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for a room-state GET addressed by contract id.
+const GET_STATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The BLAKE3 code hash of the room-contract WASM this binary bundles.
+///
+/// This is the anchor riverctl used to have as its ONLY anchor, and the thing
+/// the pointer record is compared against.
+pub fn bundled_room_code_hash() -> [u8; 32] {
+    *blake3::hash(ROOM_CONTRACT_WASM).as_bytes()
+}
+
+/// Why `issuer` may not sign a ban in `room_state`, if it may not: the
+/// contract drops a ban whose issuer is deeper in the invite tree than the
+/// ban evidence depth cap (`min(max_members, 4)` invites below the owner).
+fn ban_depth_refusal(
+    room_state: &ChatRoomStateV1,
+    issuer: MemberId,
+    owner_id: MemberId,
+) -> Option<String> {
+    let max_members = room_state.configuration.configuration.max_members;
+    if river_core::room_state::ban::BansV1::issuer_within_depth_cap(
+        issuer,
+        &room_state.members,
+        owner_id,
+        max_members,
+    ) {
+        return None;
+    }
+    let cap = river_core::room_state::ban_evidence::evidence_depth_cap(max_members);
+    Some(format!(
+        "Bans only take effect from members at most {cap} invites below the room owner \
+         in this room, and you joined further down, so a ban from you would have no \
+         effect. Ask a moderator closer to the owner."
+    ))
+}
+
+/// [`PointerIo`] over riverctl's existing node connection.
+///
+/// Deliberately not built on the crate's `ConservativeProbeIo` adapter: that
+/// routes through `ProbeIo::get`, which requests the contract code, and would
+/// pull the pointer contract's own ~130 KB WASM on every run to read a
+/// 100-byte record.
+struct NodePointerIo<'a> {
+    web_api: &'a Arc<Mutex<WebApi>>,
+}
+
+impl PointerIo for NodePointerIo<'_> {
+    /// Never returned: every transport condition is reported as
+    /// [`PointerFetch::Unreachable`] instead, so a resolution is never aborted
+    /// by one bad round trip. `Err` here would surface as
+    /// `ResolveError::Transport`, which says the same thing with less nuance.
+    type Error = std::convert::Infallible;
+
+    async fn get_pointer(&mut self, id: ContractInstanceId) -> Result<PointerFetch, Self::Error> {
+        let request = ContractRequest::Get {
+            key: id,
+            // The record IS the answer, and the pointer contract's own WASM is
+            // ~130 KB. Asking for the code would pay that on every riverctl run.
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        let mut web_api = self.web_api.lock().await;
+        if let Err(e) = web_api.send(ClientRequest::ContractOp(request)).await {
+            warn!("Could not send the pointer GET: {e}");
+            return Ok(PointerFetch::Unreachable);
+        }
+        let deadline = tokio::time::Instant::now() + POINTER_GET_TIMEOUT;
+        for _ in 0..MAX_UNRELATED_RESPONSES_DURING_POINTER_GET {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, web_api.recv()).await {
+                Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                    key,
+                    state,
+                    ..
+                }))) if *key.id() == id => return Ok(PointerFetch::State(state.to_vec())),
+                // Something else on the shared connection. Keep waiting.
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => {
+                    debug!("Pointer GET failed: {e}");
+                    break;
+                }
+                Err(_) => {
+                    debug!("Pointer GET timed out after {POINTER_GET_TIMEOUT:?}");
+                    break;
+                }
+            }
+        }
+        // NEVER `PointerFetch::Absent`. `Absent` is the only answer that can
+        // unlock a baked-in build-time key, and this transport cannot produce a
+        // trustworthy one: the node reports a missing contract as a
+        // `ContractError::Get` whose cause is a free-text string, and on the
+        // live network a `NotFound` is overwhelmingly a routing dead-end for a
+        // contract that exists rather than a real absence. Reporting absence
+        // from that would be a downgrade primitive. The cost is that
+        // `PointerOutcome::NeverPublished` is unreachable through this adapter,
+        // which costs nothing: its arm falls back to the bundled hash, and so
+        // does `Unavailable`.
+        Ok(PointerFetch::Unreachable)
+    }
+}
 
 /// Optional fail-closed checks for non-interactive moderation callers. All
 /// predicates are evaluated against the fresh state fetched by the ban path.
@@ -53,6 +182,24 @@ pub struct BanSafety {
     pub require_exact_member_id: bool,
     pub require_no_descendants: bool,
     pub require_not_deputy: bool,
+}
+
+/// Which list a `member ban` landed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BanKind {
+    /// A permanent `UserBan` on a present member.
+    User,
+    /// An entry on the room's provisional ban list, for an open-admission member.
+    Provisional,
+}
+
+impl BanKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BanKind::User => "user",
+            BanKind::Provisional => "provisional",
+        }
+    }
 }
 
 /// Decide the next contract to follow from `state`'s upgrade pointer.
@@ -99,15 +246,17 @@ fn next_upgrade_hop(
 /// `next_state` INTO a clone of `base`, mirroring the UI (which merges a
 /// followed pointer's state into the authoritative current-key `RoomData`
 /// rather than replacing it), so a followed subset can never drop content
-/// already present on the base. On a merge failure the base is returned
-/// unchanged rather than losing it.
+/// already present on the base. The merge is [`merge_converging`], as for
+/// the other local merges, so a followed generation the room's merge refuses
+/// once (its configuration does not outrank the base's) is still folded in.
+/// On a merge failure the base is returned unchanged rather than losing it.
 fn fold_forward_upgrade_state(
     base: &ChatRoomStateV1,
     next_state: &ChatRoomStateV1,
     params: &ChatRoomParametersV1,
 ) -> ChatRoomStateV1 {
     let mut merged = base.clone();
-    match merged.merge(base, params, next_state) {
+    match merge_converging(&mut merged, params, next_state) {
         Ok(()) => {
             merged.recent_messages.rebuild_actions_state();
             merged
@@ -288,14 +437,15 @@ impl ProbeStateOps for RiverCliMigrationProbeOps {
         // The active-migration merge (unlike the read path's pass-through):
         // CRDT-merge the recovered network state with the local cache so
         // neither a fresher network state nor unsynced local edits are lost.
-        // Preserved exactly from the pre-driver `get_migration_state`:
-        //   let mut merged = net_state.clone();
-        //   merged.merge(&net_state, &params, local_state)  // Err => net_state
+        // The merge is `merge_converging`, as for the other local merges, so
+        // a local copy the room's merge refuses once (its configuration does
+        // not outrank the recovered state's) is still merged in. On any other
+        // failure the recovered network state is used alone, as before.
         let params = ChatRoomParametersV1 {
             owner: self.inner.owner_vk,
         };
         let mut merged = recovered.clone();
-        match merged.merge(&recovered, &params, local) {
+        match merge_converging(&mut merged, &params, local) {
             Ok(()) => merged,
             Err(e) => {
                 info!("Merge with local state failed ({e}); using network state alone");
@@ -418,6 +568,15 @@ fn migration_candidate_ids(
 ///   [`RiverCliMigrationProbeOps::merge_with_local`]).
 /// * `SeedLocal { local }` / `NoLegacy { local }` — every candidate missed (or
 ///   there were none): migrate the local cache forward.
+/// * `Indeterminate { local }`: at least one candidate never answered, so
+///   whether there is anything to recover is still unknown. freenet-migrate
+///   0.6 split this out of `SeedLocal`, and riverctl's I/O adapter cannot tell
+///   a real absence from a timeout (see `probe_legacy_bytes`), so in this
+///   integration every miss arrives here. Mapping it to the local cache is
+///   therefore exactly the pre-0.6 behaviour, deliberately preserved: the
+///   active-migration path has always fallen back to the local cache when
+///   nothing was reachable, and the migrating PUT is idempotent and retried on
+///   the next run.
 /// * `None` — defensive (an already-taken outcome): the local cache.
 fn resolve_migration_state_outcome(
     outcome: Option<Outcome<ChatRoomStateV1>>,
@@ -425,13 +584,90 @@ fn resolve_migration_state_outcome(
 ) -> ChatRoomStateV1 {
     match outcome {
         Some(Outcome::Recovered { merged, .. }) => merged,
-        Some(Outcome::SeedLocal { local }) | Some(Outcome::NoLegacy { local }) => local,
-        None => local_state.clone(),
+        Some(Outcome::SeedLocal { local })
+        | Some(Outcome::NoLegacy { local })
+        | Some(Outcome::Indeterminate { local, .. }) => local,
+        // `Outcome` is `#[non_exhaustive]`. A future arm has not been reasoned
+        // about here, so it must not silently adopt network state: the local
+        // cache is the conservative answer, exactly as for a taken outcome.
+        Some(_) | None => local_state.clone(),
     }
 }
 
-/// Compute the contract key for a room from its owner verifying key.
-/// This uses the current bundled WASM to ensure consistency.
+/// Build the backward-probe decision driver riverctl uses, in ONE place.
+///
+/// Both production paths (the read-path recovery search and the active
+/// migration search) and every test go through this. That is deliberate: the
+/// configuration below is not incidental, and a test that rebuilt a driver by
+/// hand would stop describing what riverctl actually does the moment the
+/// configuration changed, which is exactly what happened when freenet-migrate
+/// 0.6 changed the `NewestFirstWins` default for an unanswered candidate.
+///
+/// * `NewestFirstWins`: stop at the first generation with real state, so an
+///   older generation can never shadow a newer one.
+/// * `continue_past_unknown`: keep walking past a candidate that did not
+///   answer. See the long note at the call: riverctl cannot tell absence from
+///   silence, and almost every candidate is genuinely absent, so stopping at the
+///   first unknown would end the search at the first generation probed.
+/// * `with_max_hops` sized to the candidate list, because the pre-driver loop was
+///   unbounded, and the crate's default cap (64) would silently strand the
+///   oldest generations if the registry outgrew it.
+fn new_probe_driver<O: ProbeStateOps>(
+    ops: O,
+    local: O::State,
+    candidates_newest_first: Vec<ContractInstanceId>,
+) -> ProbeDriver<O> {
+    let count = candidates_newest_first.len();
+    ProbeDriver::new(
+        ops,
+        local,
+        // Candidates are newest-first BY CONSTRUCTION at every call site, so
+        // `assume_ordered` is sound.
+        NewestFirst::assume_ordered(candidates_newest_first),
+        SelectionPolicy::NewestFirstWins,
+    )
+    // Keep walking past an unanswered candidate. 0.6 made `NewestFirstWins`
+    // STOP at the first unknown, which is the right default for a driver that
+    // can tell absence from silence, since walking past a newer generation that
+    // merely failed to answer risks adopting an older one over it.
+    //
+    // riverctl cannot tell them apart. `try_get_state` collapses "the contract
+    // does not exist", "the GET timed out" and "the bytes did not decode" into
+    // one `None`, and the node offers no trustworthy absence signal to build on.
+    // Almost every candidate here is genuinely absent (a room lives on ONE
+    // generation out of the 31 in the registry), so stopping at the first
+    // unknown would end the search at the first generation probed and disable
+    // dormant-room recovery outright. That is not a safer probe, it is a probe
+    // that never runs.
+    //
+    // The rollback the token warns about is separately mitigated: the active
+    // path's candidate list deliberately re-lists the stored key so a transient
+    // miss on the newest generation is RETRIED before the probe advances (see
+    // `migration_candidate_ids`), and `NewestFirstWins` still stops at the first
+    // generation with real state.
+    .continue_past_unknown(
+        freenet_migrate::RollbackRiskAck::i_understand_continuing_past_silence_can_roll_back(),
+    )
+    .with_max_hops(count.max(freenet_migrate::DEFAULT_MAX_PROBE_HOPS))
+}
+
+/// Compute the contract key for a room from its owner verifying key, using the
+/// room-contract WASM **this binary bundles**.
+///
+/// This is a build-time answer, and it is only current for as long as River has
+/// not re-keyed since this binary was built. It remains correct for the offline
+/// local-cache path (a command that never opens a node connection has nothing
+/// better available) and as the comparison point for a resolved pointer record.
+///
+/// **Do not use it to address a contract on the network.** Use
+/// [`ApiClient::contract_key_for`], which derives from the generation River's
+/// pointer record names. See [`crate::pointer`] for why the difference matters:
+/// riverctl is installed from crates.io and kept, so "the WASM I was built
+/// with" and "the WASM River is running" drift apart, and a key derived from
+/// the former addresses a contract nobody is using. Pinned by
+/// `room_keys_for_the_network_are_derived_only_through_the_anchor`.
+// bundled-wasm-ok: this function IS the bundled derivation, kept for the offline
+// local-cache path and as the comparison point for a resolved pointer record.
 pub fn compute_contract_key(owner_vk: &VerifyingKey) -> ContractKey {
     let params = ChatRoomParametersV1 { owner: *owner_vk };
     let params_bytes = {
@@ -439,8 +675,30 @@ pub fn compute_contract_key(owner_vk: &VerifyingKey) -> ContractKey {
         ciborium::ser::into_writer(&params, &mut buf).expect("Failed to serialize parameters");
         buf
     };
+    // bundled-wasm-ok: see above.
     let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
     ContractKey::from_params_and_code(Parameters::from(params_bytes), &contract_code)
+}
+
+/// The room contract this binary bundles, parameterised for `owner_vk`, as a
+/// PUT carries it.
+///
+/// Only for a path that PUTs the contract's real bytes, which riverctl has only
+/// for the generation it bundles; such a path must first check
+/// `KeyIntent::PublishCode`.
+// bundled-wasm-ok: the helper itself; every caller needs its own marker.
+fn bundled_room_contract_container(owner_vk: &VerifyingKey) -> Result<ContractContainer> {
+    let params_bytes = {
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&ChatRoomParametersV1 { owner: *owner_vk }, &mut buf)
+            .map_err(|e| anyhow!("Failed to serialize parameters: {}", e))?;
+        buf
+    };
+    // bundled-wasm-ok: the caller PUTs these bytes, gated on `PublishCode`.
+    let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
+    Ok(ContractContainer::from(ContractWasmAPIVersion::V1(
+        WrappedContract::new(Arc::new(contract_code), Parameters::from(params_bytes)),
+    )))
 }
 
 /// Resolve a message's human-readable body for display.
@@ -498,6 +756,437 @@ pub(crate) fn classify_subscribe_response(response: &HostResponse) -> SubscribeA
     }
 }
 
+/// What a response received while awaiting our own `UpdateResponse` means.
+///
+/// Split out so the interleaving case is directly testable, exactly as
+/// [`SubscribeAck`] is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpdateAck {
+    /// The node answered the update we sent.
+    Answered,
+    /// Something else arrived first. Step over it and keep waiting.
+    NotYet,
+}
+
+/// Whether `response` is the node's answer to the update we sent for `sent_key`.
+///
+/// An `UpdateResponse` for a DIFFERENT key belongs to some other request on
+/// this shared connection, so it does not answer ours -- the same key test the
+/// pointer GET makes at `NodePointerIo::get_pointer`.
+///
+/// It does NOT close the SAME-key case, and that case is reachable rather than
+/// theoretical. Nothing on the wire carries a request id, so two answers for
+/// one key are indistinguishable. Holding the connection lock across
+/// send-and-await stops two sends OVERLAPPING, but the lock is also released
+/// when a wait FAILS, and a failed wait leaves its answer outstanding: if
+/// `heal_member_info`'s `send_delta` times out (its error is swallowed with
+/// `warn!`), its `UpdateResponse` can arrive later and be taken as the answer
+/// to the caller's own send for the SAME contract. That is pre-existing, not
+/// introduced here, and closing it needs the connection drained on a failed
+/// wait or a request id on the wire. Tracked as freenet/river#691.
+pub(crate) fn classify_update_response(
+    sent_key: &ContractKey,
+    response: &HostResponse,
+) -> UpdateAck {
+    match response {
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. })
+            if key.id() == sent_key.id() =>
+        {
+            UpdateAck::Answered
+        }
+        _ => UpdateAck::NotYet,
+    }
+}
+
+/// How the node answered the PUT we sent.
+///
+/// A named classifier rather than a closure inside `republish_room`, for the
+/// same reason as [`UpdateAck`]: a classifier buried in a call site is one
+/// nothing can test, and a PUT has three success shapes that are easy to get
+/// wrong.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PutAck {
+    /// The node stored the contract.
+    Stored,
+    /// The node already HELD the contract and merged our state into it,
+    /// answering with an `UpdateResponse` rather than a `PutResponse`.
+    ///
+    /// This is the LOCAL executor's answer, and only its answer. Measured in
+    /// freenet 0.2.133: `contract/executor/runtime/contract_ops.rs`
+    /// (`perform_contract_put`) returns `UpdateResponse` from both exits of its
+    /// already-exists branch, carrying the comment "Re-PUT into an existing
+    /// contract returns an UpdateResponse", while every NETWORK exit answers
+    /// `PutResponse` (`operations/put/op_ctx_task.rs`). An earlier version of
+    /// this comment called it "the COMMON answer" without that split, which is
+    /// wrong for a node in network mode, and cited a stale 0.1.188 path.
+    ///
+    /// Accepting it is still necessary: `freenet local` is the routine mode for
+    /// River development (`AGENTS.md`), and republishing is by definition a PUT
+    /// onto a contract that already exists. Missing it made the old code report
+    /// "Unexpected response type" there.
+    Merged,
+    /// Some node versions answer a bare `Ok`. It carries no key, so unlike the
+    /// two above it cannot be attributed to a request; it is accepted because
+    /// this connection has only one PUT in flight.
+    ///
+    /// Note the acceptance WINDOW widened with the step-over loop. Before it,
+    /// a bare `Ok` was only ever taken as the answer if it was the FIRST
+    /// message off the connection; now it is taken whenever it arrives inside
+    /// the deadline, after any number of stepped-over responses. Nothing
+    /// observed sends a spurious `Ok`, and an unattributable success is exactly
+    /// the shape #691 is about.
+    Acknowledged,
+    /// Something else arrived first. Step over it and keep waiting.
+    NotYet,
+}
+
+/// Whether `response` answers the PUT we sent for `sent_key`.
+pub(crate) fn classify_put_response(sent_key: &ContractKey, response: &HostResponse) -> PutAck {
+    match response {
+        HostResponse::ContractResponse(ContractResponse::PutResponse { key })
+            if key.id() == sent_key.id() =>
+        {
+            PutAck::Stored
+        }
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. })
+            if key.id() == sent_key.id() =>
+        {
+            PutAck::Merged
+        }
+        HostResponse::Ok => PutAck::Acknowledged,
+        _ => PutAck::NotYet,
+    }
+}
+
+/// The half of the shared connection [`await_response`] needs: hand me the next
+/// response.
+///
+/// It exists as a seam so the WAIT can be driven against a scripted sequence.
+/// Without it the loop is only reachable through a real `WebSocketStream`, and
+/// a loop nothing can drive is a loop nothing tests: the classifiers had unit
+/// tests and the call sites had a source pin, while the loop joining them, which
+/// is where the v0.2.135 defect actually lived, had neither.
+///
+/// Implemented for the GUARD rather than for `WebApi`, because every caller
+/// holds `self.web_api.lock().await` across send-and-await and passes the guard.
+pub(crate) trait ResponseSource {
+    fn next_response(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::result::Result<HostResponse, ClientError>>;
+}
+
+impl ResponseSource for tokio::sync::MutexGuard<'_, WebApi> {
+    fn next_response(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::result::Result<HostResponse, ClientError>> {
+        (**self).recv()
+    }
+}
+
+/// A short name for a response, for diagnostics that must not dump state bytes.
+fn response_kind(response: &HostResponse) -> &'static str {
+    match response {
+        HostResponse::ContractResponse(ContractResponse::GetResponse { .. }) => "GetResponse",
+        HostResponse::ContractResponse(ContractResponse::PutResponse { .. }) => "PutResponse",
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. }) => "UpdateResponse",
+        HostResponse::ContractResponse(ContractResponse::UpdateNotification { .. }) => {
+            "UpdateNotification"
+        }
+        HostResponse::ContractResponse(ContractResponse::SubscribeResponse { .. }) => {
+            "SubscribeResponse"
+        }
+        HostResponse::ContractResponse(ContractResponse::NotFound { .. }) => "NotFound",
+        HostResponse::DelegateResponse { .. } => "DelegateResponse",
+        HostResponse::QueryResponse(_) => "QueryResponse",
+        HostResponse::Ok => "Ok",
+        _ => "unrecognised response",
+    }
+}
+
+/// Why [`await_response`] gave up, typed so a caller can tell a deadline from a node refusal
+/// without matching on message text. The `Display` text is what the untyped errors said.
+#[derive(Debug)]
+pub(crate) enum WaitError {
+    /// The deadline passed.
+    Timeout(String),
+    /// The connection returned an error instead of a response.
+    Recv(ClientError),
+}
+
+impl std::fmt::Display for WaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WaitError::Timeout(msg) => f.write_str(msg),
+            WaitError::Recv(e) => write!(f, "Failed to receive response: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for WaitError {}
+
+/// Wait for the node's answer to the request we just sent, stepping over
+/// responses that are not it.
+///
+/// The node multiplexes every response for every subscription onto ONE
+/// connection, so an `UpdateNotification` for a room we are already subscribed
+/// to can arrive between our request and its answer. Taking the first message
+/// off the connection as the answer therefore turns an ordinary interleaving
+/// into a hard failure. That is freenet-core#4970, and it is what made the
+/// freenet v0.2.135 release announcement report failure. The node had restarted
+/// moments earlier and a notification landed inside the send window, so
+/// `announce-to-river.sh` exited 1 with "Unexpected response type".
+///
+/// The message ITSELF landed. It is in the room, once, and a member replied to
+/// it half an hour later; the journal shows the send starting at 17:49:41Z, the
+/// message timestamped 17:49:43Z, and `FAILED with rc=1` at 17:49:54Z. So this
+/// is a FALSE NEGATIVE: the update was transmitted, applied and converged, and
+/// the client reported it as a failure.
+///
+/// Which direction it fails in is the whole severity argument, so it is worth
+/// being exact. This is the inverse of freenet-core#4318, where riverctl
+/// printed "Message sent successfully" while the contract silently dropped the
+/// delta and three announcements were lost. Everything in `announce-to-river.sh`
+/// guards that direction. Nothing guards this one, and this one has its own
+/// hazard: a reported failure invites a RETRY, and a retry posts a duplicate
+/// release announcement to a public room. That retry was one command away
+/// (freenet-core#5640).
+///
+/// This exists because that bug kept coming back. It was found and fixed four
+/// times, at one call site each time, and each fix left the other sites doing
+/// the old thing. Routing every wait through one function is what makes the
+/// next site inherit the fix instead of re-earning it, and
+/// `response_multiplexing_violations` pins that the sites keep using it.
+///
+/// `classify` reports one of THREE things, which is why it returns
+/// `Option<Result<T>>` and not a bool:
+///   * `Some(Ok(value))` -- this is our answer.
+///   * `Some(Err(e))`    -- the node answered, and the answer is a refusal.
+///     Definitive: stop rather than wait out the clock.
+///   * `None`            -- not our answer. Step over it and keep waiting.
+///
+/// `timeout` is the only bound, deliberately, and the reason is about the COST
+/// OF GIVING UP rather than about memory. Stepping over costs no memory here
+/// (what is stepped over is dropped, unlike [`MAX_PENDING_DURING_HANDSHAKE`]'s
+/// queue, which COLLECTS), but that alone would not justify dropping a cap:
+/// [`MAX_UNRELATED_RESPONSES_DURING_POINTER_GET`] also drops and is capped
+/// anyway. The difference is what happens when the cap is hit. The pointer GET
+/// can afford to bail early because giving up is nearly free for it: it answers
+/// `PointerFetch::Unreachable` and falls back to the bundled hash. These
+/// callers have no fallback, so a cap would only add a second way to fail a
+/// send that the deadline was going to bound regardless, and it would fire
+/// exactly when the room is busiest.
+async fn await_response<T, S: ResponseSource>(
+    web_api: &mut S,
+    timeout: Duration,
+    awaiting: &str,
+    mut classify: impl FnMut(&HostResponse) -> Option<Result<T>>,
+) -> Result<T> {
+    // ONE deadline for the whole wait, computed before the first read: a chatty
+    // subscription must not be able to extend the budget one message at a time.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stepped_over = 0usize;
+    let mut last_stepped: Option<&'static str> = None;
+    // What the caller is told when the clock runs out. It names how many
+    // responses arrived that were not the answer, because otherwise stepping
+    // over them ERASES the diagnostic the old code gave: this reports at
+    // `debug!`, riverctl's filter is `from_default_env()`, so without `RUST_LOG`
+    // a failed wait would say only "timeout" where it used to name what the
+    // node actually sent.
+    let timed_out = |n: usize, last: Option<&'static str>| match last {
+        Some(kind) => anyhow::Error::new(WaitError::Timeout(format!(
+            "Timeout waiting for {awaiting} after {timeout:?}; stepped over {n} response(s) \
+             that were not it, most recently a {kind}"
+        ))),
+        None => anyhow::Error::new(WaitError::Timeout(format!(
+            "Timeout waiting for {awaiting} after {timeout:?}; the node sent nothing"
+        ))),
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Not defensive, for two reasons that both bite.
+        //
+        // `tokio::time::timeout` polls the inner future BEFORE checking its own
+        // deadline, so `timeout(ZERO, ..)` returns an immediately-available
+        // response rather than timing out: without this the loop would go on
+        // consuming and classifying messages after it had given up, for as long
+        // as they kept arriving with no delay.
+        //
+        // And `WebApi::recv` is documented as NOT cancellation-safe: dropping
+        // its future mid-reassembly loses a streamed response. Every timeout
+        // here drops one. At most ONE per wait, because a step-over can only
+        // follow an `Ok(..)`, which means the future completed, and the first
+        // `Err(Elapsed)` returns; no caller wraps a waiter in an outer
+        // `select!` or `timeout` that could add another.
+        //
+        // An earlier version of this comment said the exposure was UNCHANGED
+        // from the code this replaced. Review falsified that, twice over, and
+        // the second one is the interesting half:
+        //
+        //   * on an unrelated response the old code cancelled NOTHING. Its
+        //     `recv` completed, it read the response, and it returned
+        //     "Unexpected response type" at once. Stepping over instead means
+        //     a wait that ends in a timeout has cancelled one. That is exactly
+        //     the traffic this change exists to handle, so it is the common
+        //     case rather than a corner.
+        //   * the old code always gave its single `recv` the WHOLE window. This
+        //     gives the last one `deadline - now`, and the guard below excludes
+        //     only exactly zero, so a `recv` can be started with a millisecond
+        //     of budget and cancelled part-way through reassembling a streamed
+        //     `GetResponse`. The old shape could not produce that.
+        //
+        // Neither is a REGRESSION, and that conclusion matters more than the
+        // shape, because without it this note reads like a bug someone should
+        // go and fix. The precondition for a short final budget is at least one
+        // step-over, and a step-over means a non-answer arrived first, which on
+        // every one of these call sites is precisely what made the old code
+        // return `Err` at t=0. The two conditions cannot both be exercised:
+        // there is no input on a converted path where the old code succeeds and
+        // this one fails. A GET with no interleaving is identical either way,
+        // since the first iteration gets the whole window.
+        //
+        // What changes is DIAGNOSIS, not outcome: the failure moves from "fails
+        // at once, naming the response" to "fails at the deadline", and nothing
+        // in the error says a reassembly was cut. The count and last-kind in
+        // the timeout message above are the partial answer to that.
+        //
+        // A minimum-budget floor was considered and rejected: it would make the
+        // common case worse to improve a rare one, refusing an already-available
+        // response when the remaining budget is small, and it would only move
+        // the threshold rather than remove the hazard. The loss is bounded to
+        // one response and is not a desync.
+        //
+        // What IS avoidable is constructing one more `recv` that is guaranteed
+        // to be cancelled, so avoid that:
+        if remaining.is_zero() {
+            return Err(timed_out(stepped_over, last_stepped));
+        }
+        match tokio::time::timeout(remaining, web_api.next_response()).await {
+            Ok(Ok(response)) => match classify(&response) {
+                Some(outcome) => return outcome,
+                None => {
+                    let kind = response_kind(&response);
+                    stepped_over += 1;
+                    last_stepped = Some(kind);
+                    // Deliberately `debug!`: a notification arriving mid-wait is
+                    // ORDINARY, so warning on it would be noise. The count above
+                    // is what carries the signal when the wait actually fails.
+                    debug!("Stepping over a {kind} while waiting for the {awaiting}");
+                }
+            },
+            Ok(Err(e)) => return Err(anyhow::Error::new(WaitError::Recv(e))),
+            Err(_) => return Err(timed_out(stepped_over, last_stepped)),
+        }
+    }
+}
+
+/// Wait for the node's `UpdateResponse` for `sent_key`.
+///
+/// The shared tail of every riverctl path that sends a `ContractRequest::Update`.
+async fn await_update_response<S: ResponseSource>(
+    web_api: &mut S,
+    sent_key: &ContractKey,
+) -> Result<()> {
+    await_response(
+        web_api,
+        UPDATE_RESPONSE_TIMEOUT,
+        "update response",
+        |response| match classify_update_response(sent_key, response) {
+            UpdateAck::Answered => Some(Ok(())),
+            UpdateAck::NotYet => None,
+        },
+    )
+    .await
+}
+
+/// Wait for the node's answer to the migration PUT we sent for `new_key`, then
+/// record `new_key` as the room's contract key.
+///
+/// Split out of `migrate_room_to_new_contract` so the step that persists can be
+/// driven against a scripted connection and a real [`Storage`]: the defect it
+/// guards (freenet/river#689) was a wrong value written to disk, and only a
+/// test that reads the disk back observes that.
+///
+/// Until #689 this accepted an `UpdateNotification` of ANY key as "merged" and
+/// persisted the notification's key, so another subscribed room's notification
+/// arriving inside the wait wrote that room's key against this one. Every
+/// answer is now matched on `new_key` by [`classify_put_response`], and the key
+/// stored is `new_key`, never one read off a response.
+///
+/// A notification for `new_key` itself is stepped over too, rather than taken
+/// as a merge, because it is never the PUT's answer. It comes from a
+/// subscription to `new_key`: one the connection already held, or, in network
+/// mode, the listener this PUT's `subscribe: true` registers before the node
+/// stores the state, so the PUT's own commit can notify it ahead of the answer.
+/// The PUT is answered separately either way: freenet-core's local
+/// `perform_contract_put` answers `UpdateResponse` or `PutResponse` on success
+/// and an error otherwise, and the network PUT driver answers `PutResponse` or
+/// an error. Taking the notification would end the wait early and leave that
+/// answer on the shared connection for the next waiter to misread.
+async fn await_migration_and_record<S: ResponseSource>(
+    storage: &Storage,
+    web_api: &mut S,
+    room_owner_key: &VerifyingKey,
+    new_key: &ContractKey,
+) -> Result<()> {
+    let ack = await_response(
+        web_api,
+        PUT_RESPONSE_TIMEOUT,
+        "migration PUT response",
+        |response| match classify_put_response(new_key, response) {
+            PutAck::NotYet => None,
+            answered => Some(Ok(answered)),
+        },
+    )
+    .await?;
+    match ack {
+        PutAck::Stored => info!("Room migrated successfully to: {}", new_key.id()),
+        PutAck::Merged => info!("Room migrated successfully (merged into the existing contract)"),
+        PutAck::Acknowledged => info!("Room migrated successfully (Ok response)"),
+        // Not reachable: the closure above maps `NotYet` to "keep waiting". See
+        // the same arm in `republish_room`.
+        PutAck::NotYet => {
+            return Err(anyhow!(
+                "internal error: the migration PUT waiter answered `NotYet`, so its \
+                 classifier and this match disagree about what counts as an answer"
+            ))
+        }
+    }
+    storage.update_contract_key(room_owner_key, new_key)
+}
+
+/// Wait for the node's `GetResponse` for `id`.
+async fn await_get_response<S: ResponseSource>(
+    web_api: &mut S,
+    id: ContractInstanceId,
+    timeout: Duration,
+) -> Result<WrappedState> {
+    await_response(web_api, timeout, "GET response", move |response| {
+        match response {
+            HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key, state, ..
+            }) if *key.id() == id => Some(Ok(state.clone())),
+            // The node answered, and the answer is that it could not find the
+            // contract. Definitive, and the reason the classifier reports three
+            // outcomes rather than two: stepped over, this would surface as a
+            // timeout instead of as what the node actually said.
+            //
+            // NOT read as proof the contract does not exist. On the live
+            // network a NotFound is usually a routing dead-end for a contract
+            // that does exist, which is why `NodePointerIo::get_pointer`
+            // refuses to derive absence from one.
+            HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })
+                if *instance_id == id =>
+            {
+                Some(Err(anyhow!(
+                    "The node could not find contract {instance_id}"
+                )))
+            }
+            _ => None,
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 pub(crate) fn message_display_text(
     room_state: &ChatRoomStateV1,
@@ -527,7 +1216,35 @@ pub(crate) fn message_display_text_with_secrets(
     msg: &river_core::room_state::message::AuthorizedMessageV1,
     secrets: &HashMap<u32, [u8; 32]>,
 ) -> String {
-    let raw = room_state
+    render_mentions_raw(room_state, &raw_message_body_text(room_state, msg, secrets))
+}
+
+/// Like [`message_display_text_with_secrets`], but escapes every substituted
+/// `@mention` nickname for terminal output (freenet/river#474). ONLY for a
+/// human/terminal println — never for JSON or persistence, since a mentioned
+/// member's nickname is attacker-controlled and escaping it would corrupt the
+/// byte-for-byte contract those paths depend on.
+pub(crate) fn message_display_text_for_terminal(
+    room_state: &ChatRoomStateV1,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> String {
+    render_mentions_for_terminal_escaped(
+        room_state,
+        &raw_message_body_text(room_state, msg, secrets),
+    )
+}
+
+/// Decrypt/decode a message's display body, WITHOUT yet resolving `@mention`
+/// tokens — shared by [`message_display_text_with_secrets`] and
+/// [`message_display_text_for_terminal`] so the two differ only in whether the
+/// substituted mention name gets escaped, never in body resolution.
+fn raw_message_body_text(
+    room_state: &ChatRoomStateV1,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> String {
+    room_state
         .recent_messages
         .effective_text(msg)
         .or_else(|| decrypt_private_body_text(&msg.message.content, secrets))
@@ -537,8 +1254,7 @@ pub(crate) fn message_display_text_with_secrets(
                 .decode_content()
                 .map(|decoded| decoded.to_display_string())
                 .unwrap_or_else(|| "<encrypted>".to_string())
-        });
-    render_mentions_for_terminal(room_state, &raw)
+        })
 }
 
 /// Decrypt a **private** message body to its display text, mirroring the UI's
@@ -583,28 +1299,188 @@ fn decrypt_private_body_text(
     Some(String::from_utf8_lossy(&plaintext).to_string())
 }
 
-/// Replace `@[name](rv:id)` mention tokens with `@<name>` for terminal display.
-/// Prefers each member's *current* public nickname (so the rendered name
-/// follows renames); falls back to the token's snapshot name when the member is
+/// Resolve a mention token's member_id to its *current* public nickname, for
+/// [`render_mentions_raw`] / [`render_mentions_for_terminal_escaped`].
+/// Shared so the two renderers cannot drift on WHICH name is substituted —
+/// only on whether it gets escaped afterward.
+fn resolve_mention_nickname(
+    room_state: &ChatRoomStateV1,
+    r: &river_core::mention::MemberRef,
+) -> Option<String> {
+    // Resolve the mention token to a member_id first (identity lookup,
+    // not a content read — safe to leave as a bare `.find()`), then fetch
+    // that member's CANONICAL record for the nickname. A bare `.find()`
+    // straight to the nickname could return a losing (e.g. stale) duplicate
+    // record if the state holds more than one (#411 round 8 item A).
+    room_state
+        .member_info
+        .member_info
+        .iter()
+        .find(|info| r.matches(info.member_info.member_id))
+        .map(|info| info.member_info.member_id)
+        .and_then(|id| room_state.member_info.canonical(id))
+        .and_then(|info| info.member_info.preferred_nickname.as_public_bytes())
+        .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+}
+
+/// One mention as rendered: where it sits in the rendered string and what it
+/// resolved to.
+pub(crate) struct RenderedMention {
+    /// Byte offsets into the rendered string, covering the `@` and the name.
+    pub start: usize,
+    pub end: usize,
+    /// The member's id label, in the same format as a message's `author` and
+    /// `member list`'s `member_id`.
+    pub member_id: String,
+    /// The mention token's member reference.
+    pub member_ref: river_core::mention::MemberRef,
+    /// The member the token names, when found among the nickname records (a
+    /// short label that matches no record stays `None`; a legacy full id is
+    /// always `Some`). [`mentions_json`] also looks among the room's members and
+    /// its owner for the verifying key.
+    pub resolved: Option<MemberId>,
+    /// Whether the rendered name is the member's current public nickname
+    /// (`true`) or the snapshot name the message's author wrote into the token.
+    pub from_nickname: bool,
+}
+
+/// Renders `text` like [`render_mentions_raw`] and reports each mention, from
+/// ONE pass, so the string and the spans cannot disagree.
+pub(crate) fn render_mentions_with_spans(
+    room_state: &ChatRoomStateV1,
+    text: &str,
+) -> (String, Vec<RenderedMention>) {
+    use river_core::mention::{MemberRef, MentionSegment};
+    let mut out = String::with_capacity(text.len());
+    let mut mentions = Vec::new();
+    for segment in river_core::mention::parse_segments(text) {
+        match segment {
+            MentionSegment::Text(plain) => out.push_str(&plain),
+            MentionSegment::Mention(mention) => {
+                let nickname = resolve_mention_nickname(room_state, &mention.member_ref);
+                let from_nickname = nickname.is_some();
+                let name = nickname.unwrap_or(mention.display_name);
+                let start = out.len();
+                out.push('@');
+                out.push_str(&name);
+                let resolved = room_state
+                    .member_info
+                    .member_info
+                    .iter()
+                    .find(|info| mention.member_ref.matches(info.member_info.member_id))
+                    .map(|info| info.member_info.member_id)
+                    .or(match &mention.member_ref {
+                        MemberRef::Legacy(id) => Some(*id),
+                        MemberRef::Short(_) => None,
+                    });
+                let member_id = match &mention.member_ref {
+                    MemberRef::Short(label) => label.clone(),
+                    MemberRef::Legacy(id) => id.to_string(),
+                };
+                mentions.push(RenderedMention {
+                    start,
+                    end: out.len(),
+                    member_id,
+                    member_ref: mention.member_ref.clone(),
+                    resolved,
+                    from_nickname,
+                });
+            }
+        }
+    }
+    (out, mentions)
+}
+
+/// The JSON `mentions` entries for [`render_mentions_with_spans`] output.
+///
+/// `name_source` is `"nickname"` when the rendered name is the member's current
+/// public nickname and `"snapshot"` when it is the name written into the
+/// mention token by the message's author (an unresolved member, or a private
+/// room whose nicknames riverctl does not decrypt). Snapshot text is the
+/// message author's own and is not length-limited or sanitised.
+pub(crate) fn mentions_json(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    mentions: &[RenderedMention],
+) -> Vec<serde_json::Value> {
+    mentions
+        .iter()
+        .map(|m| {
+            // A member with no nickname record is still a member (or the owner):
+            // look there too, so short and legacy references of one member give
+            // the same key.
+            let resolved = m.resolved.or_else(|| {
+                let owner = MemberId::from(room_owner_key);
+                let candidates = room_state
+                    .members
+                    .members
+                    .iter()
+                    .map(|member| member.member.id())
+                    .chain(std::iter::once(owner));
+                m.member_ref.resolve(candidates)
+            });
+            json!({
+                "start": m.start,
+                "end": m.end,
+                "member_id": m.member_id,
+                "verifying_key": resolved
+                    .and_then(|id| author_verifying_key_b58(room_state, room_owner_key, id)),
+                "name_source": if m.from_nickname { "nickname" } else { "snapshot" },
+            })
+        })
+        .collect()
+}
+
+/// A message's display text and its mentions' spans in that text, from one
+/// decryption and one render. The text equals
+/// [`message_display_text_with_secrets`].
+pub(crate) fn message_display_with_mentions(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> (String, Vec<serde_json::Value>) {
+    let (content, rendered) =
+        render_mentions_with_spans(room_state, &raw_message_body_text(room_state, msg, secrets));
+    let mentions = mentions_json(room_state, room_owner_key, &rendered);
+    (content, mentions)
+}
+
+/// Replace `@[name](rv:id)` mention tokens with `@<name>`. Prefers each
+/// member's *current* public nickname (so the rendered name follows
+/// renames); falls back to the token's snapshot name when the member is
 /// unknown or their nickname is encrypted (riverctl does not decrypt
 /// private-room nicknames). Plain text without tokens is returned unchanged.
-pub(crate) fn render_mentions_for_terminal(room_state: &ChatRoomStateV1, text: &str) -> String {
-    river_core::mention::render_plaintext(text, |r| {
-        // Resolve the mention token to a member_id first (identity lookup,
-        // not a content read — safe to leave as a bare `.find()`), then fetch
-        // that member's CANONICAL record for the nickname. A bare `.find()`
-        // straight to the nickname could return a losing (e.g. stale) duplicate
-        // record if the state holds more than one (#411 round 8 item A).
-        room_state
-            .member_info
-            .member_info
-            .iter()
-            .find(|info| r.matches(info.member_info.member_id))
-            .map(|info| info.member_info.member_id)
-            .and_then(|id| room_state.member_info.canonical(id))
-            .and_then(|info| info.member_info.preferred_nickname.as_public_bytes())
-            .map(|bytes| String::from_utf8_lossy(bytes).to_string())
-    })
+///
+/// RAW — the substituted name, resolved OR snapshot fallback, is NOT escaped
+/// here. This feeds the JSON/persistence path (see
+/// [`message_display_text_with_secrets`]), so escaping it would corrupt that
+/// byte-for-byte contract. Despite the name resembling "for terminal
+/// display", this is NOT safe to print directly: for a human/terminal-only
+/// println, use [`render_mentions_for_terminal_escaped`] instead.
+pub(crate) fn render_mentions_raw(room_state: &ChatRoomStateV1, text: &str) -> String {
+    render_mentions_with_spans(room_state, text).0
+}
+
+/// Like [`render_mentions_raw`], but escapes the substituted name —
+/// resolved live nickname OR the token's snapshot fallback, both attacker-
+/// controlled — via [`crate::deputies::escape_nickname_inline`] before
+/// splicing it in (freenet/river#474). The NON-quoting sibling of
+/// `display_nickname` is deliberate here: this name lands in the MIDDLE of
+/// other text (a message body, a reply preview), not a standalone column, so
+/// the quoting that defends a column/label site would only cost legibility
+/// on every ordinary mention. ONLY for a human/terminal println; never for
+/// output that also feeds JSON or persistence, since escaping would corrupt
+/// that byte-for-byte contract.
+pub(crate) fn render_mentions_for_terminal_escaped(
+    room_state: &ChatRoomStateV1,
+    text: &str,
+) -> String {
+    river_core::mention::render_plaintext_transformed(
+        text,
+        |r| resolve_mention_nickname(room_state, r),
+        |name| crate::deputies::escape_nickname_inline(&name),
+    )
 }
 
 /// Resolve a member's `preferred_nickname` [`SealedBytes`] to its display
@@ -669,6 +1545,74 @@ pub(crate) fn room_has_member_key(
             .any(|m| m.member.member_vk == *candidate)
 }
 
+/// Whether `target` holds a deputy grant from the owner or a present member.
+/// The `member_info` of a member held as ban evidence is kept
+/// (freenet/river#702), but their grants cover only their own removed invite
+/// subtree, so they do not count here.
+pub(crate) fn is_deputy_of_a_present_appointer(
+    room_state: &ChatRoomStateV1,
+    owner_id: MemberId,
+    target: MemberId,
+) -> bool {
+    let present = room_state.members.members_by_member_id();
+    room_state.member_info.member_info.iter().any(|record| {
+        let appointer = record.member_info.member_id;
+        (appointer == owner_id || present.contains_key(&appointer))
+            && room_state
+                .member_info
+                .deputies_of(appointer)
+                .contains(&target)
+    })
+}
+
+/// Refuse a send from a member the room's bans remove: the room contract drops
+/// their messages, so say why instead of reporting a send that never lands
+/// (freenet/river#702 rehearsal). A removed member's record is kept as ban
+/// evidence while a ban needs it, so this holds after removal too. Every
+/// message-sending path calls it.
+pub(crate) fn refuse_banned_sender(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    sender_vk: &VerifyingKey,
+) -> Result<()> {
+    let params = ChatRoomParametersV1 {
+        owner: *room_owner_key,
+    };
+    let banned = room_state.members.banned_member_ids(
+        &room_state.ban_evidence,
+        &room_state.bans,
+        &room_state.member_info,
+        &params,
+    );
+    if banned.contains(&MemberId::from(sender_vk)) {
+        return Err(anyhow!(
+            "You are banned from this room, so the room would drop this message."
+        ));
+    }
+    Ok(())
+}
+
+/// After applying a send locally (the same apply the contract runs), refuse to
+/// report it as sent if the apply dropped the message.
+pub(crate) fn refuse_if_dropped(
+    room_state: &ChatRoomStateV1,
+    message_id: &river_core::room_state::message::MessageId,
+) -> Result<()> {
+    if room_state
+        .recent_messages
+        .messages
+        .iter()
+        .any(|m| m.id() == *message_id)
+    {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "The room would drop this message (applying it locally removed it), \
+             so it was not sent."
+        ))
+    }
+}
+
 /// Send-authorization pre-flight for a signer on the explicit-signing-key path
 /// (`riverctl message send --signing-key` / `RIVER_SIGNING_KEY`).
 ///
@@ -699,10 +1643,22 @@ pub(crate) fn authorize_send(
     sender_vk: &VerifyingKey,
     rejoin_members_delta: Option<&MembersDelta>,
 ) -> Result<()> {
+    refuse_banned_sender(room_state, room_owner_key, sender_vk)?;
     if room_has_member_key(room_state, room_owner_key, sender_vk) {
         return Ok(());
     }
     if rejoin_members_delta.is_some() {
+        return Ok(());
+    }
+    // An open member of a public room (freenet/river#974): the room holds, or
+    // the send attaches, the sender's proof-of-work entry. Not a `members`
+    // record, and never read as one.
+    if room_state
+        .provisional
+        .entries
+        .iter()
+        .any(|e| e.provisional.member_vk == *sender_vk)
+    {
         return Ok(());
     }
     Err(anyhow!(
@@ -732,7 +1688,7 @@ pub(crate) fn resolve_outgoing_mentions(room_state: &ChatRoomStateV1, text: &str
     use std::collections::HashMap;
     // Lowercased nickname -> Some((id, canonical name)) if unique, None if shared.
     let mut by_name: HashMap<String, Option<(MemberId, String)>> = HashMap::new();
-    for info in &room_state.member_info.member_info {
+    for info in &member_infos_of_present_members(room_state) {
         if let Some(bytes) = info.member_info.preferred_nickname.as_public_bytes() {
             let name = String::from_utf8_lossy(bytes).to_string();
             let id = info.member_info.member_id;
@@ -840,7 +1796,15 @@ pub(crate) enum ReplyContextDisplay {
         author: String,
         author_id: String,
         message_id: String,
+        /// Faithful, unescaped preview — for JSON/bridge consumers and
+        /// anything persisted. A quoted message can itself `@mention` someone,
+        /// and that mentioned member's nickname is attacker-controlled, so
+        /// this must stay byte-identical to what a bridge already sees.
         preview: String,
+        /// The SAME preview, but with every substituted `@mention` nickname
+        /// escaped for terminal output (freenet/river#474). Human/terminal
+        /// output only — see [`reply_prefix_display`].
+        preview_for_terminal: String,
     },
 }
 
@@ -962,7 +1926,10 @@ pub(crate) fn reply_context_display_with_secrets(
         author,
         author_id: target.message.author.to_string(),
         message_id: target.id().0 .0.to_string(),
-        preview: truncate_reply_preview(&render_mentions_for_terminal(room_state, &text)),
+        preview: truncate_reply_preview(&render_mentions_raw(room_state, &text)),
+        preview_for_terminal: truncate_reply_preview(&render_mentions_for_terminal_escaped(
+            room_state, &text,
+        )),
     }
 }
 
@@ -1040,9 +2007,24 @@ fn decrypt_private_quote_text(
 pub(crate) fn reply_prefix_display(ctx: &ReplyContextDisplay) -> String {
     match ctx {
         ReplyContextDisplay::Quote {
-            author, preview, ..
+            author,
+            preview_for_terminal,
+            ..
         } => {
-            format!("[reply to {}: {}] ", author, preview)
+            // `author` is attacker-controlled (any member sets their own
+            // nickname) and is the FAITHFUL decoded value shared with
+            // `reply_to_json` — escape only here, at the terminal print site,
+            // never at the shared source. See `display_nickname`.
+            //
+            // `preview_for_terminal` (rather than `preview`) because a quoted
+            // message can itself `@mention` someone, and that mentioned
+            // member's nickname is just as attacker-controlled as `author` —
+            // see `render_mentions_for_terminal_escaped` (freenet/river#474).
+            format!(
+                "[reply to {}: {}] ",
+                crate::deputies::display_nickname(author),
+                preview_for_terminal
+            )
         }
         // The quoted message could not be read back — its author was banned and
         // their messages purged, it was deleted, it aged out, or (for a private
@@ -1067,6 +2049,7 @@ pub(crate) fn reply_to_json(ctx: &ReplyContextDisplay) -> Option<serde_json::Val
             author_id,
             message_id,
             preview,
+            ..
         } => Some(json!({
             "author": author,
             "author_id": author_id,
@@ -1075,6 +2058,193 @@ pub(crate) fn reply_to_json(ctx: &ReplyContextDisplay) -> Option<serde_json::Val
         })),
         ReplyContextDisplay::Unavailable | ReplyContextDisplay::NotAReply => None,
     }
+}
+
+/// Resolve a message author's full base58 verifying key — the identity a bot
+/// makes a trust decision on, as opposed to the 8-character `author` short id
+/// (40 bits of a 64-bit NON-cryptographic hash, so two members CAN print the
+/// same one) or the member-controlled `nickname`.
+///
+/// `None` when the author is neither the owner nor a current member (e.g. the
+/// since-departed author of an older message), since their key is no longer in
+/// room state — never a *wrong* key.
+///
+/// `None` does NOT mean "not banned". Ban enforcement runs in
+/// `post_apply_cleanup`, not in `verify`, so a state riverctl holds can still
+/// list a member against whom an authorizing ban exists, and this reports their
+/// key. It answers "whose key signed this", not "should you trust them" — a
+/// moderation consumer needs the ban list as well.
+///
+/// The single definition of this field for BOTH `message list` and `message
+/// stream`, resolution (`deputies::verifying_key_of`) and base58 encoding
+/// together, so the backfill and the live feed cannot drift (freenet/river#679).
+/// Resolution is a scan of `members.members` rather than an index build, so
+/// calling it once per emitted event — including in a `--initial-messages`
+/// backfill burst — costs no more than the lookup itself.
+pub(crate) fn author_verifying_key_b58(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    author: MemberId,
+) -> Option<String> {
+    crate::deputies::verifying_key_of(room_state, room_owner_key, author)
+        .map(|k| bs58::encode(k.as_bytes()).into_string())
+}
+
+/// The JSON payload of a stream `message` / `edit` event.
+///
+/// Split out of `ApiClient::output_message`'s `OutputFormat::Json` arm (which
+/// only serializes and prints it) so a test can assert on the object actually
+/// emitted, rather than scraping the source that builds it. The `nickname` is
+/// deliberately RAW here — it is attacker-controlled, and JSON's own string
+/// escaping already makes it safe; only the terminal line escapes it (#474).
+pub(crate) fn message_event_json(
+    room_state: &ChatRoomStateV1,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    room_owner_key: &VerifyingKey,
+    is_edit: bool,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> serde_json::Value {
+    let msg_id = msg.id();
+    let author_str = msg.message.author.to_string();
+
+    let nickname = room_state
+        .member_info
+        .canonical(msg.message.author)
+        .map(|info| unseal_nickname_display(&info.member_info.preferred_nickname, secrets));
+
+    let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
+
+    // Get display content (handles edits and non-text public content like join
+    // events; `secrets` decrypts private-room bodies — only a body whose secret
+    // is unavailable renders as "<encrypted>"). Computed here, not shared with
+    // the human path: that path uses its own `content_for_terminal`, so hoisting
+    // this would decrypt and mention-render the body a second time for nothing.
+    let (content, mentions) =
+        message_display_with_mentions(room_state, room_owner_key, msg, secrets);
+
+    let reactions_map: std::collections::HashMap<String, usize> = room_state
+        .recent_messages
+        .reactions(&msg_id)
+        .map(|r| r.iter().map(|(k, v)| (k.clone(), v.len())).collect())
+        .unwrap_or_default();
+
+    // Reply context (null for non-replies) so a relay can thread the message.
+    let reply_to = reply_to_json(&reply_context_display_with_secrets(
+        room_state, msg, secrets,
+    ));
+
+    // Output as JSONL (one JSON object per line). `type` is "edit" for a
+    // re-emitted message whose content changed, else "message".
+    json!({
+        "type": if is_edit { "edit" } else { "message" },
+        "message_id": msg_id.0 .0.to_string(),
+        "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
+        "author": author_str,
+        "author_verifying_key": author_verifying_key_b58(
+            room_state,
+            room_owner_key,
+            msg.message.author,
+        ),
+        "nickname": nickname,
+        "content": content,
+        "mentions": mentions,
+        "timestamp": datetime.to_rfc3339(),
+        "edited": room_state.recent_messages.is_edited(&msg_id),
+        "reply_to": reply_to,
+        "reactions": reactions_map,
+    })
+}
+
+/// The JSON payload of a stream `reaction` event, carrying the message's
+/// *current* reactions so a relay can reconcile without tracking per-reactor
+/// deltas. Split out of `ApiClient::output_reaction_change` for the same reason
+/// as [`message_event_json`].
+///
+/// CAUTION: `author` / `author_verifying_key` identify the author of the message
+/// that was REACTED TO, not the person who reacted — anything attributing the
+/// reaction itself must read `reactors`, or it will name an innocent party.
+pub(crate) fn reaction_event_json(
+    room_state: &ChatRoomStateV1,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    room_owner_key: &VerifyingKey,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> serde_json::Value {
+    let msg_id = msg.id();
+    let reactions = room_state.recent_messages.reactions(&msg_id);
+    let author_str = msg.message.author.to_string();
+    let nickname = room_state
+        .member_info
+        .canonical(msg.message.author)
+        .map(|info| unseal_nickname_display(&info.member_info.preferred_nickname, secrets));
+    let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
+
+    let reactions_map: std::collections::HashMap<String, usize> = reactions
+        .map(|r| r.iter().map(|(k, v)| (k.clone(), v.len())).collect())
+        .unwrap_or_default();
+    // WHO reacted, not just how many. `reactions` reports counts and is kept
+    // unchanged for existing consumers, but a count cannot attribute a reaction
+    // to anyone, which made reactions unmoderatable: nothing downstream could
+    // tell who to act on. The room state has always held this (`reactions()`
+    // returns `HashMap<String, Vec<MemberId>>`); only this boundary dropped it.
+    let reactors_map: std::collections::HashMap<String, Vec<String>> = reactions
+        .map(|r| {
+            r.iter()
+                .map(|(emoji, reactors)| {
+                    (
+                        emoji.clone(),
+                        reactors.iter().map(|id| id.to_string()).collect(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "type": "reaction",
+        "reactors": reactors_map,
+        "message_id": msg_id.0 .0.to_string(),
+        "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
+        "author": author_str,
+        "author_verifying_key": author_verifying_key_b58(
+            room_state,
+            room_owner_key,
+            msg.message.author,
+        ),
+        "nickname": nickname,
+        "timestamp": datetime.to_rfc3339(),
+        "reactions": reactions_map,
+    })
+}
+
+/// The JSON payload of a stream `delete` event. The message's content is gone,
+/// so only its identity / author / time are reported. Split out of
+/// `ApiClient::output_deletion` for the same reason as [`message_event_json`].
+pub(crate) fn deletion_event_json(
+    room_state: &ChatRoomStateV1,
+    msg: &river_core::room_state::message::AuthorizedMessageV1,
+    room_owner_key: &VerifyingKey,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> serde_json::Value {
+    let author_str = msg.message.author.to_string();
+    let nickname = room_state
+        .member_info
+        .canonical(msg.message.author)
+        .map(|info| unseal_nickname_display(&info.member_info.preferred_nickname, secrets));
+    let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
+
+    json!({
+        "type": "delete",
+        "message_id": msg.id().0 .0.to_string(),
+        "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
+        "author": author_str,
+        "author_verifying_key": author_verifying_key_b58(
+            room_state,
+            room_owner_key,
+            msg.message.author,
+        ),
+        "nickname": nickname,
+        "timestamp": datetime.to_rfc3339(),
+    })
 }
 
 /// Rebuild a room's message `actions_state` (edits / deletes / reactions) using
@@ -1288,14 +2458,12 @@ fn classify_reaction(
 /// - a private room has no secret available, so sealing returns `None` (we must
 ///   never publish a plaintext nickname into a private room);
 /// - the stored nickname's byte length exceeds the room's current
-///   `max_nickname_size`. The contract's `MemberInfoV1::apply_delta` rejects the
-///   ENTIRE rejoin delta (members + member_info together) when
-///   `declared_len() > max_nickname_size`, so an over-long restored nickname
-///   would block the member from rejoining at all. `declared_len()` is the
-///   plaintext byte length for both public and sealed values, so comparing
-///   `nick.len()` here matches the contract check exactly. The 6-byte `"Member"`
-///   placeholder keeps the rejoin working (regression guard — Codex/skeptical
-///   review of PR #321).
+///   `max_nickname_size`. That limit is a client rule (riverctl and the UI do
+///   not sign a nickname over it; the room holds nicknames only to a fixed
+///   ceiling), checked by `nickname_refusal` on the plaintext byte length,
+///   which is what `declared_len()` reports for public and sealed values
+///   alike. The 6-byte `"Member"` placeholder is published instead, so the
+///   rejoin still carries a nickname (regression guard, PR #321).
 fn rejoin_preferred_nickname(
     room_state: &ChatRoomStateV1,
     signing_key: &SigningKey,
@@ -1314,6 +2482,198 @@ fn rejoin_preferred_nickname(
             )
         })
         .unwrap_or_else(|| SealedBytes::public("Member".to_string().into_bytes()))
+}
+
+/// How the room's whole-state merge words its refusal of an incoming state
+/// whose configuration does not outrank the receiver's and that holds more
+/// than one delta may carry in the receiver's room (river-core's
+/// `refuse_beyond_receiver_bounds`). Pinned by the convergence tests.
+const LOWER_RANKED_REFUSAL: &str = "under a configuration that does not outrank this room's";
+
+/// Merge `other` into `target` with the room's whole-state merge, and
+/// converge when that merge refuses `other` (its configuration does not
+/// outrank `target`'s and it holds more than one delta may carry in
+/// `target`'s room): `other` first takes `target`'s side, then that is
+/// merged in. The UI's `room_data::merge_converging` does the same. `target`
+/// is unchanged when the merge fails either way; the error is the first
+/// merge's.
+fn merge_converging(
+    target: &mut ChatRoomStateV1,
+    params: &ChatRoomParametersV1,
+    other: &ChatRoomStateV1,
+) -> std::result::Result<(), String> {
+    let mut merged = target.clone();
+    let first = match merged.merge_from(params, other) {
+        Ok(()) => {
+            *target = merged;
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    // Only the lower-ranked refusal converges this way; any other failure
+    // (a record no key verifies, ...) is the merge's answer.
+    if !first.contains(LOWER_RANKED_REFUSAL) {
+        return Err(first);
+    }
+    let mut other_side = other.clone();
+    other_side
+        .merge_from(params, target)
+        .map_err(|_| first.clone())?;
+    let mut merged = target.clone();
+    merged.merge_from(params, &other_side).map_err(|_| first)?;
+    *target = merged;
+    Ok(())
+}
+
+/// `state` with a DM purge this client signed, and the room's winning purge
+/// envelope omits, re-signed in (see `river_core::own_purges`), and the
+/// envelope to publish; `None` when nothing is re-signed. `own` records the
+/// winning version re-signed against, so the caller persists it either way.
+fn fold_own_purge_heal(
+    own: &mut river_core::own_purges::OwnPurges,
+    signing_key: &SigningKey,
+    room_owner_key: &VerifyingKey,
+    state: &ChatRoomStateV1,
+) -> Option<
+    Result<(
+        ChatRoomStateV1,
+        river_core::room_state::direct_messages::AuthorizedRecipientPurges,
+    )>,
+> {
+    let envelope = match own.heal(signing_key, room_owner_key, state)? {
+        Ok(envelope) => envelope,
+        Err(e) => return Some(Err(anyhow!("DM purge re-sign not built: {e}"))),
+    };
+    let delta = ChatRoomStateV1Delta {
+        direct_messages: Some(
+            river_core::room_state::direct_messages::DirectMessagesDelta {
+                new_messages: vec![],
+                advanced_purges: vec![envelope.clone()],
+            },
+        ),
+        ..Default::default()
+    };
+    let mut healed = state.clone();
+    Some(
+        healed
+            .apply_delta(
+                state,
+                &ChatRoomParametersV1 {
+                    owner: *room_owner_key,
+                },
+                &Some(delta),
+            )
+            .map(|()| (healed, envelope))
+            .map_err(|e| anyhow!("DM purge re-sign not applied: {e}")),
+    )
+}
+
+/// Re-publish a DM purge this client signed that `state`'s winning purge
+/// envelope for this member omits (`fold_own_purge_heal`), with `publish`
+/// sending the delta. Skipped under a signing-key override that is not the
+/// room's stored identity, whose purges these are not. The re-signed state
+/// is stored, and the record of the version re-signed against kept, only
+/// once `publish` succeeds, so an envelope that did not go out is signed and
+/// published again on the next read. Returns the state to operate on: the
+/// re-signed one when the envelope was published, else `state` unchanged.
+async fn heal_own_purges_in<F, Fut>(
+    storage: &crate::storage::Storage,
+    room_owner_key: &VerifyingKey,
+    state: ChatRoomStateV1,
+    publish: F,
+) -> ChatRoomStateV1
+where
+    F: FnOnce(ChatRoomStateV1Delta) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let Ok(rooms) = storage.load_rooms() else {
+        return state;
+    };
+    let key_str = bs58::encode(room_owner_key.as_bytes()).into_string();
+    let Some(info) = rooms.rooms.get(&key_str) else {
+        return state;
+    };
+    let signing_key = storage.resolve_signing_key(&info.signing_key_bytes);
+    if signing_key.to_bytes() != info.signing_key_bytes {
+        return state;
+    }
+    let mut own = info.own_purges.clone();
+    // A recipient that left the room has its record dropped first.
+    if own.prune(room_owner_key, &state) {
+        if let Err(e) = storage.update_own_purges(room_owner_key, |held| {
+            held.prune(room_owner_key, &state);
+        }) {
+            warn!("DM purge record: not pruned: {e}");
+        }
+    }
+    let Some(result) = fold_own_purge_heal(&mut own, &signing_key, room_owner_key, &state) else {
+        return state;
+    };
+    let (healed, envelope) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("{e}");
+            return state;
+        }
+    };
+    info!(
+        "Re-signing DM purges for room {key_str} at version {}: the room's winning \
+         envelope omits a purge this client signed",
+        envelope.state.version
+    );
+    let delta = ChatRoomStateV1Delta {
+        direct_messages: Some(
+            river_core::room_state::direct_messages::DirectMessagesDelta {
+                new_messages: vec![],
+                advanced_purges: vec![envelope],
+            },
+        ),
+        ..Default::default()
+    };
+    if let Err(e) = publish(delta).await {
+        warn!("DM purge re-sign: not published, signed again on the next read: {e}");
+        return state;
+    }
+    if let Err(e) = storage.update_own_purges(room_owner_key, |held| held.union(&own)) {
+        warn!("DM purge re-sign: record not saved: {e}");
+    }
+    if let Err(e) = storage.update_room_state(room_owner_key, healed.clone()) {
+        warn!("DM purge re-sign: local state not saved: {e}");
+    }
+    healed
+}
+
+/// The check riverctl runs before signing a nickname for `state`'s room
+/// (setting it, or joining with it): the room's `max_nickname_size` is a
+/// client rule, and the room holds nicknames to a fixed ceiling regardless.
+fn nickname_edit_refusal(state: &ChatRoomStateV1, nickname: &str) -> Result<()> {
+    match river_core::room_state::member_info::nickname_refusal(
+        nickname.len(),
+        &state.configuration.configuration,
+    ) {
+        Some(reason) => Err(anyhow!(reason)),
+        None => Ok(()),
+    }
+}
+
+/// `held` with `modify` applied as the owner's next configuration, ready to
+/// sign, or the reason it must not be signed: the same normalization and
+/// check the UI runs (`Configuration::normalize_for_signing`,
+/// `Configuration::signing_refusal`).
+fn prepare_config_edit(
+    held: &Configuration,
+    owner: &VerifyingKey,
+    modify: impl FnOnce(&mut Configuration),
+) -> Result<Configuration> {
+    let mut new_config = held.clone();
+    new_config.configuration_version += 1;
+    modify(&mut new_config);
+    let params = ChatRoomParametersV1 { owner: *owner };
+    new_config.normalize_for_signing(held, &params);
+    if let Some(reason) = new_config.signing_refusal(&params) {
+        return Err(anyhow!("Invalid configuration: {reason}"));
+    }
+    Ok(new_config)
 }
 
 /// Build the initial `ChatRoomStateV1` for a brand-new room: the owner-signed
@@ -1351,7 +2711,7 @@ fn build_new_room_state(
         let version_record = SecretVersionRecordV1 {
             version: 0,
             cipher_spec: RoomCipherSpec::Aes256Gcm,
-            created_at: std::time::SystemTime::now(),
+            created_at: crate::signed_time::now().into(),
         };
         room_state
             .secrets
@@ -1514,16 +2874,67 @@ impl std::fmt::Debug for Invitation {
     }
 }
 
+/// How often a long-running command re-checks River's pointer, before jitter.
+///
+/// A re-check is one GET of a fixed address. Five minutes bounds how long a
+/// stream can keep listening to a retired generation after a re-key, at a cost
+/// far below what the stream already spends.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+
+/// [`RECHECK_INTERVAL`] with ±20% jitter.
+///
+/// A re-key makes every running stream exit around the same time, and their
+/// supervisors restart them together. Without jitter they would then stay in
+/// lockstep, re-checking — and after the next re-key, restarting — as one burst.
+fn recheck_delay() -> Duration {
+    let factor = 0.8 + rand::Rng::gen::<f64>(&mut rand::thread_rng()) * 0.4;
+    RECHECK_INTERVAL.mul_f64(factor)
+}
+
 pub struct ApiClient {
     web_api: Arc<Mutex<WebApi>>,
     #[allow(dead_code)]
     config: Config,
     storage: Storage,
+    /// River's room-contract generation for this run, resolved from the pointer
+    /// record on first use and reused thereafter.
+    ///
+    /// Lazy rather than resolved in [`ApiClient::new`] so a command that opens a
+    /// connection but never touches a room key pays nothing, and so the one GET
+    /// happens where its failure can be reported against the operation that
+    /// needed it.
+    room_anchor: tokio::sync::OnceCell<RoomAnchor>,
+    /// The highest anti-rollback floor this process has verified. Consulted on
+    /// every resolution alongside the one on disk; see
+    /// `crate::pointer::highest_floor`. A `std::sync::Mutex` held only for a copy
+    /// or an assignment, never across an await.
+    pointer_floor: std::sync::Mutex<Option<PointerFloor>>,
 }
 
 impl ApiClient {
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// Send one resolver request (a GET or a PUT, by construction) and wait for its answer
+    /// through the shared waiter.
+    ///
+    /// For callers outside this file (the short-handle resolver, `crate::shortkey`) that
+    /// build their own request and classifier but must not read the multiplexed connection
+    /// themselves: `classify` has the same three outcomes as in [`await_response`].
+    pub(crate) async fn send_and_await<T>(
+        &self,
+        request: crate::shortkey::ResolverRequest,
+        timeout: Duration,
+        awaiting: &str,
+        classify: impl FnMut(&HostResponse) -> Option<Result<T>>,
+    ) -> Result<T> {
+        let mut web_api = self.web_api.lock().await;
+        web_api
+            .send(ClientRequest::ContractOp(request.into_request()))
+            .await
+            .map_err(|e| anyhow!("Failed to send the {awaiting} request: {e}"))?;
+        await_response(&mut web_api, timeout, awaiting, classify).await
     }
 
     pub async fn new(node_url: &str, config: Config, config_dir: Option<&str>) -> Result<Self> {
@@ -1560,7 +2971,174 @@ impl ApiClient {
             web_api: Arc::new(Mutex::new(web_api)),
             config,
             storage,
+            room_anchor: tokio::sync::OnceCell::new(),
+            pointer_floor: std::sync::Mutex::new(None),
         })
+    }
+
+    fn remembered_floor(&self) -> Option<PointerFloor> {
+        *self
+            .pointer_floor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remember_floor(&self, floor: PointerFloor) {
+        *self
+            .pointer_floor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(floor);
+    }
+
+    /// River's room-contract generation for this run, resolved once.
+    ///
+    /// Resolution is one GET of a fixed address, so the cost is a single short
+    /// round trip per riverctl invocation that touches a room.
+    pub async fn room_anchor(&self) -> Result<&RoomAnchor> {
+        self.room_anchor
+            .get_or_try_init(|| self.resolve_room_anchor())
+            .await
+    }
+
+    /// Resolve River's room-contract pointer, persist the anti-rollback floor,
+    /// and announce anything the user needs to know.
+    async fn resolve_room_anchor(&self) -> Result<RoomAnchor> {
+        let anchor = self.resolve_pointer().await?;
+
+        // Once per run, on stderr, so it is visible in a pipeline whose stdout
+        // is being parsed. Repeating it per derived key would train users to
+        // ignore it.
+        if let Some(advisory) = anchor.advisory() {
+            eprintln!("{advisory}");
+        }
+        info!(
+            "Room-contract generation for this run: {} ({:?}, {:?})",
+            crate::pointer::code_hash_b58(anchor.code_hash()),
+            anchor.generation(),
+            anchor.source(),
+        );
+
+        // Let the local room cache regenerate its keys against the same
+        // generation the network paths use, instead of against the bundled WASM.
+        self.storage.set_room_code_hash(*anchor.code_hash());
+        Ok(anchor)
+    }
+
+    /// Resolve the pointer and persist the anti-rollback floor, WITHOUT
+    /// announcing the result or installing it.
+    ///
+    /// Split from [`Self::resolve_room_anchor`] for the periodic re-check a
+    /// long-running command makes: that re-check only needs to know whether the
+    /// generation moved. Announcing would reprint the same advisory every few
+    /// minutes, and installing is pointless because a moved generation ends the
+    /// process (see [`crate::pointer::Recheck`]). Advancing the floor, on the other
+    /// hand, is exactly as correct mid-run as at startup.
+    async fn resolve_pointer(&self) -> Result<RoomAnchor> {
+        let bundled = bundled_room_code_hash();
+        let author_vk = river_author_vk()?;
+        let key = floor_key(&author_vk, ROOM_CONTRACT_APP_ID);
+
+        // A floor that will not rebuild is an ERROR, never a reset. See
+        // `StoredFloor::to_floor`: `never_resolved` is the one state that
+        // re-enables the build-time key, so "recovering" into it is the
+        // downgrade the floor exists to prevent.
+        let on_disk = match self.storage.load_pointer_floor(&key)? {
+            Some(stored) => stored.to_floor().with_context(|| {
+                crate::pointer::floor_corruption_hint(self.storage.pointer_floors_path())
+            })?,
+            None => PointerFloor::never_resolved(),
+        };
+        // Whichever is higher: the disk's floor, or the highest this process has
+        // already verified. They differ when a save failed — exactly when relying
+        // on the disk alone would let a periodic re-check accept an older signed
+        // record — or when another riverctl has written the disk since. See
+        // `crate::pointer::highest_floor`.
+        let floor = crate::pointer::highest_floor(self.remembered_floor(), on_disk);
+
+        let mut io = NodePointerIo {
+            web_api: &self.web_api,
+        };
+        let report =
+            match resolve_app_pointer(&mut io, &author_vk, ROOM_CONTRACT_APP_ID, floor).await {
+                Ok(outcome) => ResolveReport::Outcome(outcome),
+                // `NodePointerIo` never returns `Err`, so only the pointer-side
+                // error (a malformed or unverifiable record) can land here.
+                Err(e) => ResolveReport::Failed(e.to_string()),
+            };
+
+        // Persist the floor BEFORE acting on the outcome, and specifically
+        // including a withdrawal: `anchor_from_report` refuses on a withdrawal,
+        // and returning early without persisting would leave the floor at the
+        // pre-withdrawal version, so any peer could then serve a genuine
+        // pre-withdrawal record and resurrect the retired code.
+        if let ResolveReport::Outcome(outcome) = &report {
+            if let Some(next) = outcome.next_floor() {
+                // Remembered regardless of whether the save below lands: this is
+                // the anti-rollback guarantee for the rest of the run when it
+                // does not.
+                self.remember_floor(next);
+                if let Err(e) = self
+                    .storage
+                    .save_pointer_floor(&key, StoredFloor::from_floor(&next))
+                {
+                    // Best-effort: failing to persist costs anti-rollback
+                    // protection on the NEXT run, but the record verified on
+                    // THIS one, so refusing the operation would be worse.
+                    warn!("Could not persist the pointer anti-rollback floor: {e}");
+                }
+            }
+        }
+
+        anchor_from_report(&report, &floor, bundled)
+    }
+
+    /// Re-check River's pointer against the generation this run started with.
+    ///
+    /// For long-running commands. See [`crate::pointer::Recheck`] for why the
+    /// response to a re-key is to exit and be restarted rather than to follow it
+    /// in place.
+    pub async fn recheck_room_anchor(&self) -> Result<crate::pointer::Recheck> {
+        let in_force = self.room_anchor().await?.clone();
+        let fresh = self.resolve_pointer().await?;
+        Ok(crate::pointer::recheck(&in_force, &fresh))
+    }
+
+    /// Turn a re-check into what a stream loop does next.
+    ///
+    /// `Err` ends the stream: either River's pointer moved
+    /// ([`crate::error::RoomContractRekeyed`], exit status 75, restart me), or the
+    /// re-check itself failed. The second is not a timeout — an unreachable
+    /// pointer comes back as an unverified anchor, not an error — so what reaches
+    /// here is a corrupt or unreadable anti-rollback floor, or a signed withdrawal.
+    /// A fresh process would refuse those at startup too, so ending the stream as
+    /// an ordinary failure (status 1) is the honest report.
+    fn act_on_recheck(result: Result<crate::pointer::Recheck>) -> Result<()> {
+        use crate::pointer::{code_hash_b58, Recheck};
+        match result? {
+            Recheck::Unchanged => Ok(()),
+            Recheck::Moved { from, to } => Err(crate::error::RoomContractRekeyed {
+                from: code_hash_b58(&from),
+                to: code_hash_b58(&to),
+            }
+            .into()),
+        }
+    }
+
+    /// The room-contract key for `owner_vk` under this run's resolved
+    /// generation, refusing when `intent` is not something this binary can
+    /// honestly do against that generation.
+    ///
+    /// **This is the choke point.** Deriving a room key from
+    /// [`ROOM_CONTRACT_WASM`] anywhere else re-introduces the stale-anchor bug;
+    /// `room_keys_for_the_network_are_derived_only_through_the_anchor` pins that.
+    pub async fn contract_key_for(
+        &self,
+        owner_vk: &VerifyingKey,
+        intent: KeyIntent,
+    ) -> Result<ContractKey> {
+        let anchor = self.room_anchor().await?;
+        anchor.authorize(intent)?;
+        Ok(anchor.contract_key(owner_vk))
     }
 
     pub async fn create_room(
@@ -1574,11 +3152,26 @@ impl ApiClient {
             if private { "private" } else { "public" },
             name
         );
+        // Publishing the room contract means PUTting the bytes this binary
+        // bundles, which is only honest when River's pointer record agrees that
+        // those bytes are the current generation.
+        self.room_anchor()
+            .await?
+            .authorize(KeyIntent::PublishCode)?;
 
         // Generate signing key for the room owner
         let signing_key =
             SigningKey::from_bytes(&rand::Rng::gen::<[u8; 32]>(&mut rand::thread_rng()));
         let owner_vk = signing_key.verifying_key();
+        // The room's first configuration and the creator's nickname must
+        // pass the checks the room applies (freenet/river#703).
+        if let Some(reason) = river_core::room_state::configuration::new_room_refusal(
+            &ChatRoomParametersV1 { owner: owner_vk },
+            &name,
+            &nickname,
+        ) {
+            return Err(anyhow!("Cannot create the room: {reason}"));
+        }
 
         // Build the initial room state (owner config + member_info), plus the v0
         // secret for a private room. Extracted as a pure helper so the
@@ -1603,6 +3196,10 @@ impl ApiClient {
             buf
         };
 
+        // bundled-wasm-ok: this path PUTs the contract's real bytes, and riverctl
+        // only has the ones it bundles. Gated above on `KeyIntent::PublishCode`,
+        // which refuses unless River's pointer record agrees these bytes are the
+        // current generation.
         let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
         // Use the full ContractKey constructor that includes the code hash
         let contract_key = ContractKey::from_params_and_code(
@@ -1616,6 +3213,11 @@ impl ApiClient {
         ));
 
         // Create wrapped state using ciborium
+        // Normalized: `validate_state` accepts only states cleanup leaves
+        // unchanged.
+        let room_state = room_state
+            .normalized(&parameters)
+            .map_err(|e| anyhow!("Failed to normalize room state: {e}"))?;
         let state_bytes = {
             let mut buf = Vec::new();
             ciborium::ser::into_writer(&room_state, &mut buf)
@@ -1737,6 +3339,12 @@ impl ApiClient {
             "Republishing room owned by: {}",
             bs58::encode(room_owner_key.as_bytes()).into_string()
         );
+        // Publishing the room contract means PUTting the bytes this binary
+        // bundles, which is only honest when River's pointer record agrees that
+        // those bytes are the current generation.
+        self.room_anchor()
+            .await?
+            .authorize(KeyIntent::PublishCode)?;
 
         // Get the room state from local storage
         let room_data = self.storage.get_room(room_owner_key)?.ok_or_else(|| {
@@ -1755,6 +3363,10 @@ impl ApiClient {
             buf
         };
 
+        // bundled-wasm-ok: this path PUTs the contract's real bytes, and riverctl
+        // only has the ones it bundles. Gated above on `KeyIntent::PublishCode`,
+        // which refuses unless River's pointer record agrees these bytes are the
+        // current generation.
         let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes.clone()),
@@ -1772,6 +3384,13 @@ impl ApiClient {
         // going through `ensure_room_migrated`, so it is another poisoning
         // choke point (freenet/river#427 P2-3).
         let room_state = strip_upgrade_pointer_for_forward_put(&room_state);
+        // Normalized: `validate_state` accepts only states cleanup leaves
+        // unchanged, and a stored snapshot need not be one.
+        let room_state = room_state
+            .normalized(&ChatRoomParametersV1 {
+                owner: *room_owner_key,
+            })
+            .map_err(|e| anyhow!("Failed to normalize room state: {e}"))?;
         let state_bytes = {
             let mut buf = Vec::new();
             ciborium::ser::into_writer(&room_state, &mut buf)
@@ -1797,34 +3416,42 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send PUT request: {}", e))?;
 
-        // Wait for response
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(result) => result.map_err(|e| anyhow!("Failed to receive response: {}", e))?,
-                Err(_) => return Err(anyhow!("Timeout waiting for PUT response after 60 seconds")),
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::PutResponse { key }) => {
-                info!(
-                    "Room republished successfully with contract key: {}",
-                    key.id()
-                );
-                if key != contract_key {
-                    return Err(anyhow!(
-                        "Contract key mismatch: expected {}, got {}",
-                        contract_key.id(),
-                        key.id()
-                    ));
-                }
-                Ok(())
+        // A `PutResponse` for another key used to be a hard error here. It is
+        // now stepped over like any other response that is not ours, for the
+        // same reason: on a multiplexed connection it belongs to somebody
+        // else's request, and the answer to ours may still be behind it.
+        let ack = await_response(
+            &mut web_api,
+            PUT_RESPONSE_TIMEOUT,
+            "PUT response",
+            |response| match classify_put_response(&contract_key, response) {
+                PutAck::NotYet => None,
+                answered => Some(Ok(answered)),
+            },
+        )
+        .await?;
+        match ack {
+            PutAck::Stored => info!(
+                "Room republished successfully with contract key: {}",
+                contract_key.id()
+            ),
+            PutAck::Merged => {
+                info!("Room republished successfully (merged into the existing contract)")
             }
-            HostResponse::Ok => {
-                info!("Room republished successfully (Ok response)");
-                Ok(())
+            PutAck::Acknowledged => info!("Room republished successfully (Ok response)"),
+            // Not reachable: the closure above maps `NotYet` to `None`, which
+            // keeps the waiter waiting. Reported rather than `unreachable!`,
+            // because the two are only consistent by inspection and a panic is
+            // a poor way to find that out in a user's terminal.
+            PutAck::NotYet => {
+                return Err(anyhow!(
+                    "internal error: the PUT waiter answered `NotYet`, so its \
+                     classifier and this match disagree about what counts as an \
+                     answer"
+                ))
             }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
         }
+        Ok(())
     }
 
     /// Prepare a freshly-fetched `room_state` for **display** in a private
@@ -1922,13 +3549,30 @@ impl ApiClient {
         // locally (Codex review on PR #358).
         let room_state = match self.heal_member_info(room_owner_key, room_state).await {
             Ok(healed) => healed,
-            Err((unhealed, e)) => {
+            Err(err) => {
+                let (unhealed, e) = *err;
                 warn!("member_info self-heal (issue #304) did not complete: {e}");
                 unhealed
             }
         };
+        // A DM purge this client signed that the room's winning envelope
+        // omits is re-signed and published (best-effort, like the heal above).
+        let room_state = self.heal_own_purges(room_owner_key, room_state).await;
 
         Ok(room_state)
+    }
+
+    /// Re-publish a DM purge this client signed that `state`'s winning purge
+    /// envelope omits ([`heal_own_purges_in`], publishing with `send_delta`).
+    async fn heal_own_purges(
+        &self,
+        room_owner_key: &VerifyingKey,
+        state: ChatRoomStateV1,
+    ) -> ChatRoomStateV1 {
+        heal_own_purges_in(&self.storage, room_owner_key, state, |delta| {
+            self.send_delta(room_owner_key, delta)
+        })
+        .await
     }
 
     /// Detect and remediate the "Unknown member" condition for the current
@@ -1955,7 +3599,7 @@ impl ApiClient {
     /// one. On the success path the returned state already carries the healed
     /// `member_info` entry.
     ///
-    /// On error returns `Err((state, error))` — handing the original state back
+    /// On error returns `Err(Box::new((state, error)))` — handing the original state back
     /// so the caller can still use it (the heal is best-effort). A network-send
     /// failure is NOT an error here: the local state was already repaired and
     /// stored, so it is logged and the healed state is returned as `Ok`.
@@ -1963,12 +3607,12 @@ impl ApiClient {
         &self,
         room_owner_key: &VerifyingKey,
         state: ChatRoomStateV1,
-    ) -> std::result::Result<ChatRoomStateV1, (ChatRoomStateV1, anyhow::Error)> {
+    ) -> std::result::Result<ChatRoomStateV1, Box<(ChatRoomStateV1, anyhow::Error)>> {
         // Load this room's stored identity + nickname + invitation secrets.
         // If the room isn't stored locally we have nothing to heal with.
         let storage = match self.storage.load_rooms() {
             Ok(s) => s,
-            Err(e) => return Err((state, e)),
+            Err(e) => return Err(Box::new((state, e))),
         };
         let key_str = bs58::encode(room_owner_key.as_bytes()).into_string();
         let Some(info) = storage.rooms.get(&key_str) else {
@@ -2037,7 +3681,7 @@ impl ApiClient {
             .storage
             .update_room_state(room_owner_key, healed_state.clone())
         {
-            return Err((state, e));
+            return Err(Box::new((state, e)));
         }
 
         // The network publish is best-effort: the local state is already
@@ -2084,13 +3728,23 @@ impl ApiClient {
         }
 
         // 2. Backward search across previous contract generations, driven by
-        //    freenet_migrate's sans-IO decision driver. Candidates are the
-        //    legacy keys, already newest-first BY CONSTRUCTION
-        //    (`legacy_contract_keys_for_owner` reverses the oldest-first
-        //    registry), so `assume_ordered` is sound; `NewestFirstWins` stops
-        //    at the first real generation — the anti-rollback guarantee.
-        let legacy_keys = river_core::migration::legacy_contract_keys_for_owner(room_owner_key);
-        let legacy_count = legacy_keys.len();
+        //    freenet_migrate's sans-IO decision driver. Candidates are newest
+        //    first BY CONSTRUCTION, so `assume_ordered` is sound;
+        //    `NewestFirstWins` stops at the first real generation, which is the
+        //    anti-rollback guarantee.
+        //
+        //    The candidate list is ANCHORED ON THE RESOLVED GENERATION, not on
+        //    the bundled one. That is the whole point of resolving: "older than
+        //    where the room is" is only meaningful relative to where the room
+        //    actually is. Anchored at the bundled generation instead, a riverctl
+        //    that River has moved past searches a set that cannot contain the
+        //    live room, and can surface an ancient copy and republish it onto a
+        //    retired key.
+        let candidate_ids = match probe_plan(room_owner_key, self.room_anchor().await?) {
+            ProbePlan::Probe(ids) => ids,
+            ProbePlan::Refuse(message) => return Err(anyhow!(message)),
+        };
+        let legacy_count = candidate_ids.len();
         info!(
             "Room not present on current contract {current_id}; probing {legacy_count} previous \
              contract generation(s)"
@@ -2102,25 +3756,17 @@ impl ApiClient {
         // `river_core::migration`, and feeding the raw driver avoids fabricating
         // lineage values just to satisfy that signature. The pump below is the
         // same trivial loop `migrate_contract` runs.
-        let candidate_ids: Vec<ContractInstanceId> = legacy_keys.iter().map(|k| *k.id()).collect();
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliProbeOps {
                 owner_vk: *room_owner_key,
             },
             // The CLI never merges device-local state and never seeds it, so the
             // local snapshot is an empty default: `merge_with_local` returns the
-            // recovered state verbatim, and exhaustion (SeedLocal) maps to the
-            // not-found error below rather than PUTting anything.
+            // recovered state verbatim, and exhaustion maps to the not-found
+            // error below rather than PUTting anything.
             ChatRoomStateV1::default(),
-            NewestFirst::assume_ordered(candidate_ids),
-            SelectionPolicy::NewestFirstWins,
-        )
-        // The pre-driver loop probed EVERY legacy key unbounded; the driver's
-        // default hop cap (64) would silently strand the oldest generations if
-        // the registry ever exceeded it (27 today). Size the cap to fit the whole
-        // registry so it only ever guards a runaway registry, never truncates a
-        // real one.
-        .with_max_hops(legacy_count.max(freenet_migrate::DEFAULT_MAX_PROBE_HOPS));
+            candidate_ids,
+        );
 
         // Trivial pump: one awaitable GET (with its forward chain-walk) per
         // candidate. `probe_legacy_bytes` is the I/O adapter — it returns the
@@ -2133,7 +3779,14 @@ impl ApiClient {
             probes_run += 1;
             match self.probe_legacy_bytes(room_owner_key, id).await {
                 Some(bytes) => driver.on_response(id, &bytes),
-                None => driver.on_timeout(id),
+                // `on_unknown`, never `on_absent`: this adapter cannot tell an
+                // answered "no state here" from a timeout, a send failure or an
+                // undecodable body. `try_get_state` collapses all of them to
+                // `None`. Absence is the only answer that may seal a generation
+                // as empty, so claiming it here would seal a predecessor that
+                // was merely slow. (freenet-migrate#19; `on_timeout` is its
+                // deprecated alias for exactly this call.)
+                None => driver.on_unknown(id),
             }
         }
 
@@ -2287,6 +3940,31 @@ impl ApiClient {
         // key plus every known legacy key. A pointer to any of these is
         // current-or-older and must not be followed (freenet/river#427).
         let mut known_keys: HashSet<ContractInstanceId> = HashSet::new();
+        // The generation resolved from River's pointer record AND the bundled
+        // one. Both are "current-or-older" for this owner: an upgrade pointer
+        // aimed at either is not a forward hop, and following it can only
+        // regress (freenet/river#427). When the two are the same key this is one
+        // insert, as before.
+        // Read the ALREADY-resolved anchor rather than re-resolving: every path
+        // that reaches here went through `room_anchor()` first, so the value is
+        // cached and this performs no I/O and can swallow no transport error.
+        match self.room_anchor.get() {
+            Some(anchor) => {
+                known_keys.insert(*anchor.contract_key(room_owner_key).id());
+            }
+            // Unreachable today. Loud rather than silent, because the effect is a
+            // SMALLER refuse-list, which means following an upgrade pointer we
+            // would otherwise refuse (freenet/river#427) rather than failing.
+            None => warn!(
+                "Upgrade-pointer guard is running before the room-contract anchor was \
+                 resolved; the resolved generation is missing from `known_keys`, so a \
+                 pointer aimed at it would be followed (freenet/river#427)"
+            ),
+        }
+        // bundled-wasm-ok: `known_keys` must recognise a pointer aimed at ANY
+        // generation this binary knows, bundled included, so a backward pointer
+        // planted by migration poisoning is never chased (freenet/river#427).
+        // This set is never used to ADDRESS a contract.
         known_keys.insert(*self.owner_vk_to_contract_key(room_owner_key).id());
         for legacy_key in river_core::migration::legacy_contract_keys_for_owner(room_owner_key) {
             known_keys.insert(*legacy_key.id());
@@ -2311,12 +3989,22 @@ impl ApiClient {
         room_owner_key: &VerifyingKey,
         room_state: &ChatRoomStateV1,
     ) -> Result<()> {
+        // Publishing the room contract means PUTting the bytes this binary
+        // bundles, which is only honest when River's pointer record agrees that
+        // those bytes are the current generation.
+        self.room_anchor()
+            .await?
+            .authorize(KeyIntent::PublishCode)?;
         let parameters = ChatRoomParametersV1 {
             owner: *room_owner_key,
         };
         let mut params_bytes = Vec::new();
         ciborium::ser::into_writer(&parameters, &mut params_bytes)
             .map_err(|e| anyhow!("Failed to serialize parameters: {e}"))?;
+        // bundled-wasm-ok: this path PUTs the contract's real bytes, and riverctl
+        // only has the ones it bundles. Gated above on `KeyIntent::PublishCode`,
+        // which refuses unless River's pointer record agrees these bytes are the
+        // current generation.
         let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
         let contract_container = ContractContainer::from(ContractWasmAPIVersion::V1(
             WrappedContract::new(Arc::new(contract_code), Parameters::from(params_bytes)),
@@ -2325,6 +4013,11 @@ impl ApiClient {
         // current contract: carrying it forward poisons the current generation
         // with a pointer to an older one (freenet/river#427).
         let state_to_put = strip_upgrade_pointer_for_forward_put(room_state);
+        // Normalized: `validate_state` accepts only states cleanup leaves
+        // unchanged, and a recovered state need not be one.
+        let state_to_put = state_to_put
+            .normalized(&parameters)
+            .map_err(|e| anyhow!("Failed to normalize room state: {e}"))?;
         let mut state_bytes = Vec::new();
         ciborium::ser::into_writer(&state_to_put, &mut state_bytes)
             .map_err(|e| anyhow!("Failed to serialize room state: {e}"))?;
@@ -2547,7 +4240,9 @@ impl ApiClient {
         info!("Accepting invitation with nickname: {}", nickname);
 
         let room_owner_vk = invitation.room;
-        let contract_key = self.owner_vk_to_contract_key(&room_owner_vk);
+        let contract_key = self
+            .contract_key_for(&room_owner_vk, KeyIntent::Write)
+            .await?;
 
         // Refuse to re-accept an invitation for a room we already have stored
         // credentials for (issue freenet/river#308). Re-accepting rebuilds the
@@ -2582,244 +4277,236 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send GET request: {}", e))?;
 
-        // Wait for response with timeout
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(result) => {
-                    tracing::info!("ACCEPT: received GET response");
-                    result.map_err(|e| anyhow!("Failed to receive response: {}", e))?
-                }
-                Err(_) => return Err(anyhow!("Timeout waiting for GET response after 60 seconds")),
-            };
+        let state = await_get_response(
+            &mut web_api,
+            *contract_key.id(),
+            ACCEPT_INVITATION_GET_TIMEOUT,
+        )
+        .await?;
+        tracing::info!("ACCEPT: received GET response");
+        info!("Successfully retrieved room state");
 
-        match response {
-            HostResponse::ContractResponse(contract_response) => {
-                match contract_response {
-                    ContractResponse::GetResponse { state, .. } => {
-                        info!("Successfully retrieved room state");
+        // Parse the actual room state from the response
+        let room_state: ChatRoomStateV1 = ciborium::de::from_reader(&state[..])
+            .map_err(|e| anyhow!("Failed to deserialize room state: {}", e))?;
 
-                        // Parse the actual room state from the response
-                        let room_state: ChatRoomStateV1 = ciborium::de::from_reader(&state[..])
-                            .map_err(|e| anyhow!("Failed to deserialize room state: {}", e))?;
+        info!(
+            "Room state retrieved: name={}, members={}, messages={}",
+            room_state
+                .configuration
+                .configuration
+                .display
+                .name
+                .to_string_lossy(),
+            room_state.members.members.len(),
+            room_state.recent_messages.messages.len()
+        );
 
-                        info!(
-                            "Room state retrieved: name={}, members={}, messages={}",
-                            room_state
-                                .configuration
-                                .configuration
-                                .display
-                                .name
-                                .to_string_lossy(),
-                            room_state.members.members.len(),
-                            room_state.recent_messages.messages.len()
-                        );
-
-                        // Validate the room state is properly initialized
-                        if room_state.configuration.configuration.owner_member_id
-                            == river_core::room_state::member::MemberId(
-                                freenet_scaffold::util::FastHash(0),
-                            )
-                        {
-                            return Err(anyhow!("Room state has invalid owner_member_id"));
-                        }
-
-                        // Compute invite chain before storing (walks up from invitee
-                        // to owner through existing members — doesn't require the
-                        // invitee to be in the members list)
-                        let params = ChatRoomParametersV1 {
-                            owner: room_owner_vk,
-                        };
-                        let invite_chain = room_state
-                            .members
-                            .get_invite_chain(&invitation.invitee, &params)
-                            .unwrap_or_default();
-
-                        // Persist any invitation-carried room secrets (issue
-                        // freenet/river#302) alongside the room itself, so the
-                        // CLI can decrypt private-room content across
-                        // invocations without re-importing the invitation.
-                        //
-                        // Merge with any previously-persisted entries so a
-                        // re-accept of an older invitation does not silently
-                        // drop newer versions the CLI already holds — mirrors
-                        // the UI's `extend()` semantics (see
-                        // `crate::private_room::merge_invitation_secrets`
-                        // for the rationale and the round-2 skeptical-review
-                        // finding H1 on PR #303).
-                        let invitation_secrets_map = crate::private_room::merge_invitation_secrets(
-                            self.storage
-                                .get_invitation_secrets(&room_owner_vk)
-                                .unwrap_or_default(),
-                            &invitation.room_secrets,
-                        );
-
-                        // Store credentials locally first
-                        self.storage.add_room_with_invitation_secrets(
-                            &room_owner_vk,
-                            &invitation.invitee_signing_key,
-                            room_state.clone(),
-                            &contract_key,
-                            invitation_secrets_map.clone(),
-                        )?;
-
-                        self.storage.store_authorized_member(
-                            &room_owner_vk,
-                            &invitation.invitee,
-                            &invite_chain,
-                        )?;
-
-                        // Persist our chosen nickname so a later rejoin (after
-                        // an inactivity prune) restores it instead of "Member".
-                        self.storage
-                            .update_self_nickname(&room_owner_vk, nickname)?;
-
-                        // Immediately publish membership + join event atomically.
-                        // The join event counts as a message, preventing
-                        // post_apply_cleanup from pruning the new member.
-                        let signing_key = &invitation.invitee_signing_key;
-                        let self_id = author_member_id(signing_key);
-
-                        // Build members delta: invitee + any missing invite chain members
-                        let current_member_ids: HashSet<MemberId> = room_state
-                            .members
-                            .members
-                            .iter()
-                            .map(|m| m.member.id())
-                            .collect();
-                        let mut members_to_add = vec![invitation.invitee.clone()];
-                        for chain_member in &invite_chain {
-                            if !current_member_ids.contains(&chain_member.member.id()) {
-                                members_to_add.push(chain_member.clone());
-                            }
-                        }
-                        let members_delta = MembersDelta::new(members_to_add);
-
-                        // Seal the invitee nickname — `SealedBytes::public` for
-                        // a public room, AES-GCM at the room's current secret
-                        // for a private room. Issue freenet/river#302; mirrors
-                        // the UI's `seal_invitee_nickname` (PR #301). Returns
-                        // `None` for a private room when neither the
-                        // owner-signed contract blob nor the invitation
-                        // artifact provides a secret at the room's
-                        // `current_secret_version` — in that case we DEFER
-                        // `member_info` rather than leak a plaintext nickname
-                        // into a private room. The member surfaces as
-                        // "Unknown" to other peers until a secret is back-
-                        // filled and a future heal re-publishes member_info;
-                        // see the UI's `build_member_info_heal` in
-                        // `ui/src/room_data.rs` for the eventual remediation
-                        // path (CLI counterpart filed as freenet/river#304).
-                        let sealed_nickname = crate::private_room::seal_invitee_nickname(
-                            &room_state,
-                            signing_key,
-                            &invitation_secrets_map,
-                            nickname,
-                        );
-                        let member_info_delta = sealed_nickname.map(|sealed| {
-                            let member_info = river_core::room_state::member_info::MemberInfo {
-                                member_id: self_id,
-                                version: 0,
-                                preferred_nickname: sealed,
-                                deputies: Vec::new(),
-                            };
-                            let authorized_info = river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
-                                member_info, signing_key,
-                            );
-                            vec![authorized_info]
-                        });
-
-                        if member_info_delta.is_none() {
-                            tracing::warn!(
-                                "Private room: no secret available at current_version {} \
-                                 (owner blob not yet issued and invitation carries no matching \
-                                 secret); deferring member_info — your nickname will not appear \
-                                 to other members until a heal publishes it.",
-                                room_state.secrets.current_version
-                            );
-                        }
-
-                        // Build join event message
-                        let join_message = river_core::room_state::message::MessageV1 {
-                            room_owner: params.owner_id(),
-                            author: self_id,
-                            content: river_core::room_state::message::RoomMessageBody::join_event(),
-                            time: std::time::SystemTime::now(),
-                        };
-                        let auth_join_message =
-                            river_core::room_state::message::AuthorizedMessageV1::new(
-                                join_message,
-                                signing_key,
-                            );
-
-                        let delta = ChatRoomStateV1Delta {
-                            recent_messages: Some(vec![auth_join_message]),
-                            members: Some(members_delta),
-                            member_info: member_info_delta,
-                            ..Default::default()
-                        };
-
-                        // Apply locally for validation
-                        let mut local_state = room_state.clone();
-                        local_state
-                            .apply_delta(&room_state, &params, &Some(delta.clone()))
-                            .map_err(|e| anyhow!("Failed to apply join delta: {:?}", e))?;
-
-                        // Update stored state
-                        self.storage
-                            .update_room_state(&room_owner_vk, local_state)?;
-
-                        // Send delta to network
-                        let delta_bytes = {
-                            let mut buf = Vec::new();
-                            ciborium::ser::into_writer(&delta, &mut buf)
-                                .map_err(|e| anyhow!("Failed to serialize delta: {}", e))?;
-                            buf
-                        };
-
-                        let update_request = ContractRequest::Update {
-                            key: contract_key,
-                            data: UpdateData::Delta(delta_bytes.into()),
-                        };
-
-                        web_api
-                            .send(ClientRequest::ContractOp(update_request))
-                            .await
-                            .map_err(|e| anyhow!("Failed to send join delta: {}", e))?;
-
-                        // Wait for update response
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(60),
-                            web_api.recv(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(HostResponse::ContractResponse(
-                                ContractResponse::UpdateResponse { .. },
-                            ))) => {
-                                info!("Invitation accepted and membership published");
-                            }
-                            Ok(Ok(resp)) => {
-                                tracing::warn!("Unexpected response after join delta: {:?}", resp);
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!("Error receiving join delta response: {}", e);
-                            }
-                            Err(_) => {
-                                tracing::warn!("Timeout waiting for join delta response");
-                            }
-                        }
-
-                        drop(web_api);
-
-                        Ok((room_owner_vk, contract_key))
-                    }
-                    _ => Err(anyhow!("Unexpected contract response type")),
-                }
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
+        // Validate the room state is properly initialized
+        if room_state.configuration.configuration.owner_member_id
+            == river_core::room_state::member::MemberId(freenet_scaffold::util::FastHash(0))
+        {
+            return Err(anyhow!("Room state has invalid owner_member_id"));
         }
+
+        // Compute invite chain before storing (walks up from invitee
+        // to owner through existing members — doesn't require the
+        // invitee to be in the members list)
+        let params = ChatRoomParametersV1 {
+            owner: room_owner_vk,
+        };
+        let invite_chain = room_state
+            .members
+            .get_invite_chain(&invitation.invitee, &params)
+            .unwrap_or_default();
+
+        // Persist any invitation-carried room secrets (issue
+        // freenet/river#302) alongside the room itself, so the
+        // CLI can decrypt private-room content across
+        // invocations without re-importing the invitation.
+        //
+        // Merge with any previously-persisted entries so a
+        // re-accept of an older invitation does not silently
+        // drop newer versions the CLI already holds — mirrors
+        // the UI's `extend()` semantics (see
+        // `crate::private_room::merge_invitation_secrets`
+        // for the rationale and the round-2 skeptical-review
+        // finding H1 on PR #303).
+        let invitation_secrets_map = crate::private_room::merge_invitation_secrets(
+            self.storage
+                .get_invitation_secrets(&room_owner_vk)
+                .unwrap_or_default(),
+            &invitation.room_secrets,
+        );
+
+        // Immediately publish membership + join event atomically.
+        // The join event counts as a message, preventing
+        // post_apply_cleanup from pruning the new member.
+        let signing_key = &invitation.invitee_signing_key;
+        let self_id = author_member_id(signing_key);
+        refuse_banned_sender(&room_state, &room_owner_vk, &signing_key.verifying_key())?;
+
+        // Build members delta: invitee + any missing invite chain members
+        let current_member_ids: HashSet<MemberId> = room_state
+            .members
+            .members
+            .iter()
+            .map(|m| m.member.id())
+            .collect();
+        let mut members_to_add = vec![invitation.invitee.clone()];
+        for chain_member in &invite_chain {
+            if !current_member_ids.contains(&chain_member.member.id()) {
+                members_to_add.push(chain_member.clone());
+            }
+        }
+        let members_delta = MembersDelta::new(members_to_add);
+
+        // Seal the invitee nickname — `SealedBytes::public` for
+        // a public room, AES-GCM at the room's current secret
+        // for a private room. Issue freenet/river#302; mirrors
+        // the UI's `seal_invitee_nickname` (PR #301). Returns
+        // `None` for a private room when neither the
+        // owner-signed contract blob nor the invitation
+        // artifact provides a secret at the room's
+        // `current_secret_version` — in that case we DEFER
+        // `member_info` rather than leak a plaintext nickname
+        // into a private room. The member surfaces as
+        // "Unknown" to other peers until a secret is back-
+        // filled and a future heal re-publishes member_info;
+        // see the UI's `build_member_info_heal` in
+        // `ui/src/room_data.rs` for the eventual remediation
+        // path (CLI counterpart filed as freenet/river#304).
+        // The room's nickname limit, checked before the invitee's
+        // member_info is signed (freenet/river#703).
+        nickname_edit_refusal(&room_state, nickname)
+            .map_err(|e| anyhow!("{e} Accept the invitation again with a shorter --nickname."))?;
+        let sealed_nickname = crate::private_room::seal_invitee_nickname(
+            &room_state,
+            signing_key,
+            &invitation_secrets_map,
+            nickname,
+        );
+        let member_info_delta = sealed_nickname.map(|sealed| {
+            let member_info = river_core::room_state::member_info::MemberInfo {
+                member_id: self_id,
+                version: 0,
+                preferred_nickname: sealed,
+                deputies: Vec::new(),
+            };
+            let authorized_info =
+                river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
+                    member_info,
+                    signing_key,
+                );
+            vec![authorized_info]
+        });
+
+        if member_info_delta.is_none() {
+            tracing::warn!(
+                "Private room: no secret available at current_version {} \
+                 (owner blob not yet issued and invitation carries no matching \
+                 secret); deferring member_info — your nickname will not appear \
+                 to other members until a heal publishes it.",
+                room_state.secrets.current_version
+            );
+        }
+
+        // Build join event message
+        let join_message = river_core::room_state::message::MessageV1 {
+            room_owner: params.owner_id(),
+            author: self_id,
+            content: river_core::room_state::message::RoomMessageBody::join_event(),
+            time: crate::signed_time::now().into(),
+        };
+        let auth_join_message =
+            river_core::room_state::message::AuthorizedMessageV1::new(join_message, signing_key);
+        let join_message_id = auth_join_message.id();
+
+        let delta = ChatRoomStateV1Delta {
+            recent_messages: Some(vec![auth_join_message]),
+            members: Some(members_delta),
+            member_info: member_info_delta,
+            ..Default::default()
+        };
+
+        // Apply locally for validation
+        let mut local_state = room_state.clone();
+        local_state
+            .apply_delta(&room_state, &params, &Some(delta.clone()))
+            .map_err(|e| anyhow!("Failed to apply join delta: {:?}", e))?;
+        refuse_if_dropped(&local_state, &join_message_id)?;
+
+        // Store credentials locally only once the join is known to apply, so
+        // a refused accept (banned invitee, dropped join event, failed apply)
+        // stores nothing and a retry is not caught by the re-accept guard.
+        // They are stored before the network send so a failed send keeps them.
+        self.storage.add_room_with_invitation_secrets(
+            &room_owner_vk,
+            &invitation.invitee_signing_key,
+            room_state.clone(),
+            &contract_key,
+            invitation_secrets_map.clone(),
+        )?;
+
+        self.storage
+            .store_authorized_member(&room_owner_vk, &invitation.invitee, &invite_chain)?;
+
+        // Persist our chosen nickname so a later rejoin (after
+        // an inactivity prune) restores it instead of "Member".
+        self.storage
+            .update_self_nickname(&room_owner_vk, nickname)?;
+
+        // Update stored state
+        self.storage
+            .update_room_state(&room_owner_vk, local_state)?;
+
+        // Send delta to network
+        let delta_bytes = {
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&delta, &mut buf)
+                .map_err(|e| anyhow!("Failed to serialize delta: {}", e))?;
+            buf
+        };
+
+        let update_request = ContractRequest::Update {
+            key: contract_key,
+            data: UpdateData::Delta(delta_bytes.into()),
+        };
+
+        web_api
+            .send(ClientRequest::ContractOp(update_request))
+            .await
+            .map_err(|e| anyhow!("Failed to send join delta: {}", e))?;
+
+        // Wait for update response
+        match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
+            Ok(Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. }))) => {
+                info!("Invitation accepted and membership published");
+            }
+            Ok(Ok(resp)) => {
+                tracing::warn!("Unexpected response after join delta: {:?}", resp);
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("Error receiving join delta response: {}", e);
+            }
+            Err(_) => {
+                tracing::warn!("Timeout waiting for join delta response");
+            }
+        }
+
+        drop(web_api);
+
+        Ok((room_owner_vk, contract_key))
     }
 
+    /// The room key this binary's bundled WASM derives.
+    ///
+    /// Kept for the one caller that legitimately needs the BUNDLED generation
+    /// rather than the resolved one: `follow_upgrade_chain`'s `known_keys`,
+    /// which must recognise a pointer aimed at any generation we know about.
+    /// Every other caller wants [`Self::contract_key_for`].
+    // bundled-wasm-ok: this method IS the bundled derivation; the doc above names
+    // its one legitimate caller.
     pub fn owner_vk_to_contract_key(&self, owner_vk: &VerifyingKey) -> ContractKey {
         let parameters = ChatRoomParametersV1 { owner: *owner_vk };
         let params_bytes = {
@@ -2828,6 +4515,7 @@ impl ApiClient {
                 .expect("Serialization should not fail");
             buf
         };
+        // bundled-wasm-ok: see above.
         let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
         // Use the full ContractKey constructor that includes the code hash
         ContractKey::from_params_and_code(Parameters::from(params_bytes), &contract_code)
@@ -2846,9 +4534,25 @@ impl ApiClient {
     ///
     /// Any member can perform this migration — not just the owner.
     ///
+    /// Migration only runs when River's pointer record agrees that the bundled
+    /// generation is the current one. Migrating means PUTting the bundled
+    /// contract code, so against any other generation the target would be a key
+    /// nobody uses: when the network is ahead, we cannot publish its code, and
+    /// when it is behind, publishing ours would move the room somewhere the rest
+    /// of River is not looking. In both cases the resolved key is already
+    /// correct and there is nothing to migrate TO.
+    ///
     /// Returns the current contract key (possibly updated).
     pub async fn ensure_room_migrated(&self, room_owner_key: &VerifyingKey) -> Result<ContractKey> {
-        let expected_key = self.owner_vk_to_contract_key(room_owner_key);
+        let anchor = self.room_anchor().await?;
+        let expected_key = anchor.contract_key(room_owner_key);
+        if anchor.authorize(KeyIntent::PublishCode).is_err() {
+            debug!(
+                "Skipping room migration: the resolved room-contract generation is not the one \
+                 this riverctl bundles, so there is nothing to migrate onto"
+            );
+            return Ok(expected_key);
+        }
 
         // Check if we have this room locally
         let storage = self.storage.load_rooms()?;
@@ -3039,19 +4743,11 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send GET: {}", e))?;
 
-        match tokio::time::timeout(std::time::Duration::from_secs(30), web_api.recv()).await {
-            Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
-                state, ..
-            }))) => {
-                let mut room_state = ciborium::de::from_reader::<ChatRoomStateV1, _>(&state[..])
-                    .map_err(|e| anyhow!("Failed to deserialize state: {}", e))?;
-                room_state.recent_messages.rebuild_actions_state();
-                Ok(room_state)
-            }
-            Ok(Ok(other)) => Err(anyhow!("Unexpected response: {:?}", other)),
-            Ok(Err(e)) => Err(anyhow!("Error receiving response: {}", e)),
-            Err(_) => Err(anyhow!("Timeout getting contract state")),
-        }
+        let state = await_get_response(&mut web_api, id, GET_STATE_TIMEOUT).await?;
+        let mut room_state = ciborium::de::from_reader::<ChatRoomStateV1, _>(&state[..])
+            .map_err(|e| anyhow!("Failed to deserialize state: {}", e))?;
+        room_state.recent_messages.rebuild_actions_state();
+        Ok(room_state)
     }
 
     /// Find the freshest state to migrate forward, searching the network across
@@ -3088,23 +4784,15 @@ impl ApiClient {
         // and exhaustion falls back to the local cache rather than erroring.
         // `NewestFirstWins` stops at the first real generation — so the stored
         // key short-circuits the deep scan on a hit, preserving the fast path.
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliMigrationProbeOps {
                 inner: RiverCliProbeOps {
                     owner_vk: *room_owner_key,
                 },
             },
-            // Folded into a hit via `merge_with_local`, and handed back verbatim
-            // on exhaustion (SeedLocal / NoLegacy) — the pre-driver
-            // `Ok(local_state.clone())` fallback.
             local_state.clone(),
-            NewestFirst::assume_ordered(candidate_ids),
-            SelectionPolicy::NewestFirstWins,
-        )
-        // Size the hop cap to the candidate set so the driver's default 64-hop
-        // cap can never truncate a >64-generation registry (the pre-driver deep
-        // path was unbounded), mirroring the read path.
-        .with_max_hops(candidate_count.max(freenet_migrate::DEFAULT_MAX_PROBE_HOPS));
+            candidate_ids,
+        );
 
         // Trivial pump: one awaitable GET per candidate. `probe_migration_bytes`
         // is the I/O adapter (plain GET, no upgrade-chain walk — matching the
@@ -3112,7 +4800,14 @@ impl ApiClient {
         while let Step::Get(id) = driver.next_action() {
             match self.probe_migration_bytes(room_owner_key, id).await {
                 Some(bytes) => driver.on_response(id, &bytes),
-                None => driver.on_timeout(id),
+                // `on_unknown`, never `on_absent`: this adapter cannot tell an
+                // answered "no state here" from a timeout, a send failure or an
+                // undecodable body. `try_get_state` collapses all of them to
+                // `None`. Absence is the only answer that may seal a generation
+                // as empty, so claiming it here would seal a predecessor that
+                // was merely slow. (freenet-migrate#19; `on_timeout` is its
+                // deprecated alias for exactly this call.)
+                None => driver.on_unknown(id),
             }
         }
 
@@ -3189,26 +4884,42 @@ impl ApiClient {
         new_contract_key: ContractKey,
     ) -> Result<ContractKey> {
         info!("Migrating room to new contract: {}", new_contract_key.id());
+        // Publishing the room contract means PUTting the bytes this binary
+        // bundles, which is only honest when River's pointer record agrees that
+        // those bytes are the current generation.
+        self.room_anchor()
+            .await?
+            .authorize(KeyIntent::PublishCode)?;
 
-        let parameters = ChatRoomParametersV1 {
-            owner: *room_owner_key,
-        };
-        let params_bytes = {
-            let mut buf = Vec::new();
-            ciborium::ser::into_writer(&parameters, &mut buf)
-                .map_err(|e| anyhow!("Failed to serialize parameters: {}", e))?;
-            buf
-        };
-
-        let contract_code = ContractCode::from(ROOM_CONTRACT_WASM);
-        let contract_container = ContractContainer::from(ContractWasmAPIVersion::V1(
-            WrappedContract::new(Arc::new(contract_code), Parameters::from(params_bytes)),
-        ));
+        // bundled-wasm-ok: this path PUTs the contract's real bytes, and riverctl
+        // only has the ones it bundles. Gated above on `KeyIntent::PublishCode`,
+        // which refuses unless River's pointer record agrees these bytes are the
+        // current generation.
+        let contract_container = bundled_room_contract_container(room_owner_key)?;
+        // The node answers under the key of the container we PUT, and the
+        // waiter below accepts only `new_contract_key`. The `PublishCode` gate
+        // above makes the two agree; if they ever did not, every answer would
+        // be stepped over and the migration would time out on every run, so
+        // say what is wrong instead.
+        if contract_container.key().id() != new_contract_key.id() {
+            return Err(anyhow!(
+                "Migration target {} is not the key of the bundled room contract ({})",
+                new_contract_key.id(),
+                contract_container.key().id()
+            ));
+        }
 
         // Strip any forward upgrade pointer before PUTting FORWARD onto the new
         // contract: carrying it forward poisons the new generation with a
         // pointer to an older one (freenet/river#427).
         let state_to_put = strip_upgrade_pointer_for_forward_put(room_state);
+        // Normalized: `validate_state` accepts only states cleanup leaves
+        // unchanged, and a migrated state need not be one.
+        let state_to_put = state_to_put
+            .normalized(&ChatRoomParametersV1 {
+                owner: *room_owner_key,
+            })
+            .map_err(|e| anyhow!("Failed to normalize room state: {e}"))?;
         let state_bytes = {
             let mut buf = Vec::new();
             ciborium::ser::into_writer(&state_to_put, &mut buf)
@@ -3231,40 +4942,14 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send PUT for migration: {}", e))?;
 
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive migration response: {}", e)),
-                Err(_) => return Err(anyhow!("Timeout during room migration")),
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::PutResponse { key }) => {
-                info!("Room migrated successfully to: {}", key.id());
-                // Update local storage with new contract key
-                self.storage.update_contract_key(room_owner_key, &key)?;
-                Ok(key)
-            }
-            HostResponse::Ok => {
-                info!("Room migrated successfully (Ok response)");
-                self.storage
-                    .update_contract_key(room_owner_key, &new_contract_key)?;
-                Ok(new_contract_key)
-            }
-            HostResponse::ContractResponse(ContractResponse::UpdateNotification {
-                key, ..
-            }) => {
-                // PUT to an existing contract triggers an UpdateNotification (merge).
-                // This is a successful migration.
-                info!("Room migrated successfully via merge (UpdateNotification)");
-                self.storage.update_contract_key(room_owner_key, &key)?;
-                Ok(key)
-            }
-            _ => Err(anyhow!(
-                "Unexpected response during migration: {:?}",
-                response
-            )),
-        }
+        await_migration_and_record(
+            &self.storage,
+            &mut web_api,
+            room_owner_key,
+            &new_contract_key,
+        )
+        .await?;
+        Ok(new_contract_key)
     }
 
     pub async fn list_rooms(&self) -> Result<Vec<crate::storage::RoomListing>> {
@@ -3439,11 +5124,12 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the message
+        let message_time = crate::signed_time::now();
         let message = river_core::room_state::message::MessageV1 {
             room_owner: MemberId::from(*room_owner_key),
             author: sender_member_id,
             content,
-            time: std::time::SystemTime::now(),
+            time: message_time.into(),
         };
 
         // Sign the message
@@ -3455,6 +5141,29 @@ impl ApiClient {
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, member_info_delta) =
             self.build_rejoin_delta(&room_state, room_owner_key, signing_key);
+
+        // An open member (freenet/river#974): the room holds their entry, or a
+        // stored entry is attached to this message because the room pruned it.
+        //
+        // Not when stored membership credentials re-add this key as a member:
+        // the member record supersedes any entry, and a stored entry that
+        // cannot be used must not fail a send the credentials already cover.
+        let provisional_delta = if members_delta.is_some() {
+            None
+        } else {
+            crate::admission::attachment_for_send(
+                &self.storage,
+                &room_state,
+                room_owner_key,
+                signing_key,
+                message_time,
+            )?
+        };
+        // The authorization below sees the entry as already attached, the
+        // view the contract has once it applies the delta.
+        if let Some(p) = &provisional_delta {
+            room_state.provisional.entries.extend(p.entries.clone());
+        }
 
         authorize_send(
             &room_state,
@@ -3468,6 +5177,7 @@ impl ApiClient {
             recent_messages: Some(vec![auth_message.clone()]),
             members: members_delta,
             member_info: member_info_delta,
+            provisional: provisional_delta,
             ..Default::default()
         };
 
@@ -3478,9 +5188,14 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply message delta: {:?}", e))?;
+        // The contract runs exactly this apply. If it dropped the message here
+        // it will drop it on the network too.
+        refuse_if_dropped(&room_state, &sent_message_id)?;
 
         // Send the delta to the network
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
         let delta_bytes = {
             let mut buf = Vec::new();
@@ -3489,6 +5204,7 @@ impl ApiClient {
             buf
         };
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -3502,26 +5218,14 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!("Message sent successfully to contract: {}", key.id());
-                // Hand back the new message's ID so callers can act on their own
-                // message later -- editing, deleting, or checking it is still there.
-                Ok(sent_message_id)
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        info!(
+            "Message sent successfully to contract: {}",
+            contract_key.id()
+        );
+        // Hand back the new message's ID so callers can act on their own
+        // message later -- editing, deleting, or checking it is still there.
+        Ok(sent_message_id)
     }
 
     pub async fn send_message(
@@ -3542,6 +5246,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Resolve any bare @nickname mentions to full mention tokens.
         let message_content = resolve_outgoing_mentions(&room_state, &message_content);
@@ -3567,7 +5272,7 @@ impl ApiClient {
             room_owner: river_core::room_state::member::MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
@@ -3595,13 +5300,16 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply message delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &sent_message_id)?;
 
         // Update the stored state
         self.storage
             .update_room_state(room_owner_key, room_state.clone())?;
 
         // Send the delta to the network
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
         // Serialize the delta
         let delta_bytes = {
@@ -3611,6 +5319,7 @@ impl ApiClient {
             buf
         };
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -3624,27 +5333,14 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        // Wait for response
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!("Message sent successfully to contract: {}", key.id());
-                // Hand back the new message's ID so callers can act on their own
-                // message later -- editing, deleting, or checking it is still there.
-                Ok(sent_message_id)
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        info!(
+            "Message sent successfully to contract: {}",
+            contract_key.id()
+        );
+        // Hand back the new message's ID so callers can act on their own
+        // message later -- editing, deleting, or checking it is still there.
+        Ok(sent_message_id)
     }
 
     /// Send a pre-built `ChatRoomStateV1Delta` for a room. Used by call sites
@@ -3656,7 +5352,9 @@ impl ApiClient {
         room_owner_key: &VerifyingKey,
         delta: &ChatRoomStateV1Delta,
     ) -> Result<()> {
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
         let delta_bytes = {
             let mut buf = Vec::new();
@@ -3665,6 +5363,7 @@ impl ApiClient {
             buf
         };
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -3677,21 +5376,7 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. }) => Ok(()),
-            other => Err(anyhow!("Unexpected response type: {:?}", other)),
-        }
+        await_update_response(&mut web_api, &contract_key).await
     }
 
     /// Edit a message you sent
@@ -3714,6 +5399,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Build the action body — plaintext for a public room, AES-256-GCM
         // sealed for a private room (secret resolved from the contract's
@@ -3735,12 +5421,13 @@ impl ApiClient {
             room_owner: MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
         let auth_message =
             river_core::room_state::message::AuthorizedMessageV1::new(message, &signing_key);
+        let action_message_id = auth_message.id();
 
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, member_info_delta) =
@@ -3761,6 +5448,7 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply edit delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &action_message_id)?;
 
         // Update the stored state
         self.storage.update_room_state(room_owner_key, room_state)?;
@@ -3788,6 +5476,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Build the action body — plaintext (public) or AES-256-GCM sealed
         // (private). See `edit_message` for the storage / secret rationale.
@@ -3805,12 +5494,13 @@ impl ApiClient {
             room_owner: MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
         let auth_message =
             river_core::room_state::message::AuthorizedMessageV1::new(message, &signing_key);
+        let action_message_id = auth_message.id();
 
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, member_info_delta) =
@@ -3831,6 +5521,7 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply delete delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &action_message_id)?;
 
         // Update the stored state
         self.storage.update_room_state(room_owner_key, room_state)?;
@@ -3860,6 +5551,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Build the action body — plaintext (public) or AES-256-GCM sealed
         // (private). See `edit_message` for the storage / secret rationale.
@@ -3877,12 +5569,13 @@ impl ApiClient {
             room_owner: MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
         let auth_message =
             river_core::room_state::message::AuthorizedMessageV1::new(message, &signing_key);
+        let action_message_id = auth_message.id();
 
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, member_info_delta) =
@@ -3903,6 +5596,7 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply reaction delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &action_message_id)?;
 
         // Update the stored state
         self.storage.update_room_state(room_owner_key, room_state)?;
@@ -3932,6 +5626,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Build the action body — plaintext (public) or AES-256-GCM sealed
         // (private). See `edit_message` for the storage / secret rationale.
@@ -3952,12 +5647,13 @@ impl ApiClient {
             room_owner: MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
         let auth_message =
             river_core::room_state::message::AuthorizedMessageV1::new(message, &signing_key);
+        let action_message_id = auth_message.id();
 
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, member_info_delta) =
@@ -3978,6 +5674,7 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply remove_reaction delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &action_message_id)?;
 
         // Update the stored state
         self.storage.update_room_state(room_owner_key, room_state)?;
@@ -4006,6 +5703,7 @@ impl ApiClient {
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
         let mut room_state = self.get_room(room_owner_key, false).await?;
+        refuse_banned_sender(&room_state, room_owner_key, &signing_key.verifying_key())?;
 
         // Decrypt the room's private content BEFORE selecting the reply target:
         // this rebuilds `actions_state` from the decrypted private edit/delete
@@ -4030,6 +5728,9 @@ impl ApiClient {
         // `ReplyContentV1.target_author_name` and PERSISTS it to contract state.
         // Without decrypting here, the reply's quoted author would read
         // "[Encrypted: N bytes, vN]" to every reader (including the UI) forever.
+        // Deliberately NOT run through `display_nickname`: this value is
+        // persisted, not printed, and escaping it would corrupt the stored
+        // author name for every future reader.
         let target_author_name = room_state
             .member_info
             .canonical(target_msg.message.author)
@@ -4071,7 +5772,7 @@ impl ApiClient {
             room_owner: MemberId::from(*room_owner_key),
             author: author_member_id(&signing_key),
             content,
-            time: std::time::SystemTime::now(),
+            time: crate::signed_time::now().into(),
         };
 
         // Sign the message
@@ -4102,6 +5803,7 @@ impl ApiClient {
         room_state
             .apply_delta(&room_state.clone(), &params, &Some(delta.clone()))
             .map_err(|e| anyhow!("Failed to apply reply delta: {:?}", e))?;
+        refuse_if_dropped(&room_state, &reply_message_id)?;
 
         // Update the stored state
         self.storage.update_room_state(room_owner_key, room_state)?;
@@ -4119,7 +5821,9 @@ impl ApiClient {
         room_owner_key: &VerifyingKey,
         delta: ChatRoomStateV1Delta,
     ) -> Result<()> {
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
         // Serialize the delta
         let delta_bytes = {
@@ -4129,6 +5833,7 @@ impl ApiClient {
             buf
         };
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -4142,25 +5847,12 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        // Wait for response
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!("Action sent successfully to contract: {}", key.id());
-                Ok(())
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        info!(
+            "Action sent successfully to contract: {}",
+            contract_key.id()
+        );
+        Ok(())
     }
 
     /// Stream messages from a room by polling for updates
@@ -4192,13 +5884,10 @@ impl ApiClient {
         // Track seen messages: key -> last-emitted effective content, so a later
         // edit (content change) is detected and re-emitted, not just new ids.
         let mut seen_messages: HashMap<String, String> = HashMap::new();
-        // Messages for which a deletion has already been emitted (one-shot). The
-        // polling path needs NO startup pre-seed (unlike subscribe): it only ever
-        // inserts into `seen` via `display_messages()` (initial window + each
-        // poll's emit_new_and_edited), which excludes deleted messages — so a
-        // pre-existing deletion is never in `seen` and `should_emit_deletion`
-        // returns false for it. (A future change that seeds `seen` from raw
-        // `messages` here would need a pre-seed like the subscribe path's.)
+        // Messages for which a deletion has already been emitted, or must never be
+        // (one-shot). `seed_stream` pre-fills it with every message the stream did
+        // not show at start, because it records the whole window as seen — see
+        // there.
         let mut deleted_emitted: HashSet<String> = HashSet::new();
         // Reactions fingerprint per SURFACED message, so a reaction added/removed
         // AFTER the message was streamed surfaces as a `reaction` event
@@ -4210,32 +5899,30 @@ impl ApiClient {
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
-        // Show initial messages if requested
-        if initial_messages > 0 {
-            let mut room_state = self.get_room(room_owner_key, false).await?;
-            // Decrypt private-room content for display (no-op for public rooms).
-            let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
-
-            // Use display_messages() to filter out action/deleted messages (matches `message list`)
-            let all_msgs: Vec<_> = room_state.recent_messages.display_messages().collect();
-            let start = all_msgs.len().saturating_sub(initial_messages);
-
-            for msg in &all_msgs[start..] {
-                let key = monitor_seen_key(msg);
-                seen_messages.insert(
-                    key.clone(),
-                    message_display_text_with_secrets(&room_state, msg, &secrets),
-                );
-                // Seed the reactions fingerprint for shown messages so reactions
-                // already present at startup aren't re-emitted as a live change;
-                // only later changes to them surface.
-                seen_reactions.insert(
-                    key,
-                    reactions_fingerprint(room_state.recent_messages.reactions(&msg.id())),
-                );
-
-                Self::output_message(&room_state, msg, room_owner_key, &format, false, &secrets)?;
+        // Record what the room already holds before streaming, so the first poll
+        // does not report it as new. See `seed_stream`. A failure here is not
+        // fatal — the loop retries — and until a fetch succeeds the stream simply
+        // is not seeded yet; the first successful poll seeds instead of emitting.
+        let mut seeded = false;
+        match self.get_room(room_owner_key, false).await {
+            Ok(mut room_state) => {
+                let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
+                Self::seed_stream(
+                    &room_state,
+                    &secrets,
+                    initial_messages,
+                    &mut seen_messages,
+                    &mut deleted_emitted,
+                    &mut seen_reactions,
+                    room_owner_key,
+                    &format,
+                )?;
+                seeded = true;
             }
+            // Once, on stderr: this used to exit with `-i N`, and it is now a
+            // silent retry unless said. Later poll failures stay at `debug!`, as
+            // they always have.
+            Err(e) => eprintln!("note: could not fetch room state yet ({e}); will keep polling"),
         }
 
         // Set up Ctrl+C handler
@@ -4246,6 +5933,10 @@ impl ApiClient {
             tokio::signal::ctrl_c().await.ok();
             let _ = shutdown_tx.send(()).await;
         });
+
+        // River can re-key the room contract while this runs. See
+        // `crate::pointer::Recheck`.
+        let mut next_recheck = std::time::Instant::now() + recheck_delay();
 
         // Main polling loop
         loop {
@@ -4269,10 +5960,29 @@ impl ApiClient {
                 return Ok(());
             }
 
+            if std::time::Instant::now() >= next_recheck {
+                next_recheck = std::time::Instant::now() + recheck_delay();
+                Self::act_on_recheck(self.recheck_room_anchor().await)?;
+            }
+
             // Poll for new + edited messages. emit_new_and_edited re-emits a
             // message whose effective content changed (an edit) and emits ones
             // not seen before; it respects max_messages for NEW messages.
             match self.get_room(room_owner_key, false).await {
+                Ok(mut room_state) if !seeded => {
+                    let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
+                    Self::seed_stream(
+                        &room_state,
+                        &secrets,
+                        initial_messages,
+                        &mut seen_messages,
+                        &mut deleted_emitted,
+                        &mut seen_reactions,
+                        room_owner_key,
+                        &format,
+                    )?;
+                    seeded = true;
+                }
                 Ok(mut room_state) => {
                     // Decrypt private-room content for display (no-op for public rooms).
                     let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
@@ -4315,9 +6025,77 @@ impl ApiClient {
                 }
             }
 
-            // Wait for next poll interval
-            tokio::time::sleep(std::time::Duration::from_millis(poll_interval_ms)).await;
+            // Wait for the next poll — but never past the next re-check. With a
+            // `--poll-interval` longer than the re-check interval, sleeping the full
+            // interval would hold off noticing a re-key for as long as the interval
+            // (an hour, for an hourly poll). The cost is an extra poll at each
+            // re-check for such streams, which is one GET every few minutes.
+            let until_recheck = next_recheck.saturating_duration_since(std::time::Instant::now());
+            tokio::time::sleep(
+                std::time::Duration::from_millis(poll_interval_ms).min(until_recheck),
+            )
+            .await;
         }
+    }
+
+    /// Seed a polling stream with what the room already holds: every current
+    /// message is recorded as seen, and only the last `initial_messages` are
+    /// printed.
+    ///
+    /// Seeding the WHOLE window is the point, and it is what this used to get
+    /// wrong. The startup code recorded only the messages it displayed, so with
+    /// the default `--initial-messages 0` it recorded nothing, and the first poll
+    /// reported every recent message in the room as new; with `-i 5` it reported
+    /// all but five of them. That was an annoyance while restarts were rare. Once
+    /// a stream exits to be restarted on every room-contract re-key
+    /// (freenet/river#694), it would dump the room's recent history into a bot on
+    /// every re-key. The subscription path already seeds the whole window; this
+    /// brings polling into line.
+    ///
+    /// Deletions are suppressed for every message not shown, so a later deletion
+    /// of one the consumer never received is not reported. Reaction fingerprints
+    /// are seeded only for the messages actually shown. Both follow the rules the
+    /// subscription path already uses.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_stream(
+        room_state: &ChatRoomStateV1,
+        secrets: &HashMap<u32, [u8; 32]>,
+        initial_messages: usize,
+        seen_messages: &mut HashMap<String, String>,
+        deleted_emitted: &mut HashSet<String>,
+        seen_reactions: &mut HashMap<String, String>,
+        room_owner_key: &VerifyingKey,
+        format: &OutputFormat,
+    ) -> Result<()> {
+        let all_msgs: Vec<_> = room_state.recent_messages.display_messages().collect();
+        for msg in &all_msgs {
+            seen_messages.insert(
+                monitor_seen_key(msg),
+                message_display_text_with_secrets(room_state, msg, secrets),
+            );
+        }
+        let start = all_msgs.len().saturating_sub(initial_messages);
+        // Recording every message as seen is what stops the first poll replaying
+        // history, but it also makes each of them eligible for a `delete` event.
+        // Suppress that for every message NOT shown now, exactly as the
+        // subscription path does (#324): a consumer must never be told a message
+        // it never received was deleted.
+        let shown_keys: HashSet<String> = all_msgs[start..]
+            .iter()
+            .map(|m| monitor_seen_key(m))
+            .collect();
+        deleted_emitted.extend(deletions_to_suppress_at_start(
+            &room_state.recent_messages.messages,
+            &shown_keys,
+        ));
+        for msg in &all_msgs[start..] {
+            seen_reactions.insert(
+                monitor_seen_key(msg),
+                reactions_fingerprint(room_state.recent_messages.reactions(&msg.id())),
+            );
+            Self::output_message(room_state, msg, room_owner_key, format, false, secrets)?;
+        }
+        Ok(())
     }
 
     /// Scan the room's display messages and emit any that are NEW or whose
@@ -4467,10 +6245,11 @@ impl ApiClient {
     /// * `reactions` — `emoji -> count`, unchanged for existing consumers.
     /// * `reactors`  — `emoji -> [member_id]`, who actually reacted.
     ///
-    /// CAUTION: `author` is the author of the message that was REACTED TO, not
-    /// the person who reacted. A reaction event is emitted against the target
-    /// message, so anything attributing the reaction itself must read
-    /// `reactors`; `author` will name an innocent party.
+    /// CAUTION: `author` (and `author_verifying_key`) is the author of the
+    /// message that was REACTED TO, not the person who reacted. A reaction event
+    /// is emitted against the target message, so anything attributing the
+    /// reaction itself must read `reactors`; `author` will name an innocent
+    /// party.
     fn output_reaction_change(
         room_state: &ChatRoomStateV1,
         msg: &river_core::room_state::message::AuthorizedMessageV1,
@@ -4478,21 +6257,44 @@ impl ApiClient {
         format: &OutputFormat,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
-        let msg_id = msg.id();
-        let reactions = room_state.recent_messages.reactions(&msg_id);
-        let author_str = msg.message.author.to_string();
-        let nickname = room_state
-            .member_info
-            .canonical(msg.message.author)
-            .map(|info| unseal_nickname_display(&info.member_info.preferred_nickname, secrets));
-        let datetime: DateTime<Utc> = msg.message.time.into();
+        println!(
+            "{}",
+            Self::reaction_event_line(room_state, msg, room_owner_key, format, secrets)?
+        );
+        std::io::stdout().flush()?;
+        Ok(())
+    }
 
-        match format {
+    /// The exact line `output_reaction_change` prints. Separated from the
+    /// `println!` so a test can assert on what a stream consumer actually
+    /// receives — the seam that pins the JSON arm to its payload builder, which
+    /// is where freenet/river#679's missing field lived.
+    fn reaction_event_line(
+        room_state: &ChatRoomStateV1,
+        msg: &river_core::room_state::message::AuthorizedMessageV1,
+        room_owner_key: &VerifyingKey,
+        format: &OutputFormat,
+        secrets: &HashMap<u32, [u8; 32]>,
+    ) -> Result<String> {
+        Ok(match format {
             OutputFormat::Human => {
+                let msg_id = msg.id();
+                let reactions = room_state.recent_messages.reactions(&msg_id);
+                let author_str = msg.message.author.to_string();
+                let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
                 let local_time: DateTime<Local> = datetime.into();
-                let display_name = nickname
-                    .clone()
+                let display_name = room_state
+                    .member_info
+                    .canonical(msg.message.author)
+                    .map(|info| {
+                        unseal_nickname_display(&info.member_info.preferred_nickname, secrets)
+                    })
                     .unwrap_or_else(|| author_str.chars().take(8).collect());
+                // Escaped only for this terminal line. The JSON payload builder
+                // makes its own separate `unseal_nickname_display` call and keeps
+                // the value RAW (attacker-controlled nickname; JSON escaping
+                // already makes it safe there).
+                let display_name = crate::deputies::display_nickname(&display_name);
                 let reactions_str = reactions
                     .map(|r| {
                         if r.is_empty() {
@@ -4506,50 +6308,20 @@ impl ApiClient {
                         }
                     })
                     .unwrap_or_else(|| "(none)".to_string());
-                println!(
+                format!(
                     "[reaction] [{} - {}]: {}",
                     local_time.format("%H:%M:%S"),
                     display_name,
                     reactions_str
-                );
+                )
             }
-            OutputFormat::Json => {
-                let reactions_map: std::collections::HashMap<String, usize> = reactions
-                    .map(|r| r.iter().map(|(k, v)| (k.clone(), v.len())).collect())
-                    .unwrap_or_default();
-                // WHO reacted, not just how many. `reactions` reports counts and
-                // is kept unchanged for existing consumers, but a count cannot
-                // attribute a reaction to anyone, which made reactions
-                // unmoderatable: nothing downstream could tell who to act on.
-                // The room state has always held this (`reactions()` returns
-                // `HashMap<String, Vec<MemberId>>`); only this boundary dropped it.
-                let reactors_map: std::collections::HashMap<String, Vec<String>> = reactions
-                    .map(|r| {
-                        r.iter()
-                            .map(|(emoji, reactors)| {
-                                (
-                                    emoji.clone(),
-                                    reactors.iter().map(|id| id.to_string()).collect(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let json_msg = json!({
-                    "type": "reaction",
-                    "reactors": reactors_map,
-                    "message_id": msg_id.0 .0.to_string(),
-                    "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
-                    "author": author_str,
-                    "nickname": nickname,
-                    "timestamp": datetime.to_rfc3339(),
-                    "reactions": reactions_map,
-                });
-                println!("{}", serde_json::to_string(&json_msg)?);
-            }
-        }
-        std::io::stdout().flush()?;
-        Ok(())
+            OutputFormat::Json => serde_json::to_string(&reaction_event_json(
+                room_state,
+                msg,
+                room_owner_key,
+                secrets,
+            ))?,
+        })
     }
 
     /// Emit a deletion event (the message's content is gone, so only its
@@ -4562,40 +6334,51 @@ impl ApiClient {
         format: &OutputFormat,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
-        let msg_id = msg.id();
-        let author_str = msg.message.author.to_string();
-        let nickname = room_state
-            .member_info
-            .canonical(msg.message.author)
-            .map(|info| unseal_nickname_display(&info.member_info.preferred_nickname, secrets));
-        let datetime: DateTime<Utc> = msg.message.time.into();
+        println!(
+            "{}",
+            Self::deletion_event_line(room_state, msg, room_owner_key, format, secrets)?
+        );
+        std::io::stdout().flush()?;
+        Ok(())
+    }
 
-        match format {
+    /// The exact line `output_deletion` prints — see `reaction_event_line` for
+    /// why this is separated from the `println!`.
+    fn deletion_event_line(
+        room_state: &ChatRoomStateV1,
+        msg: &river_core::room_state::message::AuthorizedMessageV1,
+        room_owner_key: &VerifyingKey,
+        format: &OutputFormat,
+        secrets: &HashMap<u32, [u8; 32]>,
+    ) -> Result<String> {
+        Ok(match format {
             OutputFormat::Human => {
+                let author_str = msg.message.author.to_string();
+                let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
                 let local_time: DateTime<Local> = datetime.into();
-                let display_name = nickname
-                    .clone()
+                let display_name = room_state
+                    .member_info
+                    .canonical(msg.message.author)
+                    .map(|info| {
+                        unseal_nickname_display(&info.member_info.preferred_nickname, secrets)
+                    })
                     .unwrap_or_else(|| author_str.chars().take(8).collect());
-                println!(
+                // Escaped only for this terminal line — see the identical
+                // comment in `reaction_event_line`.
+                let display_name = crate::deputies::display_nickname(&display_name);
+                format!(
                     "[deleted] [{} - {}]: (message deleted)",
                     local_time.format("%H:%M:%S"),
                     display_name
-                );
+                )
             }
-            OutputFormat::Json => {
-                let json_msg = json!({
-                    "type": "delete",
-                    "message_id": msg_id.0 .0.to_string(),
-                    "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
-                    "author": author_str,
-                    "nickname": nickname,
-                    "timestamp": datetime.to_rfc3339(),
-                });
-                println!("{}", serde_json::to_string(&json_msg)?);
-            }
-        }
-        std::io::stdout().flush()?;
-        Ok(())
+            OutputFormat::Json => serde_json::to_string(&deletion_event_json(
+                room_state,
+                msg,
+                room_owner_key,
+                secrets,
+            ))?,
+        })
     }
 
     /// Helper function to output a message in the requested format.
@@ -4618,32 +6401,55 @@ impl ApiClient {
         is_edit: bool,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
-        // Get display content (handles edits and non-text public content like
-        // join events; `secrets` decrypts private-room bodies — only a body
-        // whose secret is unavailable renders as "<encrypted>")
-        let content = message_display_text_with_secrets(room_state, msg, secrets);
+        println!(
+            "{}",
+            Self::message_event_line(room_state, msg, room_owner_key, format, is_edit, secrets)?
+        );
+        // Flush stdout immediately for real-time output
+        std::io::stdout().flush()?;
+        Ok(())
+    }
 
-        // Get message ID for checking edited status and reactions
-        let msg_id = msg.id();
-        let edited = room_state.recent_messages.is_edited(&msg_id);
-        let reactions = room_state.recent_messages.reactions(&msg_id);
-        let reply = reply_context_display_with_secrets(room_state, msg, secrets);
-
-        match format {
+    /// The exact line `output_message` prints — see `reaction_event_line` for
+    /// why this is separated from the `println!`.
+    fn message_event_line(
+        room_state: &ChatRoomStateV1,
+        msg: &river_core::room_state::message::AuthorizedMessageV1,
+        room_owner_key: &VerifyingKey,
+        format: &OutputFormat,
+        is_edit: bool,
+        secrets: &HashMap<u32, [u8; 32]>,
+    ) -> Result<String> {
+        Ok(match format {
             OutputFormat::Human => {
+                // Computed in this arm, not before the `match`: the JSON payload
+                // builder recomputes what it needs, and hoisting these would make
+                // the JSON path decrypt a private-room reply and unseal a nickname
+                // for values it never reads.
+                let msg_id = msg.id();
+                let edited = room_state.recent_messages.is_edited(&msg_id);
+                let reactions = room_state.recent_messages.reactions(&msg_id);
+                let reply = reply_context_display_with_secrets(room_state, msg, secrets);
                 let author_str = msg.message.author.to_string();
                 let author_short = author_str.chars().take(8).collect::<String>();
 
-                // Get nickname if available (decrypted for a private room)
+                // Get nickname if available (decrypted for a private room).
+                // Escaped for this HUMAN-only line — the JSON payload builder
+                // makes its own separate `unseal_nickname_display` call and
+                // stays raw (attacker-controlled nickname; JSON escaping
+                // already makes it safe there).
                 let nickname = room_state
                     .member_info
                     .canonical(msg.message.author)
                     .map(|info| {
-                        unseal_nickname_display(&info.member_info.preferred_nickname, secrets)
+                        crate::deputies::display_nickname(&unseal_nickname_display(
+                            &info.member_info.preferred_nickname,
+                            secrets,
+                        ))
                     })
                     .unwrap_or(author_short);
 
-                let datetime: DateTime<Utc> = msg.message.time.into();
+                let datetime: DateTime<Utc> = crate::signed_time::utc_datetime(msg.message.time);
                 let local_time: DateTime<Local> = datetime.into();
 
                 let edited_indicator = if edited { " (edited)" } else { "" };
@@ -4665,61 +6471,33 @@ impl ApiClient {
                     })
                     .unwrap_or_default();
 
-                println!(
+                // A message can itself `@mention` someone, and that mentioned
+                // member's nickname is attacker-controlled — a SEPARATE call
+                // from the JSON payload builder's own `content` (which still
+                // uses the raw helper), escaping only the substituted mention
+                // name for this line (freenet/river#474).
+                let content_for_terminal =
+                    message_display_text_for_terminal(room_state, msg, secrets);
+
+                format!(
                     "{}[{} - {}]: {}{}{}{}",
                     edit_prefix,
                     local_time.format("%H:%M:%S"),
                     nickname,
                     reply_prefix,
-                    content,
+                    content_for_terminal,
                     edited_indicator,
                     reactions_str
-                );
+                )
             }
-            OutputFormat::Json => {
-                let author_str = msg.message.author.to_string();
-
-                let nickname = room_state
-                    .member_info
-                    .canonical(msg.message.author)
-                    .map(|info| {
-                        unseal_nickname_display(&info.member_info.preferred_nickname, secrets)
-                    });
-
-                let datetime: DateTime<Utc> = msg.message.time.into();
-
-                let reactions_map: std::collections::HashMap<String, usize> = reactions
-                    .map(|r| r.iter().map(|(k, v)| (k.clone(), v.len())).collect())
-                    .unwrap_or_default();
-
-                let message_id_str = msg_id.0 .0.to_string();
-
-                // Reply context (null for non-replies) so a relay can thread the
-                // message; previously absent from the monitor's JSON output.
-                let reply_to = reply_to_json(&reply);
-
-                // Output as JSONL (one JSON object per line). `type` is "edit"
-                // for a re-emitted message whose content changed, else "message".
-                let json_msg = json!({
-                    "type": if is_edit { "edit" } else { "message" },
-                    "message_id": message_id_str,
-                    "room": bs58::encode(room_owner_key.as_bytes()).into_string(),
-                    "author": author_str,
-                    "nickname": nickname,
-                    "content": content,
-                    "timestamp": datetime.to_rfc3339(),
-                    "edited": edited,
-                    "reply_to": reply_to,
-                    "reactions": reactions_map,
-                });
-
-                println!("{}", serde_json::to_string(&json_msg)?);
-            }
-        }
-
-        // Flush stdout immediately for real-time output
-        std::io::stdout().flush()?;
-        Ok(())
+            OutputFormat::Json => serde_json::to_string(&message_event_json(
+                room_state,
+                msg,
+                room_owner_key,
+                is_edit,
+                secrets,
+            ))?,
+        })
     }
 
     /// Set the current user's nickname in a room
@@ -4744,6 +6522,10 @@ impl ApiClient {
         let mut room_state = self.get_room(room_owner_key, false).await?;
 
         let my_member_id = signing_key.verifying_key().into();
+
+        // The room's `max_nickname_size` is a client rule, checked before
+        // signing (the contract holds nicknames only to a fixed ceiling).
+        nickname_edit_refusal(&room_state, &new_nickname)?;
 
         // Seal the nickname for the room's privacy mode. In a PRIVATE room the
         // nickname MUST be AES-256-GCM sealed under the room secret — sending
@@ -4836,8 +6618,11 @@ impl ApiClient {
         };
 
         // Get contract key and send the update
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -4851,25 +6636,12 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        // Wait for response
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!("Nickname updated successfully for contract: {}", key.id());
-                Ok(())
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        info!(
+            "Nickname updated successfully for contract: {}",
+            contract_key.id()
+        );
+        Ok(())
     }
 
     /// Ban a member from the room
@@ -4880,7 +6652,7 @@ impl ApiClient {
         &self,
         room_owner_key: &VerifyingKey,
         member_id_short: &str,
-    ) -> Result<()> {
+    ) -> Result<BanKind> {
         self.ban_member_with_safety(room_owner_key, member_id_short, BanSafety::default())
             .await
     }
@@ -4892,7 +6664,7 @@ impl ApiClient {
         room_owner_key: &VerifyingKey,
         member_id_short: &str,
         safety: BanSafety,
-    ) -> Result<()> {
+    ) -> Result<BanKind> {
         info!(
             "Banning member '{}' from room owned by: {}",
             member_id_short,
@@ -4911,115 +6683,29 @@ impl ApiClient {
         let my_member_id: MemberId = signing_key.verifying_key().into();
         let owner_member_id: MemberId = room_owner_key.into();
 
-        // Find the member to ban by their short ID (first 8 chars of member_id string)
-        let target_member = room_state
-            .member_info
-            .member_info
-            .iter()
-            .find(|info| {
-                let member_id_str = info.member_info.member_id.to_string();
-                member_id_str.starts_with(member_id_short)
-                    || member_id_str[..8.min(member_id_str.len())]
-                        .eq_ignore_ascii_case(member_id_short)
-            })
-            .ok_or_else(|| {
-                anyhow!(
-                    "Member '{}' not found. Use 'member list' to see member IDs.",
-                    member_id_short
-                )
-            })?;
-
-        let banned_member_id = target_member.member_info.member_id;
-
-        if safety.require_exact_member_id && banned_member_id.to_string() != member_id_short {
-            return Err(anyhow!(
-                "Safety preflight refused: '{}' is not the exact current member ID '{}'.",
-                member_id_short,
-                banned_member_id
-            ));
-        }
-
-        if safety.require_no_descendants {
-            let removal = crate::deputies::ban_removal_set(&room_state, banned_member_id);
-            if removal.len() != 1 {
-                return Err(anyhow!(
-                    "Safety preflight refused: banning '{}' would remove {} descendants.",
-                    banned_member_id,
-                    removal.len().saturating_sub(1)
-                ));
-            }
-        }
-
-        if safety.require_not_deputy {
-            let is_deputy = room_state.member_info.member_info.iter().any(|record| {
-                room_state
-                    .member_info
-                    .deputies_of(record.member_info.member_id)
-                    .contains(&banned_member_id)
-            });
-            if is_deputy {
-                return Err(anyhow!(
-                    "Safety preflight refused: member '{}' is a deputy.",
-                    banned_member_id
-                ));
-            }
-        }
-
-        // Prevent banning yourself out of the room, directly or transitively
-        // (freenet/river#478). ONE rule: refuse when the ban's cascade would
-        // remove US — the target being self, or the target being one of our own
-        // invite ancestors, whose `get_downstream_members` closure contains us.
-        // Both are contract-VALID, so nothing downstream stops them.
-        if let Some(reason) =
-            crate::deputies::self_removing_ban_reason(&room_state, my_member_id, banned_member_id)
-        {
-            return Err(anyhow!(reason));
-        }
-
-        // Prevent banning the room owner
-        if banned_member_id == owner_member_id {
-            return Err(anyhow!("Cannot ban the room owner"));
-        }
-
-        // Verify authorization using the SAME `is_ban_authorized` predicate the
-        // contract enforces (owner OR strict-ancestor-of-target OR
-        // deputy-of-an-ancestor, including the "can't ban your deputizer"
-        // guardrail), so client-side rejection stays in lockstep with
-        // on-contract enforcement (#410).
-        if my_member_id != owner_member_id {
-            let members_by_id = room_state.members.members_by_member_id();
-            let authorized = river_core::room_state::member::MembersV1::is_ban_authorized(
-                my_member_id,
-                banned_member_id,
-                &members_by_id,
-                &room_state.member_info,
-                owner_member_id,
-            );
-            if !authorized {
-                return Err(anyhow!(
-                    "Not authorized to ban this member. You can ban members you invited \
-                     (directly or indirectly), or members within a subtree you have been \
-                     deputized over."
-                ));
-            }
-        }
+        let banned_member_id = ban_preflight(
+            &room_state,
+            my_member_id,
+            owner_member_id,
+            member_id_short,
+            safety,
+        )?;
 
         info!("Banning member with ID: {}", banned_member_id.to_string());
 
-        // Create the ban
-        let user_ban = UserBan {
-            owner_member_id,
-            banned_at: std::time::SystemTime::now(),
-            banned_user: banned_member_id,
-        };
-
-        let authorized_ban = AuthorizedUserBan::new(user_ban, my_member_id, &signing_key);
-
-        // Create delta with just the ban
-        let delta = ChatRoomStateV1Delta {
-            bans: Some(vec![authorized_ban.clone()]),
-            ..Default::default()
-        };
+        // A present member gets a permanent UserBan. A provisional (open
+        // admission) target goes on the room's provisional ban list instead:
+        // a throwaway proof-of-work key is cheap to mint, so spending the
+        // room's small `max_user_bans` budget on each one would evict the
+        // bans that matter.
+        let (kind, delta) = plan_ban(
+            &room_state,
+            room_owner_key,
+            my_member_id,
+            &signing_key,
+            banned_member_id,
+            crate::signed_time::now(),
+        )?;
 
         // Serialize the delta
         let delta_bytes = {
@@ -5030,8 +6716,11 @@ impl ApiClient {
         };
 
         // Get contract key and send the update
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -5039,31 +6728,69 @@ impl ApiClient {
 
         let client_request = ClientRequest::ContractOp(update_request);
 
+        {
+            let mut web_api = self.web_api.lock().await;
+            web_api
+                .send(client_request)
+                .await
+                .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
+
+            await_update_response(&mut web_api, &contract_key).await?;
+        }
+
+        // The contract can drop a ban it cannot hold (a full provisional ban
+        // list ranks the new ban lowest) while still answering success, so
+        // read the room back and confirm the ban landed.
+        let after = self.get_room(room_owner_key, false).await?;
+        ban_held_check(&after, kind, banned_member_id)?;
+        info!(
+            "Ban applied successfully for contract: {}",
+            contract_key.id()
+        );
+        Ok(kind)
+    }
+
+    /// Sponsor a provisional (open-admission) member: sign an ordinary
+    /// membership record for their existing key, invited by the signing key in
+    /// use. The record supersedes their provisional entry; their key and
+    /// messages are kept. See [`sponsor_preflight`] for the refusals.
+    pub async fn sponsor_member(
+        &self,
+        room_owner_key: &VerifyingKey,
+        target: &str,
+    ) -> Result<MemberId> {
+        let room_data = self.storage.get_room(room_owner_key)?.ok_or_else(|| {
+            anyhow!("Room not found. You must be a member of the room to sponsor members.")
+        })?;
+        let (signing_key, _stored_state, _contract_key_str) = room_data;
+        let room_state = self.get_room(room_owner_key, false).await?;
+
+        let me: MemberId = signing_key.verifying_key().into();
+        let owner_id: MemberId = room_owner_key.into();
+        let (target_id, target_vk) = sponsor_preflight(&room_state, me, owner_id, target)?;
+        info!("Sponsoring provisional member with ID: {}", target_id);
+
+        let delta = sponsor_delta(owner_id, me, &signing_key, target_vk);
+        let delta_bytes = {
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&delta, &mut buf)
+                .map_err(|e| anyhow!("Failed to serialize delta: {}", e))?;
+            buf
+        };
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
+        let update_request = ContractRequest::Update {
+            key: contract_key,
+            data: UpdateData::Delta(delta_bytes.into()),
+        };
         let mut web_api = self.web_api.lock().await;
         web_api
-            .send(client_request)
+            .send(ClientRequest::ContractOp(update_request))
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
-
-        // Wait for response
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!("Ban applied successfully for contract: {}", key.id());
-                Ok(())
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        Ok(target_id)
     }
 
     /// Deputize a member (#410): grant them authority to ban within the
@@ -5140,7 +6867,7 @@ impl ApiClient {
         // (otherwise it silently reactivates if the deputy's membership is later
         // replayed).
         let target = resolve_deputy_target(
-            &room_state.member_info.member_info,
+            &member_infos_of_present_members(&room_state),
             &deputies,
             member_id_short,
             !add, // allow the own-deputies fallback only when revoking
@@ -5217,10 +6944,14 @@ impl ApiClient {
         // Fetch fresh room state from the network
         let room_state = self.get_room(room_owner_key, false).await?;
 
-        // Clone current config and apply modifications
-        let mut new_config = room_state.configuration.configuration.clone();
-        new_config.configuration_version += 1;
-        modify(&mut new_config);
+        // The same check the UI runs before signing: the room skips (does
+        // not reject) a configuration that fails it, so without this the edit
+        // would report success and do nothing.
+        let new_config = prepare_config_edit(
+            &room_state.configuration.configuration,
+            room_owner_key,
+            modify,
+        )?;
 
         // Sign the new configuration
         let authorized_config = AuthorizedConfigurationV1::new(new_config, &signing_key);
@@ -5239,8 +6970,11 @@ impl ApiClient {
             buf
         };
 
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Write)
+            .await?;
 
+        // `ContractKey` is `Copy`, so it stays usable for the wait below.
         let update_request = ContractRequest::Update {
             key: contract_key,
             data: UpdateData::Delta(delta_bytes.into()),
@@ -5254,27 +6988,12 @@ impl ApiClient {
             .await
             .map_err(|e| anyhow!("Failed to send update request: {}", e))?;
 
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), web_api.recv()).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(anyhow!("Failed to receive response: {}", e)),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timeout waiting for update response after 60 seconds"
-                    ))
-                }
-            };
-
-        match response {
-            HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) => {
-                info!(
-                    "Configuration updated successfully for contract: {}",
-                    key.id()
-                );
-                Ok(())
-            }
-            _ => Err(anyhow!("Unexpected response type: {:?}", response)),
-        }
+        await_update_response(&mut web_api, &contract_key).await?;
+        info!(
+            "Configuration updated successfully for contract: {}",
+            contract_key.id()
+        );
+        Ok(())
     }
 
     /// Subscribe to a room and stream updates using Freenet subscriptions
@@ -5322,7 +7041,9 @@ impl ApiClient {
 
         // Fetch current room state to pre-populate seen_messages and trigger
         // migration if needed (get_room calls ensure_room_migrated internally).
-        let contract_key = self.owner_vk_to_contract_key(room_owner_key);
+        let contract_key = self
+            .contract_key_for(room_owner_key, KeyIntent::Read)
+            .await?;
         let contract_instance_id = *contract_key.id();
         {
             let mut room_state = self.get_room(room_owner_key, false).await?;
@@ -5474,6 +7195,10 @@ impl ApiClient {
             let _ = shutdown_tx.send(()).await;
         });
 
+        // River can re-key the room contract while this runs. See
+        // `crate::pointer::Recheck`.
+        let mut next_recheck = std::time::Instant::now() + recheck_delay();
+
         // Main loop: wait for UpdateNotification messages
         loop {
             // Check for shutdown signal
@@ -5494,6 +7219,27 @@ impl ApiClient {
             if max_messages > 0 && new_message_count >= max_messages {
                 debug!("Maximum message count reached, exiting subscription stream");
                 return Ok(());
+            }
+
+            // Before taking the connection lock: the re-check needs it too.
+            if std::time::Instant::now() >= next_recheck {
+                next_recheck = std::time::Instant::now() + recheck_delay();
+                Self::act_on_recheck(self.recheck_room_anchor().await)?;
+                // The re-check's pointer GET reads from the same connection as
+                // this subscription, and steps over (discarding) anything else
+                // that arrives while it waits — which can be a notification for
+                // this very room. Queue one so the handler below re-fetches full
+                // state, exactly as if it had arrived; that handler ignores the
+                // payload. Without this, a message landing during the re-check
+                // would stay unseen until the room's next message.
+                pending.push_back(HostResponse::ContractResponse(
+                    ContractResponse::UpdateNotification {
+                        key: contract_key,
+                        update: freenet_stdlib::prelude::UpdateData::Delta(
+                            freenet_stdlib::prelude::StateDelta::from(Vec::new()),
+                        ),
+                    },
+                ));
             }
 
             // Wait for next message with a short timeout to allow checking shutdown
@@ -5608,6 +7354,492 @@ fn resolve_own_member_info_base(
         .map(|info| info.member_info.clone())
 }
 
+/// The `member_info` records of the owner and present members only. Since
+/// freenet/river#702 `member_info` can also hold records of members kept as
+/// ban evidence, who are not in the room: a deputy grant, a ban or a mention
+/// must not resolve to them by name (the revoke path still finds a removed
+/// deputy through the caller's own `deputies`, see [`resolve_deputy_target`]).
+fn member_infos_of_present_members(room_state: &ChatRoomStateV1) -> Vec<AuthorizedMemberInfo> {
+    let present = room_state.members.members_by_member_id();
+    let owner_id = room_state.configuration.configuration.owner_member_id;
+    room_state
+        .member_info
+        .member_info
+        .iter()
+        .filter(|info| {
+            let id = info.member_info.member_id;
+            id == owner_id || present.contains_key(&id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every check `member ban` makes against a fresh room state before it signs
+/// anything, and the target it resolves. Pure, so both target kinds (a present
+/// member and a provisional, proof-of-work admitted one) are tested without a
+/// node. Returns the member id to ban.
+fn ban_preflight(
+    room_state: &ChatRoomStateV1,
+    me: MemberId,
+    owner_id: MemberId,
+    member_id_short: &str,
+    safety: BanSafety,
+) -> Result<MemberId> {
+    // Resolve the member to ban via the same shared resolver the deputy
+    // commands use: a full base58 verifying key (from `member list`) matches
+    // its exact derived id, anything else the 8-char short ID (prefix /
+    // first-8, first-match). No deputy fallback for a ban target.
+    let key_target = crate::deputies::member_id_from_key_input(member_id_short);
+    // A provisional (proof-of-work admitted) member is not in `members`, so
+    // the present-member resolver cannot see them; fall back to the
+    // provisional entries (short id or full key). A present member wins.
+    let present_target = resolve_deputy_target(
+        &member_infos_of_present_members(room_state),
+        &[],
+        member_id_short,
+        false,
+    );
+    let provisional_only = present_target.is_none();
+    if provisional_only {
+        provisional_ambiguity(room_state, member_id_short)?;
+    }
+    let banned_member_id = present_target
+        .or_else(|| resolve_provisional_target(room_state, member_id_short))
+        .ok_or_else(|| {
+            anyhow!(
+                "Member '{}' not found. Use 'member list' to see member IDs.",
+                member_id_short
+            )
+        })?;
+
+    // A full-key input already names the exact member, so it satisfies the
+    // require-exact preflight by construction; only a short-id input can be
+    // a non-exact (prefix) match that this guard must reject.
+    if safety.require_exact_member_id
+        && key_target.is_none()
+        && banned_member_id.to_string() != member_id_short
+    {
+        return Err(anyhow!(
+            "Safety preflight refused: '{}' is not the exact current member ID '{}'.",
+            member_id_short,
+            banned_member_id
+        ));
+    }
+
+    // A provisional member has no inviter and no descendants and cannot be
+    // a deputy, so these two preflights hold vacuously for them.
+    if safety.require_no_descendants && !provisional_only {
+        let removal = crate::deputies::ban_removal_set(room_state, banned_member_id);
+        if removal.len() != 1 {
+            return Err(anyhow!(
+                "Safety preflight refused: banning '{}' would remove {} descendants.",
+                banned_member_id,
+                removal.len().saturating_sub(1)
+            ));
+        }
+    }
+
+    if safety.require_not_deputy && !provisional_only {
+        let is_deputy = is_deputy_of_a_present_appointer(room_state, owner_id, banned_member_id);
+        if is_deputy {
+            return Err(anyhow!(
+                "Safety preflight refused: member '{}' is a deputy.",
+                banned_member_id
+            ));
+        }
+    }
+
+    // Prevent banning yourself out of the room, directly or transitively
+    // (freenet/river#478). ONE rule: refuse when the ban's cascade would
+    // remove US — the target being self, or the target being one of our own
+    // invite ancestors, whose invite subtree contains us. Since
+    // freenet/river#702 the contract voids such a ban, so this only spares
+    // the user a ban that would do nothing.
+    if let Some(reason) =
+        crate::deputies::self_removing_ban_reason(room_state, me, banned_member_id)
+    {
+        return Err(anyhow!(reason));
+    }
+
+    // Prevent banning the room owner
+    if banned_member_id == owner_id {
+        return Err(anyhow!("Cannot ban the room owner"));
+    }
+
+    // A ban on a provisional id takes effect only from the owner or an
+    // owner deputy (the contract drops any other issuer's ban), so refuse
+    // here rather than sign a ban that does nothing.
+    if provisional_only && !is_owner_or_owner_deputy(room_state, me, owner_id) {
+        return Err(anyhow!(
+            "Not authorized to ban a provisional member. Only the room owner or a deputy \
+             of the owner can ban someone admitted by proof-of-work."
+        ));
+    }
+
+    // Verify authorization using the SAME predicates the contract
+    // enforces: `is_ban_authorized` (owner OR strict-ancestor-of-target OR
+    // owner-appointed global moderator OR deputy-of-an-ancestor, #410) and
+    // `issuer_within_depth_cap` (cleanup drops a ban whose issuer is
+    // deeper in the invite tree than the ban evidence depth cap), so a ban
+    // the contract would ignore is refused here instead of being signed.
+    if me != owner_id && !provisional_only {
+        let members_by_id = room_state.members.members_by_member_id();
+        let authorized = river_core::room_state::member::MembersV1::is_ban_authorized(
+            me,
+            banned_member_id,
+            &members_by_id,
+            &room_state.member_info,
+            owner_id,
+        );
+        if !authorized {
+            return Err(anyhow!(
+                "Not authorized to ban this member. You can ban members you invited \
+                 (directly or indirectly), or members within a subtree you have been \
+                 deputized over."
+            ));
+        }
+    }
+
+    // The contract drops a ban whose issuer is deeper than the evidence
+    // depth cap, whatever the target (a provisional target included), so
+    // refuse here instead of reporting success for a ban that never lands.
+    if me != owner_id {
+        if let Some(reason) = ban_depth_refusal(room_state, me, owner_id) {
+            return Err(anyhow!(reason));
+        }
+    }
+    Ok(banned_member_id)
+}
+
+/// The signed delta `member ban` sends: one `UserBan` and nothing else. A
+/// provisional-only target gets the same ban, not an entry in the provisional
+/// ban list: that list is capped (`max_provisional_bans`), so an old ban falls
+/// off it and the key can rejoin, while a `UserBan` does not.
+fn user_ban_delta(
+    owner_member_id: MemberId,
+    banner: MemberId,
+    signing_key: &SigningKey,
+    target: MemberId,
+    at: std::time::SystemTime,
+) -> ChatRoomStateV1Delta {
+    let user_ban = UserBan {
+        owner_member_id,
+        banned_at: at.into(),
+        banned_user: target,
+    };
+    ChatRoomStateV1Delta {
+        bans: Some(vec![AuthorizedUserBan::new(user_ban, banner, signing_key)]),
+        ..Default::default()
+    }
+}
+
+/// The kind of ban `member ban` sends for `target` and the signed delta for it.
+/// Pure, so the routing is tested: a provisional-only target must get a
+/// provisional ban and never a `UserBan`.
+fn plan_ban(
+    room_state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    banner: MemberId,
+    signing_key: &SigningKey,
+    target: MemberId,
+    at: std::time::SystemTime,
+) -> Result<(BanKind, ChatRoomStateV1Delta)> {
+    let owner_id: MemberId = owner_vk.into();
+    let kind = ban_kind(room_state, target);
+    let delta = match kind {
+        BanKind::User => user_ban_delta(owner_id, banner, signing_key, target, at),
+        BanKind::Provisional => {
+            if let Some(reason) = provisional_ban_refusal(room_state) {
+                return Err(anyhow!(reason));
+            }
+            provisional_ban_delta(owner_vk, banner, signing_key, target, at)
+        }
+    };
+    Ok((kind, delta))
+}
+
+/// Confirm, on the room state read back after a ban, that the ban landed. A
+/// provisional ban must be on the list and the entry gone; a user ban must have
+/// removed the member.
+fn ban_held_check(room_state: &ChatRoomStateV1, kind: BanKind, target: MemberId) -> Result<()> {
+    match kind {
+        BanKind::Provisional => {
+            let entry_gone = !room_state
+                .provisional
+                .entries
+                .iter()
+                .any(|e| e.member_id() == target);
+            let ban_held = room_state
+                .provisional
+                .bans
+                .iter()
+                .any(|b| b.ban.target == target);
+            if entry_gone && ban_held {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "ban was not retained by the room: provisional ban list full (or the \
+                     ban was otherwise dropped); '{}' is {}.",
+                    target,
+                    if entry_gone {
+                        "no longer listed but not banned"
+                    } else {
+                        "still a provisional member"
+                    }
+                ))
+            }
+        }
+        BanKind::User => {
+            if room_state
+                .members
+                .members_by_member_id()
+                .contains_key(&target)
+            {
+                Err(anyhow!(
+                    "ban was not retained by the room: '{}' is still a member.",
+                    target
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Which list bans `target`: a present member gets a `UserBan`; an id that is
+/// held only as a provisional entry gets a provisional ban.
+fn ban_kind(room_state: &ChatRoomStateV1, target: MemberId) -> BanKind {
+    let present = room_state
+        .members
+        .members_by_member_id()
+        .contains_key(&target);
+    let provisional = room_state
+        .provisional
+        .entries
+        .iter()
+        .any(|e| e.member_id() == target);
+    if provisional && !present {
+        BanKind::Provisional
+    } else {
+        BanKind::User
+    }
+}
+
+/// Why a provisional ban cannot be recorded in this room, if it cannot. A room
+/// whose `max_provisional_bans` is 0 holds none, so the ban would be dropped;
+/// refuse rather than silently fall back to a `UserBan`.
+fn provisional_ban_refusal(room_state: &ChatRoomStateV1) -> Option<String> {
+    let cap =
+        river_core::room_state::provisional::bans_cap(&room_state.configuration.configuration);
+    (cap == 0).then(|| {
+        "This room's max_provisional_bans is 0, so it holds no provisional bans. Set it \
+         (`room config --max-provisional-bans N`, 1 to 24) before banning an open-admission \
+         member."
+            .to_string()
+    })
+}
+
+/// The signed delta `member ban` sends for a provisional target: one
+/// `AuthorizedProvisionalBan` in the room's own, capped, provisional ban list.
+/// The contract removes the entry and its messages and blocks the key while the
+/// ban stands. When the list is full the lowest-ranked ban falls off.
+fn provisional_ban_delta(
+    owner_vk: &VerifyingKey,
+    banner: MemberId,
+    signing_key: &SigningKey,
+    target: MemberId,
+    at: std::time::SystemTime,
+) -> ChatRoomStateV1Delta {
+    use river_core::room_state::provisional::{
+        AuthorizedProvisionalBan, ProvisionalBan, ProvisionalDelta,
+    };
+    let ban = ProvisionalBan {
+        banned_by: banner,
+        banned_at: at.into(),
+        target,
+    };
+    ChatRoomStateV1Delta {
+        provisional: Some(ProvisionalDelta {
+            entries: vec![],
+            bans: vec![AuthorizedProvisionalBan::new(owner_vk, ban, signing_key)],
+        }),
+        ..Default::default()
+    }
+}
+
+/// Every check `member sponsor` makes before it signs, and the target it
+/// resolves: the provisional entry's id and key. Pure, so it is tested without a
+/// node. Refuses when the signer is not the owner or a present member (the
+/// contract would drop the record), when the target is not a present
+/// provisional entry, when it is banned in either list, or when the room is at
+/// or above 90% of `max_members`.
+fn sponsor_preflight(
+    room_state: &ChatRoomStateV1,
+    me: MemberId,
+    owner_id: MemberId,
+    input: &str,
+) -> Result<(MemberId, VerifyingKey)> {
+    let members = room_state.members.members_by_member_id();
+    if me != owner_id && !members.contains_key(&me) {
+        return Err(anyhow!(
+            "Only the room owner or a present member can sponsor a provisional member."
+        ));
+    }
+    provisional_ambiguity(room_state, input)?;
+    let target = resolve_provisional_target(room_state, input)
+        .filter(|id| !members.contains_key(id))
+        .ok_or_else(|| {
+            anyhow!(
+                "'{}' is not a provisional member of this room. Use 'member list' to see \
+                 provisional members.",
+                input
+            )
+        })?;
+    if room_state
+        .provisional
+        .bans
+        .iter()
+        .any(|b| b.ban.target == target)
+        || room_state
+            .bans
+            .0
+            .iter()
+            .any(|b| b.ban.banned_user == target)
+    {
+        return Err(anyhow!("Member '{}' is banned; not sponsoring.", target));
+    }
+    let keys: Vec<VerifyingKey> = room_state
+        .provisional
+        .entries
+        .iter()
+        .filter(|e| e.member_id() == target)
+        .map(|e| e.provisional.member_vk)
+        .collect();
+    let target_vk = match keys.as_slice() {
+        [k] => *k,
+        _ => {
+            return Err(anyhow!(
+                "Member '{}' has no single provisional key to sponsor.",
+                target
+            ))
+        }
+    };
+    // A full key names one exact key: the entry must carry it, not just a key
+    // that hashes to the same id.
+    if let Some(typed) = bs58::decode(input.trim())
+        .into_vec()
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+    {
+        if typed != target_vk {
+            return Err(anyhow!(
+                "The key given does not match the provisional entry's key for '{}'; not \
+                 sponsoring.",
+                target
+            ));
+        }
+    }
+    let held = room_state.members.members.len();
+    let max = room_state.configuration.configuration.max_members;
+    if held * 10 >= max * 9 {
+        return Err(anyhow!(
+            "The room is at {held} of {max} members (90% or more); not sponsoring, so \
+             room for invited members is kept."
+        ));
+    }
+    Ok((target, target_vk))
+}
+
+/// The signed delta `member sponsor` sends: one ordinary membership record for
+/// the provisional member's existing key, invited by the signer. Their
+/// `member_info` and messages are already in the room, so nothing else rides
+/// along; the record supersedes their provisional entry.
+fn sponsor_delta(
+    owner_id: MemberId,
+    sponsor: MemberId,
+    signing_key: &SigningKey,
+    target_vk: VerifyingKey,
+) -> ChatRoomStateV1Delta {
+    let member = Member {
+        owner_member_id: owner_id,
+        invited_by: sponsor,
+        member_vk: target_vk,
+    };
+    ChatRoomStateV1Delta {
+        members: Some(MembersDelta::new(vec![AuthorizedMember::new(
+            member,
+            signing_key,
+        )])),
+        ..Default::default()
+    }
+}
+
+/// Resolve a ban target among the provisional (proof-of-work admitted)
+/// entries, by full verifying key or by id prefix / first 8 characters, the
+/// same matching as [`resolve_deputy_target`].
+fn resolve_provisional_target(room_state: &ChatRoomStateV1, input: &str) -> Option<MemberId> {
+    provisional_matches(room_state, input).into_iter().next()
+}
+
+/// Every distinct provisional id `input` names: one for a full key, any number
+/// for a short id.
+fn provisional_matches(room_state: &ChatRoomStateV1, input: &str) -> Vec<MemberId> {
+    let mut out: Vec<MemberId> = Vec::new();
+    let mut push = |id: MemberId| {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    let ids = room_state.provisional.entries.iter().map(|e| e.member_id());
+    if let Some(target) = crate::deputies::member_id_from_key_input(input) {
+        for id in ids {
+            if id == target {
+                push(id);
+            }
+        }
+        return out;
+    }
+    if input.is_empty() {
+        return out;
+    }
+    for id in ids {
+        let s = id.to_string();
+        if s.starts_with(input) || s[..8.min(s.len())].eq_ignore_ascii_case(input) {
+            push(id);
+        }
+    }
+    out
+}
+
+/// Refuse a short id that names more than one provisional member, listing them.
+fn provisional_ambiguity(room_state: &ChatRoomStateV1, input: &str) -> Result<()> {
+    let matches = provisional_matches(room_state, input);
+    if matches.len() > 1 {
+        let list: Vec<String> = matches.iter().map(|m| m.to_string()).collect();
+        return Err(anyhow!(
+            "'{}' matches {} provisional members ({}); use the full verifying key from \
+             `member list`.",
+            input,
+            matches.len(),
+            list.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `me` is the room owner or a present member the owner has made a
+/// deputy: the issuers the contract honours for a ban on a provisional id.
+fn is_owner_or_owner_deputy(
+    room_state: &ChatRoomStateV1,
+    me: MemberId,
+    owner_id: MemberId,
+) -> bool {
+    me == owner_id
+        || (room_state.members.members_by_member_id().contains_key(&me)
+            && room_state.member_info.deputies_of(owner_id).contains(&me))
+}
+
 /// Resolve a `member set-deputy` / `revoke-deputy` short id to a full `MemberId`.
 ///
 /// Primary: a present member, matched via their `member_info` (same rule as
@@ -5622,6 +7854,17 @@ fn resolve_deputy_target(
     member_id_short: &str,
     allow_deputy_fallback: bool,
 ) -> Option<MemberId> {
+    // Exact, collision-proof fast path: a full base58 verifying key names one
+    // member directly, so match its derived id exactly rather than by prefix.
+    if let Some(target) = crate::deputies::member_id_from_key_input(member_id_short) {
+        let present = member_infos
+            .iter()
+            .any(|info| info.member_info.member_id == target);
+        if present || (allow_deputy_fallback && own_deputies.contains(&target)) {
+            return Some(target);
+        }
+        return None;
+    }
     let matches = |id: &MemberId| {
         let s = id.to_string();
         s.starts_with(member_id_short) || s[..8.min(s.len())].eq_ignore_ascii_case(member_id_short)
@@ -5657,6 +7900,52 @@ mod deputy_resolve_tests {
     fn short(id: &MemberId) -> String {
         let s = id.to_string();
         s[..8.min(s.len())].to_string()
+    }
+
+    /// A member held as ban evidence keeps a `member_info` record, but is not
+    /// in the room: `set-deputy` cannot resolve them by name, and
+    /// `revoke-deputy` still can through the caller's own deputies.
+    #[test]
+    fn an_evidence_only_member_is_not_a_deputy_candidate() {
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        use river_core::room_state::ChatRoomStateV1;
+        let owner = SigningKey::from_bytes(&[1u8; 32]);
+        let present = SigningKey::from_bytes(&[7u8; 32]);
+        let removed = SigningKey::from_bytes(&[9u8; 32]);
+        let owner_id: MemberId = owner.verifying_key().into();
+        let record = |sk: &SigningKey| {
+            AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner_id,
+                    invited_by: owner_id,
+                    member_vk: sk.verifying_key(),
+                },
+                &owner,
+            )
+        };
+        let mut state = ChatRoomStateV1::default();
+        state.members.members.push(record(&present));
+        state.ban_evidence.members.push(record(&removed));
+        state.member_info.member_info = vec![info(&present), info(&removed)];
+        let removed_id: MemberId = removed.verifying_key().into();
+        let present_id: MemberId = present.verifying_key().into();
+
+        let candidates = super::member_infos_of_present_members(&state);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            resolve_deputy_target(&candidates, &[], &short(&present_id), false),
+            Some(present_id)
+        );
+        assert_eq!(
+            resolve_deputy_target(&candidates, &[], &short(&removed_id), false),
+            None,
+            "set-deputy must not resolve a member held only as ban evidence"
+        );
+        assert_eq!(
+            resolve_deputy_target(&candidates, &[removed_id], &short(&removed_id), true),
+            Some(removed_id),
+            "revoke still resolves them from the caller's own deputies"
+        );
     }
 
     /// #411 round 4 C: revoke can resolve a pruned deputy (no member_info) from
@@ -5698,6 +7987,41 @@ mod deputy_resolve_tests {
         assert_eq!(
             resolve_deputy_target(&member_infos, &own_deputies, "zzzzzzzz", true),
             None
+        );
+    }
+
+    /// A full base58 verifying key names one member exactly, so it resolves the
+    /// same targets as the short id would — present member in either mode, a
+    /// pruned deputy only under the revoke fallback, a stranger never.
+    #[test]
+    fn resolve_deputy_target_accepts_a_full_verifying_key() {
+        let present = SigningKey::from_bytes(&[7u8; 32]);
+        let pruned_deputy = SigningKey::from_bytes(&[9u8; 32]);
+        let stranger = SigningKey::from_bytes(&[11u8; 32]);
+        let present_id: MemberId = present.verifying_key().into();
+        let pruned_id: MemberId = pruned_deputy.verifying_key().into();
+        let member_infos = vec![info(&present)];
+        let own_deputies = vec![pruned_id];
+        let key = |sk: &SigningKey| bs58::encode(sk.verifying_key().as_bytes()).into_string();
+
+        assert_eq!(
+            resolve_deputy_target(&member_infos, &own_deputies, &key(&present), false),
+            Some(present_id)
+        );
+        assert_eq!(
+            resolve_deputy_target(&member_infos, &own_deputies, &key(&pruned_deputy), true),
+            Some(pruned_id),
+            "revoke resolves a pruned deputy by full key via the fallback"
+        );
+        assert_eq!(
+            resolve_deputy_target(&member_infos, &own_deputies, &key(&pruned_deputy), false),
+            None,
+            "deputize must not resolve a non-member by full key"
+        );
+        assert_eq!(
+            resolve_deputy_target(&member_infos, &own_deputies, &key(&stranger), true),
+            None,
+            "a stranger's key resolves to nobody"
         );
     }
 }
@@ -6019,6 +8343,234 @@ mod invitation_tests {
 mod migration_recovery_tests {
     use super::*;
 
+    /// Every room key that reaches the NETWORK must come from the resolved
+    /// pointer anchor, never from the WASM this binary bundles.
+    ///
+    /// This is the actual regression guard for the stale-anchor bug this change
+    /// exists to fix. Re-introducing that bug is ONE edit: a send path that
+    /// derives its key from the bundled WASM compiles, passes every behavioural
+    /// test in this crate, and silently UPDATEs a retired key for every user on
+    /// that build. Nothing but a scrape catches it, because the wrong key is a
+    /// perfectly well-formed key.
+    ///
+    /// # How it works, and why it is shaped this way
+    ///
+    /// An earlier version of this pin scraped ONE literal
+    /// (`self.owner_vk_to_contract_key`) in ONE file (`api.rs`). That is worth
+    /// recording, because it looked like a guard and was not one: the free
+    /// function `compute_contract_key` reaches the same derivation, is already
+    /// imported by `storage.rs` and `commands/identity.rs`, and was not in the
+    /// needle set. Swapping the main message-send path to it left the suite at
+    /// 337 passed. A guard with one door is not a guard.
+    ///
+    /// So this pin closes every door it knows of and scans the whole crate:
+    ///
+    /// * `compute_contract_key` and `owner_vk_to_contract_key`, the two helpers
+    ///   that derive from the bundled WASM;
+    /// * `bundled_room_contract_container`, which builds the bundled contract
+    ///   for a PUT and whose key is the same derivation (freenet/river#689); and
+    /// * the `ContractCode::from` of the bundled WASM, the root all three
+    ///   use, which catches a fresh derivation calling none of them.
+    ///
+    /// It walks `src/` rather than naming files, so a NEW file cannot be born
+    /// outside its scope. Legitimate uses carry an explicit `bundled-wasm-ok:`
+    /// marker with a reason, so the allowlist lives at the call site instead of
+    /// drifting from it, and every future use has to be argued in writing
+    /// rather than merely compile.
+    #[test]
+    fn room_keys_for_the_network_are_derived_only_through_the_anchor() {
+        // Marker a line must carry to use the bundled WASM deliberately.
+        const OK: &str = "bundled-wasm-ok:";
+        let needles = [
+            "compute_contract_key(",     // bundled-wasm-ok: the needle itself
+            "owner_vk_to_contract_key(", // bundled-wasm-ok: the needle itself
+            // bundled-wasm-ok: the needle itself
+            "ContractCode::from(ROOM_CONTRACT_WASM)",
+            // bundled-wasm-ok: the needle itself. Its marked root is inside the
+            // helper, so without this a caller would inherit that marker.
+            "bundled_room_contract_container(",
+        ];
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+            {
+                let path = entry.expect("readable dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    sources.push(path);
+                }
+            }
+        }
+
+        // Fail CLOSED. A walk that silently found nothing would leave this pin
+        // passing forever while checking nothing, which is the exact failure its
+        // own history above is about.
+        assert!(
+            sources.len() >= 8,
+            "the source walk found only {} files under {}; it is not scanning the crate",
+            sources.len(),
+            root.display()
+        );
+        for required in ["api.rs", "storage.rs", "identity.rs"] {
+            assert!(
+                sources.iter().any(|p| p.ends_with(required)),
+                "the source walk missed {required}, which imports a bundled-WASM derivation"
+            );
+        }
+
+        // A line is allowed if it carries the marker itself, or if the contiguous
+        // comment block directly above it does. Reasons worth reading rarely fit
+        // in a trailing comment, and requiring one would select for reasons too
+        // short to be worth writing. The block must be CONTIGUOUS, so a marker
+        // cannot drift upward and silently cover a whole function.
+        fn allowed(lines: &[&str], i: usize, ok: &str) -> bool {
+            if lines[i].contains(ok) {
+                return true;
+            }
+            let mut j = i;
+            while j > 0 {
+                let prev = lines[j - 1].trim_start();
+                if !prev.starts_with("//") {
+                    return false;
+                }
+                if prev.contains(ok) {
+                    return true;
+                }
+                j -= 1;
+            }
+            false
+        }
+
+        let mut offending = Vec::new();
+        for path in &sources {
+            let text = std::fs::read_to_string(path).expect("readable source file");
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if needles.iter().any(|n| line.contains(n)) && !allowed(&lines, i, OK) {
+                    offending.push(format!(
+                        "{}:{}: {}",
+                        path.strip_prefix(&root).unwrap_or(path).display(),
+                        i + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        offending.sort();
+        assert!(
+            offending.is_empty(),
+            "these lines derive a room key from the WASM this binary bundles, which goes stale \
+             the moment River re-keys. Use `contract_key_for(owner_vk, KeyIntent::..)`, which \
+             derives from the generation River's pointer record names. If a line genuinely needs \
+             the bundled generation, mark it `// {OK} <reason>` and say why.\n  {}",
+            offending.join("\n  ")
+        );
+    }
+
+    /// The four operations that PUT the room contract's actual bytes must each
+    /// check that the bundled generation is the current one first. riverctl only
+    /// has the bytes it bundles, so publishing them against any other resolved
+    /// generation writes to a key nobody reads, silently, with a successful
+    /// PutResponse.
+    #[test]
+    fn every_room_contract_put_is_gated_on_publishing_the_bundled_generation() {
+        let src = include_str!("api.rs");
+        let gate = "authorize(KeyIntent::PublishCode)";
+        for (fn_name, next_marker) in [
+            ("pub async fn create_room(", "ContractRequest::Put"),
+            ("pub async fn republish_room(", "ContractRequest::Put"),
+            ("async fn put_room_state(", "ContractRequest::Put"),
+            (
+                "async fn migrate_room_to_new_contract(",
+                "ContractRequest::Put",
+            ),
+        ] {
+            let start = src
+                .find(fn_name)
+                .unwrap_or_else(|| panic!("`{fn_name}` must exist"));
+            let put_at = src[start..]
+                .find(next_marker)
+                .map(|off| start + off)
+                .unwrap_or_else(|| panic!("`{fn_name}` has no {next_marker}"));
+            assert!(
+                src[start..put_at].contains(gate),
+                "`{fn_name}` PUTs the room contract without first checking \
+                 `{gate}`; a stale riverctl would publish its own bundled code onto a \
+                 generation River has moved past"
+            );
+        }
+    }
+
+    /// Every whole-state PUT of the room contract sends the state normalized
+    /// by `ChatRoomStateV1::normalized`: `validate_state` accepts only states
+    /// cleanup leaves unchanged. For each of the four PUT sites (and there
+    /// are exactly four), the binding serialized into the `WrappedState` is
+    /// the one `.normalized(` produced, and where the site strips the upgrade
+    /// pointer, it normalizes AFTER the strip (the strip's output is what is
+    /// sent).
+    #[test]
+    fn every_room_contract_put_sends_a_normalized_state() {
+        let full = include_str!("api.rs");
+        let src = full
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .expect("api.rs has production code before its tests");
+        assert_eq!(
+            src.matches("ContractRequest::Put {").count(),
+            4,
+            "a room-contract PUT site was added or removed; pin it here"
+        );
+        for (fn_name, var, strips) in [
+            ("pub async fn create_room(", "room_state", false),
+            ("pub async fn republish_room(", "room_state", true),
+            ("async fn put_room_state(", "state_to_put", true),
+            (
+                "async fn migrate_room_to_new_contract(",
+                "state_to_put",
+                true,
+            ),
+        ] {
+            let start = src
+                .find(fn_name)
+                .unwrap_or_else(|| panic!("`{fn_name}` must exist"));
+            let body = &src[start..];
+            let put = body
+                .find("ContractRequest::Put {")
+                .unwrap_or_else(|| panic!("`{fn_name}` has no PUT"));
+            let body = &body[..put];
+            let compact: String = body.split_whitespace().collect();
+            let binding = format!("let{var}={var}.normalized(");
+            let normalized = compact.find(&binding).unwrap_or_else(|| {
+                panic!("`{fn_name}` does not rebind `{var}` to its normalized form")
+            });
+            let serialized = compact
+                .rfind(&format!("into_writer(&{var},"))
+                .unwrap_or_else(|| panic!("`{fn_name}` does not serialize `{var}`"));
+            assert!(
+                normalized < serialized,
+                "`{fn_name}` serializes `{var}` before normalizing it"
+            );
+            assert!(
+                !compact[normalized + binding.len()..serialized].contains(&format!("let{var}=")),
+                "`{fn_name}` rebinds `{var}` between normalizing and serializing it"
+            );
+            if strips {
+                let strip = compact
+                    .find("strip_upgrade_pointer_for_forward_put(")
+                    .unwrap_or_else(|| panic!("`{fn_name}` does not strip the pointer"));
+                assert!(
+                    strip < normalized,
+                    "`{fn_name}` normalizes before stripping the upgrade pointer"
+                );
+            }
+        }
+    }
+
     /// The legacy registry derives a contract key exactly as the live code path
     /// (`compute_contract_key` / `owner_vk_to_contract_key`) does. If this ever
     /// drifts, every backward probe would target the wrong contract instance
@@ -6031,12 +8583,28 @@ mod migration_recovery_tests {
         let current_code_hash: [u8; 32] = *blake3::hash(ROOM_CONTRACT_WASM).as_bytes();
         let via_registry =
             river_core::migration::contract_key_for_code_hash(&owner, &current_code_hash);
+        // bundled-wasm-ok: this test's whole point is that the registry's
+        // derivation matches the bundled one for the same code hash.
         let via_live = compute_contract_key(&owner);
         assert_eq!(
             via_registry.id(),
             via_live.id(),
             "registry-derived key must match the live owner_vk_to_contract_key derivation"
         );
+    }
+
+    /// The premise of `migrate_room_to_new_contract`'s pre-send check: the
+    /// container it PUTs is keyed exactly as the key it waits for, which
+    /// `ensure_room_migrated` takes from the room anchor, i.e. the registry
+    /// derivation for the bundled code hash once `PublishCode` is authorized.
+    #[test]
+    fn migration_container_key_matches_the_anchor_derivation() {
+        let owner = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+        // bundled-wasm-ok: this test is about the bundled container's key.
+        let container = bundled_room_contract_container(&owner).unwrap();
+        let via_anchor =
+            river_core::migration::contract_key_for_code_hash(&owner, &bundled_room_code_hash());
+        assert_eq!(container.key().id(), via_anchor.id());
     }
 
     /// The current room-contract WASM must NOT be in the legacy registry — the
@@ -6154,7 +8722,7 @@ mod migration_recovery_tests {
                 room_owner: owner_vk.into(),
                 author: MemberId::from(&owner_vk),
                 content: RoomMessageBody::public((*text).to_string()),
-                time: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64),
+                time: (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64)).into(),
             };
             state
                 .recent_messages
@@ -6506,11 +9074,10 @@ mod migration_recovery_tests {
     fn cli_driver_adopts_newest_real_generation() {
         let owner_sk = SigningKey::from_bytes(&[73u8; 32]);
         let owner_vk = owner_sk.verifying_key();
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliProbeOps { owner_vk },
             ChatRoomStateV1::default(),
-            NewestFirst::assume_ordered(vec![cli_id(9), cli_id(5)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(9), cli_id(5)],
         );
         let Step::Get(newest) = driver.next_action() else {
             panic!("expected a GET")
@@ -6532,33 +9099,92 @@ mod migration_recovery_tests {
         assert!(merged.configuration.verify_signature(&owner_vk).is_ok());
     }
 
-    /// End-to-end: every generation misses (a timeout then an undecodable
-    /// response), so the driver reports SeedLocal — which
-    /// `fetch_room_state_with_recovery` maps to the not-found error. The CLI
-    /// never seeds device-local state.
+    /// The shared driver constructor keeps the three settings riverctl's probe
+    /// depends on. They are easy to drop in a refactor and each failure is
+    /// silent:
+    ///
+    /// * without `NewestFirstWins`, an older generation can shadow a newer one;
+    /// * without `continue_past_unknown`, the search stops at the first
+    ///   generation that does not answer, and since riverctl reports every
+    ///   miss as "did not answer", that is the FIRST candidate, so recovery
+    ///   stops working entirely while every test still passes;
+    /// * without `with_max_hops`, the crate's default 64-hop cap silently
+    ///   strands the oldest generations once the registry outgrows it.
     #[test]
-    fn cli_driver_exhausts_to_seed_local() {
+    fn the_shared_probe_driver_keeps_its_configuration() {
+        let full = include_str!("api.rs");
+        let start = full
+            .find("fn new_probe_driver")
+            .expect("new_probe_driver must exist");
+        let end = full[start..]
+            .find("\n/// Compute the contract key for a room")
+            .map(|off| start + off)
+            .expect("new_probe_driver must be followed by compute_contract_key's doc comment");
+        let body = &full[start..end];
+        for (needle, why) in [
+            (
+                "NewestFirstWins",
+                "an older generation could shadow a newer one",
+            ),
+            (
+                "continue_past_unknown",
+                "the probe would stop at the first candidate that did not answer, and riverctl \
+                 reports every miss that way, so recovery would stop working silently",
+            ),
+            (
+                "with_max_hops",
+                "the crate's default hop cap would silently strand the oldest generations",
+            ),
+        ] {
+            assert!(
+                body.contains(needle),
+                "`new_probe_driver` no longer sets `{needle}`: {why}"
+            );
+        }
+    }
+
+    /// End-to-end: every generation misses (a silent one, then an undecodable
+    /// response), so the driver exhausts, and the read path maps that to the
+    /// not-found error. The CLI never seeds device-local state.
+    ///
+    /// The outcome is `Indeterminate` rather than `SeedLocal` because one
+    /// candidate never answered, and freenet-migrate 0.6 keeps those apart:
+    /// "asked everyone, found nothing" is a different fact from "somebody never
+    /// answered". riverctl's I/O adapter cannot tell absence from silence, so
+    /// every one of its misses is the latter. The mapping is what this test is
+    /// really about, and it is unchanged: neither one seeds.
+    #[test]
+    fn cli_driver_exhausts_to_the_not_found_error() {
         let owner_sk = SigningKey::from_bytes(&[74u8; 32]);
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliProbeOps {
                 owner_vk: owner_sk.verifying_key(),
             },
             ChatRoomStateV1::default(),
-            NewestFirst::assume_ordered(vec![cli_id(2), cli_id(1)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(2), cli_id(1)],
         );
         let Step::Get(a) = driver.next_action() else {
             panic!()
         };
-        driver.on_timeout(a); // absent generation
+        driver.on_unknown(a); // absent generation
         let Step::Get(b) = driver.next_action() else {
             panic!()
         };
         driver.on_response(b, &[0xffu8; 8]); // undecodable → miss
         assert_eq!(driver.next_action(), Step::Done);
+        let outcome = driver.take_outcome();
         assert!(
-            matches!(driver.take_outcome(), Some(Outcome::SeedLocal { .. })),
-            "exhaustion must be SeedLocal — which the CLI maps to the not-found Err, never a seed"
+            matches!(outcome, Some(Outcome::Indeterminate { .. })),
+            "a candidate that never answered must exhaust to Indeterminate, not SeedLocal; \
+             got {outcome:?}"
+        );
+        // The load-bearing half: whatever the variant is called, the read path
+        // must map exhaustion to the not-found Err and PUT nothing.
+        let err = resolve_legacy_recovery_outcome(outcome, cli_id(2), 2)
+            .expect_err("the CLI never seeds device-local state");
+        assert!(
+            err.to_string().contains("Room not found"),
+            "exhaustion must surface the stable not-found message; got: {err}"
         );
     }
 
@@ -6581,19 +9207,24 @@ mod migration_recovery_tests {
             .expect("probe_legacy_bytes must follow fetch_room_state_with_recovery");
         let body = &rest[..body_end];
 
-        // Match "NewestFirstWins" bare so a `use` that drops the
-        // `SelectionPolicy::` prefix cannot false-fail this pin.
+        // The driver's configuration (newest-first, hop cap, continue-past-
+        // unknown) lives in `new_probe_driver` and is pinned by
+        // `the_shared_probe_driver_keeps_its_configuration`. What THIS pin
+        // guards is that the recovery search still goes through it, rather than
+        // re-rolling a driver with its own settings.
         assert!(
-            body.contains("NewestFirstWins"),
-            "the legacy recovery search must use the newest-first decision driver"
+            body.contains("new_probe_driver("),
+            "the legacy recovery search must build its driver through `new_probe_driver`, \
+             which is where the newest-first policy and the hop cap live"
         );
-        // The hop cap must be sized to the registry so the driver's default
-        // 64-hop cap never silently truncates a >64-generation registry (the old
-        // loop was unbounded).
+        // The candidate list must come from the pointer-anchored plan, never
+        // straight off the legacy registry. Anchored at the bundled generation
+        // instead, a riverctl River has moved past searches a set that cannot
+        // contain the live room (see `crate::pointer::probe_plan`).
         assert!(
-            body.contains("with_max_hops"),
-            "the driver must set with_max_hops (sized to the registry) so the default hop cap \
-             can never strand the oldest legacy generations"
+            body.contains("probe_plan("),
+            "the backward probe's candidates must come from `probe_plan`, so the search is \
+             anchored on the RESOLVED generation and not on the WASM this binary bundles"
         );
         assert!(
             body.contains("resolve_legacy_recovery_outcome"),
@@ -6669,7 +9300,7 @@ mod migration_recovery_tests {
         state.bans.0.push(AuthorizedUserBan::new(
             UserBan {
                 owner_member_id: owner_id,
-                banned_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(500),
+                banned_at: (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(500)).into(),
                 banned_user: member_id,
             },
             owner_id,
@@ -6684,7 +9315,8 @@ mod migration_recovery_tests {
                 SecretVersionRecordV1 {
                     version: 1,
                     cipher_spec: RoomCipherSpec::Aes256Gcm,
-                    created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                    created_at: (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10))
+                        .into(),
                 },
                 owner_sk,
             ));
@@ -6724,7 +9356,7 @@ mod migration_recovery_tests {
                     room_owner: owner_id,
                     author: owner_id,
                     content: body,
-                    time: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(i),
+                    time: (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(i)).into(),
                 },
                 owner_sk,
             )
@@ -6813,11 +9445,10 @@ mod migration_recovery_tests {
         let owner_vk = owner_sk.verifying_key();
         let original = fully_populated_state(&owner_sk);
 
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliProbeOps { owner_vk },
             ChatRoomStateV1::default(),
-            NewestFirst::assume_ordered(vec![cli_id(3), cli_id(2)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(3), cli_id(2)],
         );
         let Step::Get(newest) = driver.next_action() else {
             panic!("expected a GET")
@@ -6847,6 +9478,9 @@ mod migration_recovery_tests {
 
         let (out_state, out_id, migrate_forward) = resolve_legacy_recovery_outcome(
             Some(Outcome::Recovered {
+                // 0.6 added `unresolved`: candidates that never answered.
+                // Empty here, because these fixtures model a clean hit.
+                unresolved: Vec::new(),
                 merged: state.clone(),
                 source: cli_id(9),
                 truncated_fold: false,
@@ -6867,6 +9501,9 @@ mod migration_recovery_tests {
 
         let (_, _, migrate_same) = resolve_legacy_recovery_outcome(
             Some(Outcome::Recovered {
+                // 0.6 added `unresolved`: candidates that never answered.
+                // Empty here, because these fixtures model a clean hit.
+                unresolved: Vec::new(),
                 merged: state,
                 source: current,
                 truncated_fold: false,
@@ -6935,6 +9572,9 @@ mod migration_recovery_tests {
 
         let out = resolve_migration_state_outcome(
             Some(Outcome::Recovered {
+                // 0.6 added `unresolved`: candidates that never answered.
+                // Empty here, because these fixtures model a clean hit.
+                unresolved: Vec::new(),
                 merged: merged.clone(),
                 source: cli_id(9),
                 truncated_fold: false,
@@ -7127,20 +9767,19 @@ mod migration_recovery_tests {
         let local = owner_state_with_messages(&owner_sk, &["local"]);
         // Candidates as migration_candidate_ids builds them when the stored key
         // is the newest registry generation: [stored, stored(retry), older].
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliMigrationProbeOps {
                 inner: RiverCliProbeOps { owner_vk },
             },
             local.clone(),
-            NewestFirst::assume_ordered(vec![cli_id(9), cli_id(9), cli_id(5)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(9), cli_id(9), cli_id(5)],
         );
         // Fast-path attempt on the newest generation transiently times out.
         let Step::Get(first) = driver.next_action() else {
             panic!("expected a GET")
         };
         assert_eq!(first, cli_id(9));
-        driver.on_timeout(first);
+        driver.on_unknown(first);
         // The re-listed stored key is retried (NOT an older generation) and hits.
         let Step::Get(retry) = driver.next_action() else {
             panic!("expected the retry GET")
@@ -7184,13 +9823,12 @@ mod migration_recovery_tests {
         let owner_sk = SigningKey::from_bytes(&[95u8; 32]);
         let owner_vk = owner_sk.verifying_key();
         let local = owner_state_with_messages(&owner_sk, &["local"]);
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliMigrationProbeOps {
                 inner: RiverCliProbeOps { owner_vk },
             },
             local.clone(),
-            NewestFirst::assume_ordered(vec![cli_id(9), cli_id(5)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(9), cli_id(5)],
         );
         let Step::Get(newest) = driver.next_action() else {
             panic!("expected a GET")
@@ -7229,20 +9867,19 @@ mod migration_recovery_tests {
     fn cli_migration_driver_exhausts_to_local_cache() {
         let owner_sk = SigningKey::from_bytes(&[96u8; 32]);
         let local = owner_state_with_messages(&owner_sk, &["only local"]);
-        let mut driver = ProbeDriver::new(
+        let mut driver = new_probe_driver(
             RiverCliMigrationProbeOps {
                 inner: RiverCliProbeOps {
                     owner_vk: owner_sk.verifying_key(),
                 },
             },
             local.clone(),
-            NewestFirst::assume_ordered(vec![cli_id(2), cli_id(1)]),
-            SelectionPolicy::NewestFirstWins,
+            vec![cli_id(2), cli_id(1)],
         );
         let Step::Get(a) = driver.next_action() else {
             panic!()
         };
-        driver.on_timeout(a); // absent generation
+        driver.on_unknown(a); // absent generation
         let Step::Get(b) = driver.next_action() else {
             panic!()
         };
@@ -7274,20 +9911,15 @@ mod migration_recovery_tests {
             .expect("probe_migration_bytes must follow get_migration_state");
         let body = &rest[..body_end];
 
-        // Match "NewestFirstWins" bare so a `use` that drops the
-        // `SelectionPolicy::` prefix cannot false-fail this pin.
+        // As above: the configuration lives in `new_probe_driver`; this pin
+        // guards that the active path goes through it.
         assert!(
-            body.contains("NewestFirstWins"),
-            "the active-migration search must use the newest-first decision driver"
+            body.contains("new_probe_driver("),
+            "the active-migration search must build its driver through `new_probe_driver`"
         );
         assert!(
             body.contains("RiverCliMigrationProbeOps"),
             "the active path must use the merge-with-local ops, NOT the read path's pass-through"
-        );
-        assert!(
-            body.contains("with_max_hops"),
-            "the driver must size its hop cap to the candidate set (the pre-driver deep path \
-             was unbounded)"
         );
         assert!(
             body.contains("migration_candidate_ids"),
@@ -7351,6 +9983,554 @@ mod create_room_tests {
         );
     }
 
+    fn room_with_bob() -> (SigningKey, SigningKey, ChatRoomStateV1) {
+        use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
+        let owner = SigningKey::from_bytes(&[41u8; 32]);
+        let bob = SigningKey::from_bytes(&[42u8; 32]);
+        let (mut state, _) = build_new_room_state(&owner, "Room", "Owner", false);
+        let owner_id = MemberId::from(&owner.verifying_key());
+        state.members.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: bob.verifying_key(),
+            },
+            &owner,
+        ));
+        (owner, bob, state)
+    }
+
+    fn with_purge(
+        state: &ChatRoomStateV1,
+        owner: &SigningKey,
+        env: river_core::room_state::direct_messages::AuthorizedRecipientPurges,
+    ) -> ChatRoomStateV1 {
+        let mut s = state.clone();
+        s.apply_delta(
+            state,
+            &ChatRoomParametersV1 {
+                owner: owner.verifying_key(),
+            },
+            &Some(ChatRoomStateV1Delta {
+                direct_messages: Some(
+                    river_core::room_state::direct_messages::DirectMessagesDelta {
+                        new_messages: vec![],
+                        advanced_purges: vec![env],
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        s
+    }
+
+    /// Two riverctl installs of one member purge different DMs at the same
+    /// purge version; one envelope wins. The install whose purge lost
+    /// re-signs the union on its next read, and both converge with both
+    /// tombstones; neither re-signs again.
+    #[test]
+    fn a_purge_that_lost_is_re_signed_as_the_union() {
+        use river_core::own_purges::OwnPurges;
+        use river_core::room_state::direct_messages::{advance_recipient_purges, PurgeToken};
+        use river_core::room_state::member::MemberId;
+        let (owner, bob, base) = room_with_bob();
+        let owner_vk = owner.verifying_key();
+        let params = ChatRoomParametersV1 { owner: owner_vk };
+        let bob_id = MemberId::from(&bob.verifying_key());
+        let (t1, t2) = (PurgeToken([1; 16]), PurgeToken([2; 16]));
+        let x = with_purge(
+            &base,
+            &owner,
+            advance_recipient_purges(&bob, &owner_vk, None, [t1]).unwrap(),
+        );
+        let y = with_purge(
+            &base,
+            &owner,
+            advance_recipient_purges(&bob, &owner_vk, None, [t2]).unwrap(),
+        );
+        let (mut own_x, mut own_y) = (OwnPurges::default(), OwnPurges::default());
+        own_x.record(bob_id, [t1]);
+        own_y.record(bob_id, [t2]);
+        let mut network = x.clone();
+        network.merge(&x, &params, &y).unwrap();
+        let heal_x = fold_own_purge_heal(&mut own_x, &bob, &owner_vk, &network);
+        let heal_y = fold_own_purge_heal(&mut own_y, &bob, &owner_vk, &network);
+        assert!(
+            heal_x.is_some() != heal_y.is_some(),
+            "exactly the losing install re-signs"
+        );
+        let (healed, envelope) = heal_x.or(heal_y).unwrap().unwrap();
+        assert_eq!(envelope.state.purged, vec![t1, t2]);
+        let mut converged = network.clone();
+        converged.merge(&network, &params, &healed).unwrap();
+        assert_eq!(converged.direct_messages, healed.direct_messages);
+        assert!(fold_own_purge_heal(&mut own_x, &bob, &owner_vk, &converged).is_none());
+        assert!(fold_own_purge_heal(&mut own_y, &bob, &owner_vk, &converged).is_none());
+        // No loop: against the same winning version, never twice.
+        let mut own = OwnPurges::default();
+        own.record(bob_id, [PurgeToken([9; 16])]);
+        assert!(fold_own_purge_heal(&mut own, &bob, &owner_vk, &network).is_some());
+        assert!(fold_own_purge_heal(&mut own, &bob, &owner_vk, &network).is_none());
+    }
+
+    /// A copy of the room `owner` owns, on configuration `version` with ban
+    /// cap `cap`, holding `n_msgs` owner messages and `n_bans` owner-issued
+    /// bans, normalized by a merge with itself.
+    fn generation_copy(
+        owner: &SigningKey,
+        version: u32,
+        cap: usize,
+        n_msgs: u64,
+        n_bans: u64,
+    ) -> ChatRoomStateV1 {
+        use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+        use river_core::room_state::member::MemberId;
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        let owner_id = MemberId::from(&owner.verifying_key());
+        let params = ChatRoomParametersV1 {
+            owner: owner.verifying_key(),
+        };
+        let (mut s, _) = build_new_room_state(owner, "Room", "Owner", false);
+        let mut c = s.configuration.configuration.clone();
+        c.configuration_version = version;
+        c.max_user_bans = cap;
+        s.configuration = AuthorizedConfigurationV1::new(c, owner);
+        s.recent_messages.messages = (0..n_msgs)
+            .map(|i| {
+                AuthorizedMessageV1::new(
+                    MessageV1 {
+                        room_owner: owner_id,
+                        author: owner_id,
+                        time: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + i))
+                            .into(),
+                        content: RoomMessageBody::public(format!("m{i}")),
+                    },
+                    owner,
+                )
+            })
+            .collect();
+        s.recent_messages.rebuild_actions_state();
+        s.bans = BansV1(
+            (0..n_bans)
+                .map(|i| {
+                    AuthorizedUserBan::new(
+                        UserBan {
+                            owner_member_id: owner_id,
+                            banned_at: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(i))
+                                .into(),
+                            banned_user: MemberId::from(
+                                &SigningKey::from_bytes(&{
+                                    let mut b = [6u8; 32];
+                                    b[..8].copy_from_slice(&i.to_le_bytes());
+                                    b
+                                })
+                                .verifying_key(),
+                            ),
+                        },
+                        owner_id,
+                        owner,
+                    )
+                })
+                .collect(),
+        );
+        let mut m = s.clone();
+        m.merge_from(&params, &s).unwrap();
+        m
+    }
+
+    /// A copy on the owner's newer configuration (ban cap 10) merging a copy
+    /// on an older one holding 150 bans and a message it lacks: the room's
+    /// merge refuses the older copy once, and the local merge converges
+    /// instead of keeping one side.
+    #[test]
+    fn a_local_merge_converges_past_a_lower_ranked_refusal() {
+        let owner = SigningKey::from_bytes(&[43u8; 32]);
+        let params = ChatRoomParametersV1 {
+            owner: owner.verifying_key(),
+        };
+        let state = |version: u32, cap: usize, n_msgs: u64, n_bans: u64| {
+            generation_copy(&owner, version, cap, n_msgs, n_bans)
+        };
+        let lowered = state(2, 10, 1, 0);
+        let stale = state(1, 300, 2, 150);
+        let mut probe = lowered.clone();
+        let refused = probe.merge_from(&params, &stale).unwrap_err();
+        assert!(refused.contains(LOWER_RANKED_REFUSAL), "premise: {refused}");
+        let mut merged = lowered.clone();
+        merge_converging(&mut merged, &params, &stale).expect("converges");
+        assert_eq!(merged.recent_messages.messages.len(), 2);
+        assert_eq!(merged.bans.0.len(), 10);
+    }
+
+    /// Folding a followed generation the room's merge refuses once (its
+    /// configuration does not outrank the base's and it holds 150 bans
+    /// where the base's cap is 10) converges as the other local merges do:
+    /// the followed generation's message is kept and the base's cap holds.
+    #[test]
+    fn fold_forward_upgrade_state_converges_past_a_lower_ranked_refusal() {
+        let owner = SigningKey::from_bytes(&[44u8; 32]);
+        let params = ChatRoomParametersV1 {
+            owner: owner.verifying_key(),
+        };
+        let base = generation_copy(&owner, 2, 10, 1, 0);
+        let followed = generation_copy(&owner, 1, 300, 2, 150);
+        let refused = base.clone().merge_from(&params, &followed).unwrap_err();
+        assert!(refused.contains(LOWER_RANKED_REFUSAL), "premise: {refused}");
+        let folded = fold_forward_upgrade_state(&base, &followed, &params);
+        assert_eq!(folded.recent_messages.messages.len(), 2);
+        assert_eq!(folded.bans.0.len(), 10);
+    }
+
+    /// Any other merge error is returned as it is, without the converging
+    /// steps: here the incoming copy holds 150 bans under its own cap of 100,
+    /// and the converging steps would succeed (the copy takes the target's
+    /// side and trims), yet the merge fails with the copy's own-limit error
+    /// and the target is unchanged.
+    #[test]
+    fn a_merge_error_other_than_the_refusal_is_returned_at_once() {
+        let owner = SigningKey::from_bytes(&[47u8; 32]);
+        let vk = owner.verifying_key();
+        let params = ChatRoomParametersV1 { owner: vk };
+        let lowered = generation_copy(&owner, 2, 10, 1, 0);
+        let mut over = generation_copy(&owner, 1, 300, 2, 150);
+        let mut c = over.configuration.configuration.clone();
+        c.max_user_bans = 100;
+        over.configuration = AuthorizedConfigurationV1::new(c, &owner);
+        let mut other_side = over.clone();
+        other_side.merge_from(&params, &lowered).unwrap();
+        let mut converged = lowered.clone();
+        converged
+            .merge_from(&params, &other_side)
+            .expect("premise: the converging steps succeed here");
+        let mut target = lowered.clone();
+        let err = merge_converging(&mut target, &params, &over).unwrap_err();
+        assert!(err.contains("its own configuration's limit"), "{err}");
+        assert!(!err.contains(LOWER_RANKED_REFUSAL), "{err}");
+        assert_eq!(target, lowered);
+    }
+
+    /// When the converging merge fails past the lower-ranked refusal (the
+    /// refused copy also holds a member record the owner did not sign, with
+    /// a message by that member: the copy takes the target's side, and
+    /// merging that in fails on the record), the target is left exactly as
+    /// it was and the error is the refusal.
+    #[test]
+    fn a_failed_converging_merge_leaves_the_target_untouched() {
+        use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        let owner = SigningKey::from_bytes(&[45u8; 32]);
+        let owner_vk = owner.verifying_key();
+        let params = ChatRoomParametersV1 { owner: owner_vk };
+        let lowered = generation_copy(&owner, 2, 10, 1, 0);
+        let mut stale = generation_copy(&owner, 1, 300, 2, 150);
+        let member = SigningKey::from_bytes(&[46u8; 32]);
+        stale.members.members.push(AuthorizedMember {
+            member: Member {
+                owner_member_id: MemberId::from(&owner_vk),
+                invited_by: MemberId::from(&owner_vk),
+                member_vk: member.verifying_key(),
+            },
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+        });
+        stale
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&owner_vk),
+                    author: MemberId::from(&member.verifying_key()),
+                    time: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000)).into(),
+                    content: RoomMessageBody::public("by the member".to_string()),
+                },
+                &member,
+            ));
+        stale.recent_messages.rebuild_actions_state();
+        let refused = lowered.clone().merge_from(&params, &stale).unwrap_err();
+        assert!(refused.contains(LOWER_RANKED_REFUSAL), "premise: {refused}");
+        let mut target = lowered.clone();
+        let err = merge_converging(&mut target, &params, &stale).unwrap_err();
+        assert!(err.contains(LOWER_RANKED_REFUSAL), "{err}");
+        assert_eq!(target, lowered);
+    }
+
+    /// A storage holding the room `room_with_bob` builds, as bob, with bob
+    /// having recorded a purge of `token` that the network's winning
+    /// envelope (signed by bob's other install) omits; and that network state.
+    fn purge_heal_fixture(
+        token: river_core::room_state::direct_messages::PurgeToken,
+    ) -> (
+        crate::storage::Storage,
+        tempfile::TempDir,
+        SigningKey,
+        ChatRoomStateV1,
+    ) {
+        use river_core::room_state::direct_messages::{advance_recipient_purges, PurgeToken};
+        use river_core::room_state::member::MemberId;
+        let (owner, bob, base) = room_with_bob();
+        let owner_vk = owner.verifying_key();
+        let other_install =
+            advance_recipient_purges(&bob, &owner_vk, None, [PurgeToken([7; 16])]).unwrap();
+        let network = with_purge(&base, &owner, other_install);
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::Storage::new(Some(dir.path().to_str().unwrap())).unwrap();
+        storage
+            .add_room(
+                &owner_vk,
+                &bob,
+                base.clone(),
+                // bundled-wasm-ok: a test fixture's stored key; no pointer is resolved.
+                &compute_contract_key(&owner_vk),
+            )
+            .unwrap();
+        storage
+            .update_own_purges(&owner_vk, |own| {
+                own.record(MemberId::from(&bob.verifying_key()), [token])
+            })
+            .unwrap();
+        (storage, dir, owner, network)
+    }
+
+    /// A re-signed envelope that is published stores the re-signed state and
+    /// records the version it was signed against, so the next read does not
+    /// sign again; the record kept is the union with what is stored.
+    #[tokio::test]
+    async fn a_published_purge_re_sign_is_recorded() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let token = PurgeToken([1; 16]);
+        let (storage, _dir, owner, network) = purge_heal_fixture(token);
+        let owner_vk = owner.verifying_key();
+        let sent = std::cell::Cell::new(0);
+        let healed = heal_own_purges_in(&storage, &owner_vk, network.clone(), |d| {
+            sent.set(sent.get() + 1);
+            assert_eq!(
+                d.direct_messages.unwrap().advanced_purges[0]
+                    .state
+                    .purged
+                    .len(),
+                2
+            );
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(sent.get(), 1);
+        let held = |s: &ChatRoomStateV1| s.direct_messages.purges[0].state.purged.clone();
+        assert_eq!(held(&healed), vec![token, PurgeToken([7; 16])]);
+        let (_, stored, _) = storage.get_room(&owner_vk).unwrap().unwrap();
+        assert_eq!(held(&stored), held(&healed));
+        heal_own_purges_in(&storage, &owner_vk, network, |_| {
+            sent.set(sent.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(sent.get(), 1, "not signed again against the same version");
+    }
+
+    /// A re-sign whose publish fails is not recorded: the next read signs and
+    /// publishes again.
+    #[tokio::test]
+    async fn a_purge_re_sign_that_was_not_published_is_retried() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let (storage, _dir, owner, network) = purge_heal_fixture(PurgeToken([1; 16]));
+        let owner_vk = owner.verifying_key();
+        let sent = std::cell::Cell::new(0);
+        let out = heal_own_purges_in(&storage, &owner_vk, network.clone(), |_| {
+            sent.set(sent.get() + 1);
+            async { Err(anyhow!("node unreachable")) }
+        })
+        .await;
+        assert_eq!(out, network, "nothing published, the state is unchanged");
+        let (_, stored, _) = storage.get_room(&owner_vk).unwrap().unwrap();
+        assert!(
+            stored.direct_messages.purges.is_empty(),
+            "nothing unpublished is stored"
+        );
+        heal_own_purges_in(&storage, &owner_vk, network, |_| {
+            sent.set(sent.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(sent.get(), 2);
+    }
+
+    /// A read of a room the recorded recipient has left drops its record
+    /// and publishes nothing.
+    #[tokio::test]
+    async fn a_purge_record_of_a_recipient_who_left_is_dropped() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let (storage, _dir, owner, mut network) = purge_heal_fixture(PurgeToken([1; 16]));
+        let owner_vk = owner.verifying_key();
+        network.members.members.clear();
+        network.direct_messages.purges.clear();
+        heal_own_purges_in(&storage, &owner_vk, network, |_| async {
+            panic!("must not publish")
+        })
+        .await;
+        let key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+        assert!(storage.load_rooms().unwrap().rooms[&key_str]
+            .own_purges
+            .purged
+            .is_empty());
+    }
+
+    /// Under a signing-key override that is not the room's stored identity,
+    /// nothing is re-signed: the recorded purges are not that identity's.
+    #[tokio::test]
+    async fn a_purge_re_sign_is_skipped_under_another_identity() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let (_, dir, owner, network) = purge_heal_fixture(PurgeToken([1; 16]));
+        let other = crate::storage::Storage::new_with_override(
+            Some(dir.path().to_str().unwrap()),
+            Some(SigningKey::from_bytes(&[99u8; 32])),
+        )
+        .unwrap();
+        let out = heal_own_purges_in(&other, &owner.verifying_key(), network.clone(), |_| async {
+            panic!("must not publish")
+        })
+        .await;
+        assert_eq!(out, network);
+    }
+
+    /// The nickname and room checks run before anything is signed, in each
+    /// command that signs: `invite accept` before the invitee's member info
+    /// is sealed, `member set-nickname` before the nickname is sealed, `room
+    /// create` before its first state is built, and `room config` through
+    /// `prepare_config_edit` before signing.
+    #[test]
+    fn the_refusals_run_before_signing_in_each_command() {
+        // The first occurrence of each signature is the definition; the
+        // test modules come after the `impl ApiClient` block.
+        let code = include_str!("api.rs");
+        let body = |sig: &str| {
+            let start = code.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let rest = &code[start..];
+            rest[..rest.find("\n    }\n").expect("method end")]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let before = |b: &str, check: &str, then: &str| {
+            let c = b.find(check).unwrap_or_else(|| panic!("{check} missing"));
+            let t = b.find(then).unwrap_or_else(|| panic!("{then} missing"));
+            assert!(c < t, "{check} must come before {then}");
+        };
+        let accept = body("pub async fn accept_invitation_struct(");
+        before(
+            &accept,
+            "nickname_edit_refusal(&room_state,nickname)",
+            "seal_invitee_nickname(",
+        );
+        let set = body("pub async fn set_nickname(");
+        before(
+            &set,
+            "nickname_edit_refusal(&room_state,&new_nickname)?;",
+            "AuthorizedMemberInfo",
+        );
+        let create = body("pub async fn create_room(");
+        before(
+            &create,
+            "configuration::new_room_refusal(",
+            "build_new_room_state(",
+        );
+        let config = body("pub async fn update_config(");
+        before(
+            &config,
+            "prepare_config_edit(",
+            "AuthorizedConfigurationV1::new(",
+        );
+    }
+
+    /// `rooms.json` stores the purge record as JSON and reads it back; an
+    /// older file without it reads as empty.
+    #[test]
+    fn the_purge_record_round_trips_through_rooms_json() {
+        use river_core::own_purges::OwnPurges;
+        use river_core::room_state::direct_messages::PurgeToken;
+        use river_core::room_state::member::MemberId;
+        let (_, bob, state) = room_with_bob();
+        let mut own = OwnPurges::default();
+        own.record(MemberId::from(&bob.verifying_key()), [PurgeToken([5; 16])]);
+        let info = crate::storage::StoredRoomInfo {
+            signing_key_bytes: bob.to_bytes(),
+            state,
+            contract_key: "k".into(),
+            self_authorized_member: None,
+            invite_chain: vec![],
+            previous_contract_key: None,
+            invitation_secrets: HashMap::new(),
+            self_nickname: None,
+            own_purges: own.clone(),
+        };
+        let mut value = serde_json::to_value(&info).unwrap();
+        let back: crate::storage::StoredRoomInfo = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back.own_purges, own);
+        value.as_object_mut().unwrap().remove("own_purges");
+        let old: crate::storage::StoredRoomInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(old.own_purges, OwnPurges::default());
+    }
+
+    /// Every read re-signs a lost purge (`get_room` calls the heal), and
+    /// `dm purge` records what it purged.
+    #[test]
+    fn the_purge_heal_is_wired_in() {
+        let api: String = include_str!("api.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(api.contains(&format!(
+            "{}{}",
+            "letroom_state=self.heal_own_purges(", "room_owner_key,room_state).await;"
+        )));
+        let dm: String = include_str!("commands/dm.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(dm.contains(&format!(
+            "{}{}",
+            "record_sent_purge(||{api.storage().record_own_purges(&room_owner_key,",
+            "&signing_key,[resolved_token])})"
+        )));
+    }
+
+    /// `member set-nickname` and `invite accept` refuse a nickname over the
+    /// room's limit before signing; one at the limit is allowed.
+    #[test]
+    fn a_nickname_over_the_room_limit_is_refused_before_signing() {
+        let owner = SigningKey::from_bytes(&[3u8; 32]);
+        let (state, _) = build_new_room_state(&owner, "Room", "Owner", false);
+        let limit = state.configuration.configuration.max_nickname_size;
+        assert!(nickname_edit_refusal(&state, &"n".repeat(limit)).is_ok());
+        let err = nickname_edit_refusal(&state, &"n".repeat(limit + 1)).unwrap_err();
+        assert!(err.to_string().contains(&limit.to_string()), "{err}");
+    }
+
+    /// `room config` signs only a configuration the room takes: a zero limit
+    /// or a nickname limit over the ceiling is refused, an unrelated edit is
+    /// not refused over a held value it cannot fix, and the owner id is the
+    /// room owner's.
+    #[test]
+    fn a_config_edit_is_checked_before_signing() {
+        let owner = SigningKey::from_bytes(&[3u8; 32]);
+        let owner_vk = owner.verifying_key();
+        let (state, _) = build_new_room_state(&owner, "Room", "Owner", false);
+        let held = state.configuration.configuration.clone();
+        let edit = prepare_config_edit(&held, &owner_vk, |c| c.max_members = 7).unwrap();
+        assert_eq!(edit.max_members, 7);
+        assert_eq!(edit.configuration_version, held.configuration_version + 1);
+        assert!(prepare_config_edit(&held, &owner_vk, |c| c.max_user_bans = 0).is_err());
+        assert!(prepare_config_edit(&held, &owner_vk, |c| {
+            c.max_nickname_size = river_core::room_state::member_info::NICKNAME_CEILING + 1
+        })
+        .is_err());
+        let mut odd = held.clone();
+        odd.max_nickname_size = river_core::room_state::member_info::NICKNAME_CEILING + 9;
+        let edit = prepare_config_edit(&odd, &owner_vk, |c| c.max_members = 7).unwrap();
+        assert_eq!(
+            edit.max_nickname_size,
+            river_core::room_state::member_info::NICKNAME_CEILING
+        );
+    }
+
     /// Creating a PUBLIC room is unchanged: no secret, public metadata.
     #[test]
     fn build_new_room_state_public_has_no_secret_and_public_metadata() {
@@ -7396,7 +10576,7 @@ mod display_text_tests {
             room_owner: MemberId::from(owner_vk),
             author: MemberId::from(&author_sk.verifying_key()),
             content: body,
-            time: SystemTime::UNIX_EPOCH,
+            time: SystemTime::UNIX_EPOCH.into(),
         };
         let authored = AuthorizedMessageV1::new(message, &author_sk);
         let mut state = ChatRoomStateV1::default();
@@ -7553,7 +10733,7 @@ mod display_text_tests {
                     t_nonce,
                     0,
                 ),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             &alice_sk,
         );
@@ -7682,7 +10862,7 @@ mod display_text_tests {
                     room_owner: MemberId::from(owner_vk),
                     author: MemberId::from(&author_sk.verifying_key()),
                     content,
-                    time: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                    time: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)).into(),
                 },
                 &author_sk,
             )
@@ -7768,10 +10948,9 @@ mod rejoin_nickname_tests {
         assert_eq!(out.to_string_lossy(), "Member");
     }
 
-    /// A nickname longer than the room's current `max_nickname_size` must NOT
-    /// be published (the contract would reject the whole rejoin delta) — fall
-    /// back to "Member" so the member can still rejoin. Regression guard for the
-    /// PR #321 Codex/skeptical finding.
+    /// A nickname longer than the room's current `max_nickname_size` is not
+    /// published (riverctl does not sign a nickname over the room's limit):
+    /// the rejoin falls back to "Member". Regression guard for PR #321.
     #[test]
     fn over_long_nickname_falls_back_to_member() {
         // max 8: "Member" (6) fits, but the stored nickname (20) does not.
@@ -7888,17 +11067,68 @@ mod reaccept_guard_tests {
 }
 
 #[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use crate::pointer::Recheck;
+
+    #[test]
+    fn nothing_moved_means_the_stream_carries_on() {
+        ApiClient::act_on_recheck(Ok(Recheck::Unchanged)).unwrap();
+    }
+
+    /// A move ends the stream with the restart status, so a supervisor restarts it
+    /// rather than treating it as a crash.
+    #[test]
+    fn a_move_ends_the_stream_with_the_restart_status() {
+        let err = ApiClient::act_on_recheck(Ok(Recheck::Moved {
+            from: [0xAA; 32],
+            to: [0xBB; 32],
+        }))
+        .expect_err("a move must end the stream");
+        assert_eq!(crate::error::exit_code_for(&err), 75);
+    }
+
+    /// A failed re-check ends the stream as an ordinary failure (status 1), not
+    /// as a restart request. What can fail here is not a timeout (that comes back
+    /// as an unverified anchor) but a corrupt floor or a signed withdrawal.
+    #[test]
+    fn a_failed_recheck_is_an_ordinary_failure_not_a_restart() {
+        let err = ApiClient::act_on_recheck(Err(anyhow!("floor is corrupt")))
+            .expect_err("a failed re-check must not be silently ignored");
+        assert_eq!(crate::error::exit_code_for(&err), 1);
+    }
+
+    /// Without jitter, a fleet of bots restarted together after one re-key stays
+    /// in lockstep for the next. A jitter function that returned a constant would
+    /// pass a bounds check, so pin the spread too.
+    #[test]
+    fn the_recheck_interval_is_jittered_within_twenty_percent() {
+        let base = RECHECK_INTERVAL.as_secs_f64();
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let d = recheck_delay().as_secs_f64();
+            assert!(
+                d >= base * 0.8 && d < base * 1.2,
+                "{d} outside ±20% of {base}"
+            );
+            distinct.insert(d.to_bits());
+        }
+        assert!(distinct.len() > 100, "the interval must actually vary");
+    }
+}
+
+#[cfg(test)]
 mod subscribe_handshake_tests {
     use super::*;
 
-    fn key() -> ContractKey {
+    pub(super) fn key() -> ContractKey {
         ContractKey::from_params_and_code(
             freenet_stdlib::prelude::Parameters::from(vec![0u8]),
-            &freenet_stdlib::prelude::ContractCode::from(vec![1u8, 2, 3]),
+            freenet_stdlib::prelude::ContractCode::from(vec![1u8, 2, 3]),
         )
     }
 
-    fn notification() -> HostResponse {
+    pub(super) fn notification() -> HostResponse {
         HostResponse::ContractResponse(ContractResponse::UpdateNotification {
             key: key(),
             update: freenet_stdlib::prelude::UpdateData::Delta(
@@ -7954,10 +11184,132 @@ mod subscribe_handshake_tests {
     /// each notification only triggers a full-state re-fetch.
     #[test]
     fn the_handshake_queue_is_bounded() {
-        assert!(
-            MAX_PENDING_DURING_HANDSHAKE > 0 && MAX_PENDING_DURING_HANDSHAKE <= 64,
-            "handshake queue must be bounded and small; an unbounded queue fed \
-             by the node is a memory amplification vector"
+        // The queue must be bounded and small: an unbounded queue fed by the
+        // node is a memory amplification vector.
+        const { assert!(MAX_PENDING_DURING_HANDSHAKE > 0 && MAX_PENDING_DURING_HANDSHAKE <= 64) };
+    }
+
+    pub(super) fn other_key() -> ContractKey {
+        ContractKey::from_params_and_code(
+            freenet_stdlib::prelude::Parameters::from(vec![9u8]),
+            freenet_stdlib::prelude::ContractCode::from(vec![4u8, 5, 6]),
+        )
+    }
+
+    pub(super) fn update_answer(k: ContractKey) -> HostResponse {
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse {
+            key: k,
+            summary: freenet_stdlib::prelude::StateSummary::from(vec![]),
+        })
+    }
+
+    /// The v0.2.135 regression, one call site over from the SUBSCRIBE race
+    /// above. Every riverctl send path took the FIRST message off the
+    /// connection as its answer, so a notification for an already-subscribed
+    /// room made the send report "Unexpected response type" and exit 1 for an
+    /// update the node had already applied. See `await_response` for why the
+    /// direction of that failure is the point.
+    #[test]
+    fn an_update_notification_does_not_answer_the_update() {
+        assert_eq!(
+            classify_update_response(&key(), &notification()),
+            UpdateAck::NotYet,
+            "a notification overtaking our UpdateResponse must leave us \
+             waiting, not fail the send"
+        );
+    }
+
+    #[test]
+    fn the_update_response_is_recognised() {
+        assert_eq!(
+            classify_update_response(&key(), &update_answer(key())),
+            UpdateAck::Answered
+        );
+    }
+
+    /// An `UpdateResponse` for a different contract is somebody else's answer
+    /// on this shared connection. Taking it as ours would report a send as
+    /// acknowledged when nothing acknowledged it.
+    #[test]
+    fn an_update_response_for_another_contract_does_not_answer_ours() {
+        assert_eq!(
+            classify_update_response(&key(), &update_answer(other_key())),
+            UpdateAck::NotYet
+        );
+    }
+
+    /// Anything else the node may send while we wait is also non-fatal.
+    #[test]
+    fn other_responses_do_not_answer_the_update() {
+        assert_eq!(
+            classify_update_response(&key(), &HostResponse::Ok),
+            UpdateAck::NotYet
+        );
+    }
+
+    /// A PUT onto a contract the node already holds is answered with an
+    /// `UpdateResponse`. Republishing is always that case, so treating it as
+    /// unrelated makes `riverctl room republish` wait out its full timeout.
+    #[test]
+    fn a_put_onto_an_existing_contract_is_answered_by_an_update_response() {
+        assert_eq!(
+            classify_put_response(&key(), &update_answer(key())),
+            PutAck::Merged
+        );
+    }
+
+    #[test]
+    fn a_put_response_answers_the_put() {
+        assert_eq!(
+            classify_put_response(
+                &key(),
+                &HostResponse::ContractResponse(ContractResponse::PutResponse { key: key() })
+            ),
+            PutAck::Stored
+        );
+    }
+
+    /// Neither PUT success shape may be taken from another contract's answer.
+    #[test]
+    fn a_put_answer_for_another_contract_does_not_answer_ours() {
+        assert_eq!(
+            classify_put_response(
+                &key(),
+                &HostResponse::ContractResponse(ContractResponse::PutResponse { key: other_key() })
+            ),
+            PutAck::NotYet
+        );
+        assert_eq!(
+            classify_put_response(&key(), &update_answer(other_key())),
+            PutAck::NotYet
+        );
+    }
+
+    /// And a notification is not a PUT acknowledgement, which is the whole
+    /// class this change exists for.
+    #[test]
+    fn a_notification_does_not_answer_the_put() {
+        assert_eq!(
+            classify_put_response(&key(), &notification()),
+            PutAck::NotYet
+        );
+    }
+
+    pub(super) fn notification_for(k: ContractKey) -> HostResponse {
+        HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key: k,
+            update: freenet_stdlib::prelude::UpdateData::Delta(
+                freenet_stdlib::prelude::StateDelta::from(vec![1u8, 2, 3]),
+            ),
+        })
+    }
+
+    /// freenet/river#689: nor is a notification for another contract.
+    #[test]
+    fn a_notification_for_another_contract_does_not_answer_the_put() {
+        assert_eq!(
+            classify_put_response(&key(), &notification_for(other_key())),
+            PutAck::NotYet
         );
     }
 
@@ -7980,15 +11332,24 @@ mod monitor_tests {
     use std::time::SystemTime;
 
     fn authored(body: RoomMessageBody) -> AuthorizedMessageV1 {
-        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        authored_by(&SigningKey::from_bytes(&[5u8; 32]), body)
+    }
+
+    /// `authored`, but signed by a caller-chosen key — so a test can build a
+    /// message from the room OWNER, who is structurally absent from
+    /// `members.members` and is therefore the identity resolution is most likely
+    /// to get wrong.
+    fn authored_by(sk: &SigningKey, body: RoomMessageBody) -> AuthorizedMessageV1 {
         let owner = SigningKey::from_bytes(&[6u8; 32]).verifying_key();
         let m = MessageV1 {
             room_owner: MemberId::from(owner),
             author: MemberId::from(&sk.verifying_key()),
             content: body,
-            time: SystemTime::UNIX_EPOCH,
+            // A distinct time per author so two fixture messages never collide
+            // on the (author, time)-derived message id.
+            time: (SystemTime::UNIX_EPOCH + Duration::from_secs(sk.to_bytes()[0] as u64)).into(),
         };
-        AuthorizedMessageV1::new(m, &sk)
+        AuthorizedMessageV1::new(m, sk)
     }
 
     /// A reply message yields its target author and a preview truncated to 50
@@ -8094,7 +11455,7 @@ mod monitor_tests {
                 room_owner: MemberId::from(owner),
                 author: MemberId::from(&sk.verifying_key()),
                 content: RoomMessageBody::public(text.to_string()),
-                time: SystemTime::UNIX_EPOCH, // identical timestamp
+                time: SystemTime::UNIX_EPOCH.into(), // identical timestamp
             };
             AuthorizedMessageV1::new(m, &sk)
         };
@@ -8201,9 +11562,91 @@ mod monitor_tests {
             author: MemberId::from(&sk.verifying_key()),
             content,
             // Distinct non-UNIX-EPOCH time so reaction actions don't collide.
-            time: SystemTime::UNIX_EPOCH + Duration::from_secs(actor as u64),
+            time: (SystemTime::UNIX_EPOCH + Duration::from_secs(actor as u64)).into(),
         };
         AuthorizedMessageV1::new(m, &sk)
+    }
+
+    /// The polling stream's startup must record EVERY message the room already
+    /// holds, and print only the last `initial_messages`. It used to record only
+    /// the ones it printed, so the first poll re-emitted the rest as new: all of
+    /// them with the default `-i 0`. Once a stream restarts on every re-key
+    /// (freenet/river#694) that would dump the room's history into a bot each time.
+    #[test]
+    fn a_seeded_poll_of_an_unchanged_room_emits_nothing() {
+        let msgs: Vec<_> = ["one", "two", "three"]
+            .iter()
+            .map(|t| authored(RoomMessageBody::public(t.to_string())))
+            .collect();
+        let state = {
+            let mut recent = MessagesV1 {
+                messages: msgs.clone(),
+                ..Default::default()
+            };
+            recent.rebuild_actions_state();
+            ChatRoomStateV1 {
+                recent_messages: recent,
+                ..Default::default()
+            }
+        };
+        let owner_vk = SigningKey::from_bytes(&[6u8; 32]).verifying_key();
+        let secrets = HashMap::new();
+
+        for initial in [0usize, 1, 3] {
+            let mut seen = HashMap::new();
+            let mut deleted = HashSet::new();
+            let mut reactions = HashMap::new();
+            ApiClient::seed_stream(
+                &state,
+                &secrets,
+                initial,
+                &mut seen,
+                &mut deleted,
+                &mut reactions,
+                &owner_vk,
+                &OutputFormat::Json,
+            )
+            .unwrap();
+            assert_eq!(
+                seen.len(),
+                3,
+                "-i {initial}: every message must be recorded"
+            );
+            assert_eq!(
+                reactions.len(),
+                initial,
+                "-i {initial}: reactions are seeded only for the messages shown"
+            );
+
+            let mut new_count = 0usize;
+            ApiClient::emit_new_and_edited(
+                &state,
+                &mut seen,
+                &mut deleted,
+                &mut reactions,
+                &owner_vk,
+                &OutputFormat::Json,
+                0,
+                &mut new_count,
+                &secrets,
+            )
+            .unwrap();
+            assert_eq!(
+                new_count, 0,
+                "-i {initial}: the first poll of an unchanged room must emit nothing"
+            );
+
+            // Recording every message as seen must not make each one eligible for
+            // a `delete` event. The first message is never among those shown for
+            // -i 0 or -i 1, so its deletion must be suppressed; with -i 3 it WAS
+            // shown, so its deletion must be reported.
+            let first = &msgs[0];
+            assert_eq!(
+                should_emit_deletion(&seen, &deleted, &monitor_seen_key(first)),
+                initial == 3,
+                "-i {initial}: a deletion is reported only for a message the stream showed"
+            );
+        }
     }
 
     /// A `ChatRoomStateV1` whose `recent_messages` contains `original` plus the
@@ -8224,6 +11667,306 @@ mod monitor_tests {
             recent_messages: recent,
             ..Default::default()
         }
+    }
+
+    /// The signing key `authored()` signs its messages with, and the owner key
+    /// it and `reaction_action()` name as `room_owner`. Derived from the same
+    /// seeds those helpers use; `fixtures_agree_on_their_keys` below fails if
+    /// either helper is ever changed to a different seed.
+    fn author_sk() -> SigningKey {
+        SigningKey::from_bytes(&[5u8; 32])
+    }
+
+    fn owner_sk() -> SigningKey {
+        SigningKey::from_bytes(&[6u8; 32])
+    }
+
+    /// A room owned by `owner_sk()` in which every listed key is a current
+    /// member, holding `original` (plus any action messages) in
+    /// `recent_messages`. Membership is what makes an author's verifying key
+    /// resolvable — `state_with_reactions` alone builds an empty room, where
+    /// every author is a stranger.
+    fn state_with_members(
+        original: &AuthorizedMessageV1,
+        actions: Vec<AuthorizedMessageV1>,
+        members: &[&SigningKey],
+    ) -> ChatRoomStateV1 {
+        let mut state = state_with_reactions(original, actions);
+        let owner_id = MemberId::from(&owner_sk().verifying_key());
+        for member_sk in members {
+            state
+                .members
+                .members
+                .push(river_core::room_state::member::AuthorizedMember::new(
+                    river_core::room_state::member::Member {
+                        owner_member_id: owner_id,
+                        invited_by: owner_id,
+                        member_vk: member_sk.verifying_key(),
+                    },
+                    &owner_sk(),
+                ));
+        }
+        state
+    }
+
+    fn b58(vk: &VerifyingKey) -> String {
+        bs58::encode(vk.as_bytes()).into_string()
+    }
+
+    /// Every event the stream can emit, as the JSON object a consumer receives —
+    /// parsed back from the LINE the output function prints, not from the payload
+    /// builder. That is the seam that matters: freenet/river#679 was a missing
+    /// field at the emission site, so a test that only exercised the builder
+    /// would pass against a version that resolved the key correctly and then
+    /// dropped it on the way to stdout.
+    fn emitted_events(
+        state: &ChatRoomStateV1,
+        msg: &AuthorizedMessageV1,
+        owner_vk: &VerifyingKey,
+        secrets: &HashMap<u32, [u8; 32]>,
+    ) -> Vec<(&'static str, serde_json::Value)> {
+        let f = OutputFormat::Json;
+        let lines = [
+            (
+                "message",
+                ApiClient::message_event_line(state, msg, owner_vk, &f, false, secrets).unwrap(),
+            ),
+            (
+                "edit",
+                ApiClient::message_event_line(state, msg, owner_vk, &f, true, secrets).unwrap(),
+            ),
+            (
+                "reaction",
+                ApiClient::reaction_event_line(state, msg, owner_vk, &f, secrets).unwrap(),
+            ),
+            (
+                "delete",
+                ApiClient::deletion_event_line(state, msg, owner_vk, &f, secrets).unwrap(),
+            ),
+        ];
+        lines
+            .into_iter()
+            .map(|(label, line)| {
+                let v: serde_json::Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("the `{label}` line must be JSON: {e}: {line}"));
+                assert_eq!(v["type"], label, "each line must carry its own event type");
+                (label, v)
+            })
+            .collect()
+    }
+
+    /// freenet/river#679: `message list --format json` carried
+    /// `author_verifying_key` while `message stream --format json` did not, so a
+    /// bot reading the live stream had only the 8-character `author` short id (a
+    /// 40-bit truncation two members can share) or the member-controlled
+    /// `nickname` to identify a sender by.
+    ///
+    /// Asserts on the emitted line of EVERY stream event type, and that the key
+    /// is the author's real one — not merely present.
+    #[test]
+    fn every_stream_json_event_carries_the_authors_full_verifying_key() {
+        let original = authored(RoomMessageBody::public("hello".to_string()));
+        let target = original.id();
+        let state = state_with_members(
+            &original,
+            vec![reaction_action(7, &target, "\u{1f44d}", false)],
+            &[&author_sk(), &SigningKey::from_bytes(&[7u8; 32])],
+        );
+        let owner_vk = owner_sk().verifying_key();
+        let secrets = HashMap::new();
+        let expected = b58(&author_sk().verifying_key());
+
+        // The bug is only interesting because the short id is NOT the key.
+        assert_ne!(
+            expected,
+            MemberId::from(&author_sk().verifying_key()).to_string(),
+            "fixture precondition: the short id must differ from the full key"
+        );
+
+        for (label, event) in emitted_events(&state, &original, &owner_vk, &secrets) {
+            assert_eq!(
+                event["author_verifying_key"],
+                serde_json::Value::String(expected.clone()),
+                "the `{label}` event must carry the author's full verifying key"
+            );
+        }
+    }
+
+    /// The stream's key must be the SAME value `message list` emits for the same
+    /// author — that parity is the whole point of #679. Both now call
+    /// `author_verifying_key_b58`, so this pins the shared function's answer
+    /// against an INDEPENDENT expectation (the fixture's own signing keys),
+    /// rather than restating its body. Covers the owner too, who is structurally
+    /// absent from `members.members` and so is the case a members-only lookup
+    /// would get wrong.
+    #[test]
+    fn the_emitted_key_is_the_authors_real_key_for_a_member_and_for_the_owner() {
+        let by_member = authored(RoomMessageBody::public("from a member".to_string()));
+        let by_owner = authored_by(
+            &owner_sk(),
+            RoomMessageBody::public("from the owner".into()),
+        );
+        let owner_vk = owner_sk().verifying_key();
+        let secrets = HashMap::new();
+        let state = state_with_members(&by_member, vec![by_owner.clone()], &[&author_sk()]);
+
+        for (label, msg, signer) in [
+            ("member", &by_member, author_sk()),
+            ("owner", &by_owner, owner_sk()),
+        ] {
+            for (event_label, event) in emitted_events(&state, msg, &owner_vk, &secrets) {
+                assert_eq!(
+                    event["author_verifying_key"],
+                    serde_json::Value::String(b58(&signer.verifying_key())),
+                    "the {label}'s key must be emitted on the `{event_label}` event"
+                );
+            }
+        }
+    }
+
+    /// An author who is no longer in room state (banned, or pruned for
+    /// inactivity) has no key to report, and the stream must say so with `null`
+    /// rather than inventing one — matching `message list`. A test that only ever
+    /// saw a resolvable author would pass just as well against a version that
+    /// returned some other member's key.
+    #[test]
+    fn a_departed_authors_key_is_null_not_a_wrong_key() {
+        let original = authored(RoomMessageBody::public("hello".to_string()));
+        let target = original.id();
+        // The room lists a DIFFERENT member; the author is not in it. The
+        // stranger is the reactor, so a reaction event has a resolvable member
+        // to hand and must still report the (absent) AUTHOR's key as null.
+        let stranger = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(
+            &original,
+            vec![reaction_action(9, &target, "\u{1f44d}", false)],
+            &[&stranger],
+        );
+        let owner_vk = owner_sk().verifying_key();
+        let secrets = HashMap::new();
+
+        for (label, event) in emitted_events(&state, &original, &owner_vk, &secrets) {
+            // `get`, not `event["..."]`: indexing yields Null for an ABSENT key
+            // too, so the bug this change fixes (no field at all) would satisfy
+            // the indexed form and the test would pass vacuously.
+            assert_eq!(
+                event.get("author_verifying_key"),
+                Some(&serde_json::Value::Null),
+                "the `{label}` event must report a departed author's key as \
+                 present-and-null, not absent"
+            );
+            assert_eq!(
+                event["author"],
+                serde_json::Value::String(MemberId::from(&author_sk().verifying_key()).to_string()),
+                "the `{label}` event still reports the short id"
+            );
+            assert_ne!(
+                event["author_verifying_key"],
+                serde_json::Value::String(b58(&stranger.verifying_key())),
+                "a present member's key must never stand in for the author's"
+            );
+        }
+    }
+
+    /// The extraction of each payload out of its `OutputFormat::Json` arm must
+    /// not have dropped or renamed anything. Pins the full field set of every
+    /// event type, so a future edit to a builder cannot silently change the wire
+    /// shape a bridge parses — the seam made this testable and nothing was
+    /// asserting it.
+    #[test]
+    fn each_event_type_emits_its_documented_field_set() {
+        let original = authored(RoomMessageBody::public("hello".to_string()));
+        let target = original.id();
+        let state = state_with_members(
+            &original,
+            vec![reaction_action(7, &target, "\u{1f44d}", false)],
+            &[&author_sk(), &SigningKey::from_bytes(&[7u8; 32])],
+        );
+        let owner_vk = owner_sk().verifying_key();
+        let secrets = HashMap::new();
+
+        let common = [
+            "type",
+            "message_id",
+            "room",
+            "author",
+            "author_verifying_key",
+            "nickname",
+            "timestamp",
+        ];
+        for (label, event) in emitted_events(&state, &original, &owner_vk, &secrets) {
+            let mut expected: Vec<&str> = common.to_vec();
+            match label {
+                "message" | "edit" => {
+                    expected.extend(["content", "mentions", "edited", "reply_to", "reactions"])
+                }
+                "reaction" => expected.extend(["reactions", "reactors"]),
+                "delete" => {}
+                other => panic!("unhandled event type {other}"),
+            }
+            let mut got: Vec<String> = event
+                .as_object()
+                .expect("each event is a JSON object")
+                .keys()
+                .cloned()
+                .collect();
+            got.sort();
+            expected.sort();
+            assert_eq!(
+                got,
+                expected.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+                "the `{label}` event's field set changed"
+            );
+        }
+
+        // Spot-check the VALUES the extraction had to carry across, not just the
+        // key names: a builder that emitted every documented key with the wrong
+        // content would satisfy the check above.
+        let by_type: HashMap<&str, serde_json::Value> =
+            emitted_events(&state, &original, &owner_vk, &secrets)
+                .into_iter()
+                .collect();
+        let message = &by_type["message"];
+        assert_eq!(
+            message["content"],
+            serde_json::Value::String("hello".into())
+        );
+        assert_eq!(message["edited"], serde_json::Value::Bool(false));
+        assert_eq!(message["reply_to"], serde_json::Value::Null);
+        assert_eq!(message["reactions"]["\u{1f44d}"], serde_json::json!(1));
+        assert_eq!(
+            message["room"],
+            serde_json::Value::String(b58(&owner_vk)),
+            "every event names the room it came from"
+        );
+        // `reactors` names WHO reacted — the reactor, who is deliberately not
+        // the message author here, so a builder reading the wrong member would
+        // show up.
+        assert_eq!(
+            by_type["reaction"]["reactors"]["\u{1f44d}"],
+            serde_json::json!([MemberId::from(
+                &SigningKey::from_bytes(&[7u8; 32]).verifying_key()
+            )
+            .to_string()]),
+        );
+        assert_eq!(by_type["edit"]["content"], message["content"]);
+    }
+
+    /// The fixtures hardcode their seeds in three places (`authored`,
+    /// `reaction_action`, `author_sk`/`owner_sk`). If any of them is changed
+    /// independently, the key assertions above would be comparing against a key
+    /// nobody signed with — so pin the agreement rather than trusting it.
+    #[test]
+    fn fixtures_agree_on_their_keys() {
+        let msg = authored(RoomMessageBody::public("x".to_string()));
+        assert_eq!(
+            msg.message.author,
+            MemberId::from(&author_sk().verifying_key())
+        );
+        assert_eq!(
+            msg.message.room_owner,
+            MemberId::from(&owner_sk().verifying_key())
+        );
     }
 
     /// The reactions fingerprint is independent of `HashMap`/`Vec` iteration
@@ -8583,9 +12326,22 @@ mod mention_cli_tests {
     }
 
     /// Build a room state whose `member_info` carries the given (key, nickname)
-    /// entries.
+    /// entries, each a present member (the records are not signed by an
+    /// owner: name resolution reads only the id).
     fn state_with_members(members: &[(SigningKey, SealedBytes)]) -> ChatRoomStateV1 {
         let mut state = ChatRoomStateV1::default();
+        for (sk, _) in members {
+            state.members.members.push(AuthorizedMember::with_signature(
+                river_core::room_state::member::Member {
+                    owner_member_id: MemberId::from(
+                        &SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
+                    ),
+                    invited_by: MemberId::from(&SigningKey::from_bytes(&[0u8; 32]).verifying_key()),
+                    member_vk: sk.verifying_key(),
+                },
+                ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+            ));
+        }
         for (i, (sk, nickname)) in members.iter().enumerate() {
             let info = MemberInfo {
                 member_id: member_id(sk),
@@ -8601,13 +12357,26 @@ mod mention_cli_tests {
         state
     }
 
+    /// A nickname of a member held only as ban evidence (a `member_info`
+    /// record but not in `members`) is not resolved to a mention.
+    #[test]
+    fn an_evidence_only_nickname_is_not_resolved() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let mut state = state_with_members(&[(sk.clone(), SealedBytes::public(b"alice".to_vec()))]);
+        state.members.members.clear();
+        assert_eq!(
+            resolve_outgoing_mentions(&state, "hi @alice!"),
+            "hi @alice!"
+        );
+    }
+
     fn msg_with_text(text: String) -> AuthorizedMessageV1 {
         let author = SigningKey::from_bytes(&[200u8; 32]);
         let m = MessageV1 {
             room_owner: MemberId::from(author.verifying_key()),
             author: member_id(&author),
             content: RoomMessageBody::public(text),
-            time: SystemTime::UNIX_EPOCH,
+            time: SystemTime::UNIX_EPOCH.into(),
         };
         AuthorizedMessageV1::new(m, &author)
     }
@@ -8632,7 +12401,7 @@ mod mention_cli_tests {
                 room_owner: MemberId::from(sender.verifying_key()),
                 author: member_id(author),
                 content: RoomMessageBody::public(text.to_string()),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             author,
         );
@@ -8648,7 +12417,7 @@ mod mention_cli_tests {
                     "SNAPSHOT AUTHOR MUST NOT RENDER".to_string(),
                     "SNAPSHOT PREVIEW MUST NOT RENDER".to_string(),
                 ),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             &sender,
         )
@@ -8736,7 +12505,7 @@ mod mention_cli_tests {
         assert_eq!(resolve_outgoing_mentions(&state, &token), token);
     }
 
-    // --- render_mentions_for_terminal (display path) ---
+    // --- render_mentions_raw (display path) ---
 
     #[test]
     fn render_uses_current_nickname_over_snapshot() {
@@ -8744,7 +12513,7 @@ mod mention_cli_tests {
         let state =
             state_with_members(&[(alice.clone(), SealedBytes::public(b"NewName".to_vec()))]);
         let text = format!("hey {}", encode_mention(member_id(&alice), "OldName"));
-        assert_eq!(render_mentions_for_terminal(&state, &text), "hey @NewName");
+        assert_eq!(render_mentions_raw(&state, &text), "hey @NewName");
     }
 
     #[test]
@@ -8752,7 +12521,7 @@ mod mention_cli_tests {
         let ghost = SigningKey::from_bytes(&[9u8; 32]);
         let state = state_with_members(&[]); // ghost not present
         let text = format!("hey {}", encode_mention(member_id(&ghost), "Ghost"));
-        assert_eq!(render_mentions_for_terminal(&state, &text), "hey @Ghost");
+        assert_eq!(render_mentions_raw(&state, &text), "hey @Ghost");
     }
 
     #[test]
@@ -8760,8 +12529,381 @@ mod mention_cli_tests {
         let alice = SigningKey::from_bytes(&[1u8; 32]);
         let state = state_with_members(&[(alice.clone(), SealedBytes::public(b"Alice".to_vec()))]);
         let msg = msg_with_text(format!("hi {}", encode_mention(member_id(&alice), "Alice")));
-        // The full display path wraps render_mentions_for_terminal.
+        // The full display path wraps render_mentions_raw.
         assert_eq!(message_display_text(&state, &msg), "hi @Alice");
+    }
+
+    // --- mentions (JSON `mentions`) ---
+
+    fn owner_vk() -> VerifyingKey {
+        SigningKey::from_bytes(&[0u8; 32]).verifying_key()
+    }
+
+    fn spans_of(state: &ChatRoomStateV1, text: &str) -> Vec<serde_json::Value> {
+        let (_, rendered) = render_mentions_with_spans(state, text);
+        mentions_json(state, &owner_vk(), &rendered)
+    }
+
+    /// Every span must cover exactly `@` plus the name the render produced, at
+    /// the offsets the rendered string really has, and the string must equal
+    /// what the plain renderer returns.
+    fn assert_spans_cover_rendered_names(
+        state: &ChatRoomStateV1,
+        text: &str,
+        expected_names: &[&str],
+    ) {
+        let (rendered, _) = render_mentions_with_spans(state, text);
+        assert_eq!(rendered, render_mentions_raw(state, text));
+        let spans = spans_of(state, text);
+        assert_eq!(spans.len(), expected_names.len(), "{spans:?}");
+        for (span, name) in spans.iter().zip(expected_names) {
+            let start = span["start"].as_u64().unwrap() as usize;
+            let end = span["end"].as_u64().unwrap() as usize;
+            assert_eq!(&rendered[start..end], format!("@{name}"), "{span}");
+        }
+    }
+
+    #[test]
+    fn mention_spans_cover_the_rendered_names_with_multibyte_text() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let bob = SigningKey::from_bytes(&[2u8; 32]);
+        let state = state_with_members(&[
+            (
+                alice.clone(),
+                SealedBytes::public("Zo\u{eb} \u{1f600}".as_bytes().to_vec()),
+            ),
+            (bob.clone(), SealedBytes::public(b"Bob".to_vec())),
+        ]);
+        let text = format!(
+            "\u{e9}t\u{e9} {} and {} then {}",
+            encode_mention(member_id(&alice), "old"),
+            encode_mention(member_id(&bob), "old"),
+            encode_mention(member_id(&alice), "old"),
+        );
+        assert_spans_cover_rendered_names(
+            &state,
+            &text,
+            &["Zo\u{eb} \u{1f600}", "Bob", "Zo\u{eb} \u{1f600}"],
+        );
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["member_id"], member_id(&alice).to_string());
+        assert_eq!(spans[0]["name_source"], "nickname");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(alice.verifying_key().as_bytes()).into_string()
+        );
+    }
+
+    #[test]
+    fn unresolved_members_report_the_snapshot_name_source() {
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[]);
+        let text = format!("hey {} bye", encode_mention(member_id(&ghost), "Ghost"));
+        assert_spans_cover_rendered_names(&state, &text, &["Ghost"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["member_id"], member_id(&ghost).to_string());
+        assert!(spans[0]["verifying_key"].is_null());
+        assert_eq!(spans[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_private_room_nickname_is_not_decrypted_so_the_snapshot_is_reported() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state = state_with_members(&[(
+            alice.clone(),
+            SealedBytes::private(vec![0xDE, 0xAD], [0u8; 12], 0, 5),
+        )]);
+        let text = format!("hi {}", encode_mention(member_id(&alice), "Snap"));
+        assert_spans_cover_rendered_names(&state, &text, &["Snap"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(alice.verifying_key().as_bytes()).into_string(),
+            "the member is known even though the nickname is not readable"
+        );
+    }
+
+    #[test]
+    fn short_and_legacy_references_resolve_the_same_way() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[(alice.clone(), SealedBytes::public(b"Alice".to_vec()))]);
+        let legacy = |sk: &SigningKey, name: &str| {
+            format!(
+                "@[{name}](rv:{})",
+                river_core::mention::member_id_to_hex(member_id(sk))
+            )
+        };
+        let short = spans_of(&state, &encode_mention(member_id(&alice), "old"));
+        let long = spans_of(&state, &legacy(&alice, "old"));
+        assert_eq!(short[0]["verifying_key"], long[0]["verifying_key"]);
+        assert_eq!(short[0]["name_source"], long[0]["name_source"]);
+        assert_eq!(long[0]["name_source"], "nickname");
+        // A member who is not in the room: the legacy id still names a member,
+        // the short label does not, and both render the snapshot.
+        let long = spans_of(&state, &legacy(&ghost, "Ghost"));
+        assert_eq!(long[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_member_without_a_nickname_record_gets_the_same_key_for_both_reference_forms() {
+        let carol = SigningKey::from_bytes(&[5u8; 32]);
+        // A member of the room with no `member_info` record.
+        let mut state =
+            state_with_members(&[(carol.clone(), SealedBytes::public(b"Carol".to_vec()))]);
+        state.member_info.member_info.clear();
+        let legacy = format!(
+            "@[Carol](rv:{})",
+            river_core::mention::member_id_to_hex(member_id(&carol))
+        );
+        let short = spans_of(&state, &encode_mention(member_id(&carol), "Carol"));
+        let long = spans_of(&state, &legacy);
+        let expected = bs58::encode(carol.verifying_key().as_bytes()).into_string();
+        assert_eq!(short[0]["verifying_key"], expected);
+        assert_eq!(long[0]["verifying_key"], expected);
+        assert_eq!(short[0]["name_source"], "snapshot");
+        assert_eq!(long[0]["name_source"], "snapshot");
+    }
+
+    #[test]
+    fn a_mention_of_the_room_owner() {
+        let owner_sk = SigningKey::from_bytes(&[0u8; 32]);
+        // With a public nickname record the owner's name is a nickname and the key
+        // is the owner's, though the owner is never among `members`.
+        let mut state =
+            state_with_members(&[(owner_sk.clone(), SealedBytes::public(b"Owner".to_vec()))]);
+        state.members.members.clear();
+        let text = encode_mention(member_id(&owner_sk), "old");
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "nickname");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(owner_vk().as_bytes()).into_string()
+        );
+        // Without one, it is the snapshot, still with the owner's key.
+        state.member_info.member_info.clear();
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        assert_eq!(
+            spans[0]["verifying_key"],
+            bs58::encode(owner_vk().as_bytes()).into_string()
+        );
+    }
+
+    #[test]
+    fn a_hostile_snapshot_is_reported_as_the_snapshot() {
+        let ghost = SigningKey::from_bytes(&[9u8; 32]);
+        let state = state_with_members(&[]);
+        let hostile = format!("https://evil.example/{}\n![x](y)", "a".repeat(500));
+        let text = format!("hi {}!", encode_mention(member_id(&ghost), &hostile));
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["name_source"], "snapshot");
+        let (rendered, _) = render_mentions_with_spans(&state, &text);
+        let end = spans[0]["end"].as_u64().unwrap() as usize;
+        assert_eq!(&rendered[end..], "!");
+    }
+
+    #[test]
+    fn adjacent_tokens_malformed_tokens_and_typed_at_signs() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let bob = SigningKey::from_bytes(&[2u8; 32]);
+        let state = state_with_members(&[
+            (alice.clone(), SealedBytes::public(b"Alice".to_vec())),
+            (bob.clone(), SealedBytes::public(b"Bob".to_vec())),
+        ]);
+        // Adjacent tokens.
+        let text = format!(
+            "{}{}",
+            encode_mention(member_id(&alice), "a"),
+            encode_mention(member_id(&bob), "b")
+        );
+        assert_spans_cover_rendered_names(&state, &text, &["Alice", "Bob"]);
+        let spans = spans_of(&state, &text);
+        assert_eq!(spans[0]["end"], spans[1]["start"]);
+        // A malformed token stays plain text and reports nothing.
+        assert!(spans_of(&state, "see @[Alice](rv:nothing and @[Bob").is_empty());
+        // A typed `@Alice` beside a real token: only the token is a mention.
+        let text = format!("@Alice and {}", encode_mention(member_id(&bob), "b"));
+        assert_spans_cover_rendered_names(&state, &text, &["Bob"]);
+        assert_eq!(spans_of(&state, &text)[0]["start"], 11);
+    }
+
+    #[test]
+    fn mention_spans_follow_a_renamed_member_not_the_snapshot() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state =
+            state_with_members(&[(alice.clone(), SealedBytes::public(b"NewName".to_vec()))]);
+        let text = format!("{} hi", encode_mention(member_id(&alice), "OldName"));
+        assert_spans_cover_rendered_names(&state, &text, &["NewName"]);
+    }
+
+    #[test]
+    fn message_json_carries_mentions_and_an_empty_array_without_any() {
+        let alice = SigningKey::from_bytes(&[1u8; 32]);
+        let state = state_with_members(&[(alice.clone(), SealedBytes::public(b"Alice".to_vec()))]);
+        let msg = msg_with_text(format!("hi {}", encode_mention(member_id(&alice), "Alice")));
+        let event = message_event_json(&state, &msg, &owner_vk(), false, &HashMap::new());
+        assert_eq!(event["content"], "hi @Alice");
+        // The current nickname equals the snapshot here; it is still a nickname.
+        assert_eq!(event["mentions"][0]["name_source"], "nickname");
+        assert_eq!(event["mentions"][0]["start"], 3);
+        assert_eq!(event["mentions"][0]["end"], 9);
+        let plain = message_event_json(
+            &state,
+            &msg_with_text("hello".into()),
+            &owner_vk(),
+            false,
+            &HashMap::new(),
+        );
+        assert_eq!(plain["mentions"], json!([]));
+        // The list path builds content and spans through the same function.
+        let (content, mentions) =
+            message_display_with_mentions(&state, &owner_vk(), &msg, &HashMap::new());
+        assert_eq!(content, event["content"]);
+        assert_eq!(serde_json::Value::Array(mentions), event["mentions"]);
+    }
+
+    // --- render_mentions_for_terminal_escaped (freenet/river#474) ---
+    //
+    // A mentioned member's nickname is exactly as attacker-controlled as the
+    // message author's: any member can set it, and a message mentioning them
+    // splices it into terminal output the same way the author's name does.
+    // One attacker, no second party needed — set your own nickname to a
+    // hostile payload and mention yourself.
+
+    #[test]
+    fn render_escaped_escapes_the_resolved_live_nickname() {
+        let eve = SigningKey::from_bytes(&[3u8; 32]);
+        let hostile = "\u{1b}[2J\rEve\u{7}";
+        let state = state_with_members(&[(eve.clone(), SealedBytes::public(hostile.into()))]);
+        let text = format!("hey {}", encode_mention(member_id(&eve), "OldName"));
+
+        let unescaped = render_mentions_raw(&state, &text);
+        assert_eq!(
+            unescaped,
+            format!("hey @{hostile}"),
+            "sanity: the raw (JSON/persistence) path is unaffected by this fix"
+        );
+
+        let escaped = render_mentions_for_terminal_escaped(&state, &text);
+        assert!(
+            !escaped.contains('\u{1b}') && !escaped.contains('\r') && !escaped.contains('\u{7}'),
+            "raw control bytes must not reach the terminal: {escaped:?}"
+        );
+        assert_eq!(
+            escaped,
+            format!("hey @{}", crate::deputies::escape_nickname_inline(hostile))
+        );
+    }
+
+    /// The snapshot-fallback branch (unknown member, or a private-room
+    /// nickname `render_mentions_raw` never decrypts) is JUST AS
+    /// attacker-controlled as the resolved-live-nickname branch above: the
+    /// token's `display_name` is whatever bytes sit between `[` and `]` in
+    /// the wire token, which `try_parse_token_at` accepts with no charset
+    /// restriction. The token is built BY HAND here, not via `encode_mention`
+    /// — that helper's own `sanitize_name` strips control characters at
+    /// AUTHORING time, which is exactly the gap: a hostile client (or a
+    /// stdlib bump that changes the outgoing encoder) can put a raw token on
+    /// the wire directly, and the PARSER must not depend on the encoder
+    /// having been polite.
+    #[test]
+    fn render_escaped_escapes_the_snapshot_fallback_name_too() {
+        let ghost = SigningKey::from_bytes(&[9u8; 32]); // not in room state
+        let hostile = "\u{1b}[2J\rGhost\u{7}";
+        let state = state_with_members(&[]);
+        let text = format!(
+            "hey @[{hostile}]({}{})",
+            river_core::mention::REF_SCHEME,
+            river_core::mention::member_id_to_short(member_id(&ghost))
+        );
+
+        let escaped = render_mentions_for_terminal_escaped(&state, &text);
+        assert!(
+            !escaped.contains('\u{1b}') && !escaped.contains('\r') && !escaped.contains('\u{7}'),
+            "raw control bytes in the snapshot fallback must not reach the \
+             terminal: {escaped:?}"
+        );
+        assert_eq!(
+            escaped,
+            format!("hey @{}", crate::deputies::escape_nickname_inline(hostile))
+        );
+    }
+
+    /// End-to-end through the message-display helpers actually wired into
+    /// `output_message` / `message list`: a message mentioning a member whose
+    /// LIVE nickname is an ANSI/CR/bell payload must render escaped through
+    /// `message_display_text_for_terminal` (the human path), while
+    /// `message_display_text_with_secrets` (the JSON/persistence path) must
+    /// stay byte-identical to the raw mention substitution — mirroring the
+    /// author/JSON split this whole PR is built on.
+    #[test]
+    fn message_display_text_for_terminal_escapes_mentioned_nickname_json_stays_raw() {
+        let eve = SigningKey::from_bytes(&[3u8; 32]);
+        let hostile = "\u{1b}[2J\rEve\u{7}";
+        let state = state_with_members(&[(eve.clone(), SealedBytes::public(hostile.into()))]);
+        let msg = msg_with_text(format!("hi {}", encode_mention(member_id(&eve), "OldName")));
+
+        let terminal = message_display_text_for_terminal(&state, &msg, &HashMap::new());
+        assert!(
+            !terminal.contains('\u{1b}') && !terminal.contains('\r') && !terminal.contains('\u{7}'),
+            "raw control bytes must not reach the terminal: {terminal:?}"
+        );
+
+        let json_path = message_display_text_with_secrets(&state, &msg, &HashMap::new());
+        assert_eq!(
+            json_path,
+            format!("hi @{hostile}"),
+            "the JSON/persistence path must carry the raw mentioned nickname \
+             byte-for-byte"
+        );
+    }
+
+    /// A REPLY's preview goes through mention rendering too (it quotes
+    /// another message's text), so the third injection site — the quoted
+    /// message mentions the hostile-nicknamed member — must also be closed.
+    /// `reply_prefix_display` (terminal) must escape it via
+    /// `preview_for_terminal`; `reply_to_json` (JSON/bridge) must keep the
+    /// raw `preview` byte-identical.
+    #[test]
+    fn reply_preview_escapes_mentioned_nickname_for_terminal_json_stays_raw() {
+        let bob = SigningKey::from_bytes(&[4u8; 32]);
+        let eve = SigningKey::from_bytes(&[3u8; 32]);
+        let hostile = "\u{1b}[2J\rEve\u{7}";
+        let mut state = state_with_members(&[(eve.clone(), SealedBytes::public(hostile.into()))]);
+        let reply = reply_quoting(
+            &mut state,
+            &bob,
+            &format!("see {}", encode_mention(member_id(&eve), "OldName")),
+        );
+
+        let ctx = reply_context_display(&state, &reply);
+        let ReplyContextDisplay::Quote {
+            preview,
+            preview_for_terminal,
+            ..
+        } = &ctx
+        else {
+            panic!("expected a resolved quote, got {ctx:?}");
+        };
+        assert_eq!(
+            preview,
+            &format!("see @{hostile}"),
+            "the JSON/persistence preview must carry the raw mentioned \
+             nickname byte-for-byte"
+        );
+
+        let terminal = reply_prefix_display(&ctx);
+        assert!(
+            !terminal.contains('\u{1b}') && !terminal.contains('\r') && !terminal.contains('\u{7}'),
+            "raw control bytes in a reply preview's mention must not reach \
+             the terminal: {terminal:?}"
+        );
+        assert_eq!(
+            preview_for_terminal,
+            &format!("see @{}", crate::deputies::escape_nickname_inline(hostile))
+        );
     }
 
     #[test]
@@ -8922,7 +13064,7 @@ mod mention_cli_tests {
                     room_owner: MemberId::from(&alice.verifying_key()),
                     author: MemberId::from(&alice.verifying_key()),
                     content: body,
-                    time: SystemTime::UNIX_EPOCH,
+                    time: SystemTime::UNIX_EPOCH.into(),
                 },
                 &alice,
             );
@@ -8937,7 +13079,7 @@ mod mention_cli_tests {
                         "SNAPSHOT AUTHOR MUST NOT RENDER".to_string(),
                         "SNAPSHOT PREVIEW MUST NOT RENDER".to_string(),
                     ),
-                    time: SystemTime::UNIX_EPOCH,
+                    time: SystemTime::UNIX_EPOCH.into(),
                 },
                 &sender,
             );
@@ -8993,7 +13135,7 @@ mod mention_cli_tests {
                     nonce,
                     3,
                 ),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             &alice,
         );
@@ -9007,7 +13149,7 @@ mod mention_cli_tests {
                     "SNAPSHOT AUTHOR MUST NOT RENDER".to_string(),
                     "SNAPSHOT PREVIEW MUST NOT RENDER".to_string(),
                 ),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             &sender,
         );
@@ -9055,7 +13197,7 @@ mod mention_cli_tests {
                     REPLY_CONTENT_VERSION,
                     vec![0xff, 0x00, 0xff],
                 ),
-                time: SystemTime::UNIX_EPOCH,
+                time: SystemTime::UNIX_EPOCH.into(),
             },
             &sender,
         );
@@ -9076,8 +13218,11 @@ mod mention_cli_tests {
             author_id: "ALICE123".to_string(),
             message_id: "42".to_string(),
             preview: "hello".to_string(),
+            preview_for_terminal: "hello".to_string(),
         };
-        assert_eq!(reply_prefix_display(&quote), "[reply to Alice: hello] ");
+        // Escaped and quoted for the terminal (freenet/river#474) — see
+        // `display_nickname`. The JSON author below stays the bare string.
+        assert_eq!(reply_prefix_display(&quote), "[reply to \"Alice\": hello] ");
         assert_eq!(
             reply_to_json(&quote),
             Some(json!({
@@ -9097,6 +13242,46 @@ mod mention_cli_tests {
 
         assert_eq!(reply_prefix_display(&ReplyContextDisplay::NotAReply), "");
         assert_eq!(reply_to_json(&ReplyContextDisplay::NotAReply), None);
+    }
+
+    /// A member's nickname is attacker-controlled — any room member sets
+    /// their own — so a nickname carrying ANSI escapes, a bare CR, or a bell
+    /// must not reach the terminal unescaped (freenet/river#474): unescaped,
+    /// it can rewrite prior terminal output, hide/replace text via `\r`, or
+    /// beep. `reply_prefix_display` (the terminal path) must render it
+    /// escaped, while `reply_to_json` (the JSON/bridge path, and the same
+    /// value persisted into `ReplyContentV1`) must carry the BYTE-IDENTICAL
+    /// raw value: JSON's own string escaping already makes it safe there, and
+    /// escaping it a second time would corrupt the data for any consumer.
+    #[test]
+    fn reply_author_ansi_escapes_are_escaped_for_terminal_and_raw_in_json() {
+        let hostile = "\u{1b}[2J\rEve\u{7}";
+        let quote = ReplyContextDisplay::Quote {
+            author: hostile.to_string(),
+            author_id: "EVE123".to_string(),
+            message_id: "1".to_string(),
+            preview: "hi".to_string(),
+            preview_for_terminal: "hi".to_string(),
+        };
+
+        let text = reply_prefix_display(&quote);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\r') && !text.contains('\u{7}'),
+            "raw control bytes must not reach the terminal: {text:?}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "[reply to {}: hi] ",
+                crate::deputies::display_nickname(hostile)
+            )
+        );
+
+        let json = reply_to_json(&quote).unwrap();
+        assert_eq!(
+            json["author"], hostile,
+            "the JSON path must carry the raw nickname byte-for-byte"
+        );
     }
 }
 
@@ -9230,7 +13415,7 @@ mod authorize_send_tests {
                 room_owner: MemberId::from(owner_vk),
                 author: super::author_member_id(&owner),
                 content,
-                time: std::time::SystemTime::now(),
+                time: std::time::SystemTime::now().into(),
             },
             &owner,
         );
@@ -9290,6 +13475,227 @@ mod authorize_send_tests {
             err.contains("Owner should not be included"),
             "unexpected rejection reason: {err}"
         );
+    }
+
+    /// Every path that sends a room message (text, reply, edit, delete,
+    /// reactions, the join event of an accepted invitation) refuses a banned sender and does not report as sent a
+    /// message its local apply drops. Pinned by source, since each path is an
+    /// async network method.
+    #[test]
+    fn every_message_send_path_refuses_banned_senders_and_dropped_messages() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        for signature in [
+            "pub async fn send_message_with_key(",
+            "pub async fn send_message(",
+            "pub async fn send_reply(",
+            "pub async fn edit_message(",
+            "pub async fn delete_message(",
+            "pub async fn add_reaction(",
+            "pub async fn remove_reaction(",
+            "pub async fn accept_invitation_struct(",
+        ] {
+            let body = method_body(&code, signature)
+                .unwrap_or_else(|| panic!("{signature} is missing from the scanned source"));
+            if signature != "pub async fn send_message_with_key(" {
+                assert!(
+                    body.contains("refuse_banned_sender("),
+                    "{signature} does not refuse a banned sender"
+                );
+            }
+            assert!(
+                body.contains("refuse_if_dropped("),
+                "{signature} does not check that its local apply kept the message"
+            );
+        }
+    }
+
+    /// A refused invitation accept stores nothing: `accept_invitation_struct`
+    /// runs every refusal (banned invitee, failed local apply, dropped join
+    /// event) before its first storage write, so a retry is not caught by the
+    /// re-accept guard. Pinned by source order, since the method needs a node;
+    /// the refusal itself is `a_banned_invitee_is_refused_before_accepting`.
+    #[test]
+    fn a_refused_accept_stores_nothing() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        let body = method_body(&code, "pub async fn accept_invitation_struct(")
+            .expect("accept_invitation_struct is missing from the scanned source");
+        let first_write = [
+            "self.storage.add_room_with_invitation_secrets(",
+            ".store_authorized_member(",
+            ".update_self_nickname(",
+            ".update_room_state(",
+        ]
+        .iter()
+        .map(|w| {
+            body.find(w)
+                .unwrap_or_else(|| panic!("accept_invitation_struct no longer calls {w}"))
+        })
+        .min()
+        .unwrap();
+        for refusal in [
+            "refuse_banned_sender(",
+            ".apply_delta(",
+            "refuse_if_dropped(",
+        ] {
+            let at = body
+                .find(refusal)
+                .unwrap_or_else(|| panic!("accept_invitation_struct no longer calls {refusal}"));
+            assert!(
+                at < first_write,
+                "{refusal} must run before accept_invitation_struct stores anything"
+            );
+        }
+    }
+
+    /// An invitee the room already bans is refused at accept, with the
+    /// reason, before anything is stored or sent.
+    #[test]
+    fn a_banned_invitee_is_refused_before_accepting() {
+        use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+        let owner = key(1);
+        let invitee = key(2);
+        let owner_vk = owner.verifying_key();
+        let owner_id = MemberId::from(&owner_vk);
+        let mut state = room(&owner, &[]);
+        state.configuration.configuration.max_user_bans = 10;
+        state.bans = BansV1(vec![AuthorizedUserBan::new(
+            UserBan {
+                owner_member_id: owner_id,
+                banned_at: std::time::SystemTime::UNIX_EPOCH.into(),
+                banned_user: MemberId::from(&invitee.verifying_key()),
+            },
+            owner_id,
+            &owner,
+        )]);
+        let err = super::refuse_banned_sender(&state, &owner_vk, &invitee.verifying_key())
+            .expect_err("a banned invitee must be refused");
+        assert!(err.to_string().contains("banned"), "{err}");
+        assert!(
+            super::refuse_banned_sender(&room(&owner, &[]), &owner_vk, &invitee.verifying_key())
+                .is_ok(),
+            "an invitee nobody banned is not refused"
+        );
+    }
+
+    #[test]
+    fn a_grant_by_a_member_held_as_ban_evidence_does_not_count_as_deputy() {
+        let owner = key(1);
+        let appointer = key(2);
+        let deputy = key(3);
+        let mut state = room(&owner, &[&appointer, &deputy]);
+        let mut info =
+            MemberInfo::new_public(MemberId::from(&appointer.verifying_key()), 1, "a".into());
+        info.deputies = vec![MemberId::from(&deputy.verifying_key())];
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(info, &appointer));
+        let owner_id = MemberId::from(&owner.verifying_key());
+        let deputy_id = MemberId::from(&deputy.verifying_key());
+        assert!(super::is_deputy_of_a_present_appointer(
+            &state, owner_id, deputy_id
+        ));
+        // The appointer leaves `members` and is kept as ban evidence.
+        let appointer_id = MemberId::from(&appointer.verifying_key());
+        let record = state
+            .members
+            .members
+            .iter()
+            .find(|m| m.member.id() == appointer_id)
+            .cloned()
+            .unwrap();
+        state
+            .members
+            .members
+            .retain(|m| m.member.id() != appointer_id);
+        state.ban_evidence.members.push(record);
+        assert!(!super::is_deputy_of_a_present_appointer(
+            &state, owner_id, deputy_id
+        ));
+    }
+
+    /// Name resolution for `ban`, `set-deputy` / `revoke-deputy` and outgoing
+    /// mentions reads only the owner's and present members' `member_info`.
+    #[test]
+    fn name_resolution_reads_only_present_members() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        for signature in [
+            "fn ban_preflight(",
+            "async fn update_own_deputies(",
+            "pub(crate) fn resolve_outgoing_mentions(",
+        ] {
+            let body = method_body(&code, signature)
+                .unwrap_or_else(|| panic!("{signature} is missing from the scanned source"));
+            assert!(
+                body.contains("member_infos_of_present_members("),
+                "{signature} does not filter to present members"
+            );
+            assert!(
+                !body.contains("&room_state.member_info.member_info"),
+                "{signature} reads every member_info record"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_message_is_refused() {
+        let owner = key(1);
+        let state = room(&owner, &[]);
+        let message = river_core::room_state::message::AuthorizedMessageV1::new(
+            river_core::room_state::message::MessageV1 {
+                room_owner: MemberId::from(&owner.verifying_key()),
+                author: MemberId::from(&owner.verifying_key()),
+                content: river_core::room_state::message::RoomMessageBody::public("hi".into()),
+                time: std::time::SystemTime::UNIX_EPOCH.into(),
+            },
+            &owner,
+        );
+        assert!(super::refuse_if_dropped(&state, &message.id()).is_err());
+        let mut kept = state.clone();
+        kept.recent_messages.messages.push(message.clone());
+        assert!(super::refuse_if_dropped(&kept, &message.id()).is_ok());
+    }
+
+    /// freenet/river#702: a banned member is refused with the reason, even
+    /// with stored rejoin credentials, instead of sending a message the room
+    /// contract drops. Covers both a member still listed (the ban has not been
+    /// applied to this copy yet) and one already removed, whose record the
+    /// room keeps as ban evidence.
+    #[test]
+    fn banned_member_is_refused_with_the_reason() {
+        use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+        let owner = key(1);
+        let member = key(2);
+        let owner_vk = owner.verifying_key();
+        let owner_id = MemberId::from(&owner_vk);
+        let mut state = room(&owner, &[&member]);
+        state.configuration.configuration.max_user_bans = 10;
+        state.bans = BansV1(vec![AuthorizedUserBan::new(
+            UserBan {
+                owner_member_id: owner_id,
+                banned_at: std::time::SystemTime::UNIX_EPOCH.into(),
+                banned_user: MemberId::from(&member.verifying_key()),
+            },
+            owner_id,
+            &owner,
+        )]);
+        let rejoin = MembersDelta::new(state.members.members.clone());
+        for (label, state) in [
+            ("listed", state.clone()),
+            ("removed", {
+                let mut s = state.clone();
+                s.post_apply_cleanup(&ChatRoomParametersV1 { owner: owner_vk })
+                    .unwrap();
+                s
+            }),
+        ] {
+            let err = authorize_send(&state, &owner_vk, &member.verifying_key(), Some(&rejoin))
+                .expect_err("a banned member must be refused");
+            assert!(err.to_string().contains("banned"), "{label}: {err}");
+        }
     }
 
     /// The ordinary case must keep working: a listed member sends with no
@@ -9458,9 +13864,9 @@ mod authorize_send_tests {
 
     /// Production source, plus any structural problems found while separating
     /// it from test code.
-    struct Production {
-        source: String,
-        problems: Vec<String>,
+    pub(super) struct Production {
+        pub(super) source: String,
+        pub(super) problems: Vec<String>,
     }
 
     /// `src` with every `#[cfg(test)]` item removed, so a source pin scans
@@ -9490,7 +13896,7 @@ mod authorize_send_tests {
     /// So: lex past comments, normal strings, raw strings and char literals,
     /// tracking `{}`/`[]`/`()` depth, and end the item at its matching `}` or
     /// its top-level `;`.
-    fn production_source(src: &str) -> Production {
+    pub(super) fn production_source(src: &str) -> Production {
         let mut out = String::new();
         let mut problems = Vec::new();
         let mut rest = src;
@@ -9645,7 +14051,7 @@ mod authorize_send_tests {
     /// an INLINE block comment (`/* authorize_send(..)?; */` mid-line) would
     /// still match. Scoping the search to the send path (below) is what makes
     /// that a narrow gap rather than an open door.
-    fn strip_comment_lines(src: &str) -> String {
+    pub(super) fn strip_comment_lines(src: &str) -> String {
         let mut out: Vec<&str> = Vec::new();
         let mut in_block = false;
         for line in src.lines() {
@@ -9677,14 +14083,14 @@ mod authorize_send_tests {
     /// occurrence of the call, so lifting the guard out of the send path into
     /// an unrelated sibling left the pin green while `send_message_with_key`
     /// ran unguarded.
-    fn method_body<'a>(src: &'a str, signature: &str) -> Option<&'a str> {
+    pub(super) fn method_body<'a>(src: &'a str, signature: &str) -> Option<&'a str> {
         let start = src.find(signature)?;
         let rest = &src[start..];
         let end = rest.find("\n    }")?;
         Some(&rest[..end])
     }
 
-    fn squash(s: &str) -> String {
+    pub(super) fn squash(s: &str) -> String {
         s.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
@@ -10046,5 +14452,1906 @@ pub(crate) fn unseal_nickname_display(",
     #[test]
     fn pin_accepts_the_unmutated_source() {
         assert!(membership_guard_violations(include_str!("api.rs")).is_empty());
+    }
+
+    /// `output_reaction_change`, `output_deletion`, and `output_message` each
+    /// resolve a member's nickname (attacker-controlled — any room member sets
+    /// their own, freenet/river#474) and print it to BOTH a human terminal
+    /// line and a JSON field. The human line must escape it via
+    /// `display_nickname`; the JSON field must stay raw (JSON's own string
+    /// escaping already makes it safe there, and escaping it again would
+    /// corrupt the value for a bridge/consumer). Reuses `production_source`
+    /// (defined above in this module) so `#[cfg(test)]` content — including
+    /// this test's own literals — cannot satisfy the counts.
+    #[test]
+    fn terminal_nickname_sites_escape_human_output_and_leave_json_raw() {
+        let p = production_source(include_str!("api.rs"));
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let src = &p.source;
+
+        // `reaction_event_line` and `deletion_event_line` share the same shape:
+        // escape a *derived* `display_name`. Their JSON arms delegate to a
+        // payload builder that unseals its own nickname and keeps it raw, so the
+        // escaped value can never reach the JSON.
+        assert_eq!(
+            src.matches("let display_name = crate::deputies::display_nickname(&display_name);")
+                .count(),
+            2,
+            "expected exactly one escaped human display_name in each of \
+             output_reaction_change and output_deletion"
+        );
+        // `output_message`'s human branch makes its own separate
+        // `unseal_nickname_display` call (distinct from the JSON branch's),
+        // so it can be escaped inline.
+        assert_eq!(
+            src.matches("crate::deputies::display_nickname(&unseal_nickname_display(")
+                .count(),
+            1,
+            "expected output_message's human branch to escape its own nickname call"
+        );
+        // All three JSON payload builders must still emit the nickname
+        // UNescaped. They were split out of the `OutputFormat::Json` arms of
+        // these three functions (freenet/river#679) so the emitted object could
+        // be tested directly; the raw-vs-escaped split they pin is unchanged.
+        assert_eq!(
+            src.matches("\"nickname\": nickname,").count(),
+            3,
+            "expected reaction_event_json, deletion_event_json, and \
+             message_event_json to each emit the nickname raw; \
+             the pin would pass vacuously if this drifted to 0"
+        );
+    }
+
+    /// This PR (freenet/river#474) exists because a `println!` path was
+    /// missed reaching for a RAW (unescaped) content/nickname helper — TWICE:
+    /// once for the direct author/nickname case, once for the `@mention`
+    /// substitution case. Rather than trust that every future `Human` arm
+    /// remembers to pick the escaped sibling, scan every
+    /// `OutputFormat::Human => { ... }` arm in production `api.rs` (brace-
+    /// matched via `end_of_item`, so nested braces/strings/comments can't
+    /// desynchronize the scan) and assert NONE of them calls either RAW
+    /// helper directly.
+    #[test]
+    fn human_output_arms_never_call_a_raw_content_or_mention_helper() {
+        const ANCHOR: &str = "OutputFormat::Human => {";
+        const RAW_HELPERS: [&str; 2] =
+            ["render_mentions_raw(", "message_display_text_with_secrets("];
+
+        let p = production_source(include_str!("api.rs"));
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let src = &p.source;
+
+        let mut idx = 0usize;
+        let mut arms_checked = 0usize;
+        while let Some(rel) = src[idx..].find(ANCHOR) {
+            let open_brace = idx + rel + ANCHOR.len() - 1; // index of the `{`
+            let len = end_of_item(&src[open_brace..]).unwrap_or_else(|| {
+                panic!("unterminated `OutputFormat::Human` arm at byte {open_brace}; the pin cannot scan it")
+            });
+            let body = &src[open_brace..open_brace + len];
+            for helper in RAW_HELPERS {
+                assert!(
+                    !body.contains(helper),
+                    "a Human println arm calls the RAW helper `{helper}` \
+                     directly -- this exact miss is what freenet/river#474 \
+                     was about, twice. Arm body:\n{body}"
+                );
+            }
+            arms_checked += 1;
+            idx = open_brace + len;
+        }
+        assert!(
+            arms_checked >= 3,
+            "expected to find every `OutputFormat::Human` arm in api.rs \
+             (output_message, output_reaction_change, output_deletion); \
+             found {arms_checked} -- the pin may be scanning the wrong \
+             region and would pass vacuously"
+        );
+    }
+}
+
+/// The response-multiplexing pin.
+///
+/// The defect this exists for is not any one call site. riverctl and the node
+/// share one WebSocket connection and the node multiplexes every response onto
+/// it, so a response that is not the answer to the request just sent can arrive
+/// first. `send_message_with_key` was the FOURTH call site found taking that
+/// first message as its answer, and each of the three earlier fixes was written
+/// at one site and left every other site doing the old thing. Nothing said how
+/// many sites there were, so the class kept coming back.
+///
+/// So this pin binds the CLASS rather than any one site, in four directions:
+///
+///   1. every path in [`UPDATE_SEND_PATHS`] waits for its answer through
+///      `await_update_response`, searched in that function's own body. That is
+///      seven of the eight production sends, not all of them:
+///      `accept_invitation_struct`'s join delta still reads raw and is
+///      freenet/river#690's;
+///   2. the number of `ContractRequest::Update` sends is accounted for;
+///   3. the number of `.recv()` calls is accounted for;
+///   4. the number of times the connection lock is TAKEN is accounted for.
+///
+/// Checks 2 to 4 count occurrences of a string in the production source. They
+/// are tripwires, not proofs, and the difference is worth being exact about
+/// because an earlier version of check 3 counted the literal `web_api.recv()`
+/// and a reviewer walked a new raw read straight past it by naming the guard
+/// something else. A count keyed on a caller-chosen name is a spelling ban
+/// wearing a count's clothes.
+///
+/// So: check 2 counts the spelling `ContractRequest::Update {`, and a send
+/// written as `Update { .. }` after a `use` import, or built by a shared
+/// helper, is invisible to it. Check 4 is the backstop for exactly that.
+/// `self.web_api` is private to this file and taking the lock is the only way
+/// to reach the connection at all, so a new site must appear there whether it
+/// reads, sends, or both.
+///
+/// Three residuals, stated rather than papered over:
+///   * the counts are NET. Converting one raw read to a waiter (a #690 fix)
+///     while adding a new raw read elsewhere leaves the total unchanged. The
+///     inventory below is prose, so nothing machine-checks WHICH site moved.
+///   * `strip_comment_lines` removes whole comment lines only, so a wait
+///     disabled with an inline `/* ... */` on a line that also carries live
+///     code still satisfies check 1. Inherited from the membership pin, which
+///     documents it; narrow because check 1 is scoped to each send path's body.
+///   * none of this says a classifier is CORRECT, only which code is routed
+///     through one. The classifiers are covered by `subscribe_handshake_tests`
+///     and the loop by `await_response_tests`.
+#[cfg(test)]
+mod response_multiplexing_pin {
+    use super::authorize_send_tests::{
+        method_body, production_source, squash, strip_comment_lines,
+    };
+
+    /// Every production `.recv()` on the shared connection.
+    ///
+    /// One of them IS the `ResponseSource` impl `await_response` reads through;
+    /// the other nine are sites the fix has not reached. All ten are listed
+    /// rather than only the unreached ones, so the constant can be audited by
+    /// walking the list. Note a plain `grep -c` over the file does NOT give 10:
+    /// it also counts the meta-tests' own string literals, which the pin strips
+    /// with `production_source` before counting.
+    ///
+    /// Listed rather than merely counted, so that the number is auditable and
+    /// so that lowering it is a decision somebody made on purpose:
+    ///
+    ///  1. the `ResponseSource` impl `await_response` reads through: the one
+    ///     sanctioned reader.
+    ///  2. `NodePointerIo::get_pointer` -- already loops and steps over, but
+    ///     answers `PointerFetch::Unreachable` rather than an error, so it
+    ///     cannot use a waiter whose failure mode is `Result`.
+    ///  3. `subscribe_to_contract` -- already loops on `classify_subscribe_response`.
+    ///  4. the streaming monitor's subscribe loop -- same, and it QUEUES what it
+    ///     steps over instead of dropping it.
+    ///  5. the monitor loop's 500ms drain -- deliberately reads whatever is there.
+    ///  6. `create_room` -- freenet/river#690.
+    ///  7. `put_room_state` -- #690.
+    ///  8. `try_get_state` -- #690.
+    ///  9. `accept_invitation_struct`'s join delta -- #690.
+    /// 10. `ensure_room_migrated` -- #690.
+    ///
+    /// `migrate_room_to_new_contract` was the eleventh. freenet/river#689 moved
+    /// it onto `await_migration_and_record`, which is pinned in
+    /// `CLASSIFIER_WIRING` below.
+    ///
+    /// 6 through 10 are deliberately outside this change, but NOT all for the
+    /// same reason, and an earlier version of this comment gave one reason for
+    /// all of them.
+    ///
+    /// Four of them are TOLERANT: `put_room_state`, `try_get_state`, the join
+    /// delta and `ensure_room_migrated` fold an unrelated response into a
+    /// success or a "not found" rather than into an error, so fixing one
+    /// changes what counts as success. That is a different risk class from
+    /// stepping over a message that is not ours.
+    ///
+    /// The fifth is FATAL, like the ten #688 converted, and is held back
+    /// for its own reason:
+    ///   * `create_room` errors on an unrelated response, and additionally
+    ///     reports "Contract key mismatch" for a notification carrying another
+    ///     key, which is the v0.2.135 failure shape and still live. Converting
+    ///     it means reconciling success arms that persist DIFFERENT things:
+    ///     the `PutResponse` arm stores invitation secrets
+    ///     (`add_room_with_invitation_secrets`) and the bare-`Ok` arm does not
+    ///     (`add_room`), so a room created down the second path silently loses
+    ///     them. That is a behaviour decision, not a mechanical conversion.
+    ///
+    /// Lowering this number further is #690's job.
+    const DIRECT_CONNECTION_READS: usize = 10;
+
+    /// Production references to the connection field, and locks taken on it.
+    ///
+    /// TWO counts, because one is not enough and the reason is worth writing
+    /// down. An earlier version of this pin counted only
+    /// `self.web_api.lock().await` and its comment claimed that was "the one
+    /// count not keyed on a caller-chosen name", on the grounds that the field
+    /// is private. Private is not the same as unaliasable: the field is an
+    /// `Arc<Mutex<WebApi>>`, so
+    ///
+    /// ```ignore
+    /// let api = self.web_api.clone();
+    /// let mut conn = api.lock().await;
+    /// ```
+    ///
+    /// reaches the connection under a name of the writer's choosing and was
+    /// invisible to all four checks. A reviewer defeated it that way, and the
+    /// file ALREADY contains the pattern: `NodePointerIo` holds
+    /// `&'a Arc<Mutex<WebApi>>` and is handed `&self.web_api` at its
+    /// construction site.
+    ///
+    /// So: every path to the connection has to NAME THE FIELD at least once,
+    /// which `FIELD_REFERENCES` counts, and has to TAKE THE LOCK, which
+    /// `CONNECTION_ACQUISITIONS` counts regardless of receiver. The Arc-clone
+    /// shape moves both.
+    ///
+    /// Measured against evasion shapes rather than argued. Planting each into
+    /// production source and running the live pin:
+    ///
+    /// | shape | caught by |
+    /// |---|---|
+    /// | cloned `Arc`, locked under another name | field, lock |
+    /// | `try_lock()`, no await at all | field ONLY |
+    /// | `tokio::sync::Mutex::lock(&self.web_api).await` | field, recv |
+    /// | helper accessor returning the `Arc`, two users | field, lock, recv |
+    ///
+    /// The `try_lock` row is why both counts run rather than whichever looks
+    /// stronger: it moves no lock count and no recv count, and the field count
+    /// is the only thing that sees it.
+    ///
+    /// Residual, since claiming completeness here is what went wrong twice
+    /// already: these are still string counts, and they are NET, so a
+    /// one-for-one swap passes. The check that would actually bind this is not
+    /// a count at all: make the raw connection unreachable by wrapping it in a
+    /// type whose only methods are the waiters. That is freenet/river#692.
+    ///
+    /// One of them (and one of the field references) is `send_and_await`, the seam
+    /// `crate::shortkey` waits through.
+    const CONNECTION_ACQUISITIONS: usize = 22;
+
+    /// See [`CONNECTION_ACQUISITIONS`]. One higher than the lock count, because
+    /// `NodePointerIo` is handed a borrow of the field rather than locking it
+    /// at the construction site.
+    const FIELD_REFERENCES: usize = 23;
+
+    /// Production sends of a `ContractRequest::Update`: the eight routed
+    /// through `await_update_response` below, plus `accept_invitation_struct`'s
+    /// join delta, which is #690's.
+    const UPDATE_SENDS: usize = 9;
+
+    /// The non-update paths routed through a waiter, and the needle each must
+    /// still contain.
+    ///
+    /// `UPDATE_SEND_PATHS` below covers the seven update sends; these are the
+    /// republish PUT, the two GETs, and the migration PUT (freenet/river#689).
+    /// Without them `republish_room` could be rewired to
+    /// `|_| Some(Ok(PutAck::Stored))`, accepting ANY response as a successful
+    /// republish, and every test would stay green: `classify_put_response` has
+    /// its own unit tests, but nothing said `republish_room` still calls it.
+    /// That is the same gap as the untested loop, one level along, and it is
+    /// the third time this shape has been found in this change.
+    const CLASSIFIER_WIRING: &[(&str, &str)] = &[
+        (
+            "pub async fn republish_room(",
+            "classify_put_response(&contract_key,",
+        ),
+        (
+            "async fn get_state_from_contract(",
+            "await_get_response(&mutweb_api,id,",
+        ),
+        (
+            "pub async fn accept_invitation_struct(",
+            "await_get_response(",
+        ),
+        // freenet/river#689: the migration PUT persists a contract key, so it
+        // must keep waiting through the helper that matches the answer on the
+        // key it sent and stores only that key.
+        (
+            "async fn migrate_room_to_new_contract(",
+            "await_migration_and_record(&self.storage,&mutweb_api,room_owner_key,&new_contract_key",
+        ),
+    ];
+
+    /// Every path that sends a contract update and must wait for the answer
+    /// through the shared waiter.
+    const UPDATE_SEND_PATHS: &[&str] = &[
+        "pub async fn send_message_with_key(",
+        "pub async fn send_message(",
+        "pub async fn send_state_delta(",
+        "    async fn send_delta(",
+        "pub async fn set_nickname(",
+        "pub async fn ban_member_with_safety(",
+        "pub async fn sponsor_member(",
+        "pub async fn update_config(",
+    ];
+
+    /// Every multiplexing invariant `src` violates, empty when it is clean.
+    pub(super) fn response_multiplexing_violations(src: &str) -> Vec<String> {
+        let production = production_source(src);
+        let mut problems = production.problems;
+        let code = strip_comment_lines(&production.source);
+
+        // Anti-vacuity. If the stripper ever eats the waiters, or they are
+        // renamed, every check below would pass having scanned nothing.
+        // Anchors name the FUNCTION, never the shape of its signature: making
+        // the waiters generic turned `(` into `<`, and an anchor that had
+        // encoded the shape went red for a rename that never happened.
+        for anchor in [
+            "async fn await_response",
+            "async fn await_update_response",
+            "async fn await_get_response",
+            // The one sanctioned reader. Without it the count in check 3 could
+            // be satisfied by ten UNSANCTIONED reads.
+            "impl ResponseSource for",
+        ] {
+            if !code.contains(anchor) {
+                problems.push(format!(
+                    "`{anchor}` is missing from the scanned production source, so \
+                     this pin would pass vacuously"
+                ));
+            }
+        }
+        // Returning early on purpose: if the anchors are gone the scan is
+        // broken, and checks 1 to 3 below would then report "clean" about
+        // source they never looked at. One loud problem beats three quiet
+        // passes.
+        if !problems.is_empty() {
+            return problems;
+        }
+
+        // 1. Each send path waits through the shared waiter, searched in that
+        //    function's own body: an unscoped search is satisfied by ANY
+        //    occurrence, so lifting the wait into a sibling would leave the pin
+        //    green while the send path read the connection raw.
+        for sig in UPDATE_SEND_PATHS {
+            match method_body(&code, sig) {
+                Some(body) => {
+                    if !squash(body).contains("await_update_response(&mutweb_api,&contract_key)") {
+                        problems.push(format!(
+                            "`{sig}` sends a contract update but does not await the \
+                             answer through `await_update_response`. Reading the \
+                             first message off the shared connection as the answer \
+                             is freenet-core#4970, and it is what made the freenet \
+                             v0.2.135 release announcement report a failure for a \
+                             message that had already landed."
+                        ));
+                    }
+                }
+                None => problems.push(format!(
+                    "could not isolate `{sig}`; re-check this pin against the \
+                     function's new shape."
+                )),
+            }
+        }
+
+        // 1b. The PUT and GET paths keep their wiring too. Same reasoning as
+        //     check 1: a classifier with unit tests proves nothing about a call
+        //     site that stopped calling it.
+        for (sig, needle) in CLASSIFIER_WIRING {
+            match method_body(&code, sig) {
+                Some(body) => {
+                    if !squash(body).contains(needle) {
+                        problems.push(format!(
+                            "`{sig}` no longer reaches the shared waiter through \
+                             `{needle}`. Its classifier's own unit tests would stay \
+                             green while the call site accepted anything."
+                        ));
+                    }
+                }
+                None => problems.push(format!(
+                    "could not isolate `{sig}`; re-check this pin against the \
+                     function's new shape."
+                )),
+            }
+        }
+
+        // 2. No unaccounted-for update send. Without this, a NEW send path
+        //    written the old way passes: check 1 only looks at the paths it
+        //    already knows about, which is exactly how this class survived
+        //    three previous fixes.
+        let sends = squash(&code).matches("ContractRequest::Update{").count();
+        if sends != UPDATE_SENDS {
+            problems.push(format!(
+                "expected exactly {UPDATE_SENDS} production sends of \
+                 `ContractRequest::Update`, found {sends}. A new send path must \
+                 either await its answer through `await_update_response` and be \
+                 added to UPDATE_SEND_PATHS, or be justified here."
+            ));
+        }
+
+        // 3. No unaccounted-for read of the connection.
+        //
+        //    Counts `.recv()` and NOT `web_api.recv()`. Binding the needle to
+        //    that one variable name would have made this a spelling ban rather
+        //    than a count, and a new call site that names its guard anything
+        //    else would have slipped straight past -- which is the exact hole
+        //    the membership pin above documents for its own scans, twenty lines
+        //    from where this was first written the wrong way.
+        //
+        //    Precisely: this counts EVERY `.recv()` in production `api.rs`, not
+        //    every read of the connection. Today they coincide, because the
+        //    only receiver in the file is the `WebApi` guard; add an mpsc
+        //    channel and this count moves for a reason that has nothing to do
+        //    with the connection, which is a false positive rather than a miss.
+        //    `try_recv()` does not contain `.recv()`, so the two
+        //    `shutdown_rx.try_recv()` calls are not counted.
+        let reads = squash(&code).matches(".recv()").count();
+        if reads != DIRECT_CONNECTION_READS {
+            problems.push(format!(
+                "expected exactly {DIRECT_CONNECTION_READS} production call sites \
+                 reading the shared connection directly, found {reads}. If you \
+                 added one, route it through `await_response` instead; if you \
+                 removed one (freenet/river#690), lower the constant and strike \
+                 it off the inventory."
+            ));
+        }
+
+        // 4. No unaccounted-for reach for the connection, counted at both
+        //    chokepoints every path has to pass: naming the field, and taking
+        //    the lock. Counting the lock ALONE misses nothing today but is
+        //    keyed on `self.web_api.lock()`; counting the field alone misses a
+        //    second lock on an alias already in scope. Together they move on
+        //    the Arc-clone shape that defeated the single-count version.
+        let sq_all = squash(&code);
+        let fields = sq_all.matches("self.web_api").count();
+        if fields != FIELD_REFERENCES {
+            problems.push(format!(
+                "expected exactly {FIELD_REFERENCES} production references to \
+                 `self.web_api`, found {fields}. Every path to the shared \
+                 connection names the field at least once, including one that \
+                 clones or borrows the `Arc` and locks it under another name."
+            ));
+        }
+        let locks = sq_all.matches(".lock().await").count();
+        if locks != CONNECTION_ACQUISITIONS {
+            problems.push(format!(
+                "expected exactly {CONNECTION_ACQUISITIONS} production acquisitions of \
+                 the connection lock, found {locks}. A new one means a new call \
+                 site: route its wait through `await_response` and update this \
+                 constant."
+            ));
+        }
+
+        problems
+    }
+
+    /// The live pin: production `api.rs` routes every wait through the waiters.
+    #[test]
+    fn api_source_routes_every_wait_through_a_shared_waiter() {
+        let problems = response_multiplexing_violations(include_str!("api.rs"));
+        assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+    }
+
+    /// Apply a mutation to the real source, exactly once, failing loudly if it
+    /// does not apply: a mutation that silently no-ops looks exactly like a
+    /// working pin.
+    ///
+    /// `replacen(.., 1)` rather than `str::replace`: several of these targets
+    /// also occur inside the meta-tests' own string literals, so a replace-all
+    /// silently plants three copies where one was intended. Those extra copies
+    /// land inside this `#[cfg(test)]` module and are stripped before the pin
+    /// sees them, so it happened to work. "Happened to work" is the same family
+    /// of hazard as a mutation that silently no-ops.
+    fn mutate(from: &str, to: &str) -> String {
+        let src = include_str!("api.rs");
+        assert!(
+            src.contains(from),
+            "mutation target not found; this meta-test is stale:\n{from}"
+        );
+        src.replacen(from, to, 1)
+    }
+
+    fn assert_caught(mutated: &str, needle: &str, what: &str) {
+        let problems = response_multiplexing_violations(mutated);
+        // A mutation that breaks the SCAN rather than tripping the CHECK also
+        // produces problems, and would let every meta-test below pass while
+        // proving nothing. Reject both shapes explicitly: the anti-vacuity
+        // guard, and check 1 failing to locate a function at all (whose message
+        // a needle naming that function would otherwise match).
+        for broken in ["pass vacuously", "could not isolate"] {
+            assert!(
+                !problems.iter().any(|p| p.contains(broken)),
+                "{what}: the scan broke ({broken}) instead of the check firing: {problems:?}"
+            );
+        }
+        assert!(
+            problems.iter().any(|p| p.contains(needle)),
+            "{what} must be caught, got: {problems:?}"
+        );
+    }
+
+    /// The regression itself: a send path put back the way it was.
+    #[test]
+    fn pin_catches_a_send_path_reverting_to_a_direct_read() {
+        let mutated = mutate(
+            "        await_update_response(&mut web_api, &contract_key).await?;\n        info!(\n            \"Action sent successfully",
+            "        let _response = web_api.recv().await;\n        info!(\n            \"Action sent successfully",
+        );
+        assert_caught(
+            &mutated,
+            "async fn send_delta(",
+            "a send path that reads the connection directly",
+        );
+    }
+
+    /// Commenting the wait out IN PLACE must not satisfy the needle. This is
+    /// the shape that defeated an earlier version of the membership pin.
+    #[test]
+    fn pin_catches_a_commented_out_wait() {
+        let mutated = mutate(
+            "        await_update_response(&mut web_api, &contract_key).await?;\n        info!(\n            \"Configuration updated",
+            "        // await_update_response(&mut web_api, &contract_key).await?;\n        info!(\n            \"Configuration updated",
+        );
+        assert_caught(
+            &mutated,
+            "pub async fn update_config(",
+            "a commented-out wait",
+        );
+    }
+
+    /// A brand-new call site reading the connection raw: the failure that
+    /// survived three earlier fixes, and the reason this pin counts.
+    ///
+    /// The planted read binds the guard to `conn`, NOT to `web_api`, on
+    /// purpose. An earlier version of check 3 searched for the literal
+    /// `web_api.recv()`, so this exact mutation walked straight through it
+    /// while the pin reported clean. A spelling ban is not a count.
+    #[test]
+    fn pin_catches_a_new_direct_read_under_a_different_variable_name() {
+        let mutated = mutate(
+            "        let state = await_get_response(&mut web_api, id, GET_STATE_TIMEOUT).await?;",
+            "        let mut conn = self.web_api.lock().await;\n        let _ = conn.recv().await;\n        let state = await_get_response(&mut web_api, id, GET_STATE_TIMEOUT).await?;",
+        );
+        assert_caught(
+            &mutated,
+            "found 11",
+            "a newly-added direct read whose guard is not called `web_api`",
+        );
+    }
+
+    /// freenet/river#689: the migration bypassing the helper that matches its
+    /// answer on the key it PUT and stores only that key.
+    #[test]
+    fn pin_catches_the_migration_bypassing_its_keyed_waiter() {
+        let mutated = mutate(
+            "        await_migration_and_record(\n            &self.storage,",
+            "        let _ = (&self.storage, &mut web_api);\n        storage_bypass(\n            &self.storage,",
+        );
+        assert_caught(
+            &mutated,
+            "await_migration_and_record(&self.storage",
+            "the migration no longer waiting through its keyed waiter",
+        );
+    }
+
+    /// A brand-new update send that never waits for its answer.
+    #[test]
+    fn pin_catches_a_new_update_send() {
+        let mutated = mutate(
+            "    /// Republish a room contract to the network",
+            "    async fn nudge(&self, contract_key: ContractKey) {\n        let _ = ContractRequest::Update {\n            key: contract_key,\n            data: (),\n        };\n    }\n\n    /// Republish a room contract to the network",
+        );
+        assert_caught(&mutated, "found 10", "a newly-added update send");
+    }
+
+    /// A new call site that only SENDS never trips checks 1 to 3: it awaits
+    /// nothing, so there is no missing waiter, no `.recv()` and no
+    /// `ContractRequest::Update`. Check 4 is the only thing that sees it.
+    #[test]
+    fn pin_catches_a_new_send_only_call_site() {
+        let mutated = mutate(
+            "    /// Republish a room contract to the network",
+            "    async fn poke(&self) {\n        let mut conn = self.web_api.lock().await;\n        let _ = conn.send(ClientRequest::Disconnect { cause: None }).await;\n    }\n\n    /// Republish a room contract to the network",
+        );
+        assert_caught(
+            &mutated,
+            "found 23",
+            "a new call site that takes the connection lock",
+        );
+    }
+
+    /// `republish_room` rewired to accept ANY response as a successful
+    /// republish. This is the reviewer's mutation verbatim: before check 1b it
+    /// left 383 of 383 green, because `classify_put_response` has its own unit
+    /// tests and nothing said the call site still called it.
+    #[test]
+    fn pin_catches_a_put_path_that_stops_consulting_its_classifier() {
+        let mutated = mutate(
+            "            |response| match classify_put_response(&contract_key, response) {\n                PutAck::NotYet => None,\n                answered => Some(Ok(answered)),\n            },",
+            "            |_| Some(Ok(PutAck::Stored)),",
+        );
+        assert_caught(
+            &mutated,
+            "no longer reaches the shared waiter",
+            "a PUT path that accepts any response",
+        );
+    }
+
+    /// The shape that defeated the single-count version of check 4: clone the
+    /// `Arc` and lock it under a name of your choosing. This is the reviewer's
+    /// probe verbatim, and it sends AND reads raw, which is exactly what the
+    /// pin exists to catch.
+    #[test]
+    fn pin_catches_a_call_site_reached_through_a_cloned_arc() {
+        let mutated = mutate(
+            "    /// Republish a room contract to the network",
+            "    async fn sneak(&self, contract_key: ContractKey) {\n        let api = self.web_api.clone();\n        let mut conn = api.lock().await;\n        let _ = conn.send(ClientRequest::ContractOp(ContractRequest::Get {\n            key: *contract_key.id(),\n            return_contract_code: false,\n            subscribe: false,\n            blocking_subscribe: false,\n        })).await;\n        let _ = conn.recv().await;\n    }\n\n    /// Republish a room contract to the network",
+        );
+        let problems = response_multiplexing_violations(&mutated);
+        assert!(
+            !problems.iter().any(|p| p.contains("pass vacuously")),
+            "the scan broke instead of the check firing: {problems:?}"
+        );
+        // Both chokepoints must move: the field is named once more, and the
+        // lock is taken once more under a different receiver.
+        assert!(
+            problems.iter().any(|p| p.contains("references to")),
+            "the extra `self.web_api` reference must be counted, got: {problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("acquisitions of")),
+            "the lock taken under another name must be counted, got: {problems:?}"
+        );
+    }
+
+    /// And the anti-vacuity guard itself has to bite, or a rename silently
+    /// turns every check above into a no-op.
+    #[test]
+    fn pin_catches_the_waiter_disappearing() {
+        let mutated = mutate(
+            "async fn await_update_response",
+            "async fn await_update_resp",
+        );
+        // Deliberately NOT `assert_caught`, which rejects "pass vacuously" as a
+        // broken scan. Here a broken scan is exactly the expected outcome, and
+        // the point is that it is reported rather than passed over.
+        let problems = response_multiplexing_violations(&mutated);
+        assert!(
+            problems.iter().any(|p| p.contains("pass vacuously")),
+            "renaming the waiter away must be reported as a vacuous scan, got: {problems:?}"
+        );
+    }
+}
+
+/// Tests for the WAIT ITSELF, as distinct from the classifiers it calls.
+///
+/// This module exists because of a gap found in review, and the gap is worth
+/// recording because the fix had already been through one full review round
+/// without it being spotted. The classifier tests in `subscribe_handshake_tests`
+/// bind the PREDICATE. `response_multiplexing_pin` binds the ROUTING, which call
+/// sites go through a waiter. Nothing bound the LOOP joining them, and the loop
+/// is where the v0.2.135 defect actually lived: replacing `await_response`'s
+/// step-over arm with the old `return Err(anyhow!("Unexpected response type"))`
+/// left all 368 tests green while undoing the entire point of the change.
+///
+/// Consolidating ten call sites into one waiter made that WORSE rather than
+/// better. The bug went from having ten places to live to having one, and that
+/// one place was as unguarded as the ten had been, so a single line could
+/// reinstate it everywhere at once.
+///
+/// These run against a scripted connection through the [`ResponseSource`] seam,
+/// under `start_paused` virtual time: no socket, no node, no real clock.
+#[cfg(test)]
+mod await_response_tests {
+    use super::subscribe_handshake_tests::{
+        key, notification, notification_for, other_key, update_answer,
+    };
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A connection that hands back a scripted sequence and then goes quiet.
+    ///
+    /// `gap` is how much time passes before each response arrives, which is
+    /// what lets a test tell a single whole-wait deadline apart from one that
+    /// restarts per message.
+    struct Scripted {
+        /// Each entry is how long the response takes to arrive, and the
+        /// response. Per-entry rather than one rate, so a test can put a
+        /// zero-latency message immediately AFTER the deadline has passed.
+        responses: VecDeque<(Duration, std::result::Result<HostResponse, ClientError>)>,
+        reads: usize,
+    }
+
+    impl Scripted {
+        /// Responses that all arrive instantly.
+        fn new(responses: Vec<std::result::Result<HostResponse, ClientError>>) -> Self {
+            Self {
+                responses: responses.into_iter().map(|r| (Duration::ZERO, r)).collect(),
+                reads: 0,
+            }
+        }
+
+        /// The same responses, each `gap` after the last.
+        fn with_gap(mut self, gap: Duration) -> Self {
+            for entry in &mut self.responses {
+                entry.0 = gap;
+            }
+            self
+        }
+
+        /// Responses with individually chosen arrival delays.
+        fn timed(
+            responses: Vec<(Duration, std::result::Result<HostResponse, ClientError>)>,
+        ) -> Self {
+            Self {
+                responses: responses.into(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl ResponseSource for Scripted {
+        async fn next_response(&mut self) -> std::result::Result<HostResponse, ClientError> {
+            match self.responses.pop_front() {
+                Some((gap, r)) => {
+                    if !gap.is_zero() {
+                        tokio::time::sleep(gap).await;
+                    }
+                    self.reads += 1;
+                    r
+                }
+                // Silence, so the deadline is what ends the wait.
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// THE v0.2.135 REGRESSION, end to end. A notification for a room we are
+    /// already subscribed to lands between our update and its answer. The send
+    /// must still succeed, and the notification must actually have been read
+    /// and stepped over rather than never delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_arriving_first_does_not_fail_the_send() {
+        let mut conn = Scripted::new(vec![Ok(notification()), Ok(update_answer(key()))]);
+        await_update_response(&mut conn, &key())
+            .await
+            .expect("a notification overtaking our UpdateResponse must be stepped over");
+        assert_eq!(
+            conn.reads, 2,
+            "the notification must be READ and stepped over, not skipped by luck"
+        );
+    }
+
+    /// Callers tell a deadline from a node refusal by TYPE, not by message text
+    /// (the short-handle lookup does): pin both shapes.
+    #[tokio::test(start_paused = true)]
+    async fn await_response_errors_are_typed() {
+        let mut silent = Scripted::new(vec![]);
+        let err = await_response::<(), _>(&mut silent, Duration::from_secs(1), "x", |_| None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<WaitError>(),
+            Some(WaitError::Timeout(_))
+        ));
+        assert!(err.to_string().starts_with("Timeout waiting for x"));
+
+        let mut refused = Scripted::new(vec![Err(ClientError::from(
+            freenet_stdlib::client_api::ErrorKind::Disconnect,
+        ))]);
+        let err = await_response::<(), _>(&mut refused, Duration::from_secs(1), "x", |_| None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<WaitError>(),
+            Some(WaitError::Recv(_))
+        ));
+        assert!(err.to_string().starts_with("Failed to receive response"));
+    }
+
+    /// And it must keep stepping, rather than step over exactly one.
+    #[tokio::test(start_paused = true)]
+    async fn several_unrelated_responses_are_all_stepped_over() {
+        let mut conn = Scripted::new(vec![
+            Ok(notification()),
+            Ok(HostResponse::Ok),
+            Ok(notification()),
+            Ok(update_answer(key())),
+        ]);
+        await_update_response(&mut conn, &key()).await.unwrap();
+        assert_eq!(conn.reads, 4);
+    }
+
+    /// Silence ends at the deadline rather than hanging, and not before it.
+    #[tokio::test(start_paused = true)]
+    async fn silence_ends_at_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let mut conn = Scripted::new(vec![Ok(notification())]);
+        let err = await_update_response(&mut conn, &key()).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Timeout waiting for update response"),
+            "{err}"
+        );
+        assert!(
+            start.elapsed() >= UPDATE_RESPONSE_TIMEOUT,
+            "gave up early, after {:?}",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() < UPDATE_RESPONSE_TIMEOUT + Duration::from_secs(1),
+            "waited {:?}, well past one timeout: the deadline is wrong",
+            start.elapsed()
+        );
+    }
+
+    /// A chatty subscription must not extend the budget one message at a time.
+    ///
+    /// Twenty notifications ten seconds apart against a sixty-second budget: with
+    /// ONE deadline for the whole wait this gives up at sixty seconds having read
+    /// about six. If the deadline were recomputed per message it would read all
+    /// twenty first, which is what the elapsed-time bound catches.
+    #[tokio::test(start_paused = true)]
+    async fn stepping_over_does_not_restart_the_clock() {
+        let start = tokio::time::Instant::now();
+        let mut conn = Scripted::new((0..20).map(|_| Ok(notification())).collect())
+            .with_gap(Duration::from_secs(10));
+        let err = await_update_response(&mut conn, &key()).await.unwrap_err();
+        assert!(err.to_string().contains("Timeout"), "{err}");
+        assert!(
+            start.elapsed() <= UPDATE_RESPONSE_TIMEOUT + Duration::from_secs(10),
+            "the wait ran {:?}, so the clock restarted per message",
+            start.elapsed()
+        );
+        assert!(
+            conn.reads <= 7,
+            "read {} responses inside a 60s budget at 10s apart; the clock restarted",
+            conn.reads
+        );
+    }
+
+    /// Once the deadline has passed, nothing more is read.
+    ///
+    /// This binds the `remaining.is_zero()` guard, which is easy to read as
+    /// belt-and-braces and is not: `tokio::time::timeout` polls the inner
+    /// future BEFORE checking its own deadline, so with zero remaining an
+    /// immediately-available response is returned rather than timed out. Drop
+    /// the guard and the loop goes on consuming and classifying messages after
+    /// it has given up, for as long as they keep arriving with no delay.
+    ///
+    /// Two responses thirty seconds apart use up the sixty-second budget
+    /// exactly; the third is waiting with no delay at all. It must not be read.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_read_after_the_deadline_passes() {
+        let half = UPDATE_RESPONSE_TIMEOUT / 2;
+        let mut conn = Scripted::timed(vec![
+            (half, Ok(notification())),
+            (half, Ok(notification())),
+            (Duration::ZERO, Ok(notification())),
+            (Duration::ZERO, Ok(update_answer(key()))),
+        ]);
+        let outcome = await_update_response(&mut conn, &key()).await;
+        // NOT `unwrap_err()`: under the mutation this guard exists to catch,
+        // the wait SUCCEEDS by consuming the responses queued past its
+        // deadline, and `unwrap_err` would panic with its own message instead
+        // of the one written here to explain what went wrong.
+        assert!(
+            outcome.is_err(),
+            "the wait consumed a response queued past its deadline and reported \
+             success; the `remaining.is_zero()` guard is what stops that"
+        );
+        assert_eq!(
+            conn.reads, 2,
+            "read {} responses; the wait kept going after its deadline",
+            conn.reads
+        );
+    }
+
+    /// A transport error is an answer too: stop, do not wait it out.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_error_stops_the_wait() {
+        let start = tokio::time::Instant::now();
+        let mut conn = Scripted::new(vec![Err(ClientError::from("socket died"))]);
+        let err = await_update_response(&mut conn, &key()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to receive response"),
+            "{err}"
+        );
+        assert!(
+            start.elapsed() < UPDATE_RESPONSE_TIMEOUT,
+            "a dead socket must not cost the full timeout"
+        );
+    }
+
+    /// A `NotFound` is a definitive answer. This is the `Some(Err(_))` outcome,
+    /// and the whole reason the classifier reports three things rather than two:
+    /// stepped over, this would surface as a timeout instead of as what the node
+    /// said, thirty seconds later.
+    #[tokio::test(start_paused = true)]
+    async fn a_not_found_is_reported_rather_than_waited_out() {
+        let start = tokio::time::Instant::now();
+        let id = *key().id();
+        let mut conn = Scripted::new(vec![
+            Ok(notification()),
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
+                instance_id: id,
+            })),
+        ]);
+        let err = await_get_response(&mut conn, id, GET_STATE_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("could not find contract"), "{err}");
+        assert!(
+            start.elapsed() < GET_STATE_TIMEOUT,
+            "a NotFound must be reported when it arrives, not waited out"
+        );
+    }
+
+    /// The GET waiter must not take somebody else's `GetResponse`. Without the
+    /// key guard this returns the WRONG ROOM'S STATE, which is worse than the
+    /// failure the change set out to fix.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_response_for_another_contract_does_not_answer_ours() {
+        let ours = *key().id();
+        let theirs = *other_key().id();
+        let mut conn = Scripted::new(vec![
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: other_key(),
+                    contract: None,
+                    state: WrappedState::new(b"someone else's room".to_vec()),
+                },
+            )),
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: key(),
+                    contract: None,
+                    state: WrappedState::new(b"ours".to_vec()),
+                },
+            )),
+        ]);
+        assert_ne!(ours, theirs);
+        let state = await_get_response(&mut conn, ours, GET_STATE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(
+            &state[..],
+            b"ours",
+            "the GET returned another contract's state"
+        );
+    }
+
+    /// The diagnostic the step-over would otherwise erase: stepping over is
+    /// logged at `debug!`, and riverctl logs nothing by default, so a failed
+    /// wait has to say for itself that the node WAS talking.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_says_what_it_stepped_over() {
+        let mut conn = Scripted::new(vec![Ok(notification()), Ok(notification())]);
+        let err = await_update_response(&mut conn, &key()).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("stepped over 2 response(s)"), "{text}");
+        assert!(text.contains("UpdateNotification"), "{text}");
+    }
+
+    /// And when the node really did say nothing, it says that instead.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_on_silence_says_the_node_sent_nothing() {
+        let mut conn = Scripted::new(vec![]);
+        let err = await_update_response(&mut conn, &key()).await.unwrap_err();
+        assert!(err.to_string().contains("the node sent nothing"), "{err}");
+    }
+
+    /// A room in a scratch `rooms.json`, stored under `old_key`.
+    ///
+    /// The room-code hash is deliberately left unset: with it set, every load
+    /// regenerates the stored key, which would hide what the migration wrote.
+    fn storage_with_room(old_key: &ContractKey) -> (Storage, tempfile::TempDir, VerifyingKey) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let owner_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let owner_vk = owner_sk.verifying_key();
+        storage
+            .add_room(&owner_vk, &owner_sk, ChatRoomStateV1::default(), old_key)
+            .unwrap();
+        (storage, dir, owner_vk)
+    }
+
+    fn stored_key(storage: &Storage, owner_vk: &VerifyingKey) -> String {
+        storage.get_room(owner_vk).unwrap().unwrap().2
+    }
+
+    fn generation_before() -> ContractKey {
+        ContractKey::from_params_and_code(
+            freenet_stdlib::prelude::Parameters::from(vec![9u8]),
+            freenet_stdlib::prelude::ContractCode::from(vec![9u8, 9, 9]),
+        )
+    }
+
+    /// freenet/river#689, read back from disk. Another room's notification,
+    /// a notification for the new contract itself, and another contract's
+    /// `PutResponse` all arrive before the migration's own answer. None of
+    /// them may end the wait, and the key stored is the one we PUT.
+    #[tokio::test(start_paused = true)]
+    async fn the_migration_records_only_the_key_it_put() {
+        let (storage, _dir, owner_vk) = storage_with_room(&generation_before());
+        let mut conn = Scripted::new(vec![
+            Ok(notification_for(other_key())),
+            Ok(notification_for(key())),
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::PutResponse { key: other_key() },
+            )),
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::PutResponse { key: key() },
+            )),
+        ]);
+        await_migration_and_record(&storage, &mut conn, &owner_vk, &key())
+            .await
+            .expect("our own PutResponse must answer the migration");
+        assert_eq!(
+            conn.reads, 4,
+            "the wait ended before the migration's own answer arrived"
+        );
+        assert_eq!(stored_key(&storage, &owner_vk), key().id().to_string());
+    }
+
+    /// The exact #689 shape: the only thing the node sends is a notification
+    /// for another contract. That used to be reported as a successful merge,
+    /// with the notification's key written to `rooms.json`. It must now time
+    /// out and leave the stored key alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_lone_notification_for_another_contract_records_nothing() {
+        let before = generation_before();
+        let (storage, _dir, owner_vk) = storage_with_room(&before);
+        let mut conn = Scripted::new(vec![Ok(notification_for(other_key()))]);
+        let err = await_migration_and_record(&storage, &mut conn, &owner_vk, &key())
+            .await
+            .expect_err("another contract's notification must not answer the migration");
+        assert!(
+            err.to_string()
+                .contains("Timeout waiting for migration PUT response"),
+            "{err}"
+        );
+        assert_eq!(stored_key(&storage, &owner_vk), before.id().to_string());
+    }
+
+    /// Nor does a notification for the new contract on its own. It comes from
+    /// a subscription, and the PUT's own answer still follows it, so taking it
+    /// as the answer would strand that answer on the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_for_the_new_contract_is_not_the_answer() {
+        let before = generation_before();
+        let (storage, _dir, owner_vk) = storage_with_room(&before);
+        let mut conn = Scripted::new(vec![Ok(notification_for(key()))]);
+        let err = await_migration_and_record(&storage, &mut conn, &owner_vk, &key())
+            .await
+            .expect_err("a notification is not a PUT acknowledgement");
+        assert!(
+            err.to_string()
+                .contains("Timeout waiting for migration PUT response"),
+            "{err}"
+        );
+        assert_eq!(conn.reads, 1);
+        assert_eq!(stored_key(&storage, &owner_vk), before.id().to_string());
+    }
+
+    /// A PUT onto a contract the node already holds is answered with an
+    /// `UpdateResponse` by the local executor. Before #689 the migration
+    /// reported that as "Unexpected response during migration".
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_answer_for_the_new_contract_is_recorded() {
+        let (storage, _dir, owner_vk) = storage_with_room(&generation_before());
+        let mut conn = Scripted::new(vec![Ok(notification_for(key())), Ok(update_answer(key()))]);
+        await_migration_and_record(&storage, &mut conn, &owner_vk, &key())
+            .await
+            .expect("an UpdateResponse for the new contract answers a re-PUT");
+        assert_eq!(conn.reads, 2);
+        assert_eq!(stored_key(&storage, &owner_vk), key().id().to_string());
+    }
+}
+
+#[cfg(test)]
+mod ban_depth_refusal_tests {
+    use super::ban_depth_refusal;
+    use ed25519_dalek::SigningKey;
+    use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersV1};
+    use river_core::room_state::ChatRoomStateV1;
+
+    /// `riverctl` refuses to sign a ban whose issuer sits deeper in the
+    /// invite tree than the ban evidence depth cap, which the contract would
+    /// drop: four invites down is allowed, five is refused with a reason, a
+    /// member limit below 4 lowers the cap, and the owner always may.
+    #[test]
+    fn a_ban_from_deeper_than_the_depth_cap_is_refused() {
+        let owner = SigningKey::from_bytes(&[1; 32]);
+        let owner_id: MemberId = owner.verifying_key().into();
+        let chain: Vec<SigningKey> = (2..8u8).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
+        let mut members = Vec::new();
+        let mut inviter = &owner;
+        for sk in &chain {
+            members.push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner_id,
+                    invited_by: inviter.verifying_key().into(),
+                    member_vk: sk.verifying_key(),
+                },
+                inviter,
+            ));
+            inviter = sk;
+        }
+        let mut state = ChatRoomStateV1 {
+            members: MembersV1 { members },
+            ..Default::default()
+        };
+        state.configuration.configuration.max_members = 200;
+        let id = |i: usize| -> MemberId { chain[i].verifying_key().into() };
+        assert_eq!(ban_depth_refusal(&state, id(3), owner_id), None);
+        let reason = ban_depth_refusal(&state, id(4), owner_id).expect("refused");
+        assert!(reason.contains("at most 4 invites"), "{reason}");
+        assert_eq!(ban_depth_refusal(&state, owner_id, owner_id), None);
+        state.configuration.configuration.max_members = 3;
+        assert!(ban_depth_refusal(&state, id(3), owner_id).is_some());
+    }
+    /// The ban command runs `ban_preflight`, which asks `ban_depth_refusal`
+    /// for any non-owner signer and returns its reason as the error, all
+    /// before the ban is signed, so a member deeper than the cap is refused
+    /// rather than handed a ban the contract drops.
+    #[test]
+    fn the_ban_command_checks_the_depth_cap_before_signing() {
+        let src = include_str!("api.rs");
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let start = src
+            .find("pub async fn ban_member_with_safety(")
+            .expect("the ban command exists");
+        let sign_at = start
+            + src[start..]
+                .find("user_ban_delta(")
+                .expect("the ban command signs a ban");
+        assert!(
+            strip(&src[start..sign_at]).contains("ban_preflight("),
+            "the ban command must run ban_preflight before signing"
+        );
+        let pf = src
+            .find("\nfn ban_preflight(")
+            .expect("ban_preflight exists");
+        let pf_end = pf + src[pf..].find("\n}\n").unwrap();
+        let body = strip(&src[pf..pf_end]);
+        assert!(
+            body.contains("if me != owner_id {")
+                && body
+                    .contains("if let Some(reason) = ban_depth_refusal(room_state, me, owner_id)")
+                && body.contains("return Err(anyhow!(reason));"),
+            "ban_preflight must refuse a too-deep issuer for every target kind"
+        );
+    }
+}
+
+#[cfg(test)]
+mod provisional_ban_tests {
+    use super::*;
+    use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+    use river_core::room_state::member::{AuthorizedMember, Member, MembersDelta};
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    use river_core::room_state::provisional::{
+        leading_zero_bits, pow_hash, AdmissionEvidence, AuthorizedProvisionalMember, PowPolicy,
+        ProvisionalDelta, ProvisionalMember, PublicRoomPolicy,
+    };
+    use river_core::room_state::ChatRoomParametersV1;
+
+    fn sk(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+    fn id(k: &SigningKey) -> MemberId {
+        k.verifying_key().into()
+    }
+
+    /// A public room at 4 bits of work, with one invited member `m` and one
+    /// owner deputy `d`, then a provisional member admitted under `a`.
+    struct Fixture {
+        owner: SigningKey,
+        params: ChatRoomParametersV1,
+        state: ChatRoomStateV1,
+        m: SigningKey,
+        d: SigningKey,
+        a: SigningKey,
+    }
+
+    fn apply(f: &mut Fixture, delta: ChatRoomStateV1Delta) {
+        let mut next = f.state.clone();
+        next.apply_delta(&f.state.clone(), &f.params, &Some(delta))
+            .expect("delta applies");
+        f.state = next;
+    }
+
+    fn msg(
+        owner: &SigningKey,
+        k: &SigningKey,
+        t: u64,
+    ) -> river_core::room_state::message::AuthorizedMessageV1 {
+        river_core::room_state::message::AuthorizedMessageV1::new(
+            river_core::room_state::message::MessageV1 {
+                room_owner: id(owner),
+                author: id(k),
+                time: (std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + t))
+                    .into(),
+                content: river_core::room_state::message::RoomMessageBody::public("hi".to_string()),
+            },
+            k,
+        )
+    }
+
+    fn join_delta(f: &Fixture, k: &SigningKey) -> ChatRoomStateV1Delta {
+        let bits = 4u32;
+        let nonce = (0u64..)
+            .find(|n| {
+                leading_zero_bits(&pow_hash(&f.params.owner, &k.verifying_key(), 1, *n)) >= bits
+            })
+            .unwrap();
+        ChatRoomStateV1Delta {
+            provisional: Some(ProvisionalDelta {
+                entries: vec![AuthorizedProvisionalMember::new(
+                    &f.params.owner,
+                    ProvisionalMember {
+                        member_vk: k.verifying_key(),
+                        evidence: AdmissionEvidence::Pow { nonce },
+                    },
+                    k,
+                )],
+                bans: vec![],
+            }),
+            member_info: Some(vec![AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(id(k), 1, "Spammer".to_string()),
+                k,
+            )]),
+            // A provisional entry is held only with a recent message.
+            recent_messages: Some(vec![msg(&f.owner, k, 5)]),
+            ..Default::default()
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let owner = sk(200);
+        let params = ChatRoomParametersV1 {
+            owner: owner.verifying_key(),
+        };
+        let config = Configuration {
+            owner_member_id: params.owner_id(),
+            max_recent_messages: 40,
+            max_members: 20,
+            public_admission: Some(PublicRoomPolicy {
+                listed: false,
+                max_provisional: 5,
+                max_provisional_messages: 20,
+                max_provisional_bans: 5,
+                pow: Some(PowPolicy {
+                    difficulty_bits: 4,
+                    epoch: 1,
+                }),
+            }),
+            ..Default::default()
+        };
+        let state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(config, &owner),
+            ..Default::default()
+        };
+        let (m, d, a) = (sk(1), sk(2), sk(10));
+        let mut f = Fixture {
+            owner: owner.clone(),
+            params,
+            state,
+            m,
+            d,
+            a,
+        };
+        let invite = |k: &SigningKey| {
+            AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&owner),
+                    invited_by: id(&owner),
+                    member_vk: k.verifying_key(),
+                },
+                &owner,
+            )
+        };
+        let mut d_info = MemberInfo::new_public(id(&f.d), 1, "deputy".to_string());
+        d_info.deputies = vec![];
+        let mut owner_info = MemberInfo::new_public(id(&owner), 1, "owner".to_string());
+        owner_info.deputies = vec![id(&f.d)];
+        let delta = ChatRoomStateV1Delta {
+            members: Some(MembersDelta::new(vec![invite(&f.m), invite(&f.d)])),
+            member_info: Some(vec![
+                AuthorizedMemberInfo::new(owner_info, &owner),
+                AuthorizedMemberInfo::new_with_member_key(d_info, &f.d),
+                AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo::new_public(id(&f.m), 1, "member".to_string()),
+                    &f.m,
+                ),
+            ]),
+            // A bare invite is pruned for inactivity, so members post at once.
+            recent_messages: Some(vec![msg(&owner, &f.m, 1), msg(&owner, &f.d, 2)]),
+            ..Default::default()
+        };
+        apply(&mut f, delta);
+        let join = join_delta(&f, &f.a.clone());
+        apply(&mut f, join);
+        assert!(
+            f.state.provisional.entries.len() == 1,
+            "fixture admits a: members={} info={} msgs={}",
+            f.state.members.members.len(),
+            f.state.member_info.member_info.len(),
+            f.state.recent_messages.messages.len()
+        );
+        f
+    }
+
+    fn short(k: &SigningKey) -> String {
+        id(k).to_string()
+    }
+
+    #[test]
+    fn a_provisional_target_resolves_by_short_id_and_by_full_key_but_not_as_a_member() {
+        let f = fixture();
+        let a_id = id(&f.a);
+        // The present-member resolver cannot see it: this was the bug.
+        assert_eq!(
+            resolve_deputy_target(
+                &member_infos_of_present_members(&f.state),
+                &[],
+                &short(&f.a),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_provisional_target(&f.state, &short(&f.a)),
+            Some(a_id)
+        );
+        assert_eq!(
+            resolve_provisional_target(&f.state, &short(&f.a)[..4]),
+            Some(a_id)
+        );
+        let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
+        assert_eq!(resolve_provisional_target(&f.state, &full), Some(a_id));
+        assert_eq!(resolve_provisional_target(&f.state, &short(&f.m)), None);
+        assert_eq!(resolve_provisional_target(&f.state, ""), None);
+    }
+
+    #[test]
+    fn only_the_owner_or_an_owner_deputy_may_ban_a_provisional_member() {
+        let f = fixture();
+        let owner_id = id(&f.owner);
+        assert!(is_owner_or_owner_deputy(&f.state, owner_id, owner_id));
+        assert!(is_owner_or_owner_deputy(&f.state, id(&f.d), owner_id));
+        assert!(!is_owner_or_owner_deputy(&f.state, id(&f.m), owner_id));
+        assert!(!is_owner_or_owner_deputy(&f.state, id(&f.a), owner_id));
+    }
+
+    #[test]
+    fn the_owner_and_a_deputy_signed_user_ban_removes_the_entry_and_the_key_cannot_rejoin() {
+        for by_deputy in [false, true] {
+            let mut f = fixture();
+            let (banner, key) = if by_deputy {
+                (id(&f.d), f.d.clone())
+            } else {
+                (id(&f.owner), f.owner.clone())
+            };
+            let delta = user_ban_delta(
+                id(&f.owner),
+                banner,
+                &key,
+                id(&f.a),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(9),
+            );
+            apply(&mut f, delta);
+            assert!(
+                f.state.provisional.entries.is_empty(),
+                "deputy={by_deputy}: entry removed"
+            );
+            let rejoin = join_delta(&f, &f.a.clone());
+            apply(&mut f, rejoin);
+            assert!(
+                f.state.provisional.entries.is_empty(),
+                "deputy={by_deputy}: the banned key cannot come back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_deputy_members_user_ban_on_a_provisional_id_changes_nothing() {
+        let mut f = fixture();
+        let delta = user_ban_delta(
+            id(&f.owner),
+            id(&f.m),
+            &f.m.clone(),
+            id(&f.a),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(9),
+        );
+        apply(&mut f, delta);
+        assert_eq!(f.state.provisional.entries.len(), 1, "inert: entry stays");
+    }
+
+    fn at(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    fn has_msg_by(f: &Fixture, k: &SigningKey) -> bool {
+        f.state
+            .recent_messages
+            .messages
+            .iter()
+            .any(|m| m.message.author == id(k))
+    }
+
+    #[test]
+    fn a_provisional_target_is_banned_in_the_provisional_list_not_as_a_user_ban() {
+        for by_deputy in [false, true] {
+            let mut f = fixture();
+            assert_eq!(ban_kind(&f.state, id(&f.a)), BanKind::Provisional);
+            assert_eq!(ban_kind(&f.state, id(&f.m)), BanKind::User);
+            let (banner, key) = if by_deputy {
+                (id(&f.d), f.d.clone())
+            } else {
+                (id(&f.owner), f.owner.clone())
+            };
+            let delta = provisional_ban_delta(&f.params.owner, banner, &key, id(&f.a), at(9));
+            assert!(delta.bans.is_none(), "no UserBan rides along");
+            apply(&mut f, delta);
+            assert!(f.state.provisional.entries.is_empty(), "entry removed");
+            assert!(!has_msg_by(&f, &f.a), "messages removed");
+            assert_eq!(f.state.provisional.bans.len(), 1, "on the provisional list");
+            assert!(f.state.bans.0.is_empty(), "max_user_bans is untouched");
+            let join = join_delta(&f, &f.a.clone());
+            apply(&mut f, join);
+            assert!(f.state.provisional.entries.is_empty(), "the key is blocked");
+        }
+    }
+
+    #[test]
+    fn a_member_is_still_banned_with_a_user_ban() {
+        let mut f = fixture();
+        let delta = user_ban_delta(
+            id(&f.owner),
+            id(&f.owner),
+            &f.owner.clone(),
+            id(&f.m),
+            at(9),
+        );
+        assert!(delta.provisional.is_none());
+        apply(&mut f, delta);
+        assert_eq!(f.state.bans.0.len(), 1);
+        assert!(f.state.provisional.bans.is_empty());
+    }
+
+    #[test]
+    fn a_room_with_no_provisional_ban_budget_refuses_instead_of_falling_back() {
+        let mut f = fixture();
+        assert!(provisional_ban_refusal(&f.state).is_none());
+        let mut config = f.state.configuration.configuration.clone();
+        config
+            .public_admission
+            .as_mut()
+            .expect("policy")
+            .max_provisional_bans = 0;
+        f.state.configuration = AuthorizedConfigurationV1::new(config, &f.owner);
+        let msg = provisional_ban_refusal(&f.state).expect("refused");
+        assert!(msg.contains("max_provisional_bans"), "{msg}");
+    }
+
+    #[test]
+    fn sponsoring_keeps_the_key_and_messages_and_supersedes_the_entry() {
+        // Signed by the owner, and by an ordinary (probation) member.
+        for by_member in [false, true] {
+            let mut f = fixture();
+            let (me, key) = if by_member {
+                (id(&f.m), f.m.clone())
+            } else {
+                (id(&f.owner), f.owner.clone())
+            };
+            let (target, vk) =
+                sponsor_preflight(&f.state, me, id(&f.owner), &short(&f.a)).expect("allowed");
+            assert_eq!(target, id(&f.a));
+            assert_eq!(vk, f.a.verifying_key());
+            let delta = sponsor_delta(id(&f.owner), me, &key, vk);
+            apply(&mut f, delta);
+            let held = f
+                .state
+                .members
+                .members
+                .iter()
+                .find(|m| m.member.id() == id(&f.a))
+                .expect("now a member");
+            assert_eq!(held.member.invited_by, me, "invited_by is the signer");
+            assert_eq!(held.member.member_vk, f.a.verifying_key());
+            assert!(f.state.provisional.entries.is_empty(), "entry superseded");
+            assert!(has_msg_by(&f, &f.a), "messages kept");
+            assert!(
+                f.state
+                    .member_info
+                    .member_info
+                    .iter()
+                    .any(|i| i.member_info.member_id == id(&f.a)),
+                "member_info kept"
+            );
+        }
+    }
+
+    #[test]
+    fn sponsor_refuses_banned_keys_non_provisional_targets_and_unknown_ids() {
+        let f = fixture();
+        let owner_id = id(&f.owner);
+        // A present member is not a provisional target.
+        let err = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.m)).unwrap_err();
+        assert!(
+            err.to_string().contains("not a provisional member"),
+            "{err}"
+        );
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ").is_err());
+        // A provisional ban on the key.
+        let mut banned = f.state.clone();
+        let pb = provisional_ban_delta(&f.params.owner, owner_id, &f.owner, id(&f.a), at(9))
+            .provisional
+            .unwrap();
+        banned.provisional.bans = pb.bans;
+        let err = sponsor_preflight(&banned, owner_id, owner_id, &short(&f.a)).unwrap_err();
+        assert!(err.to_string().contains("banned"), "{err}");
+        // A UserBan on the key.
+        let mut banned = f.state.clone();
+        banned.bans.0 = user_ban_delta(owner_id, owner_id, &f.owner, id(&f.a), at(9))
+            .bans
+            .unwrap();
+        let err = sponsor_preflight(&banned, owner_id, owner_id, &short(&f.a)).unwrap_err();
+        assert!(err.to_string().contains("banned"), "{err}");
+        // A signer who is neither owner nor member.
+        let err = sponsor_preflight(&f.state, id(&f.a), owner_id, &short(&f.a)).unwrap_err();
+        assert!(
+            err.to_string().contains("owner or a present member"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sponsor_refuses_at_ninety_percent_of_max_members_and_prints_the_counts() {
+        let mut f = fixture();
+        let owner_id = id(&f.owner);
+        let set_max = |f: &mut Fixture, max: usize| {
+            let mut config = f.state.configuration.configuration.clone();
+            config.max_members = max;
+            f.state.configuration = AuthorizedConfigurationV1::new(config, &f.owner);
+        };
+        set_max(&mut f, 22);
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_ok());
+        set_max(&mut f, 2);
+        let err = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 of 2"), "{err}");
+        // Exactly 90%: 9 of 10 held refuses, 9 of 11 does not.
+        push_chain(&mut f, &[60, 61, 62, 63, 64, 65, 66]);
+        assert_eq!(f.state.members.members.len(), 9);
+        set_max(&mut f, 10);
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_err());
+        set_max(&mut f, 11);
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_ok());
+    }
+
+    #[test]
+    fn a_sponsored_member_survives_a_difficulty_raise_that_removes_the_entry() {
+        let raise = |f: &Fixture| {
+            let mut config = f.state.configuration.configuration.clone();
+            config.configuration_version += 1;
+            config
+                .public_admission
+                .as_mut()
+                .unwrap()
+                .pow
+                .as_mut()
+                .unwrap()
+                .difficulty_bits = 30;
+            ChatRoomStateV1Delta {
+                configuration: Some(AuthorizedConfigurationV1::new(config, &f.owner)),
+                ..Default::default()
+            }
+        };
+        // Control: unsponsored, the entry goes with the raise.
+        let mut control = fixture();
+        let d = raise(&control);
+        apply(&mut control, d);
+        assert!(control.state.provisional.entries.is_empty());
+        assert!(!has_msg_by(&control, &control.a));
+        // Sponsored: the member stays.
+        let mut f = fixture();
+        let owner_id = id(&f.owner);
+        let (_, vk) = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).unwrap();
+        let sponsor = sponsor_delta(owner_id, owner_id, &f.owner.clone(), vk);
+        apply(&mut f, sponsor);
+        let d = raise(&f);
+        apply(&mut f, d);
+        assert!(f
+            .state
+            .members
+            .members
+            .iter()
+            .any(|m| m.member.id() == id(&f.a)));
+        assert!(has_msg_by(&f, &f.a));
+    }
+
+    #[test]
+    fn plan_ban_routes_each_target_to_its_own_list() {
+        let f = fixture();
+        let (kind, d) = plan_ban(
+            &f.state,
+            &f.params.owner,
+            id(&f.owner),
+            &f.owner,
+            id(&f.a),
+            at(9),
+        )
+        .unwrap();
+        assert_eq!(kind, BanKind::Provisional);
+        assert!(
+            d.bans.is_none(),
+            "a provisional target never gets a UserBan"
+        );
+        assert_eq!(d.provisional.expect("provisional delta").bans.len(), 1);
+        let (kind, d) = plan_ban(
+            &f.state,
+            &f.params.owner,
+            id(&f.owner),
+            &f.owner,
+            id(&f.m),
+            at(9),
+        )
+        .unwrap();
+        assert_eq!(kind, BanKind::User);
+        assert!(d.provisional.is_none());
+        assert_eq!(d.bans.expect("user ban").len(), 1);
+    }
+
+    #[test]
+    fn ban_held_check_passes_when_the_ban_lands_and_fails_when_a_full_list_drops_it() {
+        // Lands.
+        let mut f = fixture();
+        let d = provisional_ban_delta(&f.params.owner, id(&f.owner), &f.owner, id(&f.a), at(9));
+        apply(&mut f, d);
+        assert!(ban_held_check(&f.state, BanKind::Provisional, id(&f.a)).is_ok());
+        // Not applied at all: the entry is still there.
+        let f2 = fixture();
+        let err = ban_held_check(&f2.state, BanKind::Provisional, id(&f2.a)).unwrap_err();
+        assert!(err.to_string().contains("not retained"), "{err}");
+        // A deputy's ban into a list full of owner bans is dropped.
+        let mut f3 = fixture();
+        for n in 100u8..105 {
+            let d = provisional_ban_delta(
+                &f3.params.owner,
+                id(&f3.owner),
+                &f3.owner,
+                id(&sk(n)),
+                at(5),
+            );
+            apply(&mut f3, d);
+        }
+        assert_eq!(f3.state.provisional.bans.len(), 5);
+        let d = provisional_ban_delta(&f3.params.owner, id(&f3.d), &f3.d, id(&f3.a), at(9));
+        apply(&mut f3, d);
+        let err = ban_held_check(&f3.state, BanKind::Provisional, id(&f3.a)).unwrap_err();
+        assert!(
+            err.to_string().contains("provisional ban list full"),
+            "{err}"
+        );
+        // User bans: removed member passes, a member still present fails.
+        let mut f4 = fixture();
+        assert!(ban_held_check(&f4.state, BanKind::User, id(&f4.m)).is_err());
+        let d = user_ban_delta(
+            id(&f4.owner),
+            id(&f4.owner),
+            &f4.owner.clone(),
+            id(&f4.m),
+            at(9),
+        );
+        apply(&mut f4, d);
+        assert!(ban_held_check(&f4.state, BanKind::User, id(&f4.m)).is_ok());
+    }
+
+    #[test]
+    fn an_ambiguous_short_id_is_refused_for_sponsor_and_ban_with_the_candidates() {
+        let mut f = fixture();
+        let first = |k: &SigningKey| short(k).chars().next().unwrap();
+        let b = (11u8..255)
+            .map(sk)
+            .find(|k| first(k) == first(&f.a) && id(k) != id(&f.a))
+            .expect("a second key sharing a first character");
+        let join = join_delta(&f, &b);
+        apply(&mut f, join);
+        assert_eq!(f.state.provisional.entries.len(), 2);
+        let input = first(&f.a).to_string();
+        let owner_id = id(&f.owner);
+        let err = sponsor_preflight(&f.state, owner_id, owner_id, &input)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&short(&f.a)) && err.contains(&short(&b)),
+            "{err}"
+        );
+        let err = ban_preflight(&f.state, owner_id, owner_id, &input, BanSafety::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&short(&f.a)) && err.contains(&short(&b)),
+            "{err}"
+        );
+        // The full key still names one.
+        let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &full).is_ok());
+        assert!(ban_preflight(&f.state, owner_id, owner_id, &full, BanSafety::default()).is_ok());
+        // Padded full-key input is trimmed before the key check, as the id
+        // resolver trims it.
+        let padded = format!("  {full}\n");
+        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &padded).is_ok());
+    }
+
+    fn safety(exact: bool, desc: bool, dep: bool) -> BanSafety {
+        BanSafety {
+            require_exact_member_id: exact,
+            require_no_descendants: desc,
+            require_not_deputy: dep,
+        }
+    }
+
+    /// Add a chain of invited members below the owner, `depth` long, and return
+    /// the keys (first is invited by the owner). Pushed straight into state:
+    /// the preflight only reads it.
+    fn push_chain(f: &mut Fixture, seeds: &[u8]) -> Vec<SigningKey> {
+        let mut prev = f.owner.clone();
+        let mut keys = Vec::new();
+        for s in seeds {
+            let k = sk(*s);
+            f.state.members.members.push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&f.owner),
+                    invited_by: id(&prev),
+                    member_vk: k.verifying_key(),
+                },
+                &prev,
+            ));
+            f.state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo::new_public(id(&k), 1, format!("c{s}")),
+                    &k,
+                ));
+            prev = k.clone();
+            keys.push(k);
+        }
+        keys
+    }
+
+    /// Make `k` an owner deputy by republishing the owner's record.
+    fn grant_owner_deputy(f: &mut Fixture, k: &SigningKey) {
+        let mut info = MemberInfo::new_public(id(&f.owner), 9, "owner".to_string());
+        info.deputies = vec![id(&f.d), id(k)];
+        f.state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new(info, &f.owner));
+    }
+
+    #[test]
+    fn preflight_resolves_both_target_kinds_for_the_owner() {
+        let f = fixture();
+        let owner_id = id(&f.owner);
+        let none = BanSafety::default();
+        assert_eq!(
+            ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), none).unwrap(),
+            id(&f.a)
+        );
+        assert_eq!(
+            ban_preflight(&f.state, owner_id, owner_id, &short(&f.m), none).unwrap(),
+            id(&f.m)
+        );
+        assert!(ban_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ", none).is_err());
+    }
+
+    #[test]
+    fn the_require_flags_are_vacuous_for_a_provisional_target_and_enforced_for_members() {
+        let mut f = fixture();
+        let owner_id = id(&f.owner);
+        let all = safety(true, true, true);
+        // Provisional: all three hold (exact id given, no descendants, no deputy).
+        assert!(ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), all).is_ok());
+        // A prefix is not an exact id, for either kind.
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            owner_id,
+            &short(&f.a)[..5],
+            safety(true, false, false)
+        )
+        .is_err());
+        // Members: a deputy is refused under require_not_deputy ...
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            owner_id,
+            &short(&f.d),
+            safety(false, false, true)
+        )
+        .is_err());
+        // ... and a member with descendants under require_no_descendants.
+        let chain = push_chain(&mut f, &[40, 41]);
+        let err = ban_preflight(
+            &f.state,
+            owner_id,
+            owner_id,
+            &short(&chain[0]),
+            safety(false, true, false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("descendants"), "{err}");
+        // A leaf member passes.
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            owner_id,
+            &short(&chain[1]),
+            safety(true, true, true)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_non_deputy_is_refused_for_a_provisional_target() {
+        let f = fixture();
+        let err = ban_preflight(
+            &f.state,
+            id(&f.m),
+            id(&f.owner),
+            &short(&f.a),
+            BanSafety::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("provisional"), "{err}");
+        // An owner deputy near the owner is accepted.
+        assert!(ban_preflight(
+            &f.state,
+            id(&f.d),
+            id(&f.owner),
+            &short(&f.a),
+            BanSafety::default()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_deputy_beyond_the_depth_cap_is_refused_for_both_target_kinds() {
+        let mut f = fixture();
+        // Cap is min(max_members = 20, 4) = 4 invites below the owner; the
+        // sixth link in the chain is deeper than that.
+        let chain = push_chain(&mut f, &[50, 51, 52, 53, 54, 55]);
+        let deep = chain[5].clone();
+        grant_owner_deputy(&mut f, &deep);
+        let owner_id = id(&f.owner);
+        assert!(is_owner_or_owner_deputy(&f.state, id(&deep), owner_id));
+        let err = ban_preflight(
+            &f.state,
+            id(&deep),
+            owner_id,
+            &short(&f.a),
+            BanSafety::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invites below the room owner"), "{err}");
+        // The member path was already refused; the same message.
+        let err = ban_preflight(
+            &f.state,
+            id(&deep),
+            owner_id,
+            &short(&f.m),
+            BanSafety::default(),
+        );
+        assert!(err.is_err());
+        // A shallow owner deputy (`d`) is fine, and so is the owner.
+        assert!(ban_preflight(
+            &f.state,
+            id(&f.d),
+            owner_id,
+            &short(&f.a),
+            BanSafety::default()
+        )
+        .is_ok());
     }
 }

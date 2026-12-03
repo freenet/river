@@ -1,6 +1,7 @@
 pub(crate) mod create_room_modal;
 pub(crate) mod dm_rail_section;
 pub(crate) mod edit_room_modal;
+pub(crate) mod invite_qr_scan;
 pub(crate) mod join_with_code_modal;
 pub(crate) mod notification_modal;
 pub(crate) mod receive_invitation_modal;
@@ -9,30 +10,31 @@ pub(crate) mod room_name_field;
 use crate::components::app::chat_delegate::{
     retry_rooms_load, save_rooms_to_delegate, RoomsLoadState, ROOMS_LOAD_STATE,
 };
-use crate::components::app::document_title::{
-    count_unread_in_room_data_with_mode, mark_current_room_as_read,
-};
+use crate::components::app::document_title::count_unread_in_room_data_with_mode;
+use crate::components::app::freenet_api::error_report::ErrorReport;
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
 use crate::components::app::{MobileView, CREATE_ROOM_MODAL, CURRENT_ROOM, MOBILE_VIEW, ROOMS};
+use crate::components::back_to_chat::BackToChatButton;
+use crate::components::icons::{
+    line_icon, IMPORT_ICON_PATH, JOIN_ICON_PATH, LOCK_ICON_PATH, PLUS_ICON_PATH, REORDER_ICON_PATH,
+    SEARCH_ICON_PATH,
+};
+use crate::components::loading_dots::{SmallDots, WaveDots};
 use crate::components::members::{ConnectionStatusIndicator, ImportIdentityModal};
 use crate::components::room_list::dm_rail_section::DmRailSection;
 use crate::components::room_list::join_with_code_modal::JoinWithCodeModal;
+use crate::components::tooltip::WithTooltip;
 use crate::room_data::CurrentRoom;
-use crate::util::ecies::unseal_bytes_with_secrets;
 use dioxus::logger::tracing::error;
 use dioxus::prelude::*;
 use dioxus_free_icons::{
-    icons::fa_solid_icons::{
-        FaArrowLeft, FaArrowsUpDown, FaChevronDown, FaChevronUp, FaComments, FaFileImport, FaLock,
-        FaPlus, FaRightToBracket, FaTriangleExclamation,
-    },
+    icons::fa_solid_icons::{FaChevronDown, FaChevronUp, FaTriangleExclamation},
     Icon,
 };
 use ed25519_dalek::VerifyingKey;
 use river_core::room_state::privacy::PrivacyMode;
 
-// Access the build timestamp (ISO 8601 format) environment variable set by build.rs
-const BUILD_TIMESTAMP_ISO: &str = env!("BUILD_TIMESTAMP_ISO", "Build timestamp not set");
+use crate::util::BUILD_TIMESTAMP_ISO;
 
 // Stable Dioxus key for the reorder tail drop zone (keys must be unique and
 // distinct from any room's `{room_key:?}`).
@@ -43,6 +45,9 @@ const TAIL_DROP_ZONE_KEY: &str = "room-reorder-tail-drop-zone";
 // the element across transitions.
 const ROOM_LIST_STATE_KEY: &str = "room-list-state";
 
+// Stable Dioxus key for the "Restoring more rooms" note (freenet/river#802).
+const RESTORING_MORE_KEY: &str = "room-list-restoring-more";
+
 /// What the rooms rail shows in place of the room list (freenet/river#397).
 /// When the `ROOMS` map is empty during startup / migration, a bare `<ul>`
 /// rendered nothing, so a user with rooms still loading saw a blank list and
@@ -50,9 +55,9 @@ const ROOM_LIST_STATE_KEY: &str = "room-list-state";
 /// non-empty list always wins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RoomListDisplay {
-    /// Initial load hasn't resolved yet — subtle spinner + "Loading your rooms…".
+    /// Initial load hasn't resolved yet — wave dots + "Loading your rooms".
     Loading,
-    /// A delegate/room migration is recovering rooms — spinner + "Migrating…".
+    /// A delegate/room migration is recovering rooms — wave dots + "Migrating…".
     Migrating,
     /// Load resolved and the user genuinely has no rooms — calm empty state.
     Empty,
@@ -68,7 +73,7 @@ pub(crate) enum RoomListDisplay {
 ///
 /// A non-empty room list ALWAYS renders the list — once there's something to
 /// show, load/migration bookkeeping is irrelevant. Only when `room_count == 0`
-/// do we disambiguate the non-room states: `Loading`/`Migrating` spinners, the
+/// do we disambiguate the non-room states: `Loading`/`Migrating` indicators, the
 /// `LoadFailed` error+retry block, and the calm `Empty`. `Empty` is reached ONLY
 /// from `Loaded`, so an unresolved / migrating / failed load never shows "no
 /// rooms yet".
@@ -88,6 +93,62 @@ pub(crate) fn room_list_display_state(
     }
 }
 
+/// Whether the rail shows a "Restoring more rooms" note under a list that is
+/// already showing (freenet/river#802). Once one room has loaded the rail
+/// shows the list, so without it a partly restored list looked final while a
+/// migration was still bringing rooms back. `walk_restoring` is the journaled
+/// walk's answer ([`migration_journal::walk_may_restore_rooms`]). The sweep is
+/// `Migrating` while a load worker is still running (`workers_pending`):
+/// `Migrating` alone is not enough, because with rooms present a settling
+/// worker leaves it until the load backstop fires (or for good, when it was
+/// set after that), so a probe that set it and then found nothing would leave
+/// the note up. With no rooms the full-size
+/// `Migrating` state shows instead, so this is false there.
+///
+/// [`migration_journal::walk_may_restore_rooms`]:
+///     crate::components::app::freenet_api::migration_journal::walk_may_restore_rooms
+pub(crate) fn restoring_more_rooms(
+    load_state: RoomsLoadState,
+    workers_pending: bool,
+    room_count: usize,
+    walk_restoring: bool,
+) -> bool {
+    room_count > 0
+        && ((load_state == RoomsLoadState::Migrating && workers_pending) || walk_restoring)
+}
+
+/// [`restoring_more_rooms`] read from the live state. Reads are fallible per
+/// the signal-safety rules: anchored, and every failed read nudges, so a
+/// contended read cannot leave the rail unsubscribed and the note stuck. An
+/// unreadable signal shows no note this render (the nudge re-renders).
+fn current_restoring_more_rooms() -> bool {
+    use crate::components::app::chat_delegate::{pending_load_workers, LOAD_WORKERS_CHANGED};
+    use crate::components::app::freenet_api::migration_journal;
+    crate::util::signal_guard::anchor();
+    // The journal session and the worker count are not signals; these
+    // counters are, and are bumped when either changes.
+    if migration_journal::JOURNAL_GATE_VERSION.try_read().is_err() {
+        crate::util::signal_guard::schedule_nudge();
+    }
+    if LOAD_WORKERS_CHANGED.try_read().is_err() {
+        crate::util::signal_guard::schedule_nudge();
+    }
+    let Ok(load_state) = ROOMS_LOAD_STATE.try_read().map(|g| *g) else {
+        crate::util::signal_guard::schedule_nudge();
+        return false;
+    };
+    let Ok(room_count) = ROOMS.try_read().map(|rooms| rooms.map.len()) else {
+        crate::util::signal_guard::schedule_nudge();
+        return false;
+    };
+    restoring_more_rooms(
+        load_state,
+        pending_load_workers() > 0,
+        room_count,
+        migration_journal::current_walk_may_restore_rooms(),
+    )
+}
+
 /// Tooltip / accessible name for a room row's unread badge.
 ///
 /// `is_mentions` is true for a room in
@@ -96,7 +157,7 @@ pub(crate) fn room_list_display_state(
 /// one of their messages — so the copy must not claim "messages", and must
 /// name replies as well as mentions (freenet/river#500). Both variants are
 /// singular-aware so a count of 1 never reads "1 unread messages".
-fn unread_badge_label(unread: usize, is_mentions: bool) -> String {
+pub(crate) fn unread_badge_label(unread: usize, is_mentions: bool) -> String {
     match (is_mentions, unread) {
         (true, 1) => "1 unread mention or reply".to_string(),
         (true, n) => format!("{n} unread mentions or replies"),
@@ -212,6 +273,26 @@ pub fn RoomList() -> Element {
         // it re-poll a macrotask later instead.
         crate::util::signal_guard::anchor();
         let current_room_key = CURRENT_ROOM.read().owner_key;
+        // While a room opened from a link is shown, its own row is the
+        // selected one; the room selected before it is not also highlighted.
+        let current_room_key = match crate::public_room::VIEWED_ROOM.try_read() {
+            Ok(viewed) if viewed.is_some() => None,
+            Ok(_) => current_room_key,
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                current_room_key
+            }
+        };
+        // While another mobile panel replaces the chat, Latest is hidden with
+        // it, so the open room's row badges its unread messages too
+        // (`.claude/rules/history-scrolling.md`).
+        let chat_hidden = match MOBILE_VIEW.try_read() {
+            Ok(view) => *view != MobileView::Chat,
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                false
+            }
+        };
         let Ok(rooms) = ROOMS.try_read() else {
             crate::util::signal_guard::schedule_nudge();
             return Vec::new();
@@ -225,17 +306,16 @@ pub fn RoomList() -> Element {
                 // A room is "awaiting sync" only while it has placeholder state
                 // AND has not been given up on. Once a placeholder room reaches
                 // a terminal Error (the bounded contract-absent case,
-                // freenet/river#290, or a failed GET/PUT send) the spinner must
-                // stop, so we surface an error marker (tooltip = the stored
-                // error message) instead of a perpetual spinner.
+                // freenet/river#290, or a failed GET/PUT send), show an error
+                // marker with the stored error message in its tooltip.
                 //
                 // Scoped to placeholder-state rooms: a fully-synced room that
                 // later hits some other transient `Error` should not show the
                 // marker here.
-                let sync_error_msg: Option<String> = if room_data.is_awaiting_initial_sync() {
+                let sync_error: Option<ErrorReport> = if room_data.is_awaiting_initial_sync() {
                     // Second fallible read in this memo, so it nudges too: a
                     // contended pass drops the SYNC_INFO subscription and the
-                    // room's error marker silently reads as a spinner until an
+                    // room's error marker silently shows loading dots until an
                     // unrelated signal moves (freenet/river#555).
                     let status = match SYNC_INFO.try_read() {
                         Ok(si) => si.get_sync_status(&room_key).cloned(),
@@ -245,25 +325,14 @@ pub fn RoomList() -> Element {
                         }
                     };
                     match status {
-                        Some(RoomSyncStatus::Error(msg)) => Some(msg),
+                        Some(RoomSyncStatus::Error(report)) => Some(report),
                         _ => None,
                     }
                 } else {
                     None
                 };
-                let awaiting_sync =
-                    room_data.is_awaiting_initial_sync() && sync_error_msg.is_none();
-                // Decrypt room name if room is private and we have the secret
-                let sealed_name = &room_data
-                    .room_state
-                    .configuration
-                    .configuration
-                    .display
-                    .name;
-                let room_name = match unseal_bytes_with_secrets(sealed_name, &room_data.secrets) {
-                    Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-                    Err(_) => sealed_name.to_string_lossy(),
-                };
+                let awaiting_sync = room_data.is_awaiting_initial_sync() && sync_error.is_none();
+                let room_name = room_data.display_name();
                 let is_current = current_room_key == Some(room_key);
                 let is_private = room_data
                     .room_state
@@ -286,12 +355,14 @@ pub fn RoomList() -> Element {
                 // `count_unread_in_room_data_with_mode`, which is what keeps
                 // this memo affordable on every ROOMS write — see that
                 // function's docs before removing the memo.
-                let mode = rooms
-                    .notification_modes
-                    .get(&room_key)
-                    .copied()
-                    .unwrap_or_default();
-                let unread = count_unread_in_room_data_with_mode(room_data, mode);
+                let mode = rooms.notification_mode(&room_key);
+                // The open room's Latest button offers its unread messages
+                // while the chat shows, so its row badges none.
+                let unread = if is_current && !chat_hidden {
+                    0
+                } else {
+                    count_unread_in_room_data_with_mode(room_data, mode)
+                };
                 // Badge label matches what is being counted: qualifying
                 // mentions/replies for MentionsAndReplies rooms, all unread
                 // messages otherwise. (Muted rooms never render the badge.)
@@ -305,7 +376,7 @@ pub fn RoomList() -> Element {
                     is_private,
                     unread,
                     unread_is_mentions,
-                    sync_error_msg,
+                    sync_error,
                 ))
             })
             .collect::<Vec<_>>()
@@ -324,8 +395,8 @@ pub fn RoomList() -> Element {
     // room there is nothing to reorder.
     let room_count: usize = room_items.read().len();
 
-    // Rail display state (freenet/river#397): the list, a loading spinner, a
-    // migrating spinner, the failed block, or the calm empty state.
+    // Rail display state (freenet/river#397): the list, loading or migration
+    // progress, the failed block, or the calm empty state.
     //
     // Through the SHARED reader, which the conversation panel's no-room screen
     // also calls (freenet/river#509). Deriving it separately here is what let
@@ -333,6 +404,7 @@ pub fn RoomList() -> Element {
     // into the rail and nowhere else, and below 768px the rail is
     // `display:none`, so mobile users saw none of them.
     let display = current_room_list_display();
+    let restoring_more = current_restoring_more_rooms();
 
     rsx! {
         aside {
@@ -342,29 +414,41 @@ pub fn RoomList() -> Element {
             // tests anchor on this testid instead of the brittle visible
             // text "Rooms".
             "data-testid": "rooms-rail",
-            class: "w-full md:w-64 flex-shrink-0 bg-panel border-r border-border flex flex-col overflow-y-auto",
+            class: "w-full md:w-64 flex-shrink-0 bg-rail border-r border-border flex flex-col overflow-y-auto",
             // Mobile back button (hidden on desktop)
             div { class: "md:hidden flex items-center px-3 py-2 border-b border-border flex-shrink-0",
-                button {
-                    class: "p-2 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
-                    onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Chat),
-                    Icon { icon: FaArrowLeft, width: 16, height: 16 }
+                BackToChatButton {
+                    class: "p-2",
+                    icon_size: 16,
+                    testid: "rooms-back-to-chat-button",
                 }
-                span { class: "ml-2 text-sm font-semibold text-text", "Rooms" }
+                // The brand, as the desktop rail shows it; the section
+                // heading below already says "Rooms".
+                div { "data-testid": "rail-brand-mobile", class: "ml-2 flex items-center gap-2.5",
+                    img {
+                        class: "w-[30px] h-[30px]",
+                        src: asset!("/assets/river_logo.svg"),
+                        alt: ""
+                    }
+                    span { class: "text-[18px] font-bold tracking-[-0.01em] text-text", "River" }
+                }
             }
-            div { class: "p-4 hidden md:flex justify-center",
+            // Brand row (desktop): the dolphin and the wordmark.
+            div {
+                "data-testid": "rail-brand",
+                class: "hidden md:flex items-center gap-2.5 h-[60px] px-[18px] flex-shrink-0",
                 img {
-                    class: "w-24 h-24",
+                    class: "w-[30px] h-[30px]",
                     src: asset!("/assets/river_logo.svg"),
-                    alt: "River Logo"
+                    alt: ""
                 }
+                span { class: "text-[18px] font-bold tracking-[-0.01em] text-text", "River" }
             }
 
             // Rooms header with create button
-            div { class: "px-4 py-2 flex items-center justify-between",
-                h2 { class: "text-sm font-semibold text-text-muted uppercase tracking-wide flex items-center gap-2",
-                    Icon { width: 16, height: 16, icon: FaComments }
-                    span { "Rooms" }
+            div { class: "pl-[18px] pr-3 pt-3.5 pb-1.5 flex items-center justify-between",
+                h2 { class: "text-xs font-semibold text-text-muted",
+                    "Rooms"
                 }
                 div { class: "flex items-center gap-1",
                     // Reorder-mode toggle — the touch-friendly path to room
@@ -378,9 +462,9 @@ pub fn RoomList() -> Element {
                             class: format!(
                                 "p-1.5 rounded-md transition-colors {}",
                                 if reorder_now {
-                                    "text-accent bg-accent/10"
+                                    "text-link bg-accent-soft"
                                 } else {
-                                    "text-text-muted hover:text-accent hover:bg-surface"
+                                    "text-text-muted hover:text-text hover:bg-surface"
                                 },
                             ),
                             title: if reorder_now { "Done reordering" } else { "Reorder rooms" },
@@ -396,12 +480,21 @@ pub fn RoomList() -> Element {
                                     reorder_mode.set(next);
                                 });
                             },
-                            Icon { width: 14, height: 14, icon: FaArrowsUpDown }
+                            {line_icon(REORDER_ICON_PATH, 15)}
                         }
                     }
                     button {
+                        r#type: "button",
+                        "data-testid": "discover-rooms-button",
+                        class: "flex items-center gap-1 px-2 min-h-10 rounded-md text-xs text-link hover:bg-surface transition-colors",
+                        title: "Discover public rooms",
+                        onclick: move |_| crate::components::discover::open_discover(),
+                        {line_icon(SEARCH_ICON_PATH, 13)}
+                        span { "Discover rooms" }
+                    }
+                    button {
                         "data-testid": "create-room-button",
-                        class: "p-1.5 rounded-md text-text-muted hover:text-accent hover:bg-surface transition-colors",
+                        class: "p-1 rounded-md text-text-muted hover:text-text hover:bg-surface transition-colors",
                         title: "Create Room",
                         // Signal mutation from an event handler must be deferred
                         // (dioxus-signal-safety: direct writes here are the
@@ -411,29 +504,39 @@ pub fn RoomList() -> Element {
                                 CREATE_ROOM_MODAL.write().show = true;
                             });
                         },
-                        Icon { width: 14, height: 14, icon: FaPlus }
+                        {line_icon(PLUS_ICON_PATH, 15)}
                     }
                 }
+            }
+
+            // Announces the "Restoring more rooms" note to screen readers.
+            // Always mounted, with only its text toggled: a live region
+            // inserted together with its content is not reliably announced.
+            div {
+                class: "sr-only",
+                role: "status",
+                "aria-live": "polite",
+                "data-testid": "room-list-restoring-status",
+                if restoring_more { "Restoring more rooms" }
             }
 
             // Room list
             ul {
                 "data-testid": "room-list",
-                class: "flex-1 px-2 py-1 space-y-0.5",
+                class: "flex-1 px-2.5 py-0.5 space-y-0.5",
 
                 // Non-room states (freenet/river#397). Shown only when there are
                 // no rooms to render — the room-item map and tail drop zone below
-                // produce nothing while empty, so this is purely additive. A
-                // subtle, near-monochrome block: spinner (loading/migrating) or a
-                // calm empty-state hint, vertically centred in the rail.
+                // produce nothing while empty. Center the progress, failure or
+                // empty-state hint in the rail.
                 match display {
                     RoomListDisplay::Loading => rsx! {
                         li {
                             key: "{ROOM_LIST_STATE_KEY}",
                             "data-testid": "room-list-loading",
                             class: "flex flex-col items-center justify-center gap-2 py-10 px-4 text-center",
-                            div { class: "animate-spin w-4 h-4 border-2 border-text-muted border-t-transparent rounded-full" }
-                            span { class: "text-sm text-text-muted", "Loading your rooms…" }
+                            WaveDots { test_id: "room-list-loading-dots" }
+                            span { class: "text-sm text-text-muted", "Loading your rooms" }
                         }
                     },
                     RoomListDisplay::Migrating => rsx! {
@@ -441,8 +544,8 @@ pub fn RoomList() -> Element {
                             key: "{ROOM_LIST_STATE_KEY}",
                             "data-testid": "room-list-migrating",
                             class: "flex flex-col items-center justify-center gap-2 py-10 px-4 text-center",
-                            div { class: "animate-spin w-4 h-4 border-2 border-text-muted border-t-transparent rounded-full" }
-                            span { class: "text-sm text-text-muted", "Migrating your rooms…" }
+                            WaveDots { test_id: "room-list-migrating-dots" }
+                            span { class: "text-sm text-text-muted", "Migrating your rooms" }
                             span { class: "text-xs text-text-muted opacity-70", "(one-time step after an update)" }
                         }
                     },
@@ -453,6 +556,23 @@ pub fn RoomList() -> Element {
                             class: "flex flex-col items-center justify-center gap-1 py-10 px-4 text-center",
                             span { class: "text-sm text-text-muted", "No rooms yet" }
                             span { class: "text-xs text-text-muted opacity-70", "Create a room or join one with an invite code." }
+                            button {
+                                r#type: "button",
+                                "data-testid": "room-list-empty-discover",
+                                class: "mt-2 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm bg-accent text-white hover:opacity-90 transition-opacity",
+                                onclick: move |_| crate::components::discover::open_discover(),
+                                {line_icon(SEARCH_ICON_PATH, 14)}
+                                span { "Discover rooms" }
+                            }
+                            button {
+                                r#type: "button",
+                                "data-testid": "room-list-empty-older-rooms",
+                                class: "mt-1 px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
+                                // Clears the "nothing found" marker and sweeps
+                                // the older delegate versions again (a Retry).
+                                onclick: move |_| retry_rooms_load(),
+                                span { "Look for rooms from older versions" }
+                            }
                         }
                     },
                     RoomListDisplay::LoadFailed => rsx! {
@@ -477,7 +597,10 @@ pub fn RoomList() -> Element {
                     RoomListDisplay::List => rsx! {},
                 }
 
-                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, unread_is_mentions, sync_error_msg))| {
+                // The room opened from a link: a row that is never saved.
+                crate::components::viewed_room::ViewedRailRow {}
+
+                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, unread_is_mentions, sync_error))| {
                     let room_key = *room_key;
                     let room_name = room_name.clone();
                     let is_current = *is_current;
@@ -485,7 +608,7 @@ pub fn RoomList() -> Element {
                     let is_private = *is_private;
                     let unread = *unread;
                     let unread_is_mentions = *unread_is_mentions;
-                    let sync_error_msg = sync_error_msg.clone();
+                    let sync_error = sync_error.clone();
                     // Badge tooltip/accessible name — says what the number
                     // means under the room's notification mode. The
                     // mentions-mode count includes REPLIES as well as
@@ -519,7 +642,7 @@ pub fn RoomList() -> Element {
                             // drag gesture).
                             draggable: "true",
                             class: format!(
-                                "rounded-lg cursor-grab active:cursor-grabbing select-none transition-opacity border-t-2 {} {}",
+                                "tooltip-frame rounded-lg cursor-grab active:cursor-grabbing select-none transition-opacity border-t-2 {} {}",
                                 if is_dragged { "opacity-50" } else { "" },
                                 if is_drag_over && !is_dragged { "border-accent" } else { "border-transparent" },
                             ),
@@ -576,19 +699,26 @@ pub fn RoomList() -> Element {
                             div { class: "flex items-center",
                             button {
                                 class: format!(
-                                    "flex-1 min-w-0 text-left px-3 py-2 rounded-lg text-sm transition-colors {}",
+                                    "flex-1 min-w-0 text-left px-2.5 h-[34px] rounded-lg text-[14.5px] transition-colors {}",
+                                    // The open room is raised and semibold, not
+                                    // blue: the accent is for counts and your name.
                                     if is_current {
-                                        "bg-accent/10 text-accent font-medium"
+                                        "bg-surface text-text font-semibold"
+                                    } else if unread > 0 {
+                                        "text-text font-semibold hover:bg-surface/60"
                                     } else {
-                                        "text-text hover:bg-surface"
+                                        "text-text-secondary hover:text-text hover:bg-surface/60"
                                     }
                                 ),
                                 onclick: move |_| {
                                     // Defer signal mutations to a clean execution context to
                                     // prevent RefCell re-entrant borrow panics.
                                     crate::util::defer(move || {
+                                        // The title effect applies the read rule
+                                        // on this write.
                                         *CURRENT_ROOM.write() = CurrentRoom { owner_key: Some(room_key) };
-                                        mark_current_room_as_read();
+                                        // Leave a public room being viewed read-only.
+                                        crate::public_room::close();
                                         // Switch to chat view on mobile
                                         *MOBILE_VIEW.write() = MobileView::Chat;
                                         spawn(async move {
@@ -607,22 +737,27 @@ pub fn RoomList() -> Element {
                                             class: "flex-shrink-0 text-text-muted",
                                             title: "Private room (members-only, end-to-end encrypted)",
                                             "aria-label": "Private room",
-                                            Icon { width: 12, height: 12, icon: FaLock }
+                                            {line_icon(LOCK_ICON_PATH, 14)}
                                         }
                                     }
-                                    // Unread badge — hidden for the current
-                                    // room (its messages are marked read on
-                                    // open, so a badge there would only
-                                    // flicker) and for Muted rooms (their
-                                    // count is always 0, freenet/river#500).
-                                    // Styling mirrors the DM rail badge plus
-                                    // `flex-shrink-0` so a long truncated
-                                    // room name can't squash it; the accent
-                                    // styling applies to any nonzero count,
-                                    // whichever mode produced it.
-                                    if unread > 0 && !is_current {
+                                    // Unread badge, absent for Muted rooms
+                                    // (their count is always 0,
+                                    // freenet/river#500) and for the open room
+                                    // while the chat shows (see `room_items`).
+                                    // The open room's badge is `md:hidden`: on
+                                    // desktop the chat always shows, whatever
+                                    // `MOBILE_VIEW` says.
+                                    //
+                                    // Styling mirrors the DM rail badge, plus
+                                    // `flex-shrink-0` so a long truncated room
+                                    // name can't squash it.
+                                    if unread > 0 {
                                         span {
-                                            class: "ml-2 flex-shrink-0 inline-flex items-center justify-center px-2 py-0.5 rounded-full text-xs font-medium bg-accent text-white",
+                                            class: if is_current {
+                                                "ml-2 flex-shrink-0 inline-flex md:hidden items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
+                                            } else {
+                                                "ml-2 flex-shrink-0 inline-flex items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
+                                            },
                                             "data-testid": "room-unread-badge",
                                             title: "{badge_title}",
                                             "aria-label": "{badge_aria}",
@@ -630,16 +765,20 @@ pub fn RoomList() -> Element {
                                         }
                                     }
                                     if awaiting_sync {
-                                        div { class: "animate-spin w-3 h-3 border-2 border-text-muted border-t-transparent rounded-full flex-shrink-0" }
-                                    } else if let Some(err_msg) = sync_error_msg {
+                                        SmallDots { test_id: "room-sync-dots" }
+                                    } else if let Some(report) = sync_error {
                                         // Terminal sync failure for a placeholder room: the
                                         // bounded contract-absent case (freenet/river#290) or a
-                                        // failed GET/PUT send. Show a warning marker (tooltip = the
-                                        // stored error message) instead of a perpetual spinner.
-                                        span {
-                                            class: "flex-shrink-0 text-red-600 dark:text-red-400",
-                                            title: "{err_msg}",
-                                            "aria-label": "Room sync failed",
+                                        // failed GET/PUT send. A warning marker instead of a
+                                        // perpetual loading indicator; its tooltip explains, and it does
+                                        // not copy (it sits inside the row's button, which
+                                        // still opens the room, whose banner copies).
+                                        WithTooltip {
+                                            tip: report.summary.clone(),
+                                            class: "flex-shrink-0 text-danger tooltip-host--end tooltip-host--framed tooltip-host--below",
+                                            test_id: "room-sync-error-marker",
+                                            role: "img",
+                                            "aria-label": "Room sync failed: {report.label}",
                                             Icon { width: 12, height: 12, icon: FaTriangleExclamation }
                                         }
                                     }
@@ -718,6 +857,18 @@ pub fn RoomList() -> Element {
                     }
                 }).collect::<Vec<_>>().into_iter()}
 
+                // A migration is still bringing rooms back under a list that is
+                // already showing (freenet/river#802).
+                if restoring_more {
+                    li {
+                        key: "{RESTORING_MORE_KEY}",
+                        "data-testid": "room-list-restoring-more",
+                        class: "flex items-center gap-2 px-3 py-2 text-xs text-text-muted",
+                        SmallDots { test_id: "room-list-restoring-dots" }
+                        span { "Restoring more rooms" }
+                    }
+                }
+
                 // Tail drop zone: only present mid-drag. Every row drop inserts
                 // the dragged room BEFORE its target, so the final slot would be
                 // unreachable without a dedicated end target. Shown only while a
@@ -772,22 +923,24 @@ pub fn RoomList() -> Element {
             // first-load experience.
             DmRailSection {}
 
-            // Bottom actions
-            div { class: "p-3 border-t border-border space-y-2",
+            // Bottom actions: visible, quiet and outlined, since they are how
+            // a newcomer joins a room or restores an identity.
+            div { class: "px-3 pt-2.5 pb-2.5 space-y-1.5 flex-shrink-0",
                 // Enter a portable invite code (freenet/river#381). Lets a user
                 // join a room from a bare code — no host-baked link needed —
                 // which is the only practical path on hosts like try.freenet.org.
                 button {
                     "data-testid": "join-with-code-button",
-                    class: "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm text-text-muted bg-surface hover:bg-surface-hover transition-colors",
+                    class: "{RAIL_ACTION_CLASS}",
                     onclick: move |_| join_code_modal_active.set(true),
-                    Icon { width: 14, height: 14, icon: FaRightToBracket }
-                    span { "Enter Invite Code" }
+                    {line_icon(JOIN_ICON_PATH, 15)}
+                    span { "Enter invite code" }
                 }
                 button {
-                    class: "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm text-text-muted bg-surface hover:bg-surface-hover transition-colors",
+                    "data-testid": "import-id-button",
+                    class: "{RAIL_ACTION_CLASS}",
                     onclick: move |_| import_modal_active.set(true),
-                    Icon { width: 14, height: 14, icon: FaFileImport }
+                    {line_icon(IMPORT_ICON_PATH, 15)}
                     span { "Import ID" }
                 }
             }
@@ -797,11 +950,13 @@ pub fn RoomList() -> Element {
             // (Bug #5, Ivvor on Matrix 2026-05-17). Previously lived in the
             // right-hand member panel, which is hidden when no room is
             // selected.
-            ConnectionStatusIndicator {}
-
-            // Build info (local time)
-            div { class: "px-3 py-2 text-xs text-text-muted text-center",
-                {"Built: "} {format_build_time_local()}
+            // Footer: the connection state and the build.
+            div { "data-testid": "rail-footer", class: "border-t border-border pt-2.5 pb-3 flex-shrink-0",
+                ConnectionStatusIndicator {}
+                // Build info (local time)
+                div { class: "px-4 pt-1 text-[11.5px] text-text-muted",
+                    {"Built: "} {format_build_time_local()}
+                }
             }
         }
         ImportIdentityModal {
@@ -812,6 +967,9 @@ pub fn RoomList() -> Element {
         }
     }
 }
+
+/// The rail's bottom actions: quiet outlined buttons, not filled ones.
+const RAIL_ACTION_CLASS: &str = "w-full flex items-center gap-2 h-[34px] px-2.5 rounded-lg border border-border-hover text-[13.5px] font-medium text-text-secondary hover:text-text hover:bg-surface transition-colors";
 
 #[cfg(test)]
 mod tests {
@@ -833,7 +991,7 @@ mod tests {
     }
 
     /// freenet/river#397: the initial load hasn't resolved and there are no
-    /// rooms yet → show the loading spinner, NOT a blank list or a premature
+    /// rooms yet → show the loading indicator, NOT a blank list or a premature
     /// "no rooms yet".
     #[test]
     fn loading_with_no_rooms_shows_loading() {
@@ -898,9 +1056,58 @@ mod tests {
         }
     }
 
+    /// freenet/river#802: a list that is showing while a migration still
+    /// restores rooms carries a "Restoring more rooms" note; a settled list,
+    /// or an empty one (which shows the full Migrating state), does not.
+    #[test]
+    fn restoring_more_rooms_only_under_a_list_while_restoring() {
+        // The sweep: Migrating while a load worker runs.
+        assert!(restoring_more_rooms(
+            RoomsLoadState::Migrating,
+            true,
+            1,
+            false
+        ));
+        // A stale Migrating (every worker settled) shows nothing: with rooms
+        // present nothing resolves it, and the note must not stick.
+        assert!(!restoring_more_rooms(
+            RoomsLoadState::Migrating,
+            false,
+            1,
+            false
+        ));
+        // The walk, whatever the load state.
+        assert!(restoring_more_rooms(RoomsLoadState::Loaded, false, 3, true));
+        assert!(restoring_more_rooms(
+            RoomsLoadState::Loading,
+            false,
+            3,
+            true
+        ));
+        for state in [
+            RoomsLoadState::Loading,
+            RoomsLoadState::Loaded,
+            RoomsLoadState::LoadFailed,
+        ] {
+            for workers in [false, true] {
+                assert!(
+                    !restoring_more_rooms(state, workers, 3, false),
+                    "{state:?} workers={workers}"
+                );
+            }
+        }
+        // No rooms: the full-size Migrating state shows instead.
+        assert!(!restoring_more_rooms(
+            RoomsLoadState::Migrating,
+            true,
+            0,
+            true
+        ));
+    }
+
     /// freenet/river#397 (#1 safety invariant): a genuinely-new user, once the
     /// load resolves (`Loaded`) with zero rooms, lands on the calm empty state —
-    /// never a perpetual spinner. (The resolution itself — Loading→Loaded via the
+    /// never perpetual loading dots. (The resolution itself — Loading→Loaded via the
     /// completion signal / backstop — is pinned by the chat_delegate tests.)
     #[test]
     fn new_user_resolves_to_empty_not_stuck_loading() {

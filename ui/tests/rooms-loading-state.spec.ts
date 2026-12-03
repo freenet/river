@@ -1,4 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
+import { visibleConnectionPill, waitForApp } from "./example-room";
+import { callRiverTest, RoomsLoadState } from "./river-test";
 
 // Regression coverage for freenet/river#509.
 //
@@ -15,17 +17,10 @@ import { test, expect, Page } from "@playwright/test";
 //
 // The example build always seeds rooms, so these states are unreachable without
 // a hook: `__riverTest.setRoomsLoadState(state)` clears ROOMS and sets
-// ROOMS_LOAD_STATE (example_data.rs, gated on example-data + no-sync).
+// ROOMS_LOAD_STATE (test_hooks.rs, gated on example-data + no-sync).
 
-async function waitForApp(page: Page) {
-  await page.waitForSelector(".app-root", { timeout: 30_000 });
-  await expect(page.locator("aside, .app-root button")).not.toHaveCount(0);
-}
-
-async function setLoadState(page: Page, state: string) {
-  await page.evaluate((s) => {
-    (window as any).__riverTest.setRoomsLoadState(s);
-  }, state);
+async function setLoadState(page: Page, state: RoomsLoadState) {
+  await callRiverTest(page, "setRoomsLoadState", state);
 }
 
 const WELCOME = "Welcome to River";
@@ -37,7 +32,7 @@ for (const { label, viewport, isMobile } of [
   // fix is viewport-independent and so is this coverage.
   { label: "desktop", viewport: { width: 1280, height: 800 }, isMobile: false },
 ]) {
-  test.describe(`Rooms load state on the no-room screen (${label})`, () => {
+  test.describe(`Rooms load state on the no-room screen (${label})`, { tag: "@chromium-only" }, () => {
     test.use({ viewport });
 
     test("a loading account is told its rooms are loading, not that it has none", async ({
@@ -59,12 +54,14 @@ for (const { label, viewport, isMobile } of [
       // mode violation rather than a signal.
       const loading = page.getByTestId("conversation-rooms-loading");
       await expect(loading).toBeVisible({ timeout: 5_000 });
-      await expect(loading.getByText("Loading your rooms…")).toBeVisible();
+      await expect(loading.getByText("Loading your rooms", { exact: true })).toBeVisible();
 
       // The two surfaces read one shared state, so the rail must agree. This
       // is also the first browser coverage #397's rail states have ever had —
       // their absence is why #509 went unnoticed.
       await expect(page.getByTestId("room-list-loading")).toHaveCount(1);
+      await expect(loading.getByTestId("conversation-rooms-loading-dots")).toBeVisible();
+      await expect(page.getByTestId("room-list-loading-dots")).toHaveCount(1);
 
       // The bug: the false-empty invitation to create a room.
       await expect(page.getByText(WELCOME)).toHaveCount(0);
@@ -80,9 +77,7 @@ for (const { label, viewport, isMobile } of [
       // matches, because below 768px the rail is `display:none` and its pill
       // is in the DOM either way.
       if (isMobile) {
-        await expect(
-          page.locator('[data-testid="connection-status-indicator"]:visible')
-        ).toHaveCount(1);
+        await expect(visibleConnectionPill(page)).toHaveCount(1);
       }
 
       // …and so must the #159 quickstart invite link: a brand-new user has no
@@ -103,8 +98,10 @@ for (const { label, viewport, isMobile } of [
 
       const migrating = page.getByTestId("conversation-rooms-migrating");
       await expect(migrating).toBeVisible({ timeout: 5_000 });
-      await expect(migrating.getByText("Migrating your rooms…")).toBeVisible();
+      await expect(migrating.getByText("Migrating your rooms", { exact: true })).toBeVisible();
       await expect(page.getByTestId("room-list-migrating")).toHaveCount(1);
+      await expect(migrating.getByTestId("conversation-rooms-migrating-dots")).toBeVisible();
+      await expect(page.getByTestId("room-list-migrating-dots")).toHaveCount(1);
       await expect(page.getByText(WELCOME)).toHaveCount(0);
     });
 
@@ -130,9 +127,7 @@ for (const { label, viewport, isMobile } of [
       // "Check your connection and try again" is only actionable if the
       // connection status is on the same screen.
       if (isMobile) {
-        await expect(
-          page.locator('[data-testid="connection-status-indicator"]:visible')
-        ).toHaveCount(1);
+        await expect(visibleConnectionPill(page)).toHaveCount(1);
       }
     });
 

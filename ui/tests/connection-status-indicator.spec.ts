@@ -1,4 +1,5 @@
 import { test, expect, Locator, Page } from "@playwright/test";
+import { resolveColor, selectRoom, visibleConnectionPill } from "./example-room";
 
 // Regression tests for Bug #5 (Ivvor, Matrix 2026-05-17): the WebSocket
 // connection indicator must remain visible when the user has no rooms —
@@ -26,7 +27,6 @@ import { test, expect, Locator, Page } from "@playwright/test";
 // rather than a stuck/blank pill.
 
 const PILL = '[data-testid="connection-status-indicator"]';
-const VISIBLE_PILL = `${PILL}:visible`;
 const ROOMS_RAIL = '[data-testid="rooms-rail"]';
 const MEMBERS_RAIL = '[data-testid="members-rail"]';
 
@@ -45,13 +45,18 @@ async function waitForApp(page: Page) {
 // A genuinely-rendered pill ALWAYS matches one of these rows; a stuck or
 // blank pill (e.g. a regression that replaces the reactive `try_read()`
 // with a non-subscribing `peek()` and renders no real state) would not.
+// The dots use the theme's status tokens; the spec checks the class AND the
+// painted colour, which must be the token's (status-contrast.spec.ts pins
+// the tokens themselves).
+// An error report shows its own short label (error_report.rs): the error
+// dot, except "Refreshing" (an auth reload under way), which is progress.
 const STATUS_STATES = [
-  { dot: "bg-green-500", label: "Connected" },
-  { dot: "bg-yellow-500", label: "Connecting..." },
-  { dot: "bg-red-500", label: "Disconnected" },
-  // SynchronizerStatus::Error renders "Error: <msg>" with the red dot; the
-  // label is matched with a prefix below rather than an exact string.
-  { dot: "bg-red-500", label: "Error:" },
+  { dot: "bg-success", token: "--color-success", label: "Connected" },
+  { dot: "bg-warning", token: "--color-warning", label: "Connecting" },
+  { dot: "bg-warning", token: "--color-warning", label: "Refreshing" },
+  { dot: "bg-error", token: "--color-error", label: "Disconnected" },
+  { dot: "bg-error", token: "--color-error", label: "Invalid operation" },
+  { dot: "bg-error", token: "--color-error", label: "Unexpected message" },
 ];
 
 // Assert the visible pill renders a coherent connection state: its dot
@@ -60,18 +65,20 @@ const STATUS_STATES = [
 // stuck-state regression" check — a pill that never picks up a real state
 // (no subscription) cannot satisfy both halves.
 async function expectCoherentState(visiblePill: Locator) {
-  const dot = visiblePill.locator("div").first();
+  const dot = visiblePill.getByTestId("connection-status-dot");
+  const label = visiblePill.getByTestId("connection-status-label");
   await expect(dot).toBeVisible({ timeout: 5_000 });
   // The label span always renders some status text; wait for it via a
   // retrying assertion before the non-retrying getAttribute/textContent
   // reads below, so a mid-render empty read can't make this flaky.
-  await expect(visiblePill).toContainText(/\S/, { timeout: 5_000 });
+  await expect(label).toContainText(/\S/, { timeout: 5_000 });
 
   const dotClass = (await dot.getAttribute("class")) ?? "";
-  const labelText = ((await visiblePill.textContent()) ?? "").trim();
+  // The label alone: a pill with an error report also holds its tooltip.
+  const labelText = ((await label.textContent()) ?? "").trim();
 
-  // Distinct status colours — `bg-red-500` is shared by Disconnected and
-  // Error, so dedupe before counting how many the dot carries.
+  // Distinct status colours — several labels share a colour, so dedupe
+  // before counting how many the dot carries.
   const colours = [...new Set(STATUS_STATES.map((s) => s.dot))];
   const present = colours.filter((c) =>
     new RegExp(`(^|\\s)${c}(\\s|$)`).test(dotClass)
@@ -84,12 +91,18 @@ async function expectCoherentState(visiblePill: Locator) {
   ).toHaveLength(1);
 
   const colour = present[0];
+  // The class must paint the token's colour, not merely be present.
+  const token = STATUS_STATES.find((s) => s.dot === colour)!.token;
+  const page = dot.page();
+  const [painted, expected] = await Promise.all([
+    dot.evaluate((el) => getComputedStyle(el).backgroundColor).then((c) => resolveColor(page, c)),
+    resolveColor(page, `var(${token})`),
+  ]);
+  expect(painted, `the ${colour} dot is painted var(${token})`).toEqual(expected);
   const expectedLabels = STATUS_STATES.filter((s) => s.dot === colour).map(
     (s) => s.label
   );
-  const labelMatches = expectedLabels.some((l) =>
-    l.endsWith(":") ? labelText.startsWith(l) : labelText === l
-  );
+  const labelMatches = expectedLabels.includes(labelText);
   expect(
     labelMatches,
     `label "${labelText}" must match dot colour "${colour}" (one of ${JSON.stringify(
@@ -109,7 +122,7 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
     // left-rail copy. The Welcome-screen inline copy is `md:hidden`, so a
     // count of 2 here would mean `md:hidden` inverted; a count of 0 would
     // mean the rail copy got hidden. `.first()` masked both.
-    await expect(page.locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(page)).toHaveCount(1);
 
     // Both placements still exist in the DOM (one shown, one hidden); this
     // guards against the rail copy being dropped entirely — which would
@@ -117,10 +130,12 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
     // weren't `md:hidden`.
     await expect(page.locator(PILL)).toHaveCount(2);
 
-    const visiblePill = page.locator(VISIBLE_PILL);
+    // Offline example data starts Disconnected with no error report, so the pill has no interactive details.
+    const visiblePill = visibleConnectionPill(page);
+    await expect(visiblePill.getByRole("button")).toHaveCount(0);
     await expect(visiblePill).toHaveAttribute(
       "aria-label",
-      "WebSocket connection status"
+      "WebSocket connection status: Disconnected"
     );
   });
 
@@ -134,14 +149,14 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
     await page.goto("/");
     await waitForApp(page);
 
-    await expect(page.locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(page)).toHaveCount(1);
 
     const roomsRail = page.locator(ROOMS_RAIL);
     const membersRail = page.locator(MEMBERS_RAIL);
 
     // The single visible pill at desktop width must be inside the Rooms
     // rail, and it must be the rail's only pill.
-    await expect(roomsRail.locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(roomsRail)).toHaveCount(1);
     await expect(roomsRail.locator(PILL)).toHaveCount(1);
     // The Members rail must NOT carry an indicator at all (pre-fix
     // location).
@@ -158,7 +173,7 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
     await page.goto("/");
     await waitForApp(page);
 
-    const visiblePill = page.locator(VISIBLE_PILL);
+    const visiblePill = visibleConnectionPill(page);
     await expect(visiblePill).toHaveCount(1);
     await expectCoherentState(visiblePill);
   });
@@ -175,7 +190,7 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
       timeout: 5_000,
     });
 
-    await expect(page.locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(page)).toHaveCount(1);
   });
 
   test("still exactly one indicator when a room IS selected", async ({
@@ -190,17 +205,14 @@ test.describe("Connection status indicator on desktop (Bug #5)", () => {
     await page.goto("/");
     await waitForApp(page);
 
-    await page.getByRole("button", { name: "Team Chat Room" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Team Chat Room" })
-    ).toBeVisible({ timeout: 5_000 });
+    await selectRoom(page, "Team Chat Room");
 
     // The Members rail is now mounted (it returns empty only when no room
     // is selected — that was the Bug #5 root cause).
     await expect(page.locator(MEMBERS_RAIL)).toHaveCount(1);
 
-    await expect(page.locator(VISIBLE_PILL)).toHaveCount(1);
-    await expect(page.locator(ROOMS_RAIL).locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(page)).toHaveCount(1);
+    await expect(visibleConnectionPill(page.locator(ROOMS_RAIL))).toHaveCount(1);
     await expect(page.locator(MEMBERS_RAIL).locator(PILL)).toHaveCount(0);
   });
 });
@@ -234,18 +246,15 @@ test.describe("Connection status indicator on mobile (Bug #5)", () => {
     // A count of 2 would mean the rail wrapper failed to hide; a count of
     // 0 would mean the inline `md:hidden` copy is hidden at mobile width
     // too (the original Bug #5 on mobile).
-    await expect(page.locator(VISIBLE_PILL)).toHaveCount(1);
+    await expect(visibleConnectionPill(page)).toHaveCount(1);
     // Both placements still exist in the DOM.
     await expect(page.locator(PILL)).toHaveCount(2);
 
     // Confirm we're looking at the inline (not left-rail) copy: it sits
     // inside the Welcome-screen heading's container, NOT the Rooms rail.
-    const inWelcomeScreen = page
-      .locator("h1", { hasText: "Welcome to River" })
-      .locator("..")
-      .locator(VISIBLE_PILL);
-    await expect(inWelcomeScreen).toHaveCount(1);
-    await expect(page.locator(ROOMS_RAIL).locator(VISIBLE_PILL)).toHaveCount(0);
+    const welcomeScreen = page.locator("h1", { hasText: "Welcome to River" }).locator("..");
+    await expect(visibleConnectionPill(welcomeScreen)).toHaveCount(1);
+    await expect(visibleConnectionPill(page.locator(ROOMS_RAIL))).toHaveCount(0);
   });
 
   test("the mobile indicator renders a real connection state", async ({
@@ -260,7 +269,7 @@ test.describe("Connection status indicator on mobile (Bug #5)", () => {
       timeout: 5_000,
     });
 
-    const visiblePill = page.locator(VISIBLE_PILL);
+    const visiblePill = visibleConnectionPill(page);
     await expect(visiblePill).toHaveCount(1);
     await expectCoherentState(visiblePill);
   });

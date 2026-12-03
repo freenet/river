@@ -4,8 +4,10 @@
 
 These commands will pick up rebuilt WASM binaries from `ui/public/contracts/` and
 `cli/contracts/`. WASM builds are **non-reproducible** — rebuilding produces different
-binaries with different hashes, which changes delegate/contract keys and breaks room
-data access.
+binaries with different hashes (the compiler version, absolute paths and the
+dependency graph all change the bytes), which changes delegate/contract keys and
+breaks room data access. The committed WASMs, not a toolchain pin, fix the keys;
+the root `rust-toolchain.toml` deliberately has no `channel`.
 
 **Always add files by name:**
 ```bash
@@ -24,7 +26,12 @@ If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/c
 **do not commit them** unless you have:
 1. Run `cargo make add-migration` to record the old delegate key
 2. Run `cargo make sync-wasm` to intentionally rebuild WASMs
-3. Run `cargo test -p river-core --test migration_test` to validate
+3. Run `cargo make sign-pointer-records` — a rebuilt WASM invalidates River's
+   published pointer records, which third parties resolve instead of pinning a
+   key and open UI tabs watch to know they must reload (see
+   `pointer-records.toml`, #580). CI's `check-pointer-freshness` fails the PR
+   if you skip it.
+4. Run `cargo test -p river-core --test migration_test` to validate
 
 If you see modified WASMs and did NOT intentionally change them (e.g., `cargo make build`
 rebuilt them as a side effect), restore them:

@@ -1,5 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
+// Engine-agnostic tests (usually hook-driven) tag themselves @chromium-only and run once.
+const CHROMIUM_ONLY = /@chromium-only/;
+
 export default defineConfig({
   testDir: ".",
   testMatch: "*.spec.ts",
@@ -32,22 +35,31 @@ export default defineConfig({
     },
     {
       name: "firefox",
+      grepInvert: CHROMIUM_ONLY,
       use: { ...devices["Desktop Firefox"] },
     },
     {
       name: "webkit",
+      grepInvert: CHROMIUM_ONLY,
       use: { ...devices["Desktop Safari"] },
     },
-    // Mobile viewports (Chromium engine)
+    // Mobile devices: mobile-chrome runs Chromium, mobile-safari WebKit
+    // (iPhone 13's default engine; no browserName is set). Neither is real
+    // Safari, and Playwright's WebKit has scroll anchoring that Safari before
+    // 27 lacks.
     {
       name: "mobile-chrome",
+      grepInvert: CHROMIUM_ONLY,
       use: { ...devices["Pixel 5"] },
     },
     {
       name: "mobile-safari",
+      grepInvert: CHROMIUM_ONLY,
       use: { ...devices["iPhone 13"] },
     },
   ],
-  // The dev server must already be running:
-  // cd ui && dx serve --port 8082 --features example-data,no-sync
+  // Serve a release build already made (`cargo make build-ui-example-no-sync`):
+  // cd target/dx/river-ui/release/web/public && python3 -m http.server 8082
+  // Not `dx serve`, which can rebuild underneath a run or serve a stale build.
+  // Port taken by another checkout? Pick a free one and set PLAYWRIGHT_BASE_URL.
 });

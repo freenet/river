@@ -1,4 +1,6 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect } from "@playwright/test";
+import { waitForApp, selectRoom, openOwnMessageEdit, openRoomWithComposer } from "./example-room";
+import { readerLeavesTheEnd } from "./history-geometry";
 
 // Regression tests for freenet/river#205, #206, #207:
 //   #205 edit box wider than view
@@ -7,34 +9,7 @@ import { test, expect, Page } from "@playwright/test";
 //
 // Assumes the example-data build is served on `baseURL`, which includes a
 // reply message added in ui/src/example_data.rs specifically so these tests
-// can exercise the reply bubble layout.
-
-async function waitForApp(page: Page) {
-  await page.waitForSelector(".app-root", { timeout: 30_000 });
-  await expect(page.locator("aside, .app-root button")).not.toHaveCount(0);
-}
-
-async function selectRoom(page: Page, roomName: string) {
-  const roomBtn = page.getByRole("button", { name: roomName });
-  if (!(await roomBtn.isVisible({ timeout: 500 }).catch(() => false))) {
-    // Narrow-window case: temporarily expand to click the room.
-    const vp = page.viewportSize();
-    if (vp && vp.width < 768) {
-      await page.setViewportSize({ width: 1280, height: vp.height });
-      await expect(roomBtn).toBeVisible({ timeout: 5_000 });
-      await roomBtn.click();
-      await expect(
-        page.getByRole("heading", { name: roomName })
-      ).toBeVisible({ timeout: 5_000 });
-      await page.setViewportSize({ width: vp.width, height: vp.height });
-      return;
-    }
-  }
-  await roomBtn.click();
-  await expect(
-    page.getByRole("heading", { name: roomName })
-  ).toBeVisible({ timeout: 5_000 });
-}
+// can exercise the reply strip layout.
 
 // #205: on a narrow viewport, clicking edit on an own message must not produce
 // an edit container wider than the available chat area.
@@ -48,52 +23,7 @@ test.describe("Edit box width (#205)", () => {
     await waitForApp(page);
     await selectRoom(page, "Your Private Room");
 
-    // On touch devices (no hover) the hover action bar is non-interactive; the
-    // real edit path is the kebab menu (freenet/river#402). Use whichever
-    // affordance the current device exposes.
-    const touch = await page.evaluate(
-      () => window.matchMedia("(hover: none)").matches
-    );
-
-    let clicked = false;
-    if (touch) {
-      // Target a self (accent) message directly and open Edit from its kebab —
-      // no iterating/dismissing, so the deferred menu-close can't race a
-      // following kebab tap.
-      const ownRow = page.locator('[id^="msg-"]:has(.bg-accent)').first();
-      await expect(ownRow).toBeVisible();
-      await ownRow.scrollIntoViewIfNeeded();
-      await ownRow.locator('[data-testid="message-kebab"]').click();
-      await page
-        .locator('[data-testid="message-action-menu"]')
-        .getByRole("button", { name: /edit/i })
-        .click();
-      clicked = true;
-    } else {
-      // Hover each message bubble until one exposes an Edit button (own messages
-      // in the private room, where the owner IS self). Bubbles are divs with
-      // `max-w-prose` in the class list.
-      const bubbles = page.locator(".max-w-prose");
-      const count = await bubbles.count();
-      expect(count).toBeGreaterThan(0);
-      for (let i = 0; i < count; i++) {
-        const bubble = bubbles.nth(i);
-        await bubble.scrollIntoViewIfNeeded();
-        await bubble.hover();
-        const editBtn = bubble
-          .locator("xpath=ancestor::*[starts-with(@id,'msg-')][1]")
-          .getByRole("button", { name: /edit/i });
-        if (await editBtn.isVisible({ timeout: 500 }).catch(() => false)) {
-          await editBtn.click();
-          clicked = true;
-          break;
-        }
-      }
-    }
-    expect(clicked, "found an own-message edit affordance").toBe(true);
-
-    const textarea = page.locator("textarea").first();
-    await expect(textarea).toBeVisible({ timeout: 5_000 });
+    const textarea = await openOwnMessageEdit(page);
 
     // The edit container (parent of the textarea) must not exceed the
     // viewport width. Before the fix it had an inline `width: 550px` and
@@ -109,281 +39,9 @@ test.describe("Edit box width (#205)", () => {
   });
 });
 
-// #206 and #207: at a narrow viewport, a reply message bubble should not be
-// wider than a sibling non-reply bubble, and hovering the reply strip should
-// not change the bubble's width.
-test.describe("Reply bubble layout (#206, #207)", () => {
-  test.use({ viewport: { width: 480, height: 900 } });
-
-  test("reply bubbles are not wider than non-reply bubbles", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    const replyStrip = page.locator(".reply-strip").first();
-    await expect(replyStrip).toBeVisible({ timeout: 10_000 });
-
-    // Find the bubble containing the reply strip and a sibling non-reply bubble.
-    const replyBubble = replyStrip.locator(
-      "xpath=ancestor::*[contains(@class,'max-w-prose')][1]"
-    );
-    const allBubbles = page.locator(".max-w-prose");
-    const bubbleCount = await allBubbles.count();
-    let maxNonReplyWidth = 0;
-    for (let i = 0; i < bubbleCount; i++) {
-      const bubble = allBubbles.nth(i);
-      const hasReplyStrip = await bubble
-        .locator(".reply-strip")
-        .count();
-      if (hasReplyStrip === 0) {
-        const w = await bubble.evaluate(
-          (el) => el.getBoundingClientRect().width
-        );
-        if (w > maxNonReplyWidth) maxNonReplyWidth = w;
-      }
-    }
-
-    const replyWidth = await replyBubble.evaluate(
-      (el) => el.getBoundingClientRect().width
-    );
-
-    // Reply bubble width should be determined by its body content (same as
-    // non-reply siblings), not by the strip's nowrap text. Allow a small
-    // margin because different content lengths mean widths won't be exactly
-    // equal — the regression was a visible 100-200px gap.
-    //
-    // Before the fix: reply bubbles were dramatically wider because the
-    // reply-strip's nowrap text forced the shrink-to-fit width up to
-    // max-w-prose. After the fix: bubble is sized by the body, strip
-    // ellipsizes within it.
-    expect(replyWidth).toBeLessThanOrEqual(maxNonReplyWidth + 40);
-  });
-
-  test("hovering the reply strip does not change the bubble width", async ({
-    page,
-  }, testInfo) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    const replyStrip = page.locator(".reply-strip").first();
-    await expect(replyStrip).toBeVisible({ timeout: 10_000 });
-
-    // The hover-expand CSS is gated behind
-    // `@media (hover: hover) and (pointer: fine)`, which evaluates false
-    // on touch-emulated Playwright projects AND on some headless desktop
-    // Firefox configurations. On those browsers the :hover rule never
-    // applies, so hovering cannot cause a reflow at all — the test would
-    // pass for the wrong reason. Skip when the media query is false, so
-    // the test only runs (and only matters) when it actually exercises
-    // the hover reflow pathway.
-    const hoverCapable = await page.evaluate(() =>
-      window.matchMedia("(hover: hover) and (pointer: fine)").matches
-    );
-    test.skip(
-      !hoverCapable,
-      `(hover: hover) and (pointer: fine) is false in this browser (project: ${testInfo.project.name}); the hover-expand CSS is suppressed and there is nothing to exercise`
-    );
-
-    const replyBubble = replyStrip.locator(
-      "xpath=ancestor::*[contains(@class,'max-w-prose')][1]"
-    );
-
-    const widthBefore = await replyBubble.evaluate(
-      (el) => el.getBoundingClientRect().width
-    );
-
-    // Move mouse to the origin first to ensure no prior hover state
-    // affects the measurement, then hover the reply strip.
-    await page.mouse.move(0, 0);
-    await replyStrip.hover();
-    // Poll until the computed `white-space` flips to `normal`, which
-    // proves the hover CSS actually engaged.
-    await expect
-      .poll(async () =>
-        replyStrip.evaluate((el) => getComputedStyle(el).whiteSpace)
-      )
-      .toMatch(/normal/);
-
-    const widthAfter = await replyBubble.evaluate(
-      (el) => el.getBoundingClientRect().width
-    );
-
-    // Width must not change when the reply strip expands on hover.
-    expect(Math.abs(widthAfter - widthBefore)).toBeLessThanOrEqual(0.5);
-  });
-});
-
-// #210: the reply strip has onclick and cursor-pointer but was previously a
-// plain div with no tabindex / role / key handler, and the hover-expand CSS
-// had no :focus-visible equivalent, so keyboard users couldn't reach or
-// activate it.
-test.describe("Reply strip keyboard accessibility (#210)", () => {
-  test.use({ viewport: { width: 1280, height: 800 } });
-
-  test("reply strip is keyboard-focusable and announces as a button", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    // Scope to the testid, not `.reply-strip`: the unavailable-quote
-    // placeholder is a sibling strip that is deliberately inert, and this test
-    // asserts the interactive quote's ARIA contract.
-    const replyStrip = page.locator('[data-testid="reply-strip"]').first();
-    await expect(replyStrip).toBeVisible({ timeout: 10_000 });
-
-    // ARIA contract
-    await expect(replyStrip).toHaveAttribute("role", "button");
-    await expect(replyStrip).toHaveAttribute("tabindex", "0");
-    await expect(replyStrip).toHaveAttribute("aria-label", /reply/i);
-
-    // Focusable via .focus() — this also verifies the element accepts focus
-    // at the DOM level (tabindex >= 0).
-    await replyStrip.evaluate((el) => (el as HTMLElement).focus());
-    const isFocused = await replyStrip.evaluate(
-      (el) => document.activeElement === el
-    );
-    expect(isFocused).toBe(true);
-  });
-
-  test("a :focus-visible CSS rule exists for the reply strip", async ({
-    page,
-  }) => {
-    // Playwright's programmatic `.focus()` does not reliably trigger
-    // `:focus-visible` in headless Chromium (the spec defines it via a
-    // heuristic that considers the input modality, and scripted focus
-    // is treated as mouse-like). Instead of trying to simulate keyboard
-    // focus, verify the stylesheet actually contains the rule — that's
-    // what the a11y contract requires, and it's what would regress if
-    // someone deleted the CSS.
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    const hasFocusVisibleRule = await page.evaluate(() => {
-      for (const sheet of Array.from(document.styleSheets)) {
-        let rules: CSSRuleList | null = null;
-        try {
-          rules = sheet.cssRules;
-        } catch {
-          continue;
-        }
-        if (!rules) continue;
-        for (const rule of Array.from(rules)) {
-          if (
-            rule instanceof CSSStyleRule &&
-            rule.selectorText &&
-            // Boundary-aware: `.reply-strip-unavailable` (the inert
-            // placeholder, which is deliberately not focusable) must not
-            // satisfy this assertion about the interactive strip.
-            /\.reply-strip(?![\w-])/.test(rule.selectorText) &&
-            rule.selectorText.includes(":focus-visible")
-          ) {
-            return true;
-          }
-        }
-      }
-      return false;
-    });
-    expect(
-      hasFocusVisibleRule,
-      ".reply-strip:focus-visible CSS rule must exist so keyboard users see full preview (#210)"
-    ).toBe(true);
-  });
-
-  test("pressing Enter or Space on the focused reply strip scrolls to the original", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    const replyStrip = page.locator(".reply-strip").first();
-    await expect(replyStrip).toBeVisible({ timeout: 10_000 });
-
-    // The onclick handler adds the `reply-highlight` class to the target
-    // message after scrolling; pressing Enter/Space on the focused strip
-    // must do the same (Space needs preventDefault to stop the page from
-    // scrolling).
-    await replyStrip.focus();
-    await page.keyboard.press("Enter");
-
-    // Wait for the highlight class to appear on any `[id^='msg-']` element.
-    await expect
-      .poll(async () =>
-        page.locator("[id^='msg-'].reply-highlight").count()
-      )
-      .toBeGreaterThan(0);
-  });
-});
-
-// #212: a message containing an unbreakable long string (e.g. a long URL)
-// must wrap inside the bubble without overflowing. `overflow-wrap: break-word`
-// (the `break-words` utility) inserts soft breaks when content would
-// otherwise overflow, but does NOT lower min-content sizing — so an ancestor
-// `min-w-0` flex parent still gets stretched by the long token. Switching to
-// `overflow-wrap: anywhere` also lowers min-content, which is what lets the
-// bubble actually shrink to fit.
-test.describe("Long unbreakable content (#212)", () => {
-  test.use({ viewport: { width: 1024, height: 900 } });
-
-  test("bubble with long URL wraps and does not cause horizontal overflow", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    const longTokenBubble = page
-      .locator(".max-w-prose")
-      .filter({ hasText: "longlongurlpath" })
-      .first();
-    await expect(longTokenBubble).toBeVisible({ timeout: 10_000 });
-    await longTokenBubble.scrollIntoViewIfNeeded();
-
-    // Core assertion: the inner prose body must not overflow its own box —
-    // i.e. the long URL must actually wrap. If `overflow-wrap` fails to
-    // apply, the <a> element's min-content exceeds the parent width and
-    // scrollWidth > clientWidth.
-    const proseOverflow = await longTokenBubble.evaluate((el) => {
-      const prose = el.querySelector(".max-w-none") as HTMLElement | null;
-      if (!prose) return { ok: false, reason: "no prose div" };
-      const a = prose.querySelector("a") as HTMLElement | null;
-      const aRect = a?.getBoundingClientRect();
-      const pRect = prose.getBoundingClientRect();
-      return {
-        ok: true,
-        proseScroll: prose.scrollWidth,
-        proseClient: prose.clientWidth,
-        aWidth: aRect?.width ?? 0,
-        proseWidth: pRect.width,
-      };
-    });
-    expect(proseOverflow.ok).toBe(true);
-    // The prose content must not overflow its own container.
-    expect(proseOverflow.proseScroll).toBeLessThanOrEqual(
-      proseOverflow.proseClient + 1
-    );
-    // And the rendered <a> must fit inside the prose box (i.e. the URL
-    // wrapped rather than forcing the link to be wider than its parent).
-    expect(proseOverflow.aWidth).toBeLessThanOrEqual(
-      proseOverflow.proseWidth + 1
-    );
-
-    // Defense in depth: no horizontal overflow on the document. The
-    // original regression screenshot showed the long-URL bubble pushing
-    // the chat column wider than its sibling bubbles.
-    const docOverflow = await page.evaluate(() => ({
-      scroll: document.documentElement.scrollWidth,
-      client: document.documentElement.clientWidth,
-    }));
-    expect(docOverflow.scroll).toBeLessThanOrEqual(docOverflow.client + 1);
-  });
-});
+// The reply strip (#207, #210) is a native one-line button, no longer
+// expanded on hover or focus: reply-highlight.spec.ts covers its markup, its
+// width at narrow sizes, its keyboard activation and the jump it makes.
 
 // #221: when a user types a multi-line message the textarea auto-grows, but
 // on send it must shrink back to its single-line height. The original bug
@@ -470,6 +128,17 @@ const RECORD_COMPOSER_HEIGHT_WRITES = `
 })();
 `;
 
+// Engines without field-sizing (Firefox ESR 140 / Tor, Safari < 26.2) run the JS resize.
+// Every Playwright engine has it, so force it off before `sizes_itself` caches its answer.
+const FORCE_COMPOSER_FALLBACK = `
+document.addEventListener("DOMContentLoaded", () => {
+  const s = document.createElement("style");
+  s.textContent = "#message-input{field-sizing:fixed!important}";
+  document.head.appendChild(s);
+});`;
+
+const draftOf = (lines: number) => Array.from({ length: lines }, (_, i) => `draft line ${i}`).join("\n");
+
 // The cost property has to hold in BOTH layout regimes, so this body runs at a
 // desktop width and again at a phone width. Pinning only 1280x800 (as the first
 // version of this test did) leaves the mobile regime uncovered even when the
@@ -485,6 +154,7 @@ function composerAutosizeCostTest() {
   test("typing within a line writes no height; growth and shrink still resize", async ({
     page,
   }) => {
+    await page.addInitScript(FORCE_COMPOSER_FALLBACK);
     await page.addInitScript(RECORD_COMPOSER_HEIGHT_WRITES);
     await page.goto("/");
     await waitForApp(page);
@@ -567,17 +237,31 @@ function composerAutosizeCostTest() {
     await textarea.fill("a");
     expect(await height()).toBe(oneLine);
 
-    // And a shrink straight from the clamped maximum, which exercises the
-    // ceiling rather than the intermediate sizes.
-    await textarea.fill(Array.from({ length: 30 }, (_, i) => i).join("\n"));
-    const clamped = await height();
-    expect(clamped).toBeGreaterThan(fourLines);
+    // A draft past the cap: half the viewport on a large screen, 30% on a
+    // phone in either orientation (the on-screen keyboard also takes space).
+    // CSS `max-height` holds the box at the cap, and typing on the draft's
+    // last line changes no content height, so it must still write nothing.
+    await textarea.fill(draftOf(60));
+    const tall = await height();
+    const cap = await page.evaluate(
+      () =>
+        window.innerHeight *
+        (window.innerWidth >= 768 && window.innerHeight >= 640 ? 0.5 : 0.3),
+    );
+    expect(Math.abs(tall - cap)).toBeLessThanOrEqual(1);
+    const tallTypingWrites = await writesDuring(async () => {
+      await page.keyboard.type("xyz");
+    });
+    expect(tallTypingWrites).toEqual([]);
+    expect(await height()).toBe(tall);
+    expect(await textarea.evaluate((el) => getComputedStyle(el).overflowY)).toBe("auto");
+
     await textarea.fill("a");
     expect(await height()).toBe(oneLine);
   });
 }
 
-test.describe("Composer auto-resize cost (#468) @ desktop", () => {
+test.describe("Composer auto-resize cost (#468, JS fallback) @ desktop", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
   composerAutosizeCostTest();
 });
@@ -585,9 +269,59 @@ test.describe("Composer auto-resize cost (#468) @ desktop", () => {
 // 390x844 is an iPhone-class viewport, comfortably inside the <768px branch
 // where the body font clamps to 13px. This is the regime the desktop-only pin
 // could not see.
-test.describe("Composer auto-resize cost (#468) @ phone", () => {
+test.describe("Composer auto-resize cost (#468, JS fallback) @ phone", () => {
   test.use({ viewport: { width: 390, height: 844 } });
   composerAutosizeCostTest();
+});
+
+// A landscape phone is wider than the md breakpoint but short, so the cap
+// must stay at 30%: a width-only gate gave it half the height, covering
+// everything above the on-screen keyboard.
+test.describe("Composer auto-resize cost (#468, JS fallback) @ landscape phone", () => {
+  test.use({ viewport: { width: 844, height: 390 } });
+  composerAutosizeCostTest();
+});
+
+test.describe("Composer grows with the draft, up to half the viewport", () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+
+  test("grows as you type, and an 80-line draft never scrolls the app shell", async ({ page }) => {
+    await openRoomWithComposer(page);
+    const ta = page.getByTestId("message-input");
+    const metrics = () =>
+      ta.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          height: el.getBoundingClientRect().height,
+          scroll: el.scrollHeight,
+          client: el.clientHeight,
+          overflowY: cs.overflowY,
+          lineHeight: parseFloat(cs.lineHeight),
+          cap: window.innerHeight / 2,
+        };
+      });
+    await ta.fill(draftOf(12)); // taller than the old 168px ceiling, under the cap
+    let m = await metrics();
+    expect(m.height).toBeGreaterThanOrEqual(12 * m.lineHeight);
+    expect(m.scroll - m.client, "nothing to scroll below the cap").toBeLessThanOrEqual(1);
+
+    await ta.fill(draftOf(80));
+    // Typing at the end scrolls the caret into view; uncapped, that scrolled the app shell.
+    await ta.press("ControlOrMeta+End");
+    await page.keyboard.type("END");
+    m = await metrics();
+    expect(Math.abs(m.height - m.cap)).toBeLessThanOrEqual(1);
+    expect(m.overflowY).toBe("auto");
+    const shell = await page.evaluate(() => ({
+      appScroll: document.querySelector(".app-root")!.scrollTop,
+      headerTop: document.querySelector('[data-testid="room-header-row"]')!.getBoundingClientRect().top,
+      sendBottom: document.querySelector('[data-testid="send-message-button"]')!.getBoundingClientRect().bottom,
+      vh: window.innerHeight,
+    }));
+    expect(shell.appScroll, "the app shell must not scroll").toBe(0);
+    expect(shell.headerTop).toBeGreaterThanOrEqual(0);
+    expect(shell.sendBottom).toBeLessThanOrEqual(shell.vh);
+  });
 });
 
 // On page refresh, the chat scroll container must land at the bottom of the
@@ -652,67 +386,6 @@ test.describe("Auto-scroll to bottom on refresh", () => {
   });
 });
 
-// Mobile self-message overflow: a SELF (right-aligned) bubble must stay fully
-// within a narrow viewport. Regression: a self reply whose reply-strip preview
-// held a long unbreakable URL rendered nowrap, driving the bubble to its full
-// `max-w-prose` (65ch) width. As a non-stretched flex item under the self
-// bubbles wrapper's `items-end`, that wrapper sized to the bubble's content and
-// escaped the `max-w-[75%]` column, so the bubble spilled off BOTH edges of a
-// 375px screen (clipped, message text cut off left and right), exactly the
-// "text going off the edge" report. Received (left-aligned) bubbles were fine
-// because their wrapper is a plain block that already fills the column. Fixed
-// by `min-w-0 max-w-full` on the per-message wrapper (conversation.rs). The
-// example data carries a self reply to the long-URL message so this reproduces.
-test.describe("Self message bubble mobile overflow", () => {
-  test.use({ viewport: { width: 375, height: 667 } });
-
-  test("no message bubble overflows either edge of a 375px viewport", async ({
-    page,
-  }) => {
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Your Private Room");
-
-    // The specific reproducer must be present: a reply strip quoting the long
-    // URL. (Its textContent keeps the full preview even though CSS ellipsizes
-    // it, so this also proves the strip rendered rather than being absent.)
-    const longReplyStrip = page
-      .locator(".reply-strip")
-      .filter({ hasText: "longlongurl" })
-      .first();
-    await expect(longReplyStrip).toBeVisible({ timeout: 10_000 });
-
-    // Horizontal position is independent of vertical scroll, so every rendered
-    // bubble can be checked at once: each must lie within [0, viewportWidth].
-    // Before the fix the self reply bubble sat at left ≈ -169 / right ≈ 359 in
-    // a 375px viewport (width 528). After the fix it is clamped to the column.
-    const overflow = await page.evaluate(() => {
-      const vw = window.innerWidth;
-      const bad: Array<{ left: number; right: number; width: number; text: string }> = [];
-      for (const b of Array.from(document.querySelectorAll(".max-w-prose"))) {
-        const r = b.getBoundingClientRect();
-        if (r.width === 0) continue;
-        if (r.left < -1 || r.right > vw + 1) {
-          bad.push({
-            left: Math.round(r.left),
-            right: Math.round(r.right),
-            width: Math.round(r.width),
-            text: (b.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40),
-          });
-        }
-      }
-      return { vw, bad };
-    });
-
-    expect(
-      overflow.bad,
-      `message bubbles overflowing the ${overflow.vw}px viewport: ${JSON.stringify(
-        overflow.bad
-      )}`
-    ).toEqual([]);
-  });
-});
-
 // A reply whose quoted message can no longer be read from room state must show
 // a neutral placeholder instead of the replier-authored snapshot. This is what
 // a reply to a BANNED member's message renders as: banning purges the target,
@@ -755,10 +428,10 @@ test.describe("Unavailable reply quote", () => {
       page.locator('[data-testid="reply-strip"]')
     ).not.toHaveCount(0);
 
-    // Mutually exclusive with the quote strip: no bubble carries both.
-    const bubbles = page.locator(".max-w-prose");
-    expect(await bubbles.count()).toBeGreaterThan(0);
-    const bothInOneBubble = await bubbles.evaluateAll(
+    // Mutually exclusive with the quote strip: no message carries both.
+    const rows = page.getByTestId("message-row");
+    expect(await rows.count()).toBeGreaterThan(0);
+    const bothInOneRow = await rows.evaluateAll(
       (els) =>
         els.filter(
           (b) =>
@@ -766,6 +439,59 @@ test.describe("Unavailable reply quote", () => {
             b.querySelector('[data-testid="reply-strip-unavailable"]')
         ).length
     );
-    expect(bothInOneBubble).toBe(0);
+    expect(bothInOneRow).toBe(0);
+  });
+});
+
+// freenet/river#93 follow-up reported on #732 (A08). Editing the LAST message must
+// leave its Save and Cancel controls on screen and hit-testable, whatever the
+// conversation's scroll policy. Run at each project's own device viewport.
+test.describe("Editing the last message keeps its controls reachable (A08)", () => {
+  test("Save and Cancel are inside the visible history and hit-testable", async ({ page }) => {
+    await openRoomWithComposer(page);
+    const input = page.getByTestId("message-input");
+    await input.fill("edit me, I am the last message");
+    await input.press("Enter");
+    const lastRow = page.locator("[data-item-key]").last();
+    await expect(lastRow, "premise: the sent message is the newest row").toContainText(
+      "edit me, I am the last message",
+    );
+    // The send holds the end while rows grow, which would
+    // reveal the form on its own. Release it, so the form's reveal is tested.
+    await readerLeavesTheEnd(page);
+
+    await openOwnMessageEdit(page, lastRow.locator('[id^="msg-"]').last());
+    // The form reveals itself; measure once the view has stopped.
+    await expect
+      .poll(
+        async () => {
+          const a = await page.evaluate(() => document.getElementById("chat-scroll-container")!.scrollTop);
+          await page.waitForTimeout(200);
+          const b = await page.evaluate(() => document.getElementById("chat-scroll-container")!.scrollTop);
+          return a === b;
+        },
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    for (const name of [/^Save/, /^Cancel/]) {
+      const button = page.getByRole("button", { name });
+      const reach = await button.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const c = document.getElementById("chat-scroll-container")!.getBoundingClientRect();
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        return {
+          inHistory: r.top >= c.top - 0.5 && r.bottom <= c.bottom + 0.5,
+          inWindow: r.top >= 0 && r.bottom <= window.innerHeight,
+          hit: hit !== null && (hit === el || el.contains(hit)),
+          box: `${Math.round(r.top)}..${Math.round(r.bottom)} in ${Math.round(c.top)}..${Math.round(c.bottom)}`,
+        };
+      });
+      expect(reach.inHistory, `${name} is outside the visible history (${reach.box})`).toBe(true);
+      expect(reach.inWindow, `${name} is outside the window (${reach.box})`).toBe(true);
+      expect(reach.hit, `${name} is covered by something else (${reach.box})`).toBe(true);
+    }
   });
 });

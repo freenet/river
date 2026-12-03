@@ -5,6 +5,7 @@ use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use clap::Subcommand;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use river_core::room_state::member::MemberId;
 use river_core::room_state::message::MessageId;
 use serde_json::json;
 
@@ -64,7 +65,7 @@ pub enum MessageCommands {
     Edit {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// New message content
@@ -74,7 +75,7 @@ pub enum MessageCommands {
     Delete {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
     },
@@ -82,7 +83,7 @@ pub enum MessageCommands {
     React {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Emoji to react with (e.g., "👍", "❤️", "😂")
@@ -92,7 +93,7 @@ pub enum MessageCommands {
     Unreact {
         /// Room ID
         room_id: String,
-        /// Message ID (from 'message list --json', use the signature field)
+        /// Message ID: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Emoji to remove
@@ -104,7 +105,7 @@ pub enum MessageCommands {
     Reply {
         /// Room ID
         room_id: String,
-        /// Message ID of the message to reply to
+        /// Message ID of the message to reply to: the `message_id` field from 'message list --json' (a string holding an integer, possibly negative)
         #[arg(allow_hyphen_values = true)]
         message_id: String,
         /// Reply text. Write `@nickname` to mention a member.
@@ -217,13 +218,15 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
 
             // Apply time filter if specified
             if let Some(minutes) = since_minutes {
+                // A read-side comparison against stored times; nothing is signed.
+                #[allow(clippy::disallowed_methods)]
                 let cutoff_time =
                     std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
-                messages.retain(|msg| msg.message.time >= cutoff_time);
+                messages.retain(|msg| msg.message.time >= cutoff_time.into());
             }
 
             // Sort by time (newest first) and limit
-            messages.sort_by(|a, b| b.message.time.cmp(&a.message.time));
+            messages.sort_by_key(|m| std::cmp::Reverse(m.message.time));
             messages.truncate(limit);
 
             // Reverse to show oldest first (chronological order)
@@ -242,26 +245,41 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                             // `canonical`, not a bare `.find()` (#411 round 8 item A): a
                             // duplicate-holding state could otherwise display a stale
                             // (e.g. revoked) record's nickname.
+                            //
+                            // Escaped for this HUMAN-only println below — the
+                            // JSON branch further down makes its own separate
+                            // `unseal_nickname_display` call and stays raw
+                            // (attacker-controlled nickname; JSON escaping
+                            // already makes it safe there).
                             let nickname = room_state
                                 .member_info
                                 .canonical(msg.message.author)
                                 .map(|info| {
-                                    crate::api::unseal_nickname_display(
-                                        &info.member_info.preferred_nickname,
-                                        &secrets,
+                                    crate::deputies::display_nickname(
+                                        &crate::api::unseal_nickname_display(
+                                            &info.member_info.preferred_nickname,
+                                            &secrets,
+                                        ),
                                     )
                                 })
                                 .unwrap_or(author_short);
 
-                            let datetime: DateTime<Utc> = msg.message.time.into();
+                            let datetime: DateTime<Utc> =
+                                crate::signed_time::utc_datetime(msg.message.time);
                             let local_time: DateTime<Local> = datetime.into();
 
                             // Get display content (handles edits, non-text
                             // public content like join events, and — via
                             // `secrets` — decrypted private-room bodies; only a
                             // body whose secret is unavailable renders as
-                            // "<encrypted>")
-                            let content = crate::api::message_display_text_with_secrets(
+                            // "<encrypted>"). The `_for_terminal` variant also
+                            // escapes any `@mention` nickname substituted into
+                            // the text — a mentioned member's nickname is
+                            // attacker-controlled just like the author's
+                            // (freenet/river#474). The JSON arm below keeps its
+                            // own separate `message_display_text_with_secrets`
+                            // call and stays raw.
+                            let content = crate::api::message_display_text_for_terminal(
                                 &room_state,
                                 msg,
                                 &secrets,
@@ -316,6 +334,20 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                     }
                 }
                 OutputFormat::Json => {
+                    // Resolve an author's full verifying key (base58) — the
+                    // collision-proof identity, matching `member list`'s
+                    // `verifying_key`. `None` when the author is neither the
+                    // owner nor a current member (e.g. a since-departed author of
+                    // an older message), since their key is no longer in state.
+                    // JSON only: a bot reading messages allow-lists on this key,
+                    // whereas the human chat view stays terse.
+                    // Call the SHARED helper `message stream` emits with, rather
+                    // than resolving and encoding here, so the backfill and the
+                    // live feed cannot drift — not even in the base58 encoding
+                    // (freenet/river#679).
+                    let author_verifying_key = |author: MemberId| -> Option<String> {
+                        crate::api::author_verifying_key_b58(&room_state, &room_owner_key, author)
+                    };
                     let json_messages: Vec<_> = messages
                         .iter()
                         .map(|msg| {
@@ -333,15 +365,17 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                                     )
                                 });
 
-                            let datetime: DateTime<Utc> = msg.message.time.into();
+                            let datetime: DateTime<Utc> =
+                                crate::signed_time::utc_datetime(msg.message.time);
 
                             // Get display content (handles edits, non-text
                             // public content like join events, and — via
                             // `secrets` — decrypted private-room bodies; only a
                             // body whose secret is unavailable renders as
                             // "<encrypted>")
-                            let content = crate::api::message_display_text_with_secrets(
+                            let (content, mentions) = crate::api::message_display_with_mentions(
                                 &room_state,
+                                &room_owner_key,
                                 msg,
                                 &secrets,
                             );
@@ -392,8 +426,10 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                             json!({
                                 "message_id": message_id_str,
                                 "author": author_str,
+                                "author_verifying_key": author_verifying_key(msg.message.author),
                                 "nickname": nickname,
                                 "content": content,
+                                "mentions": mentions,
                                 "timestamp": datetime.to_rfc3339(),
                                 "edited": edited,
                                 "reply_to": reply_to,
@@ -588,17 +624,84 @@ fn parse_message_id(message_id: &str) -> Result<MessageId> {
 
 #[cfg(test)]
 mod tests {
-    /// `message reply --format json` must return the new message's ID, and in
-    /// the SAME form `message list` prints and `message delete` accepts.
+    /// `message list`'s nickname is attacker-controlled (any room member sets
+    /// their own) — freenet/river#474. The HUMAN println must escape it via
+    /// `display_nickname` (ANSI/CR/bell must not reach the terminal), while
+    /// the JSON arm's separate `unseal_nickname_display` call must stay raw:
+    /// escaping it there would corrupt the value for a bridge/consumer, since
+    /// JSON's own string escaping already makes it safe.
     ///
-    /// Without it a caller cannot act on a reply it just sent: the response was
-    /// `{"status":"success","action":"reply"}` and nothing else, so identifying
-    /// your own reply meant scanning the room and guessing. Automated moderation
-    /// needs to delete a reply it posted, which is what motivated this.
+    /// Source-scrape, not a live round trip: this file has no stdout-capture
+    /// harness. Split on the unique `OutputFormat::Json => {` for `message
+    /// list` (verified unique in production) so the human/json regions can't
+    /// be confused with each other or with the unrelated Human/Json arms of
+    /// the other `message` subcommands later in this file.
     ///
-    /// Source-scrape rather than a live round trip, because sending a reply
-    /// requires a node and a room. Whitespace is squashed so rustfmt cannot
-    /// silently disarm the pin.
+    /// The plain `.split_once("mod tests")` cut below (rather than the
+    /// `production_source` brace-aware stripper used elsewhere in this repo)
+    /// is only equivalent to it because this file has exactly ONE
+    /// `#[cfg(test)] mod tests` block, at the very end, with no earlier
+    /// `#[cfg(test)]` item. If an earlier `#[cfg(test)]` item is ever added
+    /// above this point, this cut would stop excluding it and the pin could
+    /// silently start matching against test-only code.
+    #[test]
+    fn message_list_escapes_nickname_for_human_and_keeps_json_raw() {
+        let source = include_str!("message.rs");
+        let production = source
+            .split_once("mod tests")
+            .map(|(before, _)| before)
+            .expect("test module marker missing; the cut would scan everything");
+        assert_eq!(
+            production.matches("OutputFormat::Json => {").count(),
+            1,
+            "split anchor must be unique or this pin scrapes the wrong region"
+        );
+        let (human_region, json_and_after) = production
+            .split_once("OutputFormat::Json => {")
+            .expect("anchor not found; the pin would scan nothing");
+
+        assert!(
+            human_region.contains("display_nickname("),
+            "the message list HUMAN branch must escape the nickname"
+        );
+        // Same failure mode this whole PR is about, closed a second time:
+        // the human branch must reach for the escaped content helper, never
+        // the raw one directly.
+        assert!(
+            !human_region.contains("message_display_text_with_secrets(")
+                && !human_region.contains("render_mentions_raw("),
+            "the message list HUMAN branch must not call a raw content/\
+             mention helper directly; use `message_display_text_for_terminal`"
+        );
+        assert!(
+            json_and_after.contains("message_display_with_mentions(")
+                && json_and_after.contains("\"mentions\": mentions"),
+            "the message list JSON branch must emit `mentions`, from the same \
+             function `message stream` uses"
+        );
+        assert!(
+            json_and_after.contains("unseal_nickname_display("),
+            "the message list JSON branch must still resolve a nickname; \
+             the pin would pass vacuously otherwise"
+        );
+        assert!(
+            !json_and_after.contains("display_nickname("),
+            "the message list JSON branch's nickname must stay raw — \
+             escaping it here would corrupt the value for a bridge/consumer"
+        );
+    }
+
+    // `message reply --format json` must return the new message's ID, and in
+    // the SAME form `message list` prints and `message delete` accepts.
+    //
+    // Without it a caller cannot act on a reply it just sent: the response was
+    // `{"status":"success","action":"reply"}` and nothing else, so identifying
+    // your own reply meant scanning the room and guessing. Automated moderation
+    // needs to delete a reply it posted, which is what motivated this.
+    //
+    // Source-scrape rather than a live round trip, because sending a reply
+    // requires a node and a room. Whitespace is squashed so rustfmt cannot
+    // silently disarm the pin.
 
     /// Reactions must be attributable. Room state has always held
     /// `HashMap<String, Vec<MemberId>>`, but both JSON boundaries collapsed it
@@ -625,6 +728,39 @@ mod tests {
         assert!(
             squashed.contains(r#""reactors":reactors,"#),
             "message list must expose who reacted, not only a count"
+        );
+    }
+
+    #[test]
+    fn message_list_json_exposes_author_verifying_key() {
+        let source = include_str!("message.rs");
+        // Scan production only (see the cut rationale above), else the needle
+        // matches its own literal here and the pin passes vacuously.
+        let production = source
+            .split_once("mod tests")
+            .map(|(before, _)| before)
+            .expect("test module marker missing; the cut would scan everything");
+        let squashed: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+
+        // The author's full key is the identity a bot allow-lists on; it must be
+        // in the JSON, produced by the SAME helper `message stream` emits with
+        // (freenet/river#679). Pinning the shared call, not just "some key is
+        // emitted": before #679 both surfaces resolved through `RoomDeputies`
+        // yet each did its own base58 encoding, so "cannot drift" was only half
+        // true. `author_verifying_key_b58`'s own behaviour — owner, member,
+        // departed-author `None`, and the emitted value — is tested in `api`.
+        assert!(
+            squashed
+                .contains(r#""author_verifying_key":author_verifying_key(msg.message.author),"#),
+            "message list JSON must expose the author's verifying key"
+        );
+        assert!(
+            squashed.contains(
+                "crate::api::author_verifying_key_b58(&room_state,&room_owner_key,author)"
+            ),
+            "author key must come from the shared helper the stream uses, not a \
+             re-implementation — that shared call is what keeps list and stream \
+             in step"
         );
     }
 

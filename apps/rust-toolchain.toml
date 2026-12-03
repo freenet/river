@@ -1,0 +1,6 @@
+[toolchain]
+# Rune needs a newer compiler than some stable toolchains still installed, so this
+# workspace pins its own. These apps build no WASM: they embed the committed
+# contract and delegate WASMs, so changing this pin cannot re-key anything.
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]

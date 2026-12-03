@@ -1,4 +1,8 @@
+// Test-only: the production paths here derive through the resolved anchor, so
+// this is unused outside `mod tests` and warns if imported unconditionally.
+#[cfg(test)]
 use crate::api::compute_contract_key;
+use crate::pointer::{floor_corruption_hint, FloorStore, StoredFloor};
 use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -11,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tracing::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +77,15 @@ pub struct StoredRoomInfo {
     /// the room owner (who is never pruned, so never rejoins).
     #[serde(default)]
     pub self_nickname: Option<String>,
+    /// The DM purges this client signed in the room, per recipient id, and
+    /// the winning purge-envelope version it last re-signed against:
+    /// `ApiClient::heal_own_purges` re-publishes a recorded purge the room's
+    /// winning envelope omits (another device of the member won a concurrent
+    /// envelope). Recorded by `dm purge`. A riverctl from before this field
+    /// that rewrites `rooms.json` drops it (unknown fields are ignored); the
+    /// purges recorded until then are then no longer re-published.
+    #[serde(default)]
+    pub own_purges: river_core::own_purges::OwnPurges,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -300,6 +314,28 @@ pub struct Storage {
     /// nominate the right identity at command time without touching
     /// `rooms.json`. See discussion on river#281.
     signing_key_override: Option<SigningKey>,
+    /// The room-contract pointer's floor store (`pointer_floors.json`). A side
+    /// file, like `outbound_dms.json`, so the anti-rollback floor is never
+    /// entangled with the room blob's read-modify-write.
+    pointer_floors_path: PathBuf,
+    /// The provisional-admission entries this machine holds
+    /// (`provisional.json`, freenet/river#974): one proof-of-work entry per
+    /// (room, member key), so a key that joined an open room can attach it to
+    /// a later message without solving again. A side file, like
+    /// `outbound_dms.json`, so `rooms.json` stays untouched.
+    provisional_path: PathBuf,
+    /// The room-contract code hash resolved from River's pointer record this
+    /// run, installed by [`crate::api::ApiClient`] once resolution completes.
+    ///
+    /// Unset for a command that never opens a node connection, in which case
+    /// key regeneration falls back to the bundled WASM, which is exactly the behaviour
+    /// riverctl has always had, and the only behaviour available offline.
+    ///
+    /// A `OnceLock` rather than a constructor argument because resolution needs
+    /// a live connection and must stay lazy: `Storage` is built before the
+    /// first GET, and offline commands must not pay for a resolution they will
+    /// never use.
+    room_code_hash: OnceLock<[u8; 32]>,
 }
 
 impl Storage {
@@ -330,12 +366,174 @@ impl Storage {
         let storage_path = data_dir.join("rooms.json");
         let outbound_dms_path = data_dir.join("outbound_dms.json");
         let lock_path = data_dir.join(".river.lock");
+        let pointer_floors_path = data_dir.join("pointer_floors.json");
+        let provisional_path = data_dir.join("provisional.json");
 
         Ok(Self {
             storage_path,
             outbound_dms_path,
             lock_path,
             signing_key_override,
+            pointer_floors_path,
+            provisional_path,
+            room_code_hash: OnceLock::new(),
+        })
+    }
+
+    /// Record the room-contract code hash resolved from River's pointer record,
+    /// so key regeneration in [`Self::load_rooms`] agrees with the keys the
+    /// network paths are deriving. Idempotent; a second call is ignored.
+    pub fn set_room_code_hash(&self, code_hash: [u8; 32]) {
+        let _ = self.room_code_hash.set(code_hash);
+    }
+
+    /// Where the anti-rollback floor store lives, so an error can name the file
+    /// the user has to inspect or delete.
+    pub fn pointer_floors_path(&self) -> &Path {
+        &self.pointer_floors_path
+    }
+
+    /// Load the anti-rollback floor stored under `key`.
+    ///
+    /// Three outcomes, and the difference between the second and third is the
+    /// whole point: `Ok(None)` means nothing has ever resolved here (the one
+    /// state that permits a build-time fallback), while `Err` means a floor
+    /// exists and could not be trusted. Returning `Ok(None)` for a corrupt or
+    /// unreadable file would convert corruption into "first run" and hand back
+    /// the baked-in key, which is precisely the downgrade the floor exists to
+    /// prevent.
+    pub fn load_pointer_floor(&self, key: &str) -> Result<Option<StoredFloor>> {
+        if !self.pointer_floors_path.exists() {
+            return Ok(None);
+        }
+        let contents = fs::read_to_string(&self.pointer_floors_path).with_context(|| {
+            format!(
+                "reading pointer floor store {}. {}",
+                self.pointer_floors_path.display(),
+                floor_corruption_hint(&self.pointer_floors_path)
+            )
+        })?;
+        let store: FloorStore = serde_json::from_str(&contents).with_context(|| {
+            format!(
+                "parsing pointer floor store {}. {}",
+                self.pointer_floors_path.display(),
+                floor_corruption_hint(&self.pointer_floors_path)
+            )
+        })?;
+        Ok(store.floors.get(key).cloned())
+    }
+
+    /// Persist the anti-rollback floor for `key`, merging into whatever other
+    /// `(author_vk, app_id)` pairs the file already holds.
+    ///
+    /// Under the same advisory lock and the same atomic temp-file rename as the
+    /// room blob, so a concurrent riverctl cannot interleave a read-modify-write
+    /// and lose the other pair's row.
+    pub fn save_pointer_floor(&self, key: &str, floor: StoredFloor) -> Result<()> {
+        self.with_lock(|| {
+            let mut store: FloorStore = if self.pointer_floors_path.exists() {
+                let contents = fs::read_to_string(&self.pointer_floors_path)?;
+                serde_json::from_str(&contents).with_context(|| {
+                    format!(
+                        "parsing pointer floor store {}. {}",
+                        self.pointer_floors_path.display(),
+                        floor_corruption_hint(&self.pointer_floors_path)
+                    )
+                })?
+            } else {
+                FloorStore::default()
+            };
+            // Never move a floor backwards, even if the caller asks to. The
+            // read-then-save here is not atomic with the caller's resolution: a
+            // long-running stream re-resolves every few minutes, so another
+            // riverctl sharing this config directory can advance the floor between
+            // this process loading it and saving it. Blindly inserting would then
+            // overwrite the newer floor with an older one, and every later process
+            // would accept records the newer floor exists to reject. Deciding
+            // under the lock, by the same rule the resolver uses, keeps the
+            // persisted floor monotonic. A stored entry that will not decode is
+            // replaced, which is what this did before; loading surfaces that
+            // corruption elsewhere.
+            let chosen = match (
+                store.floors.get(key).map(StoredFloor::to_floor),
+                floor.to_floor(),
+            ) {
+                (Some(Ok(stored)), Ok(proposed)) => {
+                    StoredFloor::from_floor(&crate::pointer::highest_floor(Some(proposed), stored))
+                }
+                _ => floor,
+            };
+            store.floors.insert(key.to_string(), chosen);
+            Self::atomic_write(
+                &self.pointer_floors_path,
+                &serde_json::to_string_pretty(&store)?,
+            )
+        })
+    }
+
+    fn provisional_key(owner: &VerifyingKey, member: &VerifyingKey) -> String {
+        format!(
+            "{}/{}",
+            bs58::encode(owner.as_bytes()).into_string(),
+            bs58::encode(member.as_bytes()).into_string()
+        )
+    }
+
+    /// The provisional-admission entry stored for `member` in the room owned
+    /// by `owner`, if any (freenet/river#974).
+    pub fn get_provisional_entry(
+        &self,
+        owner: &VerifyingKey,
+        member: &VerifyingKey,
+    ) -> Result<Option<river_core::room_state::provisional::AuthorizedProvisionalMember>> {
+        self.with_lock(|| {
+            if !self.provisional_path.exists() {
+                return Ok(None);
+            }
+            let contents = fs::read_to_string(&self.provisional_path)?;
+            let store: std::collections::BTreeMap<String, String> = serde_json::from_str(&contents)
+                .with_context(|| format!("parsing {}", self.provisional_path.display()))?;
+            let Some(b64) = store.get(&Self::provisional_key(owner, member)) else {
+                return Ok(None);
+            };
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| anyhow!("stored provisional entry is not base64: {e}"))?;
+            Ok(Some(ciborium::de::from_reader(bytes.as_slice()).map_err(
+                |e| anyhow!("stored provisional entry does not decode: {e}"),
+            )?))
+        })
+    }
+
+    /// Store `entry` for (`owner`, `member`), replacing any earlier one.
+    pub fn put_provisional_entry(
+        &self,
+        owner: &VerifyingKey,
+        member: &VerifyingKey,
+        entry: &river_core::room_state::provisional::AuthorizedProvisionalMember,
+    ) -> Result<()> {
+        self.with_lock(|| {
+            let mut store: std::collections::BTreeMap<String, String> =
+                if self.provisional_path.exists() {
+                    let contents = fs::read_to_string(&self.provisional_path)?;
+                    serde_json::from_str(&contents)
+                        .with_context(|| format!("parsing {}", self.provisional_path.display()))?
+                } else {
+                    Default::default()
+                };
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(entry, &mut bytes)
+                .map_err(|e| anyhow!("encoding provisional entry: {e}"))?;
+            use base64::Engine;
+            store.insert(
+                Self::provisional_key(owner, member),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            );
+            Self::atomic_write(
+                &self.provisional_path,
+                &serde_json::to_string_pretty(&store)?,
+            )
         })
     }
 
@@ -465,7 +663,14 @@ impl Storage {
     }
 
     /// Load all stored rooms, regenerating each room's contract key to match the
-    /// currently-bundled WASM (and persisting the regeneration).
+    /// room-contract generation this run resolved (and persisting the
+    /// regeneration).
+    ///
+    /// The regeneration runs only once [`Self::set_room_code_hash`] has recorded
+    /// what River's pointer record names. Until then the stored keys are returned
+    /// untouched, because rewriting them would be a migration decision taken from
+    /// this binary's build date rather than from what is deployed. See the body
+    /// for the full argument.
     ///
     /// Takes the advisory lock for the whole read-and-maybe-rewrite, so a
     /// concurrent mutating invocation can't interleave with the key-regeneration
@@ -486,8 +691,26 @@ impl Storage {
         let contents = fs::read_to_string(&self.storage_path)?;
         let mut storage: RoomStorage = serde_json::from_str(&contents)?;
 
-        // Regenerate contract keys to ensure they match the current bundled WASM
-        // This handles the case where rooms were stored with an older WASM version
+        // Regenerate each room's cached contract key to match the room-contract
+        // generation this run RESOLVED from River's pointer record.
+        //
+        // Skipped entirely when nothing has been resolved, and that is the point.
+        // This loop rewrites `contract_key` and demotes the old value into
+        // `previous_contract_key`, which is the input to the migration probe: it
+        // is a migration decision, not a display detail. A command that has not
+        // consulted the pointer record has no business making that decision from
+        // its own build date, and doing so would redefine `previous_contract_key`
+        // from "the immediately-previous generation" to "whatever this binary was
+        // built with" (plus a rooms.json write on every command that only reads).
+        //
+        // Before the pointer record existed, riverctl had nothing better than its
+        // own build and did this unconditionally. It has something better now, so
+        // it waits for it. Every path that migrates or addresses a contract calls
+        // `room_anchor()` first, which sets the hash before touching storage, so
+        // nothing that needs the regeneration loses it.
+        let Some(code_hash) = self.room_code_hash.get() else {
+            return Ok(storage);
+        };
         let mut updated = false;
         for (owner_key_str, room_info) in storage.rooms.iter_mut() {
             let owner_key_bytes = match bs58::decode(owner_key_str).into_vec() {
@@ -502,7 +725,7 @@ impl Storage {
                 Ok(vk) => vk,
                 Err(_) => continue,
             };
-            let new_key = compute_contract_key(&owner_vk);
+            let new_key = river_core::migration::contract_key_for_code_hash(&owner_vk, code_hash);
             let new_key_str = new_key.id().to_string();
             if room_info.contract_key != new_key_str {
                 info!(
@@ -672,6 +895,7 @@ impl Storage {
                 previous_contract_key: None,
                 invitation_secrets,
                 self_nickname: None,
+                own_purges: Default::default(),
             };
 
             storage.rooms.insert(owner_key_str, room_info);
@@ -700,6 +924,7 @@ impl Storage {
     /// previous_contract_key  KEEP    (room-scoped #292 migration pointer)
     /// invitation_secrets     MERGE-same-key (union, existing wins) / REPLACE-diff
     /// self_nickname          MERGE-same-key (keep-if-absent) / REPLACE-different
+    /// own_purges             KEEP    (keyed by the recipient id each purge was signed as)
     /// ```
     #[allow(dead_code)]
     fn _stored_room_info_overwrite_classification(r: StoredRoomInfo) {
@@ -712,6 +937,7 @@ impl Storage {
             previous_contract_key: _,
             invitation_secrets: _,
             self_nickname: _,
+            own_purges: _,
         } = r;
     }
 
@@ -858,6 +1084,7 @@ impl Storage {
                         previous_contract_key: None,
                         invitation_secrets,
                         self_nickname,
+                        own_purges: Default::default(),
                     },
                 );
             }
@@ -931,6 +1158,50 @@ impl Storage {
         } else {
             Ok(None)
         }
+    }
+
+    /// Record that `signing_key` purged `tokens` in a room, when
+    /// `signing_key` is the room's stored identity (under a signing-key
+    /// override for another identity, nothing is recorded: the record is the
+    /// stored identity's). Returns whether it was recorded.
+    pub fn record_own_purges(
+        &self,
+        owner_vk: &VerifyingKey,
+        signing_key: &SigningKey,
+        tokens: impl IntoIterator<Item = river_core::room_state::direct_messages::PurgeToken>,
+    ) -> Result<bool> {
+        self.with_lock(|| {
+            let mut storage = self.load_rooms_unlocked()?;
+            let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+            let Some(info) = storage.rooms.get_mut(&owner_key_str) else {
+                return Ok(false);
+            };
+            if info.signing_key_bytes != signing_key.to_bytes() {
+                return Ok(false);
+            }
+            info.own_purges
+                .record(MemberId::from(&signing_key.verifying_key()), tokens);
+            self.save_rooms_unlocked(&storage)?;
+            Ok(true)
+        })
+    }
+
+    /// Change a room's record of the DM purges this client signed, under the
+    /// storage lock (a no-op for a room not stored).
+    pub fn update_own_purges(
+        &self,
+        owner_vk: &VerifyingKey,
+        change: impl FnOnce(&mut river_core::own_purges::OwnPurges),
+    ) -> Result<()> {
+        self.with_lock(|| {
+            let mut storage = self.load_rooms_unlocked()?;
+            let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+            if let Some(info) = storage.rooms.get_mut(&owner_key_str) {
+                change(&mut info.own_purges);
+                self.save_rooms_unlocked(&storage)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn update_room_state(&self, owner_vk: &VerifyingKey, state: ChatRoomStateV1) -> Result<()> {
@@ -1188,8 +1459,10 @@ mod tests {
     }
 
     /// Compute the expected contract key for a given owner verifying key.
-    /// This matches what load_rooms will regenerate.
+    /// This matches what load_rooms regenerates when nothing has been resolved.
     fn expected_contract_key(owner_vk: &VerifyingKey) -> ContractKey {
+        // bundled-wasm-ok: these tests never resolve a pointer, so the bundled
+        // derivation is the one `load_rooms` will use.
         compute_contract_key(owner_vk)
     }
 
@@ -1216,6 +1489,7 @@ mod tests {
             previous_contract_key: None,
             invitation_secrets: HashMap::new(),
             self_nickname: None,
+            own_purges: Default::default(),
         }
     }
 
@@ -1845,6 +2119,9 @@ mod tests {
     #[test]
     fn test_update_contract_key_success() {
         let (storage, _temp_dir) = create_test_storage();
+        // As above: regeneration needs a resolved generation, and the bundled
+        // hash keeps this test's expectations unchanged.
+        storage.set_room_code_hash(crate::api::bundled_room_code_hash());
         let owner_sk = create_test_signing_key();
         let owner_vk = owner_sk.verifying_key();
         let state = create_test_state(&owner_sk);
@@ -1917,6 +2194,85 @@ mod tests {
         );
     }
 
+    /// The DM purge record `dm purge` and the re-sign write is stored in
+    /// rooms.json, survives a reload, and a later update unions with what is
+    /// stored (it never replaces it); a room that is not stored is a no-op.
+    #[test]
+    fn own_purges_are_stored_and_unioned() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        use river_core::room_state::member::MemberId;
+        let (storage, _temp_dir) = create_test_storage();
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        let state = create_test_state(&owner_sk);
+        let key = expected_contract_key(&owner_vk);
+        storage.add_room(&owner_vk, &owner_sk, state, &key).unwrap();
+        let me = MemberId::from(&owner_vk);
+        let key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+
+        storage
+            .update_own_purges(&owner_vk, |own| own.record(me, [PurgeToken([1; 16])]))
+            .unwrap();
+        let mut other = river_core::own_purges::OwnPurges::default();
+        other.record(me, [PurgeToken([2; 16])]);
+        storage
+            .update_own_purges(&owner_vk, |held| held.union(&other))
+            .unwrap();
+        let stored = storage.load_rooms().unwrap().rooms[&key_str]
+            .own_purges
+            .clone();
+        assert_eq!(
+            stored.purged,
+            vec![(me, PurgeToken([1; 16])), (me, PurgeToken([2; 16]))]
+        );
+
+        let stranger = create_test_signing_key().verifying_key();
+        storage
+            .update_own_purges(&stranger, |own| own.record(me, [PurgeToken([9; 16])]))
+            .unwrap();
+        assert!(storage.load_rooms().unwrap().rooms.len() == 1);
+    }
+
+    /// A purge is recorded under the room's stored identity, and not under a
+    /// signing-key override for another identity.
+    #[test]
+    fn a_purge_is_recorded_only_as_the_stored_identity() {
+        use river_core::room_state::direct_messages::PurgeToken;
+        let (storage, _temp_dir) = create_test_storage();
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        // The room's stored identity: a member key, not the owner's.
+        let member_sk = create_test_signing_key();
+        storage
+            .add_room(
+                &owner_vk,
+                &member_sk,
+                create_test_state(&owner_sk),
+                &expected_contract_key(&owner_vk),
+            )
+            .unwrap();
+        let other = create_test_signing_key();
+        assert!(!storage
+            .record_own_purges(&owner_vk, &other, [PurgeToken([1; 16])])
+            .unwrap());
+        assert!(!storage
+            .record_own_purges(&owner_vk, &owner_sk, [PurgeToken([3; 16])])
+            .unwrap());
+        assert!(storage
+            .record_own_purges(&owner_vk, &member_sk, [PurgeToken([2; 16])])
+            .unwrap());
+        let key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+        assert_eq!(
+            storage.load_rooms().unwrap().rooms[&key_str]
+                .own_purges
+                .purged,
+            vec![(
+                MemberId::from(&member_sk.verifying_key()),
+                PurgeToken([2; 16])
+            )]
+        );
+    }
+
     /// Source-grep pins guarding the rejoin-nickname wiring against silent
     /// refactor regressions (testing-reviewer findings on PR #321). These live
     /// in storage.rs — NOT api.rs/identity.rs — so the pinned strings are not
@@ -1931,7 +2287,7 @@ mod tests {
              `rejoin_preferred_nickname` (which seals for private rooms and \
              clamps to max_nickname_size). Do NOT inline an unconditional \
              public placeholder, or a private-room nickname could leak / an \
-             over-long nickname could block rejoin."
+             over-long nickname could be signed."
         );
         assert!(
             api_src.contains("update_self_nickname(&room_owner_vk, nickname)"),
@@ -2066,6 +2422,163 @@ mod tests {
         );
     }
 
+    /// Source-grep pin: BOTH `message stream` loops must re-check River's
+    /// pointer, and the subscription loop must re-fetch after doing so.
+    ///
+    /// The decision logic is unit-tested; nothing else notices a loop that stops
+    /// calling it, and the symptom of that — a stream silently listening to a
+    /// retired contract — is the bug this exists to fix (freenet/river#694).
+    ///
+    /// In storage.rs so the pinned strings are not satisfied by this test's own
+    /// source.
+    #[test]
+    fn both_stream_loops_recheck_the_room_contract_pointer() {
+        let api_src = include_str!("api.rs");
+        let body_of = |start: &str, end: &str| -> &str {
+            api_src
+                .split_once(start)
+                .and_then(|(_, rest)| rest.split_once(end))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
+        };
+
+        for (name, body) in [
+            (
+                "stream_messages (polling)",
+                body_of(
+                    "    pub async fn stream_messages(",
+                    "\n    fn emit_new_and_edited(",
+                ),
+            ),
+            (
+                "subscribe_and_stream",
+                body_of("    pub async fn subscribe_and_stream(", "\n    }\n"),
+            ),
+        ] {
+            let call = body
+                .find("Self::act_on_recheck(self.recheck_room_anchor().await")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} must re-check the pointer and act on the result; without it a \
+                         re-key leaves the stream listening to a contract nobody writes to"
+                    )
+                });
+            // And behind its timer. Without the gate the re-check fires on every
+            // loop iteration — a pointer GET per poll, and in lockstep across a
+            // fleet — and every other test here still passes.
+            let gate = body
+                .find("if std::time::Instant::now() >= next_recheck {")
+                .unwrap_or_else(|| panic!("{name} must gate the re-check on its interval"));
+            assert!(
+                gate < call && !body[gate..call].contains("\n            }"),
+                "{name}'s re-check must sit INSIDE the `>= next_recheck` gate"
+            );
+            // And the gate must be re-armed each time it fires, or after the first
+            // expiry it stays open and the re-check runs on every iteration.
+            assert!(
+                body[gate..call]
+                    .contains("next_recheck = std::time::Instant::now() + recheck_delay();"),
+                "{name} must reset `next_recheck` inside the gate before re-checking"
+            );
+        }
+
+        // The subscription loop's re-check reads from the same connection and can
+        // discard a notification for this room, so it must queue a re-fetch.
+        let sub = body_of("    pub async fn subscribe_and_stream(", "\n    }\n");
+        let recheck_at = sub.find("Self::act_on_recheck(").expect("checked above");
+        let refetch_at = sub[recheck_at..]
+            .find("pending.push_back(")
+            .map(|i| recheck_at + i);
+        let next_lock = sub[recheck_at..]
+            .find("let mut web_api = self.web_api.lock().await;")
+            .map(|i| recheck_at + i)
+            .expect("the loop must take the connection lock after the re-check");
+        assert!(
+            refetch_at.is_some_and(|r| r < next_lock),
+            "after re-checking the pointer, subscribe_and_stream must queue a re-fetch \
+             before it next reads the connection, or a message that arrived during the \
+             re-check stays unseen"
+        );
+    }
+
+    /// Source-grep pins for two wirings whose only symptom when lost is silent.
+    ///
+    /// 1. `resolve_pointer` must REMEMBER each floor it verifies, before the
+    ///    best-effort save, and consult that memory on every resolution. The
+    ///    comparison (`pointer::highest_floor`) is unit-tested, but an
+    ///    `ApiClient` cannot be built without a live connection, so nothing else
+    ///    notices the call being dropped — and dropping it reopens the case where
+    ///    a read-only config dir lets a periodic re-check accept an older signed
+    ///    record.
+    /// 2. The polling stream must SEED before it emits, both at startup and on the
+    ///    first successful poll if the startup fetch failed. Without it the first
+    ///    poll reports the room's whole recent history as new, on every restart.
+    #[test]
+    fn floor_memory_and_stream_seeding_are_wired() {
+        let api_src = include_str!("api.rs");
+        let body_of = |start: &str| -> &str {
+            api_src
+                .split_once(start)
+                .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
+        };
+
+        let resolve = body_of("    async fn resolve_pointer(");
+        assert!(
+            resolve.contains("highest_floor(self.remembered_floor(), on_disk)"),
+            "resolve_pointer must consult the floor this process already verified"
+        );
+        let remember = resolve
+            .find("self.remember_floor(next);")
+            .expect("resolve_pointer must remember each floor it verifies");
+        let save = resolve
+            .find(".save_pointer_floor(")
+            .expect("resolve_pointer still persists the floor");
+        assert!(
+            remember < save,
+            "the floor must be remembered BEFORE the best-effort save, so a failed save \
+             cannot skip it"
+        );
+
+        let polling = body_of("    pub async fn stream_messages(");
+        assert_eq!(
+            polling.matches("Self::seed_stream(").count(),
+            2,
+            "stream_messages must seed at startup AND on the first successful poll if \
+             startup could not fetch"
+        );
+        assert!(
+            polling.contains("Ok(mut room_state) if !seeded =>"),
+            "an unseeded polling stream must seed instead of emitting"
+        );
+        // Each seed must actually MARK the stream seeded, or the `!seeded` arm
+        // keeps re-seeding — re-printing the initial window on every poll.
+        for (i, _) in polling.match_indices("Self::seed_stream(") {
+            let after = &polling[i..];
+            let next_arm = after[1..]
+                .find("Self::")
+                .map(|j| j + 1)
+                .unwrap_or(after.len());
+            assert!(
+                after[..after.len().min(next_arm.max(400))].contains("seeded = true;"),
+                "every seed_stream call in stream_messages must be followed by `seeded = true;`"
+            );
+        }
+        // And seeding must suppress deletions of messages it did not show.
+        let seed = body_of("    fn seed_stream(");
+        assert!(
+            seed.contains("deleted_emitted.extend(deletions_to_suppress_at_start("),
+            "seed_stream must suppress deletions of messages it did not show (#324)"
+        );
+        // The poll sleep must not outlast the next re-check, or a long
+        // `--poll-interval` defeats the re-check interval entirely.
+        assert!(
+            polling.contains(".min(until_recheck)"),
+            "stream_messages must cap its poll sleep at the next re-check"
+        );
+    }
+
     /// Source-grep pins for the monitor edit/reply wiring (PR #322), in
     /// storage.rs so the pinned strings aren't self-satisfied by the scanned
     /// file (api.rs). Guards the exact regressions the PR fixed: a refactor
@@ -2132,6 +2645,7 @@ mod tests {
             previous_contract_key: None,
             invitation_secrets: HashMap::new(),
             self_nickname: Some("Alice".to_string()),
+            own_purges: Default::default(),
         };
         let mut value = serde_json::to_value(&info).unwrap();
         value
@@ -2177,9 +2691,63 @@ mod tests {
         );
     }
 
+    /// A floor save must never move the persisted floor backwards. Another
+    /// riverctl sharing the config directory can advance it between a stream's
+    /// load and its save, and a blind overwrite would then let every later
+    /// process accept records that floor exists to reject.
+    #[test]
+    fn saving_an_older_pointer_floor_does_not_regress_the_stored_one() {
+        use freenet_migrate::pointer::PointerFloor;
+        let (storage, _temp_dir) = create_test_storage();
+        let key = "river.room-contract";
+        let stored = |s: &Storage| {
+            s.load_pointer_floor(key)
+                .unwrap()
+                .expect("a floor was saved")
+                .to_floor()
+                .unwrap()
+        };
+
+        let newer = PointerFloor::at(9, [0xBB; 32]).unwrap();
+        let older = PointerFloor::at(3, [0xAA; 32]).unwrap();
+        storage
+            .save_pointer_floor(key, StoredFloor::from_floor(&newer))
+            .unwrap();
+        storage
+            .save_pointer_floor(key, StoredFloor::from_floor(&older))
+            .unwrap();
+        assert_eq!(stored(&storage).version(), 9, "an older save must not win");
+
+        // A genuinely newer floor still replaces it.
+        let newest = PointerFloor::at(12, [0xCC; 32]).unwrap();
+        storage
+            .save_pointer_floor(key, StoredFloor::from_floor(&newest))
+            .unwrap();
+        assert_eq!(stored(&storage).version(), 12);
+
+        // Equal versions follow the resolver's tiebreak: the lower hash stays.
+        let lower = PointerFloor::at(12, [0x11; 32]).unwrap();
+        storage
+            .save_pointer_floor(key, StoredFloor::from_floor(&lower))
+            .unwrap();
+        assert_eq!(stored(&storage).code_hash(), Some([0x11; 32]));
+        storage
+            .save_pointer_floor(key, StoredFloor::from_floor(&newest))
+            .unwrap();
+        assert_eq!(
+            stored(&storage).code_hash(),
+            Some([0x11; 32]),
+            "the higher hash at the same version must not replace the lower"
+        );
+    }
+
     #[test]
     fn test_load_rooms_sets_previous_contract_key_on_mismatch() {
         let (storage, _temp_dir) = create_test_storage();
+        // `load_rooms` regenerates only against a RESOLVED generation, so record
+        // one. The bundled hash keeps every expected key below identical to what
+        // this test asserted before pointer resolution existed.
+        storage.set_room_code_hash(crate::api::bundled_room_code_hash());
         let owner_sk = create_test_signing_key();
         let owner_vk = owner_sk.verifying_key();
         let state = create_test_state(&owner_sk);
@@ -3569,6 +4137,157 @@ mod tests {
                 && src.contains("fn load_rooms_unlocked("),
             "load_rooms must save via save_rooms_unlocked to avoid lock reentrancy \
              self-deadlock (issue #307)"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Pointer floor persistence + resolved-generation key regeneration
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn pointer_floor_round_trips_and_is_scoped_by_key() {
+        let (storage, _tmp) = create_test_storage();
+        assert!(
+            storage
+                .load_pointer_floor("nobody/river.room-contract")
+                .unwrap()
+                .is_none(),
+            "a fresh install has no floor, which is what permits a build-time fallback"
+        );
+
+        let room = StoredFloor {
+            version: 4,
+            code_hash: Some(crate::pointer::code_hash_b58(&[0x33; 32])),
+            withdrawn: false,
+        };
+        let delegate = StoredFloor {
+            version: 9,
+            code_hash: None,
+            withdrawn: true,
+        };
+        storage
+            .save_pointer_floor("author/river.room-contract", room.clone())
+            .unwrap();
+        storage
+            .save_pointer_floor("author/river.chat-delegate", delegate.clone())
+            .unwrap();
+
+        // Saving the second must not have dropped the first: the file holds one
+        // row per (author_vk, app_id) and a save is a read-merge-write.
+        assert_eq!(
+            storage
+                .load_pointer_floor("author/river.room-contract")
+                .unwrap(),
+            Some(room)
+        );
+        assert_eq!(
+            storage
+                .load_pointer_floor("author/river.chat-delegate")
+                .unwrap(),
+            Some(delegate)
+        );
+    }
+
+    /// A floor store that will not parse must be an ERROR, never `Ok(None)`.
+    ///
+    /// `Ok(None)` reads as "nothing has ever resolved here", which is the one
+    /// state that re-enables the baked-in build-time key. Turning corruption
+    /// into that is a silent downgrade, and it is exactly the reflex fix
+    /// (`unwrap_or_default`) this asserts against.
+    #[test]
+    fn a_corrupt_pointer_floor_store_surfaces_rather_than_reading_as_never_resolved() {
+        let (storage, _tmp) = create_test_storage();
+        fs::write(storage.pointer_floors_path(), "{ this is not json").unwrap();
+        let err = storage
+            .load_pointer_floor("author/river.room-contract")
+            .expect_err("a corrupt floor store must not read as `never resolved`");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("pointer floor store"), "{msg}");
+        assert!(
+            msg.contains("will not treat an unreadable anti-rollback floor"),
+            "the error must tell the user why it refuses to recover: {msg}"
+        );
+    }
+
+    /// `load_rooms` regenerates each room's cached contract key. Once a run has
+    /// resolved River's pointer record, that regeneration must target the
+    /// RESOLVED generation, not the WASM this binary bundles. Otherwise the
+    /// cache points at a contract none of the network paths address.
+    #[test]
+    fn load_rooms_regenerates_keys_against_the_resolved_generation() {
+        let (storage, _tmp) = create_test_storage();
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        let state = create_test_state(&owner_sk);
+
+        // The room starts under a generation that is NEITHER the bundled one nor
+        // the one that will be resolved. That matters: if the fixture stored it
+        // under the bundled key, the unresolved assertions below would hold even
+        // if `load_rooms` DID regenerate against the bundled hash, because the
+        // recomputed key would equal the stored one and no write would happen.
+        // A first draft of this test made exactly that mistake and passed under
+        // the mutation it exists to catch.
+        let stored_gen = river_core::migration::LEGACY_ROOM_CONTRACT_CODE_HASHES[0];
+        let stored_key = river_core::migration::contract_key_for_code_hash(&owner_vk, &stored_gen)
+            .id()
+            .to_string();
+        // bundled-wasm-ok: named only to assert the regeneration never lands here.
+        let bundled_key = compute_contract_key(&owner_vk).id().to_string();
+        assert_ne!(
+            stored_key, bundled_key,
+            "the fixture must start on a generation the bundled derivation would change"
+        );
+        storage
+            .add_room(
+                &owner_vk,
+                &owner_sk,
+                state,
+                &river_core::migration::contract_key_for_code_hash(&owner_vk, &stored_gen),
+            )
+            .unwrap();
+
+        // With NOTHING resolved, `load_rooms` must leave the stored key alone:
+        // no rewrite, no demotion into `previous_contract_key`, no write to disk.
+        // Rewriting here would redefine `previous_contract_key` as "the bundled
+        // key" rather than "the immediately-previous generation", and it would do
+        // so from a command that never consulted River's pointer record.
+        let before = std::fs::read_to_string(&storage.storage_path).unwrap();
+        let unresolved = storage.load_rooms().unwrap();
+        let unresolved_info = &unresolved.rooms[&bs58::encode(owner_vk.as_bytes()).into_string()];
+        assert_eq!(
+            unresolved_info.contract_key, stored_key,
+            "an unresolved run must not regenerate the cached key against its own build"
+        );
+        assert_ne!(
+            unresolved_info.contract_key, bundled_key,
+            "an unresolved run must not rewrite the cached key to the bundled generation"
+        );
+        assert_eq!(
+            unresolved_info.previous_contract_key, None,
+            "an unresolved run must not demote anything into previous_contract_key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&storage.storage_path).unwrap(),
+            before,
+            "an unresolved run must not rewrite rooms.json"
+        );
+
+        // Now a run resolves a generation from the pointer record.
+        let resolved = [0x5Au8; 32];
+        storage.set_room_code_hash(resolved);
+        let rooms = storage.load_rooms().unwrap();
+        let info = &rooms.rooms[&bs58::encode(owner_vk.as_bytes()).into_string()];
+        assert_eq!(
+            info.contract_key,
+            river_core::migration::contract_key_for_code_hash(&owner_vk, &resolved)
+                .id()
+                .to_string(),
+            "the cached key must follow the resolved generation"
+        );
+        assert_eq!(
+            info.previous_contract_key.as_deref(),
+            Some(stored_key.as_str()),
+            "the superseded key must be kept as the migration fallback"
         );
     }
 }

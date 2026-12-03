@@ -9,16 +9,21 @@
 //! "Delete their messages" now goes through a confirmation modal before
 //! firing the destructive `purge_thread` flow.
 
-use crate::components::app::chat_delegate::{save_outbound_dm, unhide_dm_thread};
+use crate::components::app::chat_delegate::{save_outbound_dm_now, unhide_dm_thread};
 use crate::components::app::{mark_needs_sync, ROOMS};
 use crate::components::direct_messages::{
-    lookup_outbound_plaintext, mark_thread_read, open_invite_via_dm_picker,
-    parse_outbound_invite_summary, DM_DRAFT, OPEN_DM_THREAD, OUTBOUND_DMS,
+    lookup_outbound_plaintext, open_invite_via_dm_picker, parse_outbound_invite_summary, DM_DRAFT,
+    OPEN_DM_THREAD, OUTBOUND_DMS,
 };
+use crate::components::icons::{line_icon, SEND_ICON_PATH};
 use crate::components::members::Invitation;
 use crate::components::room_list::receive_invitation_modal::present_invitation;
+use crate::components::scroll_to_latest::{is_arrival, LatestButton};
+#[cfg(target_arch = "wasm32")]
+use crate::components::scroll_to_latest::{
+    observe_newest, scroll_to_end, HistoryDom, SentinelObserver,
+};
 use crate::room_data::SendMessageError;
-use crate::util::ecies::unseal_bytes_with_secrets;
 use dioxus::logger::tracing::{error, info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -30,6 +35,7 @@ use river_core::room_state::direct_messages::{
 use river_core::room_state::dm_body::{decode_body, DirectMessageBody, InvitePayload};
 use river_core::room_state::member::MemberId;
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,51 +43,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// envelope overhead is accounted for. 32 KiB - 256 byte safety margin.
 const DM_BODY_BYTE_CAP: usize = MAX_DM_CIPHERTEXT_BYTES - 256;
 
-/// Monotonic counter bumped every time the local user sends a DM from
-/// any open thread modal. The auto-scroll effect reads this via
-/// `.peek()` (non-reactive) to distinguish "user sent a message"
-/// (always scroll) from "peer sent a message" (only scroll if reader
-/// is near the bottom). Wrap-around is fine — the effect compares for
-/// inequality with a stored previous value.
-///
-/// Lives at module scope rather than inside the modal so a re-render
-/// caused by `OPEN_DM_THREAD` flipping doesn't reset it; the effect
-/// uses a `use_hook` Cell to remember the previous value across its
-/// own re-runs.
-///
-/// Why no `.read()` (reactive) subscription: per AGENTS.md "Dioxus
-/// WASM Signal Safety Rules", a subscriber's `.read()` can panic if
-/// the write that triggered the notification still holds the write
-/// guard's RefCell borrow at notify time. The subscription is supplied
-/// instead by the parent memo's read of `ROOMS` (the bump always
-/// happens in the same defer block as the apply_delta that grows
-/// message_count, so the effect re-fires via the message_count path).
-/// Any future writer that bumps this counter WITHOUT also growing
-/// `message_count` must add an explicit re-render trigger or the
-/// auto-scroll will miss its bump.
-static OUTBOUND_SEND_COUNTER: GlobalSignal<u64> = Global::new(|| 0);
+/// The thread's scroll container and newest-DM sentinel.
+#[cfg(target_arch = "wasm32")]
+const DM_HISTORY: HistoryDom = HistoryDom {
+    container_id: "dm-scroll-container",
+    sentinel_id: "dm-bottom-sentinel",
+    under_dm_thread: false,
+};
 
-/// Record that an outbound DM just landed, so an open thread scrolls to it.
+/// Own DMs sent this session, counted per thread `(room, peer)`. A thread's
+/// render reads its own count via `.peek()` (non-reactive) to tell "user sent
+/// a message here" (go to the end once) from "peer sent a message" (followed
+/// only for a reader at the end, see `HistoryDom::arrival_follows`; otherwise
+/// the Latest control offers it). Per thread, so a send completing in another
+/// thread never moves the open one; a map rather than the last send's thread,
+/// so two sends in one render window cannot hide each other. Wrap-around is
+/// fine: the render compares for inequality with the value it last saw.
 ///
-/// Exists so `send_structured_dm` — the path the invite picker uses — gets
-/// the same auto-scroll as the thread's own composer.
+/// Lives at module scope so the invite picker's send can count too.
 ///
-/// The counter itself is read with `peek()`, so it supplies NO subscription.
-/// What re-runs the auto-scroll effect is `last_dm_bubble()` (the #283 fix):
-/// the sent DM lands in `ROOMS`, the rendered list grows, a fresh bubble
-/// mounts, and that signal fires. Both callers satisfy this because both
-/// actually add a message. A future caller that bumps the counter WITHOUT
-/// causing a new bubble to mount will see nothing happen — note that
-/// `OUTBOUND_SEND_COUNTER`'s own doc states this in terms of `message_count`,
-/// which is not a binding that exists in this file.
-///
-/// Callers are already inside a `defer` block, so this takes the write
-/// directly — and computes the next value BEFORE the write guard, since a
-/// read and write in one statement can overlap their guards and panic (the
-/// same shape as the composer's own bump).
-pub(super) fn note_outbound_send() {
-    let next = OUTBOUND_SEND_COUNTER.peek().wrapping_add(1);
-    *OUTBOUND_SEND_COUNTER.write() = next;
+/// No `.read()` (reactive) subscription: the count always moves in the same
+/// defer block as the `ROOMS` write that adds the sent DM to that thread, so
+/// the thread's memo of `ROOMS` re-renders it. A future writer that counts a
+/// send WITHOUT also adding a DM to the thread must add its own re-render
+/// trigger, or the jump waits for the thread's next change.
+static OUTBOUND_SENDS: GlobalSignal<HashMap<(VerifyingKey, MemberId), u64>> =
+    Global::new(HashMap::new);
+
+/// Record that an own DM to `peer` in `room` just landed, so that thread, if
+/// open, scrolls to it. Called by the composer and by `send_structured_dm`
+/// (the invite picker's path), each inside the `defer` block that adds the DM,
+/// so the write is taken directly, under one guard with no read beside it.
+pub(super) fn note_outbound_send(room: VerifyingKey, peer: MemberId) {
+    let mut sends = OUTBOUND_SENDS.write();
+    let count = sends.entry((room, peer)).or_insert(0);
+    *count = count.wrapping_add(1);
+}
+
+/// Own DMs sent to `peer` in `room` this session (see `OUTBOUND_SENDS`).
+fn outbound_sends(room: VerifyingKey, peer: MemberId) -> u64 {
+    OUTBOUND_SENDS
+        .peek()
+        .get(&(room, peer))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Result of applying an outbound DM to the local `ROOMS` state. The
@@ -106,8 +111,11 @@ pub fn DmThreadModal() -> Element {
         return rsx! {};
     };
 
+    // Keyed on the thread, so opening another one while this is open mounts a
+    // fresh body: its hooks (the read rule's witness, the draft, the opening
+    // jump) are each for one thread.
     rsx! {
-        DmThreadModalBody { room, peer }
+        DmThreadModalBody { key: "{room:?}-{peer:?}", room, peer }
     }
 }
 
@@ -141,10 +149,22 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
     //    correct semantics regardless: we only ever want to merge
     //    once per DM_DRAFT arrival.
     use_effect(move || {
+        // freenet/river#559: anchor before the fallible try_read below —
+        // `room`/`peer` are plain captured props (not signals) and `draft`
+        // is read via `peek()` further down (deliberately non-reactive), so
+        // DM_DRAFT is this effect's ONLY subscription. A contended pass would
+        // otherwise leave it with zero subscriptions and it would never
+        // re-fire, permanently breaking the invite-via-DM draft merge for
+        // this thread.
+        crate::util::signal_guard::anchor();
         let pending = {
-            let g = DM_DRAFT.try_read().ok();
-            g.and_then(|opt| opt.clone())
-                .filter(|(r, p, _)| *r == room && *p == peer)
+            match DM_DRAFT.try_read() {
+                Ok(opt) => opt.clone().filter(|(r, p, _)| *r == room && *p == peer),
+                Err(_) => {
+                    crate::util::signal_guard::schedule_nudge();
+                    None
+                }
+            }
         };
         if let Some((_, _, body)) = pending {
             // Clear DM_DRAFT SYNCHRONOUSLY before any further state
@@ -161,26 +181,27 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
         }
     });
 
-    // Pull the rendered messages + counterparty nickname once per read of
-    // ROOMS. We materialise to plain Strings so the rsx! macro below doesn't
-    // hold a ROOMS borrow across spawn_local.
+    // The thread as plain Strings, so the render holds no ROOMS borrow. The
+    // body is keyed by thread, so `last_view` is this thread's last good view
+    // (see `next_view`).
+    let last_view = use_hook(|| Rc::new(std::cell::RefCell::new(None::<ViewData>)));
     let view = use_memo({
+        let last_view = last_view.clone();
         move || {
-            // `room` and `peer` are plain captured props, not signals. This memo
-            // does read OUTBOUND_DMS further down, but ROOMS is read FIRST, so a
-            // contended ROOMS pass returns before reaching it and ends with zero
-            // subscriptions -- and this modal is always mounted, so nothing
-            // remounts it. freenet/river#555.
+            // Before the fallible reads: a contended pass subscribes to nothing
+            // else (freenet/river#555).
             crate::util::signal_guard::anchor();
             let Ok(rooms) = ROOMS.try_read() else {
                 crate::util::signal_guard::schedule_nudge();
-                return None;
+                return next_view(&mut last_view.borrow_mut(), RoomRead::Contended);
             };
-            let room_data = rooms.map.get(&room)?;
+            let Some(room_data) = rooms.map.get(&room) else {
+                return next_view(&mut last_view.borrow_mut(), RoomRead::Gone);
+            };
 
             // INBOUND bodies are ECIES-sealed to us, so reading them needs the
             // private key — but its absence must not blank the thread. Outbound
-            // bubbles come from the plaintext cache, and an unreadable inbound
+            // rows come from the plaintext cache, and an unreadable inbound
             // body degrades to the same placeholder a decrypt failure already
             // renders. `None` here only costs the bodies.
             let self_sk = room_data.signing_key().cloned();
@@ -191,10 +212,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             // involves `peer`, and picking a default would render some other
             // member's message as one the user sent. Constraint: never
             // mislabel. So the message loop is skipped entirely and the thread
-            // renders with no bubbles (the peer's name, membership state and the
+            // renders with no rows (the peer's name, membership state and the
             // composer's own key check are unaffected) rather than wrong.
             //
-            // That "no bubbles" state is NOT the same as an empty thread, and
+            // That "no rows" state is NOT the same as an empty thread, and
             // `identity_known` below carries the difference to the render: the
             // empty-state copy must not claim a thread with real history is
             // empty.
@@ -234,17 +255,17 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     .any(|m| m.member.id() == peer);
 
             // Snapshot the outbound-DM cache once so each rendered
-            // outbound bubble does an O(1) HashMap lookup instead of
+            // outbound row does an O(1) HashMap lookup instead of
             // re-acquiring the signal guard per message. Reading via
             // `try_read` here registers the memo's subscription to
-            // [`OUTBOUND_DMS`], so a successful save_outbound_dm write
-            // also re-runs this memo and the bubble flips from
+            // [`OUTBOUND_DMS`], so a successful save_outbound_dm_now write
+            // also re-runs this memo and the row flips from
             // placeholder to plaintext (see AGENTS.md "Dioxus WASM
             // Signal Safety": the subscription is registered ONLY on
             // the success path).
             // Second fallible read in this memo, so it needs its own nudge: the
             // anchor above keeps the memo alive, but a contended OUTBOUND_DMS
-            // read still drops THAT subscription, and without a retry the bubble
+            // read still drops THAT subscription, and without a retry the row
             // stays on the placeholder until some other subscribed signal moves.
             let outbound_cache = match OUTBOUND_DMS.try_read() {
                 Ok(g) => Some(g.clone()),
@@ -297,14 +318,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                                     target_room_data.map(|rd| rd.can_participate()),
                                 );
                                 let room_label = target_room_data
-                                    .map(|rd| {
-                                        let sealed =
-                                            &rd.room_state.configuration.configuration.display.name;
-                                        match unseal_bytes_with_secrets(sealed, &rd.secrets) {
-                                            Ok(b) => String::from_utf8_lossy(&b).to_string(),
-                                            Err(_) => sealed.to_string_lossy(),
-                                        }
-                                    })
+                                    .map(|rd| rd.display_name_for_text())
                                     .unwrap_or_else(|| {
                                         format!("Room {}", short_vk_prefix(&payload.room_owner_vk))
                                     });
@@ -389,114 +403,160 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             }
             rendered.sort_by_key(|d| d.timestamp);
 
-            Some(ViewData {
+            // The avatar salt for the DM's ROOM, a further fallible read: on
+            // contention both discs render neutral and the nudge re-runs this.
+            let salt = crate::avatar_salt::salt_for_render(&room.to_bytes());
+            let hue_of = |member: MemberId| {
+                let salt = salt?;
+                crate::components::conversation::avatar::member_vk_bytes(
+                    &room_data.room_state,
+                    &room,
+                    member,
+                )
+                .map(|vk| crate::components::conversation::avatar::display_hue(&salt, &vk))
+            };
+            let self_nickname = self_id
+                .and_then(|id| nicknames.get(&id).cloned())
+                .unwrap_or_else(|| "You".to_string());
+            let view = ViewData {
+                self_hue: self_id.and_then(hue_of),
+                peer_hue: hue_of(peer),
+                self_nickname,
                 peer_nickname,
                 peer_still_member,
                 messages: rendered,
                 latest_inbound_ts,
                 identity_known: self_id.is_some(),
                 can_send: self_sk.is_some(),
-            })
+            };
+            next_view(&mut last_view.borrow_mut(), RoomRead::Read(view))
         }
     });
 
-    let view_value = view.read();
-    let Some(view_data) = view_value.as_ref() else {
-        return rsx! { div { "Room state not available" } };
-    };
-
-    // Mark thread read once we have actually rendered the latest inbound
-    // timestamp. `defer` keeps the write off the current render frame.
-    if view_data.latest_inbound_ts > 0 {
-        let ts = view_data.latest_inbound_ts;
-        mark_thread_read(room, peer, ts);
-    }
-
-    // Auto-scroll behaviour (Phase 3 of #243 invite-DM redesign):
-    //
-    //   1. Modal mount       → jump to bottom (always, instant).
-    //   2. Outbound send     → scroll to bottom (always, smooth).
-    //   3. Inbound new msg   → scroll only if the user was already
-    //                          near the bottom (within ~50px). Don't
-    //                          yank a reader who's scrolled up.
-    //
-    // For the effect to re-fire when a new bubble lands we need an
-    // actual subscribed signal read inside the closure. Dioxus 0.7's
-    // `use_effect` only re-runs when a signal that was `.read()`
-    // SUCCESSFULLY inside the closure body changes — capturing a
-    // plain `usize` `message_count` does not create a subscription,
-    // and `.peek()` on `OUTBOUND_SEND_COUNTER` is also non-reactive.
-    // PR #278's Codex round-1 fix replaced the previous `.read()` on
-    // `OUTBOUND_SEND_COUNTER` with `.peek()` for re-entrancy safety;
-    // that left the effect with no reactive read at all (issue #283).
-    //
-    // Mirror the conversation.rs pattern: the LAST DM bubble's
-    // `onmounted` updates `last_dm_bubble`, and the effect reads
-    // `last_dm_bubble()` (calls the Signal as a function = subscribing
-    // read). Whenever a new bubble mounts at a different `Rc` identity,
-    // the effect re-fires. `OUTBOUND_SEND_COUNTER.peek()` stays
-    // non-reactive — the bubble mount provides the trigger; the
-    // counter is just consulted to classify the trigger as
-    // outbound-vs-inbound.
-    let last_dm_bubble: Signal<Option<Rc<MountedData>>> = use_signal(|| None);
-    let first_scroll_done = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
-    let prev_outbound_bump = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    // The read rule (`ThreadSeenWitness::check`): never from render, since an
+    // arrival renders below the fold.
+    let seen_witness = use_hook(|| ThreadSeenWitness {
+        room,
+        peer,
+        newest_inbound_ts: Rc::new(std::cell::Cell::new(0)),
+    });
     #[cfg(target_arch = "wasm32")]
     {
-        let first_scroll_done = first_scroll_done.clone();
-        let prev_outbound_bump = prev_outbound_bump.clone();
+        let seen_witness = seen_witness.clone();
         use_effect(move || {
-            // Read the last-bubble signal as a SUBSCRIBING read so the
-            // effect re-runs whenever a fresh bubble mounts (i.e. new
-            // DM lands or the modal opens with messages already in
-            // view). Without this, Dioxus has no signal to watch and
-            // the effect runs exactly once on mount — leaving auto-
-            // scroll silently broken on subsequent messages (#283).
-            let trigger = last_dm_bubble();
-            if trigger.is_none() {
-                // No bubble has mounted yet (empty-thread state or
-                // first render before mounts arrive). Stay subscribed
-                // and bail until the first mount lands.
+            // Anchored before the fallible reads below, which are this effect's
+            // only subscriptions (freenet/river#555).
+            crate::util::signal_guard::anchor();
+            // Re-run after the thread's messages change...
+            let Ok(has_view) = view.try_read().map(|v| v.is_some()) else {
+                crate::util::signal_guard::schedule_nudge();
                 return;
-            }
-            let outbound_bump_now = *OUTBOUND_SEND_COUNTER.peek();
-            let prev_bump = prev_outbound_bump.get();
-            let outbound_changed = outbound_bump_now != prev_bump;
-            prev_outbound_bump.set(outbound_bump_now);
-
-            let is_first = !first_scroll_done.get();
-            if is_first {
-                first_scroll_done.set(true);
-            }
-            // For inbound-only triggers we want to scroll only if the
-            // user is near the bottom right now. Read the DOM
-            // synchronously before any further layout shifts hit the
-            // viewport — we're inside the effect, post-render.
-            let near_bottom = is_near_bottom("dm-scroll-container", 50.0);
-            // Trigger types:
-            //   * is_first         — mount: always jump (instant).
-            //   * outbound_changed — user sent: always (smooth).
-            //   * else             — inbound: only when near bottom.
-            let should_scroll = is_first || outbound_changed || near_bottom;
-            if !should_scroll {
-                return;
-            }
-            let behavior = if is_first {
-                web_sys::ScrollBehavior::Instant
-            } else {
-                web_sys::ScrollBehavior::Smooth
             };
-            crate::util::safe_spawn_local(async move {
-                scroll_dm_container_to_bottom(behavior);
-            });
+            // ...and when the tab becomes visible.
+            if crate::components::app::document_title::DOCUMENT_VISIBLE
+                .try_read()
+                .is_err()
+            {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+            if has_view {
+                seen_witness.check();
+            }
         });
     }
-    #[cfg(not(target_arch = "wasm32"))]
+
+    // Placement (`.claude/rules/history-scrolling.md`): render sets `to_end`,
+    // a pending request to go to the end, and queues an effect that completes
+    // it once that render is in the DOM. Pending from the start: the opening.
+    let to_end = use_hook(|| Rc::new(std::cell::Cell::new(true)));
+    // This thread's own-send count as last seen, so a change tells an own send
+    // from an arrival. Starts at the count as this thread mounts: a send
+    // before it was already in place when the thread opened.
+    let outbound_seen = use_hook(|| Rc::new(std::cell::Cell::new(outbound_sends(room, peer))));
+    // The newest DM the last render showed (a purge lowers it).
+    let newest_recorded = use_hook(|| Rc::new(std::cell::Cell::new(None::<DmKey>)));
+
+    // Drives the Latest control: is the newest DM's bottom on screen, give or
+    // take `NEWEST_IN_VIEW_SLACK_PX`? Written only by the observer on
+    // `dm-bottom-sentinel` (see `observe_newest`), so nothing reads layout
+    // on scroll. Starts `true` so the control stays hidden until it reports.
+    let newest_in_view = use_signal(|| true);
+    // That observer, held for as long as the modal is open: replaced when the
+    // sentinel remounts, disconnected when the modal closes.
+    #[cfg(target_arch = "wasm32")]
+    let newest_dm_observer =
+        use_hook(|| Rc::new(std::cell::RefCell::new(None::<SentinelObserver>)));
+    #[cfg(target_arch = "wasm32")]
     {
-        // Touch the values so they're not flagged as unused on native.
-        let _ = (&last_dm_bubble, &first_scroll_done, &prev_outbound_bump);
+        let newest_dm_observer = newest_dm_observer.clone();
+        use_drop(move || drop(newest_dm_observer.borrow_mut().take()));
     }
 
+    // Confirmation modal for the destructive "Delete their messages" action.
+    // Single-click would erase every inbound DM from `peer` with no undo
+    // (#266). The confirmation gate forces a deliberate second click; the
+    // primary Cancel/Esc path closes it without mutating anything.
+    let mut confirm_delete_open: Signal<bool> = use_signal(|| false);
+
+    // Every hook is above this, so each render calls the same hooks.
+    let view_value = view.read();
+    // Inter-render memory for the read rule's triggers, some of them raw DOM
+    // callbacks with no Dioxus runtime. The shown view's cutoff, so a retained
+    // view only marks what it shows; 0 (nothing) with no view.
+    seen_witness
+        .newest_inbound_ts
+        .set(view_value.as_ref().map_or(0, |v| v.latest_inbound_ts));
+    let Some(view_data) = view_value.as_ref() else {
+        return rsx! {
+            div { "data-testid": "dm-thread-unavailable", "Room state not available" }
+        };
+    };
+    // A thread opened empty has no opening to place: its first DM is an
+    // arrival like any other (#753).
+    if view_data.identity_known && view_data.messages.is_empty() {
+        to_end.set(false);
+    }
+    // An own send to this thread, from the composer or the invite picker, goes
+    // to the end.
+    let outbound_now = outbound_sends(room, peer);
+    if outbound_seen.replace(outbound_now) != outbound_now {
+        to_end.set(true);
+    }
+    // In render, so the DOM still shows the previous render: measured after
+    // the patch, a tall arrival's own height would count against the band.
+    let arrival = note_newest_dm(&newest_recorded, newest_dm_key(&view_data.messages));
+    // With no DMs there is nothing to place, and the request (only ever the
+    // opening, here) waits for them.
+    #[cfg(target_arch = "wasm32")]
+    if !view_data.messages.is_empty() {
+        if arrival && DM_HISTORY.arrival_follows() {
+            to_end.set(true);
+        }
+        // Effects run once this render's edits are in the DOM, so the newest
+        // DM is laid out when this measures it. Queued from render, so it runs
+        // only after a render that asked for it, and never once the thread
+        // has unmounted (Dioxus drops a removed scope's queued effects).
+        if to_end.get() {
+            let to_end = to_end.clone();
+            let seen_witness = seen_witness.clone();
+            dioxus::core::queue_effect(move || {
+                let Some(container) = DM_HISTORY.container() else {
+                    return;
+                };
+                if !to_end.replace(false) {
+                    return;
+                }
+                scroll_to_end(&container);
+                // The end is on screen now, so it counts as seen.
+                seen_witness.check();
+            });
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = arrival;
+    // The avatars' colour salt for the DM's room (safe from render).
+    crate::avatar_salt::ensure_avatar_salt(room.to_bytes());
     let peer_label = view_data.peer_nickname.clone();
     let peer_still_member = view_data.peer_still_member;
     let identity_known = view_data.identity_known;
@@ -507,12 +567,6 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             *OPEN_DM_THREAD.write() = None;
         });
     };
-
-    // Confirmation modal for the destructive "Delete their messages" action.
-    // Single-click would erase every inbound DM from `peer` with no undo
-    // (#266). The confirmation gate forces a deliberate second click; the
-    // primary Cancel/Esc path closes it without mutating anything.
-    let mut confirm_delete_open: Signal<bool> = use_signal(|| false);
 
     // No-arg send callback so both `onclick` and `onkeydown` (Enter)
     // can invoke it. `mut` because Dioxus signal `.set()` borrows the
@@ -683,25 +737,21 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     ApplyOutcome::Applied => {
                         info!("DM appended locally; marking room for sync");
                         mark_needs_sync(room);
-                        // Bump the outbound-send counter so the
-                        // auto-scroll effect notices the user just sent
-                        // a message and snaps to the bottom (regardless
-                        // of prior scroll position). See the effect in
-                        // `DmThreadModalBody`.
-                        //
-                        // Compute `next` BEFORE taking the write guard
-                        // — read/write in the same statement would let
-                        // the read and write guard temporaries overlap
-                        // until the end of the statement, risking a
-                        // RefCell/Dioxus borrow panic on the send
-                        // success path (Codex P1 finding on PR #278).
-                        let next_outbound_counter = OUTBOUND_SEND_COUNTER.peek().wrapping_add(1);
-                        *OUTBOUND_SEND_COUNTER.write() = next_outbound_counter;
+                        // Count the send for this thread, so its render
+                        // goes to the end once, from any scroll position.
+                        note_outbound_send(room, peer);
                         // Persist plaintext for the sender's own view
-                        // (#256). Cache write + delegate save happen
-                        // inside `save_outbound_dm` via `defer` /
-                        // `safe_spawn_local`.
-                        save_outbound_dm(room, self_id, peer, purge_token, dm_timestamp, plaintext);
+                        // (#256): the cache write here, in this defer
+                        // block, and the delegate save via
+                        // `safe_spawn_local`, inside `save_outbound_dm_now`.
+                        save_outbound_dm_now(
+                            room,
+                            self_id,
+                            peer,
+                            purge_token,
+                            dm_timestamp,
+                            plaintext,
+                        );
                         // Issue freenet/river#261 (Codex P1): if the
                         // thread had been hidden, an outbound send must
                         // revive it. The filter's "max_message_ts >
@@ -806,6 +856,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 .iter()
                 .find(|p| p.recipient_id == self_id)
                 .cloned();
+            let purged_tokens = tokens.clone();
             let envelope =
                 match advance_recipient_purges(&self_sk, &room, previous.as_ref(), tokens) {
                     Ok(e) => e,
@@ -818,30 +869,14 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     }
                 };
 
-            let delta = ChatRoomStateV1Delta {
-                direct_messages: Some(DirectMessagesDelta {
-                    new_messages: vec![],
-                    advanced_purges: vec![envelope.clone()],
-                }),
-                ..Default::default()
-            };
-            let params = ChatRoomParametersV1 { owner: room };
-
             crate::util::defer(move || {
                 let applied = ROOMS.with_mut(|rooms| {
                     let Some(rd) = rooms.map.get_mut(&room) else {
                         return false;
                     };
-                    let parent = rd.room_state.clone();
-                    if let Err(e) = rd.room_state.apply_delta(&parent, &params, &Some(delta)) {
-                        error!("DM purge apply_delta failed: {:?}", e);
-                        false
-                    } else {
-                        // #310: preserve private edits/reactions across the
-                        // optimistic apply_delta. No-op on public rooms.
-                        rd.rebuild_private_actions_state();
-                        true
-                    }
+                    rd.apply_own_purge(envelope, purged_tokens)
+                        .map_err(|e| error!("DM purge apply_delta failed: {:?}", e))
+                        .is_ok()
                 });
                 if applied {
                     mark_needs_sync(room);
@@ -856,6 +891,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
 
     rsx! {
         div {
+            "data-testid": "dm-thread-modal",
             class: "fixed inset-0 z-50 flex items-center justify-center",
             // Escape handler at the outer-modal scope so the confirm
             // dialog can be dismissed via Escape regardless of which
@@ -891,66 +927,145 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 class: "absolute inset-0 bg-black/50",
                 onclick: close,
             }
-            // Modal body
+            // Modal body. As wide as a room's rows need for their 76ch text
+            // measure plus the avatar gutter, so a DM reads like the room.
             div {
-                class: "relative z-10 w-full max-w-lg mx-4 bg-panel rounded-xl shadow-xl border border-border flex flex-col max-h-[80vh]",
+                "data-testid": "dm-thread-panel",
+                class: "relative z-10 w-full max-w-3xl mx-4 bg-panel rounded-xl shadow-xl border border-border flex flex-col max-h-[85vh]",
                 // Header. After #266 the Hide/Archive affordance moved
                 // out of this header onto the per-row rollover ✕ in
                 // `DmRailSection`, so the header is just the title and
                 // the close ✕ — no visual collision with the per-row
                 // archive control.
                 div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
-                    h2 { class: "text-lg font-semibold text-text",
+                    h2 { class: "text-[16px] font-semibold text-text",
                         "Direct messages with "
-                        span { class: "text-accent", "{peer_label}" }
+                        span { class: "font-bold", "{peer_label}" }
                     }
                     button {
+                        "data-testid": "dm-thread-close-button",
                         class: "p-1 text-text-muted hover:text-text transition-colors text-xl",
                         onclick: close,
                         "✕"
                     }
                 }
 
-                // Thread body. Stable id so the auto-scroll effect can
-                // reach the same DOM node across re-renders without
-                // having to walk the tree.
-                div {
-                    id: "dm-scroll-container",
-                    class: "flex-1 overflow-y-auto px-5 py-4 space-y-2",
-                    if view_data.messages.is_empty() && !identity_known {
-                        // NOT "No messages yet". With no local identity every
-                        // DM in this thread was skipped rather than shown (see
-                        // the memo), so the history may be substantial — and
-                        // telling the reader it is empty is a claim about their
-                        // data that happens to be false. Same register as the
-                        // send path's refusal below.
-                        p {
-                            "data-testid": "dm-thread-identity-unavailable",
-                            class: "text-sm text-text-muted italic",
-                            "This device doesn't hold your key for this room, so this conversation can't be shown here."
-                        }
-                    } else if view_data.messages.is_empty() {
-                        p { class: "text-sm text-text-muted italic",
-                            "No messages yet. Say hello!"
-                        }
-                    } else {
-                        {
-                            let messages_len = view_data.messages.len();
-                            view_data.messages.iter().enumerate().map(move |(idx, m)| {
-                                let is_last = idx + 1 == messages_len;
-                                let on_mount = if is_last {
-                                    Some(last_dm_bubble)
-                                } else {
-                                    None
-                                };
-                                rsx! {
-                                    DmBubble {
-                                        key: "{idx}_{m.timestamp}",
-                                        message: m.clone(),
-                                        last_bubble_sink: on_mount,
+                // Thread body, wrapped so the Latest control can sit over its
+                // bottom-right corner.
+                div { class: "relative flex-1 min-h-0 flex flex-col",
+                    // Stable id so the auto-scroll effect can reach the same
+                    // DOM node across re-renders without having to walk the
+                    // tree.
+                    div {
+                        id: "dm-scroll-container",
+                        // No side padding: rows and their tint span the thread.
+                        class: "flex-1 min-h-0 overflow-y-auto py-4",
+                        // The spacing lives on this inner list, not on the
+                        // container, so the sentinel below gets no gap: its top
+                        // edge is the newest DM's bottom.
+                        // `.msg-history` (main.css): grouped rows like the
+                        // room's, and the newest row's bottom padding cancelled
+                        // so the sentinel below sits at the newest DM's bottom.
+                        div { class: "msg-history",
+                            if view_data.messages.is_empty() && !identity_known {
+                                // NOT "No messages yet". With no local identity every
+                                // DM in this thread was skipped rather than shown (see
+                                // the memo), so the history may be substantial — and
+                                // telling the reader it is empty is a claim about their
+                                // data that happens to be false. Same register as the
+                                // send path's refusal below.
+                                p {
+                                    "data-testid": "dm-thread-identity-unavailable",
+                                    class: "text-sm text-text-muted italic",
+                                    "This device doesn't hold your key for this room, so this conversation can't be shown here."
+                                }
+                            } else if view_data.messages.is_empty() {
+                                p { class: "text-sm text-text-muted italic",
+                                    "No messages yet. Say hello!"
+                                }
+                            } else {
+                                // Day breaks as in a room: a hairline with the
+                                // label above each day's first group, labels
+                                // taken at render so "Today" stays fresh.
+                                for row in dm_thread_rows(&view_data.messages, |ts| {
+                                    crate::util::local_message_date((ts as i64).saturating_mul(1000))
+                                }, crate::util::local_today(), unix_now_secs()) {
+                                    match row {
+                                        DmThreadRow::Day { key, label } => rsx! {
+                                            div {
+                                                key: "{key}",
+                                                "data-testid": "dm-date-separator",
+                                                class: "msg-day",
+                                                "{label}"
+                                            }
+                                        },
+                                        DmThreadRow::Group { key, messages } => rsx! {
+                                            div { key: "{key}", class: "msg-group",
+                                                for (idx, m) in messages.iter().enumerate() {
+                                                    DmRow {
+                                                        key: "{idx}_{m.timestamp}",
+                                                        message: m.clone(),
+                                                        first: idx == 0,
+                                                        author: if m.outgoing { view_data.self_nickname.clone() } else { view_data.peer_nickname.clone() },
+                                                        hue: if m.outgoing { view_data.self_hue } else { view_data.peer_hue },
+                                                    }
+                                                }
+                                            }
+                                        },
                                     }
                                 }
-                            })
+                            }
+                        }
+                        // Right under the newest DM, watched by `observe_newest`.
+                        // Remounts with the thread body, and each mount replaces
+                        // the observer.
+                        div {
+                            id: "dm-bottom-sentinel",
+                            class: "h-px pointer-events-none",
+                            onmounted: {
+                                let seen_witness = seen_witness.clone();
+                                move |_| {
+                                    // Each report re-applies the read rule:
+                                    // the reader scrolling the end into view
+                                    // is what usually changes it.
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        drop(newest_dm_observer.borrow_mut().take());
+                                        let seen_witness = seen_witness.clone();
+                                        *newest_dm_observer.borrow_mut() =
+                                            observe_newest(&DM_HISTORY, newest_in_view, move |_| {
+                                                seen_witness.check()
+                                            });
+                                    }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let _ = &seen_witness;
+                                }
+                            },
+                        }
+                    }
+                    // Latest: shown whenever the newest DM's bottom is off
+                    // screen by more than the slack, which is how an inbound DM
+                    // that landed below is offered.
+                    if !newest_in_view() {
+                        LatestButton {
+                            aria_label: "Scroll to latest direct messages",
+                            test_id: "dm-scroll-to-latest",
+                            // A DOM scroll only, no signal write, so no `defer`
+                            // (`check` defers its own).
+                            onclick: {
+                                let seen_witness = seen_witness.clone();
+                                move |_| {
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        if let Some(container) = DM_HISTORY.container() {
+                                            scroll_to_end(&container);
+                                        }
+                                        seen_witness.check();
+                                    }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let _ = &seen_witness;
+                                }
+                            },
                         }
                     }
                 }
@@ -958,10 +1073,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 // Footer with composer + actions
                 div { class: "border-t border-border px-5 py-3 space-y-2",
                     if let Some(err) = send_error.read().as_ref() {
-                        div { class: "text-xs text-red-400", "{err}" }
+                        div { class: "text-xs text-danger", "{err}" }
                     }
                     if !peer_still_member {
-                        div { class: "text-xs text-yellow-400",
+                        div { class: "text-xs text-warning-text",
                             "This member is not currently in the room — outbound DMs will be rejected by the contract."
                         }
                     }
@@ -974,13 +1089,17 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     if !can_send {
                         div {
                             "data-testid": "dm-thread-no-key-notice",
-                            class: "text-xs text-yellow-400",
+                            class: "text-xs text-warning-text",
                             "This device doesn't hold your key for this room, so you can't send DMs here."
                         }
                     }
-                    div { class: "flex items-end gap-2",
+                    // One box like the room's composer: the draft and an icon
+                    // Send, the box drawing the border and the focus ring.
+                    div {
+                        "data-testid": "dm-composer-box",
+                        class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                         textarea {
-                            class: "flex-1 px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text resize-none min-h-[2.5rem] max-h-32",
+                            class: "flex-1 px-2 py-2.5 leading-6 bg-transparent border border-transparent text-[15px] text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] max-h-32",
                             placeholder: "Type a direct message...",
                             value: "{draft.read()}",
                             oninput: move |e| draft.set(e.value()),
@@ -998,11 +1117,16 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                             },
                             disabled: !peer_still_member || !can_send,
                         }
+                        // An accent-coloured icon, no solid fill: the primary
+                        // action by position and colour, as in the room.
                         button {
-                            class: "px-3 py-2 bg-accent hover:bg-accent-hover disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors",
+                            "data-testid": "dm-send-button",
+                            class: "flex-shrink-0 mb-1 inline-flex items-center justify-center w-9 h-9 rounded-lg text-link hover:bg-surface-hover disabled:opacity-50 disabled:text-text-muted transition-colors",
                             disabled: draft.read().trim().is_empty() || !peer_still_member || !can_send,
                             onclick: move |_| do_send(),
-                            "Send"
+                            title: "Send",
+                            "aria-label": "Send",
+                            {line_icon(SEND_ICON_PATH, 20)}
                         }
                     }
                     // Wraps rather than crushing: three children share this
@@ -1018,16 +1142,16 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // the sender cannot decrypt the network copy.
                         // If you delete or break that cache, this
                         // disclaimer becomes inaccurate ("you" can no
-                        // longer read your own outbound bubbles) and
+                        // longer read your own outbound rows) and
                         // should be revisited.
                         span { class: "text-[10px] text-text-muted",
                             "Only you and "
-                            span { class: "text-accent", "{peer_label}" }
+                            span { class: "text-text-secondary font-semibold", "{peer_label}" }
                             " can read these messages."
                         }
                         // Sharing an invite is a SECONDARY action here:
                         // sending a message is what this modal is for, so
-                        // Send keeps the only filled `bg-accent` treatment and
+                        // Send is the accent icon in the composer box, and
                         // this is a bare text link at the same SIZE as "Delete
                         // their messages" — no background, border or heavy
                         // padding. Its resting COLOUR deliberately differs;
@@ -1075,7 +1199,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                             // whitespace stripped but comments INTACT, so do
                             // not write the forbidden class names here — this
                             // comment tripped it once already.)
-                            class: "text-xs py-1 text-accent hover:text-accent-hover disabled:opacity-50 disabled:hover:text-accent transition-colors",
+                            class: "text-xs py-1 text-link hover:text-link-hover disabled:opacity-50 disabled:hover:text-link transition-colors",
                             // Also disabled with no local private key, for the
                             // same reason Send is: an invitation IS an outbound
                             // DM, signed and sealed with that key.
@@ -1099,7 +1223,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // Destructive, so it keeps the far right of the row
                         // and the red hover, away from the invite link.
                         button {
-                            class: "text-xs text-text-muted hover:text-red-400 transition-colors",
+                            class: "text-xs text-text-muted hover:text-danger transition-colors",
                             onclick: move |_| confirm_delete_open.set(true),
                             title: "Removes messages they sent you from the network. Your own sent messages stay. Cannot be undone.",
                             "Delete their messages"
@@ -1154,9 +1278,9 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     }
                     div {
                         class: "relative z-10 w-full max-w-sm mx-4 bg-panel rounded-xl shadow-xl border border-border p-5 space-y-4",
-                        h3 { class: "text-base font-semibold text-text",
+                        h3 { class: "text-[16px] font-semibold text-text",
                             "Delete messages from "
-                            span { class: "text-accent", "{peer_label}" }
+                            span { class: "font-bold", "{peer_label}" }
                             "?"
                         }
                         p { class: "text-sm text-text-muted",
@@ -1179,7 +1303,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                                 "Cancel"
                             }
                             button {
-                                class: "px-3 py-1.5 text-sm rounded-lg bg-red-600 hover:bg-red-500 text-white transition-colors",
+                                class: "px-3 py-1.5 text-sm rounded-lg bg-danger hover:bg-danger-hover text-white transition-colors",
                                 onclick: purge_thread,
                                 "Delete"
                             }
@@ -1194,6 +1318,12 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
 #[derive(Clone, PartialEq)]
 struct ViewData {
     peer_nickname: String,
+    /// The local user's nickname in this room, for the own rows' header.
+    self_nickname: String,
+    /// Avatar hues under this viewer's salt for the DM's room, or `None`
+    /// for the neutral disc (the conversation's rule).
+    self_hue: Option<u16>,
+    peer_hue: Option<u16>,
     peer_still_member: bool,
     messages: Vec<RenderedDm>,
     latest_inbound_ts: u64,
@@ -1219,7 +1349,7 @@ enum BodyKind {
     /// User-supplied plaintext — runs through the markdown / linkify pass
     /// so URLs (notably invite links — see #252) become anchors.
     Plaintext,
-    /// Local UI string (outbound bubble, "decrypt failed", etc.). Rendered
+    /// Local UI string (outbound row, "decrypt failed", etc.). Rendered
     /// as a muted text node, never through markdown — keeps the markdown
     /// crate from autolinking literal placeholders like
     /// `"unable to decrypt: …"` into broken `unable:` schemes.
@@ -1240,8 +1370,8 @@ enum BodyKind {
     /// plaintext-summary cache rather than from wire bytes.
     ///
     /// The sender's copy is ECIES-sealed to the recipient, so this is the
-    /// only material available for their own bubble, which previously
-    /// rendered as the literal text `[Invitation]` in a plain bubble. It now
+    /// only material available for their own row, which previously
+    /// rendered as the literal text `[Invitation]` in a plain message. It now
     /// gets the same card chrome the recipient sees, with no Accept button,
     /// because accepting one's own invitation is meaningless.
     ///
@@ -1250,7 +1380,7 @@ enum BodyKind {
     SentInvite(Box<SentInviteData>),
 }
 
-/// Parts of a sent-invite bubble, recovered from the outbound summary cache.
+/// Parts of a sent-invite card, recovered from the outbound summary cache.
 ///
 /// Boxed at the `BodyKind` use site for the same reason as
 /// [`InviteCardData`].
@@ -1267,7 +1397,7 @@ struct SentInviteData {
 }
 
 /// Pre-resolved metadata for an inbound invite-DM card. Built during the
-/// memo pass (under the existing ROOMS read) so the bubble render path
+/// memo pass (under the existing ROOMS read) so the row render path
 /// itself does no extra signal reads.
 #[derive(Clone, PartialEq)]
 struct InviteCardData {
@@ -1339,34 +1469,156 @@ struct RenderedDm {
     token: PurgeToken,
 }
 
+/// A thread's newest DM, as the follow rule compares it: by timestamp, then
+/// purge token, so the order is total.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct DmKey {
+    timestamp: u64,
+    token: PurgeToken,
+}
+
+/// The greatest [`DmKey`] among `messages`.
+fn newest_dm_key(messages: &[RenderedDm]) -> Option<DmKey> {
+    messages
+        .iter()
+        .map(|m| DmKey {
+            timestamp: m.timestamp,
+            token: m.token,
+        })
+        .max()
+}
+
+/// Record `now` as the newest rendered DM; true when it is an arrival (newer
+/// than the last one recorded). A purge of the newest DM lowers the record.
+fn note_newest_dm(recorded: &std::cell::Cell<Option<DmKey>>, now: Option<DmKey>) -> bool {
+    let previous = recorded.replace(now);
+    is_arrival(previous.as_ref(), now.as_ref(), true)
+}
+
+/// One keyed root of the thread body: a day break, or a group of rows.
+enum DmThreadRow {
+    Day {
+        key: String,
+        label: String,
+    },
+    Group {
+        key: String,
+        messages: Vec<RenderedDm>,
+    },
+}
+
+/// How far a DM's sender-supplied timestamp may run ahead of this client's
+/// clock before it is clamped for grouping, day breaks and the shown time:
+/// the room's own tolerance, one constant for both.
+const DM_CLOCK_SKEW_TOLERANCE_SECS: u64 =
+    crate::components::conversation::CLOCK_SKEW_TOLERANCE_SECS.unsigned_abs();
+
+/// A DM's timestamp as the thread presents it: the sender's, but no later
+/// than `now_secs` plus the tolerance, so a skewed or hostile clock (up to
+/// `u64::MAX`, which as an `i64` would read as 1970) cannot date or group a
+/// DM in the future. Ordering still uses the sender's value.
+fn shown_dm_secs(timestamp: u64, now_secs: u64) -> u64 {
+    timestamp.min(now_secs.saturating_add(DM_CLOCK_SKEW_TOLERANCE_SECS))
+}
+
+/// Seconds since the epoch, by this client's clock.
+fn unix_now_secs() -> u64 {
+    crate::util::get_current_system_time()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The thread's groups ([`dm_groups`]) with a day break above each local
+/// calendar day's first group, labelled like the room's
+/// ([`crate::util::date_separator_labels`]). `day_of` maps a DM's timestamp
+/// (seconds) to its local date; injected, with `today` and `now_secs`, so the
+/// rule is testable natively. Times are clamped ([`shown_dm_secs`]).
+fn dm_thread_rows(
+    messages: &[RenderedDm],
+    day_of: impl Fn(u64) -> chrono::NaiveDate,
+    today: chrono::NaiveDate,
+    now_secs: u64,
+) -> Vec<DmThreadRow> {
+    let groups = dm_groups(messages, &day_of, now_secs);
+    let days: Vec<chrono::NaiveDate> = groups
+        .iter()
+        .map(|g| day_of(shown_dm_secs(g[0].timestamp, now_secs)))
+        .collect();
+    let labels = crate::util::date_separator_labels(&days, today);
+    let mut rows = Vec::with_capacity(groups.len() * 2);
+    for (idx, (group, label)) in groups.into_iter().zip(labels).enumerate() {
+        let key = format!("{idx}_{}", group[0].timestamp);
+        if let Some(label) = label {
+            rows.push(DmThreadRow::Day {
+                key: format!("day-{key}"),
+                label,
+            });
+        }
+        rows.push(DmThreadRow::Group {
+            key,
+            messages: group,
+        });
+    }
+    rows
+}
+
+/// Consecutive DMs from one side, at most five minutes apart and on one
+/// local day (`day_of`), as one group: the same rule the room history groups
+/// by. The thread is in timestamp order; a DM older than the one before it
+/// starts a group rather than joining on a negative gap. Times are clamped
+/// ([`shown_dm_secs`]).
+fn dm_groups(
+    messages: &[RenderedDm],
+    day_of: impl Fn(u64) -> chrono::NaiveDate,
+    now_secs: u64,
+) -> Vec<Vec<RenderedDm>> {
+    const GROUP_WINDOW_SECS: u64 = 5 * 60;
+    let shown = |m: &RenderedDm| shown_dm_secs(m.timestamp, now_secs);
+    let mut groups: Vec<Vec<RenderedDm>> = Vec::new();
+    for m in messages {
+        let joins = groups.last().and_then(|g| g.last()).is_some_and(|last| {
+            let (at, before) = (shown(m), shown(last));
+            last.outgoing == m.outgoing
+                && at >= before
+                && at - before < GROUP_WINDOW_SECS
+                && day_of(at) == day_of(before)
+        });
+        if joins {
+            groups
+                .last_mut()
+                .expect("joins implies a group")
+                .push(m.clone());
+        } else {
+            groups.push(vec![m.clone()]);
+        }
+    }
+    groups
+}
+
+/// One DM as a row of the thread, laid out like a room message
+/// (`.msg-row`): the avatar and a name + time header on a group's first row,
+/// the time in the gutter on hover after that, and your own rows tinted.
 #[component]
-fn DmBubble(
-    message: RenderedDm,
-    /// When `Some`, this bubble is the LAST one in the rendered list
-    /// and should report its mount via the supplied signal so the
-    /// auto-scroll effect in [`DmThreadModalBody`] can re-fire (issue
-    /// freenet/river#283). Only the last bubble carries this; earlier
-    /// bubbles' mounts are irrelevant to scroll-to-bottom.
-    last_bubble_sink: Option<Signal<Option<Rc<MountedData>>>>,
-) -> Element {
-    let ts_label = format_local_time(message.timestamp);
-    let align_class = if message.outgoing {
-        "self-end bg-accent/20 text-text"
-    } else {
-        "self-start bg-surface text-text"
-    };
-    let bubble_body = match message.kind {
+fn DmRow(message: RenderedDm, first: bool, author: String, hue: Option<u16>) -> Element {
+    // The full stamp on hover; the row shows the time of day, as a room does.
+    // Both clamped like the grouping, so a far-future stamp never shows.
+    let shown = shown_dm_secs(message.timestamp, unix_now_secs());
+    let ts_full = format_local_time(shown);
+    let ts_label = crate::util::format_utc_as_local_time((shown as i64).saturating_mul(1000));
+    let body = match message.kind {
         BodyKind::Plaintext => {
             // Reuse the room-message linkify path so pasted URLs (notably
             // invite links shared via DM — see #252) render as clickable
             // anchors, and Freenet web-contract URLs get host-stripped to
             // a same-origin path the recipient's gateway can serve. The
-            // `prose prose-sm` wrapper matches `conversation.rs:2061` so
+            // `prose` wrapper matches the room's message body so
             // multi-paragraph bodies don't collapse to a single block.
             let body_html = crate::components::conversation::message_to_html(&message.body);
             rsx! {
                 div {
-                    class: "prose prose-sm max-w-[80%] px-3 py-2 rounded-lg text-sm break-words {align_class}",
+                    "data-testid": "dm-body",
+                    class: "prose prose-sm max-w-[76ch] text-[15px] leading-[22px] text-text break-words",
                     dangerous_inner_html: "{body_html}",
                 }
             }
@@ -1374,17 +1626,17 @@ fn DmBubble(
         BodyKind::Placeholder => {
             rsx! {
                 div {
-                    class: "max-w-[80%] px-3 py-2 rounded-lg text-xs italic text-text-muted {align_class}",
+                    "data-testid": "dm-body",
+                    class: "max-w-[76ch] text-[13px] italic text-text-muted",
                     "{message.body}"
                 }
             }
         }
         BodyKind::Invite(card) => {
-            // Inset card rendered inside the bubble column. The Accept
-            // button decodes the CBOR-encoded `Invitation` payload and
-            // hands off to `present_invitation`, which is the same entry
-            // point the URL-bar accept flow uses. Already-member rooms
-            // disable the button and relabel it to reduce confusion.
+            // Inset card. The Accept button decodes the CBOR-encoded
+            // `Invitation` payload and hands off to `present_invitation`,
+            // which is the same entry point the URL-bar accept flow uses.
+            // Already-member rooms disable the button and relabel it.
             //
             // Deref the box at the boundary so `DmInviteCard`'s prop
             // type stays the unboxed `InviteCardData` — the box exists
@@ -1402,18 +1654,50 @@ fn DmBubble(
             }
         }
     };
+    let initials = crate::components::conversation::avatar::initials(&author);
+    let avatar_class = format!(
+        "msg-avatar{}{}",
+        if hue.is_some() {
+            " msg-avatar-hued"
+        } else {
+            ""
+        },
+        if message.outgoing {
+            " msg-avatar-self"
+        } else {
+            ""
+        },
+    );
+    let name_class = if message.outgoing {
+        "text-link"
+    } else {
+        "text-text"
+    };
     rsx! {
         div {
-            class: "flex flex-col",
-            onmounted: move |cx| {
-                if let Some(mut sink) = last_bubble_sink {
-                    sink.set(Some(cx.data()));
+            "data-testid": "dm-row",
+            "data-message-self": "{message.outgoing}",
+            class: "msg-row dm-row",
+            div { class: "msg-gutter",
+                if first {
+                    div {
+                        "aria-hidden": "true",
+                        class: "{avatar_class}",
+                        style: crate::components::conversation::avatar::avatar_style(hue),
+                        "{initials}"
+                    }
+                } else {
+                    span { class: "msg-gutter-time", title: "{ts_full}", "{ts_label}" }
                 }
-            },
-            {bubble_body}
-            span {
-                class: if message.outgoing { "self-end text-[10px] text-text-muted mt-0.5" } else { "self-start text-[10px] text-text-muted mt-0.5" },
-                "{ts_label}"
+            }
+            div { class: "min-w-0",
+                if first {
+                    div { "data-testid": "dm-group-header", class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
+                        span { class: "text-[15px] font-bold [overflow-wrap:anywhere] {name_class}", "{author}" }
+                        span { class: "text-xs text-text-muted tabular-nums", title: "{ts_full}", "{ts_label}" }
+                    }
+                }
+                {body}
             }
         }
     }
@@ -1431,6 +1715,14 @@ fn DmBubble(
 /// goes through `present_invitation` → `PRESENT_INVITATION_REQUEST` →
 /// the `App` bridge effect, which sets `receive_invitation` and pops
 /// the modal.
+/// Both invite cards' chrome: a quiet card at the body's start, no wider
+/// than the body's measure.
+const INVITE_CARD_CLASS: &str =
+    "mt-1 max-w-[min(100%,52ch)] rounded-lg border border-border bg-surface p-3 space-y-2";
+/// The cards' small-caps label.
+const INVITE_CARD_EYEBROW_CLASS: &str =
+    "flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-wide text-text-muted";
+
 #[component]
 fn DmInviteCard(card: InviteCardData) -> Element {
     let room_label = card.room_label.clone();
@@ -1458,10 +1750,10 @@ fn DmInviteCard(card: InviteCardData) -> Element {
             // mirrors the AlreadyMember styling so the affordance is
             // identical (the button doesn't act); the red tint
             // communicates the failure mode.
-            "px-3 py-1.5 text-sm rounded-lg bg-red-500/20 text-red-300 border border-red-500/40 cursor-not-allowed"
+            "px-3 py-1.5 text-sm rounded-lg bg-error-bg text-danger border border-danger cursor-not-allowed"
         }
         InviteCardState::Joinable => {
-            "px-3 py-1.5 text-sm rounded-lg bg-accent hover:bg-accent-hover text-white transition-colors"
+            "px-3 py-1.5 text-sm rounded-lg bg-surface hover:bg-surface-hover border border-border-hover text-text transition-colors"
         }
     };
     let is_disabled = !matches!(card_state, InviteCardState::Joinable);
@@ -1484,16 +1776,20 @@ fn DmInviteCard(card: InviteCardData) -> Element {
     };
 
     rsx! {
+        // A quiet card in the content column: a hairline and the raised
+        // surface, no accent fill (the design keeps the accent for text,
+        // links and focus).
         div {
-            class: "self-start max-w-[85%] rounded-lg border border-accent/40 bg-accent/10 p-3 space-y-2",
+            "data-testid": "dm-invite-card",
+            class: "{INVITE_CARD_CLASS}",
             // Subtle banner label so the recipient knows at a glance
             // this is structured (vs prose).
-            div { class: "flex items-center gap-2 text-[10px] uppercase tracking-wide text-accent",
+            div { class: "{INVITE_CARD_EYEBROW_CLASS}",
                 span { "Invitation" }
             }
-            div { class: "text-sm text-text font-medium",
+            div { class: "text-sm text-text",
                 "Invitation to "
-                span { class: "text-accent", "{room_label}" }
+                span { class: "font-semibold", "{room_label}" }
             }
             if let Some(msg) = personal_message.as_ref() {
                 // Render the personal message as plain text — no markdown
@@ -1505,7 +1801,7 @@ fn DmInviteCard(card: InviteCardData) -> Element {
                 }
             }
             if let Some(err) = accept_error.read().as_ref() {
-                div { class: "text-xs text-red-400", "{err}" }
+                div { class: "text-xs text-danger", "{err}" }
             }
             div { class: "flex justify-end pt-1",
                 button {
@@ -1522,23 +1818,23 @@ fn DmInviteCard(card: InviteCardData) -> Element {
 /// The local user's own sent invitation, rendered as the outbound twin of
 /// [`DmInviteCard`].
 ///
-/// Deliberately the same card chrome (accent border, eyebrow, optional note)
-/// so a thread reads as one conversation, with three differences that follow
-/// from it being the sender's own message: `self-end` and the outbound
-/// `bg-accent/20` tint that every other outgoing bubble uses, so direction is
-/// legible at a glance; no Accept button, because you cannot accept your own
-/// invitation; and a past-tense eyebrow.
+/// The same quiet card, in the row's content column, so a thread reads as
+/// one conversation. Two differences follow from it being the sender's own
+/// message: no Accept button, because you cannot accept your own invitation,
+/// and a past-tense eyebrow. Direction comes from the row (your avatar and
+/// name, the own-row tint), as for any other DM.
 ///
 /// It names no room — see [`SentInviteData`]. Before this existed the same
-/// message rendered as the raw string `"[Invitation]"` in a plain bubble.
+/// message rendered as the raw string `"[Invitation]"` in a plain message.
 #[component]
 fn DmSentInviteCard(sent: SentInviteData) -> Element {
     let note = sent.note.clone();
 
     rsx! {
         div {
-            class: "self-end max-w-[85%] rounded-lg border border-accent/40 bg-accent/20 p-3 space-y-2",
-            div { class: "flex items-center gap-2 text-[10px] uppercase tracking-wide text-accent",
+            "data-testid": "dm-sent-invite-card",
+            class: "{INVITE_CARD_CLASS}",
+            div { class: "{INVITE_CARD_EYEBROW_CLASS}",
                 span { "Invitation sent" }
             }
             if let Some(msg) = note.as_ref() {
@@ -1626,55 +1922,64 @@ fn format_local_time(unix_secs: u64) -> String {
     local.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Returns `true` if the DM scroll container is currently scrolled to
-/// within `tolerance_px` of its bottom edge. Returns `false` if the
-/// container is missing (e.g. modal not mounted) so callers default to
-/// "don't yank the viewport" — safer than the opposite.
-#[cfg(target_arch = "wasm32")]
-fn is_near_bottom(container_id: &str, tolerance_px: f64) -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let Some(document) = window.document() else {
-        return false;
-    };
-    let Some(container) = document.get_element_by_id(container_id) else {
-        return false;
-    };
-    let scroll_top = container.scroll_top() as f64;
-    let client_height = container.client_height() as f64;
-    let scroll_height = container.scroll_height() as f64;
-    // Distance from current bottom-edge of the viewport to the
-    // content's bottom. Zero when fully scrolled down.
-    let distance_from_bottom = scroll_height - (scroll_top + client_height);
-    distance_from_bottom <= tolerance_px
+/// What the DM read rule needs to mark the open thread seen
+/// from any of its triggers, raw DOM callbacks included.
+#[derive(Clone)]
+// Only `check` reads the thread, and it needs the DOM.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct ThreadSeenWitness {
+    room: VerifyingKey,
+    peer: MemberId,
+    /// The newest inbound DM the thread's last render showed (0: none).
+    newest_inbound_ts: Rc<std::cell::Cell<u64>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
-fn is_near_bottom(_container_id: &str, _tolerance_px: f64) -> bool {
-    false
+impl ThreadSeenWitness {
+    /// Mark the thread seen up to its newest inbound DM if the reader can see
+    /// the end of the thread right now (`HistoryDom::end_seen`); the rule is
+    /// in `.claude/rules/history-scrolling.md`. Safe from a raw DOM callback:
+    /// it reads no signal, and `mark_thread_read` defers its write and never
+    /// moves backwards.
+    ///
+    /// Every caller runs while its thread is mounted, so the DOM ids it reads
+    /// are this thread's.
+    #[cfg(target_arch = "wasm32")]
+    fn check(&self) {
+        let ts = self.newest_inbound_ts.get();
+        if ts == 0 || !DM_HISTORY.end_seen() {
+            return;
+        }
+        crate::components::direct_messages::mark_thread_read(self.room, self.peer, ts);
+    }
 }
 
-/// Scroll the DM thread container to its bottom edge using the given
-/// behavior (smooth on subsequent triggers, instant on initial mount).
-/// No-op when the container isn't in the DOM yet — safe to call from
-/// effect bodies.
-#[cfg(target_arch = "wasm32")]
-fn scroll_dm_container_to_bottom(behavior: web_sys::ScrollBehavior) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Some(document) = window.document() else {
-        return;
-    };
-    let Some(container) = document.get_element_by_id("dm-scroll-container") else {
-        return;
-    };
-    let opts = web_sys::ScrollToOptions::new();
-    opts.set_top(container.scroll_height() as f64);
-    opts.set_behavior(behavior);
-    container.scroll_to_with_scroll_to_options(&opts);
+/// The outcome of the thread's `ROOMS` read.
+enum RoomRead<V> {
+    /// The read failed because `ROOMS` was borrowed: transient, retried by the
+    /// nudge.
+    Contended,
+    /// The thread's room is no longer loaded.
+    Gone,
+    /// The thread, built from a successful read.
+    Read(V),
+}
+
+/// What the thread shows after a `ROOMS` read, given `last`, its last good
+/// view, which this updates. A contended read keeps showing `last` rather than
+/// unmounting the thread, which would drop its draft and the reader's place
+/// (`.claude/rules/dioxus-signal-safety.md`); a room that is gone clears it.
+fn next_view<V: Clone>(last: &mut Option<V>, read: RoomRead<V>) -> Option<V> {
+    match read {
+        RoomRead::Contended => last.clone(),
+        RoomRead::Gone => {
+            *last = None;
+            None
+        }
+        RoomRead::Read(view) => {
+            *last = Some(view.clone());
+            Some(view)
+        }
+    }
 }
 
 /// Pure helper: merge an incoming DM_DRAFT body into whatever the user
@@ -1699,6 +2004,131 @@ fn merge_invite_into_draft(existing: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
 
+    mod grouping {
+        use super::super::*;
+        use chrono::NaiveDate;
+
+        fn dm(outgoing: bool, timestamp: u64) -> RenderedDm {
+            RenderedDm {
+                outgoing,
+                timestamp,
+                body: format!("at {timestamp}"),
+                kind: BodyKind::Plaintext,
+                token: PurgeToken([0; 16]),
+            }
+        }
+
+        /// Days of 100,000 s, so a test can cross midnight on purpose.
+        fn day(ts: u64) -> NaiveDate {
+            NaiveDate::from_ymd_opt(2026, 10, 1).unwrap() + chrono::Days::new(ts / 100_000)
+        }
+
+        /// A clock far past every test stamp, so nothing is clamped.
+        const NOW: u64 = 10_000_000;
+
+        fn shape(groups: &[Vec<RenderedDm>]) -> Vec<Vec<u64>> {
+            groups
+                .iter()
+                .map(|g| g.iter().map(|m| m.timestamp).collect())
+                .collect()
+        }
+
+        #[test]
+        fn the_five_minute_window_is_exclusive() {
+            let base = 1_000;
+            for (gap, joins) in [(299, true), (300, false), (301, false)] {
+                let groups = dm_groups(&[dm(false, base), dm(false, base + gap)], day, NOW);
+                assert_eq!(groups.len(), if joins { 1 } else { 2 }, "a {gap} s gap");
+            }
+        }
+
+        #[test]
+        fn a_change_of_sender_starts_a_group() {
+            let groups = dm_groups(
+                &[dm(false, 10), dm(true, 20), dm(true, 30), dm(false, 40)],
+                day,
+                NOW,
+            );
+            assert_eq!(shape(&groups), vec![vec![10], vec![20, 30], vec![40]]);
+        }
+
+        #[test]
+        fn an_out_of_order_dm_starts_a_group() {
+            let groups = dm_groups(&[dm(false, 500), dm(false, 400)], day, NOW);
+            assert_eq!(shape(&groups), vec![vec![500], vec![400]]);
+        }
+
+        #[test]
+        fn no_dms_no_groups() {
+            assert!(dm_groups(&[], day, NOW).is_empty());
+            assert!(dm_thread_rows(&[], day, day(0), NOW).is_empty());
+        }
+
+        #[test]
+        fn a_group_never_spans_midnight() {
+            let groups = dm_groups(&[dm(false, 99_990), dm(false, 100_010)], day, NOW);
+            assert_eq!(groups.len(), 2);
+        }
+
+        /// A sender's clock running ahead is clamped to now plus the
+        /// tolerance, for grouping and the day break, as in a room.
+        #[test]
+        fn a_future_stamp_is_clamped() {
+            let now = 100_010;
+            // An hour ahead joins the DM sent a moment ago, under today.
+            let dms = [dm(false, now - 5), dm(false, now + 3_600)];
+            let rows = dm_thread_rows(&dms, day, day(now), now);
+            assert_eq!(rows.len(), 2, "one break, one group");
+            assert!(matches!(&rows[0], DmThreadRow::Day { label, .. } if label == "Today"));
+            assert!(matches!(&rows[1], DmThreadRow::Group { messages, .. } if messages.len() == 2));
+            // Within the tolerance it is left alone.
+            assert_eq!(shown_dm_secs(now + 60, now), now + 60);
+            assert_eq!(shown_dm_secs(now + 61, now), now + 60);
+        }
+
+        /// A stamp at or past 2^63 is not read as a negative time (1970).
+        #[test]
+        fn a_huge_stamp_is_dated_today() {
+            let now = 100_010;
+            for stamp in [1u64 << 63, u64::MAX] {
+                let rows = dm_thread_rows(&[dm(true, stamp)], day, day(now), now);
+                assert!(
+                    matches!(&rows[0], DmThreadRow::Day { label, .. } if label == "Today"),
+                    "{stamp}"
+                );
+                assert_eq!(shown_dm_secs(stamp, now), now + 60);
+            }
+        }
+
+        #[test]
+        fn each_day_gets_one_break_above_its_first_group() {
+            let dms = [
+                dm(false, 10),
+                dm(true, 50_000),
+                dm(false, 100_010),
+                dm(false, 100_020),
+            ];
+            let rows = dm_thread_rows(&dms, day, day(100_000), NOW);
+            let labels: Vec<String> = rows
+                .iter()
+                .map(|r| match r {
+                    DmThreadRow::Day { label, .. } => format!("day {label}"),
+                    DmThreadRow::Group { messages, .. } => format!("group of {}", messages.len()),
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "day Yesterday",
+                    "group of 1",
+                    "group of 1",
+                    "day Today",
+                    "group of 2"
+                ]
+            );
+        }
+    }
+
     /// This file's production source with whitespace stripped, cut at the test
     /// module so the needles below cannot match themselves.
     ///
@@ -1706,9 +2136,9 @@ mod tests {
     /// NOT. Commenting a call out therefore leaves the needle intact and the
     /// pin green while the behaviour is dead — the realistic path being
     /// "commented it out while debugging and forgot". Verified against
-    /// `note_outbound_send()`. This is the shape of every source pin in this
-    /// file, not a property of any one of them; treat a green pin as evidence
-    /// the text is present, not that the code runs.
+    /// `note_outbound_send(room, peer)`. This is the shape of every source pin
+    /// in this file, not a property of any one of them; treat a green pin as
+    /// evidence the text is present, not that the code runs.
     fn dm_thread_production_source() -> String {
         let raw = include_str!("dm_thread_modal.rs");
         let cut = raw
@@ -1744,8 +2174,8 @@ mod tests {
         );
     }
 
-    /// Send stays the primary action: it keeps the ONLY filled `bg-accent`
-    /// treatment in the modal chrome, and the invite control stays a bare
+    /// Send stays the primary action: the accent icon in the composer box
+    /// (no solid fill anywhere since the redesign), and the invite control stays a bare
     /// text link — no background, border or button padding. Ian asked for
     /// smaller and less prominent than Send twice; a bordered same-height
     /// button beside Send was rejected for reading as MORE prominent.
@@ -1757,8 +2187,8 @@ mod tests {
             "the invite control's label changed; keep this pin in step with it"
         );
         assert!(
-            src.contains("bg-accenthover:bg-accent-hoverdisabled:opacity-50text-whitetext-smfont-mediumrounded-lgtransition-colors"),
-            "Send stopped being the filled primary button"
+            src.contains("\"data-testid\":\"dm-send-button\",class:\"flex-shrink-0mb-1inline-flexitems-centerjustify-centerw-9h-9rounded-lgtext-link"),
+            "Send stopped being the composer box's accent icon, the primary action"
         );
         // The window is bounded by the button's own label, so it cannot
         // silently slide onto neighbouring markup if this block shrinks.
@@ -1797,11 +2227,11 @@ mod tests {
         // but not comments, so a `split_once` on the label silently cut at
         // line 2 and made the assertion unreachable.
         assert!(
-            src.contains("class:\"text-xstext-text-mutedhover:text-red-400transition-colors\""),
+            src.contains("class:\"text-xstext-text-mutedhover:text-dangertransition-colors\""),
             "the delete control stopped being the recessive muted-until-hover one"
         );
         assert!(
-            invite_block.contains("text-accent") && !invite_block.contains("text-text-muted"),
+            invite_block.contains("text-link") && !invite_block.contains("text-text-muted"),
             "the invite control now renders identically to the destructive \
              \"Delete their messages\"; give it its own resting colour so the \
              two are not a matched pair"
@@ -1835,7 +2265,7 @@ mod tests {
         // Belt and braces: it must also come after Send, so it cannot end up
         // between the textarea and Send either.
         let send = src
-            .find("onclick:move|_|do_send(),\"Send\"")
+            .find("onclick:move|_|do_send(),title:\"Send\",\"aria-label\":\"Send\"")
             .expect("the Send button is present");
         assert!(invite > send, "the invite control is ahead of Send");
     }
@@ -1863,9 +2293,9 @@ mod tests {
     }
 
     /// Sending from the picker must scroll an open thread to the new message,
-    /// like the composer's own send. The picker's success banner is torn down
-    /// in the same defer block that closes it, so it renders for zero frames —
-    /// without the bump there is NO feedback at all for a scrolled-up user.
+    /// like the composer's own send. The app-wide toast confirms the send;
+    /// bumping `OUTBOUND_SENDS` is what scrolls an open thread to the
+    /// invitation, so a reader scrolled up in it sees what was sent.
     #[test]
     fn a_structured_send_bumps_the_outbound_scroll_counter() {
         let raw = include_str!("../direct_messages.rs");
@@ -1874,9 +2304,10 @@ mod tests {
             .expect("direct_messages.rs must have a `mod tests {`");
         let src: String = raw[..cut].chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            src.contains("dm_thread_modal::note_outbound_send()"),
+            src.contains("dm_thread_modal::note_outbound_send(room,peer)"),
             "send_structured_dm stopped bumping the outbound scroll counter, \
-             so an invite sent from the DM thread gives no visible feedback"
+             so a thread scrolled up when an invite is sent from it stays \
+             away from the sent invitation"
         );
     }
 
@@ -1906,10 +2337,11 @@ mod tests {
             !card.contains("present_invitation") && !card.contains("Acceptinvitation"),
             "the sender's own invite card must not carry an Accept button"
         );
+        // Rows, not bubbles: both cards sit in the content column, in the
+        // same quiet chrome, never aligned to a side.
         assert!(
-            card.contains("self-end"),
-            "an outbound bubble sits on the right; `self-start` is the \
-             inbound card's alignment"
+            card.contains("INVITE_CARD_CLASS") && !card.contains("self-end"),
+            "the sent card shares the inbound card's chrome and alignment"
         );
     }
 
@@ -1978,7 +2410,7 @@ mod tests {
     #[test]
     fn dm_thread_modal_send_has_no_client_side_pair_cap_guard() {
         let src = include_str!("dm_thread_modal.rs");
-        let body = &src[..src.find("mod tests").unwrap_or(src.len())];
+        let body = crate::util::source_scan::production_only(src);
         for symbol in ["pair_message_count(", "MAX_DM_MESSAGES_PER_PAIR"] {
             assert!(
                 !body.contains(symbol),
@@ -2210,62 +2642,92 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Issue freenet/river#283 regression guard:
-    //
-    // PR #278's Codex round-1 fix removed a `.read()` on
-    // `OUTBOUND_SEND_COUNTER` from inside the auto-scroll
-    // `use_effect`, but didn't replace it with any other subscribed
-    // read. The captured `message_count: usize` is a plain value, not
-    // a signal — Dioxus has nothing to watch, so the effect runs once
-    // on mount and never re-fires. New messages don't scroll the
-    // viewport. The fix mirrors `conversation.rs`'s last-bubble
-    // pattern: the last bubble's `onmounted` updates a `Signal<Option
-    // <Rc<MountedData>>>` and the effect reads that signal as a
-    // subscribing read.
-    //
-    // We can't easily drive the full effect through a unit test
-    // (Dioxus runtime + WASM rendering), so this pin is a source-text
-    // grep that fails if the wiring regresses: the effect MUST
-    // contain `last_dm_bubble()` and the `DmBubble` component MUST
-    // accept a `last_bubble_sink` prop. A future agent that "cleans
-    // up" the unused-looking signal would otherwise silently re-break
-    // the auto-scroll on the same lines as #283.
-    // -----------------------------------------------------------------
+    fn dm_key(timestamp: u64, token: u8) -> DmKey {
+        DmKey {
+            timestamp,
+            token: PurgeToken([token; 16]),
+        }
+    }
 
-    /// The auto-scroll effect MUST read `last_dm_bubble()` as a
-    /// subscribing call inside its closure body. Without that read
-    /// Dioxus has no signal subscription and the effect runs exactly
-    /// once on mount — re-breaking #283.
     #[test]
-    fn auto_scroll_effect_subscribes_to_last_dm_bubble_signal() {
-        let src = include_str!("dm_thread_modal.rs");
-        assert!(
-            src.contains("let trigger = last_dm_bubble();"),
-            "the auto-scroll use_effect must read last_dm_bubble() as a \
-             subscribing call so it re-fires on new bubble mounts (#283). \
-             If you change the read shape, update this pin to match."
+    fn a_contended_room_read_keeps_the_last_view_and_a_gone_room_clears_it() {
+        let mut last = None;
+        assert_eq!(
+            next_view(&mut last, RoomRead::Contended),
+            None,
+            "a read contended before any view has nothing to keep"
+        );
+        assert_eq!(next_view(&mut last, RoomRead::Read("first")), Some("first"));
+        assert_eq!(
+            next_view(&mut last, RoomRead::Contended),
+            Some("first"),
+            "a contended read unmounted the open thread"
+        );
+        assert_eq!(
+            next_view(&mut last, RoomRead::Contended),
+            Some("first"),
+            "a second contended read lost the view the first one kept"
+        );
+        assert_eq!(
+            next_view(&mut last, RoomRead::Read("second")),
+            Some("second")
+        );
+        assert_eq!(
+            next_view(&mut last, RoomRead::Contended),
+            Some("second"),
+            "a contended read showed a view older than the last good one"
+        );
+        assert_eq!(next_view(&mut last, RoomRead::Gone), None, "a gone room");
+        assert_eq!(
+            next_view(&mut last, RoomRead::Contended),
+            None,
+            "a contended read after the room went revived its thread"
         );
     }
 
-    /// The `DmBubble` component MUST carry an optional last-bubble sink
-    /// prop and attach `onmounted` to its wrapper. Without that prop
-    /// the last bubble can't notify the auto-scroll effect — the
-    /// signal stays at `None` forever and #283 silently re-regresses.
+    /// "Delete their messages" records the purged tokens as this device's
+    /// own, so `RoomData::heal_own_purges` can re-sign them if a concurrent
+    /// envelope from another device of the member wins without them.
     #[test]
-    fn dm_bubble_exposes_last_bubble_sink_prop() {
-        let src = include_str!("dm_thread_modal.rs");
+    fn a_purge_records_its_tokens_as_own() {
+        let raw = include_str!("dm_thread_modal.rs");
+        let cut = raw
+            .find("mod tests {")
+            .expect("this file must have a `mod tests {`");
+        let src: String = raw[..cut].chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(src.contains(&format!(
+            "{}{}",
+            "rd.apply_own_purge(envelope,", "purged_tokens)"
+        )));
+        assert!(src.contains(&format!("{}{}", "letpurged_tokens=", "tokens.clone();")));
+    }
+
+    #[test]
+    fn a_purge_lowers_the_dm_baseline() {
+        let recorded = std::cell::Cell::new(None);
         assert!(
-            src.contains("last_bubble_sink: Option<Signal<Option<Rc<MountedData>>>>"),
-            "DmBubble must accept last_bubble_sink so the LAST bubble can \
-             notify the auto-scroll effect's signal on mount (#283)."
+            note_newest_dm(&recorded, Some(dm_key(500, 0))),
+            "the first DM"
         );
         assert!(
-            src.contains("if let Some(mut sink) = last_bubble_sink"),
-            "DmBubble's onmounted handler must write through last_bubble_sink \
-             when it's Some (i.e. the bubble is the last one). Without this \
-             write the auto-scroll effect's signal stays at None and #283 \
-             silently re-regresses."
+            !note_newest_dm(&recorded, Some(dm_key(100, 0))),
+            "a purge of the newest is not an arrival"
+        );
+        assert!(
+            note_newest_dm(&recorded, Some(dm_key(200, 0))),
+            "a DM below the purged one, above what is left"
+        );
+        assert!(
+            !note_newest_dm(&recorded, None),
+            "a purge that empties the thread"
+        );
+        assert!(
+            note_newest_dm(&recorded, Some(dm_key(50, 0))),
+            "the first DM after the thread was emptied"
+        );
+        assert!(
+            !note_newest_dm(&recorded, Some(dm_key(50, 0))),
+            "a re-render"
         );
     }
 }

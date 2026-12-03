@@ -1,16 +1,22 @@
 use crate::components::app::freenet_api::backward_probe::{
-    deliver_probe_response, start_backward_probe,
+    deliver_probe_absent, deliver_probe_response, start_backward_probe, start_rekey_merge,
+    RekeyStart,
 };
 use crate::components::app::freenet_api::error::SynchronizerError;
+use crate::components::app::freenet_api::error_report::{
+    ErrorReport, LABEL_DISCONNECTED, LABEL_INVALID_OPERATION, LABEL_ROOM_FULL,
+};
 use crate::components::app::freenet_api::response_handler::update_notification::{
     clear_upgrade_target, follow_upgrade_pointer_if_needed, upgrade_target_owner,
 };
-use crate::components::app::freenet_api::room_synchronizer::RoomSynchronizer;
+use crate::components::app::freenet_api::room_synchronizer::{
+    compute_update_data, RoomSynchronizer,
+};
 use crate::components::app::notifications::mark_initial_sync_complete;
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
 use crate::components::app::{CURRENT_ROOM, PENDING_INVITES, ROOMS, WEB_API};
 use crate::constants::ROOM_CONTRACT_WASM;
-use crate::invites::PendingRoomStatus;
+use crate::invites::{InviteNotFoundStep, PendingRoomStatus};
 use crate::room_data::RoomData;
 use crate::util::{
     from_cbor_slice, get_current_system_time, owner_vk_to_contract_key, to_cbor_vec,
@@ -18,11 +24,10 @@ use crate::util::{
 };
 use dioxus::logger::tracing::{error, info, warn};
 use dioxus::prelude::ReadableExt;
-use freenet_scaffold::ComposableState;
 use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
 use freenet_stdlib::prelude::{
-    ContractCode, ContractContainer, ContractKey, ContractWasmAPIVersion, Parameters, UpdateData,
-    WrappedContract, WrappedState,
+    ContractCode, ContractContainer, ContractInstanceId, ContractKey, ContractWasmAPIVersion,
+    Parameters, UpdateData, WrappedContract, WrappedState,
 };
 use river_core::room_state::member::MemberId;
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
@@ -38,13 +43,37 @@ pub async fn handle_get_response(
 ) -> Result<(), SynchronizerError> {
     info!("Received get response for key {key}");
 
+    // River's own pointer records (freenet/river#580): not a room.
+    if crate::components::app::freenet_api::generation_watch::deliver_state(key.id(), &state) {
+        return Ok(());
+    }
+
+    // A short room link's resolver entry (freenet/river#973), or the share
+    // dialog's check that one exists: not a room.
+    if crate::short_resolve::deliver_state(key.id(), &state) {
+        return Ok(());
+    }
+
+    // A public room opened by `?room=` link (freenet/river#513): viewed
+    // read-only, never one of the user's rooms.
+    if crate::public_room::deliver_state(key.id(), &state) {
+        return Ok(());
+    }
+
+    // Atlas's room index or its pointer, read for Discover Rooms
+    // (freenet/river#975): not a room.
+    if crate::discover_index::deliver_state(key.id(), &state) {
+        return Ok(());
+    }
+
     // Backward-probe routing (freenet/river#292): a GET response whose
     // contract id matches an outstanding legacy-key probe is for a
     // *previous* room-contract generation. It cannot be resolved to an
     // owner via SYNC_INFO / ROOMS (both keyed by the CURRENT contract
     // id), so route it into the probe handler before any other lookup.
-    if crate::components::app::freenet_api::backward_probe::is_probe_instance(key.id()) {
-        deliver_probe_response(*key.id(), state).await;
+    // A late answer to a legacy-key GET the probe's watchdog had already
+    // given up on is consumed here too, not mistaken for a room's.
+    if deliver_probe_response(*key.id(), &state).await {
         return Ok(());
     }
 
@@ -203,30 +232,37 @@ pub async fn handle_get_response(
                 // ROOMS mutation in this handler) to avoid a borrow conflict
                 // with the synchronous signal reads above.
                 crate::util::defer(move || {
-                    ROOMS.with_mut(|rooms| {
-                        if let Some(room_data) = rooms.map.get_mut(&owner_vk) {
-                            let params = ChatRoomParametersV1 { owner: owner_vk };
-                            let current_state = room_data.room_state.clone();
-                            match room_data.room_state.merge(
-                                &current_state,
-                                &params,
-                                &retrieved_state,
-                            ) {
-                                Ok(_) => {
-                                    room_data.capture_self_membership_data(&params);
-                                    let _ = room_data.repopulate_secrets_from_state();
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "Re-accept refresh: failed to merge state for room \
-                                         {:?}: {}",
-                                        MemberId::from(owner_vk),
-                                        e
-                                    );
-                                }
+                    let purges_healed = ROOMS.with_mut(|rooms| {
+                        let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
+                            return false;
+                        };
+                        let params = ChatRoomParametersV1 { owner: owner_vk };
+                        match crate::room_data::merge_converging(
+                            &mut room_data.room_state,
+                            &params,
+                            &retrieved_state,
+                        ) {
+                            Ok(_) => {
+                                room_data.capture_self_membership_data(&params);
+                                let _ = room_data.repopulate_secrets_from_state();
+                                // A DM purge this device signed that the
+                                // network's winning envelope omits.
+                                room_data.heal_own_purges()
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Re-accept refresh: failed to merge state for room \
+                                     {:?}: {}",
+                                    MemberId::from(owner_vk),
+                                    e
+                                );
+                                false
                             }
                         }
                     });
+                    if purges_healed {
+                        crate::components::app::mark_needs_sync(owner_vk);
+                    }
                 });
 
                 // Move the room out of `Subscribing` in SYNC_INFO.
@@ -242,8 +278,10 @@ pub async fn handle_get_response(
                 // reload/reconnect, or an imported room). `Disconnected` is the
                 // status `rooms_awaiting_subscription` keys on, so
                 // `process_rooms`'s existing-room path will establish a real
-                // PUT+subscribe if needed; that re-PUT is idempotent and
-                // self-healing if the room was in fact already subscribed.
+                // subscription (a subscribe GET, or a seeding PUT if the
+                // network lacks the room, freenet/river#757); either is
+                // idempotent and self-healing if the room was in fact already
+                // subscribed.
                 // Marking `Subscribed` here would instead suppress that path
                 // and could leave an unsubscribed room silently not receiving
                 // updates. (Codex review of this PR.)
@@ -351,6 +389,29 @@ pub async fn handle_get_response(
             // secret has arrived. (The heal runs only on GET, not on the
             // UPDATE that typically delivers the secret — tracked as issue
             // #295.)
+            // The room's `max_nickname_size` is a client rule, checked here
+            // before the invitee's member_info is signed: over it, the join
+            // stops and the invitation dialog returns to the nickname prompt
+            // with the reason (freenet/river#703).
+            if let Some(reason) = river_core::room_state::member_info::nickname_refusal(
+                preferred_nickname.len(),
+                &retrieved_state.configuration.configuration,
+            ) {
+                warn!(
+                    "Invitation not completed for room {:?}: {reason}",
+                    MemberId::from(owner_vk)
+                );
+                // Back to the nickname prompt with the reason (not Retry,
+                // which would resubmit the same nickname).
+                let nickname = preferred_nickname.clone();
+                crate::util::defer(move || {
+                    crate::components::room_list::receive_invitation_modal::refuse_join_for_nickname(
+                        owner_vk, nickname, reason,
+                    );
+                });
+                return Ok(());
+            }
+
             let authorized_member_info: Option<AuthorizedMemberInfo> = {
                 // Seal the invitee's nickname against the room secret —
                 // taken from the contract state if the owner has already
@@ -397,11 +458,12 @@ pub async fn handle_get_response(
                         MemberId::from(owner_vk),
                         err
                     );
-                    let err_msg = err.to_string();
+                    let report = ErrorReport::from_text(LABEL_ROOM_FULL, &err.to_string());
+                    let pending_summary = report.summary.clone();
                     crate::util::defer(move || {
                         SYNC_INFO
                             .write()
-                            .update_sync_status(&owner_vk, RoomSyncStatus::Error(err_msg.clone()));
+                            .update_sync_status(&owner_vk, RoomSyncStatus::Error(report));
                     });
                     // Surface failure on PENDING_INVITES so the
                     // existing modal can report it and the user can
@@ -409,7 +471,7 @@ pub async fn handle_get_response(
                     crate::util::defer(move || {
                         PENDING_INVITES.with_mut(|pending| {
                             if let Some(join) = pending.map.get_mut(&owner_vk) {
-                                join.status = PendingRoomStatus::Error(err.to_string());
+                                join.status = PendingRoomStatus::Error(pending_summary);
                             }
                         });
                     });
@@ -473,7 +535,9 @@ pub async fn handle_get_response(
                             self_member_info: None,
                             self_nickname: None,
                             previous_contract_key: None,
-                            invitation_secrets: std::collections::HashMap::new(),
+                            rekey_merge: Default::default(),
+                            own_purges: Default::default(),
+                            invitation_secrets: std::collections::BTreeMap::new(),
                         }
                     });
 
@@ -488,18 +552,28 @@ pub async fn handle_get_response(
                         // Create parameters for merge
                         let params = ChatRoomParametersV1 { owner: owner_vk };
 
-                        // Clone current state to avoid borrow issues during merge
-                        let current_state = room_data.room_state.clone();
-
                         // Merge the retrieved state into the existing state
                         // FIRST, so the membership decision below sees the
                         // CANONICAL members (the merge folds in any remote
                         // removal/ban). Judging it from the pre-merge local
                         // snapshot would be stale.
-                        room_data
-                            .room_state
-                            .merge(&current_state, &params, &retrieved_state)
-                            .expect("Failed to merge room states");
+                        //
+                        // A refused merge (the retrieved state under a
+                        // configuration that does not outrank the held one,
+                        // over its bounds) converges through the other
+                        // direction; a merge that fails either way keeps the
+                        // held state rather than stopping the join.
+                        if let Err(e) = crate::room_data::merge_converging(
+                            &mut room_data.room_state,
+                            &params,
+                            &retrieved_state,
+                        ) {
+                            error!(
+                                "Invitation GET: failed to merge state for room {:?}: {}",
+                                MemberId::from(owner_vk),
+                                e
+                            );
+                        }
 
                         // Adopt the invitation's signing key as our per-room
                         // identity ONLY when the key we currently hold is not
@@ -569,6 +643,9 @@ pub async fn handle_get_response(
                             decrypted, member_id
                         );
                     }
+                    // A DM purge this device signed that the network's winning
+                    // envelope omits (published by the sync marked below).
+                    let _ = room_data.heal_own_purges();
 
                     // The invitee's `authorized_member_info` was built once
                     // above, before `build_state_for_put`, and moved into this
@@ -716,17 +793,26 @@ pub async fn handle_get_response(
                 WrappedContract::new(Arc::new(contract_code), parameters),
             ));
 
-            let wrapped_state = WrappedState::new(to_cbor_vec(&retrieved_state_for_put));
+            let put_bytes = crate::util::whole_state_put_bytes(&owner_vk, &retrieved_state_for_put);
 
-            let put_request = ContractRequest::Put {
-                contract: contract_container,
-                state: wrapped_state,
-                related_contracts: Default::default(),
-                subscribe: true,
-                blocking_subscribe: false,
-            };
-
-            let put_result = if let Some(web_api) = WEB_API.write().as_mut() {
+            let put_result = if let Err(e) = &put_bytes {
+                error!(
+                    "Not PUTting invited room {:?}: {e}",
+                    MemberId::from(owner_vk)
+                );
+                Err(ErrorReport::new(
+                    LABEL_INVALID_OPERATION,
+                    "Couldn't publish this room: its state could not be normalized",
+                    e.clone(),
+                ))
+            } else if let Some(web_api) = WEB_API.write().as_mut() {
+                let put_request = ContractRequest::Put {
+                    contract: contract_container,
+                    state: WrappedState::new(put_bytes.expect("checked above")),
+                    related_contracts: Default::default(),
+                    subscribe: true,
+                    blocking_subscribe: false,
+                };
                 match web_api.send(ClientRequest::ContractOp(put_request)).await {
                     Ok(_) => {
                         info!(
@@ -741,18 +827,29 @@ pub async fn handle_get_response(
                             MemberId::from(owner_vk),
                             e
                         );
-                        Err(e.to_string())
+                        Err(ErrorReport::from_client_error_during(
+                            "Couldn't publish this room",
+                            &e,
+                        ))
                     }
                 }
             } else {
-                Err("WebAPI not available".to_string())
+                Err(ErrorReport::new(
+                    LABEL_DISCONNECTED,
+                    "Couldn't publish this room: not connected to your Freenet node",
+                    "WebAPI not available",
+                ))
             };
 
-            if let Err(e) = put_result {
+            if let Err(report) = put_result {
+                // The state that was to be PUT is the baseline, so a message
+                // posted meanwhile is marked as not sent.
+                let put_state = retrieved_state_for_put.clone();
                 crate::util::defer(move || {
-                    SYNC_INFO
-                        .write()
-                        .update_sync_status(&owner_vk, RoomSyncStatus::Error(e.clone()));
+                    SYNC_INFO.with_mut(|sync_info| {
+                        sync_info.update_last_synced_state(&owner_vk, &put_state);
+                        sync_info.update_sync_status(&owner_vk, RoomSyncStatus::Error(report));
+                    });
                 });
                 // Reset invite status so the normal retry flow can pick it up
                 crate::util::defer(move || {
@@ -772,6 +869,19 @@ pub async fn handle_get_response(
                     mark_initial_sync_complete(&owner_vk);
                 });
 
+                // The PUT subscribes. If neither its PutResponse nor a
+                // SubscribeResponse ever arrives, the room stays Subscribing
+                // and nothing else runs a pass, so a message posted meanwhile
+                // would never be sent: arm this PUT's own timeout pass, as
+                // loaded rooms do. Deferred after the Subscribing write above.
+                // The PUT carried `retrieved_state_for_put`: that is what the
+                // network will hold, and the baseline a message posted before
+                // any reply is told apart from.
+                let put_state = retrieved_state_for_put.clone();
+                crate::util::defer(move || {
+                    crate::components::app::sync_info::invite_put_sent(owner_vk, put_state);
+                });
+
                 // Close the invitation modal by updating PENDING_INVITES directly.
                 // PENDING_INVITES is a GlobalSignal — writing to it re-renders the modal.
                 crate::util::defer(move || {
@@ -784,6 +894,7 @@ pub async fn handle_get_response(
                             );
                         }
                     });
+                    crate::public_room::close();
                     CURRENT_ROOM.with_mut(|current_room| {
                         current_room.owner_key = Some(owner_vk);
                     });
@@ -854,7 +965,7 @@ pub async fn handle_get_response(
             //
             // We gate strictly on "current key" so we never probe in
             // response to a GET that was itself for a legacy/pointer
-            // contract. `is_probe_instance` already short-circuited
+            // contract. `deliver_probe_response` already short-circuited
             // legacy-key responses at the top of this function; the
             // explicit equality check here is defence-in-depth.
             let retrieved_state: ChatRoomStateV1 = from_cbor_slice::<ChatRoomStateV1>(&state);
@@ -864,6 +975,23 @@ pub async fn handle_get_response(
                 .configuration
                 .verify_signature(&owner_vk)
                 .is_ok();
+
+            // Does this answer the code-free subscribe GET `process_rooms`
+            // sent instead of a PUT (freenet/river#757)? If it came back
+            // without real state, the room has to be re-seeded with a PUT:
+            // recorded here so every later attempt PUTs, whatever the backward
+            // probe below then does. A synchronous write, not `defer`red: the
+            // answer is needed now, and this runs in the synchronizer's message
+            // loop, which already writes SYNC_INFO synchronously in
+            // `process_rooms` and the error arm.
+            let completes_subscribe_get = is_current_key
+                && SYNC_INFO.with_mut(|sync_info| {
+                    if retrieved_has_real_state {
+                        sync_info.take_subscribe_get(&owner_vk)
+                    } else {
+                        sync_info.subscribe_get_found_nothing(&owner_vk)
+                    }
+                });
 
             if is_current_key && !retrieved_has_real_state {
                 info!(
@@ -899,6 +1027,14 @@ pub async fn handle_get_response(
                     "No legacy generations for room {:?} — falling through to seed current key",
                     MemberId::from(owner_vk)
                 );
+                if completes_subscribe_get {
+                    // The subscribe GET reached the contract but found no real
+                    // state, and there is nothing older to recover. Seed it
+                    // with the local snapshot, as the PUT the GET replaced
+                    // would have (freenet/river#757).
+                    request_seed_put(owner_vk);
+                    return Ok(());
+                }
             }
 
             // Imported rooms use GET-first because their default state has an
@@ -939,6 +1075,10 @@ pub async fn handle_get_response(
             // ("missing contract parameters"). An already-subscribed room
             // has no PUT, so its heal goes out as a standalone UPDATE
             // further down.
+            // The network's state, kept as the sync baseline when this GET
+            // completes a subscribe (freenet/river#757). Cloned only then.
+            let subscribe_get_baseline = completes_subscribe_get.then(|| retrieved_state.clone());
+
             let mut retrieved_state_for_put = retrieved_state.clone();
             if needs_put_subscribe {
                 if let Some(heal) = &member_info_heal {
@@ -950,8 +1090,11 @@ pub async fn handle_get_response(
             }
 
             crate::util::defer(move || {
-                ROOMS.with_mut(|rooms| {
-                    if let Some(room_data) = rooms.map.get_mut(&owner_vk) {
+                let purges_healed = ROOMS.with_mut(|rooms| {
+                    let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
+                        return false;
+                    };
+                    {
                         let params = ChatRoomParametersV1 { owner: owner_vk };
 
                         // Note: we intentionally do NOT record receive times here.
@@ -961,12 +1104,12 @@ pub async fn handle_get_response(
                         // capture the true arrival moment.
 
                         if room_data.is_awaiting_initial_sync() {
-                            // Imported rooms have a placeholder default state with
-                            // owner_member_id: FastHash(0). Merging fails because
-                            // the retrieved state has the real owner's member ID
-                            // and apply_delta rejects owner_member_id changes.
-                            // Replace the state wholesale — the default has no
-                            // useful data to preserve.
+                            // Imported rooms have a placeholder default state
+                            // whose configuration is not signed by the owner.
+                            // A merge would now adopt the network's
+                            // configuration (freenet/river#703), but the
+                            // placeholder holds nothing worth keeping, so the
+                            // state is replaced wholesale.
                             info!(
                                 "Replacing placeholder state for imported room {:?} with network state",
                                 MemberId::from(owner_vk)
@@ -992,12 +1135,15 @@ pub async fn handle_get_response(
                             // key guard inside the helper makes lingering
                             // entries from a prior state harmless.
                             let _ = room_data.repopulate_secrets_from_state();
+                            // A DM purge this device signed that the network's
+                            // winning envelope omits.
+                            room_data.heal_own_purges()
                         } else {
-                            let current_state = room_data.room_state.clone();
-                            match room_data
-                                .room_state
-                                .merge(&current_state, &params, &retrieved_state)
-                            {
+                            match crate::room_data::merge_converging(
+                                &mut room_data.room_state,
+                                &params,
+                                &retrieved_state,
+                            ) {
                                 Ok(_) => {
                                     info!(
                                         "Successfully merged refreshed state for room {:?}",
@@ -1011,6 +1157,9 @@ pub async fn handle_get_response(
                                     // this, the in-memory `secrets` map stays
                                     // stale until the next subscription update.
                                     let _ = room_data.repopulate_secrets_from_state();
+                                    // A DM purge this device signed that the
+                                    // network's winning envelope omits.
+                                    room_data.heal_own_purges()
                                 }
                                 Err(e) => {
                                     error!(
@@ -1018,11 +1167,15 @@ pub async fn handle_get_response(
                                         MemberId::from(owner_vk),
                                         e
                                     );
+                                    false
                                 }
                             }
                         }
                     }
                 });
+                if purges_healed {
+                    crate::components::app::mark_needs_sync(owner_vk);
+                }
             });
 
             // Send the member-info self-heal as a standalone UPDATE — but
@@ -1101,23 +1254,33 @@ pub async fn handle_get_response(
                     WrappedContract::new(Arc::new(contract_code), parameters),
                 ));
 
-                let wrapped_state = WrappedState::new(to_cbor_vec(&retrieved_state_for_put));
+                let put_bytes =
+                    crate::util::whole_state_put_bytes(&owner_vk, &retrieved_state_for_put);
 
-                let put_request = ContractRequest::Put {
-                    contract: contract_container,
-                    state: wrapped_state,
-                    related_contracts: Default::default(),
-                    subscribe: true,
-                    blocking_subscribe: false,
-                };
-
-                let put_succeeded = if let Some(web_api) = WEB_API.write().as_mut() {
+                let put_succeeded = if let Err(e) = &put_bytes {
+                    error!(
+                        "Not PUTting imported room {:?}: {e}",
+                        MemberId::from(owner_vk)
+                    );
+                    false
+                } else if let Some(web_api) = WEB_API.write().as_mut() {
+                    let put_request = ContractRequest::Put {
+                        contract: contract_container,
+                        state: WrappedState::new(put_bytes.expect("checked above")),
+                        related_contracts: Default::default(),
+                        subscribe: true,
+                        blocking_subscribe: false,
+                    };
                     match web_api.send(ClientRequest::ContractOp(put_request)).await {
                         Ok(_) => {
                             info!(
                                 "Sent PUT+subscribe for imported room {:?}",
                                 MemberId::from(owner_vk)
                             );
+                            // This PUT subscribes: arm its own timeout pass.
+                            crate::util::defer(move || {
+                                crate::components::app::sync_info::subscribe_request_sent(owner_vk);
+                            });
                             true
                         }
                         Err(e) => {
@@ -1202,18 +1365,374 @@ pub async fn handle_get_response(
                         mark_initial_sync_complete(&owner_vk);
                     });
                 }
+            } else if let Some(network_state) = subscribe_get_baseline {
+                // This GET was the room's subscribe (freenet/river#757): the
+                // node registered the subscription and cached the contract
+                // code, and the network's state is merged above. Run AFTER that
+                // merge (`defer` is FIFO) so the comparison sees merged state.
+                crate::util::defer(move || {
+                    complete_subscribe_get(owner_vk, network_state);
+                });
             } else {
                 // Normal refresh — already subscribed, just update sync info
+                // Also requests a sync pass for a change held back while the room
+                // was subscribing (the first message of a fresh join).
                 crate::util::defer(move || {
-                    SYNC_INFO.with_mut(|sync_info| {
-                        sync_info.update_sync_status(&owner_vk, RoomSyncStatus::Subscribed);
-                    });
+                    crate::components::app::sync_info::mark_room_subscribed(owner_vk);
                 });
             }
         }
     }
 
     Ok(())
+}
+
+/// Finish a code-free subscribe GET (freenet/river#757) once its state has
+/// been merged into `ROOMS`.
+///
+/// The baseline becomes the network's state, not the merged one, the same rule
+/// `update_room_state` follows: whatever this device holds that the network
+/// did not (messages sent while offline, a member-info edit that never landed)
+/// then shows up in `needs_to_send_update` as a delta and goes out as an
+/// `Update`. That is what the full-state PUT used to deliver as a side effect,
+/// for a fraction of the bytes. `mark_needs_sync` drives that `ProcessRooms`;
+/// when local and network state already agree, nothing is sent.
+fn complete_subscribe_get(owner_vk: ed25519_dalek::VerifyingKey, network_state: ChatRoomStateV1) {
+    SYNC_INFO.with_mut(|sync_info| {
+        sync_info.update_last_synced_state(&owner_vk, &network_state);
+    });
+    crate::components::app::sync_info::mark_room_subscribed(owner_vk);
+    let local_ahead = match ROOMS.try_read() {
+        Ok(rooms) => rooms
+            .map
+            .get(&owner_vk)
+            .is_some_and(|rd| local_state_ahead(&rd.room_state, &network_state, &owner_vk)),
+        // Unreadable: assume it differs. A spurious sync computes an empty
+        // delta and sends nothing.
+        Err(_) => true,
+    };
+    if local_ahead {
+        info!(
+            "Room {:?} holds state the network lacks — pushing it as a delta",
+            MemberId::from(owner_vk)
+        );
+        crate::components::app::mark_needs_sync(owner_vk);
+    }
+}
+
+/// Whether `local` holds anything `network` lacks, i.e. whether
+/// `process_rooms` would send an update against a `network` baseline.
+///
+/// Asked exactly that way rather than with `!=`: state equality also compares
+/// `actions_state`, which is rebuilt locally and never on a decoded network
+/// state, so `!=` would flag every room with an edit or reaction.
+pub(crate) fn local_state_ahead(
+    local: &ChatRoomStateV1,
+    network: &ChatRoomStateV1,
+    owner_vk: &ed25519_dalek::VerifyingKey,
+) -> bool {
+    let params = ChatRoomParametersV1 { owner: *owner_vk };
+    // With a baseline only a delta is computed, which cannot fail.
+    matches!(
+        compute_update_data(local, Some(network), &params),
+        Ok(Some(_))
+    )
+}
+
+/// Re-seed `owner_vk`'s room with a full PUT after its code-free subscribe GET
+/// found nothing (freenet/river#757). The caller has already flagged the room
+/// `needs_seed_put`; resetting it to `Disconnected` and running `ProcessRooms`
+/// now sends that PUT through the one path that owns it, instead of waiting
+/// for the subscription timeout.
+pub(crate) fn request_seed_put(owner_vk: ed25519_dalek::VerifyingKey) {
+    info!(
+        "Room {:?} not found on the network — re-seeding it with a PUT",
+        MemberId::from(owner_vk)
+    );
+    SYNC_INFO.with_mut(|sync_info| {
+        sync_info.update_sync_status(&owner_vk, RoomSyncStatus::Disconnected);
+    });
+    let tx = crate::components::app::SYNCHRONIZER
+        .read()
+        .get_message_sender();
+    if let Err(e) = tx.unbounded_send(
+        crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage::ProcessRooms,
+    ) {
+        // The subscription-timeout backstop still retries it, with a PUT.
+        error!("Failed to request a re-seed PUT: {}", e);
+    }
+}
+
+/// A GET came back `NotFound`: no peer holds the contract
+/// (freenet/river#757).
+///
+/// * A backward-probe hop: the legacy generation answered that it holds
+///   nothing, so the walk advances now instead of after its watchdog.
+/// * A room whose code-free subscribe GET is outstanding re-seeds with a PUT.
+///   If the room still owes a re-key merge (`rekey_merge.owed` is set,
+///   freenet/river#769), the older keys are merged in first, so the seed is
+///   not just this device's snapshot.
+/// * An imported room still holding its placeholder probes the older
+///   generations (freenet/river#292), as an empty `GetResponse` already did:
+///   a room imported after a re-key may live only under an older key.
+///
+/// * A pending invitation waiting on its GET retries it after a backoff,
+///   within a bounded GET budget, then shows an error (`schedule_invite_retry`).
+///
+/// Every other GET (a refresh) ignores a `NotFound` and lets its own timeout
+/// handle it.
+pub async fn handle_get_not_found(instance_id: ContractInstanceId) {
+    // A pointer record not found is no signal (freenet/river#580); the next
+    // check asks again.
+    if crate::components::app::freenet_api::generation_watch::is_watched(&instance_id) {
+        info!("generation watch: pointer {instance_id} not found");
+        return;
+    }
+    if crate::short_resolve::deliver_not_found(&instance_id) {
+        return;
+    }
+    if crate::public_room::deliver_not_found(&instance_id) {
+        return;
+    }
+    if crate::discover_index::deliver_not_found(&instance_id) {
+        return;
+    }
+    if deliver_probe_absent(instance_id).await {
+        return;
+    }
+    let Some(owner_vk) = SYNC_INFO.read().get_owner_vk_for_instance_id(&instance_id) else {
+        info!("NotFound for unrecognised contract {}", instance_id);
+        return;
+    };
+    // Fallible: a contended ROOMS must not panic this handler. Unreadable,
+    // the room is treated as owing nothing, which seeds what this device holds
+    // (the pre-#769 behaviour); a merge still owed stays marked and runs from
+    // the subscribe sweep.
+    let room = match ROOMS.try_read() {
+        Ok(rooms) => rooms.map.get(&owner_vk).map(|rd| {
+            (
+                rd.room_state.clone(),
+                crate::components::app::freenet_api::room_synchronizer::owed_rekey_merge(rd),
+                rd.is_awaiting_initial_sync(),
+            )
+        }),
+        Err(_) => {
+            warn!("ROOMS busy while handling a NotFound — treating the room as owing no merge");
+            None
+        }
+    };
+    let answers_subscribe_get =
+        SYNC_INFO.with_mut(|sync_info| sync_info.subscribe_get_found_nothing(&owner_vk));
+    let (snapshot, owed_merge, placeholder) = match room {
+        Some((state, owed, placeholder)) => (state, owed, placeholder),
+        None => (ChatRoomStateV1::default(), None, false),
+    };
+    // An accepted invitation whose GET is outstanding. Unreadable counts as
+    // not waiting; the invite's timeout backstop still retries it.
+    let invite_awaiting_get = PENDING_INVITES.try_read().is_ok_and(|pending| {
+        pending
+            .map
+            .get(&owner_vk)
+            .is_some_and(|join| matches!(join.status, PendingRoomStatus::Subscribing))
+    });
+    match not_found_action(
+        answers_subscribe_get,
+        owed_merge,
+        placeholder,
+        invite_awaiting_get,
+    ) {
+        NotFoundAction::RetryInvite => schedule_invite_retry(owner_vk),
+        NotFoundAction::MergeThenSeed(owed) => {
+            // The merge seeds the room once it has folded the older keys in.
+            // If it already ran on this load, seed what we hold.
+            if start_rekey_merge(owner_vk, owed, snapshot, true).await
+                == RekeyStart::AlreadyAttempted
+            {
+                request_seed_put(owner_vk);
+            }
+        }
+        NotFoundAction::Seed => request_seed_put(owner_vk),
+        NotFoundAction::ProbePlaceholder => {
+            // Once per load: the #290 retries re-GET the room up to ten times,
+            // and walking every generation on each would stretch them out.
+            let first = PLACEHOLDER_PROBED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(owner_vk);
+            if first {
+                info!(
+                    "NotFound for imported room {:?} — probing older room-contract generations",
+                    MemberId::from(owner_vk)
+                );
+                start_backward_probe(owner_vk, snapshot).await;
+            }
+        }
+        NotFoundAction::Ignore => info!(
+            "NotFound for room {:?} with no subscribe GET outstanding — ignoring",
+            MemberId::from(owner_vk)
+        ),
+    }
+}
+
+/// Imported rooms whose `NotFound` has already started a probe of the older
+/// generations on this page load.
+static PLACEHOLDER_PROBED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<ed25519_dalek::VerifyingKey>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// What a `NotFound` for a room's current key leads to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotFoundAction {
+    /// The answered subscribe GET's room still owes a re-key merge from this
+    /// older generation: merge it in, then seed (freenet/river#769).
+    MergeThenSeed(Vec<ContractInstanceId>),
+    /// The answered subscribe GET's room owes nothing: seed it with what this
+    /// device holds (freenet/river#757).
+    Seed,
+    /// An imported room still holding its placeholder: probe the older
+    /// generations, where it may be all there is (freenet/river#292).
+    ProbePlaceholder,
+    /// An accepted invitation's GET found nothing: GET it again after
+    /// `invite_not_found_retry_delay_ms`. A just-created room is often not
+    /// yet findable from the invitee's node, and nothing else re-runs the
+    /// invite pass on a fresh profile.
+    RetryInvite,
+    /// Any other GET: its own timeout handles it.
+    Ignore,
+}
+
+pub(crate) fn not_found_action(
+    answers_subscribe_get: bool,
+    owed_merge: Option<Vec<ContractInstanceId>>,
+    placeholder: bool,
+    invite_awaiting_get: bool,
+) -> NotFoundAction {
+    match (answers_subscribe_get, owed_merge, placeholder) {
+        (true, Some(owed), _) => NotFoundAction::MergeThenSeed(owed),
+        (true, None, _) => NotFoundAction::Seed,
+        (false, _, _) if invite_awaiting_get => NotFoundAction::RetryInvite,
+        (false, _, true) => NotFoundAction::ProbePlaceholder,
+        (false, _, false) => NotFoundAction::Ignore,
+    }
+}
+
+/// How long an invitation waits before re-GETting a room that came back
+/// `NotFound`: `POST_PUT_DELAY_MS` doubled per retry, capped at
+/// `REPUT_DELAY_MS`, so an absent room costs at most one GET per 20 s.
+pub(crate) fn invite_not_found_retry_delay_ms(retry_count: u32) -> u64 {
+    use crate::components::app::freenet_api::constants::{POST_PUT_DELAY_MS, REPUT_DELAY_MS};
+    POST_PUT_DELAY_MS
+        .saturating_mul(1u64 << retry_count.min(16))
+        .min(REPUT_DELAY_MS)
+}
+
+/// An invitation's GET found nothing. Within its GET budget, put it back to
+/// `PendingSubscription` after a backoff and run `ProcessRooms`, which sends
+/// the GET again; past the budget, show an error (`PendingRoomJoin::on_not_found`).
+/// Without this the invite stayed `Subscribing` until something else ran
+/// `process_rooms` past `INVITATION_TIMEOUT_MS`, which on a fresh profile
+/// nothing does.
+///
+/// A `NotFound` carries no request id, so it cannot be tied to the GET it
+/// answers. After the 91 s stuck check has re-sent, a late `NotFound` for
+/// the older GET is taken as the newer one's and can queue another GET while
+/// the newer is still in flight. Every GET is charged to the same budget, so
+/// that case still sends at most `MAX_AUTO_INVITE_GETS` (7) GETs per
+/// invitation within `INVITE_GIVE_UP_MS` (180 s) of the first; the
+/// slow-`NotFound` cases of `the_get_budget_holds_at_any_not_found_latency`
+/// run exactly this.
+fn schedule_invite_retry(owner_vk: ed25519_dalek::VerifyingKey) {
+    let tx = crate::components::app::SYNCHRONIZER
+        .read()
+        .get_message_sender();
+    crate::util::defer(move || {
+        let step = PENDING_INVITES.with_mut(|pending| {
+            invite_not_found_step(
+                pending,
+                owner_vk,
+                crate::components::app::sync_info::now_ms(),
+            )
+        });
+        match step {
+            InviteNotFoundStep::RetryAfter {
+                delay_ms,
+                generation,
+            } => {
+                info!(
+                    "NotFound for invited room {:?} — retrying its GET in {} ms",
+                    MemberId::from(owner_vk),
+                    delay_ms
+                );
+                crate::util::safe_spawn_local(async move {
+                    crate::util::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    crate::util::defer(move || {
+                        let fired = PENDING_INVITES.with_mut(|pending| {
+                            fire_invite_retry(
+                                pending,
+                                owner_vk,
+                                generation,
+                                crate::components::app::sync_info::now_ms(),
+                                &tx,
+                            )
+                        });
+                        if fired {
+                            SYNC_INFO.with_mut(|sync_info| {
+                                sync_info
+                                    .update_sync_status(&owner_vk, RoomSyncStatus::Disconnected);
+                            });
+                        }
+                    });
+                });
+            }
+            InviteNotFoundStep::GaveUp => warn!(
+                "Invited room {:?} still not found after its retries — showing an error",
+                MemberId::from(owner_vk)
+            ),
+            InviteNotFoundStep::NotWaiting => {}
+        }
+    });
+}
+
+/// The decision half of `schedule_invite_retry`: what a NotFound does to the
+/// invitation for `owner_vk`, using the backoff for its retry count.
+pub(crate) fn invite_not_found_step(
+    pending: &mut crate::invites::PendingInvites,
+    owner_vk: ed25519_dalek::VerifyingKey,
+    now: f64,
+) -> InviteNotFoundStep {
+    match pending.map.get_mut(&owner_vk) {
+        Some(join) => {
+            let delay = invite_not_found_retry_delay_ms(join.retry_count);
+            join.on_not_found(now, delay)
+        }
+        None => InviteNotFoundStep::NotWaiting,
+    }
+}
+
+/// A NotFound retry timer for `generation` fired: re-queue the invitation if
+/// it still waits on that GET, and ask the synchronizer to send it. Returns
+/// whether it did; a stale timer is a no-op and sends nothing.
+pub(crate) fn fire_invite_retry(
+    pending: &mut crate::invites::PendingInvites,
+    owner_vk: ed25519_dalek::VerifyingKey,
+    generation: u64,
+    now: f64,
+    tx: &futures::channel::mpsc::UnboundedSender<
+        crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage,
+    >,
+) -> bool {
+    let fired = pending
+        .map
+        .get_mut(&owner_vk)
+        .is_some_and(|join| join.fire_not_found_retry(generation, now));
+    if fired {
+        if let Err(e) = tx.unbounded_send(
+            crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage::ProcessRooms,
+        ) {
+            error!("Failed to request an invitation retry: {}", e);
+        }
+    }
+    fired
 }
 
 /// Adopt a backward-probe-recovered state (freenet/river#292, Task 3): the
@@ -1238,31 +1757,7 @@ pub(crate) async fn adopt_recovered_probe_state(
     crate::util::defer(move || {
         ROOMS.with_mut(|rooms| {
             if let Some(room_data) = rooms.map.get_mut(&owner_vk) {
-                let params = ChatRoomParametersV1 { owner: owner_vk };
-                if room_data.is_awaiting_initial_sync() {
-                    room_data.room_state = rooms_state;
-                    room_data.capture_self_membership_data(&params);
-                    let _ = room_data.repopulate_secrets_from_state();
-                } else {
-                    let current_state = room_data.room_state.clone();
-                    match room_data
-                        .room_state
-                        .merge(&current_state, &params, &rooms_state)
-                    {
-                        Ok(_) => {
-                            room_data.capture_self_membership_data(&params);
-                            let _ = room_data.repopulate_secrets_from_state();
-                        }
-                        Err(e) => {
-                            error!(
-                                "Backward probe: failed to merge recovered state \
-                                 for room {:?}: {}",
-                                MemberId::from(owner_vk),
-                                e
-                            );
-                        }
-                    }
-                }
+                merge_recovered_into_room(room_data, rooms_state, owner_vk);
             } else {
                 warn!(
                     "Backward probe recovered state for room {:?} but it is no \
@@ -1288,6 +1783,43 @@ pub(crate) async fn adopt_recovered_probe_state(
         mark_initial_sync_complete(&owner_vk);
     });
     crate::components::app::mark_needs_sync(owner_vk);
+}
+
+/// Fold older-generation state recovered by a probe into `room_data`. A
+/// placeholder (an imported room not yet synced) is replaced wholesale, because
+/// its `owner_member_id` differs and `merge` would reject it; anything else is
+/// CRDT-merged, never replaced. A failed merge leaves the room untouched.
+/// Returns whether the state landed.
+pub(crate) fn merge_recovered_into_room(
+    room_data: &mut RoomData,
+    recovered: ChatRoomStateV1,
+    owner_vk: ed25519_dalek::VerifyingKey,
+) -> bool {
+    let params = ChatRoomParametersV1 { owner: owner_vk };
+    if room_data.is_awaiting_initial_sync() {
+        room_data.room_state = recovered;
+    } else {
+        // Merge into a copy and keep it only on success: `merge` applies field
+        // by field and can fail part-way, which must not leave a half-merged
+        // room behind.
+        let current_state = room_data.room_state.clone();
+        let mut merged = current_state.clone();
+        if let Err(e) = crate::room_data::merge_converging(&mut merged, &params, &recovered) {
+            error!(
+                "Backward probe: failed to merge recovered state for room {:?}: {}",
+                MemberId::from(owner_vk),
+                e
+            );
+            return false;
+        }
+        room_data.room_state = merged;
+    }
+    room_data.capture_self_membership_data(&params);
+    let _ = room_data.repopulate_secrets_from_state();
+    // A DM purge this device signed that the recovered state's winning
+    // envelope omits (published with the room's next sync).
+    let _ = room_data.heal_own_purges();
+    true
 }
 
 /// Seed the CURRENT contract key with the device's local snapshot as the
@@ -1320,7 +1852,7 @@ pub(crate) fn merge_room_states(
     params: &ChatRoomParametersV1,
 ) -> ChatRoomStateV1 {
     let mut merged = primary.clone();
-    match merged.merge(&primary, params, local) {
+    match crate::room_data::merge_converging(&mut merged, params, local) {
         Ok(()) => merged,
         Err(e) => {
             warn!(
@@ -1357,7 +1889,16 @@ async fn put_state_to_current_key(
     let contract_container = ContractContainer::from(ContractWasmAPIVersion::V1(
         WrappedContract::new(Arc::new(contract_code), Parameters::from(params_bytes)),
     ));
-    let wrapped_state = WrappedState::new(to_cbor_vec(&state));
+    let wrapped_state = match crate::util::whole_state_put_bytes(&owner_vk, &state) {
+        Ok(bytes) => WrappedState::new(bytes),
+        Err(e) => {
+            error!(
+                "Backward probe: not PUTting {label} state for room {:?}: {e}",
+                MemberId::from(owner_vk)
+            );
+            return;
+        }
+    };
 
     let put_request = ContractRequest::Put {
         contract: contract_container,
@@ -1369,11 +1910,17 @@ async fn put_state_to_current_key(
 
     if let Some(web_api) = WEB_API.write().as_mut() {
         match web_api.send(ClientRequest::ContractOp(put_request)).await {
-            Ok(_) => info!(
-                "Backward probe: PUT {} state to current contract for room {:?}",
-                label,
-                MemberId::from(owner_vk)
-            ),
+            Ok(_) => {
+                info!(
+                    "Backward probe: PUT {} state to current contract for room {:?}",
+                    label,
+                    MemberId::from(owner_vk)
+                );
+                // This PUT subscribes: arm its own timeout pass.
+                crate::util::defer(move || {
+                    crate::components::app::sync_info::subscribe_request_sent(owner_vk);
+                });
+            }
             Err(e) => error!(
                 "Backward probe: failed to PUT {} state for room {:?}: {}",
                 label,
@@ -1577,7 +2124,7 @@ pub(crate) fn build_state_for_put(
         room_owner: MemberId::from(owner_vk),
         author: MemberId::from(&self_vk),
         content: RoomMessageBody::join_event(),
-        time,
+        time: time.into(),
     };
     let auth_join = AuthorizedMessageV1::new(join_msg, invitee_sk);
     state.recent_messages.messages.push(auth_join.clone());
@@ -1589,6 +2136,7 @@ pub(crate) fn build_state_for_put(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+    use freenet_scaffold::ComposableState;
     use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
     use river_core::room_state::member::{AuthorizedMember, Member};
     use river_core::room_state::privacy::SealedBytes;
@@ -2118,7 +2666,7 @@ mod tests {
             j2.id(),
             "same time -> same MessageId (deterministic)"
         );
-        assert_eq!(j1.message.time, fixed_time);
+        assert_eq!(j1.message.time, fixed_time.into());
     }
 
     /// freenet/river#292 Task 3/4 — the backward-probe trigger gate.
@@ -2197,9 +2745,9 @@ mod tests {
              generation (freenet/river#292)."
         );
         assert!(
-            src.contains("is_probe_instance(key.id())"),
+            src.contains("if deliver_probe_response(*key.id(), &state).await {"),
             "handle_get_response must route legacy-key GET responses into the \
-             probe handler via is_probe_instance (freenet/river#292)."
+             probe handler first, via deliver_probe_response (freenet/river#292)."
         );
     }
 
@@ -2382,5 +2930,710 @@ mod tests {
              `retrieved_state`, not the local ROOMS snapshot, so a stale local \
              membership can't suppress a legitimate rejoin (freenet/river#367)."
         );
+    }
+
+    /// What a `NotFound` for a room's current key does (freenet/river#757,
+    /// #769, #292). An answered subscribe GET always ends in a seed: through
+    /// the re-key merge when one is owed, directly otherwise (an unchanged
+    /// hash, a first load, a new device). Anything else is left to its own
+    /// timeout, except an imported placeholder, which probes the older keys.
+    #[test]
+    fn not_found_action_covers_every_case() {
+        let prev = ContractInstanceId::new([7u8; 32]);
+        let owed = || Some(vec![prev]);
+        assert_eq!(
+            not_found_action(true, owed(), false, false),
+            NotFoundAction::MergeThenSeed(vec![prev])
+        );
+        assert_eq!(
+            not_found_action(true, None, false, false),
+            NotFoundAction::Seed
+        );
+        assert_eq!(
+            not_found_action(false, None, true, false),
+            NotFoundAction::ProbePlaceholder
+        );
+        assert_eq!(
+            not_found_action(false, owed(), true, false),
+            NotFoundAction::ProbePlaceholder
+        );
+        assert_eq!(
+            not_found_action(false, owed(), false, false),
+            NotFoundAction::Ignore
+        );
+        assert_eq!(
+            not_found_action(false, None, false, false),
+            NotFoundAction::Ignore
+        );
+        // A placeholder never takes the subscribe-GET route (it GETs first),
+        // and owes no merge (`owed_rekey_merge` excludes it); if one ever did
+        // answer a subscribe GET, it seeds like any room, as before.
+        assert_eq!(
+            not_found_action(true, None, true, false),
+            NotFoundAction::Seed
+        );
+    }
+
+    /// Fresh-profile invite stall (2026-11-25 repro run 9): the invite's GET
+    /// was sent 0.7 s after Accept on a connected socket and came back
+    /// `NotFound` 5.8 s later. The handler logged "no subscribe GET
+    /// outstanding — ignoring", and the room never rendered. "Its own timeout"
+    /// is `INVITATION_TIMEOUT_MS`, which is only evaluated inside
+    /// `process_rooms`, and a fresh profile has nothing that runs it again.
+    /// A `NotFound` for an invite awaiting its GET must retry the invite.
+    #[test]
+    fn not_found_for_pending_invite_retries_it() {
+        assert_eq!(
+            not_found_action(false, None, false, true),
+            NotFoundAction::RetryInvite
+        );
+        // A placeholder probe or a subscribe-GET seed is not an invite; an
+        // invite's GET is a plain GET, so neither flag is set for it.
+        assert_eq!(
+            not_found_action(false, None, false, false),
+            NotFoundAction::Ignore
+        );
+        assert_eq!(
+            not_found_action(true, None, false, true),
+            NotFoundAction::Seed
+        );
+    }
+
+    fn pending_join(room: ed25519_dalek::VerifyingKey) -> crate::invites::PendingRoomJoin {
+        crate::invites::PendingRoomJoin {
+            authorized_member: AuthorizedMember {
+                member: Member {
+                    owner_member_id: MemberId::from(room),
+                    invited_by: MemberId::from(room),
+                    member_vk: room,
+                },
+                signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+            },
+            invitee_signing_key: SigningKey::from_bytes(&[43u8; 32]),
+            preferred_nickname: "n".into(),
+            status: PendingRoomStatus::PendingSubscription,
+            subscribing_since: None,
+            retry_count: 0,
+            room_secrets: vec![],
+            get_budget: Default::default(),
+        }
+    }
+
+    type Tx = futures::channel::mpsc::UnboundedSender<
+        crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage,
+    >;
+
+    /// One simulated invitation run against a fake clock. It drives the real
+    /// transitions (`invite_not_found_step`, `fire_invite_retry`,
+    /// and the `PendingInvites` invite-pass methods `process_rooms` itself
+    /// calls: `reset_stuck`, `awaiting_get`, `begin_get`). Each GET arms its
+    /// own `INVITATION_TIMEOUT_MS + 1 s` check, as `process_rooms` does. Every
+    /// GET is answered `NotFound` after `latency_ms` (a deleted or
+    /// never-created room), or never answered when it is `None`.
+    /// Returns the time of every GET sent, per invitation.
+    fn simulate_not_found_invites(
+        n: u8,
+        latency_ms: Option<f64>,
+    ) -> (crate::invites::PendingInvites, Vec<Vec<f64>>) {
+        use crate::components::app::freenet_api::constants::INVITATION_TIMEOUT_MS;
+        use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
+        #[derive(Debug)]
+        enum Ev {
+            ProcessRooms,
+            NotFound(usize),
+            RetryTimer(usize, u64),
+        }
+        let rooms: Vec<_> = (0..n)
+            .map(|i| SigningKey::from_bytes(&[100 + i; 32]).verifying_key())
+            .collect();
+        let mut pending = crate::invites::PendingInvites::default();
+        for r in &rooms {
+            pending.map.insert(*r, pending_join(*r));
+        }
+        let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+        let mut queue: Vec<(f64, Ev)> = vec![(0.0, Ev::ProcessRooms)];
+        let mut gets: Vec<Vec<f64>> = vec![Vec::new(); n as usize];
+        let mut steps = 0;
+        while !queue.is_empty() {
+            steps += 1;
+            assert!(steps < 10_000, "the simulation must terminate");
+            queue.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let (now, ev) = queue.remove(0);
+            match ev {
+                Ev::ProcessRooms => {
+                    // The same three calls `process_rooms` makes, in order.
+                    pending.reset_stuck(now);
+                    for vk in pending.awaiting_get() {
+                        let i = rooms.iter().position(|r| *r == vk).unwrap();
+                        if pending.begin_get(&vk, now).is_none() {
+                            continue;
+                        }
+                        gets[i].push(now);
+                        if let Some(latency_ms) = latency_ms {
+                            queue.push((now + latency_ms, Ev::NotFound(i)));
+                        }
+                        queue.push((
+                            now + INVITATION_TIMEOUT_MS as f64 + 1000.0,
+                            Ev::ProcessRooms,
+                        ));
+                    }
+                }
+                Ev::NotFound(i) => {
+                    if let InviteNotFoundStep::RetryAfter {
+                        delay_ms,
+                        generation,
+                    } = invite_not_found_step(&mut pending, rooms[i], now)
+                    {
+                        queue.push((now + delay_ms as f64, Ev::RetryTimer(i, generation)));
+                    }
+                }
+                Ev::RetryTimer(i, generation) => {
+                    fire_invite_retry(&mut pending, rooms[i], generation, now, &tx);
+                }
+            }
+            while let Ok(msg) = rx.try_recv() {
+                assert!(matches!(msg, SynchronizerMessage::ProcessRooms));
+                queue.push((now, Ev::ProcessRooms));
+            }
+        }
+        (pending, gets)
+    }
+
+    /// A room that is never found costs exactly `MAX_AUTO_INVITE_GETS` (7)
+    /// GETs, all within 90 s of the first (0, 3.5, 10, 22.5, 43, 63.5, 84 s
+    /// at 0.5 s latency), then the invitation shows an error and nothing
+    /// more is sent: the simulation runs every pending timer to completion.
+    #[test]
+    fn a_never_found_invite_stops_after_its_get_budget() {
+        use crate::components::app::freenet_api::constants::{
+            INVITATION_TIMEOUT_MS, MAX_AUTO_INVITE_GETS,
+        };
+        let (pending, gets) = simulate_not_found_invites(1, Some(500.0));
+        assert_eq!(MAX_AUTO_INVITE_GETS, 7);
+        assert_eq!(gets[0].len(), 7, "GETs sent: {:?}", gets[0]);
+        assert_eq!(
+            gets[0],
+            vec![0.0, 3500.0, 10000.0, 22500.0, 43000.0, 63500.0, 84000.0]
+        );
+        assert!(
+            *gets[0].last().unwrap() < INVITATION_TIMEOUT_MS as f64,
+            "the retries run off the NotFound backoff, not the 91 s backstop"
+        );
+        let join = pending.map.values().next().unwrap();
+        assert_eq!(
+            join.status,
+            PendingRoomStatus::Error(crate::invites::INVITE_NOT_FOUND_ERROR.to_string())
+        );
+    }
+
+    /// N invitations for never-found rooms cost exactly N x 7 GETs: one
+    /// invitation's `ProcessRooms` sends nothing for another.
+    #[test]
+    fn many_never_found_invites_do_not_amplify() {
+        for n in [2u8, 5, 20] {
+            let (pending, gets) = simulate_not_found_invites(n, Some(500.0));
+            assert_eq!(gets.iter().map(Vec::len).sum::<usize>(), 7 * n as usize);
+            assert!(gets.iter().all(|g| g.len() == 7));
+            assert!(pending
+                .map
+                .values()
+                .all(|j| matches!(j.status, PendingRoomStatus::Error(_))));
+        }
+    }
+
+    /// The bound holds whatever the NotFound latency: a slow NotFound runs
+    /// into the 91 s stuck check and the 180 s total deadline instead.
+    #[test]
+    fn the_get_budget_holds_at_any_not_found_latency() {
+        for latency in [0.0, 500.0, 5_000.0, 30_000.0, 89_000.0, 120_000.0] {
+            let (pending, gets) = simulate_not_found_invites(1, Some(latency));
+            assert!(
+                (1..=7).contains(&gets[0].len()),
+                "latency {latency}: {:?}",
+                gets[0]
+            );
+            let first = gets[0][0];
+            assert!(gets[0].iter().all(|t| t - first <= 180_000.0));
+            assert!(matches!(
+                pending.map.values().next().unwrap().status,
+                PendingRoomStatus::Error(_)
+            ));
+        }
+    }
+
+    /// A GET that is never answered: the 91 s stuck check re-sends once, and
+    /// the next check (182 s, past the 180 s deadline) shows the error. Two
+    /// GETs in all, then nothing more.
+    #[test]
+    fn a_never_answered_invite_stops_at_its_deadline() {
+        let (pending, gets) = simulate_not_found_invites(1, None);
+        assert_eq!(gets[0], vec![0.0, 91_000.0]);
+        assert_eq!(
+            pending.map.values().next().unwrap().status,
+            PendingRoomStatus::Error(crate::invites::INVITE_NO_ANSWER_ERROR.to_string())
+        );
+    }
+
+    /// The error modal's Retry re-queues the invitation with a fresh budget
+    /// and requests exactly one synchronizer pass.
+    #[test]
+    fn retry_from_error_requests_one_pass() {
+        use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
+        let room = SigningKey::from_bytes(&[12u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        for t in 0..7 {
+            pending.begin_get(&room, t as f64);
+        }
+        pending.map.get_mut(&room).unwrap().status = PendingRoomStatus::Error("x".into());
+        let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+        assert!(pending.retry_from_error(&room, &tx));
+        let join = &pending.map[&room];
+        assert_eq!(join.status, PendingRoomStatus::PendingSubscription);
+        assert_eq!(join.get_budget.gets_sent, 0, "a fresh budget");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SynchronizerMessage::ProcessRooms)
+        ));
+        assert!(rx.try_recv().is_err(), "exactly one pass per click");
+    }
+
+    /// A second Retry click that lands before the re-render finds the
+    /// invitation already retrying: it changes nothing and requests no pass.
+    #[test]
+    fn retry_from_error_ignores_an_invite_that_is_not_in_error() {
+        let room = SigningKey::from_bytes(&[13u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        pending.begin_get(&room, 0.0);
+        let before = pending.map[&room].get_budget.clone();
+        let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+        for status in [
+            PendingRoomStatus::Subscribing,
+            PendingRoomStatus::PendingSubscription,
+            PendingRoomStatus::Subscribed,
+        ] {
+            pending.map.get_mut(&room).unwrap().status = status.clone();
+            assert!(!pending.retry_from_error(&room, &tx));
+            assert_eq!(pending.map[&room].status, status);
+            assert_eq!(pending.map[&room].get_budget, before, "budget untouched");
+            assert!(rx.try_recv().is_err(), "no pass requested");
+        }
+    }
+
+    /// Generations never repeat, even for a re-accepted invitation whose
+    /// budget starts again from `Default`, so an old timer never matches.
+    #[test]
+    fn invite_get_generations_never_repeat() {
+        let mut old = crate::invites::InviteGetBudget::default();
+        let g1 = old.record_get_sent(0.0);
+        let mut reaccepted = crate::invites::InviteGetBudget::default();
+        let g2 = reaccepted.record_get_sent(0.0);
+        assert_ne!(g1, 0);
+        assert!(g2 > g1, "a re-accept draws a new generation");
+    }
+
+    /// A throttled or suspended tab can run a NotFound retry timer late. Past
+    /// the 180 s deadline, or with all 7 GETs spent, the timer shows the error
+    /// and requests nothing, and the next pass sends no GET.
+    #[test]
+    fn a_late_retry_timer_past_the_budget_shows_the_error() {
+        // (start of the budget, GETs already sent, when the timer fires)
+        for (gets_before, fire_at) in [(1u32, 181_000.0), (7, 50_000.0)] {
+            let room = SigningKey::from_bytes(&[14u8; 32]).verifying_key();
+            let mut pending = crate::invites::PendingInvites::default();
+            pending.map.insert(room, pending_join(room));
+            for t in 0..gets_before {
+                pending.begin_get(&room, t as f64).unwrap();
+            }
+            let generation = pending.map[&room].get_budget.generation;
+            // The timer was armed for this GET; the clock jumps before it fires.
+            let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+            assert!(!fire_invite_retry(
+                &mut pending,
+                room,
+                generation,
+                fire_at,
+                &tx
+            ));
+            assert_eq!(
+                pending.map[&room].status,
+                PendingRoomStatus::Error(crate::invites::INVITE_NOT_FOUND_ERROR.to_string()),
+                "gets_before={gets_before}"
+            );
+            assert!(rx.try_recv().is_err(), "no pass requested");
+            assert!(pending.awaiting_get().is_empty(), "no GET is queued");
+        }
+    }
+
+    /// The send-time check: an invitation queued for a GET whose budget is
+    /// already spent sends nothing and shows the error.
+    #[test]
+    fn begin_get_refuses_a_spent_budget() {
+        for (gets_before, now) in [(1u32, 181_000.0), (7, 50_000.0)] {
+            let room = SigningKey::from_bytes(&[15u8; 32]).verifying_key();
+            let mut pending = crate::invites::PendingInvites::default();
+            pending.map.insert(room, pending_join(room));
+            for t in 0..gets_before {
+                pending.begin_get(&room, t as f64).unwrap();
+            }
+            pending.map.get_mut(&room).unwrap().status = PendingRoomStatus::PendingSubscription;
+            let sent_before = pending.map[&room].get_budget.gets_sent;
+            assert_eq!(pending.begin_get(&room, now), None);
+            let join = &pending.map[&room];
+            assert_eq!(join.get_budget.gets_sent, sent_before, "no GET charged");
+            // The latest GET was never answered, so the error says so.
+            assert_eq!(
+                join.status,
+                PendingRoomStatus::Error(crate::invites::INVITE_NO_ANSWER_ERROR.to_string())
+            );
+        }
+        // After a NotFound, the refusal says the room was not found.
+        let room = SigningKey::from_bytes(&[16u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        for t in 0..7 {
+            pending.begin_get(&room, t as f64).unwrap();
+        }
+        let InviteNotFoundStep::GaveUp = invite_not_found_step(&mut pending, room, 10.0) else {
+            panic!("the eighth would exceed the budget");
+        };
+        pending.map.get_mut(&room).unwrap().status = PendingRoomStatus::PendingSubscription;
+        assert_eq!(pending.begin_get(&room, 11.0), None);
+        assert_eq!(
+            pending.map[&room].status,
+            PendingRoomStatus::Error(crate::invites::INVITE_NOT_FOUND_ERROR.to_string())
+        );
+    }
+
+    /// A retry timer armed for an older GET does nothing once a newer GET
+    /// is out, so two GETs for one invitation are never in flight.
+    #[test]
+    fn a_stale_invite_retry_timer_is_a_no_op() {
+        let room = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        let join = pending.map.get_mut(&room).unwrap();
+        join.status = PendingRoomStatus::Subscribing;
+        join.get_budget.record_get_sent(0.0);
+        let InviteNotFoundStep::RetryAfter { generation, .. } =
+            invite_not_found_step(&mut pending, room, 100.0)
+        else {
+            panic!("first NotFound retries");
+        };
+        // Before the timer fires, the 90 s path (or a re-accept) sends a newer GET.
+        let join = pending.map.get_mut(&room).unwrap();
+        join.get_budget.record_get_sent(1_000.0);
+        let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+        assert!(!fire_invite_retry(
+            &mut pending,
+            room,
+            generation,
+            1_000.0,
+            &tx
+        ));
+        assert_eq!(
+            pending.map[&room].status,
+            PendingRoomStatus::Subscribing,
+            "the newer GET is left alone"
+        );
+        assert!(rx.try_recv().is_err(), "a stale timer requests nothing");
+        // A timer for an invitation that already finished is a no-op too.
+        let current = pending.map[&room].get_budget.generation;
+        pending.map.get_mut(&room).unwrap().status = PendingRoomStatus::Subscribed;
+        assert!(!fire_invite_retry(
+            &mut pending,
+            room,
+            current,
+            1_000.0,
+            &tx
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A live retry timer re-queues the invitation AND asks the synchronizer
+    /// for exactly one `ProcessRooms`; without that message the invitation
+    /// waits for the 91 s backstop.
+    #[test]
+    fn an_invite_retry_requests_process_rooms() {
+        use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
+        let room = SigningKey::from_bytes(&[10u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        let join = pending.map.get_mut(&room).unwrap();
+        join.status = PendingRoomStatus::Subscribing;
+        let generation = join.get_budget.record_get_sent(0.0);
+        let (tx, mut rx): (Tx, _) = futures::channel::mpsc::unbounded();
+        assert!(fire_invite_retry(
+            &mut pending,
+            room,
+            generation,
+            3_000.0,
+            &tx
+        ));
+        assert_eq!(
+            pending.map[&room].status,
+            PendingRoomStatus::PendingSubscription
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SynchronizerMessage::ProcessRooms)
+        ));
+        assert!(rx.try_recv().is_err(), "exactly one request");
+    }
+
+    /// Out of budget, a NotFound shows the error and arms nothing; a user
+    /// Retry starts a fresh budget.
+    #[test]
+    fn an_out_of_budget_not_found_shows_an_error_and_arms_nothing() {
+        let room = SigningKey::from_bytes(&[11u8; 32]).verifying_key();
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, pending_join(room));
+        let join = pending.map.get_mut(&room).unwrap();
+        join.status = PendingRoomStatus::Subscribing;
+        for t in 0..7 {
+            join.get_budget.record_get_sent(t as f64);
+        }
+        assert_eq!(
+            invite_not_found_step(&mut pending, room, 10.0),
+            InviteNotFoundStep::GaveUp
+        );
+        assert!(matches!(
+            pending.map[&room].status,
+            PendingRoomStatus::Error(_)
+        ));
+        // A second NotFound for the errored invitation does nothing.
+        assert_eq!(
+            invite_not_found_step(&mut pending, room, 11.0),
+            InviteNotFoundStep::NotWaiting
+        );
+        // Past the total deadline with budget left also gives up.
+        let join = pending.map.get_mut(&room).unwrap();
+        join.get_budget.restart();
+        join.status = PendingRoomStatus::Subscribing;
+        join.get_budget.record_get_sent(0.0);
+        assert_eq!(
+            invite_not_found_step(&mut pending, room, 179_000.0),
+            InviteNotFoundStep::GaveUp,
+            "a retry that would land past 180 s is not sent"
+        );
+    }
+
+    /// The invite retry backs off and is bounded: soon enough to beat the
+    /// 90 s backstop by a wide margin, never faster than `POST_PUT_DELAY_MS`,
+    /// never slower than `REPUT_DELAY_MS`, so a room that really is absent
+    /// costs at most one GET every 20 s.
+    #[test]
+    fn invite_not_found_retry_delay_backs_off_and_is_capped() {
+        use crate::components::app::freenet_api::constants::{
+            INVITATION_TIMEOUT_MS, POST_PUT_DELAY_MS, REPUT_DELAY_MS,
+        };
+        assert_eq!(invite_not_found_retry_delay_ms(0), POST_PUT_DELAY_MS);
+        let mut prev = 0;
+        for n in 0..64 {
+            let d = invite_not_found_retry_delay_ms(n);
+            assert!(d >= prev, "delay must not shrink (n={n})");
+            assert!((POST_PUT_DELAY_MS..=REPUT_DELAY_MS).contains(&d));
+            assert!(d < INVITATION_TIMEOUT_MS);
+            prev = d;
+        }
+        assert_eq!(invite_not_found_retry_delay_ms(63), REPUT_DELAY_MS);
+    }
+
+    /// freenet/river#757 safety net, source pin: a `NotFound` for a room whose
+    /// code-free subscribe GET is outstanding must re-seed it with a PUT. The
+    /// state machine is unit-tested in `sync_info.rs`; this pins the wiring
+    /// from the response to that PUT, which no native test can drive.
+    #[test]
+    fn not_found_on_a_subscribe_get_requests_the_seed_put() {
+        let strip = |s: &str| -> String {
+            crate::util::strip_comments(s)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let full = include_str!("get_response.rs");
+        let src = strip(full.split("mod tests {").next().unwrap());
+        // Production fns in file order: complete_subscribe_get,
+        // request_seed_put, handle_get_not_found, adopt_recovered_probe_state.
+        let between = |head: &str, next: &str| -> String {
+            let start = src
+                .find(head)
+                .unwrap_or_else(|| panic!("{head} must exist"));
+            let rest = &src[start..];
+            rest[..rest
+                .find(next)
+                .unwrap_or_else(|| panic!("{next} must follow {head}"))]
+                .to_string()
+        };
+
+        let not_found = between(
+            "pubasyncfnhandle_get_not_found(",
+            "pub(crate)asyncfnadopt_recovered_probe_state(",
+        );
+        assert!(
+            not_found.contains(
+                "letanswers_subscribe_get=SYNC_INFO.with_mut(|sync_info|sync_info.subscribe_get_found_nothing(&owner_vk));"
+            ) && not_found.contains(
+                "matchnot_found_action(answers_subscribe_get,owed_merge,placeholder,invite_awaiting_get,){"
+            ) && not_found.contains("NotFoundAction::Seed=>request_seed_put(owner_vk),"),
+            "handle_get_not_found must request the seed PUT exactly when the \
+             NotFound answers an outstanding subscribe GET"
+        );
+        // Fresh-profile invite stall: a NotFound for an invite waiting on its
+        // GET schedules a retry instead of being ignored.
+        assert!(
+            not_found.contains("NotFoundAction::RetryInvite=>schedule_invite_retry(owner_vk),"),
+            "handle_get_not_found must retry an invitation whose GET found nothing"
+        );
+        // freenet/river#769: a room that still owes a re-key merge folds the
+        // older keys in before that seed, and seeds anyway if the merge already
+        // ran on this load.
+        assert!(
+            not_found.contains(
+                "NotFoundAction::MergeThenSeed(owed)=>{ifstart_rekey_merge(owner_vk,owed,snapshot,true).await==RekeyStart::AlreadyAttempted{request_seed_put(owner_vk);}}"
+            ),
+            "a NotFound for a room owing a re-key merge must merge, then seed"
+        );
+
+        let reseed = between("fnrequest_seed_put(", "pubasyncfnhandle_get_not_found(");
+        let disconnected = reseed
+            .find("RoomSyncStatus::Disconnected")
+            .expect("the re-seed must hand the room back to process_rooms as Disconnected");
+        let process = reseed
+            .find("SynchronizerMessage::ProcessRooms")
+            .expect("the re-seed must run ProcessRooms now, not wait for the timeout");
+        assert!(
+            disconnected < process,
+            "Disconnected before ProcessRooms runs"
+        );
+
+        // The other consumers in handle_get_response: a subscribe GET that
+        // reached the contract but found no real state (and nothing older to
+        // recover) also re-seeds, and one with state completes the
+        // subscription with the network state as the baseline.
+        let get = between(
+            "pubasyncfnhandle_get_response(",
+            "fncomplete_subscribe_get(",
+        );
+        assert!(
+            get.contains("ifcompletes_subscribe_get{request_seed_put(owner_vk);returnOk(());}"),
+            "an empty-state subscribe GET with no legacy generation must re-seed"
+        );
+        assert!(
+            get.contains("}elseifletSome(network_state)=subscribe_get_baseline{crate::util::defer(move||{complete_subscribe_get(owner_vk,network_state);});"),
+            "a subscribe GET with state must complete via complete_subscribe_get"
+        );
+        let complete = between(
+            "fncomplete_subscribe_get(",
+            "pub(crate)fnlocal_state_ahead(",
+        );
+        let baseline = complete
+            .find("update_last_synced_state(&owner_vk,&network_state)")
+            .expect("the network state must become the sync baseline");
+        let subscribed = complete
+            .find("crate::components::app::sync_info::mark_room_subscribed(owner_vk);")
+            .expect("the room must become Subscribed");
+        let push = complete
+            .find("mark_needs_sync(owner_vk)")
+            .expect("local-only state must be pushed");
+        assert!(baseline < subscribed && subscribed < push);
+
+        let handler = strip(include_str!("../response_handler.rs"));
+        assert!(
+            handler.contains("ContractResponse::NotFound{instance_id}=>{handle_get_not_found(instance_id).await;"),
+            "handle_api_response must route NotFound to handle_get_not_found"
+        );
+    }
+
+    /// Every whole-state PUT in this file sends the normalized state:
+    /// `validate_state` accepts only states cleanup leaves unchanged. There
+    /// are exactly three PUT sites. Inside each `ContractRequest::Put { .. }`
+    /// literal, `state:` is either `WrappedState::new(` of the bytes
+    /// `whole_state_put_bytes` returned (`put_bytes`), or a `wrapped_state`
+    /// binding that was built from `whole_state_put_bytes` in the same
+    /// function.
+    #[test]
+    fn every_whole_state_put_sends_the_normalized_state() {
+        let full = include_str!("get_response.rs");
+        let src = full
+            .split("mod tests {")
+            .next()
+            .expect("get_response.rs must have production code before `mod tests`");
+        let compact: String = src.split_whitespace().collect();
+        let puts: Vec<usize> = compact
+            .match_indices("ContractRequest::Put{")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            puts.len(),
+            3,
+            "a PUT site was added or removed; pin it here"
+        );
+        for put in puts {
+            let literal = &compact[put..];
+            let literal = &literal[..literal.find("};").expect("the PUT literal closes")];
+            let state = literal
+                .split("state:")
+                .nth(1)
+                .expect("the PUT literal sets `state`");
+            let state = &state[..state.find(",related_contracts").expect("`state` ends")];
+            match state {
+                "WrappedState::new(put_bytes.expect(\"checkedabove\"))" => {
+                    let before = &compact[..put];
+                    let bound = before
+                        .rfind("letput_bytes=")
+                        .expect("`put_bytes` is bound before the PUT");
+                    assert!(
+                        before[bound..]
+                            .starts_with("letput_bytes=crate::util::whole_state_put_bytes("),
+                        "`put_bytes` is not the normalized bytes"
+                    );
+                }
+                "wrapped_state" => {
+                    let before = &compact[..put];
+                    let bound = before
+                        .rfind("letwrapped_state=")
+                        .expect("`wrapped_state` is bound before the PUT");
+                    assert!(
+                        before[bound..].starts_with(
+                            "letwrapped_state=matchcrate::util::whole_state_put_bytes("
+                        ),
+                        "`wrapped_state` is not built from the normalized bytes"
+                    );
+                }
+                other => panic!("a PUT sends a state that is not the normalized bytes: {other}"),
+            }
+        }
+    }
+
+    /// The invitation-accept PUT arms its own timeout pass and notes its
+    /// subscribe request, after the `Subscribing` write that precedes it. The
+    /// 90 s invite check armed at the GET fires before a slow GET's PUT has
+    /// been outstanding for `REPUT_DELAY_MS`, so it cannot stand in for this.
+    #[test]
+    fn the_invite_put_arms_its_own_subscription_timeout_pass() {
+        let full = include_str!("get_response.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap();
+        let start = prod
+            .find("Sent PUT+subscribe for invited room")
+            .expect("invite PUT branch");
+        let end = start
+            + prod[start..]
+                .find("} else if is_existing_room")
+                .expect("end of invite branch");
+        let arm = &prod[start..end];
+        assert!(
+            arm.contains("sync_info::invite_put_sent(owner_vk, put_state)"),
+            "the invite PUT success arm must arm its own pass"
+        );
+        let set_subscribing = prod
+            .find("sync_info.update_sync_status(&owner_vk, RoomSyncStatus::Subscribing);")
+            .expect("Subscribing write");
+        let noted = start
+            + arm
+                .find("sync_info::invite_put_sent(owner_vk, put_state)")
+                .unwrap();
+        assert!(set_subscribing < noted, "noted after Subscribing is set");
     }
 }
