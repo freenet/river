@@ -1523,6 +1523,8 @@ mod tests {
                 &owner,
             )],
             encrypted_secrets: vec![owner_blob(&owner, &owner_vk, 0, secret)],
+            encrypted_secrets_v2: Default::default(),
+            member_key_wraps: Default::default(),
         };
 
         let content = build_message_body(&state, &owner, &HashMap::new(), "ci ping".to_string())
@@ -1962,6 +1964,8 @@ mod tests {
                 &owner,
             )],
             encrypted_secrets: vec![owner_blob(&owner, &owner_vk, 0, secret)],
+            encrypted_secrets_v2: Default::default(),
+            member_key_wraps: Default::default(),
         };
 
         // First seal & apply a plain text message so it exists as a reply/edit

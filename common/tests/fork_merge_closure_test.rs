@@ -443,6 +443,8 @@ fn random_op_rich(
                     current_version: Some(v),
                     new_versions: vec![record],
                     new_encrypted_secrets: blobs,
+                    new_encrypted_secrets_v2: Default::default(),
+                    new_member_key_wraps: Default::default(),
                 }),
                 ..Default::default()
             }

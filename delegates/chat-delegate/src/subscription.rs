@@ -535,6 +535,8 @@ pub(crate) fn handle_contract_notification(
             current_version: Some(new_version),
             new_versions: vec![authorized_record],
             new_encrypted_secrets,
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         }),
         recent_messages: None,
         direct_messages: None,

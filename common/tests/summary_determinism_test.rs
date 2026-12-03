@@ -136,11 +136,15 @@ fn secrets_summary_serialization_is_order_independent() {
         current_version: N as u32,
         version_ids: version_ids_fwd.into_iter().collect(),
         member_secrets: member_secrets_fwd.into_iter().collect(),
+        member_secrets_v2: Default::default(),
+        member_wraps: Default::default(),
     };
     let s_rev = SecretsSummary {
         current_version: N as u32,
         version_ids: version_ids_rev.into_iter().collect(),
         member_secrets: member_secrets_rev.into_iter().collect(),
+        member_secrets_v2: Default::default(),
+        member_wraps: Default::default(),
     };
 
     assert_eq!(
@@ -309,6 +313,8 @@ fn top_level_summary_serialization_is_order_independent() {
                     ((j as u32, member_id(j)), sig_rank(j))
                 })
                 .collect(),
+            member_secrets_v2: Default::default(),
+            member_wraps: Default::default(),
         };
         // recent_messages carries a BTreeSet of ids plus a retention horizon;
         // the BTreeSet canonicalises whatever order the ids arrive in.

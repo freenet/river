@@ -1997,6 +1997,8 @@ impl RoomData {
             current_version: Some(new_version),
             new_versions: vec![authorized_version],
             new_encrypted_secrets,
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         })
     }
 
@@ -2094,6 +2096,8 @@ impl RoomData {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets,
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         })
     }
 }

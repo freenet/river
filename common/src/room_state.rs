@@ -1198,6 +1198,12 @@ impl ChatRoomStateV1 {
         self.secrets.encrypted_secrets.retain(|s| {
             s.secret.member_id == owner_id || current_member_ids.contains(&s.secret.member_id)
         });
+        // The same for wraps and v2 blobs, read against the member_info this
+        // cleanup kept (5a), by the rule `RoomSecretsV1::apply_delta` runs.
+        self.secrets.normalize_pq(
+            |id| *id == owner_id || current_member_ids.contains(id),
+            &self.member_info,
+        );
 
         // 6. Sweep DMs whose participants are no longer current members
         //    or are ENFORCED-banned. Without this, a fresh ban (or member-prune)
@@ -1381,13 +1387,8 @@ impl ChatRoomStateV1 {
                 .configuration
                 .effective_max_direct_messages(),
         );
-        let current_secret_version = self.secrets.current_version;
-        let secret_recipients = self
-            .secrets
-            .encrypted_secrets
-            .iter()
-            .filter(|s| s.secret.secret_version == current_secret_version)
-            .map(|s| s.secret.member_id);
+        // v1 and v2 blobs alike (one definition, `current_version_recipients`).
+        let secret_recipients = self.secrets.current_version_recipients();
         // A held id's record, as `members_by_member_id` of the held records
         // gives it: every record of a held id is held, so the last one.
         let record = |id: &MemberId| {
@@ -1579,13 +1580,8 @@ impl ChatRoomStateV1 {
             );
             dms.participants_of_surviving_dms(owner_id, &members_now, enforced_banned_ids)
         };
-        let current_secret_version = self.secrets.current_version;
-        let secret_recipients = self
-            .secrets
-            .encrypted_secrets
-            .iter()
-            .filter(|s| s.secret.secret_version == current_secret_version)
-            .map(|s| s.secret.member_id);
+        // v1 and v2 blobs alike (one definition, `current_version_recipients`).
+        let secret_recipients = self.secrets.current_version_recipients();
 
         let members_by_id = self.members.members_by_member_id();
         let mut required_ids: HashSet<MemberId> = message_authors
@@ -4342,6 +4338,8 @@ mod tests {
                 current_version: 0,
                 versions: vec![],
                 encrypted_secrets: vec![authorized_secret],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
             ..Default::default()
         };
@@ -4439,6 +4437,8 @@ mod tests {
                 current_version: 0,
                 versions: vec![],
                 encrypted_secrets: vec![authorized_secret],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
             ..Default::default()
         };
@@ -4539,6 +4539,8 @@ mod tests {
                 current_version: 1,
                 versions: vec![v1_record],
                 encrypted_secrets: vec![authorized_secret_v0],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
             ..Default::default()
         };
@@ -4640,6 +4642,8 @@ mod tests {
                 current_version: 0,
                 versions: vec![],
                 encrypted_secrets: vec![authorized_secret_x.clone()],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
             ..Default::default()
         };
@@ -4662,6 +4666,8 @@ mod tests {
                 current_version: 0,
                 versions: vec![],
                 encrypted_secrets: vec![authorized_secret_x],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
             ..Default::default()
         };
