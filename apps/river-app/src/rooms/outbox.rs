@@ -884,7 +884,7 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
                         version,
                         preferred_nickname,
                         deputies: Vec::new(),
-                        kem_public_key: None,
+                        kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
                     },
                     sk,
                 )
@@ -1295,7 +1295,7 @@ fn build_record(
             version,
             preferred_nickname,
             deputies,
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
         },
         sk,
     );

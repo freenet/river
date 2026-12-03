@@ -238,7 +238,9 @@ pub fn secrets_for_member(
         if out.contains_key(&b.secret.secret_version) {
             continue;
         }
-        if let Ok(s) = crate::ecies::decrypt_secret_from_member_blob_raw(
+        // The non-panicking decrypt: a damaged or foreign blob in room state
+        // this member did not write is skipped, never fatal.
+        if let Ok(s) = crate::ecies::try_decrypt_secret_from_member_blob_raw(
             &b.secret.ciphertext,
             &b.secret.nonce,
             &b.secret.sender_ephemeral_public_key,
@@ -305,6 +307,17 @@ pub fn build_distribution(
             out.missing_key.push(member_id);
             continue;
         };
+        // Encapsulating is the expensive step, and the delegate runs this on
+        // every room notification: skip a member who already holds a wrap and
+        // every blob for this key.
+        let digest = pq_wire::kem_public_key_digest(key);
+        if held_wraps.contains(&(member_id, digest))
+            && secrets_by_version
+                .keys()
+                .all(|v| held_blobs.contains(&(*v, member_id, digest)))
+        {
+            continue;
+        }
         let (wrap, shared) = match build_member_key_wrap(owner_sk, member_id, key) {
             Ok(w) => w,
             Err(_) => {
@@ -326,6 +339,112 @@ pub fn build_distribution(
         }
     }
     out
+}
+
+impl PqDistribution {
+    /// Whether there is nothing to send.
+    pub fn is_empty(&self) -> bool {
+        self.wraps.is_empty() && self.blobs.is_empty()
+    }
+}
+
+/// The owner and every current member of `state`, each with the KEM key its
+/// canonical `member_info` record publishes: the `recipients` of
+/// [`build_distribution`].
+pub fn room_recipients<'a>(
+    state: &'a crate::ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+) -> Vec<(MemberId, Option<&'a [u8]>)> {
+    std::iter::once(MemberId::from(owner_vk))
+        .chain(state.members.members.iter().map(|m| m.member.id()))
+        .map(|id| (id, state.member_info.kem_public_key_of(id)))
+        .collect()
+}
+
+/// Everything the room owner adds so the owner and every member with a
+/// published key hold every secret version the owner can read, plus
+/// `new_version` when rotating. The one entry point for room creation, the
+/// UI's rotation, the chat delegate's catch-up and the native app's, so all
+/// of them emit byte-identical records.
+///
+/// Prior secrets come from what the owner itself can open in `state`
+/// ([`secrets_for_member`]: its v2 blobs, then its v1 blobs), never from
+/// `derive_room_secret`, which cannot reproduce the random v0. With
+/// `new_version`, versions at or above it are ignored and the given secret
+/// is used for it. Members without a published key are listed in
+/// `missing_key` and get nothing: no X25519-only blob is ever produced
+/// (Ian, 2026-12-03).
+///
+/// `excluded` members get nothing: a rotation passes the members it is
+/// banning, whose ban may not be applied to `state` yet, so they never
+/// receive the secret the rotation is meant to keep from them.
+pub fn owner_distribution(
+    owner_sk: &SigningKey,
+    state: &crate::ChatRoomStateV1,
+    new_version: Option<(SecretVersion, &[u8; 32])>,
+    excluded: &BTreeSet<MemberId>,
+) -> PqDistribution {
+    let owner_vk = owner_sk.verifying_key();
+    let mut recipients = room_recipients(state, &owner_vk);
+    recipients.retain(|(id, _)| !excluded.contains(id));
+
+    // The chat delegate calls this on every room notification. When every
+    // recipient with a key already holds a wrap and a blob for every
+    // version the room records, there is nothing to do: skip opening the
+    // owner's secrets (a decapsulation) altogether.
+    if new_version.is_none() && everyone_holds_every_version(state, &recipients) {
+        return PqDistribution {
+            missing_key: recipients
+                .iter()
+                .filter(|(_, k)| k.is_none())
+                .map(|(id, _)| *id)
+                .collect(),
+            ..PqDistribution::default()
+        };
+    }
+
+    let mut secrets = secrets_for_member(owner_sk, &owner_vk, &state.secrets);
+    if let Some((version, secret)) = new_version {
+        secrets.retain(|v, _| *v < version);
+        secrets.insert(version, *secret);
+    }
+    build_distribution(owner_sk, &secrets, &recipients, &state.secrets)
+}
+
+/// Whether each recipient with a published key holds a wrap for that key and
+/// a v2 blob for every version in the room's version records.
+fn everyone_holds_every_version(
+    state: &crate::ChatRoomStateV1,
+    recipients: &[(MemberId, Option<&[u8]>)],
+) -> bool {
+    let wraps: BTreeSet<(MemberId, KemKeyDigest)> = state
+        .secrets
+        .member_key_wraps
+        .iter()
+        .map(|w| (w.wrap.member_id, w.wrap.recipient_key_digest))
+        .collect();
+    let blobs: BTreeSet<(SecretVersion, MemberId, KemKeyDigest)> = state
+        .secrets
+        .encrypted_secrets_v2
+        .iter()
+        .map(|b| {
+            (
+                b.secret.secret_version,
+                b.secret.member_id,
+                b.secret.recipient_key_digest,
+            )
+        })
+        .collect();
+    recipients.iter().all(|&(id, key)| {
+        let Some(key) = key else { return true };
+        let digest = pq_wire::kem_public_key_digest(key);
+        wraps.contains(&(id, digest))
+            && state
+                .secrets
+                .versions
+                .iter()
+                .all(|v| blobs.contains(&(v.record.version, id, digest)))
+    })
 }
 
 #[cfg(test)]

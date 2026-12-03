@@ -33,12 +33,23 @@ paths:
 # Private Room Support
 
 - Messages, metadata, and member nicknames are encrypted with AES-256-GCM.
-- Room secrets distributed two ways: (a) owner-signed `encrypted_secrets`
-  blobs in the room contract, ECIES-wrapped per member (X25519 + AES-256-GCM);
-  (b) for a new invitee, the secrets are also embedded in the `Invitation`
-  artifact so they can read the room immediately on join without waiting for
-  the owner's delegate to back-fill an `encrypted_secrets` blob. The contract
-  blob is authoritative and supersedes the invitation-carried copy.
+- Room secrets distributed two ways: (a) owner-signed records in the room
+  contract, sealed per member with hybrid X25519 + ML-KEM-1024
+  (freenet/river#43): one `MemberKeyWrapV1` per member, sealed to the
+  post-quantum key the member publishes in its own `MemberInfo`
+  (`kem_public_key`), and one `EncryptedSecretForMemberV2` per (member,
+  version), sealed under that wrap's key; (b) for a new invitee, the secrets
+  are also embedded in the `Invitation` artifact so they can read the room
+  immediately on join without waiting for the owner's delegate to back-fill.
+  The contract records are authoritative and supersede the invitation-carried
+  copy.
+- The older X25519-only `encrypted_secrets` blobs are still READ (history),
+  never written: no client or delegate emits a new one, and one is dropped once
+  a v2 blob covers its (member, version). A member who has not published a
+  post-quantum key receives nothing new, no secret version and no DM, until it
+  does (Ian, 2026-12-03). Every client publishes the key in each self-signed
+  `MemberInfo`, and re-signs an older record without one through the
+  member_info heal (`MemberInfoV1::kem_key_upgrade`).
 
 ## Secret rotation
 
@@ -65,20 +76,33 @@ Two converging paths:
   freenet/river#703 the second record was rejected as "Duplicate secret
   version", failing the whole delta.
 
-## Shared rotation back-fill helper (issue #110)
+## Shared distribution builder (issues #110, #43)
 
-`river_core::room_state::secret::build_rotation_encrypted_secrets` is the
-single source of truth for the set of `AuthorizedEncryptedSecretForMember`
-blobs a rotation emits. Both `RoomData::rotate_secret` (UI fast-path) and
-`chat-delegate::subscription::run_rotation` (delegate catch-up) call into
-it with the same `(signing_key, owner_vk, owner_id, new_version, new_secret,
-current_members_with_vks, existing_encrypted_secrets)` inputs and therefore
-emit **byte-identical** blob sets. Convergence depends on this — if the two
-paths drift, concurrent rotation would produce different `(member, version)`
-tuples and the contract's dedup couldn't reconcile them. The helper iterates
-the versions actually present in `existing_encrypted_secrets` (plus the
-caller's `new_version`), NOT the numeric range `0..=new_version`, so a sparse
-state with a high `current_version` doesn't loop a billion times per member.
+`river_core::pq_secrets::owner_distribution(owner_sk, state, new_version,
+excluded)` is the single source of truth for the wraps and v2 blobs the owner
+emits, at room creation, at every rotation and at every back-fill. The UI
+(`RoomData::rotate_secret`, room creation, `generate_missing_member_secrets`),
+the chat delegate (`handle_contract_notification`: a rotation when the member
+set changed, `backfill` when it did not) and riverctl all call it, and its
+records are deterministic in their inputs, so the UI and the delegate emit
+**byte-identical** records. Convergence depends on this: if two paths drift,
+concurrent rotation produces different records for one (member, version) and
+the contract keeps one by its tie-break rule instead of seeing a no-op.
+
+- Prior secrets are recovered from what the owner itself can open in the
+  state (v2 first, then the owner's v1 blobs), never re-derived: the UI
+  generates v0 randomly.
+- It covers the versions in the room's version records, never the numeric
+  range `0..=new_version`, so a sparse high `current_version` costs nothing.
+- It emits only what the state lacks, and returns at once, opening nothing,
+  when every recipient with a key already holds a wrap and a blob for every
+  version. The delegate calls it on every notification, so that check is what
+  keeps the back-fill cheap.
+- `excluded` is the set a rotation is banning: the UI passes its enforced-ban
+  set, since the ban may not be applied to the state yet.
+- `pq_secrets::secrets_for_member` is the single READER (UI
+  `repopulate_secrets_from_state`, `current_secret_from_state`, riverctl). A
+  record that does not open is skipped, never fatal.
 
 ## `post_apply_cleanup` encrypted_secrets exemption (issue #110)
 

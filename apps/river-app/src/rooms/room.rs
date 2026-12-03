@@ -12,9 +12,7 @@ use std::time::SystemTime;
 
 use freenet_scaffold::ComposableState;
 use freenet_stdlib::prelude::ContractInstanceId;
-use river_core::ecies::{
-    decrypt_with_symmetric_key, try_decrypt_secret_from_member_blob_raw, unseal_bytes_with_secrets,
-};
+use river_core::ecies::{decrypt_with_symmetric_key, unseal_bytes_with_secrets};
 use river_core::room_state::configuration::Configuration;
 use river_core::room_state::content::{
     CONTENT_TYPE_REPLY, CONTENT_TYPE_TEXT, ReplyContentV1, TextContentV1,
@@ -451,21 +449,13 @@ impl LiveRoom {
             return;
         }
         if let Some(sk) = &self.stored.self_sk {
-            let me = RiverMemberId::from(&sk.verifying_key());
-            for blob in &self.stored.room_state.secrets.encrypted_secrets {
-                let s = &blob.secret;
-                if s.member_id != me {
-                    continue;
-                }
-                if let Ok(secret) = try_decrypt_secret_from_member_blob_raw(
-                    &s.ciphertext,
-                    &s.nonce,
-                    &s.sender_ephemeral_public_key,
-                    sk,
-                ) {
-                    // The owner-signed blob wins over an invitation's copy of the version.
-                    self.secrets.insert(s.secret_version, secret);
-                }
+            for (version, secret) in river_core::pq_secrets::secrets_for_member(
+                sk,
+                &self.stored.owner_vk,
+                &self.stored.room_state.secrets,
+            ) {
+                // The owner-signed record wins over an invitation's copy of the version.
+                self.secrets.insert(version, secret);
             }
         }
         for (version, secret) in &self.stored.invitation_secrets {

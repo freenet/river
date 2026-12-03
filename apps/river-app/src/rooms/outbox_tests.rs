@@ -2534,7 +2534,7 @@ fn my_own_newer_nickname_is_not_reported_as_made_elsewhere() {
             version: older.member_info.version + 1,
             preferred_nickname: SealedBytes::public(b"Newer".to_vec()),
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
         },
         &f.me,
     );
@@ -4248,7 +4248,7 @@ fn my_own_newer_deputy_change_is_not_reported_as_made_elsewhere() {
             version: older.member_info.version + 1,
             preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
             deputies: vec![pal_id(), other_id()],
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
         },
         &f.me,
     );

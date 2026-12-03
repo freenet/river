@@ -208,10 +208,10 @@ pub fn decrypt_secret_from_member_blob(
 /// bytes. Clients read these blobs from room state they did not write, so a
 /// blob that fails to decrypt must be skipped, never fatal.
 ///
-/// Client-only (the `ecies-client` feature, and this crate's tests so CI runs
-/// them): the chat delegate keeps its own functions, unchanged, so its WASM and
-/// key stay byte-identical.
-#[cfg(any(feature = "ecies-client", test))]
+/// Available to clients (`ecies-client`) and to everything that reads room
+/// secrets through `pq_secrets::secrets_for_member` (`pq-kem`, which the chat
+/// delegate also enables since freenet/river#43 re-keyed it).
+#[cfg(any(feature = "ecies-client", feature = "pq-kem", test))]
 pub fn try_decrypt_secret_from_member_blob_raw(
     ciphertext: &[u8],
     nonce: &[u8; 12],
