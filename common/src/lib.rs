@@ -24,6 +24,9 @@ pub mod migration;
 /// feature (client crates only), so the WASM builds keep byte-identical WASM.
 #[cfg(any(feature = "own-purges", test))]
 pub mod own_purges;
+/// Hybrid X25519 + ML-KEM-1024 key encapsulation. Gated on `pq-kem`.
+#[cfg(feature = "pq-kem")]
+pub mod pq_kem;
 pub mod room_state;
 pub mod signed_time;
 /// The rooms the web UI stores in the chat delegate: reading them, and adding a
