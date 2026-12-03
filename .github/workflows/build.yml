@@ -192,7 +192,9 @@ jobs:
       # quote suppression depends on) shipped without ever running, alongside
       # eight other common/tests files. A catch-all cannot silently omit a
       # newly-added file. The named steps are kept for failure attribution.
-      run: cargo test -p river-core --tests
+      # `pq-kem-randomized` compiles in the post-quantum tests
+      # (`#![cfg(feature = "pq-kem")]` files); without it they are skipped.
+      run: cargo test -p river-core --tests --features pq-kem-randomized
 
     - name: Test fork merges never hit the cleanup pass bound
       env:
@@ -250,8 +252,9 @@ jobs:
       # `--features` takes ONE comma-separated value; passing space-separated
       # feature names makes cargo treat the extras as positional test-name
       # filters (and a second one is a hard "unexpected argument" error).
-      # `ecies-randomized` enables `ecies` transitively.
-      run: cargo test -p river-core --lib --features ecies-randomized,migration,mentions
+      # `ecies-randomized` enables `ecies` transitively; `pq-kem-randomized`
+      # gates the `pq_kem` and `pq_secrets` tests.
+      run: cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
 
     - name: Test river-ui (UI crate unit tests)
       env:

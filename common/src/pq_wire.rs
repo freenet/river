@@ -44,15 +44,48 @@ pub fn is_kem_ciphertext_shape(bytes: &[u8]) -> bool {
     has_header(bytes, KEM_CIPHERTEXT_LEN, KEM_CIPHERTEXT_BODY_LEN)
 }
 
-/// A 16-byte digest identifying a KEM public key, used to tie a key wrap to
-/// the exact key it was made for. BLAKE3 with a River domain string.
-pub fn kem_public_key_digest(bytes: &[u8]) -> [u8; 16] {
+/// Length of a v2 secret blob's ciphertext field: AES-256-GCM nonce (12),
+/// the encrypted 32-byte room secret and its 16-byte tag.
+pub const SECRET_V2_CIPHERTEXT_LEN: usize = 12 + 32 + 16;
+
+/// A 16-byte digest identifying a KEM public key, used to tie a key wrap and
+/// a v2 secret blob to the exact key they were made for, so the contract can
+/// drop them once the member's key changes. Written as a CBOR byte string.
+/// 128 bits: the member chooses the key, the owner only wraps to the key the
+/// member's own signed record carries, so a collision buys nothing a member
+/// could not get by publishing that key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KemKeyDigest(pub [u8; 16]);
+
+impl serde::Serialize for KemKeyDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for KemKeyDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <Vec<u8>>::deserialize(deserializer)?;
+        let arr: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
+            serde::de::Error::custom(format!(
+                "expected 16-byte KemKeyDigest, got {} bytes",
+                bytes.len()
+            ))
+        })?;
+        Ok(KemKeyDigest(arr))
+    }
+}
+
+/// The [`KemKeyDigest`] of an encoded KEM public key. BLAKE3 derive-key with a
+/// River context, first 16 bytes. Wire format: pinned by
+/// `kem_key_digest_golden_vector`.
+pub fn kem_public_key_digest(bytes: &[u8]) -> KemKeyDigest {
     let h = blake3::Hasher::new_derive_key("river kem-public-key digest v1 2026-12")
         .update(bytes)
         .finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.as_bytes()[..16]);
-    out
+    KemKeyDigest(out)
 }
 
 #[cfg(test)]
@@ -89,5 +122,24 @@ mod tests {
         assert!(!is_kem_public_key_shape(&v));
         assert!(!is_kem_public_key_shape(&[]));
         assert!(!is_kem_ciphertext_shape(&[0u8; 5]));
+    }
+
+    /// One fixed input, the digest it must give, and its exact encoding
+    /// (contract-summary-determinism.md: hash, width, bytes kept, encoding).
+    #[test]
+    fn kem_key_digest_golden_vector() {
+        let d = kem_public_key_digest(b"river");
+        assert_eq!(hex(&d.0), KEM_KEY_DIGEST_GOLDEN);
+        let mut enc = Vec::new();
+        ciborium::ser::into_writer(&d, &mut enc).unwrap();
+        assert_eq!(enc[0], 0x50, "a 16-byte CBOR byte string");
+        assert_eq!(&enc[1..], &d.0);
+        let back: KemKeyDigest = ciborium::de::from_reader(&enc[..]).unwrap();
+        assert_eq!(back, d);
+    }
+    const KEM_KEY_DIGEST_GOLDEN: &str = "0c849b8de88ef99bc521258951c92dc1";
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

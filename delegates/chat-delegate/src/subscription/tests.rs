@@ -292,6 +292,8 @@ fn rotates_on_member_set_change_after_state_apply() {
         current_version: Some(new_version),
         new_versions: vec![authorized_record],
         new_encrypted_secrets,
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     // Apply the rotation delta to the state and check it lands cleanly.

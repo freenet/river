@@ -27,6 +27,8 @@ pub mod own_purges;
 /// Hybrid X25519 + ML-KEM-1024 key encapsulation. Gated on `pq-kem`.
 #[cfg(feature = "pq-kem")]
 pub mod pq_kem;
+#[cfg(feature = "pq-kem")]
+pub mod pq_secrets;
 /// Algorithm tags and lengths of River's post-quantum fields, for the
 /// contract's shape checks. No post-quantum code.
 pub mod pq_wire;
