@@ -514,8 +514,14 @@ pub fn check_dm_future_skew(timestamp: u64, now_secs: u64) -> Result<(), String>
 /// `riverctl` call this so the bytes that hit `DirectMessagesV1::messages`
 /// are byte-identical across clients.
 ///
-/// Requires the `ecies-randomized` feature (delegate WASM never sends DMs,
+/// Requires the `pq-kem-randomized` feature (delegate WASM never sends DMs,
 /// only inspects them).
+///
+/// The envelope is always v2 ([`crate::pq_dm`]), sealed to
+/// `recipient_kem_public_key`, the key in the recipient's canonical
+/// `member_info` record ([`MemberInfoV1::kem_public_key_of`]). With no key
+/// the DM is refused, never sent under X25519 alone (Ian, 2026-12-03);
+/// the error says so, so the client can tell the user why.
 ///
 /// Caps enforced here so a client never tries to push state the contract
 /// will silently drop:
@@ -523,10 +529,13 @@ pub fn check_dm_future_skew(timestamp: u64, now_secs: u64) -> Result<(), String>
 ///   [`MAX_DM_CIPHERTEXT_BYTES`].
 /// * `timestamp` is rejected if more than [`MAX_DM_FUTURE_SKEW_SECS`] ahead
 ///   of `now_secs` (the caller's view of wall-clock).
-#[cfg(feature = "ecies-randomized")]
+///
+/// [`MemberInfoV1::kem_public_key_of`]: crate::room_state::member_info::MemberInfoV1::kem_public_key_of
+#[cfg(feature = "pq-kem-randomized")]
 pub fn compose_direct_message(
     sender_sk: &SigningKey,
     recipient_vk: &VerifyingKey,
+    recipient_kem_public_key: Option<&[u8]>,
     room_owner_vk: &VerifyingKey,
     timestamp: u64,
     now_secs: u64,
@@ -539,8 +548,15 @@ pub fn compose_direct_message(
     if sender == recipient {
         return Err("DM sender and recipient must differ".to_string());
     }
+    let recipient_kem_public_key =
+        recipient_kem_public_key.ok_or_else(|| NO_PQ_KEY_REFUSAL.to_string())?;
 
-    let envelope = crate::ecies::seal_dm_for_recipient(recipient_vk, body);
+    let envelope = crate::pq_dm::seal_dm_v2(
+        &sender_sk.verifying_key(),
+        recipient_vk,
+        recipient_kem_public_key,
+        body,
+    )?;
     if envelope.len() > MAX_DM_CIPHERTEXT_BYTES {
         return Err(format!(
             "DM body too large: envelope {} bytes exceeds cap {} (body {} bytes; {} bytes of crypto overhead)",
@@ -561,22 +577,65 @@ pub fn compose_direct_message(
     )
 }
 
-/// Inverse of [`compose_direct_message`]: decrypt a DM's ciphertext back to
-/// plaintext bytes using the recipient's signing key. Does NOT verify the
-/// sender signature — call [`AuthorizedDirectMessage::verify_signature`]
-/// separately when freshness matters.
-///
-/// Feature-gated on `ecies` because the wire-format decryption lives in
-/// [`crate::ecies`], which is itself `#[cfg(feature = "ecies")]`. The
-/// room-contract WASM does not enable `ecies` (it only validates signed
-/// envelopes, never reads plaintext); making this unconditional would break
-/// that build.
-#[cfg(feature = "ecies")]
-pub fn open_direct_message(
+/// [`open_direct_message`] with the sender's key looked up in `state` (the
+/// owner's is `room_owner_vk`). What clients call: the sender of a held DM
+/// is always a member or the owner, because the room sweeps DMs whose
+/// participants leave.
+#[cfg(feature = "pq-kem")]
+pub fn open_direct_message_in(
+    state: &crate::ChatRoomStateV1,
+    room_owner_vk: &VerifyingKey,
     recipient_sk: &SigningKey,
     msg: &AuthorizedDirectMessage,
 ) -> Result<Vec<u8>, String> {
-    crate::ecies::unseal_dm_from_sender(recipient_sk, &msg.message.ciphertext)
+    let params = crate::room_state::ChatRoomParametersV1 {
+        owner: *room_owner_vk,
+    };
+    let sender_vk = state
+        .verifying_key_of(msg.message.sender, &params)
+        .ok_or_else(|| "the DM's sender is not a member of the room".to_string())?;
+    open_direct_message(recipient_sk, &sender_vk, msg)
+}
+
+/// The error [`compose_direct_message`] returns when the recipient has not
+/// published a post-quantum key. Clients match on it to explain the refusal.
+pub const NO_PQ_KEY_REFUSAL: &str =
+    "this member has not published a post-quantum key yet, so a direct message cannot be sent to them";
+
+/// Inverse of [`compose_direct_message`]: decrypt a DM's ciphertext back to
+/// plaintext bytes using the recipient's signing key. `sender_vk` is the
+/// key of the member named as `msg.message.sender` (or the owner): a v2
+/// envelope is bound to it, so a ciphertext re-posted under another name
+/// does not open. Does NOT verify the sender signature — call
+/// [`AuthorizedDirectMessage::verify_signature`] separately when freshness
+/// matters.
+///
+/// Reads v2 ([`crate::pq_dm`]) and, for history, v1 (X25519 ECIES). A v2
+/// envelope is recognised by its magic; if it fails to open as v2 it is
+/// tried as v1, since a v1 envelope begins with that magic with probability
+/// 2^-64.
+///
+/// Feature-gated on `pq-kem` (which enables `ecies`) because the decryption
+/// lives in [`crate::pq_dm`] and [`crate::ecies`]. The room-contract WASM
+/// enables neither (it only validates signed envelopes, never reads
+/// plaintext).
+#[cfg(feature = "pq-kem")]
+pub fn open_direct_message(
+    recipient_sk: &SigningKey,
+    sender_vk: &VerifyingKey,
+    msg: &AuthorizedDirectMessage,
+) -> Result<Vec<u8>, String> {
+    let envelope = &msg.message.ciphertext;
+    if crate::pq_dm::is_dm_v2(envelope) {
+        match crate::pq_dm::open_dm_v2(recipient_sk, sender_vk, envelope) {
+            Ok(body) => return Ok(body),
+            Err(v2_err) => {
+                return crate::ecies::unseal_dm_from_sender(recipient_sk, envelope)
+                    .map_err(|_| v2_err)
+            }
+        }
+    }
+    crate::ecies::unseal_dm_from_sender(recipient_sk, envelope)
 }
 
 /// Construct a fresh [`AuthorizedRecipientPurges`] that bumps the recipient's

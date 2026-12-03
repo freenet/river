@@ -277,8 +277,18 @@ fn the_live_inbound_time_counts_only_what_the_peer_sent_the_user() {
     let (me, peer, other) = (sk(2), sk(3), sk(4));
     let mut dms = DirectMessagesV1::default();
     let mut put = |from: &SigningKey, to: &SigningKey, ts: u64| {
-        dms.messages
-            .push(compose_direct_message(from, &to.verifying_key(), &owner, ts, ts, b"x").unwrap());
+        dms.messages.push(
+            compose_direct_message(
+                from,
+                &to.verifying_key(),
+                Some(&river_core::pq_kem::member_kem_public(to).to_bytes()),
+                &owner,
+                ts,
+                ts,
+                b"x",
+            )
+            .unwrap(),
+        );
     };
     put(&peer, &me, 500);
     put(&peer, &me, 900);
@@ -298,7 +308,16 @@ fn the_live_inbound_time_is_as_signed() {
     let (me, peer) = (sk(2), sk(3));
     let mut dms = DirectMessagesV1::default();
     // A stamp far past 2100 (the contract's own skew check is client side only).
-    let m = compose_direct_message(&peer, &me.verifying_key(), &owner, 1, 1, b"x").unwrap();
+    let m = compose_direct_message(
+        &peer,
+        &me.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&me).to_bytes()),
+        &owner,
+        1,
+        1,
+        b"x",
+    )
+    .unwrap();
     let mut forged = m.clone();
     forged.message.timestamp = u64::MAX;
     dms.messages.push(forged);

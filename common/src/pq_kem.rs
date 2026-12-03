@@ -41,6 +41,13 @@ pub fn member_kem_public(signing_key: &SigningKey) -> KemPublicKey {
     member_kem_secret(signing_key).public_key().clone()
 }
 
+/// The value a client puts in its own `MemberInfo::kem_public_key`. Every
+/// self-signed `MemberInfo` a client builds publishes it, so a member can be
+/// sent room secrets and DMs (Ian, 2026-12-03: no X25519-only fallback).
+pub fn published_kem_public_key(signing_key: &SigningKey) -> Option<Vec<u8>> {
+    Some(member_kem_public(signing_key).to_bytes())
+}
+
 /// Decode a published KEM public key and run the full checks (River's suite,
 /// FIPS 203 modulus and canonical encoding, non-low-order X25519). Clients
 /// call this before encapsulating; the contract only checks the shape.

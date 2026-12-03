@@ -437,7 +437,7 @@ pub async fn handle_get_response(
                             version: 0,
                             preferred_nickname,
                             deputies: Vec::new(),
-                            kem_public_key: None,
+                            kem_public_key: river_core::pq_kem::published_kem_public_key(&self_sk),
                         },
                         &self_sk,
                     )

@@ -29,7 +29,7 @@ use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use freenet_scaffold::ComposableState;
 use river_core::room_state::direct_messages::{
-    advance_recipient_purges, compose_direct_message, open_direct_message, DirectMessagesDelta,
+    advance_recipient_purges, compose_direct_message, open_direct_message_in, DirectMessagesDelta,
     PurgeToken, MAX_DM_CIPHERTEXT_BYTES,
 };
 use river_core::room_state::dm_body::{decode_body, DirectMessageBody, InvitePayload};
@@ -39,9 +39,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Loose body cap (in bytes) to keep us under `MAX_DM_CIPHERTEXT_BYTES` once
-/// envelope overhead is accounted for. 32 KiB - 256 byte safety margin.
-const DM_BODY_BYTE_CAP: usize = MAX_DM_CIPHERTEXT_BYTES - 256;
+/// Body cap (in bytes) that keeps the envelope under `MAX_DM_CIPHERTEXT_BYTES`:
+/// the v2 envelope's overhead (`river_core::pq_dm::DM_V2_OVERHEAD_BYTES`)
+/// plus 64 bytes for the body's CBOR framing.
+const DM_BODY_BYTE_CAP: usize =
+    MAX_DM_CIPHERTEXT_BYTES - river_core::pq_dm::DM_V2_OVERHEAD_BYTES - 64;
 
 /// The thread's scroll container and newest-DM sentinel.
 #[cfg(target_arch = "wasm32")]
@@ -298,7 +300,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                     // `None` = no private key held locally, so the ECIES
                     // envelope cannot be opened at all. Rendered with the same
                     // placeholder shape as a failed decrypt, below.
-                    match self_sk.as_ref().map(|sk| open_direct_message(sk, msg)) {
+                    match self_sk
+                        .as_ref()
+                        .map(|sk| open_direct_message_in(&room_data.room_state, &room, sk, msg))
+                    {
                         Some(Ok(bytes)) => match decode_body(&bytes) {
                             Ok(DirectMessageBody::Text { text }) => (text, BodyKind::Plaintext),
                             Ok(DirectMessageBody::Invite(payload)) => {
@@ -620,6 +625,13 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             send_error.set(Some("Cannot DM yourself.".into()));
             return;
         }
+        // DMs are sealed to the peer's post-quantum key; with none published
+        // the send is refused (`NO_PQ_KEY_REFUSAL`), never sent X25519-only.
+        let peer_kem_key: Option<Vec<u8>> = room_data
+            .room_state
+            .member_info
+            .kem_public_key_of(peer)
+            .map(<[u8]>::to_vec);
 
         // NO per-pair cap guard, and no "this thread is full" error. The
         // contract's per-pair cap is newest-N now (`trim_pairs_to_cap`), so a
@@ -668,15 +680,22 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
         }
         wasm_bindgen_futures::spawn_local(async move {
             let now = unix_now();
-            let auth =
-                match compose_direct_message(&self_sk, &peer_vk, &room, now, now, &body_bytes) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        error!("compose_direct_message failed: {}", e);
-                        send_error.set(Some(format!("Failed to compose DM: {}", e)));
-                        return;
-                    }
-                };
+            let auth = match compose_direct_message(
+                &self_sk,
+                &peer_vk,
+                peer_kem_key.as_deref(),
+                &room,
+                now,
+                now,
+                &body_bytes,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    error!("compose_direct_message failed: {}", e);
+                    send_error.set(Some(format!("Failed to compose DM: {}", e)));
+                    return;
+                }
+            };
 
             // Capture the metadata we need for the outbound-plaintext
             // cache (#256) BEFORE moving `auth` into the delta below.

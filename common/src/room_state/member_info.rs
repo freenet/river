@@ -36,6 +36,34 @@ impl MemberInfoV1 {
     /// all agree. (`post_apply_cleanup` additionally collapses duplicates via
     /// [`Self::dedup_to_canonical`] once cleanup runs, but reads must not depend
     /// on that having happened yet.)
+    /// The record that publishes `self_sk`'s post-quantum key, when this
+    /// member's canonical record exists but carries no key or a different
+    /// one: the same record (nickname, sealed or not, and deputies copied
+    /// as they are) at the next version, re-signed. `None` when the record
+    /// is absent (the stranded-member heal builds one, with the key) or
+    /// already right, and at `u32::MAX`. Members who joined before
+    /// freenet/river#43 publish their key through this; until they do they
+    /// get no new room secrets and no DMs (Ian, 2026-12-03).
+    #[cfg(feature = "pq-kem")]
+    pub fn kem_key_upgrade(&self, self_sk: &SigningKey) -> Option<AuthorizedMemberInfo> {
+        let held = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
+        let wanted = crate::pq_kem::published_kem_public_key(self_sk);
+        if held.member_info.kem_public_key == wanted {
+            return None;
+        }
+        let mut info = held.member_info.clone();
+        info.version = info.version.checked_add(1)?;
+        info.kem_public_key = wanted;
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
+    /// The post-quantum KEM public key in `member_id`'s canonical record, if
+    /// it published one: the key DMs and room secrets are sealed to.
+    pub fn kem_public_key_of(&self, member_id: MemberId) -> Option<&[u8]> {
+        self.canonical(member_id)
+            .and_then(|i| i.member_info.kem_public_key.as_deref())
+    }
+
     pub fn canonical(&self, member_id: MemberId) -> Option<&AuthorizedMemberInfo> {
         // The FIRST maximum wins, matching [`Self::dedup_to_canonical`] and
         // `apply_delta` (both replace only on strict `>`). `Iterator::max_by_key`

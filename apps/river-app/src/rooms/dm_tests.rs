@@ -76,7 +76,16 @@ impl Room {
     }
 
     fn send_bytes(&mut self, from: u8, to: u8, ts: u64, body: &[u8]) -> AuthorizedDirectMessage {
-        let m = compose_direct_message(&sk(from), &vk(to), &vk(OWNER), ts, ts, body).unwrap();
+        let m = compose_direct_message(
+            &sk(from),
+            &vk(to),
+            Some(&river_core::pq_kem::member_kem_public(&sk(to)).to_bytes()),
+            &vk(OWNER),
+            ts,
+            ts,
+            body,
+        )
+        .unwrap();
         self.dms.messages.push(m.clone());
         m
     }

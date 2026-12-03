@@ -103,6 +103,7 @@ fn deliver(
     let m = compose_direct_message(
         from,
         &to.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(to).to_bytes()),
         &f.owner.verifying_key(),
         ts,
         ts,

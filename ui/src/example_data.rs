@@ -560,7 +560,7 @@ fn create_room_with_owner(
                     (owner_name + " \u{1F6E1}\u{1F451}").into_bytes(),
                 ),
                 deputies: vec![other_member_id],
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(owner_sk),
             },
             owner_sk,
         ));
@@ -587,7 +587,7 @@ fn create_room_with_owner(
                     version: 0,
                     preferred_nickname: SealedBytes::public(self_name.into_bytes()),
                     deputies: Vec::new(),
-                    kem_public_key: None,
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(&self_sk),
                 },
                 &self_sk,
             ));
@@ -629,7 +629,7 @@ fn create_room_with_owner(
                 version: 0,
                 preferred_nickname: SealedBytes::public(deputy_nickname.clone().into_bytes()),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&other_member_sk),
             },
             &other_member_sk,
         ));
@@ -664,7 +664,7 @@ fn create_room_with_owner(
                     confusable_variant(&deputy_nickname).into_bytes(),
                 ),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&impostor_sk),
             },
             &impostor_sk,
         ));

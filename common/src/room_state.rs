@@ -336,6 +336,24 @@ pub struct ChatRoomStateV1 {
 }
 
 impl ChatRoomStateV1 {
+    /// The verifying key of `member_id`: the owner's from `parameters`, a
+    /// member's from its member record. What a client passes to
+    /// `open_direct_message` as the sender's key.
+    pub fn verifying_key_of(
+        &self,
+        member_id: MemberId,
+        parameters: &ChatRoomParametersV1,
+    ) -> Option<VerifyingKey> {
+        if member_id == parameters.owner_id() {
+            return Some(parameters.owner);
+        }
+        self.members
+            .members
+            .iter()
+            .find(|m| m.member.id() == member_id)
+            .map(|m| m.member.member_vk)
+    }
+
     /// Whole-state merge: fold `other_state` into `self`.
     ///
     /// This deliberately SHADOWS [`ComposableState::merge`]. Rust resolves
