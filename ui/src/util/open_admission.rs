@@ -64,8 +64,8 @@ pub fn default_policy(max_recent_messages: usize, epoch: u32) -> PublicRoomPolic
 pub const MIN_USER_BANS_WHEN_OPEN: usize = 100;
 
 /// Whether this build lets an owner OPEN admission (the create-room checkbox,
-/// and turning the policy on in room details). Off until the open-admission
-/// launch; see the `open-admission-ui` feature in `ui/Cargo.toml`. Closing an
+/// and turning the policy on in room details). On in published builds through the
+/// `open-admission-ui` default feature in `ui/Cargo.toml`. Closing an
 /// already open room is never gated.
 pub const OPEN_ACTIONS_ENABLED: bool = cfg!(feature = "open-admission-ui");
 
@@ -501,8 +501,8 @@ mod tests {
         assert!(show_edit_control(&PrivacyMode::Public, true, false, true));
     }
 
-    // A release build must not offer a way to open admission. Runs in the
-    // featureless unit-test run CI does, and is compiled out when the feature is on.
+    // The gated-off shape (`--no-default-features`, which CI and `cargo make test-ui`
+    // run) must not offer a way to open admission; compiled out when the feature is on.
     #[cfg(not(feature = "open-admission-ui"))]
     #[test]
     fn a_featureless_build_has_the_open_actions_off() {
@@ -515,11 +515,11 @@ mod tests {
         assert!(std::hint::black_box(OPEN_ACTIONS_ENABLED));
     }
 
-    /// The feature must stay out of the defaults that a release build uses:
-    /// `ui/Cargo.toml`'s `default` and the base `UI_FEATURES` in `Makefile.toml`.
-    /// (To launch, add it to `default`, and update this pin with that change.)
+    /// Published builds must have the feature: it is in `ui/Cargo.toml`'s `default`,
+    /// and no task that builds a release bundle turns default features off (a
+    /// `--no-default-features` in `Makefile.toml` would silently launch without it).
     #[test]
-    fn the_release_defaults_leave_the_feature_off() {
+    fn the_release_defaults_turn_the_feature_on() {
         let cargo = include_str!("../../Cargo.toml");
         // The whole `default = [...]` array, however it is laid out.
         let start = cargo
@@ -537,47 +537,27 @@ mod tests {
             .expect("the `default` array is closed")
             + start;
         let default = &cargo[start..=end];
-        assert!(!default.contains("open-admission-ui"), "{default}");
-        // Every task in Makefile.toml that sets `UI_FEATURES` and is not an
-        // example/test build (no `example-data`) must leave the feature off; this
-        // covers the base value and each task's own `env`. A positive control
-        // checks that the example builds do turn it on, so the scan reads real lines.
+        assert!(default.contains("\"open-admission-ui\""), "{default}");
+        // No build task may drop the defaults. `cargo test` lines are exempt: the
+        // tests build the gated-off shape on purpose.
         let makefile = include_str!("../../../Makefile.toml");
-        let mut release_shaped = 0;
-        let mut with_feature = 0;
-        for line in makefile.lines().filter(|l| l.contains("UI_FEATURES =")) {
-            let value = line
-                .split("UI_FEATURES =")
-                .nth(1)
-                .and_then(|rest| rest.split('"').nth(1))
-                .unwrap_or_else(|| panic!("cannot read UI_FEATURES from `{line}`"));
-            if value.split(',').any(|f| f.trim() == "open-admission-ui") {
-                with_feature += 1;
-                assert!(
-                    value.contains("example-data"),
-                    "only example builds may turn on open-admission-ui: `{line}`"
-                );
-            } else if !value.contains("example-data") {
-                release_shaped += 1;
-            }
-        }
-        // Any other mention of the feature in a task (an `args` list, a script) must
-        // belong to an example build too; test runs (`cargo test ...`) are exempt.
         for line in makefile.lines().filter(|l| {
-            l.contains("open-admission-ui")
-                && !l.contains("UI_FEATURES =")
+            l.contains("no-default-features")
                 && !l.trim_start().starts_with('#')
                 && !l.trim_start().starts_with("cargo test")
         }) {
-            assert!(
-                line.contains("example-data"),
-                "only example builds may pass open-admission-ui: `{line}`"
-            );
+            panic!("a Makefile.toml task drops the default features: `{line}`");
         }
-        assert!(release_shaped >= 2, "the scan saw the release-shaped tasks");
-        assert!(with_feature >= 2, "the scan saw the example builds");
         // Positive control: the feature exists, so the pins above scan something real.
         assert!(cargo.contains("open-admission-ui = []"));
+        assert!(
+            makefile
+                .lines()
+                .filter(|l| l.contains("UI_FEATURES ="))
+                .count()
+                >= 2,
+            "the scan saw the UI_FEATURES lines"
+        );
     }
 
     #[test]

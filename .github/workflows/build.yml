@@ -274,7 +274,8 @@ jobs:
       # windowing Playwright specs would pass CI silently.
       run: |
         cargo test -p river-ui --bins --features example-data,no-sync
-        cargo test -p river-ui --bins --features example-data,no-sync,open-admission-ui
+        cargo test -p river-ui --bins --no-default-features
+        cargo test -p river-ui --bins --no-default-features --features example-data,no-sync
 
     - name: Test chat-delegate (delegate dispatch, CAS envelopes, room subscription)
       env:
@@ -545,7 +546,8 @@ jobs:
       working-directory: ./ui/tests
       env:
         PLAYWRIGHT_BASE_URL: http://127.0.0.1:8082
-        # The bundle above is built with `open-admission-ui`; the "Anyone can join"
+        # The bundle above has `open-admission-ui` from the crate's default
+        # features, the same as the published build; the "Anyone can join"
         # specs fail rather than skip if it is missing.
         RIVER_EXPECT_OPEN_ADMISSION_UI: "1"
 

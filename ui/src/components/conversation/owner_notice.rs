@@ -25,8 +25,10 @@
 //!
 //! A dismissal is for one instance of a condition: a full pool is identified by
 //! its newcomers and the time of their OLDEST message (a pool that refills has a
-//! newer oldest message; more messages from the same newcomers do not change it,
-//! so a flood cannot keep bringing the notice back), a spike by its newest ban.
+//! newer oldest message; more messages from the same newcomers do not change it
+//! until a newcomer passes its cap of `PROVISIONAL_MESSAGES_PER_AUTHOR` (2)
+//! messages, when its oldest message drops and the instance moves, so messages
+//! past the cap can bring the notice back), a spike by its newest ban.
 //!
 //! A flood of newcomers whose messages are dated at the current time is not
 //! refused: each new message pushes the oldest newcomer out (the contract answers
@@ -151,7 +153,9 @@ pub(crate) struct SlotUse {
     pub(crate) quota: usize,
     /// The newcomers in the pool and their OLDEST message's time, as one number
     /// (an order-free sum of their ids' hashes plus the time): the instance of a
-    /// full pool.
+    /// full pool. More messages from the same newcomers leave it unchanged, until
+    /// a newcomer passes its 2-message cap: its oldest message then drops, the
+    /// oldest time changes, and the instance moves.
     pub(crate) who: u64,
 }
 
@@ -351,8 +355,9 @@ pub(crate) const TURNOVER_FLOOR: usize = 8;
 /// of [`MAX_PROVISIONAL_CEILING`]), so the count can always pass it.
 const MAX_DEPARTURES: usize = 64;
 /// The most newcomers one snapshot may add to the count. A real flood arrives
-/// one join per network update; a jump of several at once is a returning tab or
-/// a state replaced by the network, not evidence of a flood.
+/// one join per network update (an assumption about how updates arrive, not
+/// something the UI can verify); a jump of several at once is treated as a
+/// returning tab or a state replaced by the network, not evidence of a flood.
 pub(crate) const MAX_PER_SNAPSHOT: usize = 2;
 /// Newcomers remembered per room as in the slots. The contract holds at most
 /// [`MAX_PROVISIONAL_CEILING`]; this only bounds memory if a state holds more.
@@ -1809,7 +1814,8 @@ mod tests {
 
     /// The review's case: six newcomers chatting in turn, each posting the two
     /// messages one newcomer may hold, so five fit and each post pushes the
-    /// oldest out, and it rejoins on its next post without a new puzzle. Many
+    /// oldest out, and a real newcomer rejoins on its next post without a new puzzle
+    /// (this test's `join` helper solves one on every call, to build a valid entry). Many
     /// departures, six newcomers: not a flood.
     #[test]
     fn newcomers_chatting_in_turn_are_not_a_flood() {

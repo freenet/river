@@ -1,9 +1,10 @@
 //! Banning a newcomer (a provisional member) from a message's menu.
 //!
 //! A newcomer who was admitted by proof of work, and has not been invited,
-//! has no member record, so the member panel cannot ban them. Their messages
-//! are the only handle, which is why the ban lives on the message menu (the
-//! desktop action cluster and the mobile sheet).
+//! has no member record, so the member list cannot ban them as a member. Their
+//! messages are one handle, which is why the ban lives on the message menu (the
+//! desktop action cluster and the mobile sheet). The members panel's Newcomers
+//! group also has a Ban button (`members.rs`) that bans the same way.
 //!
 //! Who may issue the ban is decided by the contract, in `provisional_step`
 //! (P1, `common/src/room_state/provisional.rs`): the owner signs with the
