@@ -17,7 +17,7 @@ use clap::Subcommand;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use river_core::chat_delegate::OutboundDmEntry;
 use river_core::room_state::direct_messages::{
-    advance_recipient_purges, compose_direct_message, open_direct_message, PurgeToken,
+    advance_recipient_purges, compose_direct_message, open_direct_message_in, PurgeToken,
     MAX_DM_MESSAGES_PER_PAIR,
 };
 use river_core::room_state::dm_body::{decode_body, encode_body, DirectMessageBody, InvitePayload};
@@ -320,9 +320,12 @@ async fn deliver_dm(
     // Pinned by `dm_send_has_no_client_side_pair_cap_guard`.
 
     let now = unix_now()?;
+    // v2 only: a recipient with no published post-quantum key is refused
+    // (`NO_PQ_KEY_REFUSAL`), never sent X25519-only.
     let auth = compose_direct_message(
         signing_key,
         &recipient_vk,
+        room_state.member_info.kem_public_key_of(recipient_id),
         &room_owner_key,
         now,
         now,
@@ -658,7 +661,7 @@ async fn execute_list(
         // before — the cache stores the user-facing string regardless of
         // wire shape.
         let (body_str, is_invite) = if is_self_recipient {
-            match open_direct_message(&signing_key, msg) {
+            match open_direct_message_in(&room_state, &room_owner_key, &signing_key, msg) {
                 Ok(bytes) => match decode_body(&bytes) {
                     Ok(body) => {
                         let invite = matches!(body, DirectMessageBody::Invite(_));
@@ -935,7 +938,7 @@ async fn execute_accept(
 
     let room_state = api.get_room(&room_owner_key, false).await?;
 
-    let invites = collect_inbound_invites(&room_state, &signing_key, from);
+    let invites = collect_inbound_invites(&room_state, &room_owner_key, &signing_key, from);
     if invites.is_empty() {
         return Err(match from {
             Some(f) => anyhow!(
@@ -1120,6 +1123,7 @@ struct InboundInvite {
 /// single corrupt entry shouldn't block accepting a valid invitation.
 fn collect_inbound_invites(
     state: &ChatRoomStateV1,
+    room_owner_vk: &VerifyingKey,
     signing_key: &SigningKey,
     from_filter: Option<&str>,
 ) -> Vec<InboundInvite> {
@@ -1134,7 +1138,7 @@ fn collect_inbound_invites(
                 continue;
             }
         }
-        let Ok(bytes) = open_direct_message(signing_key, msg) else {
+        let Ok(bytes) = open_direct_message_in(state, room_owner_vk, signing_key, msg) else {
             continue;
         };
         let Ok(body) = decode_body(&bytes) else {
@@ -1906,7 +1910,16 @@ mod tests {
         body: &[u8],
         ts: u64,
     ) -> river_core::room_state::direct_messages::AuthorizedDirectMessage {
-        compose_direct_message(sender, &me.verifying_key(), carrier_owner, ts, ts, body).unwrap()
+        compose_direct_message(
+            sender,
+            &me.verifying_key(),
+            Some(&river_core::pq_kem::member_kem_public(me).to_bytes()),
+            carrier_owner,
+            ts,
+            ts,
+            body,
+        )
+        .unwrap()
     }
 
     fn invite_body(target_owner_vk: VerifyingKey, payload_bytes: Vec<u8>) -> Vec<u8> {
@@ -1932,7 +1945,20 @@ mod tests {
         let target_b = key(21).verifying_key();
         let ts = unix_now().unwrap();
 
+        // Senders are members of the carrier room (owner `key(10)`), as in a
+        // real room: opening a DM resolves the sender's key from the state.
         let mut state = ChatRoomStateV1::default();
+        let carrier_id = MemberId::from(&carrier);
+        for invitee in [&me, &alice, &bob, &other] {
+            state.members.members.push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: carrier_id,
+                    invited_by: carrier_id,
+                    member_vk: invitee.verifying_key(),
+                },
+                &key(10),
+            ));
+        }
         // Invite DM to me from Alice (target room A).
         state.direct_messages.messages.push(dm_to_me(
             &alice,
@@ -1964,12 +1990,12 @@ mod tests {
         ));
 
         // No filter: both invites addressed to me, none of the noise.
-        let all = collect_inbound_invites(&state, &me, None);
+        let all = collect_inbound_invites(&state, &carrier, &me, None);
         assert_eq!(all.len(), 2, "should find Alice's and Bob's invites only");
 
         // `--from` Alice's MemberId prefix: just her invite.
         let alice_id = MemberId::from(&alice.verifying_key()).to_string();
-        let from_alice = collect_inbound_invites(&state, &me, Some(&alice_id[..8]));
+        let from_alice = collect_inbound_invites(&state, &carrier, &me, Some(&alice_id[..8]));
         assert_eq!(from_alice.len(), 1);
         assert_eq!(
             from_alice[0].payload.room_owner_vk, target_a,
@@ -1977,7 +2003,7 @@ mod tests {
         );
 
         // `--from` a prefix matching nobody: empty.
-        assert!(collect_inbound_invites(&state, &me, Some("zzzzzzzz")).is_empty());
+        assert!(collect_inbound_invites(&state, &carrier, &me, Some("zzzzzzzz")).is_empty());
     }
 
     /// `decode_invitation_from_payload` round-trips a matching invitation and

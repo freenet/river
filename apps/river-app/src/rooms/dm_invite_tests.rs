@@ -31,6 +31,11 @@ fn them() -> SigningKey {
     SigningKey::from_bytes(&[3; 32])
 }
 
+/// The user (seed 2), who sends every message `prepare` makes.
+fn sender_vk() -> ed25519_dalek::VerifyingKey {
+    SigningKey::from_bytes(&[2; 32]).verifying_key()
+}
+
 fn them_id() -> MemberId {
     MemberId::from(&them().verifying_key())
 }
@@ -69,6 +74,12 @@ fn state(f: &Fixture, name: &str) -> ChatRoomStateV1 {
     };
     state.members.members.push(member(f, &f.me));
     state.members.members.push(member(f, &them()));
+    // Each publishes the key DMs are sealed to, as a real client does.
+    state.member_info.member_info.push(f.nickname(&f.me, "Me"));
+    state
+        .member_info
+        .member_info
+        .push(f.nickname(&them(), "Them"));
     state.recent_messages.messages = vec![
         f.message(
             &f.me,
@@ -124,7 +135,7 @@ fn the_message(delta: &ChatRoomStateV1Delta) -> AuthorizedDirectMessage {
 
 /// The invitation the message carries, opened as the recipient does.
 fn invitation_in(message: &AuthorizedDirectMessage) -> (InvitePayload, Invitation) {
-    let opened = open_direct_message(&them(), message).expect("sealed to them");
+    let opened = open_direct_message(&them(), &sender_vk(), message).expect("sealed to them");
     let DirectMessageBody::Invite(payload) = decode_body(&opened).expect("a body") else {
         panic!("an invitation");
     };
@@ -143,7 +154,7 @@ fn the_message_is_the_web_uis_structured_body_sealed_to_the_recipient() {
         prepare(&carrier, &target, them_id(), Some("  come along  "), BASE).expect("prepared");
 
     // The recipient opens it with their key and finds `0x80` + CBOR, as `encode_body` writes it.
-    let opened = open_direct_message(&them(), &message).unwrap();
+    let opened = open_direct_message(&them(), &sender_vk(), &message).unwrap();
     assert_eq!(opened[0], DM_BODY_MAGIC);
     let (payload, invitation) = invitation_in(&message);
     assert_eq!(payload.room_owner_vk, tf.owner.verifying_key());
@@ -185,7 +196,9 @@ fn the_message_is_the_web_uis_structured_body_sealed_to_the_recipient() {
         )
         .unwrap();
     // The sender cannot open their own.
-    assert!(open_direct_message(&SigningKey::from_bytes(&[2; 32]), &message).is_err());
+    assert!(
+        open_direct_message(&SigningKey::from_bytes(&[2; 32]), &sender_vk(), &message).is_err()
+    );
 }
 
 #[test]
@@ -415,6 +428,7 @@ fn deliver(
     let m = compose_direct_message(
         &them(),
         &SigningKey::from_bytes(&[2; 32]).verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&SigningKey::from_bytes(&[2; 32])).to_bytes()),
         &carrier.stored.owner_vk,
         ts,
         ts,
@@ -570,9 +584,11 @@ fn only_a_verified_invitation_to_the_user_from_the_named_sender_opens() {
     assert!(open(&keyless, them_id(), &token).is_err());
     // A message to someone else cannot be opened by the user.
     let mut elsewhere = carrier.clone();
+    let owner_sk = Fixture::new().owner;
     let m = compose_direct_message(
         &them(),
         &carrier.stored.owner_vk,
+        Some(&river_core::pq_kem::member_kem_public(&owner_sk).to_bytes()),
         &carrier.stored.owner_vk,
         BASE + 5,
         BASE + 5,

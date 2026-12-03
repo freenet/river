@@ -89,7 +89,9 @@ impl Fixture {
                 version: 0,
                 preferred_nickname: self.seal(name),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                // A real client publishes its key beside its nickname, and the DM send path
+                // reads the recipient's from here.
+                kem_public_key: Some(river_core::pq_kem::member_kem_public(who).to_bytes()),
             },
             who,
         )

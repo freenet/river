@@ -35,6 +35,7 @@ fn messages(f: &Fixture, n: u64) -> Vec<AuthorizedDirectMessage> {
             compose_direct_message(
                 &f.owner,
                 &f.me.verifying_key(),
+                Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
                 &f.owner.verifying_key(),
                 ts,
                 ts,

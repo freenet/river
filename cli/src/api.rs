@@ -2781,7 +2781,7 @@ fn build_new_room_state(
         version: 0,
         preferred_nickname: seal(nickname.as_bytes()),
         deputies: Vec::new(),
-        kem_public_key: None,
+        kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
     };
     room_state
         .member_info
@@ -4393,7 +4393,7 @@ impl ApiClient {
                 version: 0,
                 preferred_nickname: sealed,
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
             };
             let authorized_info =
                 river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
@@ -5068,7 +5068,7 @@ impl ApiClient {
             // member_info (and any deputy grants) was already cleaned up; they
             // re-appoint deputies after rejoining if desired. (#410)
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
         };
         let authorized_info = AuthorizedMemberInfo::new_with_member_key(member_info, signing_key);
 
@@ -6572,7 +6572,7 @@ impl ApiClient {
             version: current_version + 1,
             preferred_nickname: sealed_nickname,
             deputies: existing_deputies,
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&signing_key),
         };
 
         // Sign with our member key
@@ -6916,7 +6916,7 @@ impl ApiClient {
             version: current_version + 1,
             preferred_nickname,
             deputies,
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&signing_key),
         };
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);

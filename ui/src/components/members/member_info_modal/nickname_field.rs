@@ -234,7 +234,7 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                         // Preserved from the CANONICAL base, not the stale
                         // prop, for the same reason as the version above.
                         deputies: canonical_base.member_info.deputies.clone(),
-                        kem_public_key: None,
+                        kem_public_key: river_core::pq_kem::published_kem_public_key(&signing_key),
                     };
                     let new_authorized_member_info =
                         AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);

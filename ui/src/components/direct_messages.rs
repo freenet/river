@@ -351,6 +351,7 @@ pub async fn send_structured_dm(
         self_sk: ed25519_dalek::SigningKey,
         self_id: MemberId,
         peer_vk: VerifyingKey,
+        peer_kem_key: Option<Vec<u8>>,
         rejoin_members: Option<river_core::room_state::member::MembersDelta>,
         rejoin_member_info: Option<Vec<river_core::room_state::member_info::AuthorizedMemberInfo>>,
     }
@@ -416,10 +417,18 @@ pub async fn send_structured_dm(
             if !self_in_members && rejoin_members.is_none() {
                 return PreflightOutcome::Reject(SendDmOutcome::SenderMissingRejoin);
             }
+            // Sealed to the peer's post-quantum key; with none the compose
+            // below refuses (`NO_PQ_KEY_REFUSAL`), never sends X25519-only.
+            let peer_kem_key = room_data
+                .room_state
+                .member_info
+                .kem_public_key_of(peer)
+                .map(<[u8]>::to_vec);
             PreflightOutcome::Ready(Box::new(PreflightSnapshot {
                 self_sk,
                 self_id,
                 peer_vk,
+                peer_kem_key,
                 rejoin_members,
                 rejoin_member_info,
             }))
@@ -440,6 +449,7 @@ pub async fn send_structured_dm(
         self_sk,
         self_id,
         peer_vk,
+        peer_kem_key,
         rejoin_members,
         rejoin_member_info,
     } = snapshot;
@@ -452,7 +462,15 @@ pub async fn send_structured_dm(
     let plaintext_summary = summarise_body_for_outbound_cache(&body);
 
     let now = unix_now();
-    let auth = match compose_direct_message(&self_sk, &peer_vk, &room, now, now, &body_bytes) {
+    let auth = match compose_direct_message(
+        &self_sk,
+        &peer_vk,
+        peer_kem_key.as_deref(),
+        &room,
+        now,
+        now,
+        &body_bytes,
+    ) {
         Ok(a) => a,
         Err(e) => return SendDmOutcome::BodyTooLargeOrEncodeFailed(e),
     };

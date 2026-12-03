@@ -61,7 +61,16 @@ impl Fixture {
     }
 
     pub(super) fn compose(&mut self, from: u8, to: u8, ts: u64, body: &[u8]) {
-        let m = compose_direct_message(&sk(from), &vk(to), &vk(OWNER), ts, ts, body).unwrap();
+        let m = compose_direct_message(
+            &sk(from),
+            &vk(to),
+            Some(&river_core::pq_kem::member_kem_public(&sk(to)).to_bytes()),
+            &vk(OWNER),
+            ts,
+            ts,
+            body,
+        )
+        .unwrap();
         if from == ME {
             // The user's own words are cached under the token, as the web UI caches them.
             let text = String::from_utf8_lossy(body).into_owned();
@@ -2221,7 +2230,7 @@ fn every_composer_scene_draws_its_content() {
         (
             "chat-dm-near-limit",
             &["dm-byte-counter"],
-            &["/32512"],
+            &["/31062"],
             &["dm-error"],
         ),
         (

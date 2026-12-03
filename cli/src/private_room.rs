@@ -306,6 +306,12 @@ pub fn build_member_info_heal(
     self_nickname: Option<&str>,
 ) -> Option<AuthorizedMemberInfo> {
     let self_vk = self_sk.verifying_key();
+    // A record without our post-quantum key (one signed before
+    // freenet/river#43) is re-published with it, the owner's included, as the
+    // UI's `RoomData::build_member_info_heal` does.
+    if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+        return Some(upgraded);
+    }
     if self_vk == *owner_vk {
         return None; // the owner's member_info is managed separately
     }
@@ -390,7 +396,7 @@ pub fn build_member_info_heal(
         version: 0,
         preferred_nickname: sealed,
         deputies: Vec::new(),
-        kem_public_key: None,
+        kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
     };
     Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
 }
@@ -944,7 +950,7 @@ mod tests {
             version: 0,
             preferred_nickname: sealed,
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(member_sk),
         };
         state
             .member_info
@@ -1015,6 +1021,45 @@ mod tests {
             healed.member_info.preferred_nickname.declared_len(),
             "Alice".len()
         );
+    }
+
+    /// A record signed before freenet/river#43 (no post-quantum key) is
+    /// re-published at the next version with the key, the sealed nickname
+    /// copied as it is. The owner's too.
+    #[test]
+    fn heal_publishes_the_kem_key_on_a_record_without_one() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Public);
+        add_member(&mut state, &owner, &member);
+        for sk in [&member, &owner] {
+            add_member_info(&mut state, sk, SealedBytes::public(b"Alice".to_vec()));
+            let held = state.member_info.member_info.last_mut().unwrap();
+            held.member_info.kem_public_key = None;
+            *held = AuthInfo::new_with_member_key(held.member_info.clone(), sk);
+        }
+        for sk in [&member, &owner] {
+            let healed = build_member_info_heal(
+                &state,
+                sk,
+                &owner.verifying_key(),
+                &HashMap::new(),
+                Some("Alice"),
+            )
+            .expect("a keyless record is upgraded");
+            assert_eq!(healed.member_info.version, 1);
+            assert_eq!(
+                healed.member_info.kem_public_key,
+                river_core::pq_kem::published_kem_public_key(sk)
+            );
+            assert_eq!(
+                healed.member_info.preferred_nickname,
+                SealedBytes::public(b"Alice".to_vec())
+            );
+            healed
+                .verify_signature_with_key(&sk.verifying_key())
+                .expect("self-signed");
+        }
     }
 
     /// Self already has a `member_info` entry → nothing to heal (returns

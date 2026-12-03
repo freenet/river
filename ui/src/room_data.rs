@@ -1556,7 +1556,7 @@ impl RoomData {
             version: next_version,
             preferred_nickname: current_self.member_info.preferred_nickname.clone(),
             deputies,
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&self_sk),
         };
         let authorized = AuthorizedMemberInfo::new_with_member_key(new_info, &self_sk);
 
@@ -1697,7 +1697,7 @@ impl RoomData {
                             version: existing_version,
                             preferred_nickname,
                             deputies: Vec::new(),
-                            kem_public_key: None,
+                            kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
                         },
                         self_sk,
                     )
@@ -1754,6 +1754,12 @@ impl RoomData {
         // for a private room whose secret has not arrived.
         let self_sk = self.signing_key()?;
         let self_vk = self_sk.verifying_key();
+        // A record without our post-quantum key (one signed before
+        // freenet/river#43) is re-published with it, the owner's included:
+        // without it nobody can send us DMs, nor (a member) new room secrets.
+        if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+            return Some(upgraded);
+        }
         if self_vk == self.owner_vk {
             return None; // the owner's member_info is managed separately
         }
@@ -1819,7 +1825,7 @@ impl RoomData {
                 version: 0,
                 preferred_nickname: seal_bytes(nickname.as_bytes(), &secret, version),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
             };
             return Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk));
         }
@@ -1842,7 +1848,7 @@ impl RoomData {
             version: 0,
             preferred_nickname: SealedBytes::public(nickname.into_bytes()),
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
         };
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
     }
@@ -6230,7 +6236,7 @@ mod tests {
             version: 0,
             preferred_nickname: SealedBytes::public(b"Present".to_vec()),
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&invitee_sk),
         };
         network_state
             .member_info
@@ -6238,6 +6244,47 @@ mod tests {
             .push(AuthorizedMemberInfo::new_with_member_key(info, &invitee_sk));
 
         assert!(room.build_member_info_heal(&network_state).is_none());
+    }
+
+    /// A record signed before freenet/river#43 carries no post-quantum key:
+    /// the heal re-publishes it at the next version with the key, nickname
+    /// copied as it is, so the member can be sent secrets and DMs.
+    #[test]
+    fn build_member_info_heal_publishes_the_kem_key_on_a_keyless_record() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let invitee_sk = SigningKey::generate(&mut rng);
+        let invitee_vk = invitee_sk.verifying_key();
+
+        let room = make_rejoin_test_room(&owner_sk, &invitee_sk, true);
+        let mut network_state = room.room_state.clone();
+        let info = MemberInfo {
+            member_id: MemberId::from(&invitee_vk),
+            version: 3,
+            preferred_nickname: SealedBytes::public(b"Present".to_vec()),
+            deputies: Vec::new(),
+            kem_public_key: None,
+        };
+        network_state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(info, &invitee_sk));
+
+        let healed = room
+            .build_member_info_heal(&network_state)
+            .expect("a keyless record is upgraded");
+        assert_eq!(healed.member_info.version, 4);
+        assert_eq!(
+            healed.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&invitee_sk)
+        );
+        assert_eq!(
+            healed.member_info.preferred_nickname,
+            SealedBytes::public(b"Present".to_vec())
+        );
+        healed
+            .verify_signature_with_key(&invitee_vk)
+            .expect("self-signed");
     }
 
     #[test]

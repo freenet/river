@@ -1796,9 +1796,13 @@ fn apply_delta_evicts_the_oldest_to_admit_a_newer_message_at_the_pair_cap() {
 // (#243 — helpers that UI + riverctl share so wire bytes are identical)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "ecies-randomized")]
+#[cfg(feature = "pq-kem-randomized")]
 mod end_to_end_helpers {
     use super::*;
+
+    fn kem(sk: &ed25519_dalek::SigningKey) -> Vec<u8> {
+        river_core::pq_kem::member_kem_public(sk).to_bytes()
+    }
     use river_core::room_state::direct_messages::{
         advance_recipient_purges, compose_direct_message, open_direct_message,
     };
@@ -1812,8 +1816,16 @@ mod end_to_end_helpers {
         // Alice encrypts + signs a body to Bob.
         let body = b"hello bob, this is alice";
         let now = 1_700_000_000;
-        let auth = compose_direct_message(&f.alice_sk, &bob_vk, &f.params.owner, now, now, body)
-            .expect("compose_direct_message");
+        let auth = compose_direct_message(
+            &f.alice_sk,
+            &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
+            &f.params.owner,
+            now,
+            now,
+            body,
+        )
+        .expect("compose_direct_message");
 
         // Sender signature must validate against alice's vk.
         auth.verify_signature(&alice_vk, &f.params.owner)
@@ -1825,11 +1837,54 @@ mod end_to_end_helpers {
         state.verify(&state, &f.params).expect("state must verify");
 
         // Bob can read it back.
-        let plaintext = open_direct_message(&f.bob_sk, &auth).expect("bob decrypts");
+        let plaintext = open_direct_message(&f.bob_sk, &alice_vk, &auth).expect("bob decrypts");
         assert_eq!(plaintext, body);
 
         // Carol can NOT read it.
-        assert!(open_direct_message(&f.carol_sk, &auth).is_err());
+        assert!(open_direct_message(&f.carol_sk, &alice_vk, &auth).is_err());
+    }
+
+    /// No X25519-only fallback (Ian, 2026-12-03): with no published key the
+    /// DM is refused, and the error is the one clients match on.
+    #[test]
+    fn compose_refuses_a_recipient_without_a_pq_key() {
+        use river_core::room_state::direct_messages::NO_PQ_KEY_REFUSAL;
+        let f = make_fixture();
+        let err = compose_direct_message(
+            &f.alice_sk,
+            &f.bob_sk.verifying_key(),
+            None,
+            &f.params.owner,
+            1,
+            1,
+            b"hi",
+        )
+        .unwrap_err();
+        assert_eq!(err, NO_PQ_KEY_REFUSAL);
+    }
+
+    /// A v1 (X25519) DM from before the change still opens, so history
+    /// stays readable.
+    #[test]
+    fn a_v1_dm_still_opens() {
+        let f = make_fixture();
+        let envelope = river_core::ecies::seal_dm_for_recipient(&f.bob_sk.verifying_key(), b"old");
+        let alice = MemberId::from(&f.alice_sk.verifying_key());
+        let bob = MemberId::from(&f.bob_sk.verifying_key());
+        let auth = river_core::room_state::direct_messages::sign_direct_message(
+            &f.alice_sk,
+            alice,
+            bob,
+            &f.params.owner,
+            1,
+            envelope,
+        )
+        .unwrap();
+        assert!(!river_core::pq_dm::is_dm_v2(&auth.message.ciphertext));
+        assert_eq!(
+            open_direct_message(&f.bob_sk, &f.alice_sk.verifying_key(), &auth).unwrap(),
+            b"old"
+        );
     }
 
     #[test]
@@ -1839,6 +1894,7 @@ mod end_to_end_helpers {
         let err = compose_direct_message(
             &f.alice_sk,
             &alice_vk,
+            Some(kem(&f.alice_sk).as_slice()),
             &f.params.owner,
             1,
             1,
@@ -1857,6 +1913,7 @@ mod end_to_end_helpers {
         let err = compose_direct_message(
             &f.alice_sk,
             &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
             &f.params.owner,
             future,
             now,
@@ -1873,8 +1930,16 @@ mod end_to_end_helpers {
         // MAX_DM_CIPHERTEXT_BYTES applies to the envelope; build a body
         // big enough that even with overhead removed it overflows the cap.
         let body = vec![0xAB; MAX_DM_CIPHERTEXT_BYTES + 1];
-        let err =
-            compose_direct_message(&f.alice_sk, &bob_vk, &f.params.owner, 1, 1, &body).unwrap_err();
+        let err = compose_direct_message(
+            &f.alice_sk,
+            &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
+            &f.params.owner,
+            1,
+            1,
+            &body,
+        )
+        .unwrap_err();
         assert!(err.contains("body too large"), "{err}");
     }
 
@@ -1884,8 +1949,16 @@ mod end_to_end_helpers {
         let bob_vk = f.bob_sk.verifying_key();
 
         // Compose a DM and have Bob purge it.
-        let auth =
-            compose_direct_message(&f.alice_sk, &bob_vk, &f.params.owner, 1, 1, b"spam").unwrap();
+        let auth = compose_direct_message(
+            &f.alice_sk,
+            &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
+            &f.params.owner,
+            1,
+            1,
+            b"spam",
+        )
+        .unwrap();
         let token = auth.purge_token();
 
         let envelope1 = advance_recipient_purges(&f.bob_sk, &f.params.owner, None, [token])
@@ -1897,9 +1970,16 @@ mod end_to_end_helpers {
             .expect("envelope1 verifies");
 
         // Compose another, purge that too — version bumps and list unions.
-        let auth2 =
-            compose_direct_message(&f.alice_sk, &bob_vk, &f.params.owner, 2, 2, b"more spam")
-                .unwrap();
+        let auth2 = compose_direct_message(
+            &f.alice_sk,
+            &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
+            &f.params.owner,
+            2,
+            2,
+            b"more spam",
+        )
+        .unwrap();
         let token2 = auth2.purge_token();
 
         let envelope2 =
@@ -1922,6 +2002,7 @@ mod end_to_end_helpers {
         let auth = compose_direct_message(
             &f.alice_sk,
             &f.bob_sk.verifying_key(),
+            Some(kem(&f.bob_sk).as_slice()),
             &f.params.owner,
             1,
             1,
@@ -1946,8 +2027,16 @@ mod end_to_end_helpers {
         let bob_vk = f.bob_sk.verifying_key();
         let mut state = f.state.clone();
 
-        let auth =
-            compose_direct_message(&f.alice_sk, &bob_vk, &f.params.owner, 1, 1, b"hi").unwrap();
+        let auth = compose_direct_message(
+            &f.alice_sk,
+            &bob_vk,
+            Some(kem(&f.bob_sk).as_slice()),
+            &f.params.owner,
+            1,
+            1,
+            b"hi",
+        )
+        .unwrap();
         let delta1 = DirectMessagesDelta {
             new_messages: vec![auth.clone()],
             advanced_purges: vec![],

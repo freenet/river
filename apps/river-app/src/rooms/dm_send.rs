@@ -53,7 +53,9 @@ use crate::chat::model::Pending;
 
 /// The most bytes of text a direct message carries, as the web UI caps it
 /// (`DM_BODY_BYTE_CAP`): the contract's envelope cap less room for the encryption's overhead.
-pub const BODY_CAP: usize = MAX_DM_CIPHERTEXT_BYTES - 256;
+/// The v2 envelope (`river_core::pq_dm::DM_V2_OVERHEAD_BYTES`) plus 64 bytes for the
+/// body's CBOR framing must fit `MAX_DM_CIPHERTEXT_BYTES`.
+pub const BODY_CAP: usize = MAX_DM_CIPHERTEXT_BYTES - river_core::pq_dm::DM_V2_OVERHEAD_BYTES - 64;
 
 /// What the sender is told when the room did not keep the message.
 pub const NOT_KEPT: &str = "The room didn't keep this message. You or the person you wrote to may \
@@ -251,8 +253,23 @@ fn seal(
     let Some(sk) = &room.stored.self_sk else {
         return Err(Refusal::Blocked(Blocked::NoKey));
     };
-    let message = compose_direct_message(sk, peer_vk, &room.stored.owner_vk, now, now, body)
-        .map_err(Refusal::Compose)?;
+    // Sealed to the peer's post-quantum key. With none published the compose refuses
+    // (`NO_PQ_KEY_REFUSAL`); nothing is ever sent under X25519 alone.
+    let peer_kem_key = room
+        .stored
+        .room_state
+        .member_info
+        .kem_public_key_of(MemberId::from(peer_vk));
+    let message = compose_direct_message(
+        sk,
+        peer_vk,
+        peer_kem_key,
+        &room.stored.owner_vk,
+        now,
+        now,
+        body,
+    )
+    .map_err(Refusal::Compose)?;
     applied(room, &message)?;
     Ok(message)
 }

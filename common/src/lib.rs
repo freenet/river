@@ -24,6 +24,8 @@ pub mod migration;
 /// feature (client crates only), so the WASM builds keep byte-identical WASM.
 #[cfg(any(feature = "own-purges", test))]
 pub mod own_purges;
+#[cfg(feature = "pq-kem")]
+pub mod pq_dm;
 /// Hybrid X25519 + ML-KEM-1024 key encapsulation. Gated on `pq-kem`.
 #[cfg(feature = "pq-kem")]
 pub mod pq_kem;

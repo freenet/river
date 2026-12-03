@@ -7177,10 +7177,25 @@ fn threads_are_sent_when_they_change_and_a_room_s_messages_are_opened_only_then(
     let mut state = f.private_state();
     let (owner, me) = (f.owner.verifying_key(), f.me.verifying_key());
     for (from, to, at, text) in [(&f.owner, &me, 100, "hello"), (&f.me, &owner, 160, "mine")] {
-        state
-            .direct_messages
-            .messages
-            .push(compose_direct_message(from, to, &owner, at, at, text.as_bytes()).unwrap());
+        state.direct_messages.messages.push(
+            compose_direct_message(
+                from,
+                to,
+                Some(
+                    &river_core::pq_kem::member_kem_public(&if from == &f.owner {
+                        f.me.clone()
+                    } else {
+                        f.owner.clone()
+                    })
+                    .to_bytes(),
+                ),
+                &owner,
+                at,
+                at,
+                text.as_bytes(),
+            )
+            .unwrap(),
+        );
     }
     let mut rooms = Rooms::default();
     rooms.list.push(LiveRoom::new(f.stored(state)));
@@ -7261,7 +7276,16 @@ fn the_threads_key_follows_the_peer_s_nickname_and_the_names_of_the_rooms_an_inv
     let f = crate::rooms::room_tests::Fixture::new();
     let (owner, me) = (f.owner.verifying_key(), f.me.verifying_key());
     // Composed once: sealing is randomised, so a second composition is a different message.
-    let message = compose_direct_message(&f.owner, &me, &owner, 100, 100, b"hi").unwrap();
+    let message = compose_direct_message(
+        &f.owner,
+        &me,
+        Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
+        &owner,
+        100,
+        100,
+        b"hi",
+    )
+    .unwrap();
     let room = |nick: &str| {
         let mut state = f.private_state();
         state.direct_messages.messages.push(message.clone());
@@ -8399,7 +8423,16 @@ mod dm_saves {
         let f = crate::rooms::room_tests::Fixture::new();
         let owner = owner_of(&rooms);
         let me_vk = rooms.list[0].stored.self_verifying_key().unwrap();
-        let inbound = compose_direct_message(&f.owner, &me_vk, &owner, 777, 777, b"hi").unwrap();
+        let inbound = compose_direct_message(
+            &f.owner,
+            &me_vk,
+            Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
+            &owner,
+            777,
+            777,
+            b"hi",
+        )
+        .unwrap();
         let token = inbound.purge_token();
         rooms.list[0]
             .stored
@@ -8696,7 +8729,16 @@ mod dm_saves {
             let f = crate::rooms::room_tests::Fixture::new();
             let owner = owner_of(rooms);
             let me = rooms.list[0].stored.self_verifying_key().unwrap();
-            let m = compose_direct_message(&f.owner, &me, &owner, at, at, b"hi").unwrap();
+            let m = compose_direct_message(
+                &f.owner,
+                &me,
+                Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
+                &owner,
+                at,
+                at,
+                b"hi",
+            )
+            .unwrap();
             rooms.list[0]
                 .stored
                 .room_state
@@ -8732,7 +8774,16 @@ mod dm_saves {
         fn outbound(rooms: &mut Rooms, at: u64) {
             let f = crate::rooms::room_tests::Fixture::new();
             let owner = owner_of(rooms);
-            let m = compose_direct_message(&f.me, &owner, &owner, at, at, b"mine").unwrap();
+            let m = compose_direct_message(
+                &f.me,
+                &owner,
+                Some(&river_core::pq_kem::member_kem_public(&f.owner).to_bytes()),
+                &owner,
+                at,
+                at,
+                b"mine",
+            )
+            .unwrap();
             rooms.list[0]
                 .stored
                 .room_state
@@ -9319,7 +9370,16 @@ mod dm_saves {
             inbound(&mut rooms, 100);
             let f = crate::rooms::room_tests::Fixture::new();
             let me = rooms.list[0].stored.self_verifying_key().unwrap();
-            let m = compose_direct_message(&f.owner, &me, &owner_b, 500, 500, b"b").unwrap();
+            let m = compose_direct_message(
+                &f.owner,
+                &me,
+                Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
+                &owner_b,
+                500,
+                500,
+                b"b",
+            )
+            .unwrap();
             rooms.list[1].stored.room_state.direct_messages.messages = vec![m];
             rooms.list[1].bump_state_rev();
 
@@ -9875,6 +9935,7 @@ mod deleting_their_messages {
             let m = compose_direct_message(
                 &f.owner,
                 &f.me.verifying_key(),
+                Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
                 &f.owner.verifying_key(),
                 ts,
                 ts,
