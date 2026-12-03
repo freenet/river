@@ -97,6 +97,7 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        // Cut on a character boundary: message text is often not ASCII.
+        format!("{}…", &s[..s.floor_char_boundary(max.saturating_sub(1))])
     }
 }
