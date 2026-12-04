@@ -583,6 +583,23 @@ pub fn join(
                 invitation_secrets.get(&v).map(|s| (*s, v))
             })
             .map(|(secret, version)| seal_bytes(nickname.as_bytes(), &secret, version))
+            .or_else(|| {
+                // Only an older secret (an invitation minted before the latest rotation).
+                // The record must go out now: it publishes the post-quantum key the owner
+                // seals the current secret to. It carries the default handle, never the chosen
+                // nickname, which members banned at that rotation could read; the background
+                // record fix swaps the nickname in once the current secret arrives
+                // (`outbox::own_record_fix`).
+                let mut held =
+                    river_core::pq_secrets::secrets_for_member(sk, &owner_vk, &state.secrets);
+                for (v, s) in &invitation_secrets {
+                    held.entry(*v).or_insert(*s);
+                }
+                let (version, secret) = held.into_iter().next_back()?;
+                let placeholder =
+                    crate::chat::visual_fold::generate_default_nickname(&sk.verifying_key());
+                Some(seal_bytes(placeholder.as_bytes(), &secret, version))
+            })
     } else {
         Some(SealedBytes::public(nickname.as_bytes().to_vec()))
     };

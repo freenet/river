@@ -13,7 +13,7 @@ use freenet_scaffold::ComposableState;
 use river_core::pq_kem::{member_kem_public, parse_member_kem_public, CryptoError};
 use river_core::pq_secrets::{
     build_member_key_wrap, open_member_key_wrap, open_secret_v2, owner_distribution,
-    seal_secret_v2, secrets_for_member,
+    owner_holds_key, seal_secret_v2, secrets_for_member,
 };
 use river_core::pq_wire::kem_public_key_digest;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
@@ -29,7 +29,7 @@ use river_core::room_state::secret::{
     MemberKeyWrapV1, RoomSecretsV1, SecretVersionRecordV1, SecretsDelta,
 };
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime};
 
 const SECRET: [u8; 32] = [0x5a; 32];
@@ -615,4 +615,175 @@ fn a_dm_needs_the_recipients_key_and_opens_only_for_the_recipient() {
         b"hello"
     );
     assert!(open_direct_message(&c, &a.verifying_key(), &msg).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Placeholder nickname re-seal, owner_holds_key, stale wraps
+// ---------------------------------------------------------------------------
+
+const PLACEHOLDER: &str = "Member-abc";
+
+/// X's record at `version`, nickname `plain` sealed under `secret_version`, with
+/// X's published key and one deputy.
+fn x_sealed_record(
+    x: &SigningKey,
+    version: u32,
+    plain: &str,
+    secret_version: u32,
+    secret: &[u8; 32],
+) -> AuthorizedMemberInfo {
+    let mut i = MemberInfo::new_public(id(x), version, String::new());
+    i.preferred_nickname = river_core::ecies::seal_bytes(plain.as_bytes(), secret, secret_version);
+    i.deputies = vec![id(&sk(3))];
+    i.kem_public_key = Some(kem(x));
+    AuthorizedMemberInfo::new_with_member_key(i, x)
+}
+
+fn records(rec: AuthorizedMemberInfo) -> MemberInfoV1 {
+    MemberInfoV1 {
+        member_info: vec![rec],
+    }
+}
+
+fn held_v0_v1() -> HashMap<u32, [u8; 32]> {
+    HashMap::from([(0, SECRET), (1, NEXT)])
+}
+
+#[test]
+fn placeholder_nickname_reseal_replaces_the_placeholder_once_the_current_secret_is_held() {
+    let x = sk(2);
+    let held = held_v0_v1();
+    let at_v0 = records(x_sealed_record(&x, 4, PLACEHOLDER, 0, &SECRET));
+
+    let out = at_v0
+        .placeholder_nickname_reseal(&x, &held, 1, PLACEHOLDER, "alice")
+        .expect("placeholder at v0 with v1 held is replaced");
+    assert_eq!(out.member_info.version, 5);
+    assert_eq!(out.member_info.member_id, id(&x));
+    assert_eq!(out.member_info.deputies, vec![id(&sk(3))], "deputies kept");
+    assert_eq!(out.member_info.kem_public_key, Some(kem(&x)), "key kept");
+    match &out.member_info.preferred_nickname {
+        river_core::room_state::privacy::SealedBytes::Private { secret_version, .. } => {
+            assert_eq!(*secret_version, 1, "sealed under the current secret")
+        }
+        other => panic!("expected a sealed nickname, got {other:?}"),
+    }
+    let opened =
+        river_core::ecies::unseal_bytes_with_secrets(&out.member_info.preferred_nickname, &held)
+            .unwrap();
+    assert_eq!(opened, b"alice");
+    out.verify_signature_with_key(&x.verifying_key())
+        .expect("self-signed by the member");
+
+    // Run again on the result: nothing left to do (no loop).
+    let again = records(out);
+    assert!(again
+        .placeholder_nickname_reseal(&x, &held, 1, PLACEHOLDER, "alice")
+        .is_none());
+}
+
+#[test]
+fn placeholder_nickname_reseal_leaves_everything_else_alone() {
+    let x = sk(2);
+    let held = held_v0_v1();
+    let reseal = |m: &MemberInfoV1, held: &HashMap<u32, [u8; 32]>, cur: u32, chosen: &str| {
+        m.placeholder_nickname_reseal(&x, held, cur, PLACEHOLDER, chosen)
+    };
+    let at_v0 = records(x_sealed_record(&x, 4, PLACEHOLDER, 0, &SECRET));
+    // Control: this fixture does fire.
+    assert!(reseal(&at_v0, &held, 1, "alice").is_some());
+
+    // A name that is not the placeholder.
+    let other = records(x_sealed_record(&x, 4, "Bobby", 0, &SECRET));
+    assert!(reseal(&other, &held, 1, "alice").is_none());
+
+    // Already sealed at the current version.
+    let current = records(x_sealed_record(&x, 4, PLACEHOLDER, 1, &NEXT));
+    assert!(reseal(&current, &held, 1, "alice").is_none());
+
+    // Chosen is the placeholder itself.
+    assert!(reseal(&at_v0, &held, 1, PLACEHOLDER).is_none());
+
+    // The current secret is not held.
+    let only_v0 = HashMap::from([(0, SECRET)]);
+    assert!(reseal(&at_v0, &only_v0, 1, "alice").is_none());
+
+    // The old secret is not held either, so the name cannot be read.
+    let only_v1 = HashMap::from([(1, NEXT)]);
+    assert!(reseal(&at_v0, &only_v1, 1, "alice").is_none());
+
+    // A public record.
+    let public = records(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo::new_public(id(&x), 4, PLACEHOLDER.to_string()),
+        &x,
+    ));
+    assert!(reseal(&public, &held, 1, "alice").is_none());
+
+    // No record at all.
+    assert!(reseal(&MemberInfoV1::default(), &held, 1, "alice").is_none());
+}
+
+#[test]
+fn owner_holds_key_needs_a_record_carrying_the_owners_key() {
+    let r = Room::new();
+    // No owner record at all.
+    let mut none = r.keyed();
+    none.member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != id(&r.o));
+    assert!(!owner_holds_key(&r.o, &none));
+    // A record without the key.
+    assert!(!owner_holds_key(&r.o, &r.state(None, Some(kem(&r.x)))));
+    // A record with another key.
+    assert!(!owner_holds_key(
+        &r.o,
+        &r.state(Some(kem(&sk(9))), Some(kem(&r.x)))
+    ));
+    // A keyed record.
+    assert!(owner_holds_key(&r.o, &r.keyed()));
+}
+
+#[test]
+fn secrets_for_member_opens_past_a_stale_wrap_listed_first() {
+    let r = Room::new();
+    let owner_vk = r.o.verifying_key();
+    let (stale, _) = build_member_key_wrap(&r.o, id(&r.x), &kem(&sk(9))).unwrap();
+    let (genuine, shared) = r.x_wrap();
+    let blob = seal_secret_v2(
+        &r.o,
+        &shared,
+        id(&r.x),
+        kem_public_key_digest(&kem(&r.x)),
+        1,
+        &NEXT,
+    );
+    let s = RoomSecretsV1 {
+        member_key_wraps: vec![stale, genuine],
+        encrypted_secrets_v2: vec![blob],
+        ..Default::default()
+    };
+    assert_eq!(
+        secrets_for_member(&r.x, &owner_vk, &s),
+        BTreeMap::from([(1, NEXT)]),
+        "the first wrap that opens is used"
+    );
+}
+
+#[test]
+fn an_unserved_member_with_an_invalid_key_does_not_keep_the_distribution_busy() {
+    let r = Room::new();
+    let y = sk(3);
+    let mut s = r.keyed();
+    s.members.members.push(member(&r.o, &y));
+    s.member_info
+        .member_info
+        .push(info(&y, 1, Some(low_order_key(&y))));
+    // Serve everyone who can be served.
+    let d = owner_distribution(&r.o, &s, None, &BTreeSet::new());
+    assert!(!d.is_empty(), "premise: the owner and X are unserved");
+    assert_eq!(d.invalid_key, vec![id(&y)], "premise: Y's key is invalid");
+    s.secrets.member_key_wraps.extend(d.wraps);
+    s.secrets.encrypted_secrets_v2.extend(d.blobs);
+    // Y stays unserved for good, which must not re-trigger work each time.
+    assert!(owner_distribution(&r.o, &s, None, &BTreeSet::new()).is_empty());
 }

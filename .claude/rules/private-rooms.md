@@ -98,6 +98,17 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
   when every recipient with a key already holds a wrap and a blob for every
   version. The delegate calls it on every notification, so that check is what
   keeps the back-fill cheap.
+- The owner must hold its own post-quantum key before any distribution
+  (`pq_secrets::owner_holds_key`), or it holds no new version. The UI's
+  `rotate_secret` publishes it itself first (it is the owner's own client, so
+  no record edit of the owner's can be on its way unseen) and refuses when
+  the owner has no record at all. The chat delegate and the desktop app's
+  moderation never sign the owner's record: a copy made from the state they
+  see, at the version above the room's, could tie with an edit the owner's
+  UI has on its way (a deputy removed) and undo it. The delegate sends
+  nothing and waits (the member-set cache is not updated, so an owed
+  rotation still happens); the desktop app refuses the ban with
+  `OWNER_KEY_PENDING` until its background record fix publishes the key.
 - `excluded` is the set a rotation is banning: the UI passes its enforced-ban
   set, since the ban may not be applied to the state yet.
 - `pq_secrets::secrets_for_member` is the single READER (UI
@@ -156,9 +167,25 @@ from `member_info`" and re-publishes a self-signed `member_info` (folded
 into the PUT for imported rooms, sent as a standalone UPDATE for
 already-subscribed rooms). A non-owner's `member_info` is only valid when
 self-signed by that member's own key, so this heal can ONLY run
-client-side, by the affected member — never owner-side. For a private room
-the heal defers (publishes nothing) until the room secret is available, so
-it never leaks a plaintext nickname.
+client-side, by the affected member, never owner-side. For a private room
+the heal never publishes a plaintext nickname: with no secret at all it
+defers.
+
+### An invitation older than the room's latest rotation
+
+An invitee whose invitation carries only secrets older than the room's
+current version must still publish a record at once: the record carries the
+post-quantum key the owner seals the current secret to, so deferring it
+strands the invitee for good. Members banned at that rotation still hold the
+older secrets, so the record carries a PLACEHOLDER sealed under the newest
+older version (the UI's and the desktop app's default handle, riverctl's
+`"Member"`), never the chosen nickname. Once the current secret arrives the
+client re-signs the record one version up with the chosen nickname sealed
+under it (`MemberInfoV1::placeholder_nickname_reseal`: UI and riverctl
+`build_member_info_heal`, the desktop app's background record fix). That
+fires only while the record still opens to exactly the placeholder, so a
+name set on another device, or an old record of a long-standing member, is
+never touched.
 
 The heal fires from TWO trigger sites, because the secret a private-room
 invitee needs to seal their nickname can arrive on either path:
@@ -240,8 +267,10 @@ The CLI has a `build_member_info_heal` counterpart (issue freenet/river#304),
 in `cli/src/private_room.rs`, mirroring the UI's `RoomData::build_member_info_heal`:
 it detects "self in `members`, absent from `member_info`" and returns a
 self-signed `AuthorizedMemberInfo` to re-publish. A private-room heal seals
-the nickname under the current secret and **defers** (returns `None`) when no
-current-version secret is available, so it never leaks a plaintext nickname.
+the nickname under the current secret; holding only an older one it seals
+the placeholder (see "An invitation older than the room's latest rotation"
+above), and holding none it **defers** (returns `None`), so it never leaks a
+plaintext nickname.
 `ApiClient::heal_member_info` drives it from the central GET path
 (`get_room`) — every read/send command re-attempts the heal once a secret
 arrives — and emits a standalone `member_info`-only UPDATE delta. The heal is

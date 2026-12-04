@@ -1560,3 +1560,49 @@ fn a_ban_waiting_for_the_secret_stays_a_retryable_ban() {
     let entry = notices[0].entry;
     assert!(ob.command(&room, crate::rooms::outbox::Action::Retry { entry }));
 }
+
+/// A rotation (and so a ban in a private room) needs the owner's own record to carry its
+/// post-quantum key: without it the owner would hold nothing at the new version, and the app
+/// never signs the owner's record itself.
+#[test]
+fn a_ban_and_a_rotation_wait_for_the_owners_key() {
+    let w = World::new();
+    let oid = id(w.owner());
+    for keyless in [false, true] {
+        let mut state = w.state(true);
+        state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != oid);
+        if keyless {
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo {
+                        member_id: oid,
+                        version: 0,
+                        preferred_nickname: SealedBytes::public(b"Olive".to_vec()),
+                        deputies: Vec::new(),
+                        kem_public_key: None,
+                    },
+                    w.owner(),
+                ));
+        }
+        let room = w.room(state, w.owner());
+        assert_eq!(
+            build_rotation(&room, at(TIME)).err().as_deref(),
+            Some(OWNER_KEY_PENDING),
+            "keyless={keyless}"
+        );
+        assert_eq!(
+            build(&room, id(&w.ann), at(TIME)).err().as_deref(),
+            Some(OWNER_KEY_PENDING),
+            "keyless={keyless}"
+        );
+    }
+    // Control: with the keyed record both go through.
+    let room = w.room(w.state(true), w.owner());
+    assert!(build_rotation(&room, at(TIME)).is_ok());
+    assert!(build(&room, id(&w.ann), at(TIME)).is_ok());
+}

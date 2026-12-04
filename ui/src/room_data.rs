@@ -477,26 +477,32 @@ pub(crate) fn seal_invitee_nickname(
     }
     // Fallback: the invitation-carried secret for the room's CURRENT
     // version.
-    let (secret, version) = current_secret_from_state(state, self_sk, owner_vk)
-        .or_else(|| {
-            let version = state.secrets.current_version;
-            invitation_secrets
-                .get(&version)
-                .map(|secret| (*secret, version))
-        })
-        .or_else(|| newest_held_secret(state, self_sk, owner_vk, invitation_secrets))?;
-    Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version))
+    let current = current_secret_from_state(state, self_sk, owner_vk).or_else(|| {
+        let version = state.secrets.current_version;
+        invitation_secrets
+            .get(&version)
+            .map(|secret| (*secret, version))
+    });
+    if let Some((secret, version)) = current {
+        return Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version));
+    }
+    // Only an older secret is held. Seal the placeholder, never the chosen
+    // name: members banned at the newer rotation still hold the older secret.
+    // The member_info heal swaps the chosen name in once the current secret
+    // arrives (`MemberInfoV1::placeholder_nickname_reseal`).
+    let (secret, version) = newest_held_secret(state, self_sk, owner_vk, invitation_secrets)?;
+    let placeholder = crate::nickname::generate_default_nickname(&self_sk.verifying_key());
+    Some(seal_bytes(placeholder.as_bytes(), &secret, version))
 }
 
 /// The newest room secret `self_sk` can read, from the room's records or the
 /// invitation's copies, with its version: what a member's own nickname is
 /// sealed under when the CURRENT version has not reached it yet.
 ///
-/// Every member holds every recorded version, so the nickname reads the
-/// same; and deferring the record would strand the invitee for good, because
-/// the record is what
-/// publishes their post-quantum key, and the owner seals no secret to a
-/// member without one (freenet/river#43).
+/// Deferring the record would strand the invitee for good: the record is
+/// what publishes their post-quantum key, and the owner seals no secret to a
+/// member without one (freenet/river#43). Members banned since that version
+/// can read what it seals, so callers seal only a placeholder under it.
 pub(crate) fn newest_held_secret(
     state: &ChatRoomStateV1,
     self_sk: &SigningKey,
@@ -1751,6 +1757,28 @@ impl RoomData {
         if self_vk == self.owner_vk {
             return None; // the owner's member_info is managed separately
         }
+        // A placeholder sealed under an older secret at join (see
+        // `seal_invitee_nickname`) becomes the chosen name once the current
+        // secret is held.
+        if let Some(chosen) = &self.self_nickname {
+            let mut held: HashMap<u32, [u8; 32]> =
+                river_core::pq_secrets::secrets_for_member(self_sk, &self.owner_vk, &state.secrets)
+                    .into_iter()
+                    .collect();
+            for (version, secret) in &self.invitation_secrets {
+                held.entry(*version).or_insert(*secret);
+            }
+            let placeholder = crate::nickname::generate_default_nickname(&self_vk);
+            if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
+                self_sk,
+                &held,
+                state.secrets.current_version,
+                &placeholder,
+                chosen,
+            ) {
+                return Some(resealed);
+            }
+        }
         let member_id = MemberId::from(&self_vk);
 
         let in_members = state
@@ -1801,15 +1829,21 @@ impl RoomData {
                 .iter()
                 .map(|(v, s)| (*v, *s))
                 .collect();
-            let (secret, version) = current_secret_from_state(state, self_sk, &self.owner_vk)
-                .or_else(|| newest_held_secret(state, self_sk, &self.owner_vk, &invitation))?;
             // The nickname the user picked at join time if we still have
             // it (the common case for a private-room join whose seal was
             // deferred — see `self_nickname`), else a generated default.
-            let nickname = self
-                .self_nickname
-                .clone()
-                .unwrap_or_else(|| crate::nickname::generate_default_nickname(&self_vk));
+            // Under an older secret only the default: see
+            // `seal_invitee_nickname`.
+            let default = crate::nickname::generate_default_nickname(&self_vk);
+            let (secret, version, nickname) =
+                match current_secret_from_state(state, self_sk, &self.owner_vk) {
+                    Some((s, v)) => (s, v, self.self_nickname.clone().unwrap_or(default)),
+                    None => {
+                        let (s, v) =
+                            newest_held_secret(state, self_sk, &self.owner_vk, &invitation)?;
+                        (s, v, default)
+                    }
+                };
             // version: 0 is safe — the heal only fires when no member_info
             // entry exists in `state` (the `has_member_info` check
             // above), so this is never version-compared against an
@@ -1928,6 +1962,15 @@ impl RoomData {
         // then sealed to it. Callers take the apply's parent state AFTER this
         // call, so `normalize_pq` sees the key.
         self.publish_owner_kem_key(&self_sk)?;
+        // An owner with no record at all has nothing to publish the key in,
+        // and would silently hold nothing at the new version.
+        if !river_core::pq_secrets::owner_holds_key(&self_sk, &self.room_state) {
+            return Err(
+                "The room has no record of its owner to publish the owner's encryption key in; \
+                 cannot rotate the secret"
+                    .to_string(),
+            );
+        }
 
         // Get current version and increment. Bail on overflow so we don't
         // wrap to 0 and collide with the existing version-0 record.
@@ -6755,6 +6798,21 @@ mod tests {
         assert_eq!(secret, v0_secret);
     }
 
+    /// The owner's own record as room creation writes it: a public nickname
+    /// and the owner's post-quantum key.
+    pub(super) fn keyed_owner_record(owner_sk: &SigningKey) -> AuthorizedMemberInfo {
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: owner_sk.verifying_key().into(),
+                version: 0,
+                preferred_nickname: SealedBytes::public(b"Owner".to_vec()),
+                deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(owner_sk),
+            },
+            owner_sk,
+        )
+    }
+
     /// Builds a private owner-mode room with one invited member, populated
     /// with a v0 secret. Used as a fixture for rotation tests.
     pub(super) fn make_private_owner_room(
@@ -6776,6 +6834,12 @@ mod tests {
             configuration: AuthorizedConfigurationV1::new(config, owner_sk),
             ..Default::default()
         };
+        // Every client writes the owner's record at creation; a rotation
+        // needs it to carry the owner's post-quantum key.
+        room_state
+            .member_info
+            .member_info
+            .push(keyed_owner_record(owner_sk));
 
         // Add member.
         let member = Member {
@@ -8146,6 +8210,12 @@ mod tests {
             configuration: AuthorizedConfigurationV1::new(config, owner_sk),
             ..Default::default()
         };
+        // Every client writes the owner's record at creation; a rotation
+        // needs it to carry the owner's post-quantum key.
+        room_state
+            .member_info
+            .member_info
+            .push(keyed_owner_record(owner_sk));
 
         let member = Member {
             owner_member_id: owner_id,
@@ -9393,15 +9463,16 @@ mod tests {
     }
 
     /// The room rotated after the invitation was created, so the invitation
-    /// carries no secret at the current version: the nickname is sealed under
-    /// the newest version the invitee holds. Deferring (the behaviour before
+    /// carries no secret at the current version: only the placeholder (the
+    /// default handle) is sealed, under the newest version the invitee holds,
+    /// never the chosen name. Deferring the record (the behaviour before
     /// freenet/river#43) would never publish the invitee's post-quantum key,
-    /// and the owner seals no secret to a member without one. Readers unseal
-    /// by the record's own version, and every member holds every recorded
-    /// version. Mirrors riverctl's
-    /// `seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current`.
+    /// and the owner seals no secret to a member without one. Members banned
+    /// since that version still hold the older secret, so the heal swaps the
+    /// chosen name in once the current secret arrives. Mirrors riverctl's
+    /// `seal_invitee_nickname_seals_only_the_placeholder_when_invitation_lacks_current`.
     #[test]
-    fn seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current() {
+    fn seal_invitee_nickname_seals_only_the_placeholder_when_invitation_lacks_current() {
         let mut rng = rand::thread_rng();
         let owner_sk = SigningKey::generate(&mut rng);
         let invitee_sk = SigningKey::generate(&mut rng);
@@ -9417,15 +9488,164 @@ mod tests {
             &invitation_secrets,
             "Alice",
         );
-        let sealed = sealed.expect("seals under the newest held version");
+        let sealed = sealed.expect("seals the placeholder under the newest held version");
         match &sealed {
             SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
             SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
         }
         let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret)]);
+        let opened = river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap();
         assert_eq!(
-            river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap(),
+            opened,
+            crate::nickname::generate_default_nickname(&invitee_sk.verifying_key()).as_bytes()
+        );
+        assert_ne!(
+            opened, b"Alice",
+            "the chosen name is never sealed under an old secret"
+        );
+    }
+
+    /// End to end for an invitee whose invitation predates the room's latest
+    /// rotation: the join seals the default handle under v0, nothing more
+    /// happens while v1 has not arrived, then the heal re-signs the record one
+    /// version up with the chosen name sealed under v1, and a second heal on
+    /// the result does nothing (no loop).
+    #[test]
+    fn invitee_with_an_older_invitation_gets_its_chosen_name_sealed_under_the_current_secret() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let invitee_sk = SigningKey::generate(&mut rng);
+        let invitee_vk = invitee_sk.verifying_key();
+        let (v0_secret, mut room) = make_private_invitee_room(&owner_sk, &invitee_sk);
+        let v1_secret = [0x77u8; 32];
+        room.room_state.secrets.current_version = 1;
+        room.invitation_secrets.insert(0, v0_secret);
+        room.self_nickname = Some("Alice".to_string());
+
+        // Join: the invitation carries only v0.
+        let invitation: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret)]);
+        let sealed = seal_invitee_nickname(
+            &room.room_state,
+            &invitee_sk,
+            &room.owner_vk,
+            &invitation,
+            "Alice",
+        )
+        .expect("the placeholder is sealed under v0");
+        let record = |version: u32, nickname: SealedBytes| {
+            AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo {
+                    member_id: MemberId::from(&invitee_vk),
+                    version,
+                    preferred_nickname: nickname,
+                    deputies: Vec::new(),
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(&invitee_sk),
+                },
+                &invitee_sk,
+            )
+        };
+        room.room_state
+            .member_info
+            .member_info
+            .push(record(0, sealed));
+
+        // v1 has not reached the invitee: nothing to publish.
+        let state = room.room_state.clone();
+        assert!(room.build_member_info_heal(&state).is_none());
+
+        // v1 arrives.
+        append_encrypted_secret_for(&mut room.room_state, &owner_sk, &invitee_vk, &v1_secret, 1);
+        let state = room.room_state.clone();
+        let healed = room
+            .build_member_info_heal(&state)
+            .expect("the chosen name replaces the placeholder");
+        assert_eq!(healed.member_info.version, 1);
+        match &healed.member_info.preferred_nickname {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 1),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret), (1, v1_secret)]);
+        let sealed_name = healed.member_info.preferred_nickname.clone();
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(&sealed_name, &readers).unwrap(),
             b"Alice"
+        );
+
+        // Applied: nothing left to heal.
+        let mut after = room.room_state.clone();
+        after.member_info.member_info.push(healed);
+        assert!(room.build_member_info_heal(&after).is_none());
+    }
+
+    /// An owner with no record at all has nowhere to publish its post-quantum
+    /// key, so a rotation would leave the owner without the new version: refused.
+    #[test]
+    fn rotate_secret_refuses_an_owner_with_no_record() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        room.room_state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        let before = room.room_state.secrets.current_version;
+        let err = room.rotate_secret().expect_err("no owner record");
+        assert!(err.contains("no record of its owner"), "{err}");
+        assert_eq!(room.room_state.secrets.current_version, before);
+    }
+
+    /// An owner record without the key is fixed by the rotation itself: the
+    /// key lands in `room_state` and the owner can read the new version.
+    #[test]
+    fn rotate_secret_publishes_a_keyless_owner_records_key_and_the_owner_reads_the_new_version() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        for rec in room.room_state.member_info.member_info.iter_mut() {
+            if rec.member_info.member_id == owner_id {
+                let mut i = rec.member_info.clone();
+                i.kem_public_key = None;
+                *rec = AuthorizedMemberInfo::new_with_member_key(i, &owner_sk);
+            }
+        }
+        assert!(!river_core::pq_secrets::owner_holds_key(
+            &owner_sk,
+            &room.room_state
+        ));
+
+        let secrets_delta = room.rotate_secret().expect("a keyless record is fixed");
+        assert!(river_core::pq_secrets::owner_holds_key(
+            &owner_sk,
+            &room.room_state
+        ));
+        let params = ChatRoomParametersV1 {
+            owner: owner_sk.verifying_key(),
+        };
+        let parent = room.room_state.clone();
+        let mut applied = parent.clone();
+        applied
+            .apply_delta(
+                &parent,
+                &params,
+                &Some(river_core::room_state::ChatRoomStateV1Delta {
+                    secrets: Some(secrets_delta),
+                    ..Default::default()
+                }),
+            )
+            .expect("the rotation applies");
+        let held = river_core::pq_secrets::secrets_for_member(
+            &owner_sk,
+            &owner_sk.verifying_key(),
+            &applied.secrets,
+        );
+        assert!(
+            held.contains_key(&1),
+            "the owner reads the new version: {:?}",
+            held.keys().collect::<Vec<_>>()
         );
     }
 

@@ -24,7 +24,7 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::direct_messages::{
-    AuthorizedDirectMessage, AuthorizedRecipientPurges, DirectMessage, PurgeToken, RecipientPurges,
+    AuthorizedDirectMessage, AuthorizedRecipientPurges, PurgeToken, RecipientPurges,
 };
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};

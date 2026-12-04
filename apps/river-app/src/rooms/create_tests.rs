@@ -714,3 +714,66 @@ fn a_room_link_opens_river_on_the_users_own_node() {
         )
     );
 }
+
+/// An invitation minted before the room's latest rotation carries only v0. The join still
+/// publishes the record (it holds the key the owner seals the current secret to), but it carries
+/// the default handle under v0, never the chosen nickname.
+#[test]
+fn joining_with_only_an_older_secret_seals_the_default_handle_not_the_nickname() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let room = LiveRoom::new(f.stored(state.clone()));
+    let (inv, _) = invitation(&room, WEB_APP).unwrap();
+    // The room rotated to v1 after the invitation was made.
+    let record = river_core::room_state::secret::SecretVersionRecordV1 {
+        version: 1,
+        cipher_spec: river_core::room_state::privacy::RoomCipherSpec::Aes256Gcm,
+        created_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2)).into(),
+    };
+    state
+        .secrets
+        .versions
+        .push(river_core::room_state::secret::AuthorizedSecretVersionRecord::new(record, &f.owner));
+    state.secrets.current_version = 1;
+    assert_eq!(
+        inv.room_secrets.len(),
+        1,
+        "premise: the invitation holds v0 only"
+    );
+    let plan = join(
+        &inv,
+        "Bea",
+        &state,
+        contract_key(&f.owner.verifying_key()),
+        now(),
+    )
+    .unwrap();
+    let info = &plan
+        .delta
+        .as_ref()
+        .unwrap()
+        .member_info
+        .as_ref()
+        .expect("a record goes out")[0];
+    assert_eq!(
+        info.member_info.preferred_nickname.secret_version(),
+        Some(0),
+        "sealed under the older version"
+    );
+    let opened = river_core::ecies::unseal_bytes_with_secrets(
+        &info.member_info.preferred_nickname,
+        &std::collections::HashMap::from([(0, SECRET)]),
+    )
+    .unwrap();
+    let default = crate::chat::visual_fold::generate_default_nickname(
+        &inv.invitee_signing_key.verifying_key(),
+    );
+    assert_eq!(opened, default.as_bytes());
+    assert_ne!(opened, b"Bea");
+    assert_eq!(
+        info.member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&inv.invitee_signing_key)
+    );
+    // The chosen name is kept locally for the later re-seal.
+    assert_eq!(plan.room.self_nickname.as_deref(), Some("Bea"));
+}

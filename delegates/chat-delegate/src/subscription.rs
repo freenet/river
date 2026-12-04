@@ -424,6 +424,21 @@ pub(crate) fn handle_contract_notification(
         return Ok(vec![]);
     }
 
+    // The owner's own record must carry its post-quantum key before any
+    // rotation or back-fill: the owner holds no new version otherwise. The
+    // delegate never signs the owner's record itself (it cannot see an
+    // edit the owner's UI has on its way, and a copy at the same version
+    // could tie with it and undo it), so it waits: the UI's member_info heal
+    // publishes the key on its first read of the room, and the notification
+    // that brings it runs this again. The member-set cache is not updated,
+    // so a rotation owed meanwhile still happens then.
+    if !river_core::pq_secrets::owner_holds_key(&signing_key, &new_state) {
+        logging::info(&format!(
+            "Room {room_b58}: waiting for the owner's post-quantum key before distributing secrets"
+        ));
+        return Ok(vec![]);
+    }
+
     if membership_unchanged {
         return Ok(backfill(&signing_key, &new_state, &room_b58, &notification)
             .into_iter()
@@ -525,10 +540,9 @@ pub(crate) fn handle_contract_notification(
         members: None,
         ban_evidence: None,
         provisional: None,
-        // The owner's own record with its post-quantum key, when the room's
-        // lacks it: the owner's records below are sealed to that key, and
-        // `member_info` applies before `secrets` (see `PqDistribution`).
-        member_info: distribution.owner_info.map(|info| vec![info]),
+        // The owner already holds its key (checked above), so the
+        // distribution never re-signs the owner's record.
+        member_info: None,
         secrets: Some(SecretsDelta {
             current_version: Some(new_version),
             new_versions: vec![authorized_record],
@@ -715,7 +729,6 @@ fn backfill(
         d.blobs.len()
     ));
     let delta = river_core::room_state::ChatRoomStateV1Delta {
-        member_info: d.owner_info.map(|info| vec![info]),
         secrets: Some(SecretsDelta {
             current_version: None,
             new_versions: vec![],

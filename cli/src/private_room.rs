@@ -175,30 +175,53 @@ pub fn seal_invitee_nickname(
     if state.configuration.configuration.privacy_mode != PrivacyMode::Private {
         return Some(SealedBytes::public(preferred_nickname.as_bytes().to_vec()));
     }
-    let (secret, version) = current_secret_from_state(state, owner_vk, self_sk)
-        .or_else(|| {
-            let version = state.secrets.current_version;
-            invitation_secrets
-                .get(&version)
-                .map(|secret| (*secret, version))
-        })
-        .or_else(|| {
-            // No current-version secret: seal under the newest version this member
-            // holds instead (from the room's records or the invitation). Every member
-            // holds every recorded version, so it reads the same; and deferring the
-            // record would strand the invitee for good, because the record is what
-            // publishes their post-quantum key, and the owner seals no secret to a
-            // member without one (freenet/river#43).
-            let mut held =
-                river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets);
-            for (version, secret) in invitation_secrets {
-                held.entry(*version).or_insert(*secret);
-            }
-            held.into_iter()
-                .next_back()
-                .map(|(version, secret)| (secret, version))
-        })?;
-    Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version))
+    let current = current_secret_from_state(state, owner_vk, self_sk).or_else(|| {
+        let version = state.secrets.current_version;
+        invitation_secrets
+            .get(&version)
+            .map(|secret| (*secret, version))
+    });
+    if let Some((secret, version)) = current {
+        return Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version));
+    }
+    // No current-version secret: seal under the newest version this member holds
+    // (from the room's records or the invitation). Deferring the record would
+    // strand the invitee for good, because the record is what publishes their
+    // post-quantum key, and the owner seals no secret to a member without one
+    // (freenet/river#43). Members banned since that version still hold it, so it
+    // seals only the placeholder; `build_member_info_heal` swaps the chosen name
+    // in once the current secret arrives.
+    let (version, secret) = held_secrets(state, owner_vk, self_sk, invitation_secrets)
+        .into_iter()
+        .max_by_key(|(version, _)| *version)?;
+    Some(seal_bytes(
+        PLACEHOLDER_NICKNAME.as_bytes(),
+        &secret,
+        version,
+    ))
+}
+
+/// The nickname a member's record carries while only an older room secret is
+/// held (see [`seal_invitee_nickname`]): the same generic handle the rejoin path
+/// uses.
+pub(crate) const PLACEHOLDER_NICKNAME: &str = "Member";
+
+/// Every room secret `self_sk` can read: the room's records, then the
+/// invitation's copies for versions the records do not cover.
+fn held_secrets(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    self_sk: &SigningKey,
+    invitation_secrets: &HashMap<u32, [u8; 32]>,
+) -> HashMap<u32, [u8; 32]> {
+    let mut held: HashMap<u32, [u8; 32]> =
+        river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets)
+            .into_iter()
+            .collect();
+    for (version, secret) in invitation_secrets {
+        held.entry(*version).or_insert(*secret);
+    }
+    held
 }
 
 /// Self-heal for the "Unknown member" condition (issue freenet/river#304),
@@ -270,6 +293,20 @@ pub fn build_member_info_heal(
     if self_vk == *owner_vk {
         return None; // the owner's member_info is managed separately
     }
+    // A placeholder sealed under an older secret at join becomes the chosen
+    // name once the current secret is held (as the UI's heal does).
+    if let Some(chosen) = self_nickname {
+        let held = held_secrets(state, owner_vk, self_sk, invitation_secrets);
+        if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
+            self_sk,
+            &held,
+            state.secrets.current_version,
+            PLACEHOLDER_NICKNAME,
+            chosen,
+        ) {
+            return Some(resealed);
+        }
+    }
     let member_id = MemberId::from(&self_vk);
 
     let in_members = state
@@ -333,7 +370,7 @@ pub fn build_member_info_heal(
     let max_nickname_size = state.configuration.configuration.max_nickname_size;
     let nickname = self_nickname
         .filter(|nick| nick.len() <= max_nickname_size)
-        .unwrap_or("Member");
+        .unwrap_or(PLACEHOLDER_NICKNAME);
     if nickname.len() > max_nickname_size {
         return None; // not even the placeholder fits — defer
     }
@@ -841,15 +878,16 @@ mod tests {
         );
     }
 
-    /// Invitation older than the room's current version: the nickname is
-    /// sealed under the newest version the invitee holds. Deferring it (the
-    /// behaviour before freenet/river#43) would never publish the invitee's
-    /// post-quantum key, and the owner seals no secret to a member without
-    /// one, so the invitee would never reach the current version. Readers
-    /// unseal by the record's own version, and every member holds every
-    /// recorded version, so the older version reads the same.
+    /// Invitation older than the room's current version: only the placeholder
+    /// is sealed, under the newest version the invitee holds, never the chosen
+    /// name. Deferring the record (the behaviour before freenet/river#43)
+    /// would never publish the invitee's post-quantum key, and the owner seals
+    /// no secret to a member without one. Members banned since that version
+    /// still hold the older secret, so the chosen name must not be sealed
+    /// under it; `build_member_info_heal` swaps it in once the current secret
+    /// arrives.
     #[test]
-    fn seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current() {
+    fn seal_invitee_nickname_seals_only_the_placeholder_when_invitation_lacks_current() {
         let owner = fresh_signing_key();
         let mut state = state_with_privacy(&owner, PrivacyMode::Private);
         state.secrets.current_version = 1; // Room rotated to v1
@@ -862,15 +900,17 @@ mod tests {
             &inv,
             "alice",
         )
-        .expect("seals under the newest held version");
+        .expect("seals the placeholder under the newest held version");
         match &sealed {
             SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
             SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
         }
         let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, [0x42u8; 32])]);
-        assert_eq!(
-            river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap(),
-            b"alice"
+        let opened = river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap();
+        assert_eq!(opened, PLACEHOLDER_NICKNAME.as_bytes());
+        assert_ne!(
+            opened, b"alice",
+            "the chosen name is never sealed under an old secret"
         );
         // Holding nothing at all still defers: no plaintext in a private room.
         assert!(seal_invitee_nickname(
@@ -1142,7 +1182,7 @@ mod tests {
     /// Private room rotated past the held version: the heal still publishes,
     /// sealed under the newest held version, so the record carrying the
     /// member's post-quantum key goes out (see
-    /// `seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current`).
+    /// `seal_invitee_nickname_seals_only_the_placeholder_when_invitation_lacks_current`).
     #[test]
     fn heal_private_room_seals_under_newest_held_version() {
         let owner = fresh_signing_key();
@@ -1164,6 +1204,111 @@ mod tests {
             SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
             SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
         }
+        // Members banned since v0 can read it: only the placeholder is sealed.
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, [0x42u8; 32])]);
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(
+                &healed.member_info.preferred_nickname,
+                &readers
+            )
+            .unwrap(),
+            PLACEHOLDER_NICKNAME.as_bytes()
+        );
+    }
+
+    /// A member who joined holding only v0 (so the record carries the
+    /// placeholder) gets its chosen name sealed under v1 once v1 is held, and
+    /// the heal then leaves the result alone. A record carrying a name other
+    /// than the placeholder, sealed at an old version, is never touched.
+    #[test]
+    fn heal_replaces_the_placeholder_once_the_current_secret_is_held() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Private);
+        state.secrets.current_version = 1;
+        add_member(&mut state, &owner, &member);
+        let (s0, s1) = ([0x42u8; 32], [0x43u8; 32]);
+        let old_inv: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0)]);
+
+        // Join with v0 only: the placeholder is sealed at v0.
+        let sealed =
+            seal_invitee_nickname(&state, &owner.verifying_key(), &member, &old_inv, "alice")
+                .unwrap();
+        let record = |nick: SealedBytes, version: u32| {
+            AuthInfo::new_with_member_key(
+                MemberInfo {
+                    member_id: MemberId::from(&member.verifying_key()),
+                    version,
+                    preferred_nickname: nick,
+                    deputies: Vec::new(),
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(&member),
+                },
+                &member,
+            )
+        };
+        state.member_info.member_info.push(record(sealed, 0));
+
+        // v1 not held yet: nothing to do.
+        assert!(build_member_info_heal(
+            &state,
+            &member,
+            &owner.verifying_key(),
+            &old_inv,
+            Some("alice")
+        )
+        .is_none());
+
+        // v1 held (here via the invitation's copies).
+        let new_inv: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0), (1, s1)]);
+        let healed = build_member_info_heal(
+            &state,
+            &member,
+            &owner.verifying_key(),
+            &new_inv,
+            Some("alice"),
+        )
+        .expect("the chosen name replaces the placeholder");
+        assert_eq!(healed.member_info.version, 1);
+        assert_eq!(
+            healed.member_info.preferred_nickname.secret_version(),
+            Some(1)
+        );
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(
+                &healed.member_info.preferred_nickname,
+                &new_inv
+            )
+            .unwrap(),
+            b"alice"
+        );
+
+        // Applied: no loop.
+        let mut after = state.clone();
+        after.member_info.member_info.push(healed);
+        assert!(build_member_info_heal(
+            &after,
+            &member,
+            &owner.verifying_key(),
+            &new_inv,
+            Some("alice")
+        )
+        .is_none());
+
+        // A non-placeholder name sealed at v0 is left alone.
+        let mut other = state.clone();
+        other.member_info.member_info.clear();
+        other
+            .member_info
+            .member_info
+            .push(record(seal_bytes(b"Bobby", &s0, 0), 0));
+        assert!(build_member_info_heal(
+            &other,
+            &member,
+            &owner.verifying_key(),
+            &new_inv,
+            Some("alice")
+        )
+        .is_none());
     }
 
     /// No persisted nickname → fall back to the generic public "Member"

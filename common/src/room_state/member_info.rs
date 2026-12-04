@@ -40,6 +40,57 @@ impl MemberInfoV1 {
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
     }
 
+    /// The record that replaces this member's PLACEHOLDER nickname with the
+    /// one they chose, once the room's current secret is held.
+    ///
+    /// A private-room invitee whose invitation predates the room's latest
+    /// rotation holds only older secrets, yet must publish a record at once,
+    /// because that record carries the post-quantum key the owner seals the
+    /// current secret to (freenet/river#43). Members banned at that rotation
+    /// still hold the older secrets, so the record carries a `placeholder`
+    /// that says nothing about the member (each client's default handle),
+    /// never the chosen nickname. This is the follow-up: when the canonical
+    /// record's nickname is sealed under a version older than
+    /// `current_version`, and opens (with `held`) to exactly `placeholder`,
+    /// the record is re-signed one version up with `chosen` sealed under the
+    /// current secret, deputies kept. A record holding anything else (a name
+    /// set on another device, an old record of a long-standing member) is
+    /// never touched, so this fires once per join, not per rotation.
+    #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
+    pub fn placeholder_nickname_reseal(
+        &self,
+        self_sk: &SigningKey,
+        held: &HashMap<u32, [u8; 32]>,
+        current_version: u32,
+        placeholder: &str,
+        chosen: &str,
+    ) -> Option<AuthorizedMemberInfo> {
+        if chosen == placeholder {
+            return None;
+        }
+        let record = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
+        let SealedBytes::Private { secret_version, .. } = &record.member_info.preferred_nickname
+        else {
+            return None;
+        };
+        if *secret_version >= current_version {
+            return None;
+        }
+        let current = held.get(&current_version)?;
+        let plain =
+            crate::ecies::unseal_bytes_with_secrets(&record.member_info.preferred_nickname, held)
+                .ok()?;
+        if plain != placeholder.as_bytes() {
+            return None;
+        }
+        let mut info = record.member_info.clone();
+        info.version = info.version.checked_add(1)?;
+        info.preferred_nickname =
+            crate::ecies::seal_bytes(chosen.as_bytes(), current, current_version);
+        info.kem_public_key = crate::pq_kem::published_kem_public_key(self_sk);
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
     /// The post-quantum KEM public key in `member_id`'s canonical record, if
     /// it published one: the key DMs and room secrets are sealed to.
     pub fn kem_public_key_of(&self, member_id: MemberId) -> Option<&[u8]> {

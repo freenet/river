@@ -2035,6 +2035,10 @@ fn pending_digest(rows: &[super::outbox::DmRow], purges: &[super::outbox::PurgeR
     h.finish() | 1
 }
 
+/// What [`Rooms::kem_key_tick`] last looked at in a room: the signature of the user's record
+/// there and the current secret version the user holds.
+type KemLook = ([u8; 64], Option<u32>);
+
 /// The rooms being shown, with what is needed to keep them current.
 #[derive(Default)]
 struct Rooms {
@@ -2100,9 +2104,8 @@ struct Rooms {
     purge_heal_blocked: HashSet<VerifyingKey>,
     /// Failed storage work on the record of deletions waits until then to be tried again.
     purge_retry_at: Option<Instant>,
-    /// For each room, the signature of the user's canonical record when
-    /// [`Rooms::kem_key_tick`] last looked at it, and when.
-    kem_looked: HashMap<VerifyingKey, ([u8; 64], Instant)>,
+    /// For each room, what [`Rooms::kem_key_tick`] last looked at there ([`KemLook`]), and when.
+    kem_looked: HashMap<VerifyingKey, (KemLook, Instant)>,
     /// A message was sent into a thread this copy of the archive list does not hold: the stored
     /// rooms are read again once at the next tick, and at most once in [`REREAD_EVERY`].
     reread_after_send: bool,
@@ -3256,7 +3259,7 @@ impl Rooms {
             if !self.network_seen.contains(&vk)
                 || self.outbox.kem_upgrade_held(&vk)
                 || self.outbox.record_edit_pending(&vk)
-                || super::outbox::can_post(room).is_err()
+                || super::outbox::can_fix_own_record(room).is_err()
             {
                 continue;
             }
@@ -3271,15 +3274,20 @@ impl Rooms {
             else {
                 continue;
             };
-            let signature = held.signature.to_bytes();
+            // Looked at again when the record changes or the current secret arrives (the
+            // placeholder re-seal waits for it), else after KEM_RETRY.
+            let look = (
+                held.signature.to_bytes(),
+                room.current_secret().map(|(_, v)| v),
+            );
             if self
                 .kem_looked
                 .get(&vk)
-                .is_some_and(|(s, at)| *s == signature && now < *at + KEM_RETRY)
+                .is_some_and(|(l, at)| *l == look && now < *at + KEM_RETRY)
             {
                 continue;
             }
-            self.kem_looked.insert(vk, (signature, now));
+            self.kem_looked.insert(vk, (look, now));
             if self.outbox.upgrade_kem_key(&self.list[i]) {
                 crate::diag!("River: publishing your encryption key in a room");
             }

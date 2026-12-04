@@ -83,6 +83,22 @@ fn private_room_state(owner_sk: &SigningKey, member_sks: &[&SigningKey]) -> Chat
         configuration,
         ..Default::default()
     };
+    // Every client writes the owner's record, with its post-quantum key, at
+    // creation; the delegate distributes nothing until the owner holds it.
+    state.member_info.member_info.push(
+        river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
+            river_core::room_state::member_info::MemberInfo {
+                member_id: owner_id,
+                version: 0,
+                preferred_nickname: river_core::room_state::privacy::SealedBytes::public(
+                    b"Owner".to_vec(),
+                ),
+                deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(owner_sk),
+            },
+            owner_sk,
+        ),
+    );
 
     for member_sk in member_sks {
         let member_vk = member_sk.verifying_key();
@@ -1147,6 +1163,31 @@ const ORIGIN_B58: &str = "origin";
 /// private room, and a notification of that room with one member in it (a
 /// member set no cache has seen, so it triggers a rotation to v1).
 fn rotation_fixture() -> (RefusingStore, ContractNotification, String) {
+    let (store, n, room, _, _) = rotation_fixture_with_keys();
+    (store, n, room)
+}
+
+/// `n` with its room state changed by `edit`.
+fn renotify(
+    n: &ContractNotification,
+    edit: impl FnOnce(&mut ChatRoomStateV1),
+) -> ContractNotification {
+    let mut state: ChatRoomStateV1 = ciborium::from_reader(n.new_state.as_ref()).unwrap();
+    edit(&mut state);
+    ContractNotification {
+        new_state: freenet_stdlib::prelude::WrappedState::new(cbor(&state)),
+        ..n.clone()
+    }
+}
+
+/// [`rotation_fixture`], also returning the owner's and the member's keys.
+fn rotation_fixture_with_keys() -> (
+    RefusingStore,
+    ContractNotification,
+    String,
+    SigningKey,
+    SigningKey,
+) {
     let owner_sk = SigningKey::generate(&mut OsRng);
     let alice_sk = SigningKey::generate(&mut OsRng);
     let owner_vk = owner_sk.verifying_key().to_bytes();
@@ -1168,7 +1209,7 @@ fn rotation_fixture() -> (RefusingStore, ContractNotification, String) {
         new_state: freenet_stdlib::prelude::WrappedState::new(cbor(&state)),
         context: Default::default(),
     };
-    (store, notification, room_b58)
+    (store, notification, room_b58, owner_sk, alice_sk)
 }
 
 fn has_update(out: &[OutboundDelegateMsg]) -> bool {
@@ -1451,4 +1492,92 @@ fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let out = handle_contract_notification(&mut store, n).unwrap();
     assert!(out.is_empty());
     assert!(!store.map.contains_key(&secret_keys::member_set(&room)));
+}
+
+/// Until the owner's own record carries its post-quantum key (or exists at
+/// all), the delegate sends nothing and does not record the member set, so
+/// the rotation owed is still made once the key is there.
+#[test]
+fn a_rotation_waits_for_the_owners_key_and_is_not_forgotten() {
+    let (mut store, n, room, owner_sk, _) = rotation_fixture_with_keys();
+    let owner_id = MemberId::from(&owner_sk.verifying_key());
+    let without_record = renotify(&n, |s| {
+        s.member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id)
+    });
+    let keyless = renotify(&n, |s| {
+        s.member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        s.member_info
+            .member_info
+            .push(member_info_record(&owner_sk, &owner_sk, false));
+    });
+    for waiting in [without_record, keyless] {
+        let out = handle_contract_notification(&mut store, waiting).unwrap();
+        assert!(!has_update(&out), "no rotation without the owner's key");
+        assert!(
+            !store.map.contains_key(&secret_keys::member_set(&room)),
+            "the member set is not recorded, or the rotation would be forgotten"
+        );
+        assert!(!store.map.contains_key(&secret_keys::secret(&room, 1)));
+    }
+
+    // The keyed record arrives: the owed rotation happens.
+    let out = handle_contract_notification(&mut store, n).unwrap();
+    assert!(has_update(&out));
+    assert!(store.map.contains_key(&secret_keys::member_set(&room)));
+    assert!(store.map.contains_key(&secret_keys::secret(&room, 1)));
+}
+
+/// The back-fill (member set unchanged) waits for the owner's key too, and
+/// never carries a copy of the owner's record.
+#[test]
+fn a_backfill_waits_for_the_owners_key() {
+    let (mut store, n, _room, owner_sk, alice_sk) = rotation_fixture_with_keys();
+    let owner_id = MemberId::from(&owner_sk.verifying_key());
+    let alice_id = MemberId::from(&alice_sk.verifying_key());
+    // Rotation first: alice has no key, so gets nothing, and the member set
+    // is recorded.
+    let out = handle_contract_notification(&mut store, n.clone()).unwrap();
+    assert!(has_update(&out));
+    let rotated = apply_rotation(&n, &out);
+
+    // Alice then publishes her key, with or without the owner's key.
+    let variant = |keyed_owner: bool| {
+        renotify(&rotated, |s| {
+            s.member_info
+                .member_info
+                .retain(|i| i.member_info.member_id != alice_id);
+            s.member_info
+                .member_info
+                .push(member_info_record(&owner_sk, &alice_sk, true));
+            if !keyed_owner {
+                s.member_info
+                    .member_info
+                    .retain(|i| i.member_info.member_id != owner_id);
+                s.member_info
+                    .member_info
+                    .push(member_info_record(&owner_sk, &owner_sk, false));
+            }
+        })
+    };
+    let out = handle_contract_notification(&mut store, variant(false)).unwrap();
+    assert!(!has_update(&out), "nothing until the owner is keyed");
+
+    let out = handle_contract_notification(&mut store, variant(true)).unwrap();
+    assert!(has_update(&out), "the back-fill for alice goes out");
+    for m in &out {
+        if let OutboundDelegateMsg::UpdateContractRequest(req) = m {
+            if let UpdateData::Delta(d) = &req.update {
+                let delta: river_core::room_state::ChatRoomStateV1Delta =
+                    ciborium::from_reader(d.as_ref()).unwrap();
+                assert!(
+                    delta.member_info.is_none(),
+                    "the delegate never signs the owner's record"
+                );
+            }
+        }
+    }
 }

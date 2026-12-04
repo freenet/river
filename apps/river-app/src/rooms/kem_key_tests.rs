@@ -271,3 +271,158 @@ fn no_upgrade_once_river_has_moved_on() {
     rooms.kem_key_tick(Instant::now());
     assert!(rooms.outbox.is_empty());
 }
+
+/// The room moved to secret version 1, which the user does not hold yet (only v0).
+fn rotated_past_the_user(state: &mut ChatRoomStateV1, f: &Fixture) {
+    let record = river_core::room_state::secret::SecretVersionRecordV1 {
+        version: 1,
+        cipher_spec: river_core::room_state::privacy::RoomCipherSpec::Aes256Gcm,
+        created_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2)).into(),
+    };
+    state
+        .secrets
+        .versions
+        .push(river_core::room_state::secret::AuthorizedSecretVersionRecord::new(record, &f.owner));
+    state.secrets.current_version = 1;
+}
+
+#[test]
+fn the_key_is_published_in_a_private_room_whose_current_secret_the_user_does_not_hold() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let me = f.me_id();
+    state
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != me);
+    state.member_info.member_info.push(keyless(&f));
+    rotated_past_the_user(&mut state, &f);
+    let mut rooms = Rooms::default();
+    let room = LiveRoom::new(f.stored(state));
+    assert!(room.current_secret().is_none(), "premise: v1 is not held");
+    assert!(
+        crate::rooms::outbox::can_post(&room).is_err(),
+        "premise: posting is blocked"
+    );
+    assert!(crate::rooms::outbox::can_fix_own_record(&room).is_ok());
+    let vk = room.stored.owner_vk;
+    rooms.network_seen.insert(vk);
+    rooms.list.push(room);
+    rooms.loaded = true;
+    rooms.complete = true;
+
+    rooms.kem_key_tick(Instant::now());
+    assert!(
+        rooms.outbox.kem_upgrade_held(&vk),
+        "queued despite no secret"
+    );
+    let delta = next(&mut rooms).expect("and it goes out: the key brings the secret");
+    let records = delta.member_info.unwrap();
+    assert_eq!(
+        records[0].member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&f.me)
+    );
+}
+
+/// The user's record as a join under an older secret left it: the default handle sealed at v0,
+/// with the key.
+fn placeholder_record(f: &Fixture) -> AuthorizedMemberInfo {
+    let placeholder = crate::chat::visual_fold::generate_default_nickname(&f.me.verifying_key());
+    AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: f.me_id(),
+            version: 3,
+            preferred_nickname: river_core::ecies::seal_bytes(
+                placeholder.as_bytes(),
+                &crate::rooms::room_tests::SECRET,
+                0,
+            ),
+            deputies: Vec::new(),
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+        },
+        &f.me,
+    )
+}
+
+fn placeholder_room(f: &Fixture, v1: Option<[u8; 32]>) -> LiveRoom {
+    let mut state = f.private_state();
+    let me = f.me_id();
+    state
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != me);
+    state.member_info.member_info.push(placeholder_record(f));
+    rotated_past_the_user(&mut state, f);
+    let mut stored = f.stored(state);
+    if let Some(s) = v1 {
+        stored.invitation_secrets.insert(1, s);
+    }
+    LiveRoom::new(stored)
+}
+
+#[test]
+fn own_record_fix_replaces_the_placeholder_once_the_current_secret_is_held() {
+    let f = Fixture::new();
+    let v1 = [0x31u8; 32];
+    let fix = crate::rooms::outbox::own_record_fix;
+
+    // The current secret is not held: nothing to do.
+    assert!(fix(&placeholder_room(&f, None)).is_none());
+
+    // Held: the chosen nickname, one version up, sealed at v1, key kept.
+    let room = placeholder_room(&f, Some(v1));
+    let out = fix(&room).expect("the chosen name replaces the placeholder");
+    assert_eq!(out.member_info.version, 4);
+    assert_eq!(
+        out.member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&f.me)
+    );
+    assert_eq!(out.member_info.preferred_nickname.secret_version(), Some(1));
+    assert_eq!(
+        river_core::ecies::unseal_bytes_with_secrets(
+            &out.member_info.preferred_nickname,
+            room.held_secrets()
+        )
+        .unwrap(),
+        b"Mia"
+    );
+
+    // No chosen nickname stored: nothing to put in.
+    let mut no_name = placeholder_room(&f, Some(v1));
+    no_name.stored.self_nickname = None;
+    assert!(fix(&no_name).is_none());
+
+    // The result is final: applying it leaves nothing to fix (no loop).
+    let mut done = placeholder_room(&f, Some(v1));
+    done.apply_delta(ChatRoomStateV1Delta {
+        member_info: Some(vec![out]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(fix(&done).is_none());
+}
+
+#[test]
+fn the_tick_looks_again_when_the_current_secret_arrives() {
+    let f = Fixture::new();
+    let mut rooms = Rooms::default();
+    let room = placeholder_room(&f, None);
+    let vk = room.stored.owner_vk;
+    rooms.network_seen.insert(vk);
+    rooms.list.push(room);
+    rooms.loaded = true;
+    rooms.complete = true;
+    let now = Instant::now();
+
+    rooms.kem_key_tick(now);
+    assert!(!rooms.outbox.kem_upgrade_held(&vk), "nothing to fix yet");
+
+    // v1 arrives, with the record unchanged and well inside the retry wait.
+    rooms.list[0] = placeholder_room(&f, Some([0x31u8; 32]));
+    rooms.kem_key_tick(now);
+    assert!(rooms.outbox.kem_upgrade_held(&vk));
+    let delta = next(&mut rooms).expect("the re-seal goes out");
+    let records = delta.member_info.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].member_info.version, 4);
+}

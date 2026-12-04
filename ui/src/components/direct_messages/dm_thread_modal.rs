@@ -626,16 +626,15 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             return;
         }
         // DMs are sealed to the peer's post-quantum key; with none published
-        // the send is refused (`NO_PQ_KEY_REFUSAL`), never sent X25519-only.
+        // the send is refused here, never sent X25519-only (the same check
+        // as `SendDmOutcome::RecipientNoPqKey`).
         let peer_kem_key: Option<Vec<u8>> = room_data
             .room_state
             .member_info
             .kem_public_key_of(peer)
             .map(<[u8]>::to_vec);
         if peer_kem_key.is_none() {
-            send_error.set(Some(
-                "They can't receive direct messages yet: their River needs updating first.".into(),
-            ));
+            send_error.set(Some(super::RECIPIENT_NO_PQ_KEY_TEXT.into()));
             return;
         }
 

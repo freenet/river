@@ -370,6 +370,21 @@ pub fn room_recipients<'a>(
         .collect()
 }
 
+/// Whether the owner's canonical record in `state` carries the post-quantum
+/// key `owner_sk` publishes. Until it does, the owner cannot hold a new
+/// secret version. A writer that cannot see the owner's own pending record
+/// edits (the chat delegate, the desktop app's moderation) waits for it
+/// rather than taking [`PqDistribution::owner_info`], whose copy of the
+/// record, at the version above the room's, could tie with such an edit and
+/// undo it. The same holds when the owner has no record at all, which
+/// `owner_info` cannot fix.
+pub fn owner_holds_key(owner_sk: &SigningKey, state: &crate::ChatRoomStateV1) -> bool {
+    state
+        .member_info
+        .kem_public_key_of(MemberId::from(&owner_sk.verifying_key()))
+        == crate::pq_kem::published_kem_public_key(owner_sk).as_deref()
+}
+
 /// Everything the room owner adds so the owner and every member with a
 /// published key hold every secret version the owner can read, plus
 /// `new_version` when rotating. The one entry point for room creation, the

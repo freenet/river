@@ -194,7 +194,9 @@ jobs:
       # newly-added file. The named steps are kept for failure attribution.
       # `pq-kem-randomized` compiles in the post-quantum tests
       # (`#![cfg(feature = "pq-kem")]` files); without it they are skipped.
-      run: cargo test -p river-core --tests --features pq-kem-randomized
+      # `ecies-client` adds the X25519-only DM envelope that
+      # `pq_state_size_test.rs` measures the post-quantum one against.
+      run: cargo test -p river-core --tests --features pq-kem-randomized,ecies-client
 
     - name: Test fork merges never hit the cleanup pass bound
       env:
