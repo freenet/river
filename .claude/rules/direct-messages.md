@@ -108,6 +108,10 @@ live in `common/src/room_state/direct_messages.rs`.
   per message to the key the recipient publishes in its own `MemberInfo`
   (`kem_public_key`), with fresh coins and a fresh AES-GCM nonce, bound to
   the sender and recipient keys. About 1.6 KB per message above the body.
+  `DirectMessage::ciphertext` is a CBOR byte string (the legacy array of
+  integers is still read; the sender's signature covers hand-built bytes, so
+  the encoding is not signed), which keeps a v2 DM near 2 KB in state rather
+  than 3.7 KB (`common/tests/pq_state_size_test.rs`).
   `compose_direct_message` REFUSES (`NO_PQ_KEY_REFUSAL`) when the recipient
   has published no key: there is no X25519-only fallback (Ian,
   2026-12-03), and each client shows its own refusal (the UI's

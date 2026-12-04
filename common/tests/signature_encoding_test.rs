@@ -475,9 +475,19 @@ fn all_cases() -> Vec<Case> {
 
     // 9. AuthorizedDirectMessage (direct_messages.rs)
     {
+        // Before freenet/river#43 the ciphertext was also an array of
+        // integers (the derived `Vec<u8>` encoding), so the legacy form
+        // mirrors `DirectMessage` field for field with that encoding.
+        #[derive(Serialize)]
+        struct LegacyMessage<'a> {
+            sender: MemberId,
+            recipient: MemberId,
+            timestamp: u64,
+            ciphertext: &'a Vec<u8>,
+        }
         #[derive(Serialize)]
         struct Legacy<'a> {
-            message: &'a DirectMessage,
+            message: LegacyMessage<'a>,
             sender_signature: &'a Signature,
         }
         let v = river_core::room_state::direct_messages::sign_direct_message(
@@ -493,7 +503,12 @@ fn all_cases() -> Vec<Case> {
             name: "AuthorizedDirectMessage",
             new_bytes: cbor(&v),
             legacy_bytes: cbor(&Legacy {
-                message: &v.message,
+                message: LegacyMessage {
+                    sender: v.message.sender,
+                    recipient: v.message.recipient,
+                    timestamp: v.message.timestamp,
+                    ciphertext: &v.message.ciphertext,
+                },
                 sender_signature: &v.sender_signature,
             }),
             signatures: vec![v.sender_signature],
@@ -659,11 +674,15 @@ fn every_case_has_a_genuinely_distinct_legacy_encoding() {
              struct is not producing the derived Signature encoding",
             case.name
         );
-        let expected_delta: usize = case
+        let mut expected_delta: usize = case
             .signatures
             .iter()
             .map(|s| s.to_bytes().iter().filter(|b| **b >= 0x18).count())
             .sum();
+        if case.name == "AuthorizedDirectMessage" {
+            // Its ciphertext moved to a byte string too (freenet/river#43).
+            expected_delta += b"dm ciphertext".iter().filter(|b| **b >= 0x18).count();
+        }
         assert_eq!(
             case.legacy_bytes.len() - case.new_bytes.len(),
             expected_delta,
@@ -802,6 +821,16 @@ fn legacy_decoded_records_still_verify() {
     .expect("legacy AuthorizedEncryptedSecretForMember decodes");
     enc.verify_signature(&vk(1))
         .expect("legacy-decoded encrypted secret must still verify");
+
+    // Legacy form of both the signature and the ciphertext (freenet/river#43).
+    let dm: AuthorizedDirectMessage = decode!(
+        AuthorizedDirectMessage,
+        by_name("AuthorizedDirectMessage").legacy_bytes
+    )
+    .expect("legacy AuthorizedDirectMessage decodes");
+    assert_eq!(dm.message.ciphertext, b"dm ciphertext");
+    dm.verify_signature(&vk(3), &vk(1))
+        .expect("legacy-decoded direct message must still verify");
 }
 
 // ---------------------------------------------------------------------------

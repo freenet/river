@@ -290,7 +290,15 @@ pub struct DirectMessage {
     /// Unix timestamp (seconds since epoch). See [`check_dm_future_skew`].
     pub timestamp: u64,
 
-    /// Opaque ciphertext, ECIES-encrypted to recipient's `member_vk`.
+    /// Opaque ciphertext: a v2 envelope sealed to the recipient's
+    /// published KEM key (`crate::pq_dm`), or, in history, a v1 ECIES
+    /// envelope to their `member_vk`.
+    ///
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read (freenet/river#43; the array form cost about 2 bytes per byte).
+    /// Safe because the sender's signature covers
+    /// [`build_direct_message_signed_bytes`], not this encoding.
+    #[serde(with = "crate::room_state::content::payload_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
