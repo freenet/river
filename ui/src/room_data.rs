@@ -1915,6 +1915,7 @@ impl RoomData {
             &state.configuration.configuration,
             self.self_nickname.as_deref(),
             current,
+            state.secrets.current_version,
         )
     }
 
@@ -1992,24 +1993,6 @@ impl RoomData {
             return Err("Only room owner can rotate secrets".to_string());
         }
 
-        // An owner whose record lacks its post-quantum key gets no record for
-        // the new version, and could never recover it later (prior secrets are
-        // re-read from the owner's own records). Publish the key in the room
-        // first: the full-state sync carries it, and the distribution below is
-        // then sealed to it. Callers take the apply's parent state AFTER this
-        // call, so `normalize_pq` sees the key.
-        self.publish_owner_kem_key(&self_sk)?;
-        // The key could not be published (an owner with no record whose
-        // current secret is unreadable here): the owner would hold nothing at
-        // the new version.
-        if !river_core::pq_secrets::owner_holds_key(&self_sk, &self.room_state) {
-            return Err(
-                "The owner's encryption key could not be published in this room; \
-                 cannot rotate the secret"
-                    .to_string(),
-            );
-        }
-
         // Get current version and increment. Bail on overflow so we don't
         // wrap to 0 and collide with the existing version-0 record.
         let current_version = self.room_state.secrets.current_version;
@@ -2034,6 +2017,23 @@ impl RoomData {
             &self.owner_vk,
             new_version,
         );
+
+        // An owner whose record lacks its post-quantum key gets no record for
+        // the new version, and could never recover it later (prior secrets are
+        // re-read from the owner's own records). Publish the key in the room
+        // first: the full-state sync carries it, and the distribution below is
+        // then sealed to it. Callers take the apply's parent state AFTER this
+        // call, so `normalize_pq` sees the key. A first record's name is
+        // sealed under the NEW secret: the member being banned holds the
+        // current one.
+        self.publish_owner_kem_key(&self_sk, (new_secret, new_version))?;
+        if !river_core::pq_secrets::owner_holds_key(&self_sk, &self.room_state) {
+            return Err(
+                "The owner's encryption key could not be published in this room; \
+                 cannot rotate the secret"
+                    .to_string(),
+            );
+        }
 
         // Create the secret version record
         let secret_version = SecretVersionRecordV1 {
@@ -2121,14 +2121,24 @@ impl RoomData {
 
     /// Apply the owner's own `member_info` carrying its post-quantum key: the
     /// room's record re-signed with it, or a first record when the room holds
-    /// none for the owner. A no-op once the key is there.
-    fn publish_owner_kem_key(&mut self, owner_sk: &SigningKey) -> Result<(), String> {
-        let Some(info) = self
-            .room_state
-            .member_info
-            .kem_key_upgrade(owner_sk)
-            .or_else(|| self.owner_record_if_missing(&self.room_state, owner_sk))
-        else {
+    /// none for the owner, its name sealed under `next` (the secret and
+    /// version the rotation is about to publish). A no-op once the key is
+    /// there.
+    fn publish_owner_kem_key(
+        &mut self,
+        owner_sk: &SigningKey,
+        next: ([u8; 32], u32),
+    ) -> Result<(), String> {
+        let state = &self.room_state;
+        let Some(info) = state.member_info.kem_key_upgrade(owner_sk).or_else(|| {
+            state.member_info.own_record_if_missing(
+                owner_sk,
+                &state.configuration.configuration,
+                self.self_nickname.as_deref(),
+                Some(next),
+                state.secrets.current_version,
+            )
+        }) else {
             return Ok(());
         };
         let parent = self.room_state.clone();
@@ -10074,6 +10084,15 @@ mod tests {
             &owner_sk,
             &room.room_state
         ));
+        // The name is sealed under the NEW version: the member being banned
+        // holds version 0 and must not read it.
+        match &record.member_info.preferred_nickname {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(
+                *secret_version, 1,
+                "the owner's name is sealed under the version the rotation publishes"
+            ),
+            other => panic!("expected a sealed nickname, got {other:?}"),
+        }
 
         let params = ChatRoomParametersV1 {
             owner: owner_sk.verifying_key(),
