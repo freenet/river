@@ -118,6 +118,14 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
   and undo it. The delegate sends nothing and waits (the member-set cache is
   not updated, so an owed rotation still happens); the desktop app refuses
   the ban with `OWNER_KEY_PENDING` until its record fix publishes the key.
+- Accepted residual (Ian, 2026-12-04): an owner the room holds no record
+  for, whose first record the heal publishes while a ban's rotation is still
+  owed (a deputy's ban, or riverctl's, which never rotates; the delegate
+  waits for the owner's key), seals the chosen name under the current
+  version, which the banned member still holds. No client can tell that a
+  rotation is owed (only the delegate's member-set cache knows), and a name
+  sealed under a version never published could never be read. Rooms carry
+  the owner's record from creation, so this needs an old or damaged room.
 - `excluded` is the set a rotation is banning: the UI passes its enforced-ban
   set, since the ban may not be applied to the state yet.
 - `pq_secrets::secrets_for_member` is the single READER (UI
