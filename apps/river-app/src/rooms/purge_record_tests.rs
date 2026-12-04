@@ -16,9 +16,25 @@ use crate::rooms::room_tests::Fixture;
 fn dir(name: &str) -> PathBuf {
     let dir =
         std::env::temp_dir().join(format!("river-purge-record-{}-{name}", std::process::id()));
+    // Some tests replace their directory with a FILE to break storage, and a later test
+    // process can get the same pid: remove a file left at the path too, or `create_dir_all`
+    // fails with "File exists".
+    let _ = fs::remove_file(&dir);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn a_file_left_where_a_test_directory_goes_is_replaced() {
+    let path = std::env::temp_dir().join(format!(
+        "river-purge-record-{}-leftover",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::write(&path, b"x").unwrap();
+    assert!(dir("leftover").is_dir());
+    fs::remove_dir_all(&path).unwrap();
 }
 
 fn owner(seed: u8) -> VerifyingKey {

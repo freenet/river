@@ -21,9 +21,23 @@ use ed25519_dalek::{Signer as _, SigningKey};
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("river-own-purges-{}-{name}", std::process::id()));
+    // Some tests replace their directory with a FILE to break storage, and a later test
+    // process can get the same pid: remove a file left at the path too, or `create_dir_all`
+    // fails with "File exists".
+    let _ = std::fs::remove_file(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn a_file_left_where_a_test_directory_goes_is_replaced() {
+    let path =
+        std::env::temp_dir().join(format!("river-own-purges-{}-leftover", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::write(&path, b"x").unwrap();
+    assert!(dir("leftover").is_dir());
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 /// `n` messages from the room owner to the user, composed once so every device holds the same
