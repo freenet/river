@@ -6827,7 +6827,7 @@ mod tests {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "58e3e2762292fbd73573ed9cf40872f29db9c55dbe9277c9fca4cd1bf246a684",
+            "e1e579da8ae0ae32db0626d1ff0fe3700a4b2a6688a1a211d384dad666eeefeb",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (add-migration BEFORE rebuilding) and update this pin in the same commit"
