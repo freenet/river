@@ -203,6 +203,26 @@ pub fn open_secret_v2(
         .map_err(|_| "v2 secret blob holds the wrong length".to_string())
 }
 
+/// Every room secret `member_sk` holds: what it reads from `secrets`
+/// ([`secrets_for_member`]), plus the copies its invitation carried for
+/// versions the records do not cover (the records win). The UI, riverctl and
+/// the desktop app all use it, so they agree on which versions a member holds.
+pub fn held_secrets<'a>(
+    member_sk: &SigningKey,
+    owner_vk: &VerifyingKey,
+    secrets: &RoomSecretsV1,
+    invitation: impl IntoIterator<Item = (&'a SecretVersion, &'a [u8; 32])>,
+) -> std::collections::HashMap<SecretVersion, [u8; 32]> {
+    let mut held: std::collections::HashMap<SecretVersion, [u8; 32]> =
+        secrets_for_member(member_sk, owner_vk, secrets)
+            .into_iter()
+            .collect();
+    for (version, secret) in invitation {
+        held.entry(*version).or_insert(*secret);
+    }
+    held
+}
+
 /// Every room secret `member_sk` can read from `secrets`: through its own
 /// wrap and v2 blobs, and from v1 blobs for versions that have no v2 blob for
 /// it. Versions that do not open are left out; a caller that needs one can
@@ -263,13 +283,11 @@ pub struct PqDistribution {
     pub missing_key: Vec<MemberId>,
     /// Members whose published key failed validation.
     pub invalid_key: Vec<MemberId>,
-    /// The owner's own `member_info`, re-signed with its post-quantum key,
-    /// when the room's record for the owner lacks it (an owner who has not
-    /// published it yet). The wraps and blobs above are sealed to that key, so
-    /// the caller MUST send this record in the same delta: `member_info`
-    /// applies before `secrets`, and without it `normalize_pq` drops the
-    /// owner's records and the owner loses every version it rotates to.
-    pub owner_info: Option<crate::room_state::member_info::AuthorizedMemberInfo>,
+    /// The owner's record does not carry the owner's post-quantum key yet
+    /// ([`owner_holds_key`]), so nothing was sealed: a version the owner
+    /// cannot read could never be recovered, since a back-fill re-reads
+    /// prior secrets only from the owner's own records.
+    pub owner_key_pending: bool,
 }
 
 /// The wraps and v2 blobs the owner must add so every recipient with a valid
@@ -353,7 +371,7 @@ pub fn build_distribution(
 impl PqDistribution {
     /// Whether there is nothing to send.
     pub fn is_empty(&self) -> bool {
-        self.wraps.is_empty() && self.blobs.is_empty() && self.owner_info.is_none()
+        self.wraps.is_empty() && self.blobs.is_empty()
     }
 }
 
@@ -371,13 +389,12 @@ pub fn room_recipients<'a>(
 }
 
 /// Whether the owner's canonical record in `state` carries the post-quantum
-/// key `owner_sk` publishes. Until it does, the owner cannot hold a new
-/// secret version. A writer that cannot see the owner's own pending record
-/// edits (the chat delegate, the desktop app's moderation) waits for it
-/// rather than taking [`PqDistribution::owner_info`], whose copy of the
-/// record, at the version above the room's, could tie with such an edit and
-/// undo it. The same holds when the owner has no record at all, which
-/// `owner_info` cannot fix.
+/// key `owner_sk` publishes. Until it does, [`owner_distribution`] seals
+/// nothing. Only the owner's own clients publish that record (their
+/// member_info heal and the UI's rotation): a writer that cannot see the
+/// owner's pending record edits (the chat delegate, the desktop app's
+/// moderation) would sign a copy at the version above the room's, which
+/// could tie with such an edit (a deputy removed) and undo it.
 pub fn owner_holds_key(owner_sk: &SigningKey, state: &crate::ChatRoomStateV1) -> bool {
     state
         .member_info
@@ -409,34 +426,20 @@ pub fn owner_distribution(
     excluded: &BTreeSet<MemberId>,
 ) -> PqDistribution {
     let owner_vk = owner_sk.verifying_key();
-    // An owner whose record lacks its key (a room from before
-    // freenet/river#43 whose owner has not re-published yet) would get no
-    // record for a new version, and no later back-fill could recover it: the
-    // owner re-reads prior secrets only from its own records. So the owner's
-    // key is published here, with the records sealed to it.
-    let owner_info = state.member_info.kem_key_upgrade(owner_sk);
-    let owner_key = owner_info
-        .as_ref()
-        .and_then(|i| i.member_info.kem_public_key.clone());
-    let owner_id = MemberId::from(&owner_vk);
-    let mut recipients = room_recipients(state, &owner_vk);
-    if let Some(key) = &owner_key {
-        for (id, k) in recipients.iter_mut() {
-            if *id == owner_id {
-                *k = Some(key.as_slice());
-            }
-        }
+    if !owner_holds_key(owner_sk, state) {
+        return PqDistribution {
+            owner_key_pending: true,
+            ..PqDistribution::default()
+        };
     }
+    let mut recipients = room_recipients(state, &owner_vk);
     recipients.retain(|(id, _)| !excluded.contains(id));
 
     // The chat delegate calls this on every room notification. When every
     // recipient with a key already holds a wrap and a blob for every
     // version the room records, there is nothing to do: skip opening the
     // owner's secrets (a decapsulation) altogether.
-    if new_version.is_none()
-        && owner_info.is_none()
-        && everyone_holds_every_version(state, &recipients)
-    {
+    if new_version.is_none() && everyone_holds_every_version(state, &recipients) {
         return PqDistribution {
             missing_key: recipients
                 .iter()
@@ -452,9 +455,7 @@ pub fn owner_distribution(
         secrets.retain(|v, _| *v < version);
         secrets.insert(version, *secret);
     }
-    let mut out = build_distribution(owner_sk, &secrets, &recipients, &state.secrets);
-    out.owner_info = owner_info;
-    out
+    build_distribution(owner_sk, &secrets, &recipients, &state.secrets)
 }
 
 /// Whether each recipient with a published key holds a wrap for that key and

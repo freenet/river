@@ -39,12 +39,12 @@ const KEM_KEY_CACHE_LEN: usize = 8;
 std::thread_local! {
     /// Derived keys by verifying key, newest last. ML-KEM key generation
     /// costs about as much as a decapsulation, so deriving the key afresh for
-    /// every DM in a thread doubled the cost of opening it. Every key here can
-    /// be rebuilt from a signing key the caller already holds, and the process
-    /// keeps that signing key in memory for as long as it uses the room, so
-    /// keeping the derived key for the life of the thread exposes nothing the
-    /// memory did not already hold. An entry pushed out, or dropped with the
-    /// thread, is freed; whether its bytes are wiped is up to `freenet-crypto`.
+    /// every DM in a thread doubled the cost of opening it. Every key here is
+    /// derived from a signing key the process held, and River keeps a room's
+    /// signing key in memory while the room is loaded. A key cached here can
+    /// outlast that (a room left during the session) until it is pushed out
+    /// or the thread ends; it is then freed, and whether its bytes are wiped
+    /// is up to `freenet-crypto`.
     static KEM_KEY_CACHE: std::cell::RefCell<Vec<([u8; 32], std::rc::Rc<KemSecretKey>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

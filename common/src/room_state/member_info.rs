@@ -13,6 +13,15 @@ use std::collections::{BTreeMap, HashMap};
 /// whose `deputies` list exceeds this is rejected by `MemberInfoV1::verify`.
 pub const MAX_DEPUTIES: usize = 64;
 
+/// The nickname a private-room member's record carries while the member
+/// holds only a room secret older than the room's current version
+/// (freenet/river#43). It says nothing about the member, since members banned
+/// at a later rotation still hold that secret. Every client seals this one
+/// string, so whichever client the member uses next can replace it with the
+/// chosen nickname ([`MemberInfoV1::placeholder_nickname_reseal`]). riverctl's
+/// other generic fallbacks use it too.
+pub const PLACEHOLDER_NICKNAME: &str = "Member";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct MemberInfoV1 {
     pub member_info: Vec<AuthorizedMemberInfo>,
@@ -40,6 +49,32 @@ impl MemberInfoV1 {
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
     }
 
+    /// A first record for `self_sk`, carrying `nickname` and its post-quantum
+    /// key, when the room holds none for it; `None` when it holds one (see
+    /// [`Self::kem_key_upgrade`]). The room owner needs it: the owner seals
+    /// no secret version until its own record carries its key
+    /// (`pq_secrets::owner_holds_key`), and only the owner's own client may
+    /// sign that record.
+    #[cfg(feature = "pq-kem")]
+    pub fn own_record_if_missing(
+        &self,
+        self_sk: &SigningKey,
+        nickname: SealedBytes,
+    ) -> Option<AuthorizedMemberInfo> {
+        let member_id = MemberId::from(&self_sk.verifying_key());
+        if self.canonical(member_id).is_some() {
+            return None;
+        }
+        let info = MemberInfo {
+            member_id,
+            version: 0,
+            preferred_nickname: nickname,
+            deputies: Vec::new(),
+            kem_public_key: crate::pq_kem::published_kem_public_key(self_sk),
+        };
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
     /// The record that replaces this member's PLACEHOLDER nickname with the
     /// one they chose, once the room's current secret is held.
     ///
@@ -47,25 +82,24 @@ impl MemberInfoV1 {
     /// rotation holds only older secrets, yet must publish a record at once,
     /// because that record carries the post-quantum key the owner seals the
     /// current secret to (freenet/river#43). Members banned at that rotation
-    /// still hold the older secrets, so the record carries a `placeholder`
-    /// that says nothing about the member (each client's default handle),
-    /// never the chosen nickname. This is the follow-up: when the canonical
-    /// record's nickname is sealed under a version older than
-    /// `current_version`, and opens (with `held`) to exactly `placeholder`,
-    /// the record is re-signed one version up with `chosen` sealed under the
-    /// current secret, deputies kept. A record holding anything else (a name
-    /// set on another device, an old record of a long-standing member) is
-    /// never touched, so this fires once per join, not per rotation.
+    /// still hold the older secrets, so the record carries
+    /// [`PLACEHOLDER_NICKNAME`], never the chosen nickname. This is the
+    /// follow-up: when the canonical record's nickname is sealed under a
+    /// version older than `current_version`, and opens (with `held`) to
+    /// exactly the placeholder, the record is re-signed one version up with
+    /// `chosen` sealed under the current secret, deputies kept. A record
+    /// holding any other name is never touched. A `chosen` name longer than
+    /// the room's `max_nickname_size` (a client rule) is never signed.
     #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
     pub fn placeholder_nickname_reseal(
         &self,
         self_sk: &SigningKey,
         held: &HashMap<u32, [u8; 32]>,
         current_version: u32,
-        placeholder: &str,
+        max_nickname_size: usize,
         chosen: &str,
     ) -> Option<AuthorizedMemberInfo> {
-        if chosen == placeholder {
+        if chosen == PLACEHOLDER_NICKNAME || chosen.len() > max_nickname_size {
             return None;
         }
         let record = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
@@ -80,7 +114,7 @@ impl MemberInfoV1 {
         let plain =
             crate::ecies::unseal_bytes_with_secrets(&record.member_info.preferred_nickname, held)
                 .ok()?;
-        if plain != placeholder.as_bytes() {
+        if plain != PLACEHOLDER_NICKNAME.as_bytes() {
             return None;
         }
         let mut info = record.member_info.clone();

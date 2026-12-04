@@ -440,6 +440,15 @@ impl RoomSynchronizer {
                                 // stranded.
                                 pending_member_info_heal =
                                     room_data.build_member_info_heal(&room_data.room_state);
+                            } else if room_data.is_owned_here() {
+                                // The owner's own record must carry its
+                                // post-quantum key before any new secret
+                                // version (`pq_secrets::owner_holds_key`), and
+                                // the GET-path heal runs only on load: a lost
+                                // owner key UPDATE is sent again here. `None`
+                                // once the record carries it.
+                                pending_member_info_heal =
+                                    room_data.build_member_info_heal(&room_data.room_state);
                             }
 
                             // Re-derive actions_state with decrypted payloads
@@ -1568,6 +1577,15 @@ impl RoomSynchronizer {
                                 // in apply_delta_inner. The secret that just
                                 // arrived may let us finally seal our own
                                 // nickname and stop rendering as "Unknown".
+                                pending_member_info_heal =
+                                    room_data.build_member_info_heal(&room_data.room_state);
+                            } else if room_data.is_owned_here() {
+                                // The owner's own record must carry its
+                                // post-quantum key before any new secret
+                                // version (`pq_secrets::owner_holds_key`), and
+                                // the GET-path heal runs only on load: a lost
+                                // owner key UPDATE is sent again here. `None`
+                                // once the record carries it.
                                 pending_member_info_heal =
                                     room_data.build_member_info_heal(&room_data.room_state);
                             }

@@ -191,9 +191,10 @@ pub fn seal_invitee_nickname(
     // (freenet/river#43). Members banned since that version still hold it, so it
     // seals only the placeholder; `build_member_info_heal` swaps the chosen name
     // in once the current secret arrives.
-    let (version, secret) = held_secrets(state, owner_vk, self_sk, invitation_secrets)
-        .into_iter()
-        .max_by_key(|(version, _)| *version)?;
+    let (version, secret) =
+        river_core::pq_secrets::held_secrets(self_sk, owner_vk, &state.secrets, invitation_secrets)
+            .into_iter()
+            .max_by_key(|(version, _)| *version)?;
     Some(seal_bytes(
         PLACEHOLDER_NICKNAME.as_bytes(),
         &secret,
@@ -202,27 +203,9 @@ pub fn seal_invitee_nickname(
 }
 
 /// The nickname a member's record carries while only an older room secret is
-/// held (see [`seal_invitee_nickname`]): the same generic handle the rejoin path
-/// uses.
-pub(crate) const PLACEHOLDER_NICKNAME: &str = "Member";
-
-/// Every room secret `self_sk` can read: the room's records, then the
-/// invitation's copies for versions the records do not cover.
-fn held_secrets(
-    state: &ChatRoomStateV1,
-    owner_vk: &VerifyingKey,
-    self_sk: &SigningKey,
-    invitation_secrets: &HashMap<u32, [u8; 32]>,
-) -> HashMap<u32, [u8; 32]> {
-    let mut held: HashMap<u32, [u8; 32]> =
-        river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets)
-            .into_iter()
-            .collect();
-    for (version, secret) in invitation_secrets {
-        held.entry(*version).or_insert(*secret);
-    }
-    held
-}
+/// held (see [`seal_invitee_nickname`]), and riverctl's generic fallback
+/// elsewhere: one string shared by every River client.
+pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 
 /// Self-heal for the "Unknown member" condition (issue freenet/river#304),
 /// the CLI counterpart of the UI's `RoomData::build_member_info_heal` in
@@ -291,21 +274,24 @@ pub fn build_member_info_heal(
         return Some(upgraded);
     }
     if self_vk == *owner_vk {
-        return None; // the owner's member_info is managed separately
-    }
-    // A placeholder sealed under an older secret at join becomes the chosen
-    // name once the current secret is held (as the UI's heal does).
-    if let Some(chosen) = self_nickname {
-        let held = held_secrets(state, owner_vk, self_sk, invitation_secrets);
-        if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
-            self_sk,
-            &held,
-            state.secrets.current_version,
-            PLACEHOLDER_NICKNAME,
-            chosen,
-        ) {
-            return Some(resealed);
-        }
+        // The owner's record is otherwise managed by the owner's own edits.
+        // One with no record at all gets one here (as the UI's heal does):
+        // until its record carries its key the owner seals no secret version
+        // (`pq_secrets::owner_holds_key`), and nobody else may sign it.
+        // A stored name over the room's limit (a client rule) is not signed.
+        let max = state.configuration.configuration.max_nickname_size;
+        let nickname = self_nickname
+            .filter(|n| n.len() <= max)
+            .unwrap_or(PLACEHOLDER_NICKNAME);
+        let sealed = seal_invitee_nickname(state, owner_vk, self_sk, invitation_secrets, nickname)
+            .filter(|sealed| match sealed {
+                // Never the owner's name under an older version.
+                SealedBytes::Private { secret_version, .. } => {
+                    *secret_version == state.secrets.current_version
+                }
+                SealedBytes::Public { .. } => true,
+            })?;
+        return state.member_info.own_record_if_missing(self_sk, sealed);
     }
     let member_id = MemberId::from(&self_vk);
 
@@ -316,6 +302,25 @@ pub fn build_member_info_heal(
         .any(|m| m.member.member_vk == self_vk);
     if !in_members {
         return None; // not a member on the network — nothing to heal here
+    }
+    // A placeholder sealed under an older secret at join becomes the chosen
+    // name once the current secret is held (as the UI's heal does).
+    if let Some(chosen) = self_nickname {
+        let held = river_core::pq_secrets::held_secrets(
+            self_sk,
+            owner_vk,
+            &state.secrets,
+            invitation_secrets,
+        );
+        if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
+            self_sk,
+            &held,
+            state.secrets.current_version,
+            state.configuration.configuration.max_nickname_size,
+            chosen,
+        ) {
+            return Some(resealed);
+        }
     }
     let has_member_info = state
         .member_info
@@ -1134,25 +1139,163 @@ mod tests {
         );
     }
 
-    /// Owner → never healed (the owner's member_info is managed separately,
-    /// mirroring the UI's owner skip).
+    /// An owner whose room holds NO record for it gets a first record
+    /// carrying its published post-quantum key, because the owner seals no
+    /// secret version until its record carries it. Once the room holds a
+    /// record for the owner, nothing is done (its record is managed by its
+    /// own edits).
     #[test]
-    fn heal_returns_none_for_owner() {
+    fn heal_owner_first_record_never_signs_an_over_limit_name() {
         let owner = fresh_signing_key();
         let mut state = state_with_privacy(&owner, PrivacyMode::Public);
-        // Even if the owner were (oddly) listed in members with no member_info.
-        add_member(&mut state, &owner, &owner);
+        state.configuration.configuration.max_nickname_size = 8;
+        let healed = build_member_info_heal(
+            &state,
+            &owner,
+            &owner.verifying_key(),
+            &HashMap::new(),
+            Some("a name far over eight bytes"),
+        )
+        .expect("the owner's first record");
+        assert_eq!(
+            healed.member_info.preferred_nickname.to_string_lossy(),
+            PLACEHOLDER_NICKNAME
+        );
+    }
 
+    #[test]
+    fn heal_gives_an_owner_with_no_record_a_first_keyed_record() {
+        let owner = fresh_signing_key();
+        let state = state_with_privacy(&owner, PrivacyMode::Public);
+        assert!(
+            state
+                .member_info
+                .canonical(MemberId::from(&owner.verifying_key()))
+                .is_none(),
+            "premise: the room holds no record for the owner"
+        );
+        let healed = build_member_info_heal(
+            &state,
+            &owner,
+            &owner.verifying_key(),
+            &HashMap::new(),
+            Some("Owner"),
+        )
+        .expect("the owner's first record");
+        assert_eq!(healed.member_info.version, 0);
+        assert!(healed.member_info.kem_public_key.is_some());
+        assert_eq!(
+            healed.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&owner)
+        );
+        assert_eq!(
+            healed.member_info.preferred_nickname.to_string_lossy(),
+            "Owner"
+        );
+        healed
+            .verify_signature_with_key(&owner.verifying_key())
+            .expect("self-signed");
+        // No stored nickname: the shared placeholder.
+        let bare = build_member_info_heal(
+            &state,
+            &owner,
+            &owner.verifying_key(),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bare.member_info.preferred_nickname.to_string_lossy(),
+            PLACEHOLDER_NICKNAME
+        );
+
+        // Once the room holds a keyed record for the owner: nothing to do.
+        let mut after = state.clone();
+        after.member_info.member_info.push(healed);
+        assert!(build_member_info_heal(
+            &after,
+            &owner,
+            &owner.verifying_key(),
+            &HashMap::new(),
+            Some("Owner"),
+        )
+        .is_none());
+    }
+
+    /// A private room whose owner holds only an OLDER secret publishes
+    /// nothing (the owner's name is never sealed under a version members
+    /// banned since can read); with the current secret held, the record is
+    /// sealed under it.
+    #[test]
+    fn heal_owner_with_no_record_in_a_private_room_seals_only_under_the_current_version() {
+        let owner = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Private);
+        state.secrets.current_version = 1;
+        let s0 = [0x42u8; 32];
+        let s1 = [0x43u8; 32];
+        let only_v0: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0)]);
         assert!(
             build_member_info_heal(
                 &state,
                 &owner,
                 &owner.verifying_key(),
-                &HashMap::new(),
-                Some("Owner"),
+                &only_v0,
+                Some("Owner")
             )
             .is_none(),
-            "the owner is skipped — their member_info is managed separately"
+            "an older secret is never used for the owner's name"
+        );
+        let with_current: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0), (1, s1)]);
+        let healed = build_member_info_heal(
+            &state,
+            &owner,
+            &owner.verifying_key(),
+            &with_current,
+            Some("Owner"),
+        )
+        .expect("sealed under the current secret");
+        assert_eq!(
+            healed.member_info.preferred_nickname.secret_version(),
+            Some(1)
+        );
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(
+                &healed.member_info.preferred_nickname,
+                &with_current
+            )
+            .unwrap(),
+            b"Owner"
+        );
+        assert!(healed.member_info.kem_public_key.is_some());
+    }
+
+    /// riverctl never signs a stored name over the room's `max_nickname_size`
+    /// when replacing the placeholder.
+    #[test]
+    fn heal_does_not_reseal_an_over_limit_stored_nickname() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Private);
+        state.secrets.current_version = 1;
+        add_member(&mut state, &owner, &member);
+        let (s0, s1) = ([0x42u8; 32], [0x43u8; 32]);
+        let old_inv: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0)]);
+        let sealed =
+            seal_invitee_nickname(&state, &owner.verifying_key(), &member, &old_inv, "x").unwrap();
+        add_member_info(&mut state, &member, sealed);
+        let held: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0), (1, s1)]);
+        let limit = state.configuration.configuration.max_nickname_size;
+        let fits = "a".repeat(limit);
+        let over = "a".repeat(limit + 1);
+        assert!(
+            build_member_info_heal(&state, &member, &owner.verifying_key(), &held, Some(&fits))
+                .is_some(),
+            "control: a name at the limit replaces the placeholder"
+        );
+        assert!(
+            build_member_info_heal(&state, &member, &owner.verifying_key(), &held, Some(&over))
+                .is_none(),
+            "an over-limit name is never signed"
         );
     }
 

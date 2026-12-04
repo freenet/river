@@ -12,7 +12,7 @@ use river_core::chat_delegate::RoomKey;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::AuthorizedMember;
 use river_core::room_state::member::MemberId;
-use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, PLACEHOLDER_NICKNAME};
 use river_core::room_state::message::MessageId;
 use river_core::room_state::privacy::{
     PrivacyMode, RoomCipherSpec, RoomDisplayMetadata, SealedBytes,
@@ -491,8 +491,11 @@ pub(crate) fn seal_invitee_nickname(
     // The member_info heal swaps the chosen name in once the current secret
     // arrives (`MemberInfoV1::placeholder_nickname_reseal`).
     let (secret, version) = newest_held_secret(state, self_sk, owner_vk, invitation_secrets)?;
-    let placeholder = crate::nickname::generate_default_nickname(&self_sk.verifying_key());
-    Some(seal_bytes(placeholder.as_bytes(), &secret, version))
+    Some(seal_bytes(
+        PLACEHOLDER_NICKNAME.as_bytes(),
+        &secret,
+        version,
+    ))
 }
 
 /// The newest room secret `self_sk` can read, from the room's records or the
@@ -509,12 +512,9 @@ pub(crate) fn newest_held_secret(
     owner_vk: &VerifyingKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
 ) -> Option<([u8; 32], u32)> {
-    let mut held = river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets);
-    for (version, secret) in invitation_secrets {
-        held.entry(*version).or_insert(*secret);
-    }
-    held.into_iter()
-        .next_back()
+    river_core::pq_secrets::held_secrets(self_sk, owner_vk, &state.secrets, invitation_secrets)
+        .into_iter()
+        .max_by_key(|(version, _)| *version)
         .map(|(version, secret)| (secret, version))
 }
 
@@ -683,6 +683,12 @@ impl RoomData {
     /// future writer CAN produce such a blob and this build must survive it.
     /// The graceful behaviour is "this identity cannot act": skip the signing
     /// or decryption, log, and leave the rest of the room readable.
+    /// Whether this device holds the room owner's signing key.
+    pub fn is_owned_here(&self) -> bool {
+        self.signing_key()
+            .is_some_and(|sk| sk.verifying_key() == self.owner_vk)
+    }
+
     pub fn signing_key(&self) -> Option<&SigningKey> {
         self.self_sk.as_ref()
     }
@@ -1755,29 +1761,11 @@ impl RoomData {
             return Some(upgraded);
         }
         if self_vk == self.owner_vk {
-            return None; // the owner's member_info is managed separately
-        }
-        // A placeholder sealed under an older secret at join (see
-        // `seal_invitee_nickname`) becomes the chosen name once the current
-        // secret is held.
-        if let Some(chosen) = &self.self_nickname {
-            let mut held: HashMap<u32, [u8; 32]> =
-                river_core::pq_secrets::secrets_for_member(self_sk, &self.owner_vk, &state.secrets)
-                    .into_iter()
-                    .collect();
-            for (version, secret) in &self.invitation_secrets {
-                held.entry(*version).or_insert(*secret);
-            }
-            let placeholder = crate::nickname::generate_default_nickname(&self_vk);
-            if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
-                self_sk,
-                &held,
-                state.secrets.current_version,
-                &placeholder,
-                chosen,
-            ) {
-                return Some(resealed);
-            }
+            // The owner's record is otherwise managed by the owner's own
+            // edits. One with no record at all gets one here: until its
+            // record carries its key the owner seals no secret version
+            // (`pq_secrets::owner_holds_key`), and nobody else may sign it.
+            return self.owner_record_if_missing(state, self_sk);
         }
         let member_id = MemberId::from(&self_vk);
 
@@ -1788,6 +1776,26 @@ impl RoomData {
             .any(|m| m.member.member_vk == self_vk);
         if !in_members {
             return None; // not a member on the network — nothing to heal
+        }
+        // A placeholder sealed under an older secret at join (see
+        // `seal_invitee_nickname`) becomes the chosen name once the current
+        // secret is held.
+        if let Some(chosen) = &self.self_nickname {
+            let held = river_core::pq_secrets::held_secrets(
+                self_sk,
+                &self.owner_vk,
+                &state.secrets,
+                &self.invitation_secrets,
+            );
+            if let Some(resealed) = state.member_info.placeholder_nickname_reseal(
+                self_sk,
+                &held,
+                state.secrets.current_version,
+                state.configuration.configuration.max_nickname_size,
+                chosen,
+            ) {
+                return Some(resealed);
+            }
         }
         let has_member_info = state
             .member_info
@@ -1832,16 +1840,21 @@ impl RoomData {
             // The nickname the user picked at join time if we still have
             // it (the common case for a private-room join whose seal was
             // deferred — see `self_nickname`), else a generated default.
-            // Under an older secret only the default: see
+            // Under an older secret only the shared placeholder: see
             // `seal_invitee_nickname`.
-            let default = crate::nickname::generate_default_nickname(&self_vk);
             let (secret, version, nickname) =
                 match current_secret_from_state(state, self_sk, &self.owner_vk) {
-                    Some((s, v)) => (s, v, self.self_nickname.clone().unwrap_or(default)),
+                    Some((s, v)) => (
+                        s,
+                        v,
+                        self.self_nickname.clone().unwrap_or_else(|| {
+                            crate::nickname::generate_default_nickname(&self_vk)
+                        }),
+                    ),
                     None => {
                         let (s, v) =
                             newest_held_secret(state, self_sk, &self.owner_vk, &invitation)?;
-                        (s, v, default)
+                        (s, v, PLACEHOLDER_NICKNAME.to_string())
                     }
                 };
             // version: 0 is safe — the heal only fires when no member_info
@@ -1879,6 +1892,41 @@ impl RoomData {
             kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
         };
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
+    /// The owner's first record, when the room holds none for the owner:
+    /// the chosen nickname (else the default handle), sealed under the
+    /// current secret in a private room. `None` in a private room whose
+    /// current secret the owner cannot read here.
+    fn owner_record_if_missing(
+        &self,
+        state: &ChatRoomStateV1,
+        owner_sk: &SigningKey,
+    ) -> Option<AuthorizedMemberInfo> {
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        if state.member_info.canonical(owner_id).is_some() {
+            return None;
+        }
+        // A stored name over the room's limit (a client rule) is not signed.
+        let max = state.configuration.configuration.max_nickname_size;
+        let nickname = self
+            .self_nickname
+            .clone()
+            .filter(|n| n.len() <= max)
+            .unwrap_or_else(|| {
+                crate::nickname::generate_default_nickname(&owner_sk.verifying_key())
+            });
+        let sealed = if state.configuration.configuration.privacy_mode == PrivacyMode::Private {
+            let (secret, version) = current_secret_from_state(state, owner_sk, &self.owner_vk)
+                .or_else(|| {
+                    let version = state.secrets.current_version;
+                    self.secrets.get(&version).map(|s| (*s, version))
+                })?;
+            seal_bytes(nickname.as_bytes(), &secret, version)
+        } else {
+            SealedBytes::public(nickname.into_bytes())
+        };
+        state.member_info.own_record_if_missing(owner_sk, sealed)
     }
 
     pub fn owner_id(&self) -> MemberId {
@@ -2124,10 +2172,9 @@ impl RoomData {
             None,
             &std::collections::BTreeSet::new(),
         );
-        // A secrets-only delta cannot carry the owner's key record, and the
-        // owner's records would be dropped without it: wait until the
-        // member_info heal has published it.
-        if d.is_empty() || d.owner_info.is_some() {
+        // Until the owner's record carries its key nothing is sealed
+        // (`owner_key_pending`): the member_info heal publishes it.
+        if d.is_empty() {
             return None;
         }
         Some(SecretsDelta {
@@ -6342,13 +6389,95 @@ mod tests {
     }
 
     #[test]
-    fn build_member_info_heal_returns_none_for_owner() {
+    fn build_member_info_heal_returns_none_for_an_owner_whose_record_exists() {
         let mut rng = rand::thread_rng();
         let owner_sk = SigningKey::generate(&mut rng);
-        // self_sk == owner_sk — the owner's member_info is managed separately.
-        let room = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        // self_sk == owner_sk, and the room holds the owner's (keyed) record.
+        let mut room = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        room.room_state
+            .member_info
+            .member_info
+            .push(keyed_owner_record(&owner_sk));
         let network_state = room.room_state.clone();
         assert!(room.build_member_info_heal(&network_state).is_none());
+    }
+
+    /// An owner the room holds NO record for gets a first one carrying its
+    /// published post-quantum key (the owner seals no secret version until its
+    /// record has it, and nobody else may sign it); `None` once it exists.
+    #[test]
+    fn build_member_info_heal_gives_an_owner_with_no_record_a_first_keyed_record() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let mut room = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        assert!(room.room_state.member_info.canonical(owner_id).is_none());
+        assert!(room.is_owned_here());
+
+        // No chosen name: the default handle.
+        let state = room.room_state.clone();
+        let bare = room.build_member_info_heal(&state).expect("a first record");
+        let bare_name = bare.member_info.preferred_nickname.clone();
+        assert_eq!(
+            bare_name.to_string_lossy(),
+            crate::nickname::generate_default_nickname(&owner_sk.verifying_key())
+        );
+
+        room.self_nickname = Some("Olive".to_string());
+        let heal = room.build_member_info_heal(&state).expect("a first record");
+        assert_eq!(heal.member_info.member_id, owner_id);
+        assert_eq!(heal.member_info.version, 0);
+        assert_eq!(
+            heal.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&owner_sk)
+        );
+        assert!(heal.member_info.kem_public_key.is_some());
+        let heal_name = heal.member_info.preferred_nickname.clone();
+        assert_eq!(heal_name.to_string_lossy(), "Olive");
+        heal.verify_signature_with_key(&owner_sk.verifying_key())
+            .expect("self-signed by the owner");
+
+        let mut after = state.clone();
+        after.member_info.member_info.push(heal);
+        assert!(room.build_member_info_heal(&after).is_none());
+        assert!(river_core::pq_secrets::owner_holds_key(&owner_sk, &after));
+    }
+
+    /// In a private room the owner's first record is sealed under the current
+    /// secret, and nothing is published (never plaintext) when it is unreadable.
+    #[test]
+    fn build_member_info_heal_seals_an_owners_first_record_under_the_current_secret() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        room.room_state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        room.self_nickname = Some("Olive".to_string());
+        let v0_secret = *room.secrets.get(&0).expect("v0 seeded");
+
+        let state = room.room_state.clone();
+        let heal = room
+            .build_member_info_heal(&state)
+            .expect("sealed first record");
+        match &heal.member_info.preferred_nickname {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret)]);
+        let sealed_name = heal.member_info.preferred_nickname.clone();
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(&sealed_name, &readers).unwrap(),
+            b"Olive"
+        );
+        assert!(heal.member_info.kem_public_key.is_some());
+
+        // The current secret is unreadable here: nothing, never plaintext.
+        room.secrets.clear();
+        assert!(room.build_member_info_heal(&state).is_none());
     }
 
     #[test]
@@ -8546,13 +8675,31 @@ mod tests {
             .matches("build_member_info_heal(&room_data.room_state)")
             .count();
         assert_eq!(
-            heal_calls, 2,
-            "expected 2 `build_member_info_heal` call(s) in room_synchronizer.rs \
-             (apply_delta_inner + update_room_state_inner), found {}. Removing one \
+            heal_calls, 4,
+            "expected 4 `build_member_info_heal` call(s) in room_synchronizer.rs \
+             (member and owner branch of apply_delta_inner + update_room_state_inner), found {}. Removing one \
              regresses #295 — a private-room invitee whose secret arrives via UPDATE \
              stays 'Unknown' until the next GET.",
             heal_calls
         );
+        // The device holding the owner's key re-sends a lost key record from
+        // BOTH update paths too: each `is_owned_here()` branch builds the heal.
+        let owner_branches: Vec<&str> = synchronizer
+            .match_indices("else if room_data.is_owned_here() {")
+            .map(|(i, _)| &synchronizer[i..])
+            .collect();
+        assert_eq!(
+            owner_branches.len(),
+            2,
+            "expected an `else if room_data.is_owned_here()` heal branch in each UPDATE path"
+        );
+        for branch in owner_branches {
+            let window: String = branch.chars().take(700).collect();
+            assert!(
+                window.contains("room_data.build_member_info_heal(&room_data.room_state)"),
+                "the owner branch must build the heal: {window}"
+            );
+        }
         let send_calls = synchronizer
             .matches("send_member_info_heal_update(")
             .count();
@@ -9497,12 +9644,113 @@ mod tests {
         let opened = river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap();
         assert_eq!(
             opened,
-            crate::nickname::generate_default_nickname(&invitee_sk.verifying_key()).as_bytes()
+            PLACEHOLDER_NICKNAME.as_bytes(),
+            "the one placeholder every client seals"
         );
         assert_ne!(
             opened, b"Alice",
             "the chosen name is never sealed under an old secret"
         );
+    }
+
+    /// Twin of riverctl's `heal_private_room_seals_under_newest_held_version`:
+    /// a stranded member holding only v0 of a room at v1 publishes the
+    /// placeholder, not the chosen name, sealed under v0.
+    #[test]
+    fn build_member_info_heal_seals_the_placeholder_not_the_chosen_name_under_an_older_secret() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let invitee_sk = SigningKey::generate(&mut rng);
+        let (v0_secret, mut room) = make_private_invitee_room(&owner_sk, &invitee_sk);
+        room.room_state.secrets.current_version = 1;
+        room.invitation_secrets.insert(0, v0_secret);
+        room.self_nickname = Some("Alice".to_string());
+        let state = room.room_state.clone();
+        assert!(state
+            .member_info
+            .canonical(MemberId::from(&invitee_sk.verifying_key()))
+            .is_none());
+
+        let healed = room
+            .build_member_info_heal(&state)
+            .expect("publishes with the newest held version");
+        assert_eq!(
+            healed.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&invitee_sk)
+        );
+        match &healed.member_info.preferred_nickname {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret)]);
+        let sealed_name = healed.member_info.preferred_nickname.clone();
+        let opened = river_core::ecies::unseal_bytes_with_secrets(&sealed_name, &readers).unwrap();
+        assert_eq!(opened, PLACEHOLDER_NICKNAME.as_bytes());
+        assert_ne!(opened, b"Alice");
+    }
+
+    /// An owner's `generate_missing_member_secrets` seals nothing until the
+    /// owner's own record carries its key; then it serves a keyed member that
+    /// lacks a wrap.
+    #[test]
+    fn generate_missing_member_secrets_waits_for_the_owners_key() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let owner_vk = owner_sk.verifying_key();
+        let member_id = MemberId::from(&member_sk.verifying_key());
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let v0_secret = *room.secrets.get(&0).expect("v0 seeded");
+        // The owner can read v0 (the old blob), as a real room's owner does.
+        append_encrypted_secret_for(&mut room.room_state, &owner_sk, &owner_vk, &v0_secret, 0);
+        room.room_state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo {
+                    member_id,
+                    version: 0,
+                    preferred_nickname: SealedBytes::public(b"Mem".to_vec()),
+                    deputies: Vec::new(),
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(&member_sk),
+                },
+                &member_sk,
+            ));
+        let owner_id = MemberId::from(&owner_vk);
+        let with_owner_record = room.room_state.member_info.clone();
+
+        // Keyed owner and keyed member lacking a wrap: something to send.
+        let d = room
+            .generate_missing_member_secrets()
+            .expect("a keyed member lacks a wrap");
+        assert!(d
+            .new_member_key_wraps
+            .iter()
+            .any(|w| w.wrap.member_id == member_id));
+        assert!(!d.new_encrypted_secrets_v2.is_empty());
+
+        // No record for the owner: nothing.
+        room.room_state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        assert!(room.generate_missing_member_secrets().is_none());
+
+        // A record without the key: nothing.
+        let mut keyless = with_owner_record.clone();
+        for rec in keyless.member_info.iter_mut() {
+            if rec.member_info.member_id == owner_id {
+                let mut i = rec.member_info.clone();
+                i.kem_public_key = None;
+                *rec = AuthorizedMemberInfo::new_with_member_key(i, &owner_sk);
+            }
+        }
+        room.room_state.member_info = keyless;
+        assert!(room.generate_missing_member_secrets().is_none());
+
+        // Keyed again: Some.
+        room.room_state.member_info = with_owner_record;
+        assert!(room.generate_missing_member_secrets().is_some());
     }
 
     /// End to end for an invitee whose invitation predates the room's latest
