@@ -2018,23 +2018,6 @@ impl RoomData {
             new_version,
         );
 
-        // An owner whose record lacks its post-quantum key gets no record for
-        // the new version, and could never recover it later (prior secrets are
-        // re-read from the owner's own records). Publish the key in the room
-        // first: the full-state sync carries it, and the distribution below is
-        // then sealed to it. Callers take the apply's parent state AFTER this
-        // call, so `normalize_pq` sees the key. A first record's name is
-        // sealed under the NEW secret: the member being banned holds the
-        // current one.
-        self.publish_owner_kem_key(&self_sk, (new_secret, new_version))?;
-        if !river_core::pq_secrets::owner_holds_key(&self_sk, &self.room_state) {
-            return Err(
-                "The owner's encryption key could not be published in this room; \
-                 cannot rotate the secret"
-                    .to_string(),
-            );
-        }
-
         // Create the secret version record
         let secret_version = SecretVersionRecordV1 {
             version: new_version,
@@ -2068,6 +2051,26 @@ impl RoomData {
 
         if current_members_with_vks.is_empty() {
             return Err("No members to encrypt secret for".to_string());
+        }
+
+        // Every other check that can refuse the rotation runs above, so a
+        // rotation refused for them leaves the room unchanged (a first owner
+        // record sealed under a version never published would be unreadable).
+        // An owner whose record lacks its post-quantum key gets no record for
+        // the new version, and could never recover it later (prior secrets are
+        // re-read from the owner's own records). Publish the key in the room
+        // first: the full-state sync carries it, and the distribution below is
+        // then sealed to it. Callers take the apply's parent state AFTER this
+        // call, so `normalize_pq` sees the key. A first record's name is
+        // sealed under the NEW secret: the member being banned holds the
+        // current one.
+        self.publish_owner_kem_key(&self_sk, (new_secret, new_version))?;
+        if !river_core::pq_secrets::owner_holds_key(&self_sk, &self.room_state) {
+            return Err(
+                "The owner's encryption key could not be published in this room; \
+                 cannot rotate the secret"
+                    .to_string(),
+            );
         }
 
         use dioxus::logger::tracing::info;
@@ -10119,6 +10122,42 @@ mod tests {
             "the owner reads the new version: {:?}",
             held.keys().collect::<Vec<_>>()
         );
+        // And the name opens under it.
+        let opened = river_core::ecies::unseal_bytes_with_secrets(
+            &record.member_info.preferred_nickname,
+            &held.iter().map(|(v, s)| (*v, *s)).collect(),
+        )
+        .expect("the owner's name opens under the published version");
+        assert_eq!(
+            Some(String::from_utf8(opened).unwrap()),
+            room.self_nickname
+                .clone()
+                .or(Some(PLACEHOLDER_NICKNAME.to_string()))
+        );
+    }
+
+    /// A rotation refused (no member to seal for) leaves the room as it was:
+    /// no first owner record sealed under a version that is never published.
+    #[test]
+    fn a_refused_rotation_publishes_no_owner_record() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        room.room_state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        room.room_state.members.members.clear();
+        let before = room.room_state.clone();
+        let before_info = room.self_member_info.clone();
+
+        let err = room.rotate_secret().expect_err("nobody to seal for");
+        assert!(err.contains("No members"), "{err}");
+        assert!(room.room_state.member_info.canonical(owner_id).is_none());
+        assert_eq!(room.room_state, before, "the room is unchanged");
+        assert_eq!(room.self_member_info, before_info);
     }
 
     /// An owner record without the key is fixed by the rotation itself: the
