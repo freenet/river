@@ -306,3 +306,10 @@ description = "Chat delegate before the signature crates were built for speed (p
 date = "2026-11-24"
 delegate_key = "968c30168d4cac98bf3d1111f112b5572f50d1993303fec17745c6d2018dca41"
 code_hash = "110b4dff1fcacd8658ea7a464ff9591508b056721c1bff5d06ba45bfa5931e2c"
+
+[[entry]]
+version = "V42"
+description = "Chat delegate before post-quantum (hybrid X25519 + ML-KEM) room-secret distribution and the CBOR byte-string signature encoding (freenet/river#43, #575)"
+date = "2026-12-03"
+delegate_key = "d39166581bb0a449ab02f4f0206de646df67c14c4f24aded4ec637d9aff016f7"
+code_hash = "3c8b153cfa419e6096620fb5316a6c99eb0229d6290cc8b76fbeedc7e25fdb31"

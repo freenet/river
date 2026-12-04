@@ -4946,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "river-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "river-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -5017,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "riverctl"
-version = "0.2.32"
+version = "0.2.33"
 dependencies = [
  "aes-gcm",
  "anyhow",

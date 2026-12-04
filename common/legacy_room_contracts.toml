@@ -289,3 +289,9 @@ version = "V41"
 description = "Room-contract generation before deltas are validated incrementally (performance)"
 date = "2026-11-24"
 code_hash = "a365799aa6d679d6aa3522e33c6dab1c56c7c0a323b97ff058b721b52ba5c861"
+
+[[entry]]
+version = "V42"
+description = "Room-contract generation before post-quantum room secrets, published member KEM keys and CBOR byte-string signatures (freenet/river#43, #575)"
+date = "2026-12-03"
+code_hash = "1790925b248875123f8948d29a5abf472a17c143eec1f4f5db1f9dd28c1a0fda"
