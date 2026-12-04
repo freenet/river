@@ -720,8 +720,11 @@ mod tests {
                 "a stored old-generation state is not canonical under the new encoding"
             );
             let decoded: ChatRoomStateV1 = from_reader(&raw[..]).unwrap();
-            validate(&parameters, cbor!(&decoded.normalized(&parameters).unwrap()))
-                .expect("a stored old-generation state passes once re-encoded");
+            validate(
+                &parameters,
+                cbor!(&decoded.normalized(&parameters).unwrap()),
+            )
+            .expect("a stored old-generation state passes once re-encoded");
         }
         let seeded = olds[0].clone();
         let mut local: ChatRoomStateV1 = from_reader(&olds[1][..]).unwrap();

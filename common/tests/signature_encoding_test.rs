@@ -935,6 +935,27 @@ fn state_size_saving_matches_the_signature_population() {
 /// container's signature is excluded on purpose (see `web_container.rs`).
 #[test]
 fn every_room_state_signature_field_uses_sig_serde() {
+    // Every field of a serialized struct whose type is an Ed25519 signature,
+    // at any visibility, bare or wrapped in `Option` / `Vec`. Fields only:
+    // a struct body is entered at a `struct` line whose derive (just above)
+    // names `Serialize`, and left at its closing `}`, so a multi-line function
+    // signature with a `signature: Signature,` parameter is not counted.
+    let field = |t: &str| -> Option<bool> {
+        let t = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        let (name, ty) = t.split_once(": ")?;
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let ty = ty.strip_suffix(',')?.trim_start_matches("ed25519_dalek::");
+        match ty {
+            "Signature" => Some(true),
+            "Option<Signature>" | "Vec<Signature>" => Some(false),
+            _ => None,
+        }
+    };
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/room_state");
     let mut scanned = 0;
     let mut missing = Vec::new();
@@ -945,13 +966,30 @@ fn every_room_state_signature_field_uses_sig_serde() {
         }
         let src = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = src.lines().collect();
+        let mut in_struct = false;
         for (i, line) in lines.iter().enumerate() {
             let t = line.trim();
-            if t.starts_with("pub ") && t.ends_with(": Signature,") {
-                scanned += 1;
-                if i == 0 || lines[i - 1].trim() != r#"#[serde(with = "crate::util::sig_serde")]"# {
-                    missing.push(format!("{}:{}", path.display(), i + 1));
-                }
+            if !in_struct {
+                let is_struct = ["struct ", "pub struct ", "pub(crate) struct "]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+                    && t.ends_with('{');
+                let derives_serialize = lines[i.saturating_sub(6)..i]
+                    .iter()
+                    .any(|l| l.contains("derive(") && l.contains("Serialize"));
+                in_struct = is_struct && derives_serialize;
+                continue;
+            }
+            if t == "}" {
+                in_struct = false;
+                continue;
+            }
+            let Some(plain) = field(t) else { continue };
+            scanned += 1;
+            let annotated =
+                i > 0 && lines[i - 1].trim() == r#"#[serde(with = "crate::util::sig_serde")]"#;
+            if !plain || !annotated {
+                missing.push(format!("{}:{}", path.display(), i + 1));
             }
         }
     }
@@ -961,6 +999,6 @@ fn every_room_state_signature_field_uses_sig_serde() {
     );
     assert!(
         missing.is_empty(),
-        "signature fields without sig_serde: {missing:?}"
+        "signature fields without sig_serde (an Option or Vec of signatures needs its own byte-string helper): {missing:?}"
     );
 }

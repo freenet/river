@@ -632,6 +632,12 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             .member_info
             .kem_public_key_of(peer)
             .map(<[u8]>::to_vec);
+        if peer_kem_key.is_none() {
+            send_error.set(Some(
+                "They can't receive direct messages yet: their River needs updating first.".into(),
+            ));
+            return;
+        }
 
         // NO per-pair cap guard, and no "this thread is full" error. The
         // contract's per-pair cap is newest-N now (`trim_pairs_to_cap`), so a

@@ -757,7 +757,46 @@ fn a_pruned_member_rejoins_a_public_room_with_ancestors_and_their_stored_nicknam
         delta.members.as_ref().unwrap().added(),
         [mine, inviter_record]
     );
-    assert_eq!(delta.member_info.unwrap(), [stored_info]);
+    // The stored record predates the post-quantum key, so it goes out re-signed one version
+    // up with the key, its nickname and deputies kept: a record without the key would leave
+    // the member out of new room secrets and direct messages.
+    let sent = delta.member_info.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].member_info,
+        MemberInfo {
+            version: 5,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+            ..stored_info.member_info.clone()
+        }
+    );
+    sent[0]
+        .verify_signature_with_key(&f.me.verifying_key())
+        .unwrap();
+
+    // A stored record that already carries the key is sent as it is.
+    let keyed = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+            ..stored_info.member_info.clone()
+        },
+        &f.me,
+    );
+    stored.self_member_info = Some(keyed.clone());
+    let delta = rejoin_delta(&LiveRoom::new(stored.clone()));
+    assert_eq!(delta.member_info.unwrap(), [keyed]);
+
+    // With no version left to sign at, the stored record goes out as it is.
+    let last = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            version: u32::MAX,
+            ..stored_info.member_info.clone()
+        },
+        &f.me,
+    );
+    stored.self_member_info = Some(last.clone());
+    let delta = rejoin_delta(&LiveRoom::new(stored.clone()));
+    assert_eq!(delta.member_info.unwrap(), [last]);
 
     // With no stored record, the chosen nickname goes out in plain text in a public room.
     stored.self_member_info = None;

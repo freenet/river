@@ -75,6 +75,7 @@ Fully authorized state is what makes contract migration permissionless: anyone c
 
 - New fields use `#[serde(default)]`.
 - **On an individually signed sub-struct** (`MemberInfo`, `Member`, `UserBan`, `MessageV1`, `Configuration`: anything in an `Authorized…` wrapper whose signature covers its ciborium bytes), a new field needs **both** `#[serde(default)]` **and** `#[serde(skip_serializing_if = …)]`, so the empty value serializes byte-identically to the old record. Plain `#[serde(default)]` re-serializes a wider struct, every existing signature fails, and every room migrates to empty; it is safe only on unsigned containers. Put the field last, never reorder, and add a byte-identity test (see `member_info.rs::empty_deputies_serializes_identically_to_legacy_member_info`, #410).
+- A new `ed25519_dalek::Signature` field in room state takes `#[serde(with = "crate::util::sig_serde")]` (freenet/river#575: a CBOR byte string, the legacy array still read). `every_room_state_signature_field_uses_sig_serde` fails on one without it.
 - Never remove or rename a field, or change how an existing field serializes.
 - A truly breaking change needs a V2 type with an explicit migration (a separate project).
 

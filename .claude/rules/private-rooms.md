@@ -269,9 +269,38 @@ safe — no plaintext leak). The call site is pinned by
 `rejoin_nickname_wiring_pinned` in `cli/src/storage.rs` and the
 selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
 
+## What the post-quantum layer protects (freenet/river#43)
+
+- It protects against harvest-now-decrypt-later: someone recording the room
+  today and breaking X25519 later reads neither room secrets nor DMs sealed
+  after the re-key. Records sealed before it stay as exposed as they were;
+  dropping a v1 blob once a v2 blob covers it stops carrying the bytes and
+  does not undo that.
+- Signatures are still Ed25519 only (hybrid signatures are a separate, later
+  piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
+  Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the
+  time of sending can substitute a key. That is an active attack, not one
+  recorded traffic enables.
+- A member's KEM key is derived from its Ed25519 seed (`pq_kem.rs`). An
+  invitation link carries the invitee's signing key, so whoever can read
+  the link can derive the KEM key: protect links as before. An invitation
+  sent as a DM in the old X25519-only format exposes that seed to the same
+  later attacker.
+- A `MemberId` is a non-cryptographic hash. The contract checks each
+  `member_info` against the key it holds for the id, so the published KEM
+  key belongs to that key; which key an id maps to across peers is
+  freenet/river#991.
+- A key change (a new device seed, a restored identity) drops that member's
+  wraps and v2 blobs on every peer (`normalize_pq`), and the owner's next
+  back-fill (UI or delegate) reseals them. A record that arrives before the
+  `member_info` it was sealed for is dropped the same way and resent by the
+  next back-fill.
+
 ## Key files
 
 - `common/src/room_state/privacy.rs`, `secret.rs`, `configuration.rs`
+- `common/src/pq_kem.rs` (key derivation), `pq_secrets.rs` (owner
+  distribution and the reader), `pq_dm.rs` (v2 DM envelope), `pq_wire.rs`
 - `common/src/key_derivation.rs`
 - `ui/src/util/ecies.rs`, `ui/src/room_data.rs`
 - `cli/src/private_room.rs`, `cli/src/storage.rs::StoredRoomInfo`

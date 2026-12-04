@@ -214,11 +214,13 @@ pub fn secrets_for_member(
 ) -> BTreeMap<SecretVersion, [u8; 32]> {
     let member_id = MemberId::from(&member_sk.verifying_key());
     let mut out = BTreeMap::new();
+    // Normalized state holds one wrap per member, but a state not yet
+    // normalized can hold a stale one first: take the first that opens.
     let shared = secrets
         .member_key_wraps
         .iter()
-        .find(|w| w.wrap.member_id == member_id)
-        .and_then(|w| open_member_key_wrap(member_sk, owner_vk, &w.wrap).ok());
+        .filter(|w| w.wrap.member_id == member_id)
+        .find_map(|w| open_member_key_wrap(member_sk, owner_vk, &w.wrap).ok());
     if let Some(shared) = &shared {
         for b in secrets
             .encrypted_secrets_v2
@@ -261,6 +263,13 @@ pub struct PqDistribution {
     pub missing_key: Vec<MemberId>,
     /// Members whose published key failed validation.
     pub invalid_key: Vec<MemberId>,
+    /// The owner's own `member_info`, re-signed with its post-quantum key,
+    /// when the room's record for the owner lacks it (an owner who has not
+    /// published it yet). The wraps and blobs above are sealed to that key, so
+    /// the caller MUST send this record in the same delta: `member_info`
+    /// applies before `secrets`, and without it `normalize_pq` drops the
+    /// owner's records and the owner loses every version it rotates to.
+    pub owner_info: Option<crate::room_state::member_info::AuthorizedMemberInfo>,
 }
 
 /// The wraps and v2 blobs the owner must add so every recipient with a valid
@@ -273,7 +282,7 @@ pub struct PqDistribution {
 /// reused when it was made for the same key: the wrap is a deterministic
 /// function of (owner key, member, recipient key), so the owner recovers its
 /// shared key by building it again. Only versions the caller supplies are
-/// sealed, never a numeric range (see `build_rotation_encrypted_secrets`).
+/// sealed, never a numeric range, so a sparse high version costs nothing.
 pub fn build_distribution(
     owner_sk: &SigningKey,
     secrets_by_version: &BTreeMap<SecretVersion, [u8; 32]>,
@@ -344,7 +353,7 @@ pub fn build_distribution(
 impl PqDistribution {
     /// Whether there is nothing to send.
     pub fn is_empty(&self) -> bool {
-        self.wraps.is_empty() && self.blobs.is_empty()
+        self.wraps.is_empty() && self.blobs.is_empty() && self.owner_info.is_none()
     }
 }
 
@@ -385,14 +394,34 @@ pub fn owner_distribution(
     excluded: &BTreeSet<MemberId>,
 ) -> PqDistribution {
     let owner_vk = owner_sk.verifying_key();
+    // An owner whose record lacks its key (a room from before
+    // freenet/river#43 whose owner has not re-published yet) would get no
+    // record for a new version, and no later back-fill could recover it: the
+    // owner re-reads prior secrets only from its own records. So the owner's
+    // key is published here, with the records sealed to it.
+    let owner_info = state.member_info.kem_key_upgrade(owner_sk);
+    let owner_key = owner_info
+        .as_ref()
+        .and_then(|i| i.member_info.kem_public_key.clone());
+    let owner_id = MemberId::from(&owner_vk);
     let mut recipients = room_recipients(state, &owner_vk);
+    if let Some(key) = &owner_key {
+        for (id, k) in recipients.iter_mut() {
+            if *id == owner_id {
+                *k = Some(key.as_slice());
+            }
+        }
+    }
     recipients.retain(|(id, _)| !excluded.contains(id));
 
     // The chat delegate calls this on every room notification. When every
     // recipient with a key already holds a wrap and a blob for every
     // version the room records, there is nothing to do: skip opening the
     // owner's secrets (a decapsulation) altogether.
-    if new_version.is_none() && everyone_holds_every_version(state, &recipients) {
+    if new_version.is_none()
+        && owner_info.is_none()
+        && everyone_holds_every_version(state, &recipients)
+    {
         return PqDistribution {
             missing_key: recipients
                 .iter()
@@ -408,7 +437,9 @@ pub fn owner_distribution(
         secrets.retain(|v, _| *v < version);
         secrets.insert(version, *secret);
     }
-    build_distribution(owner_sk, &secrets, &recipients, &state.secrets)
+    let mut out = build_distribution(owner_sk, &secrets, &recipients, &state.secrets);
+    out.owner_info = owner_info;
+    out
 }
 
 /// Whether each recipient with a published key holds a wrap for that key and
@@ -437,6 +468,11 @@ fn everyone_holds_every_version(
         .collect();
     recipients.iter().all(|&(id, key)| {
         let Some(key) = key else { return true };
+        // An invalid key never receives a wrap; counting it as unsatisfied
+        // would make every notification pay a decapsulation for nothing.
+        if parse_member_kem_public(key).is_err() {
+            return true;
+        }
         let digest = pq_wire::kem_public_key_digest(key);
         wraps.contains(&(id, digest))
             && state

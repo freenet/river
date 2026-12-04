@@ -476,17 +476,40 @@ pub(crate) fn seal_invitee_nickname(
         return Some(SealedBytes::public(preferred_nickname.as_bytes().to_vec()));
     }
     // Fallback: the invitation-carried secret for the room's CURRENT
-    // version — the nickname must be sealed at `current_version`. An
-    // invitation created before a rotation has no entry at the new
-    // `current_version`, so this correctly yields `None` and the caller
-    // defers `member_info` to the self-heal path.
-    let (secret, version) = current_secret_from_state(state, self_sk, owner_vk).or_else(|| {
-        let version = state.secrets.current_version;
-        invitation_secrets
-            .get(&version)
-            .map(|secret| (*secret, version))
-    })?;
+    // version.
+    let (secret, version) = current_secret_from_state(state, self_sk, owner_vk)
+        .or_else(|| {
+            let version = state.secrets.current_version;
+            invitation_secrets
+                .get(&version)
+                .map(|secret| (*secret, version))
+        })
+        .or_else(|| newest_held_secret(state, self_sk, owner_vk, invitation_secrets))?;
     Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version))
+}
+
+/// The newest room secret `self_sk` can read, from the room's records or the
+/// invitation's copies, with its version: what a member's own nickname is
+/// sealed under when the CURRENT version has not reached it yet.
+///
+/// Every member holds every recorded version, so the nickname reads the
+/// same; and deferring the record would strand the invitee for good, because
+/// the record is what
+/// publishes their post-quantum key, and the owner seals no secret to a
+/// member without one (freenet/river#43).
+pub(crate) fn newest_held_secret(
+    state: &ChatRoomStateV1,
+    self_sk: &SigningKey,
+    owner_vk: &VerifyingKey,
+    invitation_secrets: &HashMap<u32, [u8; 32]>,
+) -> Option<([u8; 32], u32)> {
+    let mut held = river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets);
+    for (version, secret) in invitation_secrets {
+        held.entry(*version).or_insert(*secret);
+    }
+    held.into_iter()
+        .next_back()
+        .map(|(version, secret)| (secret, version))
 }
 
 /// Decrypt the room's current-version secret out of a raw network
@@ -1753,7 +1776,13 @@ impl RoomData {
                     return Some(stored.clone());
                 }
             }
-            let (secret, version) = current_secret_from_state(state, self_sk, &self.owner_vk)?;
+            let invitation: HashMap<u32, [u8; 32]> = self
+                .invitation_secrets
+                .iter()
+                .map(|(v, s)| (*v, *s))
+                .collect();
+            let (secret, version) = current_secret_from_state(state, self_sk, &self.owner_vk)
+                .or_else(|| newest_held_secret(state, self_sk, &self.owner_vk, &invitation))?;
             // The nickname the user picked at join time if we still have
             // it (the common case for a private-room join whose seal was
             // deferred — see `self_nickname`), else a generated default.
@@ -1872,6 +1901,14 @@ impl RoomData {
             return Err("Only room owner can rotate secrets".to_string());
         }
 
+        // An owner whose record lacks its post-quantum key gets no record for
+        // the new version, and could never recover it later (prior secrets are
+        // re-read from the owner's own records). Publish the key in the room
+        // first: the full-state sync carries it, and the distribution below is
+        // then sealed to it. Callers take the apply's parent state AFTER this
+        // call, so `normalize_pq` sees the key.
+        self.publish_owner_kem_key(&self_sk)?;
+
         // Get current version and increment. Bail on overflow so we don't
         // wrap to 0 and collide with the existing version-0 record.
         let current_version = self.room_state.secrets.current_version;
@@ -1981,6 +2018,27 @@ impl RoomData {
         })
     }
 
+    /// Apply the owner's own `member_info`, re-signed with its post-quantum
+    /// key, when the room's record lacks it. A no-op once it is there.
+    fn publish_owner_kem_key(&mut self, owner_sk: &SigningKey) -> Result<(), String> {
+        let Some(info) = self.room_state.member_info.kem_key_upgrade(owner_sk) else {
+            return Ok(());
+        };
+        let parent = self.room_state.clone();
+        self.room_state
+            .member_info
+            .apply_delta(
+                &parent,
+                &ChatRoomParametersV1 {
+                    owner: self.owner_vk,
+                },
+                &Some(vec![info.clone()]),
+            )
+            .map_err(|e| format!("could not publish the owner's post-quantum key: {e}"))?;
+        self.self_member_info = Some(info);
+        Ok(())
+    }
+
     /// Generate encrypted secrets for members who don't have them yet
     /// Returns a SecretsDelta if secrets were generated, None otherwise
     pub fn generate_missing_member_secrets(
@@ -2003,7 +2061,10 @@ impl RoomData {
             None,
             &std::collections::BTreeSet::new(),
         );
-        if d.is_empty() {
+        // A secrets-only delta cannot carry the owner's key record, and the
+        // owner's records would be dropped without it: wait until the
+        // member_info heal has published it.
+        if d.is_empty() || d.owner_info.is_some() {
             return None;
         }
         Some(SecretsDelta {
@@ -9311,11 +9372,16 @@ mod tests {
         assert_eq!(decoded.secrets.get(&0u32), Some(&v0_secret));
     }
 
-    /// `seal_invitee_nickname` defers (returns `None`) when the invitation
-    /// carries no secret for the room's *current* version — e.g. the room
-    /// rotated after the invitation was created.
+    /// The room rotated after the invitation was created, so the invitation
+    /// carries no secret at the current version: the nickname is sealed under
+    /// the newest version the invitee holds. Deferring (the behaviour before
+    /// freenet/river#43) would never publish the invitee's post-quantum key,
+    /// and the owner seals no secret to a member without one. Readers unseal
+    /// by the record's own version, and every member holds every recorded
+    /// version. Mirrors riverctl's
+    /// `seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current`.
     #[test]
-    fn seal_invitee_nickname_none_when_invitation_lacks_current_version() {
+    fn seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current() {
         let mut rng = rand::thread_rng();
         let owner_sk = SigningKey::generate(&mut rng);
         let invitee_sk = SigningKey::generate(&mut rng);
@@ -9331,9 +9397,15 @@ mod tests {
             &invitation_secrets,
             "Alice",
         );
-        assert!(
-            sealed.is_none(),
-            "no invitation secret at current_version → defer to self-heal"
+        let sealed = sealed.expect("seals under the newest held version");
+        match &sealed {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, v0_secret)]);
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap(),
+            b"Alice"
         );
     }
 

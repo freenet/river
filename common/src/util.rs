@@ -70,9 +70,11 @@ pub(crate) fn record_digest<T: Serialize>(value: &T) -> [u8; 32] {
 /// # Why `deserialize` must accept both forms
 ///
 /// Rooms created before this change hold their signatures in the array form,
-/// and contract migration re-PUTs that existing state into the new contract.
-/// Without the legacy arm, every pre-existing member, message, ban and secret
-/// would fail to deserialize and the migration would strand every room. The
+/// and a migrating client reads that state before it re-PUTs it, normalized
+/// (so in the byte-string form), to the new contract, whose `validate_state`
+/// refuses the raw old bytes as non-canonical. Without the legacy arm, every
+/// pre-existing member, message, ban and secret would fail to deserialize and
+/// the migration would strand every room. The
 /// same applies to `?invitation=…` links, which are base58(CBOR) of a struct
 /// containing an `AuthorizedMember`: links minted before this change must keep
 /// working.

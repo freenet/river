@@ -181,6 +181,22 @@ peers keep the higher one. A summary that carries only the version leaves two
 peers holding different records unreconciled for good. See
 `contract-summary-determinism.md` for the encoding rules.
 
+## Post-quantum secret records follow the member's published key
+
+A member key wrap and a v2 secret blob (freenet/river#43) are owner-signed
+and sealed to the KEM key in the recipient's canonical `member_info`. Every
+apply and cleanup runs `RoomSecretsV1::normalize_pq`, which keeps a wrap or
+blob only while its key digest matches that record's key (then one per
+member, or per (version, member), by the greater signature digest), and drops
+a v1 blob once a kept v2 blob covers its (version, member). So a member who
+publishes a new key loses the old records on every peer by the same rule,
+and the owner's next back-fill seals new ones. This works because
+`member_info` applies before `secrets` in a delta (field declaration order),
+and because `normalize_pq` reads the `parent_state` the apply was given; a
+record is checked against the key the merged room ends with, never one a
+peer held earlier. As everywhere here, a record that fails is dropped, never
+an error.
+
 ## Held state is normalized on every apply
 
 `verify` accepts states no apply produces (a full-state PUT runs only

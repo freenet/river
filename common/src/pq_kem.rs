@@ -9,7 +9,11 @@
 //!   the Ed25519 scalar from the public key, not the seed, so a key derived
 //!   from the seed is out of reach of an attacker who has only broken the
 //!   signing key. It is exposed only if the seed itself travelled under
-//!   X25519 (a DM invite sent in the pre-post-quantum format).
+//!   X25519 (a DM invite sent in the pre-post-quantum format), or to anyone
+//!   who reads an invitation link, which carries the invitee's seed.
+//! - **What it protects.** Recorded traffic only (harvest now, decrypt
+//!   later). The published key is authenticated by an Ed25519 signature, so
+//!   whoever can forge Ed25519 when a record is sealed can substitute it.
 //! - **Coins.** Clients draw encapsulation coins from `rand`; the chat
 //!   delegate, which has no RNG, derives them (see `room_state::secret`).
 
@@ -27,13 +31,46 @@ pub const RIVER_KEM_ALG: AlgId = AlgId::X25519_ML_KEM_1024;
 /// Changing it changes every member's published KEM key.
 const MEMBER_KEM_SEED_CONTEXT: &str = "river member kem seed v1 2026-12";
 
+/// How many members' derived KEM keys [`member_kem_secret`] keeps. A client
+/// usually holds one identity per room it is in; opening a DM thread or a
+/// room's secrets reads the same key many times in a row.
+const KEM_KEY_CACHE_LEN: usize = 8;
+
+std::thread_local! {
+    /// Derived keys by verifying key, newest last. ML-KEM key generation
+    /// costs about as much as a decapsulation, so deriving the key afresh for
+    /// every DM in a thread doubled the cost of opening it. Every key here can
+    /// be rebuilt from a signing key the caller already holds.
+    static KEM_KEY_CACHE: std::cell::RefCell<Vec<([u8; 32], std::rc::Rc<KemSecretKey>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The member's KEM secret key, derived from their signing key.
-pub fn member_kem_secret(signing_key: &SigningKey) -> KemSecretKey {
+pub fn member_kem_secret(signing_key: &SigningKey) -> std::rc::Rc<KemSecretKey> {
+    let id = signing_key.verifying_key().to_bytes();
+    if let Some(key) = KEM_KEY_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, key)| key.clone())
+    }) {
+        return key;
+    }
     let seed = zeroize::Zeroizing::new(blake3::derive_key(
         MEMBER_KEM_SEED_CONTEXT,
         signing_key.as_bytes(),
     ));
-    KemSecretKey::from_seed(RIVER_KEM_ALG, &seed).expect("RIVER_KEM_ALG is a supported suite")
+    let key = std::rc::Rc::new(
+        KemSecretKey::from_seed(RIVER_KEM_ALG, &seed).expect("RIVER_KEM_ALG is a supported suite"),
+    );
+    KEM_KEY_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= KEM_KEY_CACHE_LEN {
+            c.remove(0);
+        }
+        c.push((id, key.clone()));
+    });
+    key
 }
 
 /// The member's KEM public key, as published in their `MemberInfo`.
@@ -84,6 +121,22 @@ mod tests {
         assert_eq!(RIVER_KEM_ALG.0, pq_wire::KEM_ALG_X25519_MLKEM1024);
         let (ct, _) = encapsulate(&member_kem_public(&sk(1)), &[7u8; 64], b"x").unwrap();
         assert!(pq_wire::is_kem_ciphertext_shape(&ct.to_bytes()));
+    }
+
+    #[test]
+    fn the_cache_returns_the_same_key_and_is_bounded() {
+        let a = SigningKey::from_bytes(&[1; 32]);
+        let first = member_kem_secret(&a);
+        assert!(std::rc::Rc::ptr_eq(&first, &member_kem_secret(&a)));
+        for i in 2..(2 + KEM_KEY_CACHE_LEN as u8) {
+            let other = member_kem_secret(&SigningKey::from_bytes(&[i; 32]));
+            assert_ne!(other.public_key().to_bytes(), first.public_key().to_bytes());
+        }
+        KEM_KEY_CACHE.with(|c| assert_eq!(c.borrow().len(), KEM_KEY_CACHE_LEN));
+        // Evicted, then derived again: the same key.
+        let again = member_kem_secret(&a);
+        assert!(!std::rc::Rc::ptr_eq(&first, &again));
+        assert_eq!(again.public_key().to_bytes(), first.public_key().to_bytes());
     }
 
     #[test]

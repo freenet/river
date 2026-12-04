@@ -19,23 +19,6 @@ pub struct MemberInfoV1 {
 }
 
 impl MemberInfoV1 {
-    /// The CANONICAL `member_info` record for `member_id`: the highest-
-    /// `member_info_rank` (higher `version`, else greater signature DIGEST)
-    /// among ALL records present for that member, or `None` if there
-    /// is none.
-    ///
-    /// LOAD-BEARING (#411 round 8 item A). `verify` deliberately ACCEPTS a state
-    /// carrying more than one record per `member_id` (migration-safety — see its
-    /// comment), and a client can hold such a duplicate-containing full-state GET
-    /// before any cleanup runs. EVERY by-id reader/writer of `member_info` MUST
-    /// go through this selector: a bare first-match `.find()` can read a LOSING
-    /// (e.g. revoked) record, and a WRITER that republishes it at `version + 1`
-    /// would then resurrect that losing record at a HIGHER rank — reactivating
-    /// revoked deputy authority. This returns the SAME record `summarize` /
-    /// `apply_delta` converge on, so reads, writes, enforcement, and anti-entropy
-    /// all agree. (`post_apply_cleanup` additionally collapses duplicates via
-    /// [`Self::dedup_to_canonical`] once cleanup runs, but reads must not depend
-    /// on that having happened yet.)
     /// The record that publishes `self_sk`'s post-quantum key, when this
     /// member's canonical record exists but carries no key or a different
     /// one: the same record (nickname, sealed or not, and deputies copied
@@ -64,6 +47,23 @@ impl MemberInfoV1 {
             .and_then(|i| i.member_info.kem_public_key.as_deref())
     }
 
+    /// The CANONICAL `member_info` record for `member_id`: the highest-
+    /// `member_info_rank` (higher `version`, else greater signature DIGEST)
+    /// among ALL records present for that member, or `None` if there
+    /// is none.
+    ///
+    /// LOAD-BEARING (#411 round 8 item A). `verify` deliberately ACCEPTS a state
+    /// carrying more than one record per `member_id` (migration-safety — see its
+    /// comment), and a client can hold such a duplicate-containing full-state GET
+    /// before any cleanup runs. EVERY by-id reader/writer of `member_info` MUST
+    /// go through this selector: a bare first-match `.find()` can read a LOSING
+    /// (e.g. revoked) record, and a WRITER that republishes it at `version + 1`
+    /// would then resurrect that losing record at a HIGHER rank — reactivating
+    /// revoked deputy authority. This returns the SAME record `summarize` /
+    /// `apply_delta` converge on, so reads, writes, enforcement, and anti-entropy
+    /// all agree. (`post_apply_cleanup` additionally collapses duplicates via
+    /// [`Self::dedup_to_canonical`] once cleanup runs, but reads must not depend
+    /// on that having happened yet.)
     pub fn canonical(&self, member_id: MemberId) -> Option<&AuthorizedMemberInfo> {
         // The FIRST maximum wins, matching [`Self::dedup_to_canonical`] and
         // `apply_delta` (both replace only on strict `>`). `Iterator::max_by_key`
