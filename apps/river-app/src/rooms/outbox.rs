@@ -726,17 +726,41 @@ pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
 /// sealed nickname as it is, and the owner seals the current secret only to a published key.
 pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
     let sk = room.stored.self_sk.as_ref()?;
-    let records = &room.stored.room_state.member_info;
+    let state = &room.stored.room_state;
+    let records = &state.member_info;
     if let Some(upgraded) = records.kem_key_upgrade(sk) {
         return Some(upgraded);
     }
+    if sk.verifying_key() == room.stored.owner_vk {
+        // An owner the room holds no record for gets one: until its record carries its key
+        // the owner seals no secret version (`pq_secrets::owner_holds_key`), and nobody else
+        // may sign it.
+        // A stored name over the room's limit (a client rule) is not signed.
+        let max = state.configuration.configuration.max_nickname_size;
+        let nickname = room
+            .stored
+            .self_nickname
+            .clone()
+            .filter(|n| n.len() <= max)
+            .unwrap_or_else(|| {
+                crate::chat::visual_fold::generate_default_nickname(&sk.verifying_key())
+            });
+        let sealed = if state.configuration.configuration.privacy_mode
+            == river_core::room_state::privacy::PrivacyMode::Private
+        {
+            let (secret, version) = room.current_secret()?;
+            river_core::ecies::seal_bytes(nickname.as_bytes(), &secret, version)
+        } else {
+            river_core::room_state::privacy::SealedBytes::public(nickname.into_bytes())
+        };
+        return records.own_record_if_missing(sk, sealed);
+    }
     let chosen = room.stored.self_nickname.as_ref()?;
-    let placeholder = crate::chat::visual_fold::generate_default_nickname(&sk.verifying_key());
     records.placeholder_nickname_reseal(
         sk,
         room.held_secrets(),
-        room.stored.room_state.secrets.current_version,
-        &placeholder,
+        state.secrets.current_version,
+        state.configuration.configuration.max_nickname_size,
         chosen,
     )
 }

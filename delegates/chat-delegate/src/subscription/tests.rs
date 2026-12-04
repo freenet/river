@@ -1529,6 +1529,24 @@ fn a_rotation_waits_for_the_owners_key_and_is_not_forgotten() {
     assert!(has_update(&out));
     assert!(store.map.contains_key(&secret_keys::member_set(&room)));
     assert!(store.map.contains_key(&secret_keys::secret(&room, 1)));
+    // The rotation carries secrets only: the delegate never signs a copy of
+    // the owner's record (it could tie with an edit the owner's UI has in flight).
+    let mut deltas = 0;
+    for m in &out {
+        if let OutboundDelegateMsg::UpdateContractRequest(req) = m {
+            if let UpdateData::Delta(d) = &req.update {
+                let delta: river_core::room_state::ChatRoomStateV1Delta =
+                    ciborium::from_reader(d.as_ref()).unwrap();
+                assert!(delta.secrets.is_some(), "the rotation's secrets");
+                assert!(
+                    delta.member_info.is_none(),
+                    "the rotation never carries the owner's record"
+                );
+                deltas += 1;
+            }
+        }
+    }
+    assert_eq!(deltas, 1, "exactly one rotation delta was emitted");
 }
 
 /// The back-fill (member set unchanged) waits for the owner's key too, and

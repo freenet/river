@@ -324,10 +324,10 @@ fn the_key_is_published_in_a_private_room_whose_current_secret_the_user_does_not
     );
 }
 
-/// The user's record as a join under an older secret left it: the default handle sealed at v0,
+/// The user's record as a join under an older secret left it: the shared placeholder sealed at v0,
 /// with the key.
 fn placeholder_record(f: &Fixture) -> AuthorizedMemberInfo {
-    let placeholder = crate::chat::visual_fold::generate_default_nickname(&f.me.verifying_key());
+    let placeholder = river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
     AuthorizedMemberInfo::new_with_member_key(
         MemberInfo {
             member_id: f.me_id(),
@@ -425,4 +425,111 @@ fn the_tick_looks_again_when_the_current_secret_arrives() {
     let records = delta.member_info.unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].member_info.version, 4);
+}
+
+/// A room the user owns, as read from the network: `Fixture`'s private room with the owner's
+/// record removed, or the same room made public.
+fn owner_room(f: &Fixture, private: bool, keep_record: bool, secret_held: bool) -> LiveRoom {
+    use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+    use river_core::room_state::privacy::PrivacyMode;
+    let mut state = f.private_state();
+    if !private {
+        state.configuration = AuthorizedConfigurationV1::new(
+            Configuration {
+                owner_member_id: f.owner_id(),
+                privacy_mode: PrivacyMode::Public,
+                ..Configuration::default()
+            },
+            &f.owner,
+        );
+    }
+    if !keep_record {
+        let owner = f.owner_id();
+        state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner);
+    }
+    let mut stored = f.stored(state);
+    stored.self_sk = Some(f.owner.clone());
+    stored.self_nickname = Some("Olive".into());
+    if private && secret_held {
+        stored
+            .invitation_secrets
+            .insert(0, crate::rooms::room_tests::SECRET);
+    }
+    LiveRoom::new(stored)
+}
+
+#[test]
+fn own_record_fix_gives_an_owner_with_no_record_a_first_keyed_record() {
+    let f = Fixture::new();
+    let fix = crate::rooms::outbox::own_record_fix;
+    let room = owner_room(&f, false, false, false);
+    let out = fix(&room).expect("the owner's first record");
+    assert_eq!(out.member_info.member_id, f.owner_id());
+    assert_eq!(out.member_info.version, 0);
+    assert_eq!(
+        out.member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&f.owner)
+    );
+    assert!(out.member_info.kem_public_key.is_some());
+    assert_eq!(
+        out.member_info.preferred_nickname.to_string_lossy(),
+        "Olive"
+    );
+    out.verify_signature_with_key(&f.owner.verifying_key())
+        .expect("signed by the owner");
+
+    // Applied: the owner's record carries its key, so there is nothing to fix.
+    let mut done = owner_room(&f, false, false, false);
+    done.apply_delta(ChatRoomStateV1Delta {
+        member_info: Some(vec![out]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(fix(&done).is_none());
+    // A room whose record for the owner already carries the key: also nothing.
+    assert!(fix(&owner_room(&f, false, true, false)).is_none());
+}
+
+#[test]
+fn own_record_fix_seals_an_owners_first_record_under_the_current_secret_only() {
+    let f = Fixture::new();
+    let fix = crate::rooms::outbox::own_record_fix;
+    // Private room, current secret not held: no plaintext name, nothing published.
+    assert!(fix(&owner_room(&f, true, false, false)).is_none());
+    // Held: sealed under it, with the key.
+    let room = owner_room(&f, true, false, true);
+    let out = fix(&room).expect("sealed under the current secret");
+    assert_eq!(out.member_info.preferred_nickname.secret_version(), Some(0));
+    assert_eq!(
+        river_core::ecies::unseal_bytes_with_secrets(
+            &out.member_info.preferred_nickname,
+            room.held_secrets()
+        )
+        .unwrap(),
+        b"Olive"
+    );
+    assert!(out.member_info.kem_public_key.is_some());
+}
+
+#[test]
+fn own_record_fix_does_not_reseal_an_over_limit_nickname() {
+    let f = Fixture::new();
+    let fix = crate::rooms::outbox::own_record_fix;
+    let v1 = [0x31u8; 32];
+    let mut room = placeholder_room(&f, Some(v1));
+    assert!(
+        fix(&room).is_some(),
+        "control: \"Mia\" replaces the placeholder"
+    );
+    let limit = room
+        .stored
+        .room_state
+        .configuration
+        .configuration
+        .max_nickname_size;
+    room.stored.self_nickname = Some("a".repeat(limit + 1));
+    assert!(fix(&room).is_none(), "an over-limit name is never signed");
 }

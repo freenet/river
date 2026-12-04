@@ -658,7 +658,7 @@ fn a_generated_nickname_is_cut_to_the_limit_with_a_fixed_fallback() {
 /// publishes the record (it holds the key the owner seals the current secret to), but it carries
 /// the default handle under v0, never the chosen nickname.
 #[test]
-fn joining_with_only_an_older_secret_seals_the_default_handle_not_the_nickname() {
+fn joining_with_only_an_older_secret_seals_the_shared_placeholder_not_the_nickname() {
     let f = Fixture::new();
     let mut state = f.private_state();
     let room = LiveRoom::new(f.stored(state.clone()));
@@ -704,10 +704,11 @@ fn joining_with_only_an_older_secret_seals_the_default_handle_not_the_nickname()
         &std::collections::HashMap::from([(0, SECRET)]),
     )
     .unwrap();
-    let default = crate::chat::visual_fold::generate_default_nickname(
-        &inv.invitee_signing_key.verifying_key(),
+    assert_eq!(
+        opened,
+        river_core::room_state::member_info::PLACEHOLDER_NICKNAME.as_bytes(),
+        "the one placeholder every client seals, so any client can replace it"
     );
-    assert_eq!(opened, default.as_bytes());
     assert_ne!(opened, b"Bea");
     assert_eq!(
         info.member_info.kem_public_key,

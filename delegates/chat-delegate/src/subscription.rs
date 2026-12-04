@@ -428,9 +428,10 @@ pub(crate) fn handle_contract_notification(
     // rotation or back-fill: the owner holds no new version otherwise. The
     // delegate never signs the owner's record itself (it cannot see an
     // edit the owner's UI has on its way, and a copy at the same version
-    // could tie with it and undo it), so it waits: the UI's member_info heal
-    // publishes the key on its first read of the room, and the notification
-    // that brings it runs this again. The member-set cache is not updated,
+    // could tie with it and undo it), so it waits: the owner's own client
+    // publishes the key (the UI's member_info heal, on load and on each
+    // update; riverctl's and the desktop app's record fix), and the
+    // notification that brings it runs this again. The member-set cache is not updated,
     // so a rotation owed meanwhile still happens then.
     if !river_core::pq_secrets::owner_holds_key(&signing_key, &new_state) {
         logging::info(&format!(

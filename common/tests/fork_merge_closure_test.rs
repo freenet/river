@@ -868,6 +868,27 @@ fn random_op_pq(
             &w.owner_sk,
         )
     };
+    // An owner whose record lacks its key seals nothing
+    // (`PqDistribution::owner_key_pending`); the owner's own client publishes
+    // the keyed record first (its member_info heal), so do that here.
+    let publish_owner_key = |clock: &mut ForkClock| {
+        let v = clock.info_version.entry(OWNER_INFO).or_insert(0);
+        *v += 1;
+        let mut info = MemberInfo::new_public(w.owner_id, *v, format!("owner{v}"));
+        info.kem_public_key = Some(kem_keys(&w.owner_sk).0.clone());
+        ChatRoomStateV1Delta {
+            member_info: Some(vec![AuthorizedMemberInfo::new_with_member_key(
+                info,
+                &w.owner_sk,
+            )]),
+            ..Default::default()
+        }
+    };
+    // The owner's client publishes its key promptly (its member_info heal
+    // runs on every load), so most runs spend their time with a keyed owner.
+    if !river_core::pq_secrets::owner_holds_key(&w.owner_sk, state) && rng.gen_bool(0.5) {
+        return publish_owner_key(clock);
+    }
     match rng.gen_range(0..100) {
         // The owner publishes (or re-publishes) its own record with a key.
         0..=9 => {
@@ -898,6 +919,9 @@ fn random_op_pq(
                 excluded.insert(w.pool[present[rng.gen_range(0..present.len())]].id);
             }
             let dist = owner_distribution(&w.owner_sk, state, Some((v, &secret)), &excluded);
+            if dist.owner_key_pending {
+                return publish_owner_key(clock);
+            }
             let mut v1 = Vec::new();
             match rng.gen_range(0..10) {
                 0..=4 => v1.push(v1_blob(w, w.owner_id, &w.params.owner, v, &secret)),
@@ -929,6 +953,9 @@ fn random_op_pq(
         // Back-fill: every keyed recipient gets what it is missing.
         53..=74 => {
             let dist = owner_distribution(&w.owner_sk, state, None, &BTreeSet::new());
+            if dist.owner_key_pending {
+                return publish_owner_key(clock);
+            }
             if dist.is_empty() {
                 return ChatRoomStateV1Delta::default();
             }
@@ -2850,7 +2877,9 @@ fn rich_forks_converge() {
 #[cfg(feature = "pq-kem")]
 #[test]
 fn rich_pq_forks_converge() {
-    let seeds = default_seeds(seeds_from_env(3));
+    // 12 seeds: a distribution skips an invalid key only once the owner holds its own
+    // key (`owner_key_pending` otherwise), which takes more runs than 3 to reach.
+    let seeds = default_seeds(seeds_from_env(12));
     let failures = endings(Mode::RichPq, &seeds);
     let stats = take_stats();
     println!("rich-pq stats: {:?}", stats.pq);
