@@ -440,20 +440,22 @@ impl RoomSynchronizer {
                                 // stranded.
                                 pending_member_info_heal =
                                     room_data.build_member_info_heal(&room_data.room_state);
-                            } else if room_data.is_owned_here() {
-                                // The owner's own record must carry its
-                                // post-quantum key before any new secret
-                                // version (`pq_secrets::owner_holds_key`), and
-                                // the GET-path heal runs only on load: a lost
-                                // owner key UPDATE is sent again here. `None`
-                                // once the record carries it.
-                                pending_member_info_heal =
-                                    room_data.build_member_info_heal(&room_data.room_state);
                             }
 
                             // Re-derive actions_state with decrypted payloads
                             // (apply_delta only processes public actions). See #310.
                             room_data.rebuild_private_actions_state();
+                        }
+
+                        // The owner's own record must carry its post-quantum
+                        // key, public room or private: new secret versions
+                        // wait for it (`pq_secrets::owner_holds_key`) and DMs
+                        // to the owner are sealed to it. The GET-path heal
+                        // runs only on load, so a lost owner key UPDATE is
+                        // sent again here. `None` once the record carries it.
+                        if pending_member_info_heal.is_none() && room_data.is_owned_here() {
+                            pending_member_info_heal =
+                                room_data.build_member_info_heal(&room_data.room_state);
                         }
 
                         // Log versions after applying delta
@@ -1579,20 +1581,22 @@ impl RoomSynchronizer {
                                 // nickname and stop rendering as "Unknown".
                                 pending_member_info_heal =
                                     room_data.build_member_info_heal(&room_data.room_state);
-                            } else if room_data.is_owned_here() {
-                                // The owner's own record must carry its
-                                // post-quantum key before any new secret
-                                // version (`pq_secrets::owner_holds_key`), and
-                                // the GET-path heal runs only on load: a lost
-                                // owner key UPDATE is sent again here. `None`
-                                // once the record carries it.
-                                pending_member_info_heal =
-                                    room_data.build_member_info_heal(&room_data.room_state);
                             }
 
                             // Re-derive actions_state with decrypted payloads
                             // (merge only processes public actions). See #310.
                             room_data.rebuild_private_actions_state();
+                        }
+
+                        // The owner's own record must carry its post-quantum
+                        // key, public room or private: new secret versions
+                        // wait for it (`pq_secrets::owner_holds_key`) and DMs
+                        // to the owner are sealed to it. The GET-path heal
+                        // runs only on load, so a lost owner key UPDATE is
+                        // sent again here. `None` once the record carries it.
+                        if pending_member_info_heal.is_none() && room_data.is_owned_here() {
+                            pending_member_info_heal =
+                                room_data.build_member_info_heal(&room_data.room_state);
                         }
 
                         // Log member info versions after merge

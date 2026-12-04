@@ -2036,8 +2036,9 @@ fn pending_digest(rows: &[super::outbox::DmRow], purges: &[super::outbox::PurgeR
 }
 
 /// What [`Rooms::kem_key_tick`] last looked at in a room: the signature of the user's record
-/// there and the current secret version the user holds.
-type KemLook = ([u8; 64], Option<u32>);
+/// there (none for an owner with no record yet) and the current secret version the user
+/// holds.
+type KemLook = (Option<[u8; 64]>, Option<u32>);
 
 /// The rooms being shown, with what is needed to keep them current.
 #[derive(Default)]
@@ -3266,18 +3267,21 @@ impl Rooms {
             let Some(me) = room.stored.self_verifying_key() else {
                 continue;
             };
-            let Some(held) = room
+            let held = room
                 .stored
                 .room_state
                 .member_info
-                .canonical(MemberId::from(&me))
-            else {
+                .canonical(MemberId::from(&me));
+            // A member with no record is the join's or the rejoin's to fix. The owner with
+            // none gets a first one here (`outbox::own_record_fix`): nothing else writes it,
+            // and the owner seals no secret version until its record carries its key.
+            if held.is_none() && me != vk {
                 continue;
-            };
+            }
             // Looked at again when the record changes or the current secret arrives (the
             // placeholder re-seal waits for it), else after KEM_RETRY.
             let look = (
-                held.signature.to_bytes(),
+                held.map(|h| h.signature.to_bytes()),
                 room.current_secret().map(|(_, v)| v),
             );
             if self

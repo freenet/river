@@ -241,6 +241,10 @@ struct PqStats {
     /// Owner distributions that skipped a member whose published key is
     /// shaped right but does not validate.
     invalid_key_skipped: usize,
+    /// Owner distributions that sealed nothing because the owner's own record
+    /// held no key yet (`PqDistribution::owner_key_pending`): the owner's
+    /// client then publishes the key first, as the member_info heal does.
+    owner_key_pending: usize,
     /// Member-info records generated with a wrong-length key (the room drops
     /// the record as inadmissible).
     misshaped_key_records: usize,
@@ -920,6 +924,7 @@ fn random_op_pq(
             }
             let dist = owner_distribution(&w.owner_sk, state, Some((v, &secret)), &excluded);
             if dist.owner_key_pending {
+                STATS.with(|s| s.borrow_mut().pq.owner_key_pending += 1);
                 return publish_owner_key(clock);
             }
             let mut v1 = Vec::new();
@@ -954,6 +959,7 @@ fn random_op_pq(
         53..=74 => {
             let dist = owner_distribution(&w.owner_sk, state, None, &BTreeSet::new());
             if dist.owner_key_pending {
+                STATS.with(|s| s.borrow_mut().pq.owner_key_pending += 1);
                 return publish_owner_key(clock);
             }
             if dist.is_empty() {
@@ -2899,6 +2905,10 @@ fn rich_pq_forks_converge() {
         (
             "an invalid key skipped by a distribution",
             pq.invalid_key_skipped,
+        ),
+        (
+            "a distribution held back by an owner record with no key",
+            pq.owner_key_pending,
         ),
         ("a misshaped key record", pq.misshaped_key_records),
         ("a stale distribution", pq.stale_distributions),

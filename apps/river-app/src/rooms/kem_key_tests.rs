@@ -331,7 +331,7 @@ fn placeholder_record(f: &Fixture) -> AuthorizedMemberInfo {
     AuthorizedMemberInfo::new_with_member_key(
         MemberInfo {
             member_id: f.me_id(),
-            version: 3,
+            version: 0,
             preferred_nickname: river_core::ecies::seal_bytes(
                 placeholder.as_bytes(),
                 &crate::rooms::room_tests::SECRET,
@@ -372,7 +372,7 @@ fn own_record_fix_replaces_the_placeholder_once_the_current_secret_is_held() {
     // Held: the chosen nickname, one version up, sealed at v1, key kept.
     let room = placeholder_room(&f, Some(v1));
     let out = fix(&room).expect("the chosen name replaces the placeholder");
-    assert_eq!(out.member_info.version, 4);
+    assert_eq!(out.member_info.version, 1);
     assert_eq!(
         out.member_info.kem_public_key,
         river_core::pq_kem::published_kem_public_key(&f.me)
@@ -424,7 +424,7 @@ fn the_tick_looks_again_when_the_current_secret_arrives() {
     let delta = next(&mut rooms).expect("the re-seal goes out");
     let records = delta.member_info.unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].member_info.version, 4);
+    assert_eq!(records[0].member_info.version, 1);
 }
 
 /// A room the user owns, as read from the network: `Fixture`'s private room with the owner's
@@ -532,4 +532,72 @@ fn own_record_fix_does_not_reseal_an_over_limit_nickname() {
         .max_nickname_size;
     room.stored.self_nickname = Some("a".repeat(limit + 1));
     assert!(fix(&room).is_none(), "an over-limit name is never signed");
+}
+
+/// An owner with no record and a stored nickname over the room's `max_nickname_size` gets a first
+/// record carrying the shared placeholder: not the long name and not a generated one.
+#[test]
+fn own_record_fix_gives_an_owner_with_an_over_limit_name_the_placeholder() {
+    let f = Fixture::new();
+    let fix = crate::rooms::outbox::own_record_fix;
+    let mut room = owner_room(&f, false, false, false);
+    let limit = room
+        .stored
+        .room_state
+        .configuration
+        .configuration
+        .max_nickname_size;
+    room.stored.self_nickname = Some("a".repeat(limit + 1));
+    let out = fix(&room).expect("the owner's first record");
+    assert_eq!(
+        out.member_info.preferred_nickname.to_string_lossy(),
+        river_core::room_state::member_info::PLACEHOLDER_NICKNAME
+    );
+    assert!(out.member_info.kem_public_key.is_some());
+    // Control: a name at the limit is used as chosen.
+    room.stored.self_nickname = Some("a".repeat(limit));
+    let out = fix(&room).expect("the owner's first record");
+    assert_eq!(
+        out.member_info.preferred_nickname.to_string_lossy(),
+        "a".repeat(limit)
+    );
+}
+
+/// The tick reaches an owner whose room holds no record of them (it used to skip every room
+/// without one, leaving the owner unable to seal any secret version): a first record carrying
+/// the owner's key is queued as a hidden key publication.
+#[test]
+fn the_tick_publishes_a_first_record_for_an_owner_the_room_holds_none_for() {
+    let f = Fixture::new();
+    let mut rooms = Rooms::default();
+    let room = owner_room(&f, false, false, false);
+    let vk = room.stored.owner_vk;
+    rooms.network_seen.insert(vk);
+    rooms.list.push(room);
+    rooms.loaded = true;
+    rooms.complete = true;
+    assert!(
+        rooms.list[0]
+            .stored
+            .room_state
+            .member_info
+            .canonical(f.owner_id())
+            .is_none(),
+        "premise: no record of the owner"
+    );
+
+    rooms.kem_key_tick(Instant::now());
+    assert!(
+        rooms.outbox.kem_upgrade_held(&vk),
+        "a key publication is queued"
+    );
+    let delta = next(&mut rooms).expect("the first record goes out");
+    let records = delta.member_info.expect("a member_info record");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].member_info.member_id, f.owner_id());
+    assert_eq!(
+        records[0].member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&f.owner)
+    );
+    assert!(records[0].member_info.kem_public_key.is_some());
 }

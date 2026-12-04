@@ -596,6 +596,44 @@ fn an_owner_without_a_key_seals_nothing_until_its_record_carries_it() {
     assert!(owner_distribution(&r.o, &with, None, &BTreeSet::new()).is_empty());
 }
 
+/// The owner's own wrap and v2 blob are sealed to the key in the owner's canonical
+/// record like any member's. While that record carries no key (a keyless record,
+/// or none at all) a delta carrying them is dropped by `normalize_pq`, so a
+/// delegate or another device that sealed them earlier cannot leave records the
+/// room cannot tie to a published key. Once the record carries the key they are kept.
+#[test]
+fn the_owners_own_wrap_and_blob_are_dropped_while_its_record_is_keyless() {
+    let r = Room::new();
+    let owner_key = kem(&r.o);
+    let digest = kem_public_key_digest(&owner_key);
+    let (wrap, shared) = build_member_key_wrap(&r.o, id(&r.o), &owner_key).unwrap();
+    let blob = seal_secret_v2(&r.o, &shared, id(&r.o), digest, 0, &SECRET);
+    let delta = || secrets_delta(vec![wrap.clone()], vec![blob.clone()]);
+
+    // Owner record present but keyless.
+    let keyless = r.state(None, Some(kem(&r.x)));
+    assert!(keyless.member_info.kem_public_key_of(id(&r.o)).is_none());
+    // No owner record at all.
+    let mut absent = r.keyed();
+    absent
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != id(&r.o));
+    assert!(absent.member_info.canonical(id(&r.o)).is_none());
+
+    for (name, s) in [("keyless", &keyless), ("no record", &absent)] {
+        let out = r.apply(s, delta());
+        assert!(wraps_of(&out, id(&r.o)).is_empty(), "{name}: wrap dropped");
+        assert!(blobs_of(&out, id(&r.o)).is_empty(), "{name}: blob dropped");
+    }
+
+    // The control: the same delta on a state whose owner record carries the
+    // key keeps both.
+    let out = r.apply(&r.keyed(), delta());
+    assert_eq!(wraps_of(&out, id(&r.o)), vec![&wrap]);
+    assert_eq!(blobs_of(&out, id(&r.o)).len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // 7. DMs
 // ---------------------------------------------------------------------------
@@ -663,12 +701,12 @@ fn held_v0_v1() -> HashMap<u32, [u8; 32]> {
 fn placeholder_nickname_reseal_replaces_the_placeholder_once_the_current_secret_is_held() {
     let x = sk(2);
     let held = held_v0_v1();
-    let at_v0 = records(x_sealed_record(&x, 4, PLACEHOLDER, 0, &SECRET));
+    let at_v0 = records(x_sealed_record(&x, 0, PLACEHOLDER, 0, &SECRET));
 
     let out = at_v0
         .placeholder_nickname_reseal(&x, &held, 1, MAX_NICK, "alice")
         .expect("placeholder at v0 with v1 held is replaced");
-    assert_eq!(out.member_info.version, 5);
+    assert_eq!(out.member_info.version, 1);
     assert_eq!(out.member_info.member_id, id(&x));
     assert_eq!(out.member_info.deputies, vec![id(&sk(3))], "deputies kept");
     assert_eq!(out.member_info.kem_public_key, Some(kem(&x)), "key kept");
@@ -699,16 +737,16 @@ fn placeholder_nickname_reseal_leaves_everything_else_alone() {
     let reseal = |m: &MemberInfoV1, held: &HashMap<u32, [u8; 32]>, cur: u32, chosen: &str| {
         m.placeholder_nickname_reseal(&x, held, cur, MAX_NICK, chosen)
     };
-    let at_v0 = records(x_sealed_record(&x, 4, PLACEHOLDER, 0, &SECRET));
+    let at_v0 = records(x_sealed_record(&x, 0, PLACEHOLDER, 0, &SECRET));
     // Control: this fixture does fire.
     assert!(reseal(&at_v0, &held, 1, "alice").is_some());
 
     // A name that is not the placeholder.
-    let other = records(x_sealed_record(&x, 4, "Bobby", 0, &SECRET));
+    let other = records(x_sealed_record(&x, 0, "Bobby", 0, &SECRET));
     assert!(reseal(&other, &held, 1, "alice").is_none());
 
     // Already sealed at the current version.
-    let current = records(x_sealed_record(&x, 4, PLACEHOLDER, 1, &NEXT));
+    let current = records(x_sealed_record(&x, 0, PLACEHOLDER, 1, &NEXT));
     assert!(reseal(&current, &held, 1, "alice").is_none());
 
     // Chosen is the placeholder itself.
@@ -731,13 +769,18 @@ fn placeholder_nickname_reseal_leaves_everything_else_alone() {
 
     // No record at all.
     assert!(reseal(&MemberInfoV1::default(), &held, 1, "alice").is_none());
+
+    // A record the member has edited since its join (version 1 or more):
+    // "Member" there is a name they chose, never a placeholder.
+    let edited = records(x_sealed_record(&x, 1, PLACEHOLDER, 0, &SECRET));
+    assert!(reseal(&edited, &held, 1, "alice").is_none());
 }
 
 #[test]
 fn placeholder_nickname_reseal_refuses_a_chosen_name_over_the_room_limit() {
     let x = sk(2);
     let held = held_v0_v1();
-    let at_v0 = records(x_sealed_record(&x, 4, PLACEHOLDER, 0, &SECRET));
+    let at_v0 = records(x_sealed_record(&x, 0, PLACEHOLDER, 0, &SECRET));
     let at_limit = "a".repeat(MAX_NICK);
     let over = "a".repeat(MAX_NICK + 1);
     // Control: a name of exactly the limit is sealed.
@@ -759,7 +802,7 @@ fn placeholder_nickname_reseal_fires_for_a_shared_placeholder_under_any_older_ve
     let held = HashMap::from([(0, SECRET), (1, NEXT), (2, [0x7c; 32])]);
     for old in [0u32, 1] {
         let secret = if old == 0 { SECRET } else { NEXT };
-        let rec = records(x_sealed_record(&x, 4, PLACEHOLDER_NICKNAME, old, &secret));
+        let rec = records(x_sealed_record(&x, 0, PLACEHOLDER_NICKNAME, old, &secret));
         let out = rec
             .placeholder_nickname_reseal(&x, &held, 2, MAX_NICK, "alice")
             .unwrap_or_else(|| panic!("placeholder at v{old} is replaced"));
@@ -771,7 +814,7 @@ fn placeholder_nickname_reseal_fires_for_a_shared_placeholder_under_any_older_ve
         assert_eq!(opened, b"alice");
     }
     // A client-specific default handle is not recognised.
-    let handle = records(x_sealed_record(&x, 4, "Member-abc", 0, &SECRET));
+    let handle = records(x_sealed_record(&x, 0, "Member-abc", 0, &SECRET));
     assert!(handle
         .placeholder_nickname_reseal(&x, &held, 2, MAX_NICK, "alice")
         .is_none());
@@ -779,28 +822,94 @@ fn placeholder_nickname_reseal_fires_for_a_shared_placeholder_under_any_older_ve
 
 #[test]
 fn own_record_if_missing_is_a_first_keyed_record_and_none_once_one_exists() {
+    use river_core::room_state::privacy::SealedBytes;
     let x = sk(2);
-    let sealed = || river_core::room_state::privacy::SealedBytes::public(b"Xavier".to_vec());
+    let public = Configuration {
+        max_nickname_size: MAX_NICK,
+        ..Default::default()
+    };
     let empty = MemberInfoV1::default();
     let rec = empty
-        .own_record_if_missing(&x, sealed())
+        .own_record_if_missing(&x, &public, Some("Xavier"), None)
         .expect("no record: a first one");
     assert_eq!(rec.member_info.member_id, id(&x));
     assert_eq!(rec.member_info.version, 0);
     assert_eq!(rec.member_info.kem_public_key, Some(kem(&x)));
-    assert_eq!(rec.member_info.preferred_nickname, sealed());
+    assert!(rec.member_info.deputies.is_empty());
+    assert_eq!(
+        rec.member_info.preferred_nickname,
+        SealedBytes::public(b"Xavier".to_vec())
+    );
     rec.verify_signature_with_key(&x.verifying_key())
         .expect("self-signed");
 
     // A canonical record of any kind (even keyless) means None.
-    assert!(records(rec).own_record_if_missing(&x, sealed()).is_none());
+    assert!(records(rec)
+        .own_record_if_missing(&x, &public, Some("Xavier"), None)
+        .is_none());
     assert!(records(info(&x, 1, None))
-        .own_record_if_missing(&x, sealed())
+        .own_record_if_missing(&x, &public, Some("Xavier"), None)
         .is_none());
     // Another member's record does not count.
     assert!(records(info(&sk(3), 1, None))
-        .own_record_if_missing(&x, sealed())
+        .own_record_if_missing(&x, &public, Some("Xavier"), None)
         .is_some());
+}
+
+/// Every client builds the owner's first record through this one function,
+/// so they agree on the name: the chosen one when it fits, else the shared
+/// placeholder, else nothing; never a client-specific default handle.
+#[test]
+fn own_record_if_missing_names_the_record_the_same_way_for_every_client() {
+    use river_core::room_state::privacy::{PrivacyMode, SealedBytes};
+    let x = sk(2);
+    let empty = MemberInfoV1::default();
+    let name = |cfg: &Configuration, chosen: Option<&str>| {
+        empty
+            .own_record_if_missing(&x, cfg, chosen, None)
+            .map(|r| r.member_info.preferred_nickname)
+    };
+    let cfg = |max| Configuration {
+        max_nickname_size: max,
+        ..Default::default()
+    };
+    let public = |n: &str| Some(SealedBytes::public(n.as_bytes().to_vec()));
+    // At the limit: kept. One byte over: the placeholder instead.
+    assert_eq!(name(&cfg(6), Some("Xavier")), public("Xavier"));
+    assert_eq!(
+        name(&cfg(5), Some("Xavier")),
+        None,
+        "not even the placeholder fits"
+    );
+    assert_eq!(name(&cfg(6), Some("Xavier1")), public(PLACEHOLDER));
+    assert_eq!(name(&cfg(MAX_NICK), None), public(PLACEHOLDER));
+    // A room whose limit is under the placeholder's length: nothing signed.
+    assert_eq!(name(&cfg(PLACEHOLDER.len() - 1), None), None);
+
+    // Private: sealed under the current secret given, and nothing without it.
+    let private = Configuration {
+        max_nickname_size: MAX_NICK,
+        privacy_mode: PrivacyMode::Private,
+        ..Default::default()
+    };
+    assert_eq!(
+        name(&private, Some("Xavier")),
+        None,
+        "no current secret, no record"
+    );
+    let rec = empty
+        .own_record_if_missing(&x, &private, Some("Xavier"), Some((NEXT, 1)))
+        .unwrap();
+    match &rec.member_info.preferred_nickname {
+        SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 1),
+        other => panic!("expected a sealed nickname, got {other:?}"),
+    }
+    let opened = river_core::ecies::unseal_bytes_with_secrets(
+        &rec.member_info.preferred_nickname,
+        &HashMap::from([(1, NEXT)]),
+    )
+    .unwrap();
+    assert_eq!(opened, b"Xavier");
 }
 
 #[test]

@@ -108,6 +108,20 @@ impl TestRoom {
             ),
             ..Default::default()
         };
+        // Every client writes the owner's record at creation, carrying its post-quantum key;
+        // without it the session would publish a first one (`Rooms::kem_key_tick`), an update
+        // these rooms' tests do not expect.
+        let mut owner_info = river_core::room_state::member_info::MemberInfo::new_public(
+            owner_id,
+            0,
+            "Owner".into(),
+        );
+        owner_info.kem_public_key = river_core::pq_kem::published_kem_public_key(&owner);
+        state.member_info.member_info.push(
+            river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
+                owner_info, &owner,
+            ),
+        );
         let now = SystemTime::now();
         state.recent_messages.messages = texts
             .iter()

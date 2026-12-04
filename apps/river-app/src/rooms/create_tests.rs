@@ -717,7 +717,7 @@ fn a_room_link_opens_river_on_the_users_own_node() {
 
 /// An invitation minted before the room's latest rotation carries only v0. The join still
 /// publishes the record (it holds the key the owner seals the current secret to), but it carries
-/// the default handle under v0, never the chosen nickname.
+/// the shared placeholder under v0, never the chosen nickname.
 #[test]
 fn joining_with_only_an_older_secret_seals_the_shared_placeholder_not_the_nickname() {
     let f = Fixture::new();
@@ -777,4 +777,47 @@ fn joining_with_only_an_older_secret_seals_the_shared_placeholder_not_the_nickna
     );
     // The chosen name is kept locally for the later re-seal.
     assert_eq!(plan.room.self_nickname.as_deref(), Some("Bea"));
+}
+
+/// An invitation holding versions 0, 1 and 2 of a room already at 3: the placeholder is sealed
+/// under 2, the newest held, never an older one. Twin of the web UI's
+/// `newest_held_secret_and_the_heal_use_the_newest_of_several_older_versions`.
+#[test]
+fn joining_with_several_older_secrets_seals_the_placeholder_under_the_newest() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let room = LiveRoom::new(f.stored(state.clone()));
+    let (mut inv, _) = invitation(&room, WEB_APP).unwrap();
+    let (s0, s1, s2) = (SECRET, [0x21u8; 32], [0x22u8; 32]);
+    inv.room_secrets = vec![(0, s0), (1, s1), (2, s2)];
+    state.secrets.current_version = 3;
+    let plan = join(
+        &inv,
+        "Bea",
+        &state,
+        contract_key(&f.owner.verifying_key()),
+        now(),
+    )
+    .unwrap();
+    let info = &plan
+        .delta
+        .as_ref()
+        .unwrap()
+        .member_info
+        .as_ref()
+        .expect("a record goes out")[0];
+    assert_eq!(
+        info.member_info.preferred_nickname.secret_version(),
+        Some(2),
+        "sealed under the newest held version, not 0 or 1"
+    );
+    let opened = river_core::ecies::unseal_bytes_with_secrets(
+        &info.member_info.preferred_nickname,
+        &std::collections::HashMap::from([(2, s2)]),
+    )
+    .unwrap();
+    assert_eq!(
+        opened,
+        river_core::room_state::member_info::PLACEHOLDER_NICKNAME.as_bytes()
+    );
 }
