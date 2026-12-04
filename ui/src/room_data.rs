@@ -10123,11 +10123,10 @@ mod tests {
             held.keys().collect::<Vec<_>>()
         );
         // And the name opens under it.
-        let opened = river_core::ecies::unseal_bytes_with_secrets(
-            &record.member_info.preferred_nickname,
-            &held.iter().map(|(v, s)| (*v, *s)).collect(),
-        )
-        .expect("the owner's name opens under the published version");
+        let sealed_name = &record.member_info.preferred_nickname;
+        let held_map: HashMap<u32, [u8; 32]> = held.iter().map(|(v, s)| (*v, *s)).collect();
+        let opened = river_core::ecies::unseal_bytes_with_secrets(sealed_name, &held_map)
+            .expect("the owner's name opens under the published version");
         assert_eq!(
             Some(String::from_utf8(opened).unwrap()),
             room.self_nickname
