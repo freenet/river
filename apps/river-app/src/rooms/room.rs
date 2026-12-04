@@ -89,6 +89,11 @@ impl LiveRoom {
         }
     }
 
+    /// Every room secret this member holds, by version.
+    pub fn held_secrets(&self) -> &HashMap<u32, [u8; 32]> {
+        &self.secrets
+    }
+
     /// The secret messages are sealed under now, as the web UI's `RoomData::get_secret`: the
     /// room's current version, if this member has it. `None` for a public room.
     pub fn current_secret(&self) -> Option<([u8; 32], u32)> {

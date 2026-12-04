@@ -718,6 +718,39 @@ pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
     }
 }
 
+/// The record of the user's that `room` needs published in the background
+/// ([`Intent::KemKey`]): their post-quantum key added (`MemberInfoV1::kem_key_upgrade`), or else
+/// the placeholder nickname a join sealed under an older secret replaced by their chosen one,
+/// once the current secret is held (`MemberInfoV1::placeholder_nickname_reseal`, see
+/// `create::join`). Neither needs the current secret to be ALLOWED: the key upgrade copies the
+/// sealed nickname as it is, and the owner seals the current secret only to a published key.
+pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
+    let sk = room.stored.self_sk.as_ref()?;
+    let records = &room.stored.room_state.member_info;
+    if let Some(upgraded) = records.kem_key_upgrade(sk) {
+        return Some(upgraded);
+    }
+    let chosen = room.stored.self_nickname.as_ref()?;
+    let placeholder = crate::chat::visual_fold::generate_default_nickname(&sk.verifying_key());
+    records.placeholder_nickname_reseal(
+        sk,
+        room.held_secrets(),
+        room.stored.room_state.secrets.current_version,
+        &placeholder,
+        chosen,
+    )
+}
+
+/// [`can_post`] for the background record fix ([`own_record_fix`]): a private room whose
+/// current secret has not reached the user does not hold it back, because publishing the key
+/// is what brings that secret.
+pub fn can_fix_own_record(room: &LiveRoom) -> Result<(), Blocked> {
+    match can_post(room) {
+        Err(Blocked::NoSecret) => Ok(()),
+        other => other,
+    }
+}
+
 /// Whether the user is a listed member of `room` (or the owner, or able to re-add themselves),
 /// which the room needs for a direct message, an invitation, a ban or a purge: its contract
 /// resolves those only through the member list, so it drops them from a provisional newcomer
@@ -2887,10 +2920,7 @@ impl Outbox {
     /// user's queued meanwhile replaces it ([`Outbox::add`]). The caller decides when
     /// (`Rooms::kem_key_tick`). False, with nothing queued, when the record needs nothing.
     pub fn upgrade_kem_key(&mut self, room: &LiveRoom) -> bool {
-        let Some(sk) = &room.stored.self_sk else {
-            return false;
-        };
-        let Some(info) = room.stored.room_state.member_info.kem_key_upgrade(sk) else {
+        let Some(info) = own_record_fix(room) else {
             return false;
         };
         self.next += 1;
@@ -3425,6 +3455,8 @@ impl Outbox {
                 // A direct message or purge needs a listed member; the rest a poster.
                 let allowed = if entry.dm.is_some() || entry.purge.is_some() {
                     participation(room)
+                } else if kem {
+                    can_fix_own_record(room)
                 } else {
                     can_post(room)
                 };
@@ -4269,12 +4301,7 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
             entry.status = Status::Failed(IDENTITY_CHANGED.into());
             return;
         }
-        let upgrade = room
-            .stored
-            .self_sk
-            .as_ref()
-            .and_then(|sk| room.stored.room_state.member_info.kem_key_upgrade(sk));
-        match upgrade {
+        match own_record_fix(room) {
             Some(info) => {
                 entry.info = Some(info);
                 if let Err(e) = entry.applied(room) {
