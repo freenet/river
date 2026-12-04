@@ -18,8 +18,10 @@ pub const MAX_DEPUTIES: usize = 64;
 /// (freenet/river#43). It says nothing about the member, since members banned
 /// at a later rotation still hold that secret. Every client seals this one
 /// string, so whichever client the member uses next can replace it with the
-/// chosen nickname ([`MemberInfoV1::placeholder_nickname_reseal`]). riverctl's
-/// other generic fallbacks use it too.
+/// chosen nickname ([`MemberInfoV1::placeholder_nickname_reseal`]). It is also
+/// the name of a first record when no chosen name fits
+/// ([`MemberInfoV1::own_record_if_missing`]), and riverctl's other generic
+/// fallbacks.
 pub const PLACEHOLDER_NICKNAME: &str = "Member";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -49,26 +51,44 @@ impl MemberInfoV1 {
         Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
     }
 
-    /// A first record for `self_sk`, carrying `nickname` and its post-quantum
-    /// key, when the room holds none for it; `None` when it holds one (see
+    /// A first record for `self_sk` with its post-quantum key, when the room
+    /// holds none for it; `None` when it holds one (see
     /// [`Self::kem_key_upgrade`]). The room owner needs it: the owner seals
     /// no secret version until its own record carries its key
     /// (`pq_secrets::owner_holds_key`), and only the owner's own client may
-    /// sign that record.
-    #[cfg(feature = "pq-kem")]
+    /// sign that record. Every client calls this, so they agree on the
+    /// record: `chosen` when it fits the room's `max_nickname_size` (a
+    /// client rule), else [`PLACEHOLDER_NICKNAME`]; in a private room sealed
+    /// under `current`, the room's current secret and version, and `None`
+    /// without it, so the name is never readable under an older secret or
+    /// in the clear.
+    #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
     pub fn own_record_if_missing(
         &self,
         self_sk: &SigningKey,
-        nickname: SealedBytes,
+        configuration: &crate::room_state::configuration::Configuration,
+        chosen: Option<&str>,
+        current: Option<([u8; 32], u32)>,
     ) -> Option<AuthorizedMemberInfo> {
         let member_id = MemberId::from(&self_sk.verifying_key());
         if self.canonical(member_id).is_some() {
             return None;
         }
+        let max = configuration.max_nickname_size;
+        let name = chosen
+            .filter(|n| n.len() <= max)
+            .or(Some(PLACEHOLDER_NICKNAME).filter(|n| n.len() <= max))?;
+        let preferred_nickname =
+            if configuration.privacy_mode == crate::room_state::privacy::PrivacyMode::Private {
+                let (secret, version) = current?;
+                crate::ecies::seal_bytes(name.as_bytes(), &secret, version)
+            } else {
+                SealedBytes::public(name.as_bytes().to_vec())
+            };
         let info = MemberInfo {
             member_id,
             version: 0,
-            preferred_nickname: nickname,
+            preferred_nickname,
             deputies: Vec::new(),
             kem_public_key: crate::pq_kem::published_kem_public_key(self_sk),
         };
@@ -84,12 +104,15 @@ impl MemberInfoV1 {
     /// current secret to (freenet/river#43). Members banned at that rotation
     /// still hold the older secrets, so the record carries
     /// [`PLACEHOLDER_NICKNAME`], never the chosen nickname. This is the
-    /// follow-up: when the canonical record's nickname is sealed under a
-    /// version older than `current_version`, and opens (with `held`) to
-    /// exactly the placeholder, the record is re-signed one version up with
-    /// `chosen` sealed under the current secret, deputies kept. A record
-    /// holding any other name is never touched. A `chosen` name longer than
-    /// the room's `max_nickname_size` (a client rule) is never signed.
+    /// follow-up: when the canonical record is the first one (version 0, as
+    /// a join writes it), its nickname is sealed under a version older than
+    /// `current_version`, and it opens (with `held`) to exactly the
+    /// placeholder, the record is re-signed one version up with `chosen`
+    /// sealed under the current secret, deputies kept. A record holding any
+    /// other name, or one the member has edited since (version 1 or more, so
+    /// a name deliberately set to the placeholder's text), is never touched.
+    /// A `chosen` name longer than the room's `max_nickname_size` (a client
+    /// rule) is never signed.
     #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
     pub fn placeholder_nickname_reseal(
         &self,
@@ -103,6 +126,9 @@ impl MemberInfoV1 {
             return None;
         }
         let record = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
+        if record.member_info.version != 0 {
+            return None;
+        }
         let SealedBytes::Private { secret_version, .. } = &record.member_info.preferred_nickname
         else {
             return None;

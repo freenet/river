@@ -735,25 +735,12 @@ pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
         // An owner the room holds no record for gets one: until its record carries its key
         // the owner seals no secret version (`pq_secrets::owner_holds_key`), and nobody else
         // may sign it.
-        // A stored name over the room's limit (a client rule) is not signed.
-        let max = state.configuration.configuration.max_nickname_size;
-        let nickname = room
-            .stored
-            .self_nickname
-            .clone()
-            .filter(|n| n.len() <= max)
-            .unwrap_or_else(|| {
-                crate::chat::visual_fold::generate_default_nickname(&sk.verifying_key())
-            });
-        let sealed = if state.configuration.configuration.privacy_mode
-            == river_core::room_state::privacy::PrivacyMode::Private
-        {
-            let (secret, version) = room.current_secret()?;
-            river_core::ecies::seal_bytes(nickname.as_bytes(), &secret, version)
-        } else {
-            river_core::room_state::privacy::SealedBytes::public(nickname.into_bytes())
-        };
-        return records.own_record_if_missing(sk, sealed);
+        return records.own_record_if_missing(
+            sk,
+            &state.configuration.configuration,
+            room.stored.self_nickname.as_deref(),
+            room.current_secret(),
+        );
     }
     let chosen = room.stored.self_nickname.as_ref()?;
     records.placeholder_nickname_reseal(

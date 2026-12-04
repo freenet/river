@@ -278,20 +278,16 @@ pub fn build_member_info_heal(
         // One with no record at all gets one here (as the UI's heal does):
         // until its record carries its key the owner seals no secret version
         // (`pq_secrets::owner_holds_key`), and nobody else may sign it.
-        // A stored name over the room's limit (a client rule) is not signed.
-        let max = state.configuration.configuration.max_nickname_size;
-        let nickname = self_nickname
-            .filter(|n| n.len() <= max)
-            .unwrap_or(PLACEHOLDER_NICKNAME);
-        let sealed = seal_invitee_nickname(state, owner_vk, self_sk, invitation_secrets, nickname)
-            .filter(|sealed| match sealed {
-                // Never the owner's name under an older version.
-                SealedBytes::Private { secret_version, .. } => {
-                    *secret_version == state.secrets.current_version
-                }
-                SealedBytes::Public { .. } => true,
-            })?;
-        return state.member_info.own_record_if_missing(self_sk, sealed);
+        let current = current_secret_from_state(state, owner_vk, self_sk).or_else(|| {
+            let version = state.secrets.current_version;
+            invitation_secrets.get(&version).map(|s| (*s, version))
+        });
+        return state.member_info.own_record_if_missing(
+            self_sk,
+            &state.configuration.configuration,
+            self_nickname,
+            current,
+        );
     }
     let member_id = MemberId::from(&self_vk);
 
@@ -1139,11 +1135,8 @@ mod tests {
         );
     }
 
-    /// An owner whose room holds NO record for it gets a first record
-    /// carrying its published post-quantum key, because the owner seals no
-    /// secret version until its record carries it. Once the room holds a
-    /// record for the owner, nothing is done (its record is managed by its
-    /// own edits).
+    /// The owner's first record never signs a stored name over the room's
+    /// `max_nickname_size`: the shared placeholder goes out instead.
     #[test]
     fn heal_owner_first_record_never_signs_an_over_limit_name() {
         let owner = fresh_signing_key();
@@ -1163,6 +1156,11 @@ mod tests {
         );
     }
 
+    /// An owner whose room holds NO record for it gets a first record
+    /// carrying its published post-quantum key, because the owner seals no
+    /// secret version until its record carries it. Once the room holds a
+    /// record for the owner, nothing is done (its record is managed by its
+    /// own edits).
     #[test]
     fn heal_gives_an_owner_with_no_record_a_first_keyed_record() {
         let owner = fresh_signing_key();
@@ -1296,6 +1294,56 @@ mod tests {
             build_member_info_heal(&state, &member, &owner.verifying_key(), &held, Some(&over))
                 .is_none(),
             "an over-limit name is never signed"
+        );
+    }
+
+    /// A non-member (pruned: not in `members`) whose room still holds its
+    /// version-0 placeholder record gets nothing, even with the current
+    /// secret held and a chosen name: the reseal must not run before the
+    /// membership check, or it would publish a record for a pruned member.
+    #[test]
+    fn heal_does_not_reseal_for_a_non_member() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Private);
+        state.secrets.current_version = 1;
+        let (s0, s1) = ([0x42u8; 32], [0x43u8; 32]);
+        let old_inv: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0)]);
+        let sealed =
+            seal_invitee_nickname(&state, &owner.verifying_key(), &member, &old_inv, "x").unwrap();
+        add_member_info(&mut state, &member, sealed);
+        assert!(
+            !state
+                .members
+                .members
+                .iter()
+                .any(|m| m.member.member_vk == member.verifying_key()),
+            "fixture: the member is not in `members`"
+        );
+        let held: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0), (1, s1)]);
+        assert!(
+            build_member_info_heal(
+                &state,
+                &member,
+                &owner.verifying_key(),
+                &held,
+                Some("Alice")
+            )
+            .is_none(),
+            "a pruned member's placeholder record is not resealed"
+        );
+        // Control: the same record for a member in `members` IS resealed.
+        add_member(&mut state, &owner, &member);
+        assert!(
+            build_member_info_heal(
+                &state,
+                &member,
+                &owner.verifying_key(),
+                &held,
+                Some("Alice")
+            )
+            .is_some(),
+            "control: a current member's placeholder is resealed"
         );
     }
 
