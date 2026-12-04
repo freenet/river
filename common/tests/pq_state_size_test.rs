@@ -135,4 +135,15 @@ fn post_quantum_records_cost_what_the_wire_layout_says() {
         (1580..1640).contains(&envelope_extra),
         "a v2 envelope adds {envelope_extra}"
     );
+    // The ciphertext is a CBOR byte string, so the encoded DM grows by about
+    // the envelope's growth (an array would cost about 2 bytes per byte).
+    let dm_extra = dm_new - dm_old;
+    assert!(
+        dm_extra < envelope_extra + 16,
+        "a v2 DM adds {dm_extra} encoded bytes for {envelope_extra} envelope bytes"
+    );
+    assert!(
+        dm_new < dm_v2.message.ciphertext.len() + 200,
+        "a v2 DM is {dm_new} bytes"
+    );
 }
