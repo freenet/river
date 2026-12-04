@@ -121,6 +121,15 @@ authored). Banned members are NOT exempted even if they hold a blob — the
 short-circuits before the exemption can fire (the ban delta runs through
 the member-prune path first).
 
+A v2 blob at the current version counts as a v1 blob does. A member who
+has published no post-quantum key gets no blob at a new version
+(freenet/river#43), so at the first rotation after the re-key a member on an
+old client with no recent messages is pruned like any stale member. This is
+accepted (Ian, 2026-12-03): they are not banned, and when they next post
+their client re-adds them and, once updated, publishes its key, so they
+receive secrets from then on. There is deliberately no grace exemption for
+keyless members.
+
 Pinned by `test_member_with_encrypted_secret_survives_cleanup`,
 `test_banned_member_with_encrypted_secret_is_still_pruned`,
 `test_stale_secret_recipient_is_pruned_after_rotation`, and
