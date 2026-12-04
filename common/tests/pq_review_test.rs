@@ -1,0 +1,618 @@
+//! Review tests for post-quantum room secrets and DMs (freenet/river#43):
+//! keys that have the right shape but fail validation, the structural drops
+//! `normalize_pq` makes on apply, `kem_key_upgrade`, the context a key wrap is
+//! bound to, rotation by an owner who has not published a key, and the DM
+//! refusal for a recipient without one.
+//!
+//! Every room-level case goes through `ChatRoomStateV1::apply_delta` or
+//! `post_apply_cleanup` with owner-signed records, never through internals.
+#![cfg(feature = "pq-kem-randomized")]
+
+use ed25519_dalek::SigningKey;
+use freenet_scaffold::ComposableState;
+use river_core::pq_kem::{member_kem_public, parse_member_kem_public, CryptoError};
+use river_core::pq_secrets::{
+    build_member_key_wrap, open_member_key_wrap, open_secret_v2, owner_distribution,
+    seal_secret_v2, secrets_for_member,
+};
+use river_core::pq_wire::kem_public_key_digest;
+use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+use river_core::room_state::direct_messages::{
+    compose_direct_message, open_direct_message, NO_PQ_KEY_REFUSAL,
+};
+use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersV1};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, MemberInfoV1};
+use river_core::room_state::privacy::{PrivacyMode, RoomCipherSpec};
+use river_core::room_state::secret::{
+    AuthorizedEncryptedSecretForMember, AuthorizedEncryptedSecretForMemberV2,
+    AuthorizedMemberKeyWrap, AuthorizedSecretVersionRecord, EncryptedSecretForMemberV1,
+    MemberKeyWrapV1, RoomSecretsV1, SecretVersionRecordV1, SecretsDelta,
+};
+use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime};
+
+const SECRET: [u8; 32] = [0x5a; 32];
+const NEXT: [u8; 32] = [0x6b; 32];
+
+fn sk(b: u8) -> SigningKey {
+    SigningKey::from_bytes(&[b; 32])
+}
+fn id(s: &SigningKey) -> MemberId {
+    s.verifying_key().into()
+}
+fn kem(s: &SigningKey) -> Vec<u8> {
+    member_kem_public(s).to_bytes()
+}
+
+fn info(s: &SigningKey, version: u32, key: Option<Vec<u8>>) -> AuthorizedMemberInfo {
+    let mut i = MemberInfo::new_public(id(s), version, "n".to_string());
+    i.kem_public_key = key;
+    AuthorizedMemberInfo::new_with_member_key(i, s)
+}
+
+fn version_record(o: &SigningKey, version: u32) -> AuthorizedSecretVersionRecord {
+    AuthorizedSecretVersionRecord::new(
+        SecretVersionRecordV1 {
+            version,
+            cipher_spec: RoomCipherSpec::Aes256Gcm,
+            created_at: (SystemTime::UNIX_EPOCH
+                + Duration::from_secs(1_700_000_000 + version as u64))
+            .into(),
+        },
+        o,
+    )
+}
+
+fn member(o: &SigningKey, m: &SigningKey) -> AuthorizedMember {
+    AuthorizedMember::new(
+        Member {
+            owner_member_id: id(o),
+            invited_by: id(o),
+            member_vk: m.verifying_key(),
+        },
+        o,
+    )
+}
+
+struct Room {
+    o: SigningKey,
+    x: SigningKey,
+    p: ChatRoomParametersV1,
+}
+
+impl Room {
+    fn new() -> Self {
+        let o = sk(1);
+        Room {
+            p: ChatRoomParametersV1 {
+                owner: o.verifying_key(),
+            },
+            o,
+            x: sk(2),
+        }
+    }
+
+    /// A private room: owner O and member X, one secret version (0), the
+    /// given `member_info` records, and v1 blobs at version 0 for both. The
+    /// v1 blob at the current version keeps X from the inactivity prune, so
+    /// whatever removes X's post-quantum records below is the rule under
+    /// test, never X leaving.
+    fn state(&self, owner_key: Option<Vec<u8>>, x_key: Option<Vec<u8>>) -> ChatRoomStateV1 {
+        let s = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: id(&self.o),
+                    configuration_version: 1,
+                    privacy_mode: PrivacyMode::Private,
+                    ..Default::default()
+                },
+                &self.o,
+            ),
+            members: MembersV1 {
+                members: vec![member(&self.o, &self.x)],
+            },
+            member_info: MemberInfoV1 {
+                member_info: vec![info(&self.o, 1, owner_key), info(&self.x, 1, x_key)],
+            },
+            secrets: RoomSecretsV1 {
+                current_version: 0,
+                versions: vec![version_record(&self.o, 0)],
+                encrypted_secrets: vec![self.v1_blob(&self.o), self.v1_blob(&self.x)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let s = s.normalized(&self.p).unwrap();
+        assert!(self.x_is_member(&s), "premise: X is a member");
+        s
+    }
+
+    fn keyed(&self) -> ChatRoomStateV1 {
+        self.state(Some(kem(&self.o)), Some(kem(&self.x)))
+    }
+
+    fn v1_blob(&self, m: &SigningKey) -> AuthorizedEncryptedSecretForMember {
+        let (ciphertext, nonce, eph) =
+            river_core::ecies::encrypt_secret_for_member(&SECRET, &m.verifying_key());
+        AuthorizedEncryptedSecretForMember::new(
+            EncryptedSecretForMemberV1 {
+                member_id: id(m),
+                secret_version: 0,
+                ciphertext,
+                nonce,
+                sender_ephemeral_public_key: eph.to_bytes(),
+                provider: id(&self.o),
+            },
+            &self.o,
+        )
+    }
+
+    fn x_is_member(&self, s: &ChatRoomStateV1) -> bool {
+        s.members
+            .members
+            .iter()
+            .any(|m| m.member.id() == id(&self.x))
+    }
+
+    /// X's genuine wrap, and the shared key it carries.
+    fn x_wrap(&self) -> (AuthorizedMemberKeyWrap, river_core::pq_kem::SharedKey) {
+        build_member_key_wrap(&self.o, id(&self.x), &kem(&self.x)).unwrap()
+    }
+
+    fn apply(&self, s: &ChatRoomStateV1, delta: ChatRoomStateV1Delta) -> ChatRoomStateV1 {
+        let mut out = s.clone();
+        out.apply_delta(s, &self.p, &Some(delta))
+            .expect("an owner-signed record never fails an apply");
+        out.verify(&out, &self.p)
+            .expect("verify accepts the result");
+        let mut again = out.clone();
+        again.merge_from(&self.p, &out).unwrap();
+        assert_eq!(again, out, "the result is a fixpoint of merge(S, S)");
+        out
+    }
+}
+
+fn secrets_delta(
+    wraps: Vec<AuthorizedMemberKeyWrap>,
+    blobs: Vec<AuthorizedEncryptedSecretForMemberV2>,
+) -> ChatRoomStateV1Delta {
+    ChatRoomStateV1Delta {
+        secrets: Some(SecretsDelta {
+            current_version: None,
+            new_versions: vec![],
+            new_encrypted_secrets: vec![],
+            new_member_key_wraps: wraps,
+            new_encrypted_secrets_v2: blobs,
+        }),
+        ..Default::default()
+    }
+}
+
+fn wraps_of(s: &ChatRoomStateV1, m: MemberId) -> Vec<&AuthorizedMemberKeyWrap> {
+    s.secrets
+        .member_key_wraps
+        .iter()
+        .filter(|w| w.wrap.member_id == m)
+        .collect()
+}
+
+fn blobs_of(s: &ChatRoomStateV1, m: MemberId) -> Vec<&AuthorizedEncryptedSecretForMemberV2> {
+    s.secrets
+        .encrypted_secrets_v2
+        .iter()
+        .filter(|b| b.secret.member_id == m)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Keys of the right shape that fail validation
+// ---------------------------------------------------------------------------
+
+/// A real key whose X25519 half is replaced by the all-zero point, which is
+/// of small order.
+fn low_order_key(s: &SigningKey) -> Vec<u8> {
+    let mut k = kem(s);
+    k[6..38].fill(0);
+    k
+}
+
+/// A real key whose first ML-KEM coefficient is 0xfff (>= q = 3329): the
+/// 12-bit little-endian packing puts it in byte 0 and the low nibble of byte
+/// 1 of the encapsulation key, which starts after the 6-byte tag and the
+/// 32-byte X25519 key.
+fn non_canonical_key(s: &SigningKey) -> Vec<u8> {
+    let mut k = kem(s);
+    k[38] = 0xff;
+    k[39] |= 0x0f;
+    k
+}
+
+#[test]
+fn shaped_but_invalid_kem_keys_are_refused_everywhere() {
+    let (o, a, y, z) = (sk(1), sk(2), sk(3), sk(4));
+    let low = low_order_key(&y);
+    let high = non_canonical_key(&z);
+    for k in [&low, &high] {
+        assert!(
+            river_core::pq_wire::is_kem_public_key_shape(k),
+            "premise: the contract's shape check accepts the key"
+        );
+    }
+    // Each key fails the check it is meant to exercise, not some other.
+    assert!(matches!(
+        parse_member_kem_public(&low),
+        Err(CryptoError::NonContributoryX25519)
+    ));
+    assert!(matches!(
+        parse_member_kem_public(&high),
+        Err(CryptoError::InvalidKey(_))
+    ));
+
+    for k in [&low, &high] {
+        assert!(build_member_key_wrap(&o, id(&y), k).is_err());
+        assert!(
+            river_core::pq_dm::seal_dm_v2(&a.verifying_key(), &y.verifying_key(), k, b"x").is_err()
+        );
+        assert!(compose_direct_message(
+            &a,
+            &y.verifying_key(),
+            Some(k),
+            &o.verifying_key(),
+            1_700_000_000,
+            1_700_000_000,
+            b"x",
+        )
+        .is_err());
+    }
+
+    // A room where Y and Z publish them: the owner's distribution seals to O
+    // and X only, and lists Y and Z as invalid.
+    let r = Room::new();
+    let mut s = r.keyed();
+    s.members.members.push(member(&o, &y));
+    s.members.members.push(member(&o, &z));
+    s.member_info.member_info.push(info(&y, 1, Some(low)));
+    s.member_info.member_info.push(info(&z, 1, Some(high)));
+    for new_version in [Some((1, &NEXT)), None] {
+        let d = owner_distribution(&o, &s, new_version, &BTreeSet::new());
+        let bad = [id(&y), id(&z)];
+        assert!(d.wraps.iter().all(|w| !bad.contains(&w.wrap.member_id)));
+        assert!(d.blobs.iter().all(|b| !bad.contains(&b.secret.member_id)));
+        assert_eq!(
+            d.invalid_key.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from(bad),
+            "{new_version:?}"
+        );
+        assert!(
+            d.wraps.iter().any(|w| w.wrap.member_id == id(&r.x)),
+            "a valid member alongside them is still served"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. normalize_pq structural drops, through apply
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_wrap_for_another_key_than_the_members_is_dropped_on_apply() {
+    let r = Room::new();
+    let s = r.keyed();
+    // Owner-signed, X's member id, but made for some other valid key.
+    let (stray, _) = build_member_key_wrap(&r.o, id(&r.x), &kem(&sk(9))).unwrap();
+    assert_ne!(
+        stray.wrap.recipient_key_digest,
+        kem_public_key_digest(&kem(&r.x))
+    );
+    let out = r.apply(&s, secrets_delta(vec![stray], vec![]));
+    assert!(r.x_is_member(&out), "premise: X is still a member");
+    assert!(wraps_of(&out, id(&r.x)).is_empty());
+
+    // The control: X's genuine wrap is kept by the same apply.
+    let (genuine, _) = r.x_wrap();
+    let out = r.apply(&s, secrets_delta(vec![genuine.clone()], vec![]));
+    assert_eq!(wraps_of(&out, id(&r.x)), vec![&genuine]);
+}
+
+#[test]
+fn of_two_wraps_for_one_member_the_greater_signature_digest_wins_in_any_order() {
+    let r = Room::new();
+    let s = r.keyed();
+    let (w1, _) = r.x_wrap();
+    // A second owner-signed wrap for X's current key, with other (still
+    // well-shaped) ciphertext bytes.
+    let (other, _) = build_member_key_wrap(&r.o, id(&r.x), &kem(&sk(9))).unwrap();
+    let w2 = AuthorizedMemberKeyWrap::new(
+        MemberKeyWrapV1 {
+            kem_ciphertext: other.wrap.kem_ciphertext.clone(),
+            ..w1.wrap.clone()
+        },
+        &r.o,
+    );
+    assert_ne!(w1.digest(), w2.digest());
+    let winner = if w1.digest() > w2.digest() { &w1 } else { &w2 };
+
+    let mut results = vec![
+        r.apply(&s, secrets_delta(vec![w1.clone(), w2.clone()], vec![])),
+        r.apply(&s, secrets_delta(vec![w2.clone(), w1.clone()], vec![])),
+    ];
+    for (first, second) in [(&w1, &w2), (&w2, &w1)] {
+        let held = r.apply(&s, secrets_delta(vec![first.clone()], vec![]));
+        results.push(r.apply(&held, secrets_delta(vec![second.clone()], vec![])));
+    }
+    // A state holding both (verify accepts it), normalized by cleanup.
+    for order in [[&w1, &w2], [&w2, &w1]] {
+        let mut both = s.clone();
+        both.secrets.member_key_wraps = order.iter().map(|w| (*w).clone()).collect();
+        both.verify(&both, &r.p).unwrap();
+        results.push(both.normalized(&r.p).unwrap());
+    }
+    for (i, out) in results.iter().enumerate() {
+        assert_eq!(wraps_of(out, id(&r.x)), vec![winner], "case {i}");
+    }
+}
+
+/// X holds its wrap but no v2 blob yet (its v1 blob keeps it in the room).
+fn x_wrap_only(r: &Room) -> (ChatRoomStateV1, river_core::pq_kem::SharedKey) {
+    let (wrap, shared) = r.x_wrap();
+    let s = r.apply(&r.keyed(), secrets_delta(vec![wrap], vec![]));
+    assert_eq!(wraps_of(&s, id(&r.x)).len(), 1, "premise: X holds its wrap");
+    (s, shared)
+}
+
+#[test]
+fn a_v2_blob_at_a_version_without_a_record_is_dropped() {
+    let r = Room::new();
+    let (s, shared) = x_wrap_only(&r);
+    let digest = kem_public_key_digest(&kem(&r.x));
+    let at = |v| seal_secret_v2(&r.o, &shared, id(&r.x), digest, v, &SECRET);
+    let out = r.apply(&s, secrets_delta(vec![], vec![at(7)]));
+    assert!(blobs_of(&out, id(&r.x)).is_empty());
+    // The control: the same blob at the recorded version is kept.
+    let out = r.apply(&s, secrets_delta(vec![], vec![at(0)]));
+    assert_eq!(blobs_of(&out, id(&r.x)).len(), 1);
+}
+
+#[test]
+fn a_v2_blob_with_the_wrong_ciphertext_length_is_dropped() {
+    let r = Room::new();
+    let (s, shared) = x_wrap_only(&r);
+    let digest = kem_public_key_digest(&kem(&r.x));
+    let good = seal_secret_v2(&r.o, &shared, id(&r.x), digest, 0, &SECRET);
+    for len in [
+        good.secret.ciphertext.len() - 1,
+        good.secret.ciphertext.len() + 1,
+    ] {
+        let mut secret = good.secret.clone();
+        secret.ciphertext.resize(len, 0);
+        let bad = AuthorizedEncryptedSecretForMemberV2::new(secret, &r.o);
+        let out = r.apply(&s, secrets_delta(vec![], vec![bad]));
+        assert!(blobs_of(&out, id(&r.x)).is_empty(), "length {len}");
+    }
+}
+
+#[test]
+fn a_v1_blob_is_dropped_on_apply_once_a_v2_blob_covers_it() {
+    let r = Room::new();
+    let s = r.keyed();
+    assert_eq!(
+        s.secrets.encrypted_secrets.len(),
+        2,
+        "premise: two v1 blobs"
+    );
+    let (wrap, shared) = r.x_wrap();
+    let digest = wrap.wrap.recipient_key_digest;
+    let blob = seal_secret_v2(&r.o, &shared, id(&r.x), digest, 0, &SECRET);
+    let out = r.apply(&s, secrets_delta(vec![wrap], vec![blob]));
+    let v1: Vec<_> = out
+        .secrets
+        .encrypted_secrets
+        .iter()
+        .map(|b| b.secret.member_id)
+        .collect();
+    assert_eq!(v1, vec![id(&r.o)], "X's v1 blob goes, the owner's stays");
+    assert_eq!(
+        secrets_for_member(&r.x, &r.o.verifying_key(), &out.secrets).get(&0),
+        Some(&SECRET)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. kem_key_upgrade
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kem_key_upgrade_republishes_the_record_with_the_key() {
+    let (o, x, d) = (sk(1), sk(2), sk(3));
+    let wanted = river_core::pq_kem::published_kem_public_key(&x);
+    assert!(wanted.is_some());
+
+    // Absent: nothing to upgrade.
+    let only_owner = MemberInfoV1 {
+        member_info: vec![info(&o, 1, None)],
+    };
+    assert!(only_owner.kem_key_upgrade(&x).is_none());
+
+    // Already right.
+    let right = MemberInfoV1 {
+        member_info: vec![info(&x, 4, wanted.clone())],
+    };
+    assert!(right.kem_key_upgrade(&x).is_none());
+
+    // Missing, or a stale key: version + 1, everything else kept.
+    let sealed_nick = MemberInfo::new_private(id(&x), 5, vec![9; 20], [3; 12], 0, 4);
+    let public_nick = MemberInfo::new_public(id(&x), 5, "nick".to_string());
+    for (mut base, key) in [
+        (sealed_nick.clone(), None),
+        (public_nick.clone(), None),
+        (public_nick, Some(kem(&sk(9)))),
+    ] {
+        base.deputies = vec![id(&d)];
+        base.kem_public_key = key;
+        let held = MemberInfoV1 {
+            member_info: vec![AuthorizedMemberInfo::new_with_member_key(base.clone(), &x)],
+        };
+        let up = held.kem_key_upgrade(&x).expect("an upgrade");
+        assert_eq!(up.member_info.version, 6);
+        assert_eq!(up.member_info.member_id, id(&x));
+        assert_eq!(up.member_info.preferred_nickname, base.preferred_nickname);
+        assert_eq!(up.member_info.deputies, vec![id(&d)]);
+        assert_eq!(up.member_info.kem_public_key, wanted);
+        up.verify_signature_with_key(&x.verifying_key())
+            .expect("self-signed by the member");
+    }
+
+    // At u32::MAX there is no next version.
+    let mut maxed = MemberInfo::new_public(id(&x), u32::MAX, "n".to_string());
+    maxed.kem_public_key = None;
+    let at_max = MemberInfoV1 {
+        member_info: vec![AuthorizedMemberInfo::new_with_member_key(maxed, &x)],
+    };
+    assert!(at_max.kem_key_upgrade(&x).is_none());
+
+    // Applied to a room, the upgrade is the canonical record and there is
+    // nothing left to upgrade.
+    let r = Room::new();
+    let s = r.state(Some(kem(&r.o)), None);
+    let up = s.member_info.kem_key_upgrade(&r.x).expect("an upgrade");
+    let out = r.apply(
+        &s,
+        ChatRoomStateV1Delta {
+            member_info: Some(vec![up]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        out.member_info.kem_public_key_of(id(&r.x)),
+        wanted.as_deref()
+    );
+    assert!(out.member_info.kem_key_upgrade(&r.x).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 4. What a wrap is bound to
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_wrap_opens_only_for_its_member_id_and_room() {
+    let (o, a, b, other_owner) = (sk(1), sk(2), sk(3), sk(7));
+    let o_vk = o.verifying_key();
+    let (wrap, shared) = build_member_key_wrap(&o, id(&a), &kem(&a)).unwrap();
+    let blob = seal_secret_v2(
+        &o,
+        &shared,
+        id(&a),
+        wrap.wrap.recipient_key_digest,
+        0,
+        &SECRET,
+    );
+    let opened = open_member_key_wrap(&a, &o_vk, &wrap.wrap).unwrap();
+    assert_eq!(*opened, *shared);
+    assert_eq!(
+        open_secret_v2(&opened, &o_vk, &blob.secret).unwrap(),
+        SECRET
+    );
+
+    // The same bytes presented as B's wrap.
+    let as_b = MemberKeyWrapV1 {
+        member_id: id(&b),
+        ..wrap.wrap.clone()
+    };
+    if let Ok(k) = open_member_key_wrap(&b, &o_vk, &as_b) {
+        assert_ne!(*k, *shared, "B must not recover A's key");
+    }
+    // A, reading the wrap under B's id: decapsulation succeeds (rejection
+    // is implicit) but the member id is in the KEM context, so the key is
+    // another one and A's blob does not open with it.
+    let k = open_member_key_wrap(&a, &o_vk, &as_b).unwrap();
+    assert_ne!(*k, *shared);
+    assert!(open_secret_v2(&k, &o_vk, &blob.secret).is_err());
+
+    // Moved to another room (another owner).
+    let other_vk = other_owner.verifying_key();
+    let k = open_member_key_wrap(&a, &other_vk, &wrap.wrap).unwrap();
+    assert_ne!(*k, *shared);
+    assert!(open_secret_v2(&k, &other_vk, &blob.secret).is_err());
+    assert!(open_secret_v2(&k, &o_vk, &blob.secret).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 5. Rotation by an owner whose record lacks the key
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_owner_without_a_key_rotates_by_publishing_it_in_the_same_delta() {
+    let r = Room::new();
+    let s = r.state(None, Some(kem(&r.x)));
+    assert!(
+        s.member_info.kem_public_key_of(id(&r.o)).is_none(),
+        "premise: the owner's record has no key"
+    );
+    let d = owner_distribution(&r.o, &s, Some((1, &NEXT)), &BTreeSet::new());
+    let owner_info = d.owner_info.clone().expect("the owner's record, re-signed");
+    assert_eq!(
+        owner_info.member_info.kem_public_key,
+        Some(kem(&r.o)),
+        "it carries the key the owner's records are sealed to"
+    );
+    assert!(d.wraps.iter().any(|w| w.wrap.member_id == id(&r.o)));
+
+    let delta = |with_info: bool| ChatRoomStateV1Delta {
+        member_info: with_info.then(|| vec![owner_info.clone()]),
+        secrets: Some(SecretsDelta {
+            current_version: Some(1),
+            new_versions: vec![version_record(&r.o, 1)],
+            new_encrypted_secrets: vec![],
+            new_member_key_wraps: d.wraps.clone(),
+            new_encrypted_secrets_v2: d.blobs.clone(),
+        }),
+        ..Default::default()
+    };
+    let o_vk = r.o.verifying_key();
+    let both = BTreeMap::from([(0, SECRET), (1, NEXT)]);
+
+    let with = r.apply(&s, delta(true));
+    assert_eq!(secrets_for_member(&r.o, &o_vk, &with.secrets), both);
+    assert_eq!(secrets_for_member(&r.x, &o_vk, &with.secrets), both);
+    assert!(owner_distribution(&r.o, &with, None, &BTreeSet::new()).is_empty());
+
+    // Without the record the owner's wrap and blobs are dropped, and the
+    // owner cannot read the version it just rotated to.
+    let without = r.apply(&s, delta(false));
+    assert!(wraps_of(&without, id(&r.o)).is_empty());
+    assert!(blobs_of(&without, id(&r.o)).is_empty());
+    let got = secrets_for_member(&r.o, &o_vk, &without.secrets);
+    assert_eq!(got.get(&1), None);
+    assert_eq!(secrets_for_member(&r.x, &o_vk, &without.secrets), both);
+}
+
+// ---------------------------------------------------------------------------
+// 7. DMs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_dm_needs_the_recipients_key_and_opens_only_for_the_recipient() {
+    let (o, a, b, c) = (sk(1), sk(2), sk(3), sk(4));
+    let now = 1_700_000_000;
+    let compose = |key: Option<&[u8]>| {
+        compose_direct_message(
+            &a,
+            &b.verifying_key(),
+            key,
+            &o.verifying_key(),
+            now,
+            now,
+            b"hello",
+        )
+    };
+    assert_eq!(compose(None).unwrap_err(), NO_PQ_KEY_REFUSAL);
+
+    let msg = compose(Some(&kem(&b))).unwrap();
+    assert!(river_core::pq_dm::is_dm_v2(&msg.message.ciphertext));
+    assert_eq!(
+        open_direct_message(&b, &a.verifying_key(), &msg).unwrap(),
+        b"hello"
+    );
+    assert!(open_direct_message(&c, &a.verifying_key(), &msg).is_err());
+}

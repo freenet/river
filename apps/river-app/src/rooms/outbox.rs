@@ -879,7 +879,7 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
             )
     });
     match reusable {
-        Some(info) => Some(info.clone()),
+        Some(info) => Some(with_kem_key(info, sk)),
         None => room.stored.self_nickname.as_ref().and_then(|nickname| {
             let me = MemberId::from(&vk);
             let version = state
@@ -906,6 +906,33 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
             })
         }),
     }
+}
+
+/// `info`, a stored record of the user's, carrying their post-quantum key: as it is when it
+/// already does, else re-signed one version up with the key added and its nickname and
+/// deputies kept. A record cached before the key existed would otherwise be republished
+/// without it, and a member with no published key is sent no new room secrets and no direct
+/// messages. With no version left to sign at it is returned as it is: it still shows the
+/// nickname.
+fn with_kem_key(
+    info: &AuthorizedMemberInfo,
+    sk: &ed25519_dalek::SigningKey,
+) -> AuthorizedMemberInfo {
+    let wanted = river_core::pq_kem::published_kem_public_key(sk);
+    if info.member_info.kem_public_key == wanted {
+        return info.clone();
+    }
+    let Some(version) = info.member_info.version.checked_add(1) else {
+        return info.clone();
+    };
+    AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            version,
+            kem_public_key: wanted,
+            ..info.member_info.clone()
+        },
+        sk,
+    )
 }
 
 /// The update that publishes `messages` in `room`, re-adding the member first if needed.
@@ -1424,6 +1451,11 @@ const BAN_LABEL: &str = "Your ban";
 const ROTATE_LABEL: &str = "Your secret rotation";
 const DM_LABEL: &str = "Your direct message";
 const PURGE_LABEL: &str = "Your deletion of their messages";
+/// Never shown ([`Intent::KemKey`]); said only if a path that names entries ever reaches one.
+const KEM_LABEL: &str = "Publishing your encryption key";
+/// Why a key upgrade waiting to go out is dropped: the room's record no longer needs it (it
+/// carries the key now, or there is no record to upgrade).
+const KEM_NOT_NEEDED: &str = "Your encryption key is already published here.";
 
 pub(super) const CONFIG_SUPERSEDED: &str =
     "A newer change to the room's details, made elsewhere, replaced this one.";
@@ -1634,6 +1666,11 @@ enum Intent {
     /// A deletion of the messages this member sent the user. The signed envelope is in the
     /// entry's `purge`.
     Purge(MemberId),
+    /// Background work, never shown: the room's own record of yours, re-signed one version up
+    /// with your post-quantum key added (`MemberInfoV1::kem_key_upgrade`), for a record that
+    /// predates the key. The signed record is in the entry's `info`. See
+    /// [`Outbox::upgrade_kem_key`].
+    KemKey,
 }
 
 /// As derived, except a nickname is not printed.
@@ -1656,6 +1693,7 @@ impl std::fmt::Debug for Intent {
             Intent::Rotate => f.write_str("Rotate"),
             Intent::Dm(peer) => f.debug_tuple("Dm").field(peer).finish(),
             Intent::Purge(peer) => f.debug_tuple("Purge").field(peer).finish(),
+            Intent::KemKey => f.write_str("KemKey"),
         }
     }
 }
@@ -1672,6 +1710,7 @@ impl Intent {
             Intent::Rotate => ROTATE_LABEL,
             Intent::Dm(_) => DM_LABEL,
             Intent::Purge(_) => PURGE_LABEL,
+            Intent::KemKey => KEM_LABEL,
         }
     }
 
@@ -1710,6 +1749,8 @@ impl Intent {
             Intent::Dm(_) => Vec::new(),
             // Not a room message: built by `dm_purge::prepare`.
             Intent::Purge(_) => Vec::new(),
+            // Not a message: built by `rebuild` from the room's record.
+            Intent::KemKey => Vec::new(),
         }
     }
 }
@@ -2581,6 +2622,15 @@ impl Outbox {
     }
 
     fn add(&mut self, room: &LiveRoom, label: &'static str, mut intent: Option<Intent>) -> u64 {
+        if matches!(intent, Some(Intent::Record(_))) {
+            // Every record the user writes carries the key, so a key upgrade not yet on its
+            // way is not needed, and would only take a version below this one.
+            self.entries.retain(|e| {
+                !(e.room == room.stored.owner_vk
+                    && matches!(e.intent, Some(Intent::KemKey))
+                    && e.status == Status::Queued)
+            });
+        }
         self.next += 1;
         let id = self.next;
         let fresh = self.fresh_info_version(room, id);
@@ -2938,6 +2988,78 @@ impl Outbox {
     pub fn heal_purge(&mut self, room: &LiveRoom, work: super::dm_purge::Work) {
         debug_assert!(work.heal);
         self.push_purge(room, work);
+    }
+
+    /// Whether a change of the user's own record (nickname, deputies) for `room` is queued or
+    /// out. Such a record already carries the key, so no key upgrade is queued beside it.
+    pub fn record_edit_pending(&self, room: &VerifyingKey) -> bool {
+        self.entries.iter().any(|e| {
+            e.room == *room
+                && matches!(e.intent, Some(Intent::Record(_)))
+                && matches!(e.status, Status::Queued | Status::InFlight { .. })
+        })
+    }
+
+    /// Whether a key upgrade for `room` is in the outbox, whatever became of it.
+    pub fn kem_upgrade_held(&self, room: &VerifyingKey) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.room == *room && matches!(e.intent, Some(Intent::KemKey)))
+    }
+
+    /// Queue the publication of the user's post-quantum key in `room`: the room's canonical
+    /// record of theirs, re-signed one version up with the key added
+    /// (`MemberInfoV1::kem_key_upgrade`), as a member_info-only update ([`info_delta`]).
+    ///
+    /// A member with no published key is sent no new room secrets and no direct messages, and
+    /// a record signed before the key existed never gains it on its own: every record the app
+    /// builds carries it, but only when the user changes their nickname or deputies. This is
+    /// the web UI's member_info heal for that case. It is background work like a re-signed
+    /// deletion: not shown, not retried by the user, dropped quietly when it fails or is not
+    /// kept ([`Outbox::drop_failed_kem_upgrades`]). It is signed again from the room as it
+    /// is when it goes out, so it never carries a stale nickname, and a record edit of the
+    /// user's queued meanwhile replaces it ([`Outbox::add`]). The caller decides when
+    /// (`Rooms::kem_key_tick`). False, with nothing queued, when the record needs nothing.
+    pub fn upgrade_kem_key(&mut self, room: &LiveRoom) -> bool {
+        let Some(sk) = &room.stored.self_sk else {
+            return false;
+        };
+        let Some(info) = room.stored.room_state.member_info.kem_key_upgrade(sk) else {
+            return false;
+        };
+        self.next += 1;
+        self.entries.push(Entry {
+            id: self.next,
+            room: room.stored.owner_vk,
+            intent: Some(Intent::KemKey),
+            label: KEM_LABEL,
+            author: room.stored.self_verifying_key(),
+            time: self.now(),
+            messages: Vec::new(),
+            info: Some(info),
+            config: None,
+            ban: None,
+            after_ban: None,
+            dm: None,
+            dm_text: None,
+            purge: None,
+            no_retry: false,
+            status: Status::Queued,
+            sent: false,
+            forced: 0,
+        });
+        true
+    }
+
+    /// Drop the key upgrades that failed or that the room did not keep: background work,
+    /// never shown. Returns how many went.
+    pub fn drop_failed_kem_upgrades(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            !(matches!(e.intent, Some(Intent::KemKey))
+                && matches!(e.status, Status::Failed(_) | Status::Unconfirmed(_)))
+        });
+        before - self.entries.len()
     }
 
     fn push_purge(&mut self, room: &LiveRoom, work: super::dm_purge::Work) {
@@ -3469,6 +3591,18 @@ impl Outbox {
                     continue;
                 }
             }
+            // A key upgrade is signed again on the room's record as it is when it goes out: a
+            // record that changed meanwhile (another device) is the one to carry the key, and
+            // one that already carries it needs nothing.
+            let kem = matches!(entry.intent, Some(Intent::KemKey));
+            if kem && !entry.sent {
+                entry.info = None;
+                rebuild(entry, room, fresh, ctx);
+                if entry.status != Status::Queued {
+                    *changed = true;
+                    continue;
+                }
+            }
             if !entry.sent {
                 // A direct message or purge needs a listed member; the rest a poster, and only a
                 // message rejoins a newcomer the room pruned: anything else queued before the
@@ -3503,7 +3637,9 @@ impl Outbox {
                         continue;
                     }
                 } else {
-                    if entry.sealed_before(current) {
+                    // A key upgrade keeps the room's own sealing of the nickname: it is the
+                    // room's record, not a new nickname.
+                    if !kem && entry.sealed_before(current) {
                         // Sealed again under the room's current secret, keeping its time.
                         rebuild(entry, room, None, ctx);
                         *changed = true;
@@ -3739,6 +3875,10 @@ impl Outbox {
                                 room.stored.self_nickname = Some(nickname.clone());
                             }
                         }
+                        // A key upgrade is the record a rejoin should carry from now on.
+                        if let (Some(info), Some(Intent::KemKey)) = (&entry.info, &entry.intent) {
+                            room.stored.self_member_info = Some(info.clone());
+                        }
                         let removed = self.entries.remove(i);
                         // A ban that made the room drop others' bans (it keeps a fixed number)
                         // says so, as a notice to discard.
@@ -3765,10 +3905,12 @@ impl Outbox {
                         }
                         // A newer change of yours is the room's now, so an older one still
                         // waiting for its answer is explained by it.
+                        // A key upgrade explains nothing of the user's: it is not shown.
+                        let upgrade = matches!(entry.intent, Some(Intent::KemKey));
                         self.entries.retain(|e| {
                             !(e.room == entry.room
                                 && e.id < entry.id
-                                && ((entry.info.is_some() && is_record_label(e.label))
+                                && ((entry.info.is_some() && !upgrade && is_record_label(e.label))
                                     || (entry.config.is_some() && e.label == CONFIG_LABEL)))
                         });
                     }
@@ -4043,8 +4185,12 @@ impl Outbox {
                     keep.push(e);
                 }
                 Some(InfoState::Ours) if e.held_in(room) => {
-                    if let (Some(info), Some(Intent::Record(edit))) = (&e.info, &e.intent) {
-                        cache = Some((info.clone(), edit.nickname.clone()));
+                    match (&e.info, &e.intent) {
+                        (Some(info), Some(Intent::Record(edit))) => {
+                            cache = Some((info.clone(), edit.nickname.clone()));
+                        }
+                        (Some(info), Some(Intent::KemKey)) => cache = Some((info.clone(), None)),
+                        _ => {}
                     }
                     changed = true;
                 }
@@ -4121,11 +4267,13 @@ impl Outbox {
         let mut deputy_changes = Vec::new();
         // A direct message is not in the room's conversation: it is shown by its thread
         // ([`Outbox::dm_rows`]).
-        for e in self
-            .entries
-            .iter()
-            .filter(|e| e.room == room.stored.owner_vk && e.dm.is_none() && e.purge.is_none())
-        {
+        for e in self.entries.iter().filter(|e| {
+            e.room == room.stored.owner_vk
+                    && e.dm.is_none()
+                    && e.purge.is_none()
+                    // Background work, never shown ([`Outbox::upgrade_kem_key`]).
+                    && !matches!(e.intent, Some(Intent::KemKey))
+        }) {
             let trouble = e.trouble().map(str::to_owned);
             // A failed edit, deletion or reaction has no effect to show. One that is only
             // unconfirmed may yet land, so its effect shows (and the next reaction counts it).
@@ -4464,6 +4612,29 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
                 // Nothing left to delete cannot be sent again.
                 entry.no_retry = refusal == super::dm_purge::Refusal::Nothing;
             }
+        }
+        return;
+    }
+    if let Intent::KemKey = intent {
+        // Always derived from the room's canonical record as it is now: nickname, deputies and
+        // sealing are the room's own, only the key and the version change.
+        if entry.author.is_some() && entry.author != room.stored.self_verifying_key() {
+            entry.status = Status::Failed(IDENTITY_CHANGED.into());
+            return;
+        }
+        let upgrade = room
+            .stored
+            .self_sk
+            .as_ref()
+            .and_then(|sk| room.stored.room_state.member_info.kem_key_upgrade(sk));
+        match upgrade {
+            Some(info) => {
+                entry.info = Some(info);
+                if let Err(e) = entry.applied(room) {
+                    entry.status = Status::Failed(e);
+                }
+            }
+            None => entry.status = Status::Failed(KEM_NOT_NEEDED.into()),
         }
         return;
     }

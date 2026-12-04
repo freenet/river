@@ -145,9 +145,13 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
                                 // rotation converges via duplicate-version
                                 // dedup in the contract.
                                 if is_private {
+                                    // Rotating may first publish the
+                                    // owner's post-quantum key, so the
+                                    // parent state is taken after it.
+                                    let rotation = room_data_mut.rotate_secret();
                                     let captured_state =
                                         room_data_mut.room_state.clone();
-                                    match room_data_mut.rotate_secret() {
+                                    match rotation {
                                         Ok(secrets_delta) => {
                                             let rotation_delta = ChatRoomStateV1Delta {
                                                 secrets: Some(secrets_delta),

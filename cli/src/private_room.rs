@@ -175,12 +175,29 @@ pub fn seal_invitee_nickname(
     if state.configuration.configuration.privacy_mode != PrivacyMode::Private {
         return Some(SealedBytes::public(preferred_nickname.as_bytes().to_vec()));
     }
-    let (secret, version) = current_secret_from_state(state, owner_vk, self_sk).or_else(|| {
-        let version = state.secrets.current_version;
-        invitation_secrets
-            .get(&version)
-            .map(|secret| (*secret, version))
-    })?;
+    let (secret, version) = current_secret_from_state(state, owner_vk, self_sk)
+        .or_else(|| {
+            let version = state.secrets.current_version;
+            invitation_secrets
+                .get(&version)
+                .map(|secret| (*secret, version))
+        })
+        .or_else(|| {
+            // No current-version secret: seal under the newest version this member
+            // holds instead (from the room's records or the invitation). Every member
+            // holds every recorded version, so it reads the same; and deferring the
+            // record would strand the invitee for good, because the record is what
+            // publishes their post-quantum key, and the owner seals no secret to a
+            // member without one (freenet/river#43).
+            let mut held =
+                river_core::pq_secrets::secrets_for_member(self_sk, owner_vk, &state.secrets);
+            for (version, secret) in invitation_secrets {
+                held.entry(*version).or_insert(*secret);
+            }
+            held.into_iter()
+                .next_back()
+                .map(|(version, secret)| (secret, version))
+        })?;
     Some(seal_bytes(preferred_nickname.as_bytes(), &secret, version))
 }
 
@@ -824,15 +841,15 @@ mod tests {
         );
     }
 
-    /// Rotation between invitation creation and accept: the invitation
-    /// carries only v0, but the room has rotated to current_version = 1.
-    /// `seal_invitee_nickname` MUST return None even though the
-    /// invitation_secrets map is non-empty — sealing under v0 when the
-    /// current version is v1 would produce a SealedBytes at v0 that the
-    /// other members can't unseal at v1. Testing-reviewer finding #1;
-    /// matches UI's `seal_invitee_nickname_none_when_invitation_lacks_current_version`.
+    /// Invitation older than the room's current version: the nickname is
+    /// sealed under the newest version the invitee holds. Deferring it (the
+    /// behaviour before freenet/river#43) would never publish the invitee's
+    /// post-quantum key, and the owner seals no secret to a member without
+    /// one, so the invitee would never reach the current version. Readers
+    /// unseal by the record's own version, and every member holds every
+    /// recorded version, so the older version reads the same.
     #[test]
-    fn seal_invitee_nickname_returns_none_when_invitation_lacks_current_version() {
+    fn seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current() {
         let owner = fresh_signing_key();
         let mut state = state_with_privacy(&owner, PrivacyMode::Private);
         state.secrets.current_version = 1; // Room rotated to v1
@@ -844,12 +861,26 @@ mod tests {
             &fresh_signing_key(),
             &inv,
             "alice",
+        )
+        .expect("seals under the newest held version");
+        match &sealed {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
+        let readers: HashMap<u32, [u8; 32]> = HashMap::from([(0, [0x42u8; 32])]);
+        assert_eq!(
+            river_core::ecies::unseal_bytes_with_secrets(&sealed, &readers).unwrap(),
+            b"alice"
         );
-        assert!(
-            sealed.is_none(),
-            "must defer when invitation_secrets lacks current_version — \
-             sealing under v0 when room is at v1 yields a SealedBytes nobody can unseal"
-        );
+        // Holding nothing at all still defers: no plaintext in a private room.
+        assert!(seal_invitee_nickname(
+            &state,
+            &owner.verifying_key(),
+            &fresh_signing_key(),
+            &HashMap::new(),
+            "alice",
+        )
+        .is_none());
     }
 
     // ------------------------------------------------------------------
@@ -1108,10 +1139,12 @@ mod tests {
         );
     }
 
-    /// Private room rotated past the held version → defer (sealing under a
-    /// stale version would be unreadable to members at the current version).
+    /// Private room rotated past the held version: the heal still publishes,
+    /// sealed under the newest held version, so the record carrying the
+    /// member's post-quantum key goes out (see
+    /// `seal_invitee_nickname_uses_newest_held_version_when_invitation_lacks_current`).
     #[test]
-    fn heal_private_room_defers_when_secret_lacks_current_version() {
+    fn heal_private_room_seals_under_newest_held_version() {
         let owner = fresh_signing_key();
         let member = fresh_signing_key();
         let mut state = state_with_privacy(&owner, PrivacyMode::Private);
@@ -1120,11 +1153,17 @@ mod tests {
         let mut inv = HashMap::new();
         inv.insert(0u32, [0x42u8; 32]); // member only holds v0
 
-        assert!(
+        let healed =
             build_member_info_heal(&state, &member, &owner.verifying_key(), &inv, Some("Alice"))
-                .is_none(),
-            "must defer when the held secret is not the current version"
+                .expect("publishes with the newest held version");
+        assert_eq!(
+            healed.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&member)
         );
+        match &healed.member_info.preferred_nickname {
+            SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 0),
+            SealedBytes::Public { .. } => panic!("a private room's nickname must be sealed"),
+        }
     }
 
     /// No persisted nickname → fall back to the generic public "Member"

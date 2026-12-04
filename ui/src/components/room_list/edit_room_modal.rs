@@ -385,8 +385,12 @@ pub fn EditRoomModal() -> Element {
                                                                 let mut applied = false;
                                                                 ROOMS.with_mut(|rooms| {
                                                                     if let Some(room_data_mut) = rooms.map.get_mut(&owner_vk) {
+                                                                        // Rotating may first publish the owner's
+                                                                        // post-quantum key, so the parent state is
+                                                                        // taken after it.
+                                                                        let rotation = room_data_mut.rotate_secret();
                                                                         let captured_state = room_data_mut.room_state.clone();
-                                                                        match room_data_mut.rotate_secret() {
+                                                                        match rotation {
                                                                             Ok(secrets_delta) => {
                                                                                 let delta = ChatRoomStateV1Delta {
                                                                                     secrets: Some(secrets_delta),

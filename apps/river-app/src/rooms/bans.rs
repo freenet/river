@@ -28,6 +28,7 @@ use std::time::SystemTime;
 use river_core::room_state::ChatRoomStateV1Delta;
 use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
 use river_core::room_state::member::{MemberId, MembersV1};
+use river_core::room_state::member_info::AuthorizedMemberInfo;
 use river_core::room_state::privacy::{RoomCipherSpec, SecretVersion};
 use river_core::room_state::secret::{
     AuthorizedSecretVersionRecord, SecretVersionRecordV1, SecretsDelta,
@@ -184,6 +185,10 @@ pub struct Moderation {
     /// within a level), so at the cap a ban can lift others', and a moderator's ban the room
     /// ranks lowest is not kept at all.
     pub displaced: Vec<String>,
+    /// The owner's own nickname record re-signed with its post-quantum key, when the room's
+    /// lacks it: the rotation's records for the owner are sealed to that key, so it goes out in
+    /// the same update (`river_core::pq_secrets::PqDistribution::owner_info`).
+    pub owner_info: Option<AuthorizedMemberInfo>,
 }
 
 impl Moderation {
@@ -191,6 +196,7 @@ impl Moderation {
     pub fn delta(&self) -> ChatRoomStateV1Delta {
         ChatRoomStateV1Delta {
             bans: self.ban.clone().map(|b| vec![b]),
+            member_info: self.owner_info.clone().map(|i| vec![i]),
             secrets: self.secrets.clone(),
             ..Default::default()
         }
@@ -283,6 +289,7 @@ pub fn build(room: &LiveRoom, target: MemberId, time: SystemTime) -> Result<Mode
         secrets: None,
         new_version: None,
         displaced: Vec::new(),
+        owner_info: None,
     };
     // The room as the ban leaves it: who remains is who gets the new secret.
     let mut after = room.clone();
@@ -305,9 +312,10 @@ pub fn build(room: &LiveRoom, target: MemberId, time: SystemTime) -> Result<Mode
         .map(|id| room.nickname(id, me_name))
         .collect();
     if room.is_private() {
-        let (secrets, version) = rotation(room, &after, sk, time)?;
+        let (secrets, version, owner_info) = rotation(room, &after, sk, time)?;
         built.secrets = Some(secrets);
         built.new_version = Some(version);
+        built.owner_info = owner_info;
     }
     Ok(built)
 }
@@ -417,7 +425,7 @@ fn rotation(
     after: &LiveRoom,
     sk: &ed25519_dalek::SigningKey,
     time: SystemTime,
-) -> Result<(SecretsDelta, SecretVersion), String> {
+) -> Result<(SecretsDelta, SecretVersion, Option<AuthorizedMemberInfo>), String> {
     let state = &after.stored.room_state;
     let banned = state.members.banned_member_ids(
         &state.ban_evidence,
@@ -459,6 +467,7 @@ fn rotation(
             new_member_key_wraps: dist.wraps,
         },
         new_version,
+        dist.owner_info,
     ))
 }
 
@@ -481,12 +490,13 @@ pub fn build_rotation(room: &LiveRoom, time: SystemTime) -> Result<Moderation, S
     if sk.verifying_key() != room.stored.owner_vk {
         return Err(NOT_OWNER.into());
     }
-    let (secrets, version) = rotation(room, room, sk, time)?;
+    let (secrets, version, owner_info) = rotation(room, room, sk, time)?;
     let built = Moderation {
         ban: None,
         secrets: Some(secrets),
         new_version: Some(version),
         displaced: Vec::new(),
+        owner_info,
     };
     // The contract must take it, as for a ban.
     let mut after = room.clone();

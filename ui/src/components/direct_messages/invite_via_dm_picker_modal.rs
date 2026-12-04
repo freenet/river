@@ -620,6 +620,9 @@ async fn drive_send(
              invitation before sending an invite DM."
                 .into(),
         ),
+        SendDmOutcome::RecipientNoPqKey => {
+            Err("They can't receive direct messages yet: their River needs updating first.".into())
+        }
         SendDmOutcome::BodyTooLargeOrEncodeFailed(e) => Err(format!(
             "Couldn't send invite — body too large or encode failed: {}",
             e

@@ -150,4 +150,14 @@ survives review while being wrong (see the encoding trap in History below). See
   produced an arithmetic that could not close (470 x 66 exceeded the stated
   total) and it understated the win by nearly half. **Measure the encoding in a
   test against the real type; do not derive it from the byte count.**
+  Since freenet/river#575 every `ed25519::Signature` field in room STATE is
+  written as a byte string through `util::sig_serde` (the array form is still
+  read); a raw `Signature` anywhere else, such as a summary or a type outside
+  `room_state`, still encodes as the array.
+- **freenet/river#43** (2026-12): `SecretsSummary` gained
+  `member_wraps: BTreeMap<MemberId, SigDigest>` and
+  `member_secrets_v2: BTreeMap<(SecretVersion, MemberId), SigDigest>` for the
+  post-quantum records, each skipped when empty so a room without them
+  summarizes byte-identically to before; `MemberInfo` gained
+  `kem_public_key`, carried in the record digest the summary already holds.
 - **freenet/freenet-core#4857** — the update-drop divergence this feeds.

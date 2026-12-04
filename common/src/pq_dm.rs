@@ -5,9 +5,9 @@
 //! A fresh hybrid X25519 + ML-KEM-1024 encapsulation per message, to the
 //! recipient's `MemberInfo::kem_public_key`. The KEM context and the AEAD's
 //! associated data both bind the sender's and the recipient's Ed25519 keys,
-//! so a member who re-posts another member's DM ciphertext under their own
-//! name produces an envelope that does not open. (Member ids are not enough
-//! for this: a `MemberId` is a non-cryptographic hash.)
+//! so a v2 envelope taken from one DM and posted under another sender or to
+//! another recipient does not open.
+//! (Member ids are not enough for this: `MemberId` is a non-crypto hash.)
 //!
 //! A v1 envelope (`eph (32) || nonce || AES-GCM`, X25519 only) begins with a
 //! uniformly random curve point, so it starts with [`DM_V2_MAGIC`] with

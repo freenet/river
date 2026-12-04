@@ -24,7 +24,7 @@ When the room contract WASM changes, the contract key changes: `key = BLAKE3(WAS
 All room state is cryptographically self-authorized (AGENTS.md, "State authorization rule"), so:
 
 - **Any node**, not only the owner, can GET state from the old key and PUT it to the new key. The new contract checks every signature and accepts it.
-- The state must be canonical. `validate_state` accepts only states `post_apply_cleanup` leaves unchanged, compared as bytes. So a client sends `ChatRoomStateV1::normalized(&params)`, never raw old bytes, in any whole-state PUT or full-state UPDATE. freenet-core validates every incoming whole state before merging it, so every state a peer holds is canonical. Details: `.claude/rules/merge-laws.md`.
+- The state must be canonical. `validate_state` accepts only states `post_apply_cleanup` leaves unchanged, compared as bytes. So a client sends `ChatRoomStateV1::normalized(&params)`, never raw old bytes, in any whole-state PUT or full-state UPDATE. Since freenet/river#575 this is not only a matter of cleanup: an old generation's state encodes signatures as CBOR arrays, the new contract writes byte strings (`util::sig_serde`), and the byte comparison refuses the raw old state outright. The new build still READS the array form, so decode, normalize, then send. freenet-core validates every incoming whole state before merging it, so every state a peer holds is canonical. Details: `.claude/rules/merge-laws.md`.
 - The owner need not be online or do anything.
 - The `OptionalUpgradeV1` pointer on the old contract is a courtesy for clients on old versions: it says where the new contract lives. Updated clients already know the new key from the WASM they bundle.
 

@@ -525,7 +525,10 @@ pub(crate) fn handle_contract_notification(
         members: None,
         ban_evidence: None,
         provisional: None,
-        member_info: None,
+        // The owner's own record with its post-quantum key, when the room's
+        // lacks it: the owner's records below are sealed to that key, and
+        // `member_info` applies before `secrets` (see `PqDistribution`).
+        member_info: distribution.owner_info.map(|info| vec![info]),
         secrets: Some(SecretsDelta {
             current_version: Some(new_version),
             new_versions: vec![authorized_record],
@@ -712,6 +715,7 @@ fn backfill(
         d.blobs.len()
     ));
     let delta = river_core::room_state::ChatRoomStateV1Delta {
+        member_info: d.owner_info.map(|info| vec![info]),
         secrets: Some(SecretsDelta {
             current_version: None,
             new_versions: vec![],

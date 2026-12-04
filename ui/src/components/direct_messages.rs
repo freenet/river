@@ -283,6 +283,10 @@ pub enum SendDmOutcome {
     /// envelope exceeds `MAX_DM_CIPHERTEXT_BYTES`. Carries the error
     /// string from the underlying helper.
     BodyTooLargeOrEncodeFailed(String),
+    /// The recipient has not published a post-quantum key, so nothing can be
+    /// sealed to them (freenet/river#43: no X25519-only fallback). Nothing is
+    /// sent; the recipient's client publishes the key once it is updated.
+    RecipientNoPqKey,
     /// `apply_delta` returned Err (signature / membership / tombstone /
     /// cap inside the contract layer). Deterministic — retrying byte-
     /// identical input gives the same result. Carries the diagnostic.
@@ -351,7 +355,7 @@ pub async fn send_structured_dm(
         self_sk: ed25519_dalek::SigningKey,
         self_id: MemberId,
         peer_vk: VerifyingKey,
-        peer_kem_key: Option<Vec<u8>>,
+        peer_kem_key: Vec<u8>,
         rejoin_members: Option<river_core::room_state::member::MembersDelta>,
         rejoin_member_info: Option<Vec<river_core::room_state::member_info::AuthorizedMemberInfo>>,
     }
@@ -419,11 +423,14 @@ pub async fn send_structured_dm(
             }
             // Sealed to the peer's post-quantum key; with none the compose
             // below refuses (`NO_PQ_KEY_REFUSAL`), never sends X25519-only.
-            let peer_kem_key = room_data
+            let Some(peer_kem_key) = room_data
                 .room_state
                 .member_info
                 .kem_public_key_of(peer)
-                .map(<[u8]>::to_vec);
+                .map(<[u8]>::to_vec)
+            else {
+                return PreflightOutcome::Reject(SendDmOutcome::RecipientNoPqKey);
+            };
             PreflightOutcome::Ready(Box::new(PreflightSnapshot {
                 self_sk,
                 self_id,
@@ -465,7 +472,7 @@ pub async fn send_structured_dm(
     let auth = match compose_direct_message(
         &self_sk,
         &peer_vk,
-        peer_kem_key.as_deref(),
+        Some(peer_kem_key.as_slice()),
         &room,
         now,
         now,
