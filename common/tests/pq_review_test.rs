@@ -830,7 +830,7 @@ fn own_record_if_missing_is_a_first_keyed_record_and_none_once_one_exists() {
     };
     let empty = MemberInfoV1::default();
     let rec = empty
-        .own_record_if_missing(&x, &public, Some("Xavier"), None)
+        .own_record_if_missing(&x, &public, Some("Xavier"), None, 0)
         .expect("no record: a first one");
     assert_eq!(rec.member_info.member_id, id(&x));
     assert_eq!(rec.member_info.version, 0);
@@ -845,14 +845,14 @@ fn own_record_if_missing_is_a_first_keyed_record_and_none_once_one_exists() {
 
     // A canonical record of any kind (even keyless) means None.
     assert!(records(rec)
-        .own_record_if_missing(&x, &public, Some("Xavier"), None)
+        .own_record_if_missing(&x, &public, Some("Xavier"), None, 0)
         .is_none());
     assert!(records(info(&x, 1, None))
-        .own_record_if_missing(&x, &public, Some("Xavier"), None)
+        .own_record_if_missing(&x, &public, Some("Xavier"), None, 0)
         .is_none());
     // Another member's record does not count.
     assert!(records(info(&sk(3), 1, None))
-        .own_record_if_missing(&x, &public, Some("Xavier"), None)
+        .own_record_if_missing(&x, &public, Some("Xavier"), None, 0)
         .is_some());
 }
 
@@ -866,7 +866,7 @@ fn own_record_if_missing_names_the_record_the_same_way_for_every_client() {
     let empty = MemberInfoV1::default();
     let name = |cfg: &Configuration, chosen: Option<&str>| {
         empty
-            .own_record_if_missing(&x, cfg, chosen, None)
+            .own_record_if_missing(&x, cfg, chosen, None, 0)
             .map(|r| r.member_info.preferred_nickname)
     };
     let cfg = |max| Configuration {
@@ -898,7 +898,7 @@ fn own_record_if_missing_names_the_record_the_same_way_for_every_client() {
         "no current secret, no record"
     );
     let rec = empty
-        .own_record_if_missing(&x, &private, Some("Xavier"), Some((NEXT, 1)))
+        .own_record_if_missing(&x, &private, Some("Xavier"), Some((NEXT, 1)), 1)
         .unwrap();
     match &rec.member_info.preferred_nickname {
         SealedBytes::Private { secret_version, .. } => assert_eq!(*secret_version, 1),
@@ -910,6 +910,16 @@ fn own_record_if_missing_names_the_record_the_same_way_for_every_client() {
     )
     .unwrap();
     assert_eq!(opened, b"Xavier");
+
+    // A secret older than the room's current version is refused: members
+    // banned at the newer rotation still hold it.
+    assert!(empty
+        .own_record_if_missing(&x, &private, Some("Xavier"), Some((NEXT, 1)), 2)
+        .is_none());
+    // The version a rotation is about to publish is accepted.
+    assert!(empty
+        .own_record_if_missing(&x, &private, Some("Xavier"), Some((NEXT, 3)), 2)
+        .is_some());
 }
 
 #[test]

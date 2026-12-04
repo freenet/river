@@ -106,8 +106,11 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
 - Only the owner's own clients sign the owner's record: the member_info heal
   (UI, riverctl, the desktop app's background record fix) publishes the key,
   or a first record when the room holds none for the owner
-  (`MemberInfoV1::own_record_if_missing`), and the UI's `rotate_secret`
-  publishes the key itself before rotating. The UI re-runs the owner's heal
+  (`MemberInfoV1::own_record_if_missing`, the one builder every client
+  uses: the chosen name if it fits, else the placeholder, sealed under the
+  current secret), and the UI's `rotate_secret` publishes the key itself
+  before rotating, a first record's name sealed under the version the
+  rotation publishes (the member being banned holds the current one). The UI re-runs the owner's heal
   on every subscription update, not only on load, so a lost key UPDATE is
   sent again. The chat delegate and the desktop app's moderation never sign
   it: a copy made from the state they see, at the version above the room's,
@@ -190,8 +193,10 @@ uses next can finish the job. Once the current secret arrives the client
 re-signs the record one version up with the chosen nickname sealed under it
 (`MemberInfoV1::placeholder_nickname_reseal`: UI and riverctl
 `build_member_info_heal`, the desktop app's background record fix). It fires
-only while the record, sealed under an older version, opens to exactly the
-placeholder, and never signs a name over the room's `max_nickname_size`. A
+only while the record is the first one (version 0, as every placeholder
+writer signs it; a later record holding "Member" is a name the member chose)
+and, sealed under an older version, opens to exactly the placeholder, and it
+never signs a name over the room's `max_nickname_size`. A
 member whose published name is `"Member"` under an older version while this
 device holds a different chosen name gets that name; any other name is
 never touched.

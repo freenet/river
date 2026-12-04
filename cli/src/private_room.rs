@@ -287,6 +287,7 @@ pub fn build_member_info_heal(
             &state.configuration.configuration,
             self_nickname,
             current,
+            state.secrets.current_version,
         );
     }
     let member_id = MemberId::from(&self_vk);

@@ -740,6 +740,7 @@ pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
             &state.configuration.configuration,
             room.stored.self_nickname.as_deref(),
             room.current_secret(),
+            state.secrets.current_version,
         );
     }
     let chosen = room.stored.self_nickname.as_ref()?;

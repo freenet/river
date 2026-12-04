@@ -58,17 +58,19 @@ impl MemberInfoV1 {
     /// (`pq_secrets::owner_holds_key`), and only the owner's own client may
     /// sign that record. Every client calls this, so they agree on the
     /// record: `chosen` when it fits the room's `max_nickname_size` (a
-    /// client rule), else [`PLACEHOLDER_NICKNAME`]; in a private room sealed
-    /// under `current`, the room's current secret and version, and `None`
-    /// without it, so the name is never readable under an older secret or
-    /// in the clear.
+    /// client rule), else [`PLACEHOLDER_NICKNAME`]. In a private room it is
+    /// sealed under `seal`, a secret and its version, which must be at least
+    /// `room_version` (the room's current version; a rotation passes the
+    /// version it is about to publish), and `None` without one, so the name
+    /// is never readable under an older secret or in the clear.
     #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
     pub fn own_record_if_missing(
         &self,
         self_sk: &SigningKey,
         configuration: &crate::room_state::configuration::Configuration,
         chosen: Option<&str>,
-        current: Option<([u8; 32], u32)>,
+        seal: Option<([u8; 32], u32)>,
+        room_version: u32,
     ) -> Option<AuthorizedMemberInfo> {
         let member_id = MemberId::from(&self_sk.verifying_key());
         if self.canonical(member_id).is_some() {
@@ -80,7 +82,7 @@ impl MemberInfoV1 {
             .or(Some(PLACEHOLDER_NICKNAME).filter(|n| n.len() <= max))?;
         let preferred_nickname =
             if configuration.privacy_mode == crate::room_state::privacy::PrivacyMode::Private {
-                let (secret, version) = current?;
+                let (secret, version) = seal.filter(|(_, v)| *v >= room_version)?;
                 crate::ecies::seal_bytes(name.as_bytes(), &secret, version)
             } else {
                 SealedBytes::public(name.as_bytes().to_vec())
