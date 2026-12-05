@@ -315,9 +315,20 @@ impl DmUi {
                 seen.retain(|k| present.contains(k.as_str()));
             }
         }
+        let purged_or_shrunk = !snapshot.purges.is_empty()
+            || self.snapshot.threads.iter().any(|old| {
+                snapshot
+                    .threads
+                    .iter()
+                    .find(|t| t.room == old.room && t.peer_key == old.peer_key)
+                    .is_none_or(|t| t.messages.len() < old.messages.len())
+            });
         self.archive.reconcile(&snapshot);
         self.snapshot = snapshot;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
+        if purged_or_shrunk {
+            super::markdown::clear_caches();
+        }
         self.forget_deleted();
         self.rebuild();
         self.find_arrivals(&met_now, now);
@@ -1499,6 +1510,7 @@ fn build_dm_row(
     hydrated: bool,
     dark: bool,
 ) -> El {
+    // Scroll-only remounts skip `view()`, so restore the window's theme before reading `palette()`.
     st::set_dark(dark);
     let p = st::palette();
     let k = Kit::neutral(dark);

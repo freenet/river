@@ -896,6 +896,10 @@ impl Chat {
         }
     }
 
+    pub(super) fn bump_rooms_rev(&mut self) {
+        self.rooms_rev = self.rooms_rev.wrapping_add(1);
+    }
+
     /// Replace the rooms. The open room stays open if it is still there. Otherwise the room
     /// that was open before the list last went empty opens, if it is back, and else the first
     /// room; either way through [`Chat::select`], so it is marked read and its draft comes back.
@@ -903,16 +907,11 @@ impl Chat {
     /// Drafts are never dropped here. A list can refill in steps (empty, then some rooms, then
     /// all of them), and a room missing from one step may be in the next; a draft costs a few
     /// bytes, and losing typed text costs the user.
-    pub(super) fn bump_rooms_rev(&mut self) {
-        self.rooms_rev = self.rooms_rev.wrapping_add(1);
-    }
-
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
-        let departed = self.full_list
-            && self
-                .rooms
-                .iter()
-                .any(|old| !rooms.iter().any(|r| r.key == old.key));
+        let departed = self
+            .rooms
+            .iter()
+            .any(|old| !rooms.iter().any(|r| r.key == old.key));
         self.rooms = rooms;
         self.bump_rooms_rev();
         if departed {
@@ -1109,11 +1108,14 @@ impl Chat {
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return;
         };
+        let was_unread = room.unread != 0;
         room.unread = 0;
         if let Some(mark) = ReadMark::of(room) {
             self.read.insert(key.to_owned(), mark);
         }
-        self.bump_rooms_rev();
+        if was_unread {
+            self.bump_rooms_rev();
+        }
     }
 
     /// Bring the room keyed `key` to the front, as a click on its notification does: open it,
@@ -1159,11 +1161,14 @@ impl Chat {
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return;
         };
+        let was_unread = room.unread != 0;
         room.unread = 0;
         if let Some(mark) = ReadMark::of(room) {
             self.read.insert(key.to_owned(), mark);
         }
-        self.bump_rooms_rev();
+        if was_unread {
+            self.bump_rooms_rev();
+        }
         // Choosing a room shows its conversation, whatever thread was open.
         self.leave_dm();
         if key == self.selected {

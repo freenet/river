@@ -1230,6 +1230,7 @@ fn member_search_box(chat: &Chat, p: &Palette, k: &Kit) -> Option<El> {
 }
 
 fn build_member_row(chat: &Chat, room_key: &str, rows: &[usize], index: usize, dark: bool) -> El {
+    // Scroll-only remounts skip `view()`, so restore the window's theme before reading `palette()`.
     st::set_dark(dark);
     let p = st::palette();
     let Some(room) = chat.rooms().iter().find(|r| r.key == room_key) else {

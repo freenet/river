@@ -7696,19 +7696,22 @@ fn a_large_dm_thread_virtualizes_and_updates_invite_cards_live() {
 
 #[test]
 fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() {
+    const SAMPLE_ID: &str = "UDzGbcWrKN748tYbhvbPCCCQrZc9r9xkN3tUuun5Rts";
     let _guard = crate::address::use_authority_in_test("127.0.0.1:7509");
     let mut rt = node_rooms(|rooms| {
         let r = &mut rooms[0];
         let template = r.messages.last().unwrap().clone();
         let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
         let base_time = template.time;
+        r.messages.clear();
+        r.joins.clear();
         for i in 0..120u32 {
             let mut m = template.clone();
             m.key = format!("theme-{i}");
             m.id = base_id + i;
             m.author = r.members[0].id;
             m.time = base_time + i + 1;
-            m.text = format!("check http://127.0.0.1:7509/v1/contract/web/abc/ line {i}");
+            m.text = format!("check [Atlas](/v1/contract/web/{SAMPLE_ID}/) line {i}");
             m.md = m.text.clone();
             m.reactions.clear();
             m.reply_to = None;
@@ -7722,6 +7725,30 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
             .and_then(|e| e.text_color)
             .expect("element with text_color")
     };
+    let click_link = |rt: &mut Runtime<RiverApp>, url: &str| {
+        let link = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some(url)
+                    && e.rect[2] > 1.0
+                    && e.rect[3] > 1.0
+                    && e.rect[1] >= 120.0
+                    && e.rect[1] + e.rect[3] <= 640.0
+            })
+            .unwrap_or_else(|| panic!("expected on-screen rendered link {url}"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + link.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        rt.frame(0.2);
+        rt.take_url_requests()
+    };
+
     // Switch theme dark -> light and verify mounted memoized timestamp updates its palette color.
     let dark_color = text_color_of(&rt, "time-theme-119");
     rt.update(|s, _| s.chat.set_theme(super::style::Mode::Light));
@@ -7733,7 +7760,10 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
     );
     // Scroll to the top (unmounted virtual rows) and ensure scroll-only remounts use light theme.
     let scope = format!("history-scroll-{}", rt.state.chat.selected);
-    rt.update(move |_, tx| tx.scroll_to_y(scope, 0.0));
+    rt.update({
+        let scope = scope.clone();
+        move |_, tx| tx.scroll_to_y(scope, 0.0)
+    });
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
@@ -7742,23 +7772,192 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
         top_light_color, light_color,
         "scroll-remounted virtual row must use the active light palette"
     );
-    // Switch node authority and verify markdown cache + memoized rows pick up the new authority.
-    let before_links =
-        super::markdown::strip_with("http://127.0.0.1:7509/v1/contract/web/abc/", true);
-    assert!(before_links.contains("7509"));
+
+    // Verify rendered Freenet link targets the initial authority (127.0.0.1:7509).
+    let old_url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
+    let new_url = format!("http://127.0.0.1:9999/v1/contract/web/{SAMPLE_ID}/");
+    assert_eq!(click_link(&mut rt, &old_url), vec![old_url.clone()]);
+
+    // Switch node authority WITHOUT bumping rooms_rev and verify RENDER_PREP_CACHE + memoized rows
+    // rewrite rendered links to the new authority.
     drop(_guard);
     let _guard2 = crate::address::use_authority_in_test("127.0.0.1:9999");
-    rt.update(|s, _| s.chat.bump_rooms_rev());
+    rt.update(|_, _| {});
     rt.frame(1.0 / 60.0);
-    let link_urls: Vec<String> = rt
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|e| e.key.as_deref() != Some(old_url.as_str())),
+        "stale 127.0.0.1:7509 link target must not remain mounted after authority switch"
+    );
+    assert_eq!(click_link(&mut rt, &new_url), vec![new_url.clone()]);
+
+    // Scroll back to bottom (remounting unmounted rows) and verify those rows also target 9999.
+    rt.update(move |_, tx| tx.scroll_to_bottom(scope));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(click_link(&mut rt, &new_url), vec![new_url]);
+
+    // Restore default dark theme so thread-local palette state does not leak to other tests.
+    rt.update(|s, _| s.chat.set_theme(super::style::Mode::Dark));
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        r.messages.clear();
+        r.joins.clear();
+        for i in 0..120u32 {
+            let mut m = template.clone();
+            m.key = format!("zmsg-{i}");
+            m.id = base_id + i;
+            m.time = base_time + i + 1;
+            m.text = format!("zoom virtualized message {i} with enough text to wrap cleanly");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let zoom_key = |rt: &mut Runtime<RiverApp>, c: char| {
+        rt.key(KeyEvent {
+            key: Key::Command(c),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..rune::Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+    };
+
+    // Pinned at bottom in a virtualized room: zoom finishes on frame 1 with zero motion.
+    settle(&mut rt);
+    assert!(rt.state.chat.at_bottom, "starts pinned at bottom");
+    zoom_key(&mut rt, '=');
+    let moving: Vec<_> = rt
         .elements()
         .into_iter()
-        .filter_map(|e| e.text)
-        .filter(|t| t.contains("contract/web/abc"))
+        .filter(|e| e.moving)
+        .map(|e| e.path)
         .collect();
     assert!(
-        !link_urls.is_empty(),
-        "message containing Freenet link is still rendered after authority switch"
+        moving.is_empty(),
+        "virtualized room zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+    );
+    assert!(
+        rt.state.chat.at_bottom,
+        "virtualized room stays pinned at bottom after zoom"
+    );
+
+    // Scrolled up in a virtualized room: zoom preserves unpinned scroll position instead of re-pinning.
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    rt.update({
+        let scope = scope.clone();
+        move |_, tx| tx.scroll_to_y(scope, 0.0)
+    });
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.chat.at_bottom,
+        "room should report unpinned after scrolling to top"
+    );
+    zoom_key(&mut rt, '=');
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.chat.at_bottom,
+        "zoom while scrolled up must not re-pin virtualized room to bottom"
+    );
+    assert!(
+        rt.find("row-zmsg-0").is_some(),
+        "top message remains mounted after zoom while scrolled up"
+    );
+
+    // Reset zoom and verify virtualized DM thread zoom both pinned and scrolled up.
+    zoom_key(&mut rt, '0');
+    let room_key = rt.state.chat.rooms()[0].key.clone();
+    let room_name = rt.state.chat.rooms()[0].name.clone();
+    let peer = rt.state.chat.rooms()[0]
+        .members
+        .iter()
+        .find(|m| m.id != rt.state.chat.rooms()[0].me)
+        .unwrap();
+    let uid = peer.full_id.to_string();
+    let peer_name = peer.nickname.clone();
+    let t0 = 1_700_000_000u64;
+    let messages: Vec<super::dm_model::DmMessage> = (0..120u64)
+        .map(|i| super::dm_model::DmMessage {
+            key: format!("zdm-{i}"),
+            outgoing: i % 2 == 0,
+            timestamp: t0 + i * 60,
+            body: super::dm_model::DmBody::Text(format!("zoom virtualized DM {i}")),
+            pending: None,
+        })
+        .collect();
+    let thread = super::dm_model::DmThread {
+        room: room_key.clone(),
+        room_name,
+        peer_key: uid.clone(),
+        peer: crate::rooms::dm::peer_from_key(&uid).unwrap(),
+        peer_name,
+        peer_is_member: true,
+        messages,
+        last_ts: t0 + 119 * 60,
+        last_inbound_ts: t0 + 119 * 60,
+        last_inbound_signed: t0 + 119 * 60,
+    };
+    let snap = super::dm_model::DmSnapshot {
+        threads: vec![thread.into()],
+        room_keys: vec![room_key.clone()],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(snap));
+    rt.update({
+        let rk = room_key.clone();
+        let u = uid.clone();
+        move |s, _| assert!(s.chat.open_dm(&rk, &u))
+    });
+    settle(&mut rt);
+    assert!(rt.state.chat.dm.at_bottom, "DM starts pinned at bottom");
+    zoom_key(&mut rt, '=');
+    let moving: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.moving)
+        .map(|e| e.path)
+        .collect();
+    assert!(
+        moving.is_empty(),
+        "virtualized DM zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+    );
+    let dm_scope = format!("dm-scroll-{room_key}-{uid}");
+    rt.update(move |_, tx| tx.scroll_to_y(dm_scope, 0.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.chat.dm.at_bottom, "DM scrolled to top");
+    zoom_key(&mut rt, '=');
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.chat.dm.at_bottom,
+        "zoom while scrolled up must not re-pin virtualized DM to bottom"
+    );
+    assert!(
+        rt.find("dm-row-zdm-0").is_some(),
+        "top DM row remains mounted after zoom while scrolled up"
     );
 }
 
@@ -7781,6 +7980,10 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
             r.messages.push(m);
         }
     });
+    assert!(
+        rt.find("row-thr-0").is_some(),
+        "oldest message is eagerly mounted at <= 80 items"
+    );
     assert!(rt.find("row-thr-64").is_some());
     // Cross from <= 80 into > 80 (virtualized).
     rt.update(|s, _| {
@@ -7804,6 +8007,10 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
         rt.frame(1.0 / 60.0);
     }
     assert!(
+        rt.find("row-thr-0").is_none(),
+        "oldest message is unmounted once crossing above the virtualization threshold"
+    );
+    assert!(
         rt.find("row-thr-99").is_some(),
         "newest message stays visible after crossing above the virtualization threshold"
     );
@@ -7816,6 +8023,10 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(
+        rt.find("row-thr-0").is_some(),
+        "oldest message remounts eagerly after shrinking back below the virtualization threshold"
+    );
     let last_key = rt
         .state
         .chat
