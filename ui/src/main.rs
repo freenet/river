@@ -2,6 +2,8 @@
 
 use dioxus::prelude::*;
 
+#[cfg(test)]
+mod a11y_audit;
 mod avatar_salt;
 mod components;
 mod constants;

@@ -92,10 +92,13 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
                 div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                     h2 { class: "text-[16px] font-semibold text-text", "Invite Member" }
                     button {
+                        r#type: "button",
                         "data-testid": "invite-member-close-button",
                         class: "p-1 text-text-muted hover:text-text transition-colors",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
                         onclick: move |_| is_active.set(false),
-                        Icon { icon: FaXmark, width: 14, height: 14 }
+                        span { "aria-hidden": "true", Icon { icon: FaXmark, width: 14, height: 14 } }
                     }
                 }
 

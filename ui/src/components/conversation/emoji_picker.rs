@@ -288,6 +288,7 @@ fn render_emoji_button(
 
     rsx! {
         button {
+            r#type: "button",
             key: "{emoji}",
             class: "p-1 rounded hover:bg-surface transition-colors text-xl leading-none",
             onclick: move |_| {

@@ -99,7 +99,9 @@ pub fn DmRailSection() -> Element {
         if archived_count > 0 {
             div { class: "px-3 pb-2",
                 button {
+                    r#type: "button",
                     class: "text-xs text-text-muted hover:text-text underline-offset-2 hover:underline transition-colors",
+                    "aria-expanded": if panel_is_open { "true" } else { "false" },
                     onclick: move |_| {
                         let next = !*archived_panel_open.peek();
                         archived_panel_open.set(next);

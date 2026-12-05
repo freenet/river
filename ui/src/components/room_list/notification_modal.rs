@@ -104,9 +104,11 @@ pub fn NotificationModal() -> Element {
                     div { class: "flex items-center justify-between mb-4",
                         h1 { class: "text-[16px] font-semibold text-text", "Notifications" }
                         button {
+                            r#type: "button",
                             "data-testid": "notification-modal-close",
                             class: "p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
-                            "aria-label": "Close",
+                            title: "Close dialog",
+                            "aria-label": "Close dialog",
                             // Deferred close — same signal-safety rule as the
                             // backdrop handler above.
                             onclick: move |_| {
@@ -114,7 +116,7 @@ pub fn NotificationModal() -> Element {
                                     NOTIFICATION_MODAL.write().room = None;
                                 });
                             },
-                            Icon { icon: FaXmark, width: 16, height: 16 }
+                            span { "aria-hidden": "true", Icon { icon: FaXmark, width: 16, height: 16 } }
                         }
                     }
                     div { class: "flex flex-col gap-1",
@@ -123,8 +125,10 @@ pub fn NotificationModal() -> Element {
                                 let is_selected = mode == selected;
                                 rsx! {
                                     button {
+                                        r#type: "button",
                                         key: "{label}",
                                         "data-testid": "notification-mode-option",
+                                        "aria-pressed": if is_selected { "true" } else { "false" },
                                         class: if is_selected {
                                             "flex items-start gap-3 w-full text-left px-3 py-2.5 rounded-lg bg-surface border border-accent transition-colors"
                                         } else {

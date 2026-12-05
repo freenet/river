@@ -517,8 +517,11 @@ pub fn EditRoomModal() -> Element {
                     }
                     // Close button
                     button {
+                        r#type: "button",
                         "data-testid": "edit-room-close-button",
                         class: "absolute top-3 right-3 p-1 text-text-muted hover:text-text transition-colors",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
                         // Deferred close — same signal-safety rule as the
                         // backdrop handler above.
                         onclick: move |_| {
@@ -526,7 +529,7 @@ pub fn EditRoomModal() -> Element {
                                 EDIT_ROOM_MODAL.write().room = None;
                             });
                         },
-                        "✕"
+                        span { "aria-hidden": "true", "✕" }
                     }
                 }
             }

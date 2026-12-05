@@ -487,7 +487,9 @@ pub fn MemberInfoModal() -> Element {
                     });
                 },
                 onkeydown: move |evt: KeyboardEvent| {
-                    if evt.key() == Key::Escape || evt.key() == Key::Enter {
+                    // Only Escape dismisses the modal; Enter must reach focused
+                    // child buttons (DM, Ban, Deputize, Copy, Nickname) and inputs.
+                    if evt.key() == Key::Escape {
                         evt.prevent_default();
                         crate::util::defer(move || {
                             MEMBER_INFO_MODAL.with_mut(|signal| {
@@ -839,10 +841,13 @@ pub fn MemberInfoModal() -> Element {
                     }
                     // Close button
                     button {
+                        r#type: "button",
                         "data-testid": "member-info-close-button",
                         class: "absolute top-3 right-3 p-1 text-text-muted hover:text-text transition-colors",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
                         onclick: handle_close_modal,
-                        "✕"
+                        span { "aria-hidden": "true", "✕" }
                     }
                 }
             }
