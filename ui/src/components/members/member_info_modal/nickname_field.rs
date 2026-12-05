@@ -307,10 +307,12 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                 let new_value = temp_nickname();
                 save_changes(new_value);
 
-                // Blur the input element
+                // Blur the input element and return focus to the modal backdrop
+                // so Escape continues to dismiss MemberInfoModal.
                 if let Some(element) = input_element() {
                     wasm_bindgen_futures::spawn_local(async move {
                         let _ = element.set_focus(false).await;
+                        super::focus_member_info_backdrop();
                     });
                 }
             }

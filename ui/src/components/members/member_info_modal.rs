@@ -18,6 +18,22 @@ use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomParametersV1;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+
+/// Move keyboard focus to the MemberInfoModal backdrop so Escape remains
+/// wired after opening, switching members via `InvitedByField`, or blurring
+/// `NicknameField` on Enter.
+pub(super) fn focus_member_info_backdrop() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("member-info-backdrop"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
 
 /// The viewer's own [`MemberId`] in this room, or `None` when this build holds
 /// no local identity for it (see `RoomData::self_member_id`).
@@ -95,7 +111,14 @@ pub fn MemberInfoModal() -> Element {
     // Memoized values
     let owner_key_signal = use_memo(move || CURRENT_ROOM.read().owner_key);
 
-    // Effect to handle closing the modal based on a specific condition
+    // Move focus to the modal backdrop after DOM flush whenever the displayed
+    // member opens or switches (e.g. via `InvitedByField`), so Escape always
+    // dismisses the modal instead of stranding focus on `document.body`.
+    use_effect(move || {
+        if MEMBER_INFO_MODAL.read().member.is_some() {
+            focus_member_info_backdrop();
+        }
+    });
 
     // Event handlers
     let handle_close_modal = {
@@ -478,16 +501,17 @@ pub fn MemberInfoModal() -> Element {
         rsx! {
             // Modal backdrop
             div {
+                id: "member-info-backdrop",
+                "data-testid": "member-info-backdrop",
                 class: "fixed inset-0 z-50 flex items-center justify-center",
                 tabindex: "0",
-                onmounted: move |cx| {
-                    let element = cx.data();
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let _ = element.set_focus(true).await;
-                    });
-                },
+                // Also focus on mount/remount in case ROOMS was transiently
+                // contended when MEMBER_INFO_MODAL transitioned to Some(_).
+                onmounted: move |_| focus_member_info_backdrop(),
                 onkeydown: move |evt: KeyboardEvent| {
-                    if evt.key() == Key::Escape || evt.key() == Key::Enter {
+                    // Only Escape dismisses the modal; Enter must reach focused
+                    // child buttons (DM, Share invite, InvitedByField, Ban, Deputize) and inputs.
+                    if evt.key() == Key::Escape {
                         evt.prevent_default();
                         crate::util::defer(move || {
                             MEMBER_INFO_MODAL.with_mut(|signal| {
@@ -661,8 +685,14 @@ pub fn MemberInfoModal() -> Element {
                             }
                         }
 
-                        NicknameField {
-                            member_info: member_info.clone()
+                        // Keyed single-item loop: Dioxus 0.7 only remounts a component on
+                        // key change inside an iterated fragment, ensuring local signals
+                        // (temp_nickname) reset when switching members via InvitedByField.
+                        for member_key in [member_id.0 .0] {
+                            NicknameField {
+                                key: "{member_key}",
+                                member_info: member_info.clone(),
+                            }
                         }
 
                         div {
@@ -808,30 +838,36 @@ pub fn MemberInfoModal() -> Element {
 
                                 div { class: "mt-4 flex items-start gap-3",
                                     if ban_refusal.is_none() {
-                                        BanButton {
-                                            member_to_ban: member_id,
-                                            can_ban: can_ban,
-                                            // The DECRYPTED, sanitised name — the same
-                                            // value `DeputyButton` gets. This used to
-                                            // pass the raw `SealedBytes`, which Dioxus
-                                            // silently coerced through `Display` (i.e.
-                                            // `to_string_lossy`): the ban dialog showed
-                                            // an unsanitised nickname in the one place
-                                            // a moderator is judging authority, and
-                                            // showed "[Encrypted: N bytes, vN]" instead
-                                            // of a name in private rooms.
-                                            nickname: target_nickname.clone()
+                                        for member_key in [member_id.0 .0] {
+                                            BanButton {
+                                                key: "{member_key}",
+                                                member_to_ban: member_id,
+                                                can_ban: can_ban,
+                                                // The DECRYPTED, sanitised name — the same
+                                                // value `DeputyButton` gets. This used to
+                                                // pass the raw `SealedBytes`, which Dioxus
+                                                // silently coerced through `Display` (i.e.
+                                                // `to_string_lossy`): the ban dialog showed
+                                                // an unsanitised nickname in the one place
+                                                // a moderator is judging authority, and
+                                                // showed "[Encrypted: N bytes, vN]" instead
+                                                // of a name in private rooms.
+                                                nickname: target_nickname.clone(),
+                                            }
                                         }
                                     }
 
                                     // Deputize / revoke-deputy (#410). Any non-owner
                                     // member (except self) may be deputized; the action
                                     // hides itself when the viewer lacks authority.
-                                    DeputyButton {
-                                        target: member_id,
-                                        viewer_has_authority: viewer_has_authority,
-                                        target_is_my_deputy: target_is_my_deputy,
-                                        nickname: target_nickname.clone(),
+                                    for member_key in [member_id.0 .0] {
+                                        DeputyButton {
+                                            key: "{member_key}",
+                                            target: member_id,
+                                            viewer_has_authority: viewer_has_authority,
+                                            target_is_my_deputy: target_is_my_deputy,
+                                            nickname: target_nickname.clone(),
+                                        }
                                     }
                                 }
                             }
@@ -839,10 +875,13 @@ pub fn MemberInfoModal() -> Element {
                     }
                     // Close button
                     button {
+                        r#type: "button",
                         "data-testid": "member-info-close-button",
                         class: "absolute top-3 right-3 p-1 text-text-muted hover:text-text transition-colors",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
                         onclick: handle_close_modal,
-                        "✕"
+                        span { "aria-hidden": "true", "✕" }
                     }
                 }
             }

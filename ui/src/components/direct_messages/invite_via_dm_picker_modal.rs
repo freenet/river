@@ -417,14 +417,16 @@ pub fn InviteViaDmPickerModal() -> Element {
                         " to another room"
                     }
                     button {
+                        r#type: "button",
                         class: format!(
                             "p-1 text-text-muted hover:text-text transition-colors text-xl {}",
                             if any_pending { "opacity-40 cursor-not-allowed" } else { "" }
                         ),
                         disabled: any_pending,
+                        title: "Close picker",
                         "aria-label": "Close picker",
                         onclick: close,
-                        "✕"
+                        span { "aria-hidden": "true", "✕" }
                     }
                 }
                 div { class: "flex-1 overflow-y-auto px-5 py-4 space-y-3",

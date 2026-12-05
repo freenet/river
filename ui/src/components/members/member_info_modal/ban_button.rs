@@ -227,9 +227,12 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
                                 class: "px-6 py-4 border-b border-border flex items-center justify-between",
                                 h2 { class: "text-[16px] font-semibold text-text", "Confirm Ban" }
                                 button {
+                                    r#type: "button",
                                     class: "p-1 text-text-muted hover:text-text transition-colors",
+                                    title: "Close dialog",
+                                    "aria-label": "Close dialog",
                                     onclick: move |_| show_confirmation.set(false),
-                                    "✕"
+                                    span { "aria-hidden": "true", "✕" }
                                 }
                             }
 

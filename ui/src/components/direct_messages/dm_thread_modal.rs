@@ -943,10 +943,13 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         span { class: "font-bold", "{peer_label}" }
                     }
                     button {
+                        r#type: "button",
                         "data-testid": "dm-thread-close-button",
                         class: "p-1 text-text-muted hover:text-text transition-colors text-xl",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
                         onclick: close,
-                        "✕"
+                        span { "aria-hidden": "true", "✕" }
                     }
                 }
 

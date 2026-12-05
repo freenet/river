@@ -484,6 +484,7 @@ pub fn MessageInput(
                             class: "inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted hover:text-text hover:bg-surface-hover transition-colors",
                             title: "Insert emoji",
                             "aria-label": "Insert emoji",
+                            "aria-expanded": if show_emoji_picker() { "true" } else { "false" },
                             onclick: move |_| {
                                 crate::util::defer(move || {
                                     let open = *show_emoji_picker.peek();

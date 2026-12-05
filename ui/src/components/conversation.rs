@@ -4601,12 +4601,13 @@ fn MessageGroupComponent(
                                                         let form_id = format!("edit-form-{}", msg.id);
                                                         move |_| reveal_once_in_history(form_id.clone())
                                                     },
-                                                    // Global key bindings on the container (#94): Esc cancels,
-                                                    // Enter saves. Kept here (not solely on the textarea) so the
-                                                    // "(Esc)"/"(Enter)" button shortcuts work when keyboard focus
-                                                    // is on a button. The textarea's @mention handler calls
-                                                    // stop_propagation when it consumes a key, so these never
-                                                    // double-fire with mention navigation.
+                                                    // Key bindings on the container (#94): Esc cancels from any
+                                                    // descendant, and Enter from the textarea saves. The Cancel
+                                                    // and Save buttons stop Enter propagation so native button
+                                                    // activation handles Enter when a button has focus. The
+                                                    // textarea's @mention handler calls stop_propagation when it
+                                                    // consumes a key, so these never double-fire with mention
+                                                    // navigation.
                                                     onkeydown: {
                                                         let msg_id = msg_id_for_save.clone();
                                                         let original = original_text.clone();
@@ -4653,6 +4654,7 @@ fn MessageGroupComponent(
                                                         }
                                                         textarea {
                                                             id: "{edit_id}",
+                                                            "aria-label": "Edit message",
                                                             class: "w-full min-h-[240px] p-2 rounded-lg text-sm resize-y focus:outline-none bg-bg text-text border border-border",
                                                             value: "{edit_text}",
                                                             // Focus without scrolling: a plain focus scrolls
@@ -4736,8 +4738,16 @@ fn MessageGroupComponent(
                                                             div { class: "flex justify-end gap-3 mt-3",
                                                                 style: "overflow: visible;",
                                                                 button {
+                                                                    r#type: "button",
                                                                     "data-testid": "edit-cancel-button",
                                                                     class: "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
+                                                                    // Keep Enter on the Cancel button from bubbling to the
+                                                                    // container's Enter-to-save handler.
+                                                                    onkeydown: move |e: KeyboardEvent| {
+                                                                        if e.key() == Key::Enter {
+                                                                            e.stop_propagation();
+                                                                        }
+                                                                    },
                                                                     onclick: move |_| crate::util::defer(move || editing_message.set(None)),
                                                                     "Cancel (Esc)"
                                                                 }
@@ -4745,9 +4755,15 @@ fn MessageGroupComponent(
                                                                 // hairline, never a solid accent fill (white on
                                                                 // the dark accent is 2.15:1).
                                                                 button {
+                                                                    r#type: "button",
                                                                     "data-testid": "edit-save-button",
                                                                     class: "flex-shrink-0 px-3 py-1.5 text-xs rounded-lg font-semibold bg-panel hover:bg-surface-hover border border-border-hover text-text transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                                                                     disabled: over_limit,
+                                                                    onkeydown: move |e: KeyboardEvent| {
+                                                                        if e.key() == Key::Enter {
+                                                                            e.stop_propagation();
+                                                                        }
+                                                                    },
                                                                     title: if over_limit {
                                                                         format!("Edited message exceeds the {} byte limit", max_message_size)
                                                                     } else {

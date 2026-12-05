@@ -13,8 +13,9 @@ pub fn InvitedByField(invited_by: String, inviter_id: Option<MemberId>) -> Eleme
                 {
                     if inviter_id.is_some() {
                         rsx! {
-                            span {
-                                class: "text-accent hover:text-accent-hover cursor-pointer transition-colors",
+                            button {
+                                r#type: "button",
+                                class: "text-accent hover:text-accent-hover cursor-pointer transition-colors text-left bg-transparent border-0 p-0",
                                 onclick: move |_event| {
                                     crate::util::defer(move || {
                                         MEMBER_INFO_MODAL.with_mut(|uim| {

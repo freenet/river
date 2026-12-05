@@ -493,9 +493,11 @@ pub fn RoomList() -> Element {
                         span { "Discover rooms" }
                     }
                     button {
+                        r#type: "button",
                         "data-testid": "create-room-button",
                         class: "p-1 rounded-md text-text-muted hover:text-text hover:bg-surface transition-colors",
                         title: "Create Room",
+                        "aria-label": "Create Room",
                         // Signal mutation from an event handler must be deferred
                         // (dioxus-signal-safety: direct writes here are the
                         // Firefox mobile RefCell re-entrancy crash path).
@@ -698,6 +700,8 @@ pub fn RoomList() -> Element {
                             },
                             div { class: "flex items-center",
                             button {
+                                r#type: "button",
+                                "aria-current": if is_current { Some("page") } else { None },
                                 class: format!(
                                     "flex-1 min-w-0 text-left px-2.5 h-[34px] rounded-lg text-[14.5px] transition-colors {}",
                                     // The open room is raised and semibold, not
