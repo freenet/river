@@ -354,16 +354,20 @@ mod tests {
 
     #[test]
     fn pending_edit_updates_accessible_snippet() {
+        let alice = MemberId(freenet_scaffold::util::FastHash(9));
+        let mut names = HashMap::new();
+        names.insert(alice, "Alice".to_string());
+        let token = river_core::mention::encode_mention(alice, "OldAlice");
         let mut shown = items(vec![message(1, "before edit")]);
         apply_pending_effects(
             &mut shown,
             &[PendingEffect::Edit {
                 target: id(1),
-                text: "**after** edit".into(),
+                text: format!("**after** edit for {token}"),
             }],
             me(),
-            &HashMap::new(),
+            &names,
         );
-        assert_eq!(only(&shown)[0].accessible_snippet, "after edit");
+        assert_eq!(only(&shown)[0].accessible_snippet, "after edit for @Alice");
     }
 }

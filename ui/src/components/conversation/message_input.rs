@@ -170,6 +170,7 @@ fn get_message_textarea() -> Option<web_sys::HtmlTextAreaElement> {
 pub fn MessageInput(
     handle_send_message: EventHandler<(String, Option<ReplyContext>)>,
     replying_to: Signal<Option<ReplyContext>>,
+    reply_focus_seq: Signal<u64>,
     on_request_edit_last: EventHandler<()>,
     /// Maximum message content size in bytes (from room configuration).
     /// Bounds the ENCODED content (`RoomMessageBody::content_len`), which is
@@ -187,6 +188,35 @@ pub fn MessageInput(
     let mut message_text = use_signal(crate::public_join::take_carried_draft);
     let mut show_emoji_picker = use_signal(|| false);
     let mut mention = use_signal(|| None as Option<MentionAutocomplete>);
+    let mut reply_cancelled_notice = use_signal(|| false);
+    let mut cancel_focus_seq = use_signal(|| 0u64);
+
+    // Move focus to `#message-input` AFTER Dioxus commits the updated
+    // `aria-label` to the DOM (both when starting/switching a reply and when
+    // cancelling via the Cancel reply button), so screen readers announce the
+    // new state on focus rather than the stale pre-flush label.
+    {
+        let applied_reply_seq = use_hook(|| std::cell::Cell::new(*reply_focus_seq.peek()));
+        let applied_cancel_seq = use_hook(|| std::cell::Cell::new(0u64));
+        use_effect(move || {
+            let r_seq = *reply_focus_seq.read();
+            let c_seq = *cancel_focus_seq.read();
+            let mut should_focus = false;
+            if r_seq != applied_reply_seq.get() {
+                applied_reply_seq.set(r_seq);
+                should_focus = true;
+            }
+            if c_seq != applied_cancel_seq.get() {
+                applied_cancel_seq.set(c_seq);
+                should_focus = true;
+            }
+            if should_focus {
+                if let Some(el) = get_message_textarea() {
+                    let _ = el.focus();
+                }
+            }
+        });
+    }
 
     let mut send_message = move || {
         let text = message_text.peek().to_string();
@@ -196,6 +226,7 @@ pub fn MessageInput(
             let reply_ctx = replying_to.peek().clone();
             message_text.set(String::new());
             replying_to.set(None);
+            reply_cancelled_notice.set(false);
             mention.set(None);
             handle_send_message.call((text, reply_ctx));
             // Defer resize so it runs after Dioxus flushes the cleared value to the DOM;
@@ -220,6 +251,7 @@ pub fn MessageInput(
 
     let (reply_announcement, composer_aria_label) = {
         let reply = replying_to.read();
+        let cancelled = *reply_cancelled_notice.read();
         match reply.as_ref() {
             Some(ctx) => {
                 let snippet =
@@ -234,7 +266,14 @@ pub fn MessageInput(
                 };
                 (announcement, label)
             }
-            None => (String::new(), "Type your message".to_string()),
+            None => {
+                let announcement = if cancelled {
+                    "Reply cancelled".to_string()
+                } else {
+                    String::new()
+                };
+                (announcement, "Message".to_string())
+            }
         }
     };
 
@@ -279,7 +318,9 @@ pub fn MessageInput(
                         let author = ctx.author_name.clone();
                         let preview = ctx.content_preview.clone();
                         rsx! {
-                            div { class: "flex items-center gap-2 mb-1.5 px-1 text-[13px] text-text-quote",
+                            div {
+                                "data-testid": "reply-preview-strip",
+                                class: "flex items-center gap-2 mb-1.5 px-1 text-[13px] text-text-quote",
                                 span { "aria-hidden": "true", class: "flex-shrink-0 inline-flex", {line_icon(REPLY_TARGET_ICON_PATH, 14)} }
                                 span { class: "flex-1 truncate",
                                     span { class: "font-bold text-text-secondary", "Replying to {author} " }
@@ -294,9 +335,9 @@ pub fn MessageInput(
                                     onclick: move |_| {
                                         crate::util::defer(move || {
                                             replying_to.set(None);
-                                            if let Some(el) = get_message_textarea() {
-                                                let _ = el.focus();
-                                            }
+                                            reply_cancelled_notice.set(true);
+                                            let next = *cancel_focus_seq.peek() + 1;
+                                            cancel_focus_seq.set(next);
                                         });
                                     },
                                     span { "aria-hidden": "true", "\u{00d7}" }
@@ -317,7 +358,14 @@ pub fn MessageInput(
                         send_message();
                     },
                     // Emoji picker button and popup
-                    div { class: "relative flex-shrink-0 mb-1",
+                    div {
+                        class: "relative flex-shrink-0 mb-1",
+                        onkeydown: move |evt: KeyboardEvent| {
+                            if evt.key() == Key::Escape && *show_emoji_picker.peek() {
+                                evt.prevent_default();
+                                crate::util::defer(move || show_emoji_picker.set(false));
+                            }
+                        },
                         button {
                             r#type: "button",
                             "data-testid": "composer-emoji-button",
@@ -335,6 +383,7 @@ pub fn MessageInput(
                         // Emoji picker popup (appears above the button)
                         if show_emoji_picker() {
                             div {
+                                "data-testid": "composer-emoji-picker",
                                 class: "absolute bottom-full left-0 mb-2",
                                 EmojiPicker {
                                     on_select: handle_emoji_select,
@@ -388,6 +437,9 @@ pub fn MessageInput(
                             oninput: move |evt| {
                                 let value = evt.value().to_string();
                                 message_text.set(value.clone());
+                                if *reply_cancelled_notice.peek() {
+                                    reply_cancelled_notice.set(false);
+                                }
                                 auto_resize_message_input();
                                 // Detect / update the @mention autocomplete.
                                 update_mention_from_input("message-input", &value, &members, mention);
@@ -408,12 +460,15 @@ pub fn MessageInput(
                                 if key == Key::Escape {
                                     if *show_emoji_picker.peek() {
                                         evt.prevent_default();
-                                        show_emoji_picker.set(false);
+                                        crate::util::defer(move || show_emoji_picker.set(false));
                                         return;
                                     }
                                     if replying_to.peek().is_some() {
                                         evt.prevent_default();
-                                        replying_to.set(None);
+                                        crate::util::defer(move || {
+                                            replying_to.set(None);
+                                            reply_cancelled_notice.set(true);
+                                        });
                                         return;
                                     }
                                 }

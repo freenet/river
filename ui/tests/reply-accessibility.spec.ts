@@ -3,26 +3,35 @@ import {
   asTouchTablet,
   committedRow,
   keyboardFocus,
-  narrowLayout,
   openRoomWithComposer,
+  panicsOf,
   submitMessage,
 } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // Screen-reader users (e.g. Firefox + NVDA) navigate message controls by
 // accessible name (button list or quick-navigation keys). Every per-message
-// action button must identify which message it targets, starting a reply must
-// announce the reply target via a polite live region, and cancelling a reply
-// must be accessible by name and keyboard from the composer (freenet/river#1162).
+// action button must identify which message it targets, starting/switching/
+// cancelling a reply must announce via a polite live region, focus must move
+// only after the composer's updated aria-label is flushed to the DOM, and
+// Escape must follow mention dropdown -> emoji picker -> active reply order
+// (freenet/river#1162).
 
 test.describe("Message action accessible names and reply announcements", () => {
   test("desktop action buttons identify their target message in the accessibility tree", async ({ page }) => {
+    const panics = panicsOf(page);
     await asTouchTablet(page);
     await openRoomWithComposer(page);
 
     await callRiverTest(page, "insertMessageBeforeLast", "question for Ian about NAT");
     const received = committedRow(page, "question for Ian about NAT");
     await expect(received).toBeVisible();
+
+    const longBody =
+      "this is a very long message that exceeds sixty characters so the accessible snippet must truncate cleanly";
+    await callRiverTest(page, "insertMessageBeforeLast", longBody);
+    const longRow = committedRow(page, "this is a very long message");
+    await expect(longRow).toBeVisible();
 
     const firstOwn = await submitMessage(page, "first own note");
     await expect(firstOwn).toBeVisible();
@@ -31,10 +40,22 @@ test.describe("Message action accessible names and reply announcements", () => {
 
     // A screen-reader user searching buttons by name can find the exact Reply
     // button for a specific message without guessing from reading order.
-    const targetReply = page.getByRole("button", { name: /^Reply to .+: question for Ian about NAT$/ });
+    const targetReply = page.getByRole("button", {
+      name: "Reply to Test Sender Insert: question for Ian about NAT",
+      exact: true,
+    });
     await expect(targetReply).toHaveCount(1);
-    await expect(received.getByTestId("message-reply-button")).toHaveAccessibleName(/^Reply to .+: question for Ian about NAT$/);
-    await expect(received.getByTestId("message-react-button")).toHaveAccessibleName(/^React to .+: question for Ian about NAT$/);
+    await expect(received.getByTestId("message-reply-button")).toHaveAccessibleName(
+      "Reply to Test Sender Insert: question for Ian about NAT",
+    );
+    await expect(received.getByTestId("message-react-button")).toHaveAccessibleName(
+      "React to Test Sender Insert: question for Ian about NAT",
+    );
+
+    // Long messages are truncated with an ellipsis rather than speaking the full body.
+    await expect(longRow.getByTestId("message-reply-button")).toHaveAccessibleName(
+      /^Reply to Test Sender Insert: this is a very long message .+…$/,
+    );
 
     // Every Reply button across the room is distinct when messages differ.
     const replyNames = await page.getByTestId("message-reply-button").evaluateAll((buttons) =>
@@ -61,14 +82,16 @@ test.describe("Message action accessible names and reply announcements", () => {
 
     // Check the browser's computed ARIA accessibility tree on the footer.
     const footerSnapshot = await received.getByTestId("message-footer").ariaSnapshot();
-    expect(footerSnapshot).toMatch(/button "React to .+: question for Ian about NAT"/);
-    expect(footerSnapshot).toMatch(/button "Reply to .+: question for Ian about NAT"/);
+    expect(footerSnapshot).toContain('button "React to Test Sender Insert: question for Ian about NAT"');
+    expect(footerSnapshot).toContain('button "Reply to Test Sender Insert: question for Ian about NAT"');
+    expect(panics).toEqual([]);
   });
 
-  test("selecting a Reply button by accessible name announces the target and supports keyboard cancel and send", async ({
+  test("replying, switching targets, cancelling, and Escape precedence work cleanly for screen readers", async ({
     page,
     browserName,
   }) => {
+    const panics = panicsOf(page);
     await asTouchTablet(page);
     await openRoomWithComposer(page);
 
@@ -76,28 +99,67 @@ test.describe("Message action accessible names and reply announcements", () => {
     const targetRow = committedRow(page, "specific message to answer");
     await expect(targetRow).toBeVisible();
 
+    const secondOwn = await submitMessage(page, "other reply target");
+    await expect(secondOwn).toBeVisible();
+
     const liveRegion = page.getByTestId("reply-status-announcement");
     await expect(liveRegion).toHaveAttribute("role", "status");
     await expect(liveRegion).toHaveAttribute("aria-live", "polite");
+    await expect(liveRegion).toHaveAttribute("aria-atomic", "true");
     await expect(liveRegion).toHaveText("");
 
+    // Record the DOM aria-label on #message-input at the exact instant focus
+    // fires so we verify focus moves strictly AFTER Dioxus flushes the label.
+    const input = page.getByTestId("message-input");
+    await expect(input).toHaveAccessibleName("Message");
+    await input.evaluate((el) => {
+      (window as unknown as { __focusLabels: string[] }).__focusLabels = [];
+      el.addEventListener("focus", () => {
+        (window as unknown as { __focusLabels: string[] }).__focusLabels.push(el.getAttribute("aria-label") ?? "");
+      });
+    });
+
     // Activate the target message's Reply button by its accessible name.
-    const targetReply = page.getByRole("button", { name: /^Reply to .+: specific message to answer$/ });
+    const targetReply = page.getByRole("button", {
+      name: "Reply to Test Sender Insert: specific message to answer",
+      exact: true,
+    });
     await expect(targetReply).toHaveCount(1);
     await keyboardFocus(page, targetReply);
     await page.keyboard.press("Enter");
 
-    const input = page.getByTestId("message-input");
     await expect(input).toBeFocused();
-    await expect(input).toHaveAccessibleName(/^Reply to .+/);
-    await expect(liveRegion).toHaveText(/^Replying to .+: specific message to answer$/);
+    await expect(input).toHaveAccessibleName("Reply to Test Sender Insert");
+    await expect(liveRegion).toHaveText("Replying to Test Sender Insert: specific message to answer");
+    const afterReplyFocus = await page.evaluate(
+      () => (window as unknown as { __focusLabels: string[] }).__focusLabels.at(-1),
+    );
+    expect(afterReplyFocus, "aria-label is already flushed when focus arrives on Reply").toBe(
+      "Reply to Test Sender Insert",
+    );
+
+    // Switching directly to a different message's Reply button updates the live
+    // region and composer label without cancelling first. (Focus the button
+    // directly without pressing Escape so the active reply stays intact.)
+    const otherReply = secondOwn.getByTestId("message-reply-button");
+    await otherReply.focus();
+    await page.keyboard.press("Enter");
+    await expect(input).toBeFocused();
+    await expect(liveRegion).toHaveText(/^Replying to .+: other reply target$/);
+    await expect(input).not.toHaveAccessibleName("Reply to Test Sender Insert");
+
+    // Switch back to the received target.
+    await targetReply.focus();
+    await page.keyboard.press("Enter");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveAccessibleName("Reply to Test Sender Insert");
+    await expect(liveRegion).toHaveText("Replying to Test Sender Insert: specific message to answer");
 
     // Cancel reply button has an explicit accessible name (not raw "×") and is reachable via Shift+Tab.
     const cancelBtn = page.getByRole("button", { name: "Cancel reply", exact: true });
     await expect(cancelBtn).toBeVisible();
     await expect(cancelBtn).toHaveAccessibleName("Cancel reply");
     const backTab = browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab";
-    // From textarea -> emoji button -> Cancel reply button.
     let reachedCancel = false;
     for (let i = 0; i < 4; i++) {
       await page.keyboard.press(backTab);
@@ -110,44 +172,86 @@ test.describe("Message action accessible names and reply announcements", () => {
     await page.keyboard.press("Enter");
 
     await expect(cancelBtn).toHaveCount(0);
-    await expect(liveRegion).toHaveText("");
+    await expect(liveRegion).toHaveText("Reply cancelled");
     await expect(input, "cancelling reply returns focus to the composer").toBeFocused();
-    await expect(input).toHaveAccessibleName("Type your message");
+    await expect(input).toHaveAccessibleName("Message");
+    const afterCancelFocus = await page.evaluate(
+      () => (window as unknown as { __focusLabels: string[] }).__focusLabels.at(-1),
+    );
+    expect(afterCancelFocus, "aria-label is already reset to Message when focus returns on Cancel").toBe("Message");
 
-    // Pressing Escape in the composer also cancels an active reply.
-    await keyboardFocus(page, targetReply);
+    // Escape precedence 1: active reply + open @mention dropdown -> first Escape closes mention, second cancels reply.
+    await targetReply.focus();
     await page.keyboard.press("Enter");
     await expect(cancelBtn).toBeVisible();
     await expect(input).toBeFocused();
+    await input.fill("@");
+    const mentionList = page.getByRole("listbox");
+    await expect(mentionList).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(mentionList).toHaveCount(0);
+    await expect(cancelBtn, "first Escape closed mention dropdown, not reply").toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(cancelBtn, "second Escape cancelled the reply").toHaveCount(0);
+    await expect(liveRegion).toHaveText("Reply cancelled");
+    await expect(input).toHaveAccessibleName("Message");
+    await input.fill("");
+
+    // Escape precedence 2: active reply + open composer emoji picker -> first Escape closes picker, second cancels reply.
+    await targetReply.focus();
+    await page.keyboard.press("Enter");
+    await expect(cancelBtn).toBeVisible();
+    await page.getByTestId("composer-emoji-button").click();
+    await expect(page.getByTestId("composer-emoji-picker")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("composer-emoji-picker")).toHaveCount(0);
+    await expect(cancelBtn, "Escape closed the emoji picker without cancelling reply").toBeVisible();
+    await input.focus();
     await page.keyboard.press("Escape");
     await expect(cancelBtn).toHaveCount(0);
-    await expect(liveRegion).toHaveText("");
-    await expect(input).toBeFocused();
+    await expect(liveRegion).toHaveText("Reply cancelled");
+    await expect(input).toHaveAccessibleName("Message");
 
     // Completing the reply quotes the chosen message and clears the live region.
-    await keyboardFocus(page, targetReply);
+    await targetReply.focus();
     await page.keyboard.press("Enter");
-    await expect(liveRegion).toHaveText(/^Replying to .+: specific message to answer$/);
+    await expect(liveRegion).toHaveText("Replying to Test Sender Insert: specific message to answer");
     const sent = await submitMessage(page, "here is the exact answer");
     await expect(sent).toBeVisible();
     await expect(sent.getByTestId("reply-strip")).toContainText("specific message to answer");
     await expect(liveRegion).toHaveText("");
-    await expect(input).toHaveAccessibleName("Type your message");
+    await expect(input).toHaveAccessibleName("Message");
+    expect(panics).toEqual([]);
   });
+});
 
-  test("narrow viewport keyboard entry identifies the target message", async ({ page }) => {
-    test.skip(!(await narrowLayout(page)), "mobile actions entry is rendered below 48rem");
+test.describe("Below 48rem reply accessibility", () => {
+  test.use({ viewport: { width: 390, height: 760 } });
+
+  test("narrow viewport keyboard entry identifies the target message and announces sheet reply", async ({ page }) => {
+    const panics = panicsOf(page);
     await openRoomWithComposer(page);
 
     await callRiverTest(page, "insertMessageBeforeLast", "mobile target message");
     const row = committedRow(page, "mobile target message");
     await expect(row).toBeVisible();
 
-    await expect(row.getByTestId("mobile-message-actions-entry")).toHaveAccessibleName(
-      /^Message options for .+: mobile target message$/,
-    );
+    const entry = row.getByTestId("mobile-message-actions-entry");
+    await expect(entry).toHaveAccessibleName("Message options for Test Sender Insert: mobile target message");
     await expect(row.getByTestId("message-react-button")).toHaveAccessibleName(
-      /^React to .+: mobile target message$/,
+      "React to Test Sender Insert: mobile target message",
     );
+
+    // Open the sheet via the keyboard entry and pick Reply.
+    await keyboardFocus(page, entry);
+    await page.keyboard.press("Enter");
+    await page.getByTestId("mobile-message-action-reply").click();
+
+    await expect(page.getByTestId("reply-status-announcement")).toHaveText(
+      "Replying to Test Sender Insert: mobile target message",
+    );
+    await expect(page.getByTestId("message-input")).toHaveAccessibleName("Reply to Test Sender Insert");
+    await expect(page.getByTestId("message-input")).toBeFocused();
+    expect(panics).toEqual([]);
   });
 });

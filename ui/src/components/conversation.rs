@@ -107,6 +107,7 @@ use river_core::room_state::message::{
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 use web_sys;
 
@@ -1596,6 +1597,9 @@ pub fn Conversation() -> Element {
     }
 
     let mut replying_to: Signal<Option<ReplyContext>> = use_signal(|| None);
+    // Monotonic counter bumped each time a reply is started so `MessageInput`
+    // focuses the textarea strictly AFTER Dioxus commits its updated `aria-label`.
+    let mut reply_focus_seq: Signal<u64> = use_signal(|| 0);
 
     // State for delete confirmation modal
     let mut pending_delete: Signal<Option<MessageId>> = use_signal(|| None);
@@ -2482,15 +2486,8 @@ pub fn Conversation() -> Element {
     });
     let on_group_reply = use_callback(move |ctx: ReplyContext| {
         replying_to.set(Some(ctx));
-        if let Some(window) = web_sys::window() {
-            if let Some(doc) = window.document() {
-                if let Some(el) = doc.get_element_by_id("message-input") {
-                    if let Some(el) = el.dyn_ref::<web_sys::HtmlElement>() {
-                        let _ = el.focus();
-                    }
-                }
-            }
-        }
+        let next = *reply_focus_seq.peek() + 1;
+        reply_focus_seq.set(next);
     });
     // The mobile message sheet's actions (`mobile_message_sheet.rs`), run
     // after the sheet has closed. Checked here against the messages as they
@@ -3457,6 +3454,7 @@ pub fn Conversation() -> Element {
                                             handle(msg)
                                         },
                                         replying_to: replying_to,
+                                        reply_focus_seq: reply_focus_seq,
                                         on_request_edit_last: request_edit_last,
                                         max_message_size: max_msg_size,
                                         is_private: room_is_private,

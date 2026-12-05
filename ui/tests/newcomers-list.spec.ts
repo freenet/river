@@ -119,6 +119,11 @@ test("the owner can ban a newcomer from the message menu too, and the badge goes
   await expect(row).toBeVisible();
   await expect(page.getByTestId("message-newcomer-badge").first()).toBeVisible();
   // The footer's Ban on a wide screen, the message sheet's on a phone.
+  const banBtn = row.getByTestId("message-ban-newcomer-button");
+  if (await banBtn.isVisible()) {
+    await expect(banBtn).toHaveAccessibleName(/^Ban newcomer .+/);
+    await expect(banBtn).toHaveAttribute("title", "Ban newcomer");
+  }
   await clickFooter(page, row, "message-ban-newcomer-button");
   const dialog = page.getByTestId("newcomer-ban-dialog");
   await expect(dialog).toBeVisible();

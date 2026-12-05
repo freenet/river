@@ -13,9 +13,10 @@ use std::hash::{Hash, Hasher};
 /// labels for per-message action buttons (Reply, React, Edit, Delete, etc.).
 pub(super) const ACCESSIBLE_SNIPPET_MAX_CHARS: usize = 60;
 
-/// Collapse whitespace and truncate a plain-text preview to at most `max_chars`
-/// characters for screen-reader labels, breaking on a word boundary when
-/// practical and appending an ellipsis if truncated.
+/// Collapse whitespace and truncate a plain-text preview for screen-reader
+/// labels. Keeps up to `max_chars` content characters (breaking on a word
+/// boundary in the second half when practical) and appends an ellipsis if
+/// truncated.
 pub(super) fn truncate_accessible_snippet(text: &str, max_chars: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() || max_chars == 0 {
@@ -29,12 +30,17 @@ pub(super) fn truncate_accessible_snippet(text: &str, max_chars: usize) -> Strin
             None => return collapsed,
         }
     }
-    if chars.next().is_none() {
-        return collapsed;
-    }
-    if let Some(space_idx) = prefix.rfind(' ') {
-        if space_idx >= prefix.len() / 2 {
-            prefix.truncate(space_idx);
+    let next_char = match chars.next() {
+        Some(c) => c,
+        None => return collapsed,
+    };
+    // If the cut already landed right before a word boundary, keep the whole
+    // final word instead of backtracking to an earlier space.
+    if next_char != ' ' {
+        if let Some(space_idx) = prefix.rfind(' ') {
+            if prefix[..space_idx].chars().count() >= max_chars / 2 {
+                prefix.truncate(space_idx);
+            }
         }
     }
     let trimmed = prefix.trim_end();
@@ -117,7 +123,8 @@ fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
             | Node::Heading(_)
             | Node::ListItem(_)
             | Node::Blockquote(_)
-            | Node::TableRow(_) => {
+            | Node::TableRow(_)
+            | Node::TableCell(_) => {
                 if !out.is_empty() && !out.ends_with(char::is_whitespace) {
                     out.push(' ');
                 }
@@ -599,28 +606,6 @@ pub(super) fn render_message_html_and_snippet_cached(
             .insert(message_id.clone(), (fp, html.clone(), snippet.clone()));
         (html, snippet)
     })
-}
-
-/// Cached wrapper around [`message_to_html_with_mentions`]. Returns the cached
-/// HTML on a fingerprint match, otherwise renders it and stores it. The output
-/// is always byte-identical to calling `message_to_html_with_mentions` directly
-/// with the current inputs — the cache only skips redundant re-rendering.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn render_message_html_cached(
-    message_id: &MessageId,
-    text: &str,
-    member_names: &HashMap<MemberId, String>,
-    members_fp: u64,
-    self_member_id: Option<MemberId>,
-) -> String {
-    render_message_html_and_snippet_cached(
-        message_id,
-        text,
-        member_names,
-        members_fp,
-        self_member_id,
-    )
-    .0
 }
 
 /// Drop cached entries for messages no longer visible (e.g. after a room
@@ -4238,26 +4223,46 @@ mod tests {
         names.insert(alice, "Alice".to_string());
         let fp = member_names_fingerprint(&names);
 
-        // Plain (mention-free) body: repeat call returns identical HTML.
+        // Plain (mention-free) body: repeat call returns identical HTML and snippet.
         let text = "hello **world** https://freenet.org";
-        let first = render_message_html_cached(&id, text, &names, fp, Some(me));
-        let second = render_message_html_cached(&id, text, &names, fp, Some(me));
-        assert_eq!(first, second, "cache hit is identical");
+        let (first_html, first_snippet) =
+            render_message_html_and_snippet_cached(&id, text, &names, fp, Some(me));
+        let (second_html, second_snippet) =
+            render_message_html_and_snippet_cached(&id, text, &names, fp, Some(me));
+        assert_eq!(first_html, second_html, "cache hit HTML is identical");
         assert_eq!(
-            first,
+            first_snippet, second_snippet,
+            "cache hit snippet is identical"
+        );
+        assert_eq!(
+            first_html,
             message_to_html_with_mentions(text, &names, Some(me)),
-            "cached output equals uncached"
+            "cached HTML equals uncached"
+        );
+        assert_eq!(
+            first_snippet,
+            accessible_message_snippet(text, &names),
+            "cached snippet equals uncached"
         );
 
-        // Editing the body (same id) invalidates and re-renders.
+        // Editing the body (same id) invalidates and re-renders both HTML and snippet.
         let edited = "goodbye **world**";
-        let after_edit = render_message_html_cached(&id, edited, &names, fp, Some(me));
+        let (after_edit_html, after_edit_snippet) =
+            render_message_html_and_snippet_cached(&id, edited, &names, fp, Some(me));
         assert_eq!(
-            after_edit,
+            after_edit_html,
             message_to_html_with_mentions(edited, &names, Some(me)),
-            "edited content re-rendered"
+            "edited HTML re-rendered"
         );
-        assert_ne!(after_edit, first, "edit changed the HTML");
+        assert_eq!(
+            after_edit_snippet, "goodbye world",
+            "edited snippet updated"
+        );
+        assert_ne!(after_edit_html, first_html, "edit changed the HTML");
+        assert_ne!(
+            after_edit_snippet, first_snippet,
+            "edit changed the snippet"
+        );
     }
 
     /// A mention chip renders the member's *current* nickname; renaming the
@@ -4274,18 +4279,21 @@ mod tests {
         let mut names = HashMap::new();
         names.insert(alice, "Alice".to_string());
         let fp1 = member_names_fingerprint(&names);
-        let before = render_message_html_cached(&id, &text, &names, fp1, Some(me));
+        let (before, before_snippet) =
+            render_message_html_and_snippet_cached(&id, &text, &names, fp1, Some(me));
         assert!(
             before.contains("Alice"),
             "chip shows current name: {before}"
         );
+        assert_eq!(before_snippet, "hey @Alice!");
 
         // Rename Alice -> Roberta (not a substring of the old name). Same
         // message text, new member map.
         names.insert(alice, "Roberta".to_string());
         let fp2 = member_names_fingerprint(&names);
         assert_ne!(fp1, fp2, "rename changes the member fingerprint");
-        let after = render_message_html_cached(&id, &text, &names, fp2, Some(me));
+        let (after, after_snippet) =
+            render_message_html_and_snippet_cached(&id, &text, &names, fp2, Some(me));
         assert_eq!(
             after,
             message_to_html_with_mentions(&text, &names, Some(me)),
@@ -4293,6 +4301,10 @@ mod tests {
         );
         assert!(after.contains("Roberta"), "chip shows new name: {after}");
         assert!(!after.contains("Alice"), "old name gone: {after}");
+        assert_eq!(
+            after_snippet, "hey @Roberta!",
+            "rename invalidated the cached snippet"
+        );
     }
 
     /// A mention-free body must fingerprint the same regardless of the member
@@ -4328,8 +4340,8 @@ mod tests {
         let fp = member_names_fingerprint(&names);
         let keep = msg_id(b"keep");
         let drop = msg_id(b"drop");
-        render_message_html_cached(&keep, "keep me", &names, fp, Some(me));
-        render_message_html_cached(&drop, "drop me", &names, fp, Some(me));
+        render_message_html_and_snippet_cached(&keep, "keep me", &names, fp, Some(me));
+        render_message_html_and_snippet_cached(&drop, "drop me", &names, fp, Some(me));
         assert_eq!(MESSAGE_HTML_CACHE.with(|c| c.borrow().len()), 2);
 
         let mut visible = std::collections::HashSet::new();
@@ -4603,10 +4615,21 @@ mod description_header_tests {
             "hello world"
         );
         assert_eq!(truncate_accessible_snippet("   \n\t  ", 60), "");
+        assert_eq!(truncate_accessible_snippet("non-empty", 0), "");
         assert_eq!(
             truncate_accessible_snippet("short text", 10),
             "short text",
             "exact length fits without ellipsis"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("hello world foo", 11),
+            "hello world\u{2026}",
+            "exact word boundary at max_chars keeps the complete word"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("a superlongword", 10),
+            "a superlon\u{2026}",
+            "space only in first half falls back to exact char limit"
         );
         assert_eq!(
             truncate_accessible_snippet("the quick brown fox jumps over the lazy dog", 20),
@@ -4617,6 +4640,16 @@ mod description_header_tests {
             truncate_accessible_snippet("abcdefghijklmnop", 6),
             "abcdef\u{2026}",
             "falls back to exact char limit when no word boundary"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("こんにちは世界 テスト文字列", 8),
+            "こんにちは世界\u{2026}",
+            "multi-byte UTF-8 truncates on char counts without panicking"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("🎉🔥🚀✨💡🎯🌟", 4),
+            "🎉🔥🚀✨\u{2026}",
+            "4-byte emoji truncate cleanly on char boundary"
         );
         let id = MemberId(freenet_scaffold::util::FastHash(42));
         let mut names = HashMap::new();
@@ -4629,6 +4662,23 @@ mod description_header_tests {
         assert_eq!(
             accessible_message_snippet("first paragraph\n\nsecond paragraph", &names),
             "first paragraph second paragraph"
+        );
+        assert_eq!(
+            accessible_message_snippet("# Heading\n\n- item one\n- item two\n\n> quoted", &names),
+            "Heading item one item two quoted"
+        );
+        assert_eq!(
+            accessible_message_snippet("intro\n\n```\ncode()\n```", &names),
+            "intro code()"
+        );
+        assert_eq!(
+            accessible_message_snippet("| Name | Score |\n| --- | --- |\n| Alice | 10 |", &names),
+            "Name Score Alice 10"
+        );
+        assert_eq!(
+            accessible_message_snippet("---", &names),
+            "",
+            "markdown with no visible text produces an empty snippet"
         );
     }
 }

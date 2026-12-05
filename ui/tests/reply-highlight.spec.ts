@@ -56,7 +56,7 @@ async function replyFarBelow(page: Page, target: string, reply: string, body = t
   // Reply now, while it is on screen; the composer keeps the context.
   await revealFooter(page, row);
   await row.getByTestId("message-reply-button").click();
-  await expect(page.getByTestId("message-composer")).toContainText("Replying to");
+  await expect(page.getByTestId("reply-preview-strip")).toBeVisible();
   for (let i = 0; i < 8; i++) await deliverOffscreen(page, `between ${i}: ${"y".repeat(200)}`);
   await expect(await submitMessage(page, reply)).toHaveCount(1);
   await expectSettledAtBottom(page, "premise: the own reply took the view to the end");
