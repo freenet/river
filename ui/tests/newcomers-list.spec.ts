@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, memberRows, panicsOf, committedRow, clickFooter } from "./example-room";
+import { waitForApp, selectRoom, memberRows, panicsOf, committedRow, clickFooter, narrowLayout } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1120: newcomers (provisional members, admitted with proof of
@@ -119,6 +119,11 @@ test("the owner can ban a newcomer from the message menu too, and the badge goes
   await expect(row).toBeVisible();
   await expect(page.getByTestId("message-newcomer-badge").first()).toBeVisible();
   // The footer's Ban on a wide screen, the message sheet's on a phone.
+  if (!(await narrowLayout(page))) {
+    const banBtn = row.getByTestId("message-ban-newcomer-button");
+    await expect(banBtn).toHaveAccessibleName(/^Ban newcomer .+/);
+    await expect(banBtn).toHaveAttribute("title", "Ban newcomer");
+  }
   await clickFooter(page, row, "message-ban-newcomer-button");
   const dialog = page.getByTestId("newcomer-ban-dialog");
   await expect(dialog).toBeVisible();

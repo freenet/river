@@ -9,6 +9,55 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+/// Maximum characters in a short plain-text snippet used inside screen-reader
+/// labels for per-message action buttons (Reply, React, Edit, Delete, etc.).
+pub(super) const ACCESSIBLE_SNIPPET_MAX_CHARS: usize = 60;
+
+/// Collapse whitespace and truncate a plain-text preview for screen-reader
+/// labels. Keeps up to `max_chars` content characters (breaking on a word
+/// boundary in the second half when practical) and appends an ellipsis if
+/// truncated.
+pub(super) fn truncate_accessible_snippet(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = collapsed.chars();
+    let mut prefix = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => prefix.push(c),
+            None => return collapsed,
+        }
+    }
+    let next_char = match chars.next() {
+        Some(c) => c,
+        None => return collapsed,
+    };
+    // If the cut already landed right before a word boundary, keep the whole
+    // final word instead of backtracking to an earlier space.
+    if next_char != ' ' {
+        if let Some(space_idx) = prefix.rfind(' ') {
+            if prefix[..space_idx].chars().count() >= max_chars / 2 {
+                prefix.truncate(space_idx);
+            }
+        }
+    }
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}\u{2026}")
+}
+
+/// Short plain-text excerpt of a message for screen-reader button labels.
+/// Mentions are resolved to current sanitized nicknames and markdown is
+/// stripped via [`clean_reply_preview`].
+pub(super) fn accessible_message_snippet(
+    text: &str,
+    member_names: &HashMap<MemberId, String>,
+) -> String {
+    let cleaned = clean_reply_preview(text, member_names);
+    truncate_accessible_snippet(&cleaned, ACCESSIBLE_SNIPPET_MAX_CHARS)
+}
+
 /// Clean a quoted reply-preview snapshot for display: resolve `@[name](rv:id)`
 /// mention tokens to plain `@name` (using each member's *current* nickname, with
 /// the token snapshot as fallback) and strip markdown formatting, so the preview
@@ -70,9 +119,24 @@ fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node {
+            Node::Paragraph(_)
+            | Node::Heading(_)
+            | Node::ListItem(_)
+            | Node::Blockquote(_)
+            | Node::TableRow(_)
+            | Node::TableCell(_) => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
             Node::Text(t) => out.push_str(&t.value),
             Node::InlineCode(c) => out.push_str(&c.value),
-            Node::Code(c) => out.push_str(&c.value),
+            Node::Code(c) => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(&c.value);
+            }
             // A hard/soft break or thematic break becomes a space so words on
             // separate lines don't run together in the single-line preview.
             Node::Break(_) | Node::ThematicBreak(_) => out.push(' '),
@@ -478,7 +542,7 @@ thread_local! {
     /// history. It is single-threaded (WASM) / per-thread (native tests) and
     /// is pruned each render (`prune_message_html_cache`) to the currently
     /// visible set, so it stays bounded to the current room's messages.
-    static MESSAGE_HTML_CACHE: RefCell<HashMap<MessageId, (u64, String)>> =
+    static MESSAGE_HTML_CACHE: RefCell<HashMap<MessageId, (u64, String, String)>> =
         RefCell::new(HashMap::new());
 }
 
@@ -518,29 +582,29 @@ fn message_html_fingerprint(text: &str, members_fp: u64, self_member_id: Option<
     h.finish()
 }
 
-/// Cached wrapper around [`message_to_html_with_mentions`]. Returns the cached
-/// HTML on a fingerprint match, otherwise renders it and stores it. The output
-/// is always byte-identical to calling `message_to_html_with_mentions` directly
-/// with the current inputs — the cache only skips redundant re-rendering.
-pub(super) fn render_message_html_cached(
+/// Cached wrapper returning both rendered HTML and the short plain-text
+/// accessible snippet for a message. Both depend on the same fingerprint, so
+/// steady-state room updates avoid re-parsing markdown for unchanged messages.
+pub(super) fn render_message_html_and_snippet_cached(
     message_id: &MessageId,
     text: &str,
     member_names: &HashMap<MemberId, String>,
     members_fp: u64,
     self_member_id: Option<MemberId>,
-) -> String {
+) -> (String, String) {
     let fp = message_html_fingerprint(text, members_fp, self_member_id);
     MESSAGE_HTML_CACHE.with(|cache| {
-        if let Some((cached_fp, html)) = cache.borrow().get(message_id) {
+        if let Some((cached_fp, html, snippet)) = cache.borrow().get(message_id) {
             if *cached_fp == fp {
-                return html.clone();
+                return (html.clone(), snippet.clone());
             }
         }
         let html = message_to_html_with_mentions(text, member_names, self_member_id);
+        let snippet = accessible_message_snippet(text, member_names);
         cache
             .borrow_mut()
-            .insert(message_id.clone(), (fp, html.clone()));
-        html
+            .insert(message_id.clone(), (fp, html.clone(), snippet.clone()));
+        (html, snippet)
     })
 }
 
@@ -4159,26 +4223,46 @@ mod tests {
         names.insert(alice, "Alice".to_string());
         let fp = member_names_fingerprint(&names);
 
-        // Plain (mention-free) body: repeat call returns identical HTML.
+        // Plain (mention-free) body: repeat call returns identical HTML and snippet.
         let text = "hello **world** https://freenet.org";
-        let first = render_message_html_cached(&id, text, &names, fp, Some(me));
-        let second = render_message_html_cached(&id, text, &names, fp, Some(me));
-        assert_eq!(first, second, "cache hit is identical");
+        let (first_html, first_snippet) =
+            render_message_html_and_snippet_cached(&id, text, &names, fp, Some(me));
+        let (second_html, second_snippet) =
+            render_message_html_and_snippet_cached(&id, text, &names, fp, Some(me));
+        assert_eq!(first_html, second_html, "cache hit HTML is identical");
         assert_eq!(
-            first,
+            first_snippet, second_snippet,
+            "cache hit snippet is identical"
+        );
+        assert_eq!(
+            first_html,
             message_to_html_with_mentions(text, &names, Some(me)),
-            "cached output equals uncached"
+            "cached HTML equals uncached"
+        );
+        assert_eq!(
+            first_snippet,
+            accessible_message_snippet(text, &names),
+            "cached snippet equals uncached"
         );
 
-        // Editing the body (same id) invalidates and re-renders.
+        // Editing the body (same id) invalidates and re-renders both HTML and snippet.
         let edited = "goodbye **world**";
-        let after_edit = render_message_html_cached(&id, edited, &names, fp, Some(me));
+        let (after_edit_html, after_edit_snippet) =
+            render_message_html_and_snippet_cached(&id, edited, &names, fp, Some(me));
         assert_eq!(
-            after_edit,
+            after_edit_html,
             message_to_html_with_mentions(edited, &names, Some(me)),
-            "edited content re-rendered"
+            "edited HTML re-rendered"
         );
-        assert_ne!(after_edit, first, "edit changed the HTML");
+        assert_eq!(
+            after_edit_snippet, "goodbye world",
+            "edited snippet updated"
+        );
+        assert_ne!(after_edit_html, first_html, "edit changed the HTML");
+        assert_ne!(
+            after_edit_snippet, first_snippet,
+            "edit changed the snippet"
+        );
     }
 
     /// A mention chip renders the member's *current* nickname; renaming the
@@ -4195,18 +4279,21 @@ mod tests {
         let mut names = HashMap::new();
         names.insert(alice, "Alice".to_string());
         let fp1 = member_names_fingerprint(&names);
-        let before = render_message_html_cached(&id, &text, &names, fp1, Some(me));
+        let (before, before_snippet) =
+            render_message_html_and_snippet_cached(&id, &text, &names, fp1, Some(me));
         assert!(
             before.contains("Alice"),
             "chip shows current name: {before}"
         );
+        assert_eq!(before_snippet, "hey @Alice!");
 
         // Rename Alice -> Roberta (not a substring of the old name). Same
         // message text, new member map.
         names.insert(alice, "Roberta".to_string());
         let fp2 = member_names_fingerprint(&names);
         assert_ne!(fp1, fp2, "rename changes the member fingerprint");
-        let after = render_message_html_cached(&id, &text, &names, fp2, Some(me));
+        let (after, after_snippet) =
+            render_message_html_and_snippet_cached(&id, &text, &names, fp2, Some(me));
         assert_eq!(
             after,
             message_to_html_with_mentions(&text, &names, Some(me)),
@@ -4214,6 +4301,10 @@ mod tests {
         );
         assert!(after.contains("Roberta"), "chip shows new name: {after}");
         assert!(!after.contains("Alice"), "old name gone: {after}");
+        assert_eq!(
+            after_snippet, "hey @Roberta!",
+            "rename invalidated the cached snippet"
+        );
     }
 
     /// A mention-free body must fingerprint the same regardless of the member
@@ -4249,8 +4340,8 @@ mod tests {
         let fp = member_names_fingerprint(&names);
         let keep = msg_id(b"keep");
         let drop = msg_id(b"drop");
-        render_message_html_cached(&keep, "keep me", &names, fp, Some(me));
-        render_message_html_cached(&drop, "drop me", &names, fp, Some(me));
+        render_message_html_and_snippet_cached(&keep, "keep me", &names, fp, Some(me));
+        render_message_html_and_snippet_cached(&drop, "drop me", &names, fp, Some(me));
         assert_eq!(MESSAGE_HTML_CACHE.with(|c| c.borrow().len()), 2);
 
         let mut visible = std::collections::HashSet::new();
@@ -4515,5 +4606,94 @@ mod description_header_tests {
                 "{html}"
             );
         }
+    }
+
+    #[test]
+    fn accessible_snippet_collapses_whitespace_strips_markdown_and_truncates() {
+        assert_eq!(
+            truncate_accessible_snippet("  hello\n\t world  ", 60),
+            "hello world"
+        );
+        assert_eq!(truncate_accessible_snippet("   \n\t  ", 60), "");
+        assert_eq!(truncate_accessible_snippet("non-empty", 0), "");
+        assert_eq!(
+            truncate_accessible_snippet("short text", 10),
+            "short text",
+            "exact length fits without ellipsis"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("hello world foo", 11),
+            "hello world\u{2026}",
+            "exact word boundary at max_chars keeps the complete word"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("a superlongword", 10),
+            "a superlon\u{2026}",
+            "space only in first half falls back to exact char limit"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("the quick brown fox jumps over the lazy dog", 22),
+            "the quick brown fox\u{2026}",
+            "mid-word cut backtracks to a word boundary in the second half"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("abcdefghijklmnop", 6),
+            "abcdef\u{2026}",
+            "falls back to exact char limit when no word boundary"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("こんにちは世界 テスト文字列", 10),
+            "こんにちは世界\u{2026}",
+            "multi-byte mid-word cut backtracks cleanly on char counts"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("あいう 超長い文字列だ", 10),
+            "あいう 超長い文字列\u{2026}",
+            "multi-byte space in first half by char count (but past half in bytes) does not backtrack"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("🎉🔥🚀✨💡🎯🌟", 4),
+            "🎉🔥🚀✨\u{2026}",
+            "4-byte emoji truncate cleanly on char boundary"
+        );
+        let id = MemberId(freenet_scaffold::util::FastHash(42));
+        let mut names = HashMap::new();
+        names.insert(id, "Ian".to_string());
+        let token = river_core::mention::encode_mention(id, "Old");
+        assert_eq!(
+            accessible_message_snippet(&format!("**Question** for {token} about `NAT`"), &names),
+            "Question for @Ian about NAT"
+        );
+        assert_eq!(
+            accessible_message_snippet("first paragraph\n\nsecond paragraph", &names),
+            "first paragraph second paragraph"
+        );
+        assert_eq!(
+            accessible_message_snippet("# Heading\n\n- item one\n- item two\n\n> quoted", &names),
+            "Heading item one item two quoted"
+        );
+        assert_eq!(
+            accessible_message_snippet("intro\n\n```\ncode()\n```", &names),
+            "intro code()"
+        );
+        assert_eq!(
+            accessible_message_snippet("| Name | Score |\n| --- | --- |\n| Alice | 10 |", &names),
+            "Name Score Alice 10"
+        );
+        assert_eq!(
+            clean_reply_preview("```\ncode()\n```\n\nafter", &names),
+            "code() after",
+            "leading code block adds no leading space and separates following paragraph"
+        );
+        assert_eq!(
+            clean_reply_preview("| Name | Score |\n| --- | --- |\n| Alice | 10 |", &names),
+            "Name Score Alice 10",
+            "stored reply preview separates table cells and rows"
+        );
+        assert_eq!(
+            accessible_message_snippet("---", &names),
+            "",
+            "markdown with no visible text produces an empty snippet"
+        );
     }
 }

@@ -5,7 +5,7 @@
 //! message the moment the user acts. When the action commits, the outbox entry
 //! goes and `ROOMS` gains the same change in the same tick, so nothing moves.
 
-use super::markdown::message_to_html_with_mentions;
+use super::markdown::{accessible_message_snippet, message_to_html_with_mentions};
 use super::outbox::PendingEffect;
 use super::{DisplayItem, GroupedMessage};
 use river_core::room_state::member::MemberId;
@@ -36,6 +36,7 @@ pub(super) fn apply_pending_effects(
                     m.content_html =
                         message_to_html_with_mentions(text, member_names, Some(self_id));
                     m.content_text = text.clone();
+                    m.accessible_snippet = accessible_message_snippet(text, member_names);
                     m.edited = true;
                 }
             }
@@ -112,6 +113,7 @@ mod tests {
         GroupedMessage {
             content_text: text.to_string(),
             content_html: text.to_string(),
+            accessible_snippet: text.to_string(),
             time: DateTime::<Utc>::UNIX_EPOCH,
             sent_ms: n as i64,
             time_clamped: false,
@@ -348,5 +350,24 @@ mod tests {
         assert_eq!(only(&shown)[0].reaction_order, vec!["z", "a"]);
         assert_eq!(only(&shown)[0].reactions["z"], vec![other]);
         assert_eq!(only(&shown)[0].reactions["a"], vec![other, me()]);
+    }
+
+    #[test]
+    fn pending_edit_updates_accessible_snippet() {
+        let alice = MemberId(freenet_scaffold::util::FastHash(9));
+        let mut names = HashMap::new();
+        names.insert(alice, "Alice".to_string());
+        let token = river_core::mention::encode_mention(alice, "OldAlice");
+        let mut shown = items(vec![message(1, "before edit")]);
+        apply_pending_effects(
+            &mut shown,
+            &[PendingEffect::Edit {
+                target: id(1),
+                text: format!("**after** edit for {token}"),
+            }],
+            me(),
+            &names,
+        );
+        assert_eq!(only(&shown)[0].accessible_snippet, "after edit for @Alice");
     }
 }

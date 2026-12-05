@@ -115,6 +115,10 @@ pub(super) struct RowTarget {
     /// ones included). Only marks the current choice: the pending-aware
     /// toggle decides from the room itself.
     pub(super) current: Option<String>,
+    /// Display name of the message's author, for accessible button labels.
+    pub(super) author_name: String,
+    /// Short plain-text excerpt of the message, for accessible button labels.
+    pub(super) accessible_snippet: String,
 }
 
 /// Whether a click came from a pointer (a tap or a mouse click) rather than
@@ -298,12 +302,18 @@ pub(super) fn MobileActionsEntry(
         let row = target.row.clone();
         use_drop(move || surfaces.mobile_control_unmounting(&row));
     }
+    let entry_aria_label = super::message_action_label(
+        SHEET_TITLE,
+        "for",
+        &target.author_name,
+        &target.accessible_snippet,
+    );
     rsx! {
         button {
             r#type: "button",
             "data-testid": "mobile-message-actions-entry",
             class: "mobile-actions-entry",
-            "aria-label": SHEET_TITLE,
+            "aria-label": "{entry_aria_label}",
             "aria-haspopup": "dialog",
             "aria-controls": SHEET_ID,
             "aria-expanded": "{expanded}",

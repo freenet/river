@@ -341,6 +341,12 @@ pub(super) fn ReactionInvoker(
             crate::util::defer(move || surfaces.invoker_dropped(&row, opening, had_focus));
         });
     }
+    let react_aria_label = super::message_action_label(
+        "React",
+        "to",
+        &target.author_name,
+        &target.accessible_snippet,
+    );
     // No native popovers, at 48rem and wider: a React that cannot open says
     // so, to the pointer (the tooltip card), the keyboard (it stays
     // focusable, `aria-disabled` rather than `disabled`, and its card shows
@@ -354,7 +360,7 @@ pub(super) fn ReactionInvoker(
                 r#type: "button",
                 "data-testid": "message-react-button",
                 class: "msg-action",
-                "aria-label": "React",
+                "aria-label": "{react_aria_label}",
                 "aria-disabled": "true",
                 "aria-describedby": "{tip_id}",
                 span {
@@ -387,7 +393,7 @@ pub(super) fn ReactionInvoker(
             "data-testid": "message-react-button",
             class: "msg-action",
             title: "React",
-            "aria-label": "React",
+            "aria-label": "{react_aria_label}",
             "aria-haspopup": haspopup,
             "aria-controls": controls,
             "aria-expanded": "{expanded}",

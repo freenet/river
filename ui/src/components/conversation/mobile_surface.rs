@@ -673,6 +673,8 @@ mod tests {
                 own: false,
                 can_ban_newcomer: false,
                 current: None,
+                author_name: "Alice".into(),
+                accessible_snippet: "hello".into(),
             },
             origin: Origin::React,
             by_pointer: false,

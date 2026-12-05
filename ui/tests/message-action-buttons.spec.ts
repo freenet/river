@@ -13,6 +13,7 @@ import {
   footerLayout,
   inlineFooter,
   keyboardFocus,
+  narrowLayout,
   openRoomWithComposer,
   reactTo,
   revealFooter,
@@ -84,16 +85,16 @@ test.describe("Message footer", () => {
         await expect(footer.getByTestId(id)).toHaveAttribute("type", "button");
       }
     }
-    // Accessible names, each also the tooltip.
-    for (const [id, name] of [
-      ["message-react-button", "React"],
-      ["message-reply-button", "Reply"],
-      ["message-edit-button", "Edit message"],
-      ["message-delete-button", "Delete message"],
-    ]) {
+    // Tooltips stay concise while accessible names identify the target message (freenet/river#1162).
+    for (const [id, title, accessible] of [
+      ["message-react-button", "React", /^React to .+: own footer$/],
+      ["message-reply-button", "Reply", /^Reply to .+: own footer$/],
+      ["message-edit-button", "Edit message", /^Edit message: own footer$/],
+      ["message-delete-button", "Delete message", /^Delete message: own footer$/],
+    ] as const) {
       const control = own.getByTestId(id);
-      await expect(control).toHaveAccessibleName(name);
-      await expect(control).toHaveAttribute("title", name);
+      await expect(control).toHaveAccessibleName(accessible);
+      await expect(control).toHaveAttribute("title", title);
     }
     await expect(received.getByTestId("message-edit-button")).toHaveCount(0);
     await expect(received.getByTestId("message-delete-button")).toHaveCount(0);
@@ -101,7 +102,7 @@ test.describe("Message footer", () => {
     // Every message in the room: exactly one way to react and one Reply.
     const perRow = await page.getByTestId("message-row").evaluateAll((rows) =>
       rows.map((r) => [
-        r.querySelectorAll('button[aria-label="React"]').length,
+        r.querySelectorAll('button[aria-label^="React"]').length,
         r.querySelectorAll('[data-testid="message-react-button"]').length,
         r.querySelectorAll('[data-testid="message-reply-button"]').length,
       ]),
@@ -133,6 +134,13 @@ test.describe("Message footer", () => {
     await page.getByTestId("edit-save-button").click();
     const edited = committedRow(page, "own footer, edited");
     await expect(edited).toHaveCount(1);
+    if (await narrowLayout(page)) {
+      await expect(edited.getByTestId("mobile-message-actions-entry")).toHaveAccessibleName(
+        /^Message options for .+: own footer, edited$/,
+      );
+    } else {
+      await expect(edited.getByTestId("message-edit-button")).toHaveAccessibleName("Edit message: own footer, edited");
+    }
 
     // Delete asks first: Cancel keeps the message, Delete removes it.
     await clickFooter(page, edited, "message-delete-button");
