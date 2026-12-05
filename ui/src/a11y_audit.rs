@@ -3,9 +3,12 @@
 //! Guards freenet/river#1165: every icon-only, symbol-only (e.g. `"✕"` / U+2715),
 //! or empty `<button>` must have an explicit `aria-label` or `aria-labelledby`
 //! so screen readers do not announce raw Unicode symbol codes or unnamed buttons.
+//!
+//! Uses a zero-dependency lexer/scanner (rather than adding `syn` to the root
+//! workspace) to avoid `Cargo.lock` churn that can re-key contract/delegate WASM.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
@@ -464,11 +467,50 @@ fn is_aria_hidden_attr(kind: &TokenKind) -> bool {
         || matches!(kind, TokenKind::Ident(s) if s == "aria_hidden")
 }
 
-fn skip_attribute_value(body: &[Token], mut i: usize) -> usize {
+fn skip_attribute_value(body: &[Token], val_start: usize) -> usize {
+    let mut i = val_start;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     while i < body.len() {
+        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && i > val_start {
+            // Next attribute without comma: `key: val next_key: ...`
+            let is_next_attr = matches!(&body[i].kind, TokenKind::Ident(_) | TokenKind::Str { .. })
+                && i + 1 < body.len()
+                && matches!(body[i + 1].kind, TokenKind::Colon)
+                && !matches!(body.get(i + 2).map(|t| &t.kind), Some(TokenKind::Colon));
+            if is_next_attr {
+                return i;
+            }
+            // Comma-less child RSX element after a simple value:
+            // e.g. `"aria-label": None Icon { icon: FaXmark }`
+            let prev = &body[i - 1].kind;
+            let prev_is_expr_prefix = matches!(
+                prev,
+                TokenKind::Colon | TokenKind::Other('.' | '=' | '+' | '-' | '&' | '|' | '!')
+            ) || matches!(
+                prev,
+                TokenKind::Ident(kw)
+                    if matches!(
+                        kw.as_str(),
+                        "if" | "else" | "match" | "return" | "in" | "for" | "while" | "let"
+                    )
+            );
+            if !prev_is_expr_prefix
+                && matches!(
+                    &body[i].kind,
+                    TokenKind::Ident(id)
+                        if !matches!(
+                            id.as_str(),
+                            "else" | "if" | "match" | "loop" | "unsafe" | "async" | "move"
+                        )
+                )
+                && i + 1 < body.len()
+                && matches!(body[i + 1].kind, TokenKind::LBrace)
+            {
+                return i;
+            }
+        }
         match &body[i].kind {
             TokenKind::LBrace => brace_depth += 1,
             TokenKind::RBrace => {
@@ -476,6 +518,23 @@ fn skip_attribute_value(body: &[Token], mut i: usize) -> usize {
                     return i;
                 }
                 brace_depth -= 1;
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    // Comma-less block attribute like `onclick: move |_| { close(); } span { "Save" }`.
+                    let next = body.get(i + 1).map(|t| &t.kind);
+                    let continues_expr = matches!(
+                        next,
+                        Some(
+                            TokenKind::Comma
+                                | TokenKind::Other('.' | ';' | '+' | '-' | '&' | '|' | '=')
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::RBrace
+                        )
+                    ) || matches!(next, Some(TokenKind::Ident(kw)) if kw == "else");
+                    if !continues_expr {
+                        return i + 1;
+                    }
+                }
             }
             TokenKind::LParen => paren_depth += 1,
             TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
@@ -560,6 +619,21 @@ fn is_known_empty_or_none_expr(expr: &[Token]) -> bool {
         && find_matching_paren(expr, 4) == Some(expr.len() - 1)
     {
         return true;
+    }
+    // `String::from("")` / `String::from("✕")`
+    if expr.len() >= 7
+        && matches!(&expr[0].kind, TokenKind::Ident(ty) if ty == "String")
+        && matches!(expr[1].kind, TokenKind::Colon)
+        && matches!(expr[2].kind, TokenKind::Colon)
+        && matches!(&expr[3].kind, TokenKind::Ident(m) if m == "from")
+        && matches!(expr[4].kind, TokenKind::LParen)
+        && find_matching_paren(expr, 4) == Some(expr.len() - 1)
+    {
+        if let TokenKind::Str { value, raw } = &expr[5].kind {
+            if !string_has_accessible_text(value, *raw) {
+                return true;
+            }
+        }
     }
     if expr.len() >= 4 {
         if let TokenKind::Str { value, raw } = &expr[0].kind {
@@ -863,10 +937,15 @@ fn aria_name_value_is_valid(val: &[Token], is_labelledby: bool) -> bool {
             eval_match_expr_with(val, 0, |arm| aria_name_value_is_valid(arm, is_labelledby));
         return ok && end == val.len();
     }
-    if val
+    // `cond.then_some(...)` / `cond.then(...)` can produce `None` unless followed
+    // by `.unwrap_or(...)` / `.unwrap_or_else(...)`.
+    let has_then_opt = val
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Ident(m) if m == "then_some" || m == "then"))
-    {
+        .any(|t| matches!(&t.kind, TokenKind::Ident(m) if m == "then_some" || m == "then"));
+    let has_unwrap_fallback = val.iter().any(
+        |t| matches!(&t.kind, TokenKind::Ident(m) if m == "unwrap_or" || m == "unwrap_or_else"),
+    );
+    if has_then_opt && !has_unwrap_fallback {
         return false;
     }
     if val.len() >= 4
@@ -884,6 +963,29 @@ fn aria_name_value_is_valid(val: &[Token], is_labelledby: bool) -> bool {
                 } else {
                     string_has_accessible_text(value, *raw)
                 };
+            }
+            // Reject multi-arg `format!("{}", "")` where every argument is a non-text string literal.
+            let args = &val[4..val.len() - 1];
+            let all_literal_args = args
+                .iter()
+                .all(|t| matches!(t.kind, TokenKind::Comma | TokenKind::Str { .. }));
+            if all_literal_args {
+                let any_text_arg = args.iter().any(|t| {
+                    matches!(&t.kind, TokenKind::Str { value: v, raw: r } if string_has_accessible_text(v, *r))
+                });
+                let fmt_has_static_word =
+                    decode_str(value, *raw)
+                        .split('{')
+                        .enumerate()
+                        .any(|(idx, part)| {
+                            let outside = if idx == 0 {
+                                part
+                            } else {
+                                part.split_once('}').map_or("", |(_, rest)| rest)
+                            };
+                            outside.chars().any(|c| c.is_alphanumeric())
+                        });
+                return fmt_has_static_word || any_text_arg;
             }
         }
     }
@@ -1090,22 +1192,30 @@ fn eval_rust_value_expr(expr: &[Token]) -> bool {
     if is_icon_helper_call(expr) {
         return false;
     }
-    if let TokenKind::Ident(tag) = &expr[0].kind {
-        if expr.len() >= 3
-            && matches!(expr[1].kind, TokenKind::LBrace)
-            && find_matching_brace(expr, 1) == Some(expr.len() - 1)
+    // Direct RSX child element (bare `span { ... }` or path-qualified `dioxus_free_icons::Icon { ... }`):
+    if let Some(brace_pos) = expr
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::LBrace))
+    {
+        if brace_pos >= 1
+            && find_matching_brace(expr, brace_pos) == Some(expr.len() - 1)
+            && expr[..brace_pos]
+                .iter()
+                .all(|t| matches!(t.kind, TokenKind::Ident(_) | TokenKind::Colon))
         {
-            if tag == "Icon" {
-                return false;
+            if let TokenKind::Ident(tag) = &expr[brace_pos - 1].kind {
+                if tag == "Icon" {
+                    return false;
+                }
+                let child_body = &expr[brace_pos + 1..expr.len() - 1];
+                if is_aria_hidden(child_body) {
+                    return false;
+                }
+                if tag == "img" && has_img_alt(child_body) {
+                    return true;
+                }
+                return element_has_accessible_child_text(child_body);
             }
-            let child_body = &expr[2..expr.len() - 1];
-            if is_aria_hidden(child_body) {
-                return false;
-            }
-            if tag == "img" && has_img_alt(child_body) {
-                return true;
-            }
-            return element_has_accessible_child_text(child_body);
         }
     }
     expr.iter().any(|t| matches!(t.kind, TokenKind::Ident(_)))
@@ -1290,12 +1400,25 @@ fn strip_cfg_test_items(tokens: &[Token]) -> Vec<Token> {
                     let mut paren_depth = 0usize;
                     let mut bracket_depth = 0usize;
                     let mut angle_depth = 0usize;
+                    let mut decl_idx = j;
+                    if matches!(tokens.get(decl_idx).map(|t| &t.kind), Some(TokenKind::Ident(kw)) if kw == "pub")
+                    {
+                        decl_idx += 1;
+                        if matches!(
+                            tokens.get(decl_idx).map(|t| &t.kind),
+                            Some(TokenKind::LParen)
+                        ) {
+                            if let Some(pclose) = find_matching_paren(tokens, decl_idx) {
+                                decl_idx = pclose + 1;
+                            }
+                        }
+                    }
                     let is_item_decl = matches!(
-                        tokens.get(j).map(|t| &t.kind),
+                        tokens.get(decl_idx).map(|t| &t.kind),
                         Some(TokenKind::Ident(kw))
                             if matches!(
                                 kw.as_str(),
-                                "fn" | "pub" | "async" | "unsafe" | "const" | "mod" | "impl"
+                                "fn" | "async" | "unsafe" | "const" | "mod" | "impl"
                                     | "trait" | "struct" | "enum" | "use" | "type" | "static"
                             )
                     );
@@ -1453,50 +1576,63 @@ fn audit_source(file: &str, src: &str) -> (usize, Vec<ButtonViolation>) {
     (button_count, violations)
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
 #[test]
 fn scanner_catches_unlabelled_icon_symbol_and_empty_buttons() {
     let bad = r#"
         fn view() -> Element {
+            let quotes = ['\'', '"'];
             rsx! {
                 button { class: "p-1", onclick: close, Icon { icon: FaXmark, width: 14, height: 14 } }
                 button { class: "p-1", onclick: close, "✕" }
                 button { class: "p-1", title: "Create Room", {line_icon(PLUS_ICON_PATH, 15)} }
                 button { class: "p-1", "aria-label": "", "✕" }
+                button { class: "p-1", "aria-label": None Icon { icon: FaXmark } }
+                button { class: "p-1", "aria-label": Option::Some(""), "✕" }
+                button { class: "p-1", "aria-label": String::from("✕"), "✕" }
+                button { class: "p-1", "aria-label": format!("{}", ""), "✕" }
+                button { class: "p-1", "aria-label": cond.then_some("Close"), "✕" }
+                button { class: "p-1", "aria-label": if cond { "Close" }, "✕" }
+                button { class: "p-1", "aria-label": match m { A => "Close", B => "" }, "✕" }
                 button { class: "p-1", span { "aria-hidden": "true", "Close" } }
                 button { { rsx!(span { "✕" }) } }
+                button { { dioxus_free_icons::Icon { icon: FaXmark } } }
+                button { if loading { "Loading" } else { "✕" } }
+                button { img { alt: "", src: "x.svg" } }
             }
         }
     "#;
     let (count, violations) = audit_source("bad.rs", bad);
-    assert_eq!(count, 6);
-    assert_eq!(violations.len(), 6, "{violations:?}");
+    assert_eq!(count, 16);
+    assert_eq!(violations.len(), 16, "{violations:?}");
 
-    let good = r#"
+    let good = r##"
+        /* nested /* comment button { "✕" } */ */
+        struct Holder {
+            #[cfg(test)]
+            pub test_field: bool,
+            live_field: bool,
+        }
+
+        #[cfg(test)]
+        fn helper<A, B>() where A: Clone, B: Copy {
+            let _ = rsx! { button { "✕" } };
+        }
+
         fn view() -> Element {
             rsx! {
                 button { r#type: "button", title: "Close dialog", "aria-label": "Close dialog", span { "aria-hidden": "true", "✕" } }
                 button { r#type: "button", title: "Create Room", "aria-label": "Create Room", {line_icon(PLUS_ICON_PATH, 15)} }
-                button { r#type: "button", "Save" }
+                button { r#type: "button", "aria-labelledby": "dlg-title", "✕" }
+                button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or("Close"), "✕" }
+                button { r#type: "button", "aria-label": if cond { "Open" } else { "Close" }, "✕" }
+                button { r#type: "button", "aria-label": match m { A => "Open", B => "Close" }, "✕" }
+                button { onclick: move |_| { close(); } span { "Save" } }
+                button { r#type: "button", img { alt: "Open menu", src: "x.svg" } }
             }
         }
-    "#;
+    "##;
     let (good_count, good_violations) = audit_source("good.rs", good);
-    assert_eq!(good_count, 3);
+    assert_eq!(good_count, 8);
     assert!(good_violations.is_empty(), "{good_violations:?}");
 }
 
@@ -1504,8 +1640,8 @@ fn scanner_catches_unlabelled_icon_symbol_and_empty_buttons() {
 fn every_river_ui_button_has_an_accessible_name_1165() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let src_root = manifest_dir.join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
+    let mut files = crate::util::source_scan::rust_files(&src_root);
+    files.sort();
     assert!(!files.is_empty());
 
     let mut total_buttons = 0usize;
@@ -1526,7 +1662,7 @@ fn every_river_ui_button_has_an_accessible_name_1165() {
     }
 
     assert!(
-        total_buttons >= 50,
+        total_buttons >= 100,
         "audit scanned only {total_buttons} buttons; scanner may have drifted"
     );
     assert!(

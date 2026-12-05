@@ -494,6 +494,7 @@ pub fn ViewedRailRow() -> Element {
                 button {
                     r#type: "button",
                     "data-testid": "viewed-room-rail-name",
+                    "aria-current": "page",
                     class: "flex-1 min-w-0 text-left px-2.5 h-[34px] flex items-center rounded-lg text-[14.5px] bg-surface text-text font-semibold truncate",
                     onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Chat),
                     "{name}"

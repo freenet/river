@@ -4601,12 +4601,13 @@ fn MessageGroupComponent(
                                                         let form_id = format!("edit-form-{}", msg.id);
                                                         move |_| reveal_once_in_history(form_id.clone())
                                                     },
-                                                    // Global key bindings on the container (#94): Esc cancels,
-                                                    // Enter saves. Kept here (not solely on the textarea) so the
-                                                    // "(Esc)"/"(Enter)" button shortcuts work when keyboard focus
-                                                    // is on a button. The textarea's @mention handler calls
-                                                    // stop_propagation when it consumes a key, so these never
-                                                    // double-fire with mention navigation.
+                                                    // Key bindings on the container (#94): Esc cancels from any
+                                                    // descendant, and Enter from the textarea saves. The Cancel
+                                                    // and Save buttons stop Enter propagation so native button
+                                                    // activation handles Enter when a button has focus. The
+                                                    // textarea's @mention handler calls stop_propagation when it
+                                                    // consumes a key, so these never double-fire with mention
+                                                    // navigation.
                                                     onkeydown: {
                                                         let msg_id = msg_id_for_save.clone();
                                                         let original = original_text.clone();

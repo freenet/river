@@ -18,6 +18,22 @@ use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomParametersV1;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+
+/// Move keyboard focus to the MemberInfoModal backdrop so Escape remains
+/// wired after opening, switching members via `InvitedByField`, or blurring
+/// `NicknameField` on Enter.
+pub(super) fn focus_member_info_backdrop() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("member-info-backdrop"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
 
 /// The viewer's own [`MemberId`] in this room, or `None` when this build holds
 /// no local identity for it (see `RoomData::self_member_id`).
@@ -95,7 +111,14 @@ pub fn MemberInfoModal() -> Element {
     // Memoized values
     let owner_key_signal = use_memo(move || CURRENT_ROOM.read().owner_key);
 
-    // Effect to handle closing the modal based on a specific condition
+    // Move focus to the modal backdrop after DOM flush whenever the displayed
+    // member opens or switches (e.g. via `InvitedByField`), so Escape always
+    // dismisses the modal instead of stranding focus on `document.body`.
+    use_effect(move || {
+        if MEMBER_INFO_MODAL.read().member.is_some() {
+            focus_member_info_backdrop();
+        }
+    });
 
     // Event handlers
     let handle_close_modal = {
@@ -478,14 +501,10 @@ pub fn MemberInfoModal() -> Element {
         rsx! {
             // Modal backdrop
             div {
+                id: "member-info-backdrop",
+                "data-testid": "member-info-backdrop",
                 class: "fixed inset-0 z-50 flex items-center justify-center",
                 tabindex: "0",
-                onmounted: move |cx| {
-                    let element = cx.data();
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let _ = element.set_focus(true).await;
-                    });
-                },
                 onkeydown: move |evt: KeyboardEvent| {
                     // Only Escape dismisses the modal; Enter must reach focused
                     // child buttons (DM, Ban, Deputize, Copy, Nickname) and inputs.

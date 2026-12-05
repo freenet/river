@@ -1,6 +1,5 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, Page } from "@playwright/test";
 import {
-  asTouchTablet,
   committedRow,
   keyboardFocus,
   memberRows,
@@ -15,13 +14,27 @@ import {
 // Guards freenet/river#1165:
 // - Unnamed/symbol-only modal close and create-room buttons expose explicit accessible names.
 // - Pressing Enter on focused child controls inside MemberInfoModal activates them
-//   (e.g. opening the DM thread modal) instead of dismissing MemberInfoModal.
-// - Inline message edit textarea is labelled and pressing Enter on "Cancel (Esc)" cancels
-//   rather than saving.
-// - Composer emoji buttons have type="button" (picking an emoji does not submit the form)
-//   and the emoji toggle exposes aria-expanded.
+//   (e.g. opening the DM thread modal or navigating via InvitedByField) instead of
+//   dismissing MemberInfoModal, and Escape continues to close after navigation.
+// - Inline message edit textarea is labelled; pressing Enter on "Cancel (Esc)" discards
+//   changes and pressing Enter on "Save (Enter)" saves them.
+// - Composer emoji buttons have type="button" (picking an emoji by click or Enter does
+//   not submit the form) and the emoji toggle exposes aria-expanded.
 // - Active room exposes aria-current="page", notification modes expose aria-pressed,
 //   and hidden QR file input is excluded from keyboard Tab order.
+
+async function waitForMemberInfoFocus(page: Page) {
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const backdrop = document.getElementById("member-info-backdrop");
+          return Boolean(backdrop && backdrop.contains(document.activeElement));
+        }),
+      { timeout: 5_000 },
+    )
+    .toBe(true);
+}
 
 test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river#1165)", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
@@ -54,6 +67,12 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await expect(activeRooms).toHaveCount(1);
     await expect(activeRooms.first()).toContainText("Public Discussion Room");
 
+    // Switching rooms transfers aria-current="page" cleanly.
+    await selectListedRoom(page, "Team Chat Room");
+    await expect(activeRooms).toHaveCount(1);
+    await expect(activeRooms.first()).toContainText("Team Chat Room");
+    await selectRoom(page, "Public Discussion Room");
+
     // Edit room modal close button.
     await page.getByTestId("room-info-button").click();
     await expect(page.getByTestId("edit-room-modal")).toBeVisible({ timeout: 5_000 });
@@ -77,24 +96,26 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await page.getByTestId("join-with-code-modal").getByRole("button", { name: "Cancel" }).click();
     await expect(page.getByTestId("join-with-code-modal")).toHaveCount(0);
 
-    // Notification modal close button and aria-pressed on mode options.
+    // Notification modal close button and aria-pressed on all mode options.
     await page.getByTestId("notification-bell-button").click();
     await expect(page.getByTestId("notification-modal")).toBeVisible({ timeout: 5_000 });
     await expect(page.getByTestId("notification-modal-close")).toHaveAccessibleName("Close dialog");
     const modeOptions = page.getByTestId("notification-mode-option");
     const modeCount = await modeOptions.count();
     expect(modeCount).toBeGreaterThanOrEqual(3);
-    const pressedOptions = page.locator(
-      '[data-testid="notification-mode-option"][aria-pressed="true"]',
-    );
-    await expect(pressedOptions).toHaveCount(1);
+    await expect(
+      page.locator('[data-testid="notification-mode-option"][aria-pressed="true"]'),
+    ).toHaveCount(1);
+    await expect(
+      page.locator('[data-testid="notification-mode-option"][aria-pressed="false"]'),
+    ).toHaveCount(modeCount - 1);
     await page.getByTestId("notification-modal-close").click();
     await expect(page.getByTestId("notification-modal")).toHaveCount(0);
 
     expect(panics).toEqual([]);
   });
 
-  test("MemberInfoModal Enter activates focused child buttons instead of closing, and Escape closes", async ({
+  test("MemberInfoModal Enter activates child buttons and InvitedByField, and Escape closes", async ({
     page,
   }) => {
     const panics = panicsOf(page);
@@ -110,6 +131,7 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
       .click();
     const modal = page.getByTestId("member-info-modal");
     await expect(modal).toBeVisible({ timeout: 5_000 });
+    await waitForMemberInfoFocus(page);
     await expect(page.getByTestId("member-info-close-button")).toHaveAccessibleName("Close dialog");
 
     // Focus the Direct Message button and press Enter: must open the DM thread modal
@@ -117,6 +139,7 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     const dmBtn = page.getByTestId("member-info-dm-button");
     await expect(dmBtn).toBeVisible();
     await dmBtn.focus();
+    await expect(dmBtn).toBeFocused();
     await page.keyboard.press("Enter");
     const dmModal = page.getByTestId("dm-thread-modal");
     await expect(dmModal).toBeVisible({ timeout: 5_000 });
@@ -124,22 +147,36 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await page.getByTestId("dm-thread-close-button").click();
     await expect(dmModal).toHaveCount(0);
 
-    // Reopen MemberInfoModal and verify Escape still closes it cleanly.
+    // Open MemberInfoModal for a non-owner member so InvitedByField renders as a
+    // native <button>, activate it via keyboard Enter, and confirm Escape still
+    // dismisses the modal after switching to the inviter.
     await memberRows(page)
-      .filter({ has: page.getByTestId("member-list-owner") })
+      .filter({ hasNot: page.getByTestId("member-list-owner") })
       .first()
       .click();
     await expect(modal).toBeVisible({ timeout: 5_000 });
+    await waitForMemberInfoFocus(page);
+    const inviterBtn = modal
+      .locator("div.mb-4")
+      .filter({ hasText: "Invited by" })
+      .getByRole("button")
+      .first();
+    await expect(inviterBtn).toBeVisible();
+    await inviterBtn.focus();
+    await expect(inviterBtn).toBeFocused();
+    await page.keyboard.press("Enter");
+    // Focus must move back inside #member-info-backdrop after switching members so Escape works.
+    await expect(modal).toBeVisible();
+    await waitForMemberInfoFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
     expect(panics).toEqual([]);
   });
 
-  test("inline edit textarea is labelled and pressing Enter on Cancel discards changes", async ({
+  test("inline edit textarea is labelled and Enter on Cancel/Save activates the focused button", async ({
     page,
   }) => {
     const panics = panicsOf(page);
-    await asTouchTablet(page);
     await openRoomWithComposer(page);
 
     const original = "original text before keyboard cancel";
@@ -155,11 +192,25 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     // Focus the Cancel button and activate it with Enter: must cancel, not save.
     const cancelBtn = page.getByTestId("edit-cancel-button");
     await cancelBtn.focus();
+    await expect(cancelBtn).toBeFocused();
     await page.keyboard.press("Enter");
 
     await expect(editTextarea).toHaveCount(0, { timeout: 5_000 });
     await expect(committedRow(page, original)).toBeVisible();
     await expect(committedRow(page, "changed text that must not save")).toHaveCount(0);
+
+    // Reopen edit and verify pressing Enter on Save commits the updated text.
+    await keyboardFocus(page, committedRow(page, original).getByTestId("message-edit-button"));
+    await page.keyboard.press("Enter");
+    await expect(editTextarea).toBeVisible();
+    const savedText = "updated text saved via keyboard button";
+    await editTextarea.fill(savedText);
+    const saveBtn = page.getByTestId("edit-save-button");
+    await saveBtn.focus();
+    await expect(saveBtn).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(editTextarea).toHaveCount(0, { timeout: 5_000 });
+    await expect(committedRow(page, savedText)).toBeVisible();
     expect(panics).toEqual([]);
   });
 
@@ -167,7 +218,6 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     page,
   }) => {
     const panics = panicsOf(page);
-    await asTouchTablet(page);
     await openRoomWithComposer(page);
 
     const input = page.locator("#message-input");
@@ -183,7 +233,9 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await expect(picker).toBeVisible();
     const firstEmojiBtn = picker.locator("button").first();
     await expect(firstEmojiBtn).toHaveAttribute("type", "button");
-    await firstEmojiBtn.click();
+    await firstEmojiBtn.focus();
+    await expect(firstEmojiBtn).toBeFocused();
+    await page.keyboard.press("Enter");
 
     await expect(emojiBtn).toHaveAttribute("aria-expanded", "false");
     // Draft must still be in #message-input (with the emoji appended) and NOT sent as a message.
