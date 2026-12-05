@@ -2071,6 +2071,11 @@ struct Rooms {
     dm_invite_results: Vec<DmInviteResult>,
     /// What [`Rooms::prune_purged_texts`] last ran on.
     purge_pruned: Option<u64>,
+    /// Fast-path gate for [`Rooms::prune_purged_texts`]: skips re-hashing every purge envelope
+    /// when neither the room states, the cache epoch, nor `network_seen` moved.
+    purge_pruned_gate: Option<u64>,
+    /// Fast-path gate for [`Rooms::archive_revival`]: `(state_fp, has_future_clamped, last_secs)`.
+    archive_revival_gate: Option<(u64, bool, u64)>,
     /// For each room, the winning purge-envelope version this run already re-signed against, per
     /// recipient (`OwnPurges::healed_at`): at most one re-sign per winning version
     /// ([`Rooms::own_purges_tick`]). Not kept on disk, see [`super::purge_record`].
@@ -2814,12 +2819,39 @@ impl Rooms {
     /// holds and no change of the user's is owed for, and the write drops it only if it still
     /// finds a cutoff below the message. `now_secs` is the time in unix seconds.
     ///
-    /// Run at every tick of the loop, with no memo of what it last saw: what it reads is a few
-    /// entries against one room's messages, and a memo keyed on the room's message count would
-    /// miss a revival when a pair at its cap evicts one message as another lands.
+    /// Gated on an O(rooms) fingerprint of archive state and room `state_rev` values (and time
+    /// when a future-skew-clamped message is pending), so idle 10 Hz ticks do no DM scans while
+    /// any state update (including cap evictions that keep message count constant) re-evaluates.
     fn archive_revival(&mut self, now_secs: u64) {
+        if !self.dm_cache.has_archived() {
+            self.archive_revival_gate = None;
+            return;
+        }
+        let fp = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            self.dm_cache.archive_rev().hash(&mut h);
+            self.dm_cache.archive_state_rev().hash(&mut h);
+            self.list.len().hash(&mut h);
+            for r in &self.list {
+                r.stored.owner_vk.as_bytes().hash(&mut h);
+                r.state_rev().hash(&mut h);
+                r.stored
+                    .self_verifying_key()
+                    .map(|vk| vk.to_bytes())
+                    .hash(&mut h);
+            }
+            h.finish()
+        };
+        if let Some((have_fp, future_clamped, last_secs)) = self.archive_revival_gate
+            && have_fp == fp
+            && (!future_clamped || now_secs == last_secs)
+        {
+            return;
+        }
         let archived = self.dm_cache.archived();
         if archived.is_empty() {
+            self.archive_revival_gate = Some((fp, false, now_secs));
             return;
         }
         // Each room with an entry is read once for every peer's newest inbound time, so the cost
@@ -2833,6 +2865,9 @@ impl Rooms {
             .collect();
         let mut newest: HashMap<[u8; 32], HashMap<MemberId, u64>> = HashMap::new();
         let mut ops = Vec::new();
+        let mut future_clamped = false;
+        let skew_cap = now_secs
+            .saturating_add(river_core::room_state::direct_messages::MAX_DM_FUTURE_SKEW_SECS);
         for (thread, cutoff) in archived {
             if owed.contains(&thread) || self.dm_cache.revival_held(&thread) {
                 continue;
@@ -2855,6 +2890,8 @@ impl Rooms {
             };
             if let Some(op) = dm_archive::revival_op(thread, cutoff, latest, now_secs) {
                 ops.push(op);
+            } else if latest > cutoff && latest > skew_cap {
+                future_clamped = true;
             }
         }
         if !ops.is_empty() {
@@ -2862,6 +2899,9 @@ impl Rooms {
                 self.dm_cache.archive(op);
             }
             self.archive_saver.new_work();
+            self.archive_revival_gate = None;
+        } else {
+            self.archive_revival_gate = Some((fp, future_clamped, now_secs));
         }
     }
 
@@ -3201,10 +3241,32 @@ impl Rooms {
     /// read from the network names, for that recipient. A message merely missing from the room
     /// is never a reason: a room read early has not caught up.
     fn prune_purged_texts(&mut self) {
-        // Nothing to do unless a purge envelope or the cache changed since the last pass: this
-        // runs at every tick of the loop.
+        // Nothing to do unless a room's state, per-room `network_seen` membership, purge count, or
+        // the cache epoch moved: this runs at every tick of the loop in O(rooms).
+        let gate = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            self.dm_cache.epoch().hash(&mut h);
+            self.list.len().hash(&mut h);
+            for r in &self.list {
+                r.stored.owner_vk.as_bytes().hash(&mut h);
+                r.state_rev().hash(&mut h);
+                self.network_seen.contains(&r.stored.owner_vk).hash(&mut h);
+                r.stored
+                    .room_state
+                    .direct_messages
+                    .purges
+                    .len()
+                    .hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.purge_pruned_gate == Some(gate) {
+            return;
+        }
         let before = self.purge_fingerprint();
         if self.purge_pruned == Some(before) {
+            self.purge_pruned_gate = Some(gate);
             return;
         }
         let named: HashMap<
@@ -3245,6 +3307,7 @@ impl Rooms {
             }
         }
         self.purge_pruned = Some(self.purge_fingerprint());
+        self.purge_pruned_gate = None;
     }
 
     /// What [`Rooms::prune_purged_texts`] depends on: each room read from the network and the
@@ -3596,9 +3659,11 @@ impl Rooms {
     /// The contract of the room the window shows, if it is listed.
     fn viewing_contract(&self) -> Option<ContractInstanceId> {
         let key = self.viewing.as_deref()?;
+        let bytes = bs58::decode(key).into_vec().ok()?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
         self.list
             .iter()
-            .find(|r| r.key() == key)
+            .find(|r| r.stored.owner_vk.as_bytes() == &arr)
             .map(LiveRoom::contract_id)
     }
 

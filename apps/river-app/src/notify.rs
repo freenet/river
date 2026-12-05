@@ -257,13 +257,15 @@ pub fn arrivals(
         if mode == NotificationMode::Muted {
             continue;
         }
+        let before_keys: std::collections::HashSet<&str> =
+            before.messages.iter().map(|b| b.key.as_str()).collect();
         let fresh: Vec<&Message> = room
             .messages
             .iter()
             .filter(|m| {
                 m.author != room.me
                     && m.pending.is_none()
-                    && !before.messages.iter().any(|b| b.key == m.key)
+                    && !before_keys.contains(m.key.as_str())
                     && (mode == NotificationMode::All || room.is_for_me(m))
             })
             .collect();
@@ -2343,5 +2345,38 @@ mod tests {
     fn an_ordinary_room_key_is_never_taken_for_a_thread() {
         assert!(!arrival(0, false).is_dm());
         assert!(dm("r", "-5").is_dm());
+    }
+
+    #[test]
+    fn arrivals_in_a_large_room_reports_only_the_new_messages() {
+        let mut before = crate::chat::example::data().rooms;
+        let r = &mut before[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let other = r.members.iter().find(|m| m.id != r.me).unwrap().id;
+        for i in 0..1_000u32 {
+            let mut m = template.clone();
+            m.key = format!("old-{i}");
+            m.id = base_id + i;
+            m.author = other;
+            m.text = format!("old {i}");
+            m.md = m.text.clone();
+            r.messages.push(m);
+        }
+        let mut after = before.clone();
+        for i in 0..2u32 {
+            let mut m = template.clone();
+            m.key = format!("fresh-{i}");
+            m.id = base_id + 1_000 + i;
+            m.author = other;
+            m.text = format!("fresh {i}");
+            m.md = m.text.clone();
+            after[0].messages.push(m);
+        }
+        let got = arrivals(&before, &after, &|_| NotificationMode::All);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].count, 2);
+        assert_eq!(got[0].message_key, "fresh-1");
+        assert_eq!(got[0].text, "fresh 1");
     }
 }

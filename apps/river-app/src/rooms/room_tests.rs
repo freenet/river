@@ -1335,3 +1335,37 @@ fn a_counted_line_is_reached_and_worked_from_the_keyboard_and_a_named_one_is_no_
     assert!(!element_keys(&rt).contains(&names), "Enter closes it");
     assert_eq!(focused(&rt).as_deref(), Some(counted.as_str()));
 }
+
+#[test]
+fn view_wraps_match_reply_wrap_for_every_message_and_merge_state_skips_identical() {
+    let f = Fixture::new();
+    let mut live = LiveRoom::new(f.stored(f.private_state()));
+    let rev0 = live.state_rev();
+    let same = live.stored.room_state.clone();
+    live.merge_state(&same).unwrap();
+    assert_eq!(
+        live.state_rev(),
+        rev0,
+        "merging an identical room state must not refresh or bump state_rev"
+    );
+    let view = live.view(&minutes);
+    let wraps = view.wraps.as_ref().expect("wraps populated by view()");
+    let shown: Vec<_> = live
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .iter()
+        .filter(|m| !m.message.content.is_action())
+        .filter(|m| !live.stored.room_state.recent_messages.is_deleted(&m.id()))
+        .collect();
+    assert!(!shown.is_empty());
+    for m in shown {
+        let key = super::room::message_key(&m.id());
+        assert_eq!(
+            wraps.get(&key),
+            Some(&live.reply_wrap(m)),
+            "view().wraps must match reply_wrap() for {key}"
+        );
+    }
+}

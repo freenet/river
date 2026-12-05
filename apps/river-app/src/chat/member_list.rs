@@ -280,6 +280,16 @@ pub fn filter(members: &[Member], order: &[usize], query: &str) -> Vec<usize> {
         .collect()
 }
 
+struct MemberCache {
+    room_key: String,
+    rooms_rev: u64,
+    query: String,
+    sig: u64,
+    rows_rev: u64,
+    rows: Rc<Vec<usize>>,
+    keys: Rc<Vec<String>>,
+}
+
 /// The members box: whether it is open, what is typed, and the last result.
 pub struct MemberSearch {
     pub open: bool,
@@ -287,7 +297,7 @@ pub struct MemberSearch {
     /// Whether the composer had the keyboard when the box opened, to give it back on close.
     restore_composer: bool,
     /// The last rows, with what they were computed for.
-    cache: RefCell<Option<(u64, Rc<Vec<usize>>)>>,
+    cache: RefCell<Option<MemberCache>>,
     /// How many times the order and filter have run, for tests.
     pub runs: Cell<u32>,
 }
@@ -329,22 +339,57 @@ impl Chat {
     /// The rows of the members panel for the open room: indexes into `Room::members`, in
     /// order, narrowed by the box. Kept until the members, the query or the room change.
     pub fn member_rows(&self) -> Rc<Vec<usize>> {
+        self.member_rows_cached().0
+    }
+
+    /// Cached member rows, precomputed row keys, and a revision that bumps only when the rows
+    /// themselves recompute (so incoming chat messages do not rekey the virtual member list).
+    pub(super) fn member_rows_cached(&self) -> (Rc<Vec<usize>>, Rc<Vec<String>>, u64) {
         let Some(room) = self.room() else {
-            return Rc::default();
+            return (Rc::default(), Rc::default(), 0);
         };
         let s = &self.member_search;
         let query = if s.open { s.query.text.as_str() } else { "" };
-        let sig = signature(query, room);
-        if let Some((have, rows)) = &*s.cache.borrow()
-            && *have == sig
+        if let Some(c) = &*s.cache.borrow()
+            && c.room_key == room.key
+            && c.rooms_rev == self.rooms_rev
+            && c.query == query
         {
-            return Rc::clone(rows);
+            return (Rc::clone(&c.rows), Rc::clone(&c.keys), c.rows_rev);
         }
+        let sig = signature(query, room);
+        let prev_rev = {
+            let mut slot = s.cache.borrow_mut();
+            if let Some(c) = &mut *slot
+                && c.sig == sig
+            {
+                c.room_key.clone_from(&room.key);
+                c.rooms_rev = self.rooms_rev;
+                c.query.clear();
+                c.query.push_str(query);
+                return (Rc::clone(&c.rows), Rc::clone(&c.keys), c.rows_rev);
+            }
+            slot.as_ref().map_or(0, |c| c.rows_rev)
+        };
         s.runs.set(s.runs.get() + 1);
         let order = display_order(&room.members, room.me);
         let rows = Rc::new(filter(&room.members, &order, query));
-        *s.cache.borrow_mut() = Some((sig, Rc::clone(&rows)));
-        rows
+        let keys = Rc::new(
+            rows.iter()
+                .map(|&idx| format!("member-{}", room.members[idx].id))
+                .collect(),
+        );
+        let rows_rev = prev_rev.wrapping_add(1);
+        *s.cache.borrow_mut() = Some(MemberCache {
+            room_key: room.key.clone(),
+            rooms_rev: self.rooms_rev,
+            query: query.to_owned(),
+            sig,
+            rows_rev,
+            rows: Rc::clone(&rows),
+            keys: Rc::clone(&keys),
+        });
+        (rows, keys, rows_rev)
     }
 
     /// Open the box (taking the keyboard from the composer, or from the message search, which

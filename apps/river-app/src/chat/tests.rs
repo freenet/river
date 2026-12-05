@@ -7439,3 +7439,723 @@ fn the_room_menu_opened_by_keyboard_works_by_keyboard_and_returns_focus_to_the_r
         "Enter picks the first item, Move up"
     );
 }
+
+#[test]
+fn a_large_room_virtualizes_history_and_members_without_mounting_every_row() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let member_template = r.members[0].clone();
+        let base_member = r.members.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        for i in 0..300u32 {
+            let mut m = member_template.clone();
+            m.id = base_member + i;
+            m.full_id = i64::from(base_member + i);
+            m.nickname = format!("Member {i:03}");
+            m.role = super::model::Role::Member;
+            r.members.push(m);
+        }
+        let msg_template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = msg_template.time;
+        for i in 0..1_000u32 {
+            let mut m = msg_template.clone();
+            m.key = format!("big-{i}");
+            m.id = base_id + i;
+            // Alternate single-author bursts and speaker changes.
+            m.author = if (i / 10) % 2 == 0 {
+                r.members[0].id
+            } else {
+                r.members[1].id
+            };
+            m.time = base_time + i + 1;
+            m.text = format!("message number {i}");
+            m.md = format!("message **number** {i}");
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let mounted_messages = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+        .count();
+    let mounted_members = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key.as_deref().is_some_and(|k| {
+                k.strip_prefix("member-").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        })
+        .count();
+    assert!(
+        mounted_messages > 0 && mounted_messages < 160,
+        "history should be virtualized, mounted {mounted_messages} message rows out of 1000+"
+    );
+    assert!(
+        mounted_members > 0 && mounted_members < 100,
+        "member list should be virtualized, mounted {mounted_members} member rows out of 300+"
+    );
+    assert!(
+        rt.find("row-big-999").is_some(),
+        "the newest message is mounted at the bottom"
+    );
+    assert!(
+        rt.find("row-big-0").is_none(),
+        "an old offscreen message is not mounted"
+    );
+    // Typing in the composer keeps history virtualized and updates the draft cleanly.
+    let (cx, cy) = rt.find("composer-field").expect("composer");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    key(&mut rt, Key::Text("x".into()));
+    assert_eq!(rt.state.chat.composer.text, "x");
+    let after_type_messages = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+        .count();
+    assert!(
+        after_type_messages < 160,
+        "typing should not remount full history: {after_type_messages}"
+    );
+}
+
+#[test]
+fn reply_jump_to_unmounted_message_in_a_large_room_centers_it() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        for i in 0..500u32 {
+            let mut m = template.clone();
+            m.key = format!("big-{i}");
+            m.id = base_id + i;
+            m.author = r.members[(i as usize / 3) % 2].id;
+            m.time = base_time + i + 1;
+            m.text = format!("large room line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+        // `big-49` is index 1 inside `group-big-48` (`[big-48, big-49]`), so `first != msg`
+        // and `apply_reveal` must resolve `history_group_for` to reach the unmounted virtual row.
+        let target = r
+            .messages
+            .iter()
+            .find(|m| m.key == "big-49")
+            .unwrap()
+            .clone();
+        let mut reply = template;
+        reply.key = "big-reply".into();
+        reply.id = base_id + 500;
+        reply.time = base_time + 501;
+        reply.text = "replying way back".into();
+        reply.md = reply.text.clone();
+        reply.reactions.clear();
+        reply.reply_to = Some(super::ReplyTo {
+            message: target.id,
+            author: target.author,
+            preview: super::model::preview(&target.text, 100),
+        });
+        r.messages.push(reply);
+    });
+    assert!(
+        rt.find("row-big-49").is_none(),
+        "target starts unmounted in the virtualized history"
+    );
+    let (x, y) = rt.find("msg-big-reply/reply").expect("reply strip");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..10 {
+        let mut again = false;
+        rt.update(|s, tx| again = s.chat.apply_reveal(tx));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        if !again {
+            break;
+        }
+    }
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    let view = rt.presented(&scope).expect("history viewport").0;
+    let target = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("row-big-49"))
+        .expect("target row is now mounted");
+    let center = target.rect[1] + target.rect[3] / 2.0;
+    let mid = view[1] + view[3] / 2.0;
+    assert!(
+        (center - mid).abs() < 6.0,
+        "big-49 is centred after jumping from unmounted: centre {center}, mid {mid}"
+    );
+}
+
+#[test]
+fn a_large_dm_thread_virtualizes_and_updates_invite_cards_live() {
+    let mut rt = node_rooms(|_| {});
+    let room_key = rt.state.chat.room().unwrap().key.clone();
+    let peer = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.id != rt.state.chat.room().unwrap().me)
+        .unwrap();
+    let uid = peer.full_id.to_string();
+    let peer_name = peer.nickname.clone();
+    let invite_key = "0123456789abcdef0123456789abcdef".to_owned();
+    let t0 = 1_700_000_000u64;
+    let mut messages = Vec::with_capacity(121);
+    for i in 0..120u64 {
+        messages.push(super::dm_model::DmMessage {
+            key: format!("dm-{i}"),
+            outgoing: (i / 4) % 2 == 1,
+            timestamp: t0 + i * 60,
+            body: super::dm_model::DmBody::Text(format!("dm line {i}")),
+            pending: None,
+        });
+    }
+    messages.push(super::dm_model::DmMessage {
+        key: invite_key.clone(),
+        outgoing: false,
+        timestamp: t0 + 120 * 60,
+        body: super::dm_model::DmBody::Invite {
+            room: "chess-club".into(),
+            room_label: "Chess Club".into(),
+            note: Some("come play".into()),
+        },
+        pending: None,
+    });
+    let thread = super::dm_model::DmThread {
+        room: room_key.clone(),
+        room_name: "Town Square".into(),
+        peer_key: uid.clone(),
+        peer: crate::rooms::dm::peer_from_key(&uid).unwrap(),
+        peer_name,
+        peer_is_member: true,
+        messages,
+        last_ts: t0 + 120 * 60,
+        last_inbound_ts: t0 + 120 * 60,
+        last_inbound_signed: t0 + 120 * 60,
+    };
+    let snap = super::dm_model::DmSnapshot {
+        threads: vec![thread.into()],
+        room_keys: vec![room_key.clone()],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(snap));
+    let rk = room_key.clone();
+    let u = uid.clone();
+    rt.update(move |s, _| assert!(s.chat.open_dm(&rk, &u)));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mounted = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("dm-row-")))
+        .count();
+    assert!(
+        mounted > 0 && mounted < 100,
+        "DM thread should be virtualized, mounted {mounted} rows out of 121"
+    );
+    assert!(
+        rt.find("dm-row-dm-0").is_none(),
+        "oldest DM row is unmounted"
+    );
+    let accept_key = format!("dm-invite-accept-{invite_key}");
+    let (ax, ay) = rt
+        .find(&accept_key)
+        .expect("invite Accept button is mounted at bottom");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .any(|t| t.contains("Joining")),
+        "invite card inside virtualized DM thread updates live without stale memo reuse"
+    );
+}
+
+#[test]
+fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() {
+    struct RestoreDark;
+    impl Drop for RestoreDark {
+        fn drop(&mut self) {
+            super::style::set_dark(true);
+        }
+    }
+    let _restore_dark = RestoreDark;
+    const SAMPLE_ID: &str = "UDzGbcWrKN748tYbhvbPCCCQrZc9r9xkN3tUuun5Rts";
+    let _guard = crate::address::use_authority_in_test("127.0.0.1:7509");
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        r.messages.clear();
+        r.joins.clear();
+        for i in 0..120u32 {
+            let mut m = template.clone();
+            m.key = format!("theme-{i}");
+            m.id = base_id + i;
+            m.author = r.members[0].id;
+            m.time = base_time + i + 1;
+            m.text = format!("check [Atlas](/v1/contract/web/{SAMPLE_ID}/) line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let text_color_of = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text_color)
+            .expect("element with text_color")
+    };
+    let click_link = |rt: &mut Runtime<RiverApp>, url: &str| {
+        let link = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some(url)
+                    && e.rect[2] > 1.0
+                    && e.rect[3] > 1.0
+                    && e.rect[1] >= 120.0
+                    && e.rect[1] + e.rect[3] <= 640.0
+            })
+            .unwrap_or_else(|| panic!("expected on-screen rendered link {url}"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + link.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        rt.frame(0.2);
+        rt.take_url_requests()
+    };
+
+    // Switch theme dark -> light and verify mounted memoized timestamp updates its palette color.
+    let dark_color = text_color_of(&rt, "time-theme-119");
+    rt.update(|s, _| s.chat.set_theme(super::style::Mode::Light));
+    rt.frame(1.0 / 60.0);
+    let light_color = text_color_of(&rt, "time-theme-119");
+    assert_ne!(
+        dark_color, light_color,
+        "memoized history row must repaint with light palette when theme toggles"
+    );
+    // First scroll slightly off bottom so `on_at_bottom(false)` fires and settles before testing
+    // scroll-only remounts; otherwise the first wheel tick would run `view()` and reset `DARK`.
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    let (hx, hy) = rt.find(&scope).expect("history scroll pane");
+    rt.wheel(hx, hy, 200.0);
+    settle(&mut rt);
+    assert!(
+        !rt.state.chat.at_bottom && rt.find("time-theme-0").is_none(),
+        "already scrolled off bottom while theme-0 is still unmounted"
+    );
+    // Now poison thread-local DARK before every wheel tick (which skips `view()`), proving
+    // `build_history_row`'s `st::set_dark(dark)` restores the light palette on scroll-only remounts.
+    for _ in 0..40 {
+        if rt.find("time-theme-0").is_some() {
+            break;
+        }
+        super::style::set_dark(true);
+        rt.wheel(hx, hy, 2000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let top_light_color = text_color_of(&rt, "time-theme-0");
+    assert_eq!(
+        top_light_color, light_color,
+        "scroll-remounted virtual row must use the active light palette without re-running view()"
+    );
+
+    // Verify rendered Freenet link targets the initial authority (127.0.0.1:7509).
+    let old_url = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
+    let new_url = format!("http://127.0.0.1:9999/v1/contract/web/{SAMPLE_ID}/");
+    assert_eq!(click_link(&mut rt, &old_url), vec![old_url.clone()]);
+
+    // Switch node authority WITHOUT bumping rooms_rev and verify RENDER_PREP_CACHE + memoized rows
+    // rewrite rendered links to the new authority.
+    drop(_guard);
+    let _guard2 = crate::address::use_authority_in_test("127.0.0.1:9999");
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|e| e.key.as_deref() != Some(old_url.as_str())),
+        "stale 127.0.0.1:7509 link target must not remain mounted after authority switch"
+    );
+    assert_eq!(click_link(&mut rt, &new_url), vec![new_url.clone()]);
+
+    // Scroll back to bottom (remounting unmounted rows) and verify those rows also target 9999.
+    rt.update(move |_, tx| tx.scroll_to_bottom(scope));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(click_link(&mut rt, &new_url), vec![new_url]);
+}
+
+#[test]
+fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        r.messages.clear();
+        r.joins.clear();
+        for i in 0..120u32 {
+            let mut m = template.clone();
+            m.key = format!("zmsg-{i}");
+            m.id = base_id + i;
+            m.time = base_time + i + 1;
+            m.text = format!("zoom virtualized message {i} with enough text to wrap cleanly");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let zoom_key = |rt: &mut Runtime<RiverApp>, c: char| {
+        rt.key(KeyEvent {
+            key: Key::Command(c),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..rune::Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    // Measure layout width (`target[2]`, i.e. `local.w`), which is what Rune's `WidthHold::rewrap`
+    // compares, rather than zoom-scaled screen `rect[2]`.
+    let width_of = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.target[2])
+            .unwrap_or_else(|| panic!("expected element {key}"))
+    };
+    let moving_paths = |rt: &Runtime<RiverApp>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.moving)
+            .map(|e| e.path)
+            .collect()
+    };
+
+    // Pinned at bottom in a virtualized room: zoom shrinks history layout width and finishes on frame 1.
+    settle(&mut rt);
+    assert!(rt.state.chat.at_bottom, "starts pinned at bottom");
+    let w_before = width_of(&rt, "history");
+    zoom_key(&mut rt, '=');
+    let w_after = width_of(&rt, "history");
+    assert!(
+        w_after < w_before - 1.0,
+        "room zoom must actually shrink history layout width to exercise WidthHold ({w_before} -> {w_after})"
+    );
+    let moving = moving_paths(&rt);
+    assert!(
+        moving.is_empty(),
+        "virtualized room zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+    );
+    assert!(
+        rt.state.chat.at_bottom,
+        "virtualized room stays pinned at bottom after zoom"
+    );
+
+    // Scrolled up in a virtualized room: zoom shrinks layout width and preserves scroll with zero motion.
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    rt.update({
+        let scope = scope.clone();
+        move |_, tx| tx.scroll_to_y(scope, 0.0)
+    });
+    settle(&mut rt);
+    assert!(
+        !rt.state.chat.at_bottom,
+        "room should report unpinned after scrolling to top"
+    );
+    let w_before = width_of(&rt, "history");
+    zoom_key(&mut rt, '=');
+    let w_after = width_of(&rt, "history");
+    assert!(
+        w_after < w_before - 1.0,
+        "scrolled-up room zoom must shrink history layout width ({w_before} -> {w_after})"
+    );
+    let moving = moving_paths(&rt);
+    assert!(
+        moving.is_empty(),
+        "virtualized room zoom while scrolled up should leave no moving elements after 1 frame: {moving:?}"
+    );
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.chat.at_bottom,
+        "zoom while scrolled up must not re-pin virtualized room to bottom"
+    );
+    assert!(
+        visible(&rt, "row-zmsg-0"),
+        "top message remains visible after zoom while scrolled up"
+    );
+
+    // Reset zoom and verify virtualized DM thread zoom both pinned and scrolled up.
+    zoom_key(&mut rt, '0');
+    let room_key = rt.state.chat.rooms()[0].key.clone();
+    let room_name = rt.state.chat.rooms()[0].name.clone();
+    let peer = rt.state.chat.rooms()[0]
+        .members
+        .iter()
+        .find(|m| m.id != rt.state.chat.rooms()[0].me)
+        .unwrap();
+    let uid = peer.full_id.to_string();
+    let peer_name = peer.nickname.clone();
+    let t0 = 1_700_000_000u64;
+    let make_thread = |range: std::ops::Range<u64>| {
+        let messages: Vec<super::dm_model::DmMessage> = range
+            .clone()
+            .map(|i| super::dm_model::DmMessage {
+                key: format!("zdm-{i}"),
+                outgoing: i % 2 == 0,
+                timestamp: t0 + i * 60,
+                body: super::dm_model::DmBody::Text(format!("zoom virtualized DM {i}")),
+                pending: None,
+            })
+            .collect();
+        let last = range.end.saturating_sub(1);
+        super::dm_model::DmThread {
+            room: room_key.clone(),
+            room_name: room_name.clone(),
+            peer_key: uid.clone(),
+            peer: crate::rooms::dm::peer_from_key(&uid).unwrap(),
+            peer_name: peer_name.clone(),
+            peer_is_member: true,
+            messages,
+            last_ts: t0 + last * 60,
+            last_inbound_ts: t0 + last * 60,
+            last_inbound_signed: t0 + last * 60,
+        }
+    };
+    let snap = super::dm_model::DmSnapshot {
+        threads: vec![make_thread(0..120).into()],
+        room_keys: vec![room_key.clone()],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(snap));
+    rt.update({
+        let rk = room_key.clone();
+        let u = uid.clone();
+        move |s, _| assert!(s.chat.open_dm(&rk, &u))
+    });
+    settle(&mut rt);
+    assert!(rt.state.chat.dm.at_bottom, "DM starts pinned at bottom");
+    // DM pane has no members sidebar, so zoom past 100% until `dm-history` layout width
+    // (`target[2]`) shrinks below `COLUMN_MAX_W` (688px), genuinely exercising `WidthHold::rewrap`.
+    let mut dm_shrank = false;
+    for _ in 0..8 {
+        let w_before = width_of(&rt, "dm-history");
+        zoom_key(&mut rt, '=');
+        let w_after = width_of(&rt, "dm-history");
+        let moving = moving_paths(&rt);
+        assert!(
+            moving.is_empty(),
+            "virtualized DM zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+        );
+        if w_after < w_before - 1.0 {
+            dm_shrank = true;
+            break;
+        }
+    }
+    assert!(
+        dm_shrank,
+        "DM zoom test must actually shrink dm-history layout width to exercise WidthHold"
+    );
+    let dm_scope = format!("dm-scroll-{room_key}-{uid}");
+    rt.update({
+        let dm_scope = dm_scope.clone();
+        move |_, tx| tx.scroll_to_y(dm_scope, 0.0)
+    });
+    settle(&mut rt);
+    assert!(!rt.state.chat.dm.at_bottom, "DM scrolled to top");
+    // Re-selecting the already-open scrolled-up DM thread must not reset `at_bottom` to `true`.
+    rt.update({
+        let rk = room_key.clone();
+        let u = uid.clone();
+        move |s, _| assert!(s.chat.open_dm(&rk, &u))
+    });
+    assert!(
+        !rt.state.chat.dm.at_bottom,
+        "re-opening the already-open scrolled-up DM must preserve at_bottom == false"
+    );
+    let w_before = width_of(&rt, "dm-history");
+    zoom_key(&mut rt, '=');
+    let w_after = width_of(&rt, "dm-history");
+    assert!(
+        w_after < w_before - 1.0,
+        "scrolled-up DM zoom must shrink dm-history layout width ({w_before} -> {w_after})"
+    );
+    let moving = moving_paths(&rt);
+    assert!(
+        moving.is_empty(),
+        "virtualized DM zoom while scrolled up should leave no moving elements after 1 frame: {moving:?}"
+    );
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.state.chat.dm.at_bottom,
+        "zoom while scrolled up must not re-pin virtualized DM to bottom"
+    );
+    assert!(
+        visible(&rt, "dm-row-zdm-0"),
+        "top DM row remains visible after zoom while scrolled up"
+    );
+
+    // Constant-length sliding-window DM eviction (evicting zdm-0, appending zdm-120): dropping
+    // `history_cache` must advance `virtual_rows_version` monotonically so Rune replaces stale
+    // keys rather than colliding on version 1.
+    assert!(
+        rt.state.chat.dm.has_cached_history(),
+        "open DM thread populates history_cache"
+    );
+    let shifted_snap = super::dm_model::DmSnapshot {
+        threads: vec![make_thread(1..121).into()],
+        room_keys: vec![room_key.clone()],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(shifted_snap));
+    assert!(
+        !rt.state.chat.dm.has_cached_history(),
+        "apply_dms drops history_cache immediately when a DM plaintext message is evicted/purged"
+    );
+    rt.update(move |_, tx| tx.scroll_to_bottom(dm_scope));
+    settle(&mut rt);
+    assert!(
+        visible(&rt, "dm-group-zdm-120") && visible(&rt, "dm-row-zdm-120"),
+        "new virtual row key and message mount cleanly after constant-length DM eviction without keys_version collision"
+    );
+
+    // Purging all messages in the open DM thread drops `dm.history_cache` immediately on apply.
+    assert!(rt.state.chat.dm.has_cached_history());
+    let empty_snap = super::dm_model::DmSnapshot {
+        threads: Vec::new(),
+        room_keys: vec![room_key],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(empty_snap));
+    assert!(
+        !rt.state.chat.dm.has_cached_history(),
+        "purging DM thread must drop cached DmHistoryPlan plaintext immediately in apply_dms"
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.chat.dm.has_cached_history());
+}
+
+#[test]
+fn crossing_the_history_virtualization_threshold_preserves_messages() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        for i in 0..65u32 {
+            let mut m = template.clone();
+            m.key = format!("thr-{i}");
+            m.id = base_id + i;
+            m.time = base_time + i + 1;
+            m.text = format!("threshold line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    assert!(
+        rt.find("row-thr-0").is_some(),
+        "oldest message is eagerly mounted at <= 80 items"
+    );
+    assert!(rt.find("row-thr-64").is_some());
+    // Cross from <= 80 into > 80 (virtualized).
+    rt.update(|s, _| {
+        s.chat.edit_rooms(|rooms| {
+            let r = &mut rooms[0];
+            let template = r.messages.last().unwrap().clone();
+            let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            let base_time = template.time;
+            for i in 65..100u32 {
+                let mut m = template.clone();
+                m.key = format!("thr-{i}");
+                m.id = base_id + i;
+                m.time = base_time + i + 1;
+                m.text = format!("threshold line {i}");
+                m.md = m.text.clone();
+                r.messages.push(m);
+            }
+        });
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("row-thr-0").is_none(),
+        "oldest message is unmounted once crossing above the virtualization threshold"
+    );
+    assert!(
+        visible(&rt, "row-thr-99"),
+        "newest message stays visible after crossing above the virtualization threshold"
+    );
+    // Shrink back below <= 80 (non-virtualized).
+    rt.update(|s, _| {
+        s.chat.edit_rooms(|rooms| {
+            rooms[0].messages.truncate(50);
+        });
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("row-thr-0").is_some(),
+        "oldest message remounts eagerly after shrinking back below the virtualization threshold"
+    );
+    let last_key = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .key
+        .clone();
+    assert!(
+        visible(&rt, &format!("row-{last_key}")),
+        "newest message stays visible after shrinking back below the virtualization threshold"
+    );
+}

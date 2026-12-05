@@ -3,8 +3,41 @@
 //! mention chips, plain text for input too costly to parse, and links that only ever open
 //! over http(s).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rune::{Color, El, Span};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
+
+/// Upper bound on entries in each thread-local markdown cache. Clearing on overflow keeps
+/// memory bounded while staying large enough to hold an entire multi-room transcript.
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+/// Monotonic generation bumped by [`clear_caches`] so every thread (including the background
+/// session worker that calls [`strip`] for reply previews) drops stale entries lazily on next use.
+static CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct StripCache {
+    epoch: u64,
+    map: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct RenderPrepCache {
+    epoch: u64,
+    authority: String,
+    breaks: HashMap<String, Option<Rc<str>>>,
+    plain: HashMap<String, Option<Rc<str>>>,
+}
+
+thread_local! {
+    static STRIP_HTML_CACHE: RefCell<StripCache> = RefCell::new(StripCache::default());
+    static STRIP_PLAIN_CACHE: RefCell<StripCache> = RefCell::new(StripCache::default());
+    static RENDER_PREP_CACHE: RefCell<RenderPrepCache> = RefCell::new(RenderPrepCache::default());
+}
 
 use super::model;
 use super::style::Palette;
@@ -87,9 +120,70 @@ pub fn strip(text: &str) -> String {
     strip_with(text, true)
 }
 
+/// Clear the thread-local markdown caches across all threads (called on session/node switches,
+/// room leaves/deletions, or DM purges so plaintext from departed or purged conversations does
+/// not remain resident).
+pub(crate) fn clear_caches() {
+    let next_epoch = CACHE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    STRIP_HTML_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
+        c.map.clear();
+    });
+    STRIP_PLAIN_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
+        c.map.clear();
+    });
+    RENDER_PREP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
+        c.breaks.clear();
+        c.plain.clear();
+    });
+}
+
 /// [`strip`], with `keep_html` false to leave out raw HTML, which the message renderer does not
 /// draw (message search compares what is drawn).
 pub fn strip_with(text: &str, keep_html: bool) -> String {
+    if text.len() > MAX_SOURCE_BYTES {
+        return text.to_owned();
+    }
+    let epoch = CACHE_GEN.load(Ordering::Acquire);
+    let cache = if keep_html {
+        &STRIP_HTML_CACHE
+    } else {
+        &STRIP_PLAIN_CACHE
+    };
+    if let Some(hit) = cache.with(|c| {
+        let c = c.borrow();
+        (c.epoch == epoch)
+            .then(|| c.map.get(text).cloned())
+            .flatten()
+    }) {
+        return hit;
+    }
+    let out = strip_with_uncached(text, keep_html);
+    let now_epoch = CACHE_GEN.load(Ordering::Acquire);
+    cache.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.epoch != now_epoch {
+            c.epoch = now_epoch;
+            c.map.clear();
+        }
+        // Skip inserting if a concurrent clear_caches() landed while uncached parsing ran.
+        if now_epoch != epoch {
+            return;
+        }
+        if c.map.len() >= MAX_CACHE_ENTRIES {
+            c.map.clear();
+        }
+        c.map.insert(text.to_owned(), out.clone());
+    });
+    out
+}
+
+fn strip_with_uncached(text: &str, keep_html: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, TagEnd};
     if !is_cheap(text) {
         return text.to_owned();
@@ -138,6 +232,9 @@ pub fn strip_with(text: &str, keep_html: bool) -> String {
 /// markup. A reference image's definition stays in the text, and `links::prepare` shows any
 /// text with a definition as plain text.
 pub(super) fn images_to_text(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains('!') {
+        return src.into();
+    }
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = String::new();
     let mut copied = 0;
@@ -202,6 +299,9 @@ pub(super) fn images_to_text(src: &str) -> std::borrow::Cow<'_, str> {
 
 /// Whether the widget's parser finds an image in `src`.
 fn has_image(src: &str) -> bool {
+    if !src.contains('!') {
+        return false;
+    }
     use pulldown_cmark::{Event, Parser, Tag};
     Parser::new_ext(src, super::links::options())
         .any(|e| matches!(e, Event::Start(Tag::Image { .. })))
@@ -337,19 +437,49 @@ pub fn header_inline(line: &str) -> Option<&str> {
     .then_some(t)
 }
 
-/// Markdown for `src` under `key`. `keep_breaks` is true for messages. `None` when the text
-/// cannot be made safe to draw as markdown (see `links::prepare`): show it as plain text.
-#[allow(clippy::too_many_arguments)] // one call site per kind of text; a struct would only rename them
-pub fn render(
-    src: &str,
-    keep_breaks: bool,
-    font: rune::tok::TextStyle,
-    color: Color,
-    key: String,
-    p: &Palette,
-    k: &Kit,
-    selectable: bool,
-) -> Option<El> {
+fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let epoch = CACHE_GEN.load(Ordering::Acquire);
+    let authority = crate::address::current_authority();
+    if let Some(hit) = RENDER_PREP_CACHE.with(|c| {
+        let c = c.borrow();
+        if c.epoch != epoch || c.authority != authority {
+            return None;
+        }
+        let map = if keep_breaks { &c.breaks } else { &c.plain };
+        map.get(src).cloned()
+    }) {
+        return hit;
+    }
+    let prepared = prepare_rendered_uncached(src, keep_breaks).map(Rc::<str>::from);
+    let now_epoch = CACHE_GEN.load(Ordering::Acquire);
+    RENDER_PREP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.epoch != now_epoch || c.authority != authority {
+            c.epoch = now_epoch;
+            c.authority = authority;
+            c.breaks.clear();
+            c.plain.clear();
+        }
+        if now_epoch != epoch {
+            return;
+        }
+        let map = if keep_breaks {
+            &mut c.breaks
+        } else {
+            &mut c.plain
+        };
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(src.to_owned(), prepared.clone());
+    });
+    prepared
+}
+
+fn prepare_rendered_uncached(src: &str, keep_breaks: bool) -> Option<String> {
     let src = if keep_breaks {
         keep_line_breaks(src)
     } else {
@@ -367,10 +497,26 @@ pub fn render(
     if !is_cheap(&src) || has_image(&src) {
         return None;
     }
-    let src = super::links::prepare(&src)?;
+    super::links::prepare(&src)
+}
+
+/// Markdown for `src` under `key`. `keep_breaks` is true for messages. `None` when the text
+/// cannot be made safe to draw as markdown (see `links::prepare`): show it as plain text.
+#[allow(clippy::too_many_arguments)] // one call site per kind of text; a struct would only rename them
+pub fn render(
+    src: &str,
+    keep_breaks: bool,
+    font: rune::tok::TextStyle,
+    color: Color,
+    key: String,
+    p: &Palette,
+    k: &Kit,
+    selectable: bool,
+) -> Option<El> {
+    let src = prepare_rendered(src, keep_breaks)?;
     let (accent, soft, line, muted) = (p.accent, p.accent_soft, p.accent_line, p.text_muted);
     Some(
-        Markdown::new(src)
+        Markdown::new(src.as_ref())
             // Nothing is linked unless `links::prepare` wrote it as a link, so a bare URL
             // it has not checked is only text.
             .autolink(false)
@@ -668,5 +814,68 @@ mod tests {
     #[test]
     fn messages_keep_their_line_breaks() {
         assert_eq!(keep_line_breaks("a\nb\r\nc\rd"), "a  \nb  \nc  \nd");
+    }
+
+    #[test]
+    fn clear_caches_invalidates_current_and_worker_thread_caches() {
+        let secret = "purge-sensitive **plaintext** 98765";
+        let populate = || {
+            // Retry if a parallel test bumps `CACHE_GEN` mid-setup.
+            for _ in 0..32 {
+                let g0 = CACHE_GEN.load(Ordering::Acquire);
+                assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+                assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
+                assert!(prepare_rendered(secret, true).is_some());
+                assert!(prepare_rendered(secret, false).is_some());
+                if CACHE_GEN.load(Ordering::Acquire) == g0 {
+                    break;
+                }
+            }
+            assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+            assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+            assert!(RENDER_PREP_CACHE.with(|c| {
+                let c = c.borrow();
+                c.breaks.contains_key(secret) && c.plain.contains_key(secret)
+            }));
+        };
+        let _auth = crate::address::use_authority_in_test("127.0.0.1:7509");
+        populate();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _worker_auth = crate::address::use_authority_in_test("127.0.0.1:7509");
+            populate();
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            // Next access on the worker thread must notice CACHE_GEN bumped and drop `secret`
+            // from every cache.
+            assert_eq!(strip("other"), "other");
+            assert_eq!(strip_with("other", false), "other");
+            assert!(prepare_rendered("other", true).is_some());
+            assert!(prepare_rendered("other", false).is_some());
+            let html = STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret));
+            let plain = STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret));
+            let prep = RENDER_PREP_CACHE.with(|c| {
+                let c = c.borrow();
+                c.breaks.contains_key(secret) || c.plain.contains_key(secret)
+            });
+            html || plain || prep
+        });
+
+        ready_rx.recv().unwrap();
+        clear_caches();
+        assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.is_empty()));
+        assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.is_empty()));
+        assert!(RENDER_PREP_CACHE.with(|c| {
+            let c = c.borrow();
+            c.breaks.is_empty() && c.plain.is_empty()
+        }));
+        go_tx.send(()).unwrap();
+        let still_cached_on_worker = worker.join().unwrap();
+        assert!(
+            !still_cached_on_worker,
+            "worker thread's markdown caches must drop entries after clear_caches()"
+        );
     }
 }

@@ -503,7 +503,7 @@ fn appearance_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
                     ButtonVariant::Outline
                 })
                 .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
-                    tx.instant();
+                    s.chat.commit_zoom(tx);
                     s.chat.zoom.set(pct);
                 })
                 .build(k)

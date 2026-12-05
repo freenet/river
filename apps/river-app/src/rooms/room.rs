@@ -51,6 +51,14 @@ pub struct LiveRoom {
     pub stored: StoredRoom,
     /// Decrypted room secrets by version. Empty for a public room.
     secrets: HashMap<u32, [u8; 32]>,
+    /// Monotonic revision bumped whenever `stored.room_state` is initialized or refreshed.
+    state_rev: u64,
+}
+
+fn next_state_rev() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What a merge of what the network sent did to a room's copy.
@@ -72,9 +80,20 @@ impl LiveRoom {
         let mut room = LiveRoom {
             stored,
             secrets: HashMap::new(),
+            state_rev: 0,
         };
         room.refresh();
         room
+    }
+
+    pub fn state_rev(&self) -> u64 {
+        self.state_rev
+    }
+
+    /// Bump `state_rev` after direct `stored.room_state` mutation in unit tests.
+    #[cfg(test)]
+    pub(crate) fn bump_state_rev(&mut self) {
+        self.state_rev = next_state_rev();
     }
 
     pub fn key(&self) -> String {
@@ -199,15 +218,11 @@ impl LiveRoom {
     /// What a reply to `m` carries: its id, its author's name and the start of what it says.
     /// Used both to build a reply and to measure a draft, so the two cannot differ.
     pub fn reply_wrap(&self, m: &AuthorizedMessageV1) -> model::ReplyWrap {
-        model::ReplyWrap {
-            id: m.id(),
-            author_name: self.member_name(m.message.author),
-            preview: self
-                .shown_text(m)
-                .chars()
-                .take(model::REPLY_WRAP_CHARS)
-                .collect(),
-        }
+        reply_wrap_from_parts(
+            m.id(),
+            self.member_name(m.message.author),
+            &self.shown_text(m),
+        )
     }
 
     /// A member's name as the conversation shows it.
@@ -318,11 +333,16 @@ impl LiveRoom {
     /// Merge a whole room state from the network into the stored copy. All or nothing: a
     /// merge that fails partway leaves the copy as it was.
     pub fn merge_state(&mut self, incoming: &ChatRoomStateV1) -> Result<(), String> {
+        if &self.stored.room_state == incoming {
+            return Ok(());
+        }
         let params = self.params();
         let mut next = self.stored.room_state.clone();
         next.merge_through_summary(&params, incoming)?;
-        self.stored.room_state = next;
-        self.refresh();
+        if next != self.stored.room_state {
+            self.stored.room_state = next;
+            self.refresh();
+        }
         Ok(())
     }
 
@@ -436,6 +456,7 @@ impl LiveRoom {
     /// Rebuild what the stored copy does not persist: the secrets, then the edits, deletions
     /// and reactions (which, in a private room, need the secrets).
     fn refresh(&mut self) {
+        self.state_rev = next_state_rev();
         self.repopulate_secrets();
         let decrypted = self.decrypted_private_actions();
         self.stored
@@ -745,6 +766,41 @@ impl LiveRoom {
             .and_then(|d| self.unseal(d))
             .map(|d| clean_multiline(&d))
             .unwrap_or_default();
+        let member_names: HashMap<RiverMemberId, String> = {
+            let mut by_local: HashMap<model::MemberId, &str> =
+                HashMap::with_capacity(members.len());
+            for m in &members {
+                by_local.entry(m.id).or_insert(m.nickname.as_str());
+            }
+            shown
+                .iter()
+                .map(|m| m.message.author)
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .map(|river_id| {
+                    let local_id = ids.of(river_id);
+                    let name = by_local
+                        .get(&local_id)
+                        .map(|s| (*s).to_owned())
+                        .unwrap_or_else(|| self.nickname(river_id, me));
+                    (river_id, name)
+                })
+                .collect()
+        };
+        let wraps: HashMap<String, model::ReplyWrap> = shown
+            .iter()
+            .zip(&texts)
+            .map(|(m, text)| {
+                let author_name = member_names
+                    .get(&m.message.author)
+                    .cloned()
+                    .unwrap_or_else(|| self.nickname(m.message.author, me));
+                (
+                    message_key(&m.id()),
+                    reply_wrap_from_parts(m.id(), author_name, text),
+                )
+            })
+            .collect();
         Room {
             key: self.key(),
             name: self.name(),
@@ -772,12 +828,7 @@ impl LiveRoom {
             ban_preview: Default::default(),
             deputies_full: my_deputies.len() >= river_core::room_state::member_info::MAX_DEPUTIES,
             details: self.details(),
-            wraps: Some(
-                shown
-                    .iter()
-                    .map(|m| (message_key(&m.id()), self.reply_wrap(m)))
-                    .collect(),
-            ),
+            wraps: Some(wraps),
         }
     }
 
@@ -999,6 +1050,20 @@ pub(crate) fn is_hidden(c: char) -> bool {
             '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
             | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Single builder for [`model::ReplyWrap`], shared by [`LiveRoom::reply_wrap`] and
+/// [`LiveRoom::view`] so the composer size counter and sent replies stay identical.
+fn reply_wrap_from_parts(
+    id: river_core::room_state::message::MessageId,
+    author_name: String,
+    text: &str,
+) -> model::ReplyWrap {
+    model::ReplyWrap {
+        id,
+        author_name,
+        preview: text.chars().take(model::REPLY_WRAP_CHARS).collect(),
+    }
 }
 
 /// A one-line name: hidden characters dropped, whitespace runs collapsed, trimmed.
