@@ -237,18 +237,24 @@ pub(super) struct HistoryPlan {
 impl HistoryPlan {
     fn build(room: &Room, rooms_rev: u64, day_zero: i64, today: u32, prev: Option<&Self>) -> Self {
         let present: HashSet<model::MessageId> = room.messages.iter().map(|m| m.id).collect();
-        let member_by_id: HashMap<model::MemberId, usize> = room
-            .members
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| (m.id, idx))
-            .collect();
+        let mut member_by_id: HashMap<model::MemberId, usize> =
+            HashMap::with_capacity(room.members.len());
+        for (idx, m) in room.members.iter().enumerate() {
+            member_by_id.entry(m.id).or_insert(idx);
+        }
+        let chunk_cap = if room.messages.len() + room.joins.len() > VIRTUALIZE_HISTORY_THRESHOLD {
+            MAX_GROUP_MESSAGES
+        } else {
+            usize::MAX
+        };
         let mut items = Vec::new();
         let mut keys = Vec::new();
         let mut msg_to_group = HashMap::with_capacity(room.messages.len());
         let mut day = None;
+        let mut seen_days: HashMap<u32, usize> = HashMap::new();
         let push_day = |time: u32,
                         day: &mut Option<u32>,
+                        seen_days: &mut HashMap<u32, usize>,
                         items: &mut Vec<HistoryItem>,
                         keys: &mut Vec<String>| {
             let d = time / MINUTES_PER_DAY;
@@ -256,7 +262,13 @@ impl HistoryPlan {
                 *day = Some(d);
                 let spaced = !items.is_empty();
                 items.push(HistoryItem::Day { day: d, spaced });
-                keys.push(format!("day-{d}"));
+                let n = seen_days.entry(d).or_insert(0);
+                *n += 1;
+                if *n == 1 {
+                    keys.push(format!("day-{d}"));
+                } else {
+                    keys.push(format!("day-{d}-{n}"));
+                }
             }
         };
         let mut at = 0;
@@ -266,7 +278,7 @@ impl HistoryPlan {
                 && room.joins[join_idx].before.min(room.messages.len()) <= at
             {
                 let j = &room.joins[join_idx];
-                push_day(j.time, &mut day, &mut items, &mut keys);
+                push_day(j.time, &mut day, &mut seen_days, &mut items, &mut keys);
                 let spaced = !items.is_empty();
                 items.push(HistoryItem::Join {
                     index: join_idx,
@@ -285,10 +297,16 @@ impl HistoryPlan {
             let mut offset = at;
             for group in model::groups(&room.messages[at..end]) {
                 let len = group.messages.len();
-                push_day(group.messages[0].time, &mut day, &mut items, &mut keys);
+                push_day(
+                    group.messages[0].time,
+                    &mut day,
+                    &mut seen_days,
+                    &mut items,
+                    &mut keys,
+                );
                 let mut pos = 0;
                 while pos < len {
-                    let chunk_len = (len - pos).min(MAX_GROUP_MESSAGES);
+                    let chunk_len = (len - pos).min(chunk_cap);
                     let chunk_start = offset + pos;
                     let chunk_end = chunk_start + chunk_len;
                     let chunk_first_key = room.messages[chunk_start].key.clone();
@@ -593,10 +611,13 @@ fn build_history_row(
             room.send_block.is_some().hash(&mut h);
             author_id.hash(&mut h);
             if let Some(a) = author_member {
+                true.hash(&mut h);
                 a.nickname.hash(&mut h);
                 a.full_id.hash(&mut h);
                 (a.role as u8).hash(&mut h);
                 a.deputy_tooltip().hash(&mut h);
+            } else {
+                false.hash(&mut h);
             }
             author_member
                 .and_then(|m| imitations.get(room, m.id))
@@ -604,6 +625,7 @@ fn build_history_row(
                 .hash(&mut h);
             let flashing = chat.flashing();
             let picker = chat.picker.as_deref();
+            messages.len().hash(&mut h);
             for m in messages {
                 m.key.hash(&mut h);
                 m.id.hash(&mut h);

@@ -8053,6 +8053,7 @@ mod dm_saves {
             .direct_messages
             .purges
             .push(envelope);
+        rooms.list[0].bump_state_rev();
         store.web_writes(&web_copy(&owner));
         read_again(&mut rooms, &store);
         run(&mut rooms, &mut store, &mut now, true);
@@ -8365,6 +8366,7 @@ mod dm_saves {
             .direct_messages
             .purges
             .push(envelope);
+        rooms.list[0].bump_state_rev();
         store.web_writes(&web_copy(&owner));
         read_again(&mut rooms, &store);
         run(&mut rooms, &mut store, &mut now, true);
@@ -8696,6 +8698,7 @@ mod dm_saves {
                 .direct_messages
                 .messages
                 .push(m);
+            rooms.list[0].bump_state_rev();
         }
 
         fn thread_of(rooms: &Rooms, peer: &str) -> ThreadKey {
@@ -8731,6 +8734,7 @@ mod dm_saves {
                 .direct_messages
                 .messages
                 .push(m);
+            rooms.list[0].bump_state_rev();
         }
 
         /// The store as a newer web UI writes it, with archive entries of other threads and a
@@ -9282,6 +9286,7 @@ mod dm_saves {
             rooms.list[0].stored.room_state.direct_messages.messages[0]
                 .message
                 .timestamp = 150;
+            rooms.list[0].bump_state_rev();
             rooms.archive_revival(NOW);
             assert_eq!(rooms.dm_cache().archive_owed().len(), 1);
             run(&mut rooms, &mut store, &mut now, true);
@@ -9311,6 +9316,7 @@ mod dm_saves {
             let me = rooms.list[0].stored.self_verifying_key().unwrap();
             let m = compose_direct_message(&f.owner, &me, &owner_b, 500, 500, b"b").unwrap();
             rooms.list[1].stored.room_state.direct_messages.messages = vec![m];
+            rooms.list[1].bump_state_rev();
 
             // Archive in A: the cutoff is A's 100, and B's thread is not archived.
             ask(&mut rooms, archive_command(&key_a, &peer, 0));
@@ -9545,6 +9551,7 @@ mod dm_saves {
             // The contract keeps 100 a pair: the newest replaces the oldest, the count stays.
             let msgs = &mut rooms.list[0].stored.room_state.direct_messages.messages;
             msgs.remove(0);
+            rooms.list[0].bump_state_rev();
             inbound(&mut rooms, 101);
             assert_eq!(
                 rooms.list[0]
@@ -9559,6 +9566,77 @@ mod dm_saves {
             assert_eq!(rooms.dm_cache().archive_owed().len(), 1);
             run(&mut rooms, &mut store, &mut now, true);
             assert!(store.store().hidden_threads.is_empty());
+        }
+
+        #[test]
+        fn archive_revival_fires_when_clock_advances_past_future_skew_cap() {
+            let (mut rooms, _f, _key, peer) = rooms_hydrated();
+            let (mut store, mut now) = (Store::default(), Instant::now());
+            let skew = river_core::room_state::direct_messages::MAX_DM_FUTURE_SKEW_SECS;
+            let cutoff = NOW + skew;
+            archived_in_store(&mut rooms, &mut store, &peer, cutoff);
+            inbound(&mut rooms, cutoff + 60);
+            // At NOW, `cutoff + 60` is clamped down to `NOW + skew == cutoff`, so no revival yet.
+            rooms.archive_revival(NOW);
+            assert!(rooms.dm_cache().archive_owed().is_empty());
+            // Once wall time advances past the skew cap, the same message revives the thread
+            // without any room state mutation.
+            rooms.archive_revival(NOW + 120);
+            assert_eq!(rooms.dm_cache().archive_owed().len(), 1);
+            run(&mut rooms, &mut store, &mut now, true);
+            assert!(store.store().hidden_threads.is_empty());
+        }
+
+        #[test]
+        fn prune_purged_texts_runs_when_network_seen_swaps_at_constant_len() {
+            let (mut rooms, f, _key_a, _peer) = rooms_hydrated();
+            let (_key_b, owner_b) = with_second_room(&mut rooms);
+            let owner_a = owner_of(&rooms);
+            let recipient =
+                river_core::room_state::member::MemberId::from(&f.owner.verifying_key());
+            let me = river_core::room_state::member::MemberId::from(
+                &rooms.list[1].stored.self_verifying_key().unwrap(),
+            );
+            let token = river_core::room_state::direct_messages::PurgeToken([42; 16]);
+            rooms
+                .dm_cache
+                .remember_sent(&owner_b, recipient, token, me, 100, "secret".into());
+            let envelope = river_core::room_state::direct_messages::advance_recipient_purges(
+                &f.owner,
+                &owner_b,
+                None,
+                [token],
+            )
+            .unwrap();
+            rooms.list[1]
+                .stored
+                .room_state
+                .direct_messages
+                .purges
+                .push(envelope);
+            rooms.list[1].bump_state_rev();
+            // Only room A is in `network_seen` (len == 1): room B is not pruned yet.
+            rooms.network_seen.clear();
+            rooms.network_seen.insert(owner_a);
+            rooms.prune_purged_texts();
+            assert!(
+                rooms
+                    .dm_cache
+                    .plaintext(&owner_b, recipient, &token)
+                    .is_some(),
+                "room B is not network_seen yet"
+            );
+            // Swap `network_seen` from {A} to {B}: length stays 1, but room B must now be pruned.
+            rooms.network_seen.remove(&owner_a);
+            rooms.network_seen.insert(owner_b);
+            rooms.prune_purged_texts();
+            assert!(
+                rooms
+                    .dm_cache
+                    .plaintext(&owner_b, recipient, &token)
+                    .is_none(),
+                "room B's purged plaintext must be pruned after network_seen membership swaps"
+            );
         }
 
         #[test]

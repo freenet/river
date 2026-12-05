@@ -213,6 +213,10 @@ pub struct OutboundCache {
     /// Bumped whenever [`OutboundCache::archived`] changes, so a view built from it can tell
     /// without the thread rebuild that `epoch` causes.
     archive_rev: u64,
+    /// Bumped whenever any archive/revival bookkeeping (`hidden`, `archive_owed`, `revival_held`)
+    /// changes, so `Rooms::archive_revival` can skip idle ticks in O(rooms) without missing
+    /// constant-length set swaps.
+    archive_state_rev: u64,
 }
 
 impl fmt::Debug for OutboundCache {
@@ -285,6 +289,7 @@ impl OutboundCache {
             archive_recent: Vec::new(),
             revival_held: Default::default(),
             archive_rev: 0,
+            archive_state_rev: 0,
         })
     }
 
@@ -316,8 +321,8 @@ impl OutboundCache {
                 let old_hydrated = self.hydrated;
                 let old_listed = self.listed;
                 let old_archive_rev = self.archive_rev;
-                let old_local_len = self.local.len();
                 let old_entries = std::mem::take(&mut self.entries);
+                let had_revival_held = !self.revival_held.is_empty();
                 let local = std::mem::take(&mut self.local);
                 let saved = std::mem::take(&mut self.saved);
                 let resaves = std::mem::take(&mut self.resaves);
@@ -325,6 +330,7 @@ impl OutboundCache {
                 let archive_owed = std::mem::take(&mut self.archive_owed);
                 let archive_recent = std::mem::take(&mut self.archive_recent);
                 let archive_rev = self.archive_rev;
+                let archive_state_rev = self.archive_state_rev;
                 let epoch = self.epoch;
                 *self = *fresh;
                 self.epoch = epoch;
@@ -337,6 +343,7 @@ impl OutboundCache {
                 self.archive_owed = archive_owed;
                 self.archive_recent = archive_recent;
                 self.archive_rev = archive_rev;
+                self.archive_state_rev = archive_state_rev;
                 // A read that began before an archive write ended may not hold what it saved:
                 // those are laid over it again. One that began after holds them, and they go.
                 let late: Vec<ArchiveOp> = self
@@ -353,6 +360,9 @@ impl OutboundCache {
                 // save put an older list back): the view changes, and the rail with it.
                 if self.archived() != before {
                     self.archive_rev = self.archive_rev.wrapping_add(1);
+                    self.archive_state_rev = self.archive_state_rev.wrapping_add(1);
+                } else if had_revival_held {
+                    self.archive_state_rev = self.archive_state_rev.wrapping_add(1);
                 }
                 // What the delegate now holds is no longer only local: it is saved, whichever
                 // of the read and the end of the save came first.
@@ -362,20 +372,24 @@ impl OutboundCache {
                     .filter(|k| self.entries.contains_key(*k))
                     .copied()
                     .collect();
+                let confirmed_any = !confirmed.is_empty();
                 for key in confirmed {
                     if let Some(entry) = self.local.remove(&key) {
                         self.keep_saved(key, entry);
                     }
                 }
-                if began_at == self.save_seq {
-                    self.note_lost();
-                }
+                let lost_restored = if began_at == self.save_seq {
+                    self.note_lost()
+                } else {
+                    false
+                };
                 // Only bump `epoch` when the observable cache changed; otherwise the 60-second
                 // reload would bust `dm_memo` and re-verify/re-decrypt every DM thread while idle.
                 changed = self.hydrated != old_hydrated
                     || self.listed != old_listed
                     || self.archive_rev != old_archive_rev
-                    || self.local.len() != old_local_len
+                    || confirmed_any
+                    || lost_restored
                     || self.entries != old_entries;
             }
             DmRead::Unreadable => {
@@ -408,9 +422,9 @@ impl OutboundCache {
         !self.hidden.is_empty() || !self.archive_owed.is_empty()
     }
 
-    /// Number of threads currently held back from automatic revival.
-    pub fn revival_held_len(&self) -> usize {
-        self.revival_held.len()
+    /// Changes whenever `hidden`, `archive_owed`, or `revival_held` changes.
+    pub fn archive_state_rev(&self) -> u64 {
+        self.archive_state_rev
     }
 
     /// Changes whenever a save ends well.
@@ -650,13 +664,14 @@ impl OutboundCache {
     /// web UI saves its whole copy blind). It goes back to being unsaved, to be saved again, up
     /// to [`MAX_RESAVES`] times. After that the text stays in memory for the session (the row
     /// keeps showing it) and is not saved again.
-    fn note_lost(&mut self) {
+    fn note_lost(&mut self) -> bool {
         let lost: Vec<EntryKey> = self
             .saved
             .keys()
             .filter(|k| !self.entries.contains_key(*k))
             .copied()
             .collect();
+        let mut restored = false;
         for key in lost {
             let times = self.resaves.entry(key).or_insert(0);
             if *times >= MAX_RESAVES {
@@ -665,8 +680,10 @@ impl OutboundCache {
             *times += 1;
             if let Some(entry) = self.saved.remove(&key) {
                 self.local.insert(key, entry);
+                restored = true;
             }
         }
+        restored
     }
 
     /// How many entries of the same pair (room, sender, recipient) this cache holds that are
@@ -749,6 +766,7 @@ impl OutboundCache {
         self.revival_held.remove(&thread);
         self.archive_owed.retain(|o| o.thread() != thread);
         self.archive_owed.push(op);
+        self.archive_state_rev = self.archive_state_rev.wrapping_add(1);
         if self.archived() != before {
             self.archive_rev = self.archive_rev.wrapping_add(1);
         }
@@ -786,6 +804,9 @@ impl OutboundCache {
             let extra = self.archive_recent.len() - MAX_RECENT_ARCHIVE;
             self.archive_recent.drain(..extra);
         }
+        if !done.is_empty() {
+            self.archive_state_rev = self.archive_state_rev.wrapping_add(1);
+        }
         if self.archived() != before {
             self.archive_rev = self.archive_rev.wrapping_add(1);
         }
@@ -795,7 +816,11 @@ impl OutboundCache {
     /// they are not owed any more (and not applied: the room is gone).
     pub fn note_archive_dropped(&mut self, dropped: &[ArchiveOp]) {
         let before = self.archived();
+        let before_owed = self.archive_owed.len();
         self.archive_owed.retain(|o| !dropped.contains(o));
+        if self.archive_owed.len() != before_owed {
+            self.archive_state_rev = self.archive_state_rev.wrapping_add(1);
+        }
         if self.archived() != before {
             self.archive_rev = self.archive_rev.wrapping_add(1);
         }
@@ -1876,10 +1901,32 @@ mod tests {
             "re-reading an identical delegate store must not bump epoch"
         );
         cache.note_read_from(DmRead::Read(Box::new(make_store("changed"))), true, 0);
+        let epoch2 = cache.epoch();
         assert_ne!(
-            cache.epoch(),
-            epoch1,
+            epoch2, epoch1,
             "a real change in entries must still bump epoch"
+        );
+        // Unreadable drops hydrated -> bumps epoch once; a repeated Unreadable stays unchanged.
+        cache.note_read_from(DmRead::Unreadable, true, 0);
+        let epoch3 = cache.epoch();
+        assert_ne!(epoch3, epoch2, "losing hydration bumps epoch");
+        cache.note_read_from(DmRead::Unreadable, true, 0);
+        assert_eq!(
+            cache.epoch(),
+            epoch3,
+            "repeated Unreadable while already unhydrated keeps epoch"
+        );
+        // NotListed hydrates an empty cache once; repeating it is a no-op.
+        let mut empty = OutboundCache::default();
+        let e0 = empty.epoch();
+        empty.note_read_from(DmRead::NotListed, true, 0);
+        let e1 = empty.epoch();
+        assert_ne!(e1, e0, "first authoritative NotListed hydrates empty cache");
+        empty.note_read_from(DmRead::NotListed, true, 0);
+        assert_eq!(
+            empty.epoch(),
+            e1,
+            "second NotListed on hydrated cache is a no-op"
         );
     }
 }

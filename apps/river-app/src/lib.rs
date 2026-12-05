@@ -1180,6 +1180,7 @@ impl RiverApp {
         self.reported_title = None;
         self.reported_connection = None;
         self.reported_menu = None;
+        chat::markdown::clear_caches();
         if let Some(ctl) = &self.ctl {
             ctl.check();
         }

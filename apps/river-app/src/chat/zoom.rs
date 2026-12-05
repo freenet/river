@@ -156,7 +156,7 @@ impl Chat {
         let pinned = if self.dm.open.is_some() {
             self.dm.at_bottom
         } else {
-            self.at_bottom
+            self.at_bottom && !self.scroll_memory.has_pending_restore()
         };
         if pinned {
             tx.settle();

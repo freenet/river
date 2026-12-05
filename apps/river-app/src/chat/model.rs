@@ -414,7 +414,9 @@ impl Room {
     /// no two members share.
     pub fn member_by_peer_key(&self, key: &str) -> Option<&Member> {
         let full_id: i64 = key.parse().ok()?;
-        self.members.iter().find(|m| m.full_id == full_id)
+        self.members
+            .iter()
+            .find(|m| m.full_id == full_id && m.full_id.to_string() == key)
     }
 
     /// Whether another member has the same `uid` label as `m`.

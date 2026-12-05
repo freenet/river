@@ -908,8 +908,16 @@ impl Chat {
     }
 
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
+        let departed = self.full_list
+            && self
+                .rooms
+                .iter()
+                .any(|old| !rooms.iter().any(|r| r.key == old.key));
         self.rooms = rooms;
         self.bump_rooms_rev();
+        if departed {
+            markdown::clear_caches();
+        }
         if self.full_list {
             self.scroll_memory.retain_rooms(&self.rooms);
         }

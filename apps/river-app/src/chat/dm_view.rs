@@ -148,6 +148,9 @@ pub struct DmUi {
     arrivals: Vec<DmArrival>,
     /// How many times the rail rows were rebuilt, for tests.
     rebuilds: usize,
+    /// Monotonic revision bumped whenever `self.snapshot` is replaced, so `DmHistoryPlan`
+    /// validates in O(1) without hashing every DM body each frame.
+    snapshot_rev: u64,
     /// Cached virtual-row plan for the open direct-message thread.
     history_cache: RefCell<Option<Rc<DmHistoryPlan>>>,
 }
@@ -314,6 +317,7 @@ impl DmUi {
         }
         self.archive.reconcile(&snapshot);
         self.snapshot = snapshot;
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.forget_deleted();
         self.rebuild();
         self.find_arrivals(&met_now, now);
@@ -1219,9 +1223,9 @@ enum DmHistoryItem {
 struct DmHistoryPlan {
     room: String,
     uid: String,
+    snapshot_rev: u64,
     day_zero: i64,
     today: u32,
-    sig: u64,
     version: u64,
     msgs: Vec<Message>,
     items: Vec<DmHistoryItem>,
@@ -1272,21 +1276,27 @@ fn dm_messages_sig(messages: &[DmMessage]) -> u64 {
 }
 
 fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
-    let sig = dm_messages_sig(shown.messages);
+    let snapshot_rev = chat.dm.snapshot_rev;
     let mut cache = chat.dm.history_cache.borrow_mut();
     if let Some(cached) = cache.as_ref()
         && cached.room == shown.room
         && cached.uid == shown.uid
+        && cached.snapshot_rev == snapshot_rev
         && cached.day_zero == chat.day_zero
         && cached.today == chat.today
-        && cached.sig == sig
     {
         return Rc::clone(cached);
     }
     let msgs = as_messages(chat, shown.messages);
+    let chunk_cap = if shown.messages.len() > VIRTUALIZE_DM_THRESHOLD {
+        DM_MAX_GROUP_MESSAGES
+    } else {
+        usize::MAX
+    };
     let mut items = Vec::new();
     let mut keys = Vec::new();
     let mut day = None;
+    let mut seen_days: HashMap<u32, usize> = HashMap::new();
     let mut at = 0;
     for group in model::groups(&msgs) {
         let d = group.messages[0].time / MINUTES_PER_DAY;
@@ -1294,12 +1304,18 @@ fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
             day = Some(d);
             let spaced = !items.is_empty();
             items.push(DmHistoryItem::Day { day: d, spaced });
-            keys.push(format!("day-{d}"));
+            let n = seen_days.entry(d).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                keys.push(format!("day-{d}"));
+            } else {
+                keys.push(format!("day-{d}-{n}"));
+            }
         }
         let n = group.messages.len();
         let mut pos = 0;
         while pos < n {
-            let chunk_len = (n - pos).min(DM_MAX_GROUP_MESSAGES);
+            let chunk_len = (n - pos).min(chunk_cap);
             let chunk_start = at + pos;
             let chunk_end = chunk_start + chunk_len;
             let continuation = pos > 0;
@@ -1329,9 +1345,9 @@ fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
     let next = Rc::new(DmHistoryPlan {
         room: shown.room.to_owned(),
         uid: shown.uid.to_owned(),
+        snapshot_rev,
         day_zero: chat.day_zero,
         today: chat.today,
-        sig,
         version,
         msgs,
         items,
@@ -1391,6 +1407,7 @@ fn history(chat: &Chat, shown: &Shown<'_>, hydrated: bool, p: &Palette, k: &Kit)
             .pt(16.0)
             .pb(26.0)
             .growth(GrowthSpec::default())
+            .instant_changes()
             .virtual_rows(
                 count,
                 DM_ROW_ESTIMATE,
@@ -1533,6 +1550,8 @@ fn build_dm_row(
                 room_name: room_name.to_owned(),
                 messages: &thread.messages,
             };
+            // Invite cards read mutable UI state (`chat.dm_card_state`, `chat.work`,
+            // `chat.issues.update_required`) outside the DM snapshot, so bypass `rune::memo`.
             let has_invite = dms
                 .iter()
                 .any(|m| matches!(m.body, DmBody::Invite { .. } | DmBody::SentInvite { .. }));

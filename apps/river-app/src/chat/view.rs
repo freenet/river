@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, GrowthSpec, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
@@ -1003,7 +1002,7 @@ fn no_rooms(chat: &Chat, p: &Palette) -> El {
 fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El {
     // The web UI's order: you first, then the invite tree from the owner down with deputies
     // under who appointed them, narrowed by the search box (see `member_list`).
-    let rows = chat.member_rows();
+    let (rows, member_keys, rows_rev) = chat.member_rows_cached();
     let searching = chat.member_search.open;
     let query = if searching {
         chat.member_search.query.text.as_str()
@@ -1023,41 +1022,25 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
         }
     } else {
         let count = rows.len();
-        let mut vh = std::collections::hash_map::DefaultHasher::new();
-        room.key.hash(&mut vh);
-        chat.rooms_rev.hash(&mut vh);
-        query.hash(&mut vh);
-        let version = vh.finish();
         let room_key = room.key.clone();
-        let room_key_for_keys = room.key.clone();
-        let rows_for_keys = Rc::clone(&rows);
         let rows_for_build = rows;
         let inner = col()
             .key("member-rows")
             .w_full()
             .gap(2.0)
-            .px(8.0)
+            .pl(8.0)
             .pt(8.0)
             .growth(GrowthSpec::default())
             .instant_changes()
             .virtual_rows(
                 count,
                 40.0,
-                move |s: &RiverApp, i: usize| {
-                    let id = s
-                        .chat
-                        .rooms()
-                        .iter()
-                        .find(|r| r.key == room_key_for_keys)
-                        .and_then(|r| rows_for_keys.get(i).and_then(|&idx| r.members.get(idx)))
-                        .map_or(i as u32, |m| m.id);
-                    Cow::Owned(format!("member-{id}"))
-                },
+                move |_s: &RiverApp, i: usize| Cow::Owned(member_keys[i].clone()),
                 move |s: &RiverApp, i: usize| {
                     build_member_row(&s.chat, &room_key, &rows_for_build, i, dark)
                 },
             )
-            .virtual_rows_version(version);
+            .virtual_rows_version(rows_rev);
         list = list.child(inner);
     }
     let mut header = row()

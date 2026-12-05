@@ -46,6 +46,10 @@ impl ScrollMemory {
         self.offsets
             .retain(|k, _| rooms.iter().any(|r| &r.key == k));
     }
+
+    pub(super) fn has_pending_restore(&self) -> bool {
+        self.restore.is_some()
+    }
 }
 
 impl Chat {

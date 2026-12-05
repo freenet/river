@@ -7544,10 +7544,12 @@ fn reply_jump_to_unmounted_message_in_a_large_room_centers_it() {
             m.reply_to = None;
             r.messages.push(m);
         }
+        // `big-49` is index 1 inside `group-big-48` (`[big-48, big-49]`), so `first != msg`
+        // and `apply_reveal` must resolve `history_group_for` to reach the unmounted virtual row.
         let target = r
             .messages
             .iter()
-            .find(|m| m.key == "big-50")
+            .find(|m| m.key == "big-49")
             .unwrap()
             .clone();
         let mut reply = template;
@@ -7565,19 +7567,19 @@ fn reply_jump_to_unmounted_message_in_a_large_room_centers_it() {
         r.messages.push(reply);
     });
     assert!(
-        rt.find("row-big-50").is_none(),
+        rt.find("row-big-49").is_none(),
         "target starts unmounted in the virtualized history"
     );
     let (x, y) = rt.find("msg-big-reply/reply").expect("reply strip");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    for _ in 0..30 {
+    for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
     for _ in 0..10 {
         let mut again = false;
         rt.update(|s, tx| again = s.chat.apply_reveal(tx));
-        for _ in 0..20 {
+        for _ in 0..10 {
             rt.frame(1.0 / 60.0);
         }
         if !again {
@@ -7589,12 +7591,243 @@ fn reply_jump_to_unmounted_message_in_a_large_room_centers_it() {
     let target = rt
         .elements()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("row-big-50"))
+        .find(|e| e.key.as_deref() == Some("row-big-49"))
         .expect("target row is now mounted");
     let center = target.rect[1] + target.rect[3] / 2.0;
     let mid = view[1] + view[3] / 2.0;
     assert!(
         (center - mid).abs() < 6.0,
-        "big-50 is centred after jumping from unmounted: centre {center}, mid {mid}"
+        "big-49 is centred after jumping from unmounted: centre {center}, mid {mid}"
+    );
+}
+
+#[test]
+fn a_large_dm_thread_virtualizes_and_updates_invite_cards_live() {
+    let mut rt = node_rooms(|_| {});
+    let room_key = rt.state.chat.room().unwrap().key.clone();
+    let peer = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.id != rt.state.chat.room().unwrap().me)
+        .unwrap();
+    let uid = peer.full_id.to_string();
+    let peer_name = peer.nickname.clone();
+    let invite_key = "0123456789abcdef0123456789abcdef".to_owned();
+    let t0 = 1_700_000_000u64;
+    let mut messages = Vec::with_capacity(121);
+    for i in 0..120u64 {
+        messages.push(super::dm_model::DmMessage {
+            key: format!("dm-{i}"),
+            outgoing: (i / 4) % 2 == 1,
+            timestamp: t0 + i * 60,
+            body: super::dm_model::DmBody::Text(format!("dm line {i}")),
+            pending: None,
+        });
+    }
+    messages.push(super::dm_model::DmMessage {
+        key: invite_key.clone(),
+        outgoing: false,
+        timestamp: t0 + 120 * 60,
+        body: super::dm_model::DmBody::Invite {
+            room: "chess-club".into(),
+            room_label: "Chess Club".into(),
+            note: Some("come play".into()),
+        },
+        pending: None,
+    });
+    let thread = super::dm_model::DmThread {
+        room: room_key.clone(),
+        room_name: "Town Square".into(),
+        peer_key: uid.clone(),
+        peer: crate::rooms::dm::peer_from_key(&uid).unwrap(),
+        peer_name,
+        peer_is_member: true,
+        messages,
+        last_ts: t0 + 120 * 60,
+        last_inbound_ts: t0 + 120 * 60,
+        last_inbound_signed: t0 + 120 * 60,
+    };
+    let snap = super::dm_model::DmSnapshot {
+        threads: vec![thread.into()],
+        room_keys: vec![room_key.clone()],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(snap));
+    let rk = room_key.clone();
+    let u = uid.clone();
+    rt.update(move |s, _| assert!(s.chat.open_dm(&rk, &u)));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mounted = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("dm-row-")))
+        .count();
+    assert!(
+        mounted > 0 && mounted < 100,
+        "DM thread should be virtualized, mounted {mounted} rows out of 121"
+    );
+    assert!(
+        rt.find("dm-row-dm-0").is_none(),
+        "oldest DM row is unmounted"
+    );
+    let accept_key = format!("dm-invite-accept-{invite_key}");
+    let (ax, ay) = rt
+        .find(&accept_key)
+        .expect("invite Accept button is mounted at bottom");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .any(|t| t.contains("Joining")),
+        "invite card inside virtualized DM thread updates live without stale memo reuse"
+    );
+}
+
+#[test]
+fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() {
+    let _guard = crate::address::use_authority_in_test("127.0.0.1:7509");
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        for i in 0..120u32 {
+            let mut m = template.clone();
+            m.key = format!("theme-{i}");
+            m.id = base_id + i;
+            m.author = r.members[0].id;
+            m.time = base_time + i + 1;
+            m.text = format!("check http://127.0.0.1:7509/v1/contract/web/abc/ line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let text_color_of = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text_color)
+            .expect("element with text_color")
+    };
+    // Switch theme dark -> light and verify mounted memoized timestamp updates its palette color.
+    let dark_color = text_color_of(&rt, "time-theme-119");
+    rt.update(|s, _| s.chat.set_theme(super::style::Mode::Light));
+    rt.frame(1.0 / 60.0);
+    let light_color = text_color_of(&rt, "time-theme-119");
+    assert_ne!(
+        dark_color, light_color,
+        "memoized history row must repaint with light palette when theme toggles"
+    );
+    // Scroll to the top (unmounted virtual rows) and ensure scroll-only remounts use light theme.
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    rt.update(move |_, tx| tx.scroll_to_y(scope, 0.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let top_light_color = text_color_of(&rt, "time-theme-0");
+    assert_eq!(
+        top_light_color, light_color,
+        "scroll-remounted virtual row must use the active light palette"
+    );
+    // Switch node authority and verify markdown cache + memoized rows pick up the new authority.
+    let before_links =
+        super::markdown::strip_with("http://127.0.0.1:7509/v1/contract/web/abc/", true);
+    assert!(before_links.contains("7509"));
+    drop(_guard);
+    let _guard2 = crate::address::use_authority_in_test("127.0.0.1:9999");
+    rt.update(|s, _| s.chat.bump_rooms_rev());
+    rt.frame(1.0 / 60.0);
+    let link_urls: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .filter(|t| t.contains("contract/web/abc"))
+        .collect();
+    assert!(
+        !link_urls.is_empty(),
+        "message containing Freenet link is still rendered after authority switch"
+    );
+}
+
+#[test]
+fn crossing_the_history_virtualization_threshold_preserves_messages() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        for i in 0..65u32 {
+            let mut m = template.clone();
+            m.key = format!("thr-{i}");
+            m.id = base_id + i;
+            m.time = base_time + i + 1;
+            m.text = format!("threshold line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    assert!(rt.find("row-thr-64").is_some());
+    // Cross from <= 80 into > 80 (virtualized).
+    rt.update(|s, _| {
+        s.chat.edit_rooms(|rooms| {
+            let r = &mut rooms[0];
+            let template = r.messages.last().unwrap().clone();
+            let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            let base_time = template.time;
+            for i in 65..100u32 {
+                let mut m = template.clone();
+                m.key = format!("thr-{i}");
+                m.id = base_id + i;
+                m.time = base_time + i + 1;
+                m.text = format!("threshold line {i}");
+                m.md = m.text.clone();
+                r.messages.push(m);
+            }
+        });
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("row-thr-99").is_some(),
+        "newest message stays visible after crossing above the virtualization threshold"
+    );
+    // Shrink back below <= 80 (non-virtualized).
+    rt.update(|s, _| {
+        s.chat.edit_rooms(|rooms| {
+            rooms[0].messages.truncate(50);
+        });
+    });
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let last_key = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .key
+        .clone();
+    assert!(
+        rt.find(&format!("row-{last_key}")).is_some(),
+        "newest message stays visible after shrinking back below the virtualization threshold"
     );
 }

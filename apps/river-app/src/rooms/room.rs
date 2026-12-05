@@ -90,6 +90,12 @@ impl LiveRoom {
         self.state_rev
     }
 
+    /// Bump `state_rev` after direct `stored.room_state` mutation in unit tests.
+    #[cfg(test)]
+    pub(crate) fn bump_state_rev(&mut self) {
+        self.state_rev = next_state_rev();
+    }
+
     pub fn key(&self) -> String {
         bs58::encode(self.stored.owner_vk.to_bytes()).into_string()
     }
@@ -212,15 +218,11 @@ impl LiveRoom {
     /// What a reply to `m` carries: its id, its author's name and the start of what it says.
     /// Used both to build a reply and to measure a draft, so the two cannot differ.
     pub fn reply_wrap(&self, m: &AuthorizedMessageV1) -> model::ReplyWrap {
-        model::ReplyWrap {
-            id: m.id(),
-            author_name: self.member_name(m.message.author),
-            preview: self
-                .shown_text(m)
-                .chars()
-                .take(model::REPLY_WRAP_CHARS)
-                .collect(),
-        }
+        reply_wrap_from_parts(
+            m.id(),
+            self.member_name(m.message.author),
+            &self.shown_text(m),
+        )
     }
 
     /// A member's name as the conversation shows it.
@@ -768,7 +770,7 @@ impl LiveRoom {
             let mut by_local: HashMap<model::MemberId, &str> =
                 HashMap::with_capacity(members.len());
             for m in &members {
-                by_local.insert(m.id, m.nickname.as_str());
+                by_local.entry(m.id).or_insert(m.nickname.as_str());
             }
             shown
                 .iter()
@@ -795,11 +797,7 @@ impl LiveRoom {
                     .unwrap_or_else(|| self.nickname(m.message.author, me));
                 (
                     message_key(&m.id()),
-                    model::ReplyWrap {
-                        id: m.id(),
-                        author_name,
-                        preview: text.chars().take(model::REPLY_WRAP_CHARS).collect(),
-                    },
+                    reply_wrap_from_parts(m.id(), author_name, text),
                 )
             })
             .collect();
@@ -1052,6 +1050,20 @@ pub(crate) fn is_hidden(c: char) -> bool {
             '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
             | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Single builder for [`model::ReplyWrap`], shared by [`LiveRoom::reply_wrap`] and
+/// [`LiveRoom::view`] so the composer size counter and sent replies stay identical.
+fn reply_wrap_from_parts(
+    id: river_core::room_state::message::MessageId,
+    author_name: String,
+    text: &str,
+) -> model::ReplyWrap {
+    model::ReplyWrap {
+        id,
+        author_name,
+        preview: text.chars().take(model::REPLY_WRAP_CHARS).collect(),
+    }
 }
 
 /// A one-line name: hidden characters dropped, whitespace runs collapsed, trimmed.

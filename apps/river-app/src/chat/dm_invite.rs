@@ -299,6 +299,7 @@ pub(super) fn card(
     };
     let mut c = col()
         .key(format!("dm-invite-{key}"))
+        .animated_changes()
         .w_full()
         .max_w(420.0)
         .px(12.0)

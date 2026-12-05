@@ -2819,9 +2819,9 @@ impl Rooms {
     /// holds and no change of the user's is owed for, and the write drops it only if it still
     /// finds a cutoff below the message. `now_secs` is the time in unix seconds.
     ///
-    /// Run at every tick of the loop, with no memo of what it last saw: what it reads is a few
-    /// entries against one room's messages, and a memo keyed on the room's message count would
-    /// miss a revival when a pair at its cap evicts one message as another lands.
+    /// Gated on an O(rooms) fingerprint of archive state and room `state_rev` values (and time
+    /// when a future-skew-clamped message is pending), so idle 10 Hz ticks do no DM scans while
+    /// any state update (including cap evictions that keep message count constant) re-evaluates.
     fn archive_revival(&mut self, now_secs: u64) {
         if !self.dm_cache.has_archived() {
             self.archive_revival_gate = None;
@@ -2831,19 +2831,15 @@ impl Rooms {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut h = DefaultHasher::new();
             self.dm_cache.archive_rev().hash(&mut h);
-            self.dm_cache.archive_owed().len().hash(&mut h);
-            self.dm_cache.revival_held_len().hash(&mut h);
+            self.dm_cache.archive_state_rev().hash(&mut h);
             self.list.len().hash(&mut h);
             for r in &self.list {
                 r.stored.owner_vk.as_bytes().hash(&mut h);
                 r.state_rev().hash(&mut h);
-                let dms = &r.stored.room_state.direct_messages.messages;
-                dms.len().hash(&mut h);
-                for m in dms {
-                    m.message.sender.0.0.hash(&mut h);
-                    m.message.recipient.0.0.hash(&mut h);
-                    m.message.timestamp.hash(&mut h);
-                }
+                r.stored
+                    .self_verifying_key()
+                    .map(|vk| vk.to_bytes())
+                    .hash(&mut h);
             }
             h.finish()
         };
@@ -3245,24 +3241,23 @@ impl Rooms {
     /// read from the network names, for that recipient. A message merely missing from the room
     /// is never a reason: a room read early has not caught up.
     fn prune_purged_texts(&mut self) {
-        // Nothing to do unless a room state, `network_seen`, or the cache epoch moved: this runs
-        // at every tick of the loop.
+        // Nothing to do unless a room's state, per-room `network_seen` membership, purge count, or
+        // the cache epoch moved: this runs at every tick of the loop in O(rooms).
         let gate = {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut h = DefaultHasher::new();
             self.dm_cache.epoch().hash(&mut h);
-            self.network_seen.len().hash(&mut h);
             self.list.len().hash(&mut h);
             for r in &self.list {
                 r.stored.owner_vk.as_bytes().hash(&mut h);
                 r.state_rev().hash(&mut h);
-                let dms = &r.stored.room_state.direct_messages.messages;
-                dms.len().hash(&mut h);
-                for m in dms {
-                    m.message.sender.0.0.hash(&mut h);
-                    m.message.recipient.0.0.hash(&mut h);
-                    m.message.timestamp.hash(&mut h);
-                }
+                self.network_seen.contains(&r.stored.owner_vk).hash(&mut h);
+                r.stored
+                    .room_state
+                    .direct_messages
+                    .purges
+                    .len()
+                    .hash(&mut h);
             }
             h.finish()
         };

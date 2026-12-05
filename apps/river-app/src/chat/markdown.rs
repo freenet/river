@@ -108,9 +108,24 @@ pub fn strip(text: &str) -> String {
     strip_with(text, true)
 }
 
+/// Clear the thread-local markdown caches (called on session/node switches or room leaves so
+/// plaintext from departed or purged conversations does not remain resident).
+pub(crate) fn clear_caches() {
+    STRIP_HTML_CACHE.with(|c| c.borrow_mut().clear());
+    STRIP_PLAIN_CACHE.with(|c| c.borrow_mut().clear());
+    RENDER_PREP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.breaks.clear();
+        c.plain.clear();
+    });
+}
+
 /// [`strip`], with `keep_html` false to leave out raw HTML, which the message renderer does not
 /// draw (message search compares what is drawn).
 pub fn strip_with(text: &str, keep_html: bool) -> String {
+    if text.len() > MAX_SOURCE_BYTES {
+        return text.to_owned();
+    }
     let cache = if keep_html {
         &STRIP_HTML_CACHE
     } else {
@@ -385,6 +400,9 @@ pub fn header_inline(line: &str) -> Option<&str> {
 }
 
 fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
     let authority = crate::address::current_authority();
     if let Some(hit) = RENDER_PREP_CACHE.with(|c| {
         let c = c.borrow();

@@ -268,11 +268,11 @@ pub fn displayed_text(m: &Message) -> String {
 
 /// The search over a whole room.
 pub fn search_room(query: &str, room: &Room) -> Results {
-    let nicknames: std::collections::HashMap<super::model::MemberId, &str> = room
-        .members
-        .iter()
-        .map(|m| (m.id, m.nickname.as_str()))
-        .collect();
+    let mut nicknames: std::collections::HashMap<super::model::MemberId, &str> =
+        std::collections::HashMap::with_capacity(room.members.len());
+    for m in &room.members {
+        nicknames.entry(m.id).or_insert(m.nickname.as_str());
+    }
     let texts: Vec<String> = room.messages.iter().map(displayed_text).collect();
     let items: Vec<Item> = room
         .messages
