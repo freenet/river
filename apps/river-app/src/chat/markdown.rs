@@ -819,30 +819,33 @@ mod tests {
     #[test]
     fn clear_caches_invalidates_current_and_worker_thread_caches() {
         let secret = "purge-sensitive **plaintext** 98765";
-        assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
-        assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
-        assert!(prepare_rendered(secret, true).is_some());
-        assert!(prepare_rendered(secret, false).is_some());
-        assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
-        assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret)));
-        assert!(RENDER_PREP_CACHE.with(|c| {
-            let c = c.borrow();
-            c.breaks.contains_key(secret) && c.plain.contains_key(secret)
-        }));
-
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (go_tx, go_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
-            assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
-            assert!(prepare_rendered(secret, true).is_some());
-            assert!(prepare_rendered(secret, false).is_some());
+        let populate = || {
+            // Retry if a parallel test bumps `CACHE_GEN` mid-setup.
+            for _ in 0..32 {
+                let g0 = CACHE_GEN.load(Ordering::Acquire);
+                assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+                assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
+                assert!(prepare_rendered(secret, true).is_some());
+                assert!(prepare_rendered(secret, false).is_some());
+                if CACHE_GEN.load(Ordering::Acquire) == g0 {
+                    break;
+                }
+            }
             assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
             assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret)));
             assert!(RENDER_PREP_CACHE.with(|c| {
                 let c = c.borrow();
                 c.breaks.contains_key(secret) && c.plain.contains_key(secret)
             }));
+        };
+        let _auth = crate::address::use_authority_in_test("127.0.0.1:7509");
+        populate();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _worker_auth = crate::address::use_authority_in_test("127.0.0.1:7509");
+            populate();
             ready_tx.send(()).unwrap();
             go_rx.recv().unwrap();
             // Next access on the worker thread must notice CACHE_GEN bumped and drop `secret`

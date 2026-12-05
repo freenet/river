@@ -8057,8 +8057,8 @@ fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
     rt.update(move |_, tx| tx.scroll_to_bottom(dm_scope));
     settle(&mut rt);
     assert!(
-        visible(&rt, "dm-row-zdm-120"),
-        "new message mounts cleanly after constant-length DM eviction without keys_version collision"
+        visible(&rt, "dm-group-zdm-120") && visible(&rt, "dm-row-zdm-120"),
+        "new virtual row key and message mount cleanly after constant-length DM eviction without keys_version collision"
     );
 
     // Purging all messages in the open DM thread drops `dm.history_cache` immediately on apply.
