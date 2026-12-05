@@ -154,13 +154,52 @@ use river_app::KeyRecord;
 pub const MANIFEST_URL: &str = "https://freenet.org/river/update/stable/manifest.json";
 pub const CHANNEL: &str = "stable";
 
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const fn decode_pubkey_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let Some(hi) = decode_hex_nibble(bytes[i * 2]) else {
+            return None;
+        };
+        let Some(lo) = decode_hex_nibble(bytes[i * 2 + 1]) else {
+            return None;
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Decoded at compile time into a contiguous 32-byte `.rodata` static so cross-compiled builds
+/// (such as macOS x86_64 on an arm64 runner) can verify the exact 32 key bytes in the binary
+/// without colliding with the ASCII hex copy in `update-authority.toml`.
+#[used]
+static COMPILED_PUBKEY: [u8; 32] = match option_env!("RIVER_UPDATE_PUBKEY_HEX") {
+    Some(hex) => match decode_pubkey_hex(hex) {
+        Some(key) => key,
+        None => PLACEHOLDER_PUBKEY,
+    },
+    None => PLACEHOLDER_PUBKEY,
+};
+
 /// The key this build trusts: `RIVER_UPDATE_PUBKEY_HEX` at build time (64 hex digits, checked
 /// by `build.rs`, which fails the build if it is set and malformed), else the placeholder,
 /// which nothing verifies against.
 pub fn pubkey() -> [u8; 32] {
-    option_env!("RIVER_UPDATE_PUBKEY_HEX")
-        .and_then(|hex| <[u8; 32]>::try_from(::hex::decode(hex).ok()?).ok())
-        .unwrap_or(PLACEHOLDER_PUBKEY)
+    COMPILED_PUBKEY
 }
 
 /// The floors this build starts with: the oldest version and sequence it will accept from a

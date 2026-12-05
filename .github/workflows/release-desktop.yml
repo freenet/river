@@ -170,12 +170,9 @@ jobs:
           echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked -p river-desktop
-      # A real release (a tag) that cannot verify updates can never be updated: fail when the
-      # update key is the placeholder, and when the key compiled into the binary is not the one
-      # committed in apps/desktop/update-pubkey.hex (`--update-status` prints it). Pull requests
-      # and dry runs skip this check.
+      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
+      # step, so verify the compiled binary carries that exact key on every run.
       - name: Check the build has an update key
-        if: github.ref_type == 'tag'
         run: |
           if ! status=$(target/release/river --update-status); then
             echo "$status"
@@ -230,7 +227,7 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps
           shared-key: ${{ matrix.os == 'ubuntu-latest' && 'apps-desktop' || 'apps-other-platforms' }}
@@ -266,12 +263,9 @@ jobs:
           echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
       - name: Build arm64
         run: cargo build --release --locked -p river-desktop --target aarch64-apple-darwin
-      # A real release (a tag) that cannot verify updates can never be updated: fail when the
-      # update key is the placeholder, and when the key compiled into the binary is not the one
-      # committed in apps/desktop/update-pubkey.hex (`--update-status` prints it). Pull requests
-      # and dry runs skip this check.
+      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
+      # step, so verify the compiled binary carries that exact key on every run.
       - name: Check the build has an update key
-        if: github.ref_type == 'tag'
         run: |
           if ! status=$(target/aarch64-apple-darwin/release/river --update-status); then
             echo "$status"
@@ -321,9 +315,9 @@ jobs:
       - name: Build x86_64
         run: cargo build --release --locked -p river-desktop --target x86_64-apple-darwin
       # The arm64 runner cannot execute x86_64 binaries, so verify the exact 32 committed key
-      # bytes are embedded in the cross-compiled slice.
+      # bytes (decoded at compile time into `COMPILED_PUBKEY`) are embedded in the cross-compiled
+      # slice. Runs on PRs, dry runs, and tags so the check itself is exercised before release.
       - name: Check the build has an update key
-        if: github.ref_type == 'tag'
         run: |
           expected=$(cat desktop/update-pubkey.hex)
           python3 - "$expected" target/x86_64-apple-darwin/release/river <<'PY'
@@ -425,12 +419,9 @@ jobs:
           echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked -p river-desktop
-      # A real release (a tag) that cannot verify updates can never be updated: fail when the
-      # update key is the placeholder, and when the key compiled into the binary is not the one
-      # committed in apps/desktop/update-pubkey.hex (`--update-status` prints it). Pull requests
-      # and dry runs skip this check.
+      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
+      # step, so verify the compiled binary carries that exact key on every run.
       - name: Check the build has an update key
-        if: github.ref_type == 'tag'
         run: |
           if ! status=$(target/release/river --update-status); then
             echo "$status"
