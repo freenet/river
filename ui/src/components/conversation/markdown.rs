@@ -4632,9 +4632,9 @@ mod description_header_tests {
             "space only in first half falls back to exact char limit"
         );
         assert_eq!(
-            truncate_accessible_snippet("the quick brown fox jumps over the lazy dog", 20),
+            truncate_accessible_snippet("the quick brown fox jumps over the lazy dog", 22),
             "the quick brown fox\u{2026}",
-            "breaks on a word boundary when one is in the second half"
+            "mid-word cut backtracks to a word boundary in the second half"
         );
         assert_eq!(
             truncate_accessible_snippet("abcdefghijklmnop", 6),
@@ -4642,9 +4642,14 @@ mod description_header_tests {
             "falls back to exact char limit when no word boundary"
         );
         assert_eq!(
-            truncate_accessible_snippet("こんにちは世界 テスト文字列", 8),
+            truncate_accessible_snippet("こんにちは世界 テスト文字列", 10),
             "こんにちは世界\u{2026}",
-            "multi-byte UTF-8 truncates on char counts without panicking"
+            "multi-byte mid-word cut backtracks cleanly on char counts"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("あいう 超長い文字列だ", 10),
+            "あいう 超長い文字列\u{2026}",
+            "multi-byte space in first half by char count (but past half in bytes) does not backtrack"
         );
         assert_eq!(
             truncate_accessible_snippet("🎉🔥🚀✨💡🎯🌟", 4),
@@ -4674,6 +4679,16 @@ mod description_header_tests {
         assert_eq!(
             accessible_message_snippet("| Name | Score |\n| --- | --- |\n| Alice | 10 |", &names),
             "Name Score Alice 10"
+        );
+        assert_eq!(
+            clean_reply_preview("```\ncode()\n```\n\nafter", &names),
+            "code() after",
+            "leading code block adds no leading space and separates following paragraph"
+        );
+        assert_eq!(
+            clean_reply_preview("| Name | Score |\n| --- | --- |\n| Alice | 10 |", &names),
+            "Name Score Alice 10",
+            "stored reply preview separates table cells and rows"
         );
         assert_eq!(
             accessible_message_snippet("---", &names),

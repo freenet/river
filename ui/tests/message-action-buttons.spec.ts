@@ -13,6 +13,7 @@ import {
   footerLayout,
   inlineFooter,
   keyboardFocus,
+  narrowLayout,
   openRoomWithComposer,
   reactTo,
   revealFooter,
@@ -133,6 +134,13 @@ test.describe("Message footer", () => {
     await page.getByTestId("edit-save-button").click();
     const edited = committedRow(page, "own footer, edited");
     await expect(edited).toHaveCount(1);
+    if (await narrowLayout(page)) {
+      await expect(edited.getByTestId("mobile-message-actions-entry")).toHaveAccessibleName(
+        /^Message options for .+: own footer, edited$/,
+      );
+    } else {
+      await expect(edited.getByTestId("message-edit-button")).toHaveAccessibleName("Edit message: own footer, edited");
+    }
 
     // Delete asks first: Cancel keeps the message, Delete removes it.
     await clickFooter(page, edited, "message-delete-button");

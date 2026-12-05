@@ -2486,7 +2486,7 @@ pub fn Conversation() -> Element {
     });
     let on_group_reply = use_callback(move |ctx: ReplyContext| {
         replying_to.set(Some(ctx));
-        let next = *reply_focus_seq.peek() + 1;
+        let next = reply_focus_seq.peek().wrapping_add(1);
         reply_focus_seq.set(next);
     });
     // The mobile message sheet's actions (`mobile_message_sheet.rs`), run

@@ -2,6 +2,8 @@ use crate::components::icons::{
     line_icon, REACT_ICON_PATH, REPLY_TARGET_ICON_PATH, SEND_ICON_PATH,
 };
 use dioxus::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
 use super::emoji_picker::EmojiPicker;
@@ -163,6 +165,63 @@ fn get_message_textarea() -> Option<web_sys::HtmlTextAreaElement> {
         .ok()
 }
 
+fn focus_element_by_id(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+fn focus_is_element(id: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .is_some_and(|active| active.id() == id)
+}
+
+fn focus_is_inside_element(id: &str) -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let Some(container) = doc.get_element_by_id(id) else {
+        return false;
+    };
+    let Some(active) = doc.active_element() else {
+        return false;
+    };
+    container.contains(Some(&active))
+}
+
+/// Compute the live-region status text and `#message-input` `aria-label` for
+/// the current reply state.
+fn composer_reply_status(reply: Option<&ReplyContext>, cancelled: bool) -> (String, String) {
+    match reply {
+        Some(ctx) => {
+            let snippet =
+                truncate_accessible_snippet(&ctx.content_preview, ACCESSIBLE_SNIPPET_MAX_CHARS);
+            let announcement = message_action_label("Replying", "to", &ctx.author_name, &snippet);
+            let author = ctx.author_name.trim();
+            let label = if author.is_empty() {
+                "Reply".to_string()
+            } else {
+                format!("Reply to {author}")
+            };
+            (announcement, label)
+        }
+        None => {
+            let announcement = if cancelled {
+                "Reply cancelled".to_string()
+            } else {
+                String::new()
+            };
+            (announcement, "Message".to_string())
+        }
+    }
+}
+
 /// Message input component that owns its own state.
 /// This isolates keystroke handling from the parent component,
 /// preventing expensive re-renders of the message list on each keystroke.
@@ -190,30 +249,45 @@ pub fn MessageInput(
     let mut mention = use_signal(|| None as Option<MentionAutocomplete>);
     let mut reply_cancelled_notice = use_signal(|| false);
     let mut cancel_focus_seq = use_signal(|| 0u64);
+    let mut emoji_btn_focus_seq = use_signal(|| 0u64);
 
-    // Move focus to `#message-input` AFTER Dioxus commits the updated
-    // `aria-label` to the DOM (both when starting/switching a reply and when
-    // cancelling via the Cancel reply button), so screen readers announce the
-    // new state on focus rather than the stale pre-flush label.
+    // Move focus AFTER Dioxus commits the updated DOM (both when starting or
+    // switching a reply, when cancelling via the Cancel reply button or Escape,
+    // and when Escape closes the emoji picker from inside the picker), so
+    // screen readers announce the updated `aria-label` and never lose focus to
+    // `document.body`. Each cursor is wrapped in `Rc<Cell<u64>>` so `use_hook`
+    // clones the `Rc` handle rather than detaching a fresh `Cell` each render.
     {
-        let applied_reply_seq = use_hook(|| std::cell::Cell::new(*reply_focus_seq.peek()));
-        let applied_cancel_seq = use_hook(|| std::cell::Cell::new(0u64));
+        let applied_reply_seq = use_hook(|| Rc::new(Cell::new(*reply_focus_seq.peek())));
+        let applied_cancel_seq = use_hook(|| Rc::new(Cell::new(0u64)));
+        let applied_emoji_seq = use_hook(|| Rc::new(Cell::new(0u64)));
         use_effect(move || {
             let r_seq = *reply_focus_seq.read();
             let c_seq = *cancel_focus_seq.read();
-            let mut should_focus = false;
+            let e_seq = *emoji_btn_focus_seq.read();
+            let mut focus_textarea = false;
             if r_seq != applied_reply_seq.get() {
                 applied_reply_seq.set(r_seq);
-                should_focus = true;
+                if reply_cancelled_notice.try_peek().is_ok_and(|n| *n) {
+                    if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                        *n = false;
+                    }
+                }
+                focus_textarea = true;
             }
             if c_seq != applied_cancel_seq.get() {
                 applied_cancel_seq.set(c_seq);
-                should_focus = true;
+                focus_textarea = true;
             }
-            if should_focus {
+            if focus_textarea {
                 if let Some(el) = get_message_textarea() {
                     let _ = el.focus();
                 }
+            } else if e_seq != applied_emoji_seq.get() {
+                applied_emoji_seq.set(e_seq);
+                focus_element_by_id("composer-emoji-button");
+            } else {
+                applied_emoji_seq.set(e_seq);
             }
         });
     }
@@ -239,6 +313,9 @@ pub fn MessageInput(
     let handle_emoji_select = move |emoji: String| {
         let current = message_text.peek().to_string();
         message_text.set(format!("{}{}", current, emoji));
+        if *reply_cancelled_notice.peek() {
+            reply_cancelled_notice.set(false);
+        }
     };
 
     // Once per render, for the counter and Send; `send_message` re-measures on click.
@@ -249,33 +326,8 @@ pub fn MessageInput(
     );
     let over_limit = encoded_bytes > max_message_size;
 
-    let (reply_announcement, composer_aria_label) = {
-        let reply = replying_to.read();
-        let cancelled = *reply_cancelled_notice.read();
-        match reply.as_ref() {
-            Some(ctx) => {
-                let snippet =
-                    truncate_accessible_snippet(&ctx.content_preview, ACCESSIBLE_SNIPPET_MAX_CHARS);
-                let announcement =
-                    message_action_label("Replying", "to", &ctx.author_name, &snippet);
-                let author = ctx.author_name.trim();
-                let label = if author.is_empty() {
-                    "Reply".to_string()
-                } else {
-                    format!("Reply to {author}")
-                };
-                (announcement, label)
-            }
-            None => {
-                let announcement = if cancelled {
-                    "Reply cancelled".to_string()
-                } else {
-                    String::new()
-                };
-                (announcement, "Message".to_string())
-            }
-        }
-    };
+    let (reply_announcement, composer_aria_label) =
+        composer_reply_status(replying_to.read().as_ref(), *reply_cancelled_notice.read());
 
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
@@ -296,8 +348,52 @@ pub fn MessageInput(
                 onclick: move |_| crate::util::defer(move || mention.set(None)),
             }
         }
-        div { class: "flex-shrink-0 bg-panel relative z-50",
+        div {
+            class: "flex-shrink-0 bg-panel relative z-50",
             "data-testid": "message-composer",
+            // Escape anywhere inside the composer follows:
+            // @mention dropdown (handled first on textarea with stop_propagation)
+            // -> emoji picker (restoring focus to the emoji button if focus was inside)
+            // -> active reply (announcing cancellation and returning focus to the textarea).
+            onkeydown: move |evt: KeyboardEvent| {
+                if evt.key() != Key::Escape {
+                    return;
+                }
+                if show_emoji_picker.try_peek().is_ok_and(|open| *open) {
+                    evt.prevent_default();
+                    let return_to_emoji_btn = focus_is_inside_element("composer-emoji-picker");
+                    crate::util::defer(move || {
+                        if let Ok(mut open) = show_emoji_picker.try_write() {
+                            *open = false;
+                        }
+                        if return_to_emoji_btn {
+                            if let Ok(mut seq) = emoji_btn_focus_seq.try_write() {
+                                *seq = seq.wrapping_add(1);
+                            }
+                        }
+                    });
+                    return;
+                }
+                if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
+                    evt.prevent_default();
+                    let focus_textarea = !focus_is_element("message-input");
+                    crate::util::defer(move || {
+                        if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
+                            if let Ok(mut r) = replying_to.try_write() {
+                                *r = None;
+                            }
+                            if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                                *n = true;
+                            }
+                            if focus_textarea {
+                                if let Ok(mut seq) = cancel_focus_seq.try_write() {
+                                    *seq = seq.wrapping_add(1);
+                                }
+                            }
+                        }
+                    });
+                }
+            },
             // Spans the conversation column (`.conversation-column`, centred
             // on a wide window), on the header's left edge otherwise.
             div { class: "px-3 md:px-5 pt-1 pb-3 md:pb-[18px] conversation-column",
@@ -334,10 +430,17 @@ pub fn MessageInput(
                                     "aria-label": "Cancel reply",
                                     onclick: move |_| {
                                         crate::util::defer(move || {
-                                            replying_to.set(None);
-                                            reply_cancelled_notice.set(true);
-                                            let next = *cancel_focus_seq.peek() + 1;
-                                            cancel_focus_seq.set(next);
+                                            if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
+                                                if let Ok(mut r) = replying_to.try_write() {
+                                                    *r = None;
+                                                }
+                                                if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                                                    *n = true;
+                                                }
+                                                if let Ok(mut seq) = cancel_focus_seq.try_write() {
+                                                    *seq = seq.wrapping_add(1);
+                                                }
+                                            }
                                         });
                                     },
                                     span { "aria-hidden": "true", "\u{00d7}" }
@@ -360,14 +463,9 @@ pub fn MessageInput(
                     // Emoji picker button and popup
                     div {
                         class: "relative flex-shrink-0 mb-1",
-                        onkeydown: move |evt: KeyboardEvent| {
-                            if evt.key() == Key::Escape && *show_emoji_picker.peek() {
-                                evt.prevent_default();
-                                crate::util::defer(move || show_emoji_picker.set(false));
-                            }
-                        },
                         button {
                             r#type: "button",
+                            id: "composer-emoji-button",
                             "data-testid": "composer-emoji-button",
                             class: "inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted hover:text-text hover:bg-surface-hover transition-colors",
                             title: "Insert emoji",
@@ -383,6 +481,7 @@ pub fn MessageInput(
                         // Emoji picker popup (appears above the button)
                         if show_emoji_picker() {
                             div {
+                                id: "composer-emoji-picker",
                                 "data-testid": "composer-emoji-picker",
                                 class: "absolute bottom-full left-0 mb-2",
                                 EmojiPicker {
@@ -454,23 +553,8 @@ pub fn MessageInput(
                                     mention,
                                     auto_resize_message_input,
                                 ) {
+                                    evt.stop_propagation();
                                     return;
-                                }
-                                // Escape closes an open emoji picker first, otherwise cancels an active reply.
-                                if key == Key::Escape {
-                                    if *show_emoji_picker.peek() {
-                                        evt.prevent_default();
-                                        crate::util::defer(move || show_emoji_picker.set(false));
-                                        return;
-                                    }
-                                    if replying_to.peek().is_some() {
-                                        evt.prevent_default();
-                                        crate::util::defer(move || {
-                                            replying_to.set(None);
-                                            reply_cancelled_notice.set(true);
-                                        });
-                                        return;
-                                    }
                                 }
                                 // Enter without Shift sends the message
                                 // Shift+Enter creates a new line (default textarea behavior)
@@ -599,5 +683,35 @@ mod tests {
         // the match into a single arm.
         assert!(measure_draft("hi", Some(&reply_ctx()), false) > measure_draft("hi", None, false));
         assert!(measure_draft("hi", None, true) > measure_draft("hi", None, false));
+    }
+
+    #[test]
+    fn composer_reply_status_handles_active_empty_author_cancelled_and_idle() {
+        assert_eq!(
+            composer_reply_status(None, false),
+            (String::new(), "Message".to_string())
+        );
+        assert_eq!(
+            composer_reply_status(None, true),
+            ("Reply cancelled".to_string(), "Message".to_string())
+        );
+        let ctx = reply_ctx();
+        assert_eq!(
+            composer_reply_status(Some(&ctx), true),
+            (
+                "Replying to Alice: préview 🎉 of the quoted message".to_string(),
+                "Reply to Alice".to_string()
+            ),
+            "active reply takes precedence over a prior cancelled flag"
+        );
+        let empty_author = ReplyContext {
+            message_id: ctx.message_id.clone(),
+            author_name: "   ".to_string(),
+            content_preview: "orphan text".to_string(),
+        };
+        assert_eq!(
+            composer_reply_status(Some(&empty_author), false),
+            ("Replying: orphan text".to_string(), "Reply".to_string())
+        );
     }
 }
