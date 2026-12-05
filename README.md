@@ -81,20 +81,26 @@ Those systems decentralize to different degrees, but each keeps servers somewher
 - Public rooms and private rooms (end-to-end encrypted)
 - One-click invite links
 - Invitation-tree moderation (manage or ban anyone you invited, or anyone downstream)
-- Runs in the browser, on desktop and mobile
+- Native desktop app (Windows, macOS, and Linux) and browser UI
 - Scriptable from the command line with `riverctl` (useful for bots and AI agents)
 
 ## Getting started
 
-The only thing you need to use River is Freenet. There is no River server to sign up for and no
-account to create.
+There is no River server to sign up for and no account to create. Pick whichever way suits you:
 
-1. Install Freenet by following the [quickstart guide](https://freenet.org/quickstart/).
-2. Click the invite link on that page to join the official River room.
+- **Desktop app (Windows, macOS, Linux):** Download a prebuilt release from
+  [freenet.org/river/#desktop](https://freenet.org/river/#desktop) (signed, notarized macOS DMG,
+  signed Windows installer, or Linux `install.sh` and tarball). If Freenet is not running yet, the
+  app offers to install it for you, and installed copies apply signed self-updates. See
+  [apps/desktop/README.md](apps/desktop/README.md) for setup details and troubleshooting.
+- **Browser on your own Freenet node:** Install Freenet by following the
+  [quickstart guide](https://freenet.org/quickstart/), then click the invite link on that page to
+  open River in your browser.
+- **Try without installing:** Open [freenet.org/try/](https://freenet.org/try/) to join the
+  official room in your browser on a hosted peer.
 
-River opens in your browser and works on both desktop and mobile. From there you can create your
-own rooms and share their invite links. To join someone else's room you need an invitation from a
-current member.
+From River you can create your own rooms and share their invite links. To join someone else's room
+you need an invitation from a current member.
 
 ## Command-line client (optional)
 
@@ -104,7 +110,9 @@ needs the [Rust toolchain](https://rustup.rs/). Install it with `cargo install r
 
 ## Building from source
 
-You only need this to work on River itself. Using River needs nothing but Freenet (above).
+You only need this to work on River itself. To use River, download the
+[desktop app](https://freenet.org/river/#desktop) or install Freenet (above). For building the
+native desktop app from source, see [apps/desktop/README.md](apps/desktop/README.md#building-from-source).
 
 1. Install dependencies:
 
