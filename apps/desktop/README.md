@@ -5,14 +5,33 @@ This is a native desktop app for [River](../../README.md), the decentralized gro
 UI: it talks to your Freenet node directly, and it uses the same rooms, invite codes and identity
 export format as the web UI.
 
-It is an early version that you build from source today. It already covers rooms, messages, replies,
-reactions, direct messages, invitations, search, notifications with Do not disturb, running in the
-tray, and settings. **Please build it, try it, and tell us what breaks.** The checklist and the
-reporting steps are below.
+It is an early preview release with signed prebuilt downloads for Windows, macOS, and Linux, and
+built-in self-updates. It covers rooms, messages, replies, reactions, direct messages, invitations,
+search, notifications with Do not disturb, running in the tray, and settings. **Please try it and
+tell us what breaks.**
 
-## Requirements
+## Download
 
-You need three things on every system:
+Get the latest prebuilt release from **[freenet.org/river/#desktop](https://freenet.org/river/#desktop)**:
+
+- **macOS (Apple silicon and Intel):** Signed, notarized `.dmg`. Open it and drag River into
+  Applications.
+- **Windows (x86_64):** Signed self-installing `.exe`. Run it to install into
+  `%LOCALAPPDATA%\Programs\River` (or run without installing).
+- **Linux (x86_64):** Run the one-line installer from
+  [freenet.org/river/#desktop](https://freenet.org/river/#desktop), or download the `.tar.gz`
+  tarball. Needs a Vulkan-capable GPU driver; `libfontconfig1` (`fontconfig` on Fedora/Arch) is
+  recommended for system fallback fonts.
+
+All releases and `SHA256SUMS.txt` files are also listed on
+[GitHub Releases](https://github.com/freenet/river/releases) under `river-desktop-v*` tags (the
+repo's "Latest" badge points to `riverctl`, so use the tag list or
+[freenet.org/river/#desktop](https://freenet.org/river/#desktop)). Installed copies check for and
+install signed updates automatically.
+
+## Requirements (building from source)
+
+You only need these if you want to compile River yourself instead of downloading a release above:
 
 - **Rust**, installed with [rustup](https://rustup.rs/). The repository pins its own compiler in
   `apps/rust-toolchain.toml`, and rustup installs it the first time you build.
@@ -23,7 +42,7 @@ You need three things on every system:
 - **A GPU.** River draws with the GPU through wgpu. On Linux that means a driver with Vulkan
   support. Software rendering is only documented for headless screenshots (see Hacking on it).
 
-**Linux** also needs these system libraries. On Debian and Ubuntu:
+**Linux** also needs these system libraries to compile. On Debian and Ubuntu:
 
 ```bash
 sudo apt-get install libxkbcommon-dev libwayland-dev libfontconfig1
@@ -36,7 +55,7 @@ without it but with fewer fonts. On Fedora and Arch the font package is `fontcon
 CI builds and tests macOS and Windows with a plain Rust setup and installs no extra system packages
 there.
 
-## Build and run
+## Building from source
 
 ```bash
 git clone https://github.com/freenet/river
@@ -48,7 +67,7 @@ The first build downloads and compiles Rune and its dependencies and takes a few
 binary is `apps/target/release/river` (`river.exe` on Windows). Check it with:
 
 ```bash
-./target/release/river --version     # prints: river 0.1.0
+./target/release/river --version     # prints the version, e.g. river 0.1.6
 ./target/release/river --node-check  # prints the node it would use, then exits
 ```
 
@@ -221,11 +240,9 @@ The design rules, what the app writes to the node, and how Rune is updated are i
 
 ## Known limits
 
-- There is no published release yet, so there are no installers and no signed builds. Building from
-  source is the way to try it today ([#881](https://github.com/freenet/river/issues/881) tracks the
-  release). The app has an update mechanism for signed releases, but it has nothing to offer until
-  one exists.
-- Linux is the best-tested platform. The macOS and Windows builds are compiled and tested by CI but
-  have had much less use.
+- Linux prebuilt binaries are x86_64 only today (no Linux aarch64 release binary yet; ARM64 Linux
+  users can build from source above).
+- Linux is the best-tested platform. The macOS and Windows builds are signed, notarized/verified, and
+  tested by CI, but have had less real-world mileage than Linux.
 - On Windows, a River started from PowerShell does not stop with Ctrl+C
   ([#966](https://github.com/freenet/river/issues/966)).
