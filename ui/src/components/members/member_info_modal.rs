@@ -688,7 +688,7 @@ pub fn MemberInfoModal() -> Element {
                         // Keyed single-item loop: Dioxus 0.7 only remounts a component on
                         // key change inside an iterated fragment, ensuring local signals
                         // (temp_nickname) reset when switching members via InvitedByField.
-                        for member_key in [member_id_str.clone()] {
+                        for member_key in [member_id.0 .0] {
                             NicknameField {
                                 key: "{member_key}",
                                 member_info: member_info.clone(),
@@ -838,7 +838,7 @@ pub fn MemberInfoModal() -> Element {
 
                                 div { class: "mt-4 flex items-start gap-3",
                                     if ban_refusal.is_none() {
-                                        for member_key in [member_id_str.clone()] {
+                                        for member_key in [member_id.0 .0] {
                                             BanButton {
                                                 key: "{member_key}",
                                                 member_to_ban: member_id,
@@ -860,7 +860,7 @@ pub fn MemberInfoModal() -> Element {
                                     // Deputize / revoke-deputy (#410). Any non-owner
                                     // member (except self) may be deputized; the action
                                     // hides itself when the viewer lacks authority.
-                                    for member_key in [member_id_str.clone()] {
+                                    for member_key in [member_id.0 .0] {
                                         DeputyButton {
                                             key: "{member_key}",
                                             target: member_id,

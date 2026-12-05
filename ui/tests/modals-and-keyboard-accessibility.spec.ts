@@ -113,13 +113,17 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
       .locator('[data-testid="notification-mode-option"][aria-pressed="false"]')
       .first();
     const chosenLabel = (await inactiveOption.textContent())?.trim() ?? "";
+    expect(chosenLabel.length).toBeGreaterThan(0);
     await inactiveOption.click();
     await expect(page.getByTestId("notification-modal")).toHaveCount(0, { timeout: 5_000 });
     await page.getByTestId("notification-bell-button").click();
     await expect(page.getByTestId("notification-modal")).toBeVisible({ timeout: 5_000 });
     await expect(
       page.locator('[data-testid="notification-mode-option"][aria-pressed="true"]'),
-    ).toContainText(chosenLabel.slice(0, 12));
+    ).toHaveText(chosenLabel);
+    await expect(
+      page.locator('[data-testid="notification-mode-option"][aria-pressed="false"]'),
+    ).toHaveCount(modeCount - 1);
     await page.getByTestId("notification-modal-close").click();
     await expect(page.getByTestId("notification-modal")).toHaveCount(0);
 
@@ -171,19 +175,20 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     const memberIdInput = page.getByTestId("member-info-id-input");
     const beforeSwitchId = await memberIdInput.inputValue();
     const nicknameDisplayInput = modal.locator("input").first();
-    const beforeSwitchNickname = await nicknameDisplayInput.inputValue();
     const inviterBtn = modal
       .locator("div.mb-4")
       .filter({ hasText: "Invited by" })
       .getByRole("button")
       .first();
     await expect(inviterBtn).toBeVisible();
+    const expectedInviterName = (await inviterBtn.textContent())?.trim() ?? "";
+    expect(expectedInviterName.length).toBeGreaterThan(0);
     await inviterBtn.focus();
     await expect(inviterBtn).toBeFocused();
     await page.keyboard.press("Enter");
-    // Wait for the member switch to commit (ID and NicknameField update) BEFORE checking focus return.
+    // Wait for the member switch to commit (ID and NicknameField match the inviter) BEFORE checking focus return.
     await expect(memberIdInput).not.toHaveValue(beforeSwitchId, { timeout: 5_000 });
-    await expect(nicknameDisplayInput).not.toHaveValue(beforeSwitchNickname, { timeout: 5_000 });
+    await expect(nicknameDisplayInput).toHaveValue(expectedInviterName, { timeout: 5_000 });
     await waitForMemberInfoBackdropFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
@@ -213,6 +218,10 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await waitForMemberInfoBackdropFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
+    // Verify the Enter save persisted to room state (non-vacuous against local temp_nickname).
+    await expect(
+      memberRows(page).filter({ has: page.getByTestId("member-list-self") }).first(),
+    ).toContainText(editedNickname, { timeout: 5_000 });
     expect(panics).toEqual([]);
   });
 

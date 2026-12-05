@@ -940,41 +940,76 @@ fn aria_name_value_is_valid(val: &[Token], is_labelledby: bool) -> bool {
             eval_match_expr_with(val, 0, |arm| aria_name_value_is_valid(arm, is_labelledby));
         return ok && end == val.len();
     }
-    // `cond.then_some(...)` / `cond.then(...)` can produce `None` unless followed
-    // by `.unwrap_or(...)` / `.unwrap_or_else(...)` where both the `Some` payload
-    // and the fallback argument are themselves valid accessible names.
-    let mut then_pos = None;
-    let mut unwrap_pos = None;
+    // Top-level `.then_some(...)` / `.then(...)` produces `Option` (which can be
+    // `None`) unless immediately followed at top-level depth by `.unwrap_or(...)` /
+    // `.unwrap_or_else(...)` where both the `Some` payload and the fallback argument
+    // are themselves valid accessible names. Scanning only at top-level depth avoids
+    // rejecting valid `format!("Close{}", cond.then_some(" (unsaved)").unwrap_or(""))`
+    // and avoids being fooled by a nested `.unwrap_or(...)` inside `.then_some(...)`.
+    let mut top_level_then: Option<usize> = None;
+    let mut top_level_unwrap: Option<usize> = None;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for (idx, tok) in val.iter().enumerate() {
         match &tok.kind {
-            TokenKind::Ident(m) if m == "then_some" || m == "then" => {
-                if then_pos.is_none() {
-                    then_pos = Some(idx);
+            TokenKind::LParen => paren_depth += 1,
+            TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+            TokenKind::LBrace => brace_depth += 1,
+            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+            TokenKind::Ident(m)
+                if paren_depth == 0
+                    && brace_depth == 0
+                    && bracket_depth == 0
+                    && idx > 0
+                    && matches!(val[idx - 1].kind, TokenKind::Other('.')) =>
+            {
+                if m == "then_some" || m == "then" {
+                    top_level_then = Some(idx);
+                } else if m == "unwrap_or" || m == "unwrap_or_else" {
+                    top_level_unwrap = Some(idx);
                 }
-            }
-            TokenKind::Ident(m) if m == "unwrap_or" || m == "unwrap_or_else" => {
-                unwrap_pos = Some(idx);
             }
             _ => {}
         }
     }
-    if let Some(tp) = then_pos {
-        let Some(up) = unwrap_pos else {
+    if let Some(tp) = top_level_then {
+        let Some(up) = top_level_unwrap else {
             return false;
         };
-        if up <= tp {
+        let open_tp = tp + 1;
+        if open_tp >= val.len() || !matches!(val[open_tp].kind, TokenKind::LParen) {
             return false;
         }
-        let validate_call_arg = |call_idx: usize| -> bool {
-            let open = call_idx + 1;
-            if open >= val.len() || !matches!(val[open].kind, TokenKind::LParen) {
-                return false;
-            }
-            let Some(close) = find_matching_paren(val, open) else {
-                return false;
-            };
+        let Some(close_tp) = find_matching_paren(val, open_tp) else {
+            return false;
+        };
+        // Require `.unwrap_or`/`.unwrap_or_else` to directly chain after `then_some(...)`/`then(...)`
+        // (rejecting nested `.unwrap_or(...)`, intermediate `.map(...)`, or trailing `.then_some(...)`).
+        if up != close_tp + 2 || !matches!(val[close_tp + 1].kind, TokenKind::Other('.')) {
+            return false;
+        }
+        let open_up = up + 1;
+        if open_up >= val.len() || !matches!(val[open_up].kind, TokenKind::LParen) {
+            return false;
+        }
+        let Some(close_up) = find_matching_paren(val, open_up) else {
+            return false;
+        };
+        if close_up + 1 != val.len() {
+            return false;
+        }
+        let validate_call_arg = |open: usize, close: usize| -> bool {
             let mut inner = &val[open + 1..close];
-            // Strip closure parameter list `|| expr` / `|...| expr` for `then` / `unwrap_or_else`.
+            // Strip optional `move` and closure parameter list `|| expr` / `|...| expr`.
+            if inner
+                .first()
+                .is_some_and(|t| matches!(&t.kind, TokenKind::Ident(k) if k == "move"))
+            {
+                inner = &inner[1..];
+            }
             if inner
                 .first()
                 .is_some_and(|t| matches!(t.kind, TokenKind::Other('|')))
@@ -988,7 +1023,7 @@ fn aria_name_value_is_valid(val: &[Token], is_labelledby: bool) -> bool {
             }
             aria_name_value_is_valid(inner, is_labelledby)
         };
-        return validate_call_arg(tp) && validate_call_arg(up);
+        return validate_call_arg(open_tp, close_tp) && validate_call_arg(open_up, close_up);
     }
     if val.len() >= 4
         && matches!(&val[0].kind, TokenKind::Ident(f) if f == "format")
@@ -1677,31 +1712,37 @@ fn scanner_catches_unlabelled_icon_symbol_and_empty_buttons() {
     assert_eq!(good_count, 8);
     assert!(good_violations.is_empty(), "{good_violations:?}");
 
-    // `.then_some(...)` / `.then(...)` with empty or symbol-only fallback must fail,
-    // while valid both-branch `.unwrap_or(...)` / `.unwrap_or_else(...)` passes.
+    // `.then_some(...)` / `.then(...)` with empty/symbol fallbacks, `move ||`
+    // closures, nested `.unwrap_or`, `.unwrap_or_default()`, or trailing `.then_some`
+    // must fail; valid both-branch chains and nested `.then_some` inside `format!` pass.
     let bad_then = r##"
         fn view() -> Element {
             rsx! {
                 button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or(""), "✕" }
                 button { r#type: "button", "aria-label": cond.then_some("").unwrap_or("Close"), "✕" }
                 button { r#type: "button", "aria-label": cond.then(|| "Open").unwrap_or_else(|| "✕"), "✕" }
+                button { r#type: "button", "aria-label": cond.then(move || "Open").unwrap_or_else(move || ""), "✕" }
+                button { r#type: "button", "aria-label": cond.then_some(opt.unwrap_or("Close")), "✕" }
+                button { r#type: "button", "aria-label": flag.then_some(true).unwrap_or(false).then_some("Close"), "✕" }
+                button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or_default(), "✕" }
             }
         }
     "##;
     let (bt_count, bt_violations) = audit_source("bad_then.rs", bad_then);
-    assert_eq!(bt_count, 3);
-    assert_eq!(bt_violations.len(), 3, "{bt_violations:?}");
+    assert_eq!(bt_count, 7);
+    assert_eq!(bt_violations.len(), 7, "{bt_violations:?}");
 
     let good_then = r##"
         fn view() -> Element {
             rsx! {
-                button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or("Close"), "✕" }
                 button { r#type: "button", "aria-label": cond.then(|| "Open").unwrap_or_else(|| "Close"), "✕" }
+                button { r#type: "button", "aria-label": cond.then(move || "Open").unwrap_or_else(move || "Close"), "✕" }
+                button { r#type: "button", "aria-label": format!("Close dialog{}", is_dirty.then_some(" (unsaved)").unwrap_or("")), "✕" }
             }
         }
     "##;
     let (gt_count, gt_violations) = audit_source("good_then.rs", good_then);
-    assert_eq!(gt_count, 2);
+    assert_eq!(gt_count, 3);
     assert!(gt_violations.is_empty(), "{gt_violations:?}");
 }
 
