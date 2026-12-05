@@ -510,7 +510,7 @@ pub fn MemberInfoModal() -> Element {
                 onmounted: move |_| focus_member_info_backdrop(),
                 onkeydown: move |evt: KeyboardEvent| {
                     // Only Escape dismisses the modal; Enter must reach focused
-                    // child buttons (DM, Ban, Deputize, Copy, Nickname) and inputs.
+                    // child buttons (DM, Share invite, InvitedByField, Ban, Deputize) and inputs.
                     if evt.key() == Key::Escape {
                         evt.prevent_default();
                         crate::util::defer(move || {
@@ -685,9 +685,14 @@ pub fn MemberInfoModal() -> Element {
                             }
                         }
 
-                        NicknameField {
-                            key: "{member_id_str}",
-                            member_info: member_info.clone()
+                        // Keyed single-item loop: Dioxus 0.7 only remounts a component on
+                        // key change inside an iterated fragment, ensuring local signals
+                        // (temp_nickname) reset when switching members via InvitedByField.
+                        for member_key in [member_id_str.clone()] {
+                            NicknameField {
+                                key: "{member_key}",
+                                member_info: member_info.clone(),
+                            }
                         }
 
                         div {
@@ -833,30 +838,36 @@ pub fn MemberInfoModal() -> Element {
 
                                 div { class: "mt-4 flex items-start gap-3",
                                     if ban_refusal.is_none() {
-                                        BanButton {
-                                            member_to_ban: member_id,
-                                            can_ban: can_ban,
-                                            // The DECRYPTED, sanitised name — the same
-                                            // value `DeputyButton` gets. This used to
-                                            // pass the raw `SealedBytes`, which Dioxus
-                                            // silently coerced through `Display` (i.e.
-                                            // `to_string_lossy`): the ban dialog showed
-                                            // an unsanitised nickname in the one place
-                                            // a moderator is judging authority, and
-                                            // showed "[Encrypted: N bytes, vN]" instead
-                                            // of a name in private rooms.
-                                            nickname: target_nickname.clone()
+                                        for member_key in [member_id_str.clone()] {
+                                            BanButton {
+                                                key: "{member_key}",
+                                                member_to_ban: member_id,
+                                                can_ban: can_ban,
+                                                // The DECRYPTED, sanitised name — the same
+                                                // value `DeputyButton` gets. This used to
+                                                // pass the raw `SealedBytes`, which Dioxus
+                                                // silently coerced through `Display` (i.e.
+                                                // `to_string_lossy`): the ban dialog showed
+                                                // an unsanitised nickname in the one place
+                                                // a moderator is judging authority, and
+                                                // showed "[Encrypted: N bytes, vN]" instead
+                                                // of a name in private rooms.
+                                                nickname: target_nickname.clone(),
+                                            }
                                         }
                                     }
 
                                     // Deputize / revoke-deputy (#410). Any non-owner
                                     // member (except self) may be deputized; the action
                                     // hides itself when the viewer lacks authority.
-                                    DeputyButton {
-                                        target: member_id,
-                                        viewer_has_authority: viewer_has_authority,
-                                        target_is_my_deputy: target_is_my_deputy,
-                                        nickname: target_nickname.clone(),
+                                    for member_key in [member_id_str.clone()] {
+                                        DeputyButton {
+                                            key: "{member_key}",
+                                            target: member_id,
+                                            viewer_has_authority: viewer_has_authority,
+                                            target_is_my_deputy: target_is_my_deputy,
+                                            nickname: target_nickname.clone(),
+                                        }
                                     }
                                 }
                             }

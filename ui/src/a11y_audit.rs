@@ -941,15 +941,54 @@ fn aria_name_value_is_valid(val: &[Token], is_labelledby: bool) -> bool {
         return ok && end == val.len();
     }
     // `cond.then_some(...)` / `cond.then(...)` can produce `None` unless followed
-    // by `.unwrap_or(...)` / `.unwrap_or_else(...)`.
-    let has_then_opt = val
-        .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Ident(m) if m == "then_some" || m == "then"));
-    let has_unwrap_fallback = val.iter().any(
-        |t| matches!(&t.kind, TokenKind::Ident(m) if m == "unwrap_or" || m == "unwrap_or_else"),
-    );
-    if has_then_opt && !has_unwrap_fallback {
-        return false;
+    // by `.unwrap_or(...)` / `.unwrap_or_else(...)` where both the `Some` payload
+    // and the fallback argument are themselves valid accessible names.
+    let mut then_pos = None;
+    let mut unwrap_pos = None;
+    for (idx, tok) in val.iter().enumerate() {
+        match &tok.kind {
+            TokenKind::Ident(m) if m == "then_some" || m == "then" => {
+                if then_pos.is_none() {
+                    then_pos = Some(idx);
+                }
+            }
+            TokenKind::Ident(m) if m == "unwrap_or" || m == "unwrap_or_else" => {
+                unwrap_pos = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tp) = then_pos {
+        let Some(up) = unwrap_pos else {
+            return false;
+        };
+        if up <= tp {
+            return false;
+        }
+        let validate_call_arg = |call_idx: usize| -> bool {
+            let open = call_idx + 1;
+            if open >= val.len() || !matches!(val[open].kind, TokenKind::LParen) {
+                return false;
+            }
+            let Some(close) = find_matching_paren(val, open) else {
+                return false;
+            };
+            let mut inner = &val[open + 1..close];
+            // Strip closure parameter list `|| expr` / `|...| expr` for `then` / `unwrap_or_else`.
+            if inner
+                .first()
+                .is_some_and(|t| matches!(t.kind, TokenKind::Other('|')))
+            {
+                if let Some(second_bar) = inner[1..]
+                    .iter()
+                    .position(|t| matches!(t.kind, TokenKind::Other('|')))
+                {
+                    inner = &inner[second_bar + 2..];
+                }
+            }
+            aria_name_value_is_valid(inner, is_labelledby)
+        };
+        return validate_call_arg(tp) && validate_call_arg(up);
     }
     if val.len() >= 4
         && matches!(&val[0].kind, TokenKind::Ident(f) if f == "format")
@@ -1637,6 +1676,33 @@ fn scanner_catches_unlabelled_icon_symbol_and_empty_buttons() {
     let (good_count, good_violations) = audit_source("good.rs", good);
     assert_eq!(good_count, 8);
     assert!(good_violations.is_empty(), "{good_violations:?}");
+
+    // `.then_some(...)` / `.then(...)` with empty or symbol-only fallback must fail,
+    // while valid both-branch `.unwrap_or(...)` / `.unwrap_or_else(...)` passes.
+    let bad_then = r##"
+        fn view() -> Element {
+            rsx! {
+                button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or(""), "✕" }
+                button { r#type: "button", "aria-label": cond.then_some("").unwrap_or("Close"), "✕" }
+                button { r#type: "button", "aria-label": cond.then(|| "Open").unwrap_or_else(|| "✕"), "✕" }
+            }
+        }
+    "##;
+    let (bt_count, bt_violations) = audit_source("bad_then.rs", bad_then);
+    assert_eq!(bt_count, 3);
+    assert_eq!(bt_violations.len(), 3, "{bt_violations:?}");
+
+    let good_then = r##"
+        fn view() -> Element {
+            rsx! {
+                button { r#type: "button", "aria-label": cond.then_some("Open").unwrap_or("Close"), "✕" }
+                button { r#type: "button", "aria-label": cond.then(|| "Open").unwrap_or_else(|| "Close"), "✕" }
+            }
+        }
+    "##;
+    let (gt_count, gt_violations) = audit_source("good_then.rs", good_then);
+    assert_eq!(gt_count, 2);
+    assert!(gt_violations.is_empty(), "{gt_violations:?}");
 }
 
 #[test]

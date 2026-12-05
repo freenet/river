@@ -39,18 +39,17 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     page,
   }) => {
     const panics = panicsOf(page);
-    // Stub BarcodeDetector so the QR scan button and its hidden file input mount on Linux desktop browsers.
+    // Stub BarcodeDetector unconditionally (matching invite-qr.spec.ts) so the QR scan
+    // button and its hidden file input always mount regardless of host browser support.
     await page.addInitScript(() => {
-      if (!("BarcodeDetector" in window)) {
-        (window as unknown as { BarcodeDetector: unknown }).BarcodeDetector = class {
-          static async getSupportedFormats() {
-            return ["qr_code"];
-          }
-          async detect() {
-            return [];
-          }
-        };
-      }
+      (window as unknown as { BarcodeDetector: unknown }).BarcodeDetector = class {
+        static async getSupportedFormats() {
+          return ["qr_code"];
+        }
+        async detect() {
+          return [];
+        }
+      };
     });
 
     await page.goto("/");
@@ -109,6 +108,18 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await expect(
       page.locator('[data-testid="notification-mode-option"][aria-pressed="false"]'),
     ).toHaveCount(modeCount - 1);
+    // Selecting an inactive notification mode transfers aria-pressed="true".
+    const inactiveOption = page
+      .locator('[data-testid="notification-mode-option"][aria-pressed="false"]')
+      .first();
+    const chosenLabel = (await inactiveOption.textContent())?.trim() ?? "";
+    await inactiveOption.click();
+    await expect(page.getByTestId("notification-modal")).toHaveCount(0, { timeout: 5_000 });
+    await page.getByTestId("notification-bell-button").click();
+    await expect(page.getByTestId("notification-modal")).toBeVisible({ timeout: 5_000 });
+    await expect(
+      page.locator('[data-testid="notification-mode-option"][aria-pressed="true"]'),
+    ).toContainText(chosenLabel.slice(0, 12));
     await page.getByTestId("notification-modal-close").click();
     await expect(page.getByTestId("notification-modal")).toHaveCount(0);
 
@@ -159,6 +170,8 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await waitForMemberInfoBackdropFocus(page);
     const memberIdInput = page.getByTestId("member-info-id-input");
     const beforeSwitchId = await memberIdInput.inputValue();
+    const nicknameDisplayInput = modal.locator("input").first();
+    const beforeSwitchNickname = await nicknameDisplayInput.inputValue();
     const inviterBtn = modal
       .locator("div.mb-4")
       .filter({ hasText: "Invited by" })
@@ -168,15 +181,20 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await inviterBtn.focus();
     await expect(inviterBtn).toBeFocused();
     await page.keyboard.press("Enter");
-    // Wait for the member switch to commit (ID changes) BEFORE checking focus return.
+    // Wait for the member switch to commit (ID and NicknameField update) BEFORE checking focus return.
     await expect(memberIdInput).not.toHaveValue(beforeSwitchId, { timeout: 5_000 });
+    await expect(nicknameDisplayInput).not.toHaveValue(beforeSwitchNickname, { timeout: 5_000 });
     await waitForMemberInfoBackdropFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
 
-    // Open MemberInfoModal for self (editable NicknameField): pressing Enter in
-    // the nickname input keeps the modal open and returns focus to #member-info-backdrop
+    // Open MemberInfoModal for self (editable NicknameField) in "Your Private Room"
+    // where self is the room owner (never pruned by post_apply_cleanup even if random
+    // example messages pick other authors): editing and pressing Enter saves the
+    // nickname, keeps the modal open, and returns focus to #member-info-backdrop
     // so Escape still closes the modal.
+    await selectListedRoom(page, "Your Private Room");
+    await expect(memberRows(page).first()).toBeVisible({ timeout: 5_000 });
     await memberRows(page)
       .filter({ has: page.getByTestId("member-list-self") })
       .first()
@@ -185,10 +203,13 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await waitForMemberInfoBackdropFocus(page);
     const nicknameInput = modal.locator('input:not([readonly])').first();
     await expect(nicknameInput).toBeVisible();
-    await nicknameInput.focus();
+    const originalNickname = await nicknameInput.inputValue();
+    const editedNickname = `${originalNickname} A11y`;
+    await nicknameInput.fill(editedNickname);
     await expect(nicknameInput).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(modal).toBeVisible();
+    await expect(nicknameInput).toHaveValue(editedNickname);
     await waitForMemberInfoBackdropFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
