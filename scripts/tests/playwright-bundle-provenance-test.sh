@@ -3,7 +3,7 @@
 # Tests that the Playwright job serves output produced by THIS build, not
 # output restored from the `target/` cache.
 #
-# The `ui-playwright-shard` job restores `target/` from a cache, builds with
+# The `ui-playwright-shard` job restores part of `target/` from a cache, builds with
 # `cargo make build-ui-example-no-sync`, and then compares the bundle name in
 # the index on disk with the one served over HTTP. Both names can come from the
 # same restored index if the build leaves it untouched, so the comparison alone
