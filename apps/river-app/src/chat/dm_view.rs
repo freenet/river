@@ -33,7 +33,7 @@
 //!   the window to the background work: a follow-up.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -153,6 +153,9 @@ pub struct DmUi {
     snapshot_rev: u64,
     /// Cached virtual-row plan for the open direct-message thread.
     history_cache: RefCell<Option<Rc<DmHistoryPlan>>>,
+    /// Monotonic `virtual_rows_version` counter so dropping `history_cache` (on purge, eviction,
+    /// or thread close) never recycles an earlier version and collides with Rune's `keys_version`.
+    history_version: Cell<u64>,
 }
 
 /// How old (by the time its sender signed) a direct message may be and still raise a
@@ -332,6 +335,9 @@ impl DmUi {
                         .iter()
                         .any(|m| matches!(m.body, DmBody::Text(_)));
                 };
+                if std::sync::Arc::ptr_eq(old, next) {
+                    return false;
+                }
                 let next_texts: HashSet<&str> = next
                     .messages
                     .iter()
@@ -1388,8 +1394,11 @@ fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
         {
             prev.version
         }
-        Some(prev) => prev.version.wrapping_add(1),
-        None => 1,
+        _ => {
+            let next_v = chat.dm.history_version.get().wrapping_add(1).max(1);
+            chat.dm.history_version.set(next_v);
+            next_v
+        }
     };
     let next = Rc::new(DmHistoryPlan {
         room: shown.room.to_owned(),

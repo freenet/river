@@ -124,7 +124,7 @@ pub fn strip(text: &str) -> String {
 /// room leaves/deletions, or DM purges so plaintext from departed or purged conversations does
 /// not remain resident).
 pub(crate) fn clear_caches() {
-    let next_epoch = CACHE_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let next_epoch = CACHE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     STRIP_HTML_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         c.epoch = next_epoch;
@@ -149,7 +149,7 @@ pub fn strip_with(text: &str, keep_html: bool) -> String {
     if text.len() > MAX_SOURCE_BYTES {
         return text.to_owned();
     }
-    let epoch = CACHE_GEN.load(Ordering::Relaxed);
+    let epoch = CACHE_GEN.load(Ordering::Acquire);
     let cache = if keep_html {
         &STRIP_HTML_CACHE
     } else {
@@ -164,11 +164,16 @@ pub fn strip_with(text: &str, keep_html: bool) -> String {
         return hit;
     }
     let out = strip_with_uncached(text, keep_html);
+    let now_epoch = CACHE_GEN.load(Ordering::Acquire);
     cache.with(|c| {
         let mut c = c.borrow_mut();
-        if c.epoch != epoch {
-            c.epoch = epoch;
+        if c.epoch != now_epoch {
+            c.epoch = now_epoch;
             c.map.clear();
+        }
+        // Skip inserting if a concurrent clear_caches() landed while uncached parsing ran.
+        if now_epoch != epoch {
+            return;
         }
         if c.map.len() >= MAX_CACHE_ENTRIES {
             c.map.clear();
@@ -436,7 +441,7 @@ fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
     if src.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    let epoch = CACHE_GEN.load(Ordering::Relaxed);
+    let epoch = CACHE_GEN.load(Ordering::Acquire);
     let authority = crate::address::current_authority();
     if let Some(hit) = RENDER_PREP_CACHE.with(|c| {
         let c = c.borrow();
@@ -449,13 +454,17 @@ fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
         return hit;
     }
     let prepared = prepare_rendered_uncached(src, keep_breaks).map(Rc::<str>::from);
+    let now_epoch = CACHE_GEN.load(Ordering::Acquire);
     RENDER_PREP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.epoch != epoch || c.authority != authority {
-            c.epoch = epoch;
+        if c.epoch != now_epoch || c.authority != authority {
+            c.epoch = now_epoch;
             c.authority = authority;
             c.breaks.clear();
             c.plain.clear();
+        }
+        if now_epoch != epoch {
+            return;
         }
         let map = if keep_breaks {
             &mut c.breaks
@@ -811,28 +820,59 @@ mod tests {
     fn clear_caches_invalidates_current_and_worker_thread_caches() {
         let secret = "purge-sensitive **plaintext** 98765";
         assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+        assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
+        assert!(prepare_rendered(secret, true).is_some());
+        assert!(prepare_rendered(secret, false).is_some());
         assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+        assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+        assert!(RENDER_PREP_CACHE.with(|c| {
+            let c = c.borrow();
+            c.breaks.contains_key(secret) && c.plain.contains_key(secret)
+        }));
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+            assert_eq!(strip_with(secret, false), "purge-sensitive plaintext 98765");
+            assert!(prepare_rendered(secret, true).is_some());
+            assert!(prepare_rendered(secret, false).is_some());
             assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+            assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+            assert!(RENDER_PREP_CACHE.with(|c| {
+                let c = c.borrow();
+                c.breaks.contains_key(secret) && c.plain.contains_key(secret)
+            }));
             ready_tx.send(()).unwrap();
             go_rx.recv().unwrap();
-            // Next access on the worker thread must notice CACHE_GEN bumped and drop `secret`.
+            // Next access on the worker thread must notice CACHE_GEN bumped and drop `secret`
+            // from every cache.
             assert_eq!(strip("other"), "other");
-            STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret))
+            assert_eq!(strip_with("other", false), "other");
+            assert!(prepare_rendered("other", true).is_some());
+            assert!(prepare_rendered("other", false).is_some());
+            let html = STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret));
+            let plain = STRIP_PLAIN_CACHE.with(|c| c.borrow().map.contains_key(secret));
+            let prep = RENDER_PREP_CACHE.with(|c| {
+                let c = c.borrow();
+                c.breaks.contains_key(secret) || c.plain.contains_key(secret)
+            });
+            html || plain || prep
         });
 
         ready_rx.recv().unwrap();
         clear_caches();
         assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.is_empty()));
+        assert!(STRIP_PLAIN_CACHE.with(|c| c.borrow().map.is_empty()));
+        assert!(RENDER_PREP_CACHE.with(|c| {
+            let c = c.borrow();
+            c.breaks.is_empty() && c.plain.is_empty()
+        }));
         go_tx.send(()).unwrap();
         let still_cached_on_worker = worker.join().unwrap();
         assert!(
             !still_cached_on_worker,
-            "worker thread's STRIP_HTML_CACHE must drop entries after clear_caches()"
+            "worker thread's markdown caches must drop entries after clear_caches()"
         );
     }
 }
