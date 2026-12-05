@@ -88,7 +88,7 @@ test.describe("Message rows", () => {
     const group = groupWith(page, "name opens info");
     const modal = page.getByTestId("member-info-modal");
 
-    await group.getByRole("button", { name: "Test Sender Insert" }).click();
+    await group.getByRole("button", { name: "Test Sender Insert", exact: true }).click();
     await expect(modal).toContainText("Test Sender Insert");
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0);

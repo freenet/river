@@ -9,6 +9,49 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+/// Maximum characters in a short plain-text snippet used inside screen-reader
+/// labels for per-message action buttons (Reply, React, Edit, Delete, etc.).
+pub(super) const ACCESSIBLE_SNIPPET_MAX_CHARS: usize = 60;
+
+/// Collapse whitespace and truncate a plain-text preview to at most `max_chars`
+/// characters for screen-reader labels, breaking on a word boundary when
+/// practical and appending an ellipsis if truncated.
+pub(super) fn truncate_accessible_snippet(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = collapsed.chars();
+    let mut prefix = String::new();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => prefix.push(c),
+            None => return collapsed,
+        }
+    }
+    if chars.next().is_none() {
+        return collapsed;
+    }
+    if let Some(space_idx) = prefix.rfind(' ') {
+        if space_idx >= prefix.len() / 2 {
+            prefix.truncate(space_idx);
+        }
+    }
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}\u{2026}")
+}
+
+/// Short plain-text excerpt of a message for screen-reader button labels.
+/// Mentions are resolved to current sanitized nicknames and markdown is
+/// stripped via [`clean_reply_preview`].
+pub(super) fn accessible_message_snippet(
+    text: &str,
+    member_names: &HashMap<MemberId, String>,
+) -> String {
+    let cleaned = clean_reply_preview(text, member_names);
+    truncate_accessible_snippet(&cleaned, ACCESSIBLE_SNIPPET_MAX_CHARS)
+}
+
 /// Clean a quoted reply-preview snapshot for display: resolve `@[name](rv:id)`
 /// mention tokens to plain `@name` (using each member's *current* nickname, with
 /// the token snapshot as fallback) and strip markdown formatting, so the preview
@@ -70,9 +113,23 @@ fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node {
+            Node::Paragraph(_)
+            | Node::Heading(_)
+            | Node::ListItem(_)
+            | Node::Blockquote(_)
+            | Node::TableRow(_) => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
             Node::Text(t) => out.push_str(&t.value),
             Node::InlineCode(c) => out.push_str(&c.value),
-            Node::Code(c) => out.push_str(&c.value),
+            Node::Code(c) => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(&c.value);
+            }
             // A hard/soft break or thematic break becomes a space so words on
             // separate lines don't run together in the single-line preview.
             Node::Break(_) | Node::ThematicBreak(_) => out.push(' '),
@@ -478,7 +535,7 @@ thread_local! {
     /// history. It is single-threaded (WASM) / per-thread (native tests) and
     /// is pruned each render (`prune_message_html_cache`) to the currently
     /// visible set, so it stays bounded to the current room's messages.
-    static MESSAGE_HTML_CACHE: RefCell<HashMap<MessageId, (u64, String)>> =
+    static MESSAGE_HTML_CACHE: RefCell<HashMap<MessageId, (u64, String, String)>> =
         RefCell::new(HashMap::new());
 }
 
@@ -518,10 +575,37 @@ fn message_html_fingerprint(text: &str, members_fp: u64, self_member_id: Option<
     h.finish()
 }
 
+/// Cached wrapper returning both rendered HTML and the short plain-text
+/// accessible snippet for a message. Both depend on the same fingerprint, so
+/// steady-state room updates avoid re-parsing markdown for unchanged messages.
+pub(super) fn render_message_html_and_snippet_cached(
+    message_id: &MessageId,
+    text: &str,
+    member_names: &HashMap<MemberId, String>,
+    members_fp: u64,
+    self_member_id: Option<MemberId>,
+) -> (String, String) {
+    let fp = message_html_fingerprint(text, members_fp, self_member_id);
+    MESSAGE_HTML_CACHE.with(|cache| {
+        if let Some((cached_fp, html, snippet)) = cache.borrow().get(message_id) {
+            if *cached_fp == fp {
+                return (html.clone(), snippet.clone());
+            }
+        }
+        let html = message_to_html_with_mentions(text, member_names, self_member_id);
+        let snippet = accessible_message_snippet(text, member_names);
+        cache
+            .borrow_mut()
+            .insert(message_id.clone(), (fp, html.clone(), snippet.clone()));
+        (html, snippet)
+    })
+}
+
 /// Cached wrapper around [`message_to_html_with_mentions`]. Returns the cached
 /// HTML on a fingerprint match, otherwise renders it and stores it. The output
 /// is always byte-identical to calling `message_to_html_with_mentions` directly
 /// with the current inputs — the cache only skips redundant re-rendering.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn render_message_html_cached(
     message_id: &MessageId,
     text: &str,
@@ -529,19 +613,14 @@ pub(super) fn render_message_html_cached(
     members_fp: u64,
     self_member_id: Option<MemberId>,
 ) -> String {
-    let fp = message_html_fingerprint(text, members_fp, self_member_id);
-    MESSAGE_HTML_CACHE.with(|cache| {
-        if let Some((cached_fp, html)) = cache.borrow().get(message_id) {
-            if *cached_fp == fp {
-                return html.clone();
-            }
-        }
-        let html = message_to_html_with_mentions(text, member_names, self_member_id);
-        cache
-            .borrow_mut()
-            .insert(message_id.clone(), (fp, html.clone()));
-        html
-    })
+    render_message_html_and_snippet_cached(
+        message_id,
+        text,
+        member_names,
+        members_fp,
+        self_member_id,
+    )
+    .0
 }
 
 /// Drop cached entries for messages no longer visible (e.g. after a room
@@ -4515,5 +4594,41 @@ mod description_header_tests {
                 "{html}"
             );
         }
+    }
+
+    #[test]
+    fn accessible_snippet_collapses_whitespace_strips_markdown_and_truncates() {
+        assert_eq!(
+            truncate_accessible_snippet("  hello\n\t world  ", 60),
+            "hello world"
+        );
+        assert_eq!(truncate_accessible_snippet("   \n\t  ", 60), "");
+        assert_eq!(
+            truncate_accessible_snippet("short text", 10),
+            "short text",
+            "exact length fits without ellipsis"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("the quick brown fox jumps over the lazy dog", 20),
+            "the quick brown fox\u{2026}",
+            "breaks on a word boundary when one is in the second half"
+        );
+        assert_eq!(
+            truncate_accessible_snippet("abcdefghijklmnop", 6),
+            "abcdef\u{2026}",
+            "falls back to exact char limit when no word boundary"
+        );
+        let id = MemberId(freenet_scaffold::util::FastHash(42));
+        let mut names = HashMap::new();
+        names.insert(id, "Ian".to_string());
+        let token = river_core::mention::encode_mention(id, "Old");
+        assert_eq!(
+            accessible_message_snippet(&format!("**Question** for {token} about `NAT`"), &names),
+            "Question for @Ian about NAT"
+        );
+        assert_eq!(
+            accessible_message_snippet("first paragraph\n\nsecond paragraph", &names),
+            "first paragraph second paragraph"
+        );
     }
 }

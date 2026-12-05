@@ -81,7 +81,7 @@ use self::history_scroll::{remember_reading_position, resolve_rendered_range, Re
 use self::history_window::{grown_window, BACKFILL_LEAD_PX, INITIAL_WINDOW_ITEMS};
 use self::markdown::{
     clean_reply_preview, description_to_html, member_names_fingerprint, prune_message_html_cache,
-    render_message_html_cached, running_behind_freenet_gateway,
+    render_message_html_and_snippet_cached, running_behind_freenet_gateway,
 };
 pub(crate) use self::markdown::{message_to_html, room_description_to_html};
 use self::mobile_message_actions::{MobileActionsEntry, RowTarget};
@@ -307,6 +307,8 @@ struct MessageGroup {
 struct GroupedMessage {
     content_text: String,
     content_html: String,
+    /// Short plain-text excerpt for per-message action button `aria-label`s.
+    accessible_snippet: String,
     time: DateTime<Utc>,
     /// The sender's unclamped time, used for display ordering (see
     /// [`NewestKey`]). The clamped `time` still controls presentation and
@@ -798,7 +800,7 @@ fn group_messages(
             .effective_text(message)
             .unwrap_or_else(|| decrypt_message_content(&message.message.content, secrets));
         seen_message_ids.insert(message_id.clone());
-        let content_html = render_message_html_cached(
+        let (content_html, accessible_snippet) = render_message_html_and_snippet_cached(
             &message_id,
             &content_text,
             member_names,
@@ -834,6 +836,7 @@ fn group_messages(
         let grouped_message = GroupedMessage {
             content_text: content_text.clone(),
             content_html,
+            accessible_snippet,
             time: message_time,
             sent_ms,
             time_clamped,
@@ -4146,6 +4149,45 @@ fn reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String
         .collect()
 }
 
+/// Build a disambiguated accessible name for an action targeting a specific
+/// author's message, e.g. `"Reply to Alice: hello world"`.
+pub(super) fn message_action_label(
+    action: &str,
+    preposition: &str,
+    author_name: &str,
+    snippet: &str,
+) -> String {
+    let author = author_name.trim();
+    let snippet = snippet.trim();
+    match (author.is_empty(), snippet.is_empty()) {
+        (false, false) => format!("{action} {preposition} {author}: {snippet}"),
+        (false, true) => format!("{action} {preposition} {author}"),
+        (true, false) => format!("{action}: {snippet}"),
+        (true, true) => action.to_string(),
+    }
+}
+
+/// Build a disambiguated accessible name for an own-message action (`Edit
+/// message`, `Delete message`), e.g. `"Edit message: hello world"`.
+fn own_message_action_label(action: &str, snippet: &str) -> String {
+    let snippet = snippet.trim();
+    if snippet.is_empty() {
+        action.to_string()
+    } else {
+        format!("{action}: {snippet}")
+    }
+}
+
+/// Build an accessible name for the newcomer ban button identifying the author.
+fn ban_newcomer_label(author_name: &str) -> String {
+    let author = author_name.trim();
+    if author.is_empty() {
+        "Ban newcomer".to_string()
+    } else {
+        format!("Ban newcomer {author}")
+    }
+}
+
 /// One author's run of messages. It renders again only when its props change,
 /// not on every render of the conversation: the props compare by value, and the
 /// handlers are `Conversation`'s `use_callback`s, which stay the same. So
@@ -4397,6 +4439,8 @@ fn MessageGroupComponent(
                             own: is_self,
                             can_ban_newcomer,
                             current: user_reaction.clone(),
+                            author_name: group.author_name.clone(),
+                            accessible_snippet: msg.accessible_snippet.clone(),
                         };
                         let tap_target = sheet_target.clone();
 
@@ -4854,6 +4898,22 @@ fn MessageGroupComponent(
                                         let reply_preview_names = preview_names.clone();
                                         let reply_author_name = group.author_name.clone();
                                         let ban_author_name = group.author_name.clone();
+                                        let reply_aria_label = message_action_label(
+                                            "Reply",
+                                            "to",
+                                            &group.author_name,
+                                            &msg.accessible_snippet,
+                                        );
+                                        let ban_aria_label =
+                                            ban_newcomer_label(&group.author_name);
+                                        let edit_aria_label = own_message_action_label(
+                                            "Edit message",
+                                            &msg.accessible_snippet,
+                                        );
+                                        let delete_aria_label = own_message_action_label(
+                                            "Delete message",
+                                            &msg.accessible_snippet,
+                                        );
 
                                         let invoker_target = sheet_target.clone();
 
@@ -5167,7 +5227,7 @@ fn MessageGroupComponent(
                                                         "data-testid": "message-reply-button",
                                                         class: "msg-action",
                                                         title: "Reply",
-                                                        "aria-label": "Reply",
+                                                        "aria-label": "{reply_aria_label}",
                                                         onclick: move |_| {
                                                             let ctx = ReplyContext {
                                                                 message_id: msg_id_for_reply.clone(),
@@ -5187,7 +5247,7 @@ fn MessageGroupComponent(
                                                             "data-testid": "message-ban-newcomer-button",
                                                             class: "msg-action",
                                                             title: "Ban newcomer",
-                                                            "aria-label": "Ban newcomer",
+                                                            "aria-label": "{ban_aria_label}",
                                                             onclick: move |_| {
                                                                 if let Some(room) = CURRENT_ROOM.peek().owner_key {
                                                                     newcomer_ban::request_ban(
@@ -5206,7 +5266,7 @@ fn MessageGroupComponent(
                                                             "data-testid": "message-edit-button",
                                                             class: "msg-action",
                                                             title: "Edit message",
-                                                            "aria-label": "Edit message",
+                                                            "aria-label": "{edit_aria_label}",
                                                             onclick: move |_| {
                                                                 let (t, id) = (current_text.clone(), msg_id_str_for_edit.clone());
                                                                 crate::util::defer(move || {
@@ -5222,7 +5282,7 @@ fn MessageGroupComponent(
                                                             "data-testid": "message-delete-button",
                                                             class: "msg-action",
                                                             title: "Delete message",
-                                                            "aria-label": "Delete message",
+                                                            "aria-label": "{delete_aria_label}",
                                                             onclick: move |_| {
                                                                 let id = msg_id_for_delete.clone();
                                                                 crate::util::defer(move || on_request_delete.call(id));
@@ -5302,6 +5362,33 @@ mod tests {
         let second = hold.press("a", "touch", false).unwrap();
         assert_eq!(hold.fire(first, false), None);
         assert_eq!(hold.fire(second, false), Some("a".to_string()));
+    }
+
+    #[test]
+    fn message_action_labels_disambiguate_author_and_snippet() {
+        assert_eq!(
+            message_action_label("Reply", "to", "Alice", "hello world"),
+            "Reply to Alice: hello world"
+        );
+        assert_eq!(
+            message_action_label("Reply", "to", "Alice", ""),
+            "Reply to Alice"
+        );
+        assert_eq!(
+            message_action_label("React", "to", " ", "hello"),
+            "React: hello"
+        );
+        assert_eq!(message_action_label("Reply", "to", "", ""), "Reply");
+        assert_eq!(
+            own_message_action_label("Edit message", "draft"),
+            "Edit message: draft"
+        );
+        assert_eq!(
+            own_message_action_label("Delete message", ""),
+            "Delete message"
+        );
+        assert_eq!(ban_newcomer_label("Mallory"), "Ban newcomer Mallory");
+        assert_eq!(ban_newcomer_label("  "), "Ban newcomer");
     }
 
     #[test]

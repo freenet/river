@@ -248,7 +248,7 @@ test.describe("Below 48rem", () => {
     const backTab = browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab";
     const { own } = await openRoomWithRows(page);
     const entry = own.getByTestId("mobile-message-actions-entry");
-    await expect(entry).toHaveAccessibleName("Message options");
+    await expect(entry).toHaveAccessibleName(/^Message options for .+: own first row$/);
     await expect(entry).toHaveAttribute("aria-haspopup", "dialog");
     await expect(entry).toHaveAttribute("aria-controls", SHEET);
     await keyboardFocus(page, entry);

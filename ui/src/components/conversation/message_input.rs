@@ -5,11 +5,12 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use super::emoji_picker::EmojiPicker;
+use super::markdown::{truncate_accessible_snippet, ACCESSIBLE_SNIPPET_MAX_CHARS};
 use super::mention::{
     apply_mention_selection, handle_mention_keydown, update_mention_from_input,
     MentionAutocomplete, MentionDropdown,
 };
-use super::ReplyContext;
+use super::{message_action_label, ReplyContext};
 use river_core::room_state::member::MemberId;
 use river_core::room_state::message::RoomMessageBody;
 
@@ -217,6 +218,26 @@ pub fn MessageInput(
     );
     let over_limit = encoded_bytes > max_message_size;
 
+    let (reply_announcement, composer_aria_label) = {
+        let reply = replying_to.read();
+        match reply.as_ref() {
+            Some(ctx) => {
+                let snippet =
+                    truncate_accessible_snippet(&ctx.content_preview, ACCESSIBLE_SNIPPET_MAX_CHARS);
+                let announcement =
+                    message_action_label("Replying", "to", &ctx.author_name, &snippet);
+                let author = ctx.author_name.trim();
+                let label = if author.is_empty() {
+                    "Reply".to_string()
+                } else {
+                    format!("Reply to {author}")
+                };
+                (announcement, label)
+            }
+            None => (String::new(), "Type your message".to_string()),
+        }
+    };
+
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
         if show_emoji_picker() {
@@ -241,6 +262,16 @@ pub fn MessageInput(
             // Spans the conversation column (`.conversation-column`, centred
             // on a wide window), on the header's left edge otherwise.
             div { class: "px-3 md:px-5 pt-1 pb-3 md:pb-[18px] conversation-column",
+                // Always-mounted polite live region so screen readers announce
+                // the reply target as soon as a reply starts or switches.
+                div {
+                    "data-testid": "reply-status-announcement",
+                    class: "sr-only",
+                    role: "status",
+                    "aria-live": "polite",
+                    "aria-atomic": "true",
+                    "{reply_announcement}"
+                }
                 // Reply preview strip
                 {
                     let reply = replying_to.read();
@@ -255,10 +286,20 @@ pub fn MessageInput(
                                     "{preview}"
                                 }
                                 button {
+                                    r#type: "button",
+                                    "data-testid": "cancel-reply-button",
                                     class: "text-text-muted hover:text-text transition-colors flex-shrink-0",
                                     title: "Cancel reply",
-                                    onclick: move |_| replying_to.set(None),
-                                    "\u{00d7}"
+                                    "aria-label": "Cancel reply",
+                                    onclick: move |_| {
+                                        crate::util::defer(move || {
+                                            replying_to.set(None);
+                                            if let Some(el) = get_message_textarea() {
+                                                let _ = el.focus();
+                                            }
+                                        });
+                                    },
+                                    span { "aria-hidden": "true", "\u{00d7}" }
                                 }
                             }
                         }
@@ -341,6 +382,7 @@ pub fn MessageInput(
                             // forced layout per keystroke instead of saving one.
                             class: "w-full px-2 py-2.5 leading-6 text-[15px] bg-transparent border border-transparent text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] field-sizing-content max-h-[30dvh] [@media(min-width:48rem)_and_(min-height:40rem)]:max-h-[50dvh] overflow-y-auto",
                             placeholder: "Type your message...",
+                            "aria-label": "{composer_aria_label}",
                             value: "{message_text}",
                             rows: "1",
                             oninput: move |evt| {
@@ -361,6 +403,19 @@ pub fn MessageInput(
                                     auto_resize_message_input,
                                 ) {
                                     return;
+                                }
+                                // Escape closes an open emoji picker first, otherwise cancels an active reply.
+                                if key == Key::Escape {
+                                    if *show_emoji_picker.peek() {
+                                        evt.prevent_default();
+                                        show_emoji_picker.set(false);
+                                        return;
+                                    }
+                                    if replying_to.peek().is_some() {
+                                        evt.prevent_default();
+                                        replying_to.set(None);
+                                        return;
+                                    }
                                 }
                                 // Enter without Shift sends the message
                                 // Shift+Enter creates a new line (default textarea behavior)

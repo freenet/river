@@ -1372,7 +1372,7 @@ test.describe("Without a working Popover API", () => {
     const signs = await callRiverTest(page, "messageSignsRecorded");
 
     await expect(react).toHaveAttribute("aria-disabled", "true");
-    await expect(react).toHaveAccessibleName("React");
+    await expect(react).toHaveAccessibleName(/^React to .+: unsupported target$/);
     await expect(react, "the explanation is React's description").toHaveAccessibleDescription(UNAVAILABLE);
     await expect(react, "nothing to expand").not.toHaveAttribute("aria-expanded");
     await expect(react, "no popup to announce").not.toHaveAttribute("aria-haspopup");
