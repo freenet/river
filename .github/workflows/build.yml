@@ -351,7 +351,69 @@ jobs:
       if: always()
       run: df -h . && du -sh target ~/.cargo 2>/dev/null || true
 
+  # Skip the 3x ~18-minute web UI Playwright shards on PRs that only touch the native desktop
+  # workspace, docs, or unrelated workflows. Pushes to main/branches always run Playwright;
+  # an empty diff falls back to `run=true` and any job failure fails `ui-playwright-tests` closed.
+  ui-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Diff changed files for PR
+        id: pr_filter
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only --no-renames "$BASE...$HEAD" || true)"
+          if [ -z "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while IFS= read -r path; do
+            case "$path" in
+              # Never skip Playwright for anything under ui/, even markdown files.
+              ui/*)
+                echo "Web UI path changed: $path"
+                echo "run=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              apps/*|docs/*|.claude/*|*.md|\
+              .github/workflows/apps.yml|\
+              .github/workflows/release-desktop.yml|\
+              .github/workflows/release-riverctl.yml|\
+              .github/workflows/stable-ui-build.yml|\
+              .github/workflows/update-manifest-expiry.yml)
+                ;;
+              *)
+                echo "Web UI / shared path changed: $path"
+                echo "run=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          done <<< "$changed"
+          echo "Only desktop/docs/non-UI files changed; skipping Playwright shards."
+          echo "run=false" >> "$GITHUB_OUTPUT"
+      - name: Export filter decision
+        id: decide
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=${{ steps.pr_filter.outputs.run || 'true' }}" >> "$GITHUB_OUTPUT"
+          fi
+
   ui-playwright-shard:
+    needs: [ui-changes]
+    if: needs.ui-changes.outputs.run == 'true'
     # Free standard runner, not a larger runner -- see the `build` job above.
     runs-on: ubuntu-latest
     # Playwright runs half as many workers as the machine has CPUs, so 2 here.
@@ -508,17 +570,23 @@ jobs:
 
   # One verdict for the shards, under the name the unsharded job had.
   ui-playwright-tests:
-    needs: [ui-playwright-shard]
+    needs: [ui-changes, ui-playwright-shard]
     # Not always(): a run cancelled by a newer push should show cancelled,
-    # not a red verdict. A failed or skipped shard still fails this job.
+    # not a red verdict. A failed or unexpectedly skipped shard still fails this job.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
     - name: Require every shard to have passed
       env:
+        UI_CHANGES_RESULT: ${{ needs.ui-changes.result }}
+        SHOULD_RUN: ${{ needs.ui-changes.outputs.run }}
         SHARDS: ${{ needs.ui-playwright-shard.result }}
       run: |
-        echo "ui-playwright-shard: $SHARDS"
+        echo "ui-changes: $UI_CHANGES_RESULT (run=$SHOULD_RUN), ui-playwright-shard: $SHARDS"
+        if [ "$UI_CHANGES_RESULT" = "success" ] && [ "$SHOULD_RUN" = "false" ] && [ "$SHARDS" = "skipped" ]; then
+          echo "Skipped Playwright: PR only changed desktop/docs/non-UI files"
+          exit 0
+        fi
         test "$SHARDS" = success
 
   claude-ci-analysis:

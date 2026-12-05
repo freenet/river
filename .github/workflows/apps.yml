@@ -38,6 +38,8 @@ on:
       - 'legacy_delegates.toml'
       - 'FREENET.md'
       - '.github/workflows/apps.yml'
+      # apps/desktop/tests/update_key_file.rs verifies release-desktop.yml directly.
+      - '.github/workflows/release-desktop.yml'
   push:
     branches: [main]
     paths:
@@ -64,10 +66,16 @@ on:
       - 'legacy_delegates.toml'
       - 'FREENET.md'
       - '.github/workflows/apps.yml'
+      - '.github/workflows/release-desktop.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Cancel superseded PR runs when a newer push lands; pushes to main never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -126,6 +134,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
+          shared-key: apps-other-platforms
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -161,12 +171,12 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
-  # Format, clippy and unit tests. The screen renders and the self-update checks
-  # are separate jobs below so the three run in parallel: run in sequence they
-  # took about 20 minutes on main and hit the 30-minute limit on branches. All
-  # three restore one rust-cache key; only this job saves it, because it builds the
-  # most (dev-dependencies, clippy, tests). A faster job saving first would store a
-  # cache without those and every later run would rebuild them here.
+  # Format, clippy and unit tests. The screen renders, self-update checks, and
+  # fresh-node e2e are separate jobs below so they run in parallel. All four
+  # Linux jobs here (plus `test-release` in `release-desktop.yml`) restore one
+  # `apps-desktop` rust-cache key; only this job saves it (on `main` only),
+  # because it builds the most (dev-dependencies, clippy, tests) and PR saves
+  # would evict `main`'s cache in the shared 10 GB repo quota.
   desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -191,6 +201,7 @@ jobs:
         with:
           workspaces: apps
           shared-key: apps-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -365,6 +376,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
+          shared-key: apps-desktop
+          # Restore only from desktop's main cache (avoids duplicate ~2 GB e2e caches).
+          save-if: false
 
       # Checked against the release's SHA256SUMS.txt. The app's own installer also
       # verifies that file's signature; this job only needs the binary to be the one

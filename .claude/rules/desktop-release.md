@@ -55,7 +55,7 @@ The `if: github.event_name == 'push'` conditions on the sign and release jobs ar
 6. Point freenet.org at the new version: bump `$ver` at the top of the chooser section in `hugo-site/themes/freenet/layouts/river/list.html` in freenet/web (one line) and merge it. That page (`https://freenet.org/river/#desktop`) is the stable download link to give people: GitHub's `releases/latest` points at riverctl, and pre-releases are never "Latest". Installed copies update themselves, so this matters for new installs only.
 7. Correct the release notes by hand before publishing if they say something the app no longer does; the text is generated from `release-desktop.yml` and drifts.
 
-To rehearse, run the workflow by hand (`workflow_dispatch`) on any branch. This dry run runs every `verify` check except "the commit is on main", builds, packages and writes the notes header. It does not exercise the secrets check, signing, or the draft-release logic. Those have no rehearsal path other than a real tag, and the draft is what makes a first run safe.
+To rehearse, run the workflow by hand (`workflow_dispatch`) on any branch. This dry run runs every `verify` check except "the commit is on main", runs `test-release` across all three platforms, builds, packages and writes the notes header. It does not exercise the secrets check, signing, or the draft-release logic. Those have no rehearsal path other than a real tag, and the draft is what makes a first run safe.
 
 ## What `verify` refuses
 
@@ -85,7 +85,7 @@ A re-keying River publish needs a new desktop release ready first. Once its poin
 
 ## Packaging and signing
 
-Packaging lives in `apps/desktop/packaging/`. `make-dmg.sh` builds the DMG (plain `hdiutil`, UDZO, no background image). In the `sign-macos` job it runs after `sign-macos.sh`, on the signed app, and signs, notarizes (a second notarization submission), staples and checks the image (`spctl -a -t open --context context:primary-signature`, `stapler validate`, and the app's signature inside the mounted image). `build-macos` also builds an unsigned DMG on every run, so pull requests and the dry run rehearse the packaging. The icons in `icons/` are generated from `ui/assets/river_logo.svg` and committed. Whoever changes the logo runs `generate-icons.sh` and commits the result; `apps.yml` fails a PR that changes the logo without the icons. `apps/desktop/build.rs` embeds the Windows icon and version resource.
+Packaging lives in `apps/desktop/packaging/`. `make-dmg.sh` builds the DMG (plain `hdiutil`, UDZO, no background image). In the `sign-macos` job it runs after `sign-macos.sh`, on the signed app, and signs, notarizes (a second notarization submission), staples and checks the image (`spctl -a -t open --context context:primary-signature`, `stapler validate`, and the app's signature inside the mounted image). `package-macos` (fed by parallel `build-macos-arm64` and `build-macos-x86_64` jobs) also builds an unsigned DMG on every run, so pull requests and the dry run rehearse the packaging. The icons in `icons/` are generated from `ui/assets/river_logo.svg` and committed. Whoever changes the logo runs `generate-icons.sh` and commits the result; `apps.yml` fails a PR that changes the logo without the icons. `apps/desktop/build.rs` embeds the Windows icon and version resource.
 
 Pull requests that touch the packaging run the build and package jobs on all three platforms, without secrets. Signing runs only for tags, in jobs that use the `release` environment. It holds:
 
