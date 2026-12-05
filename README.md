@@ -88,16 +88,16 @@ Those systems decentralize to different degrees, but each keeps servers somewher
 
 There is no River server to sign up for and no account to create. Pick whichever way suits you:
 
-- **Desktop app (Windows, macOS, Linux):** Download a signed release from
-  [freenet.org/river/#desktop](https://freenet.org/river/#desktop) (macOS DMG, Windows installer,
-  or Linux `install.sh` and tarball). If Freenet is not running yet, the app offers to install it
-  for you, and installed copies update themselves. See [apps/desktop/README.md](apps/desktop/README.md)
-  for setup details and troubleshooting.
+- **Desktop app (Windows, macOS, Linux):** Download a prebuilt release from
+  [freenet.org/river/#desktop](https://freenet.org/river/#desktop) (signed, notarized macOS DMG,
+  signed Windows installer, or Linux `install.sh` and tarball). If Freenet is not running yet, the
+  app offers to install it for you, and installed copies apply signed self-updates. See
+  [apps/desktop/README.md](apps/desktop/README.md) for setup details and troubleshooting.
 - **Browser on your own Freenet node:** Install Freenet by following the
   [quickstart guide](https://freenet.org/quickstart/), then click the invite link on that page to
   open River in your browser.
-- **Try without installing:** Open [freenet.org/river/try/](https://freenet.org/river/try/) to
-  join the official room in your browser on a hosted peer.
+- **Try without installing:** Open [freenet.org/try/](https://freenet.org/try/) to join the
+  official room in your browser on a hosted peer.
 
 From River you can create your own rooms and share their invite links. To join someone else's room
 you need an invitation from a current member.

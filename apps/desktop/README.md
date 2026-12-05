@@ -5,10 +5,10 @@ This is a native desktop app for [River](../../README.md), the decentralized gro
 UI: it talks to your Freenet node directly, and it uses the same rooms, invite codes and identity
 export format as the web UI.
 
-It is an early preview release with signed prebuilt downloads for Windows, macOS, and Linux, and
-built-in self-updates. It covers rooms, messages, replies, reactions, direct messages, invitations,
-search, notifications with Do not disturb, running in the tray, and settings. **Please try it and
-tell us what breaks.**
+It is an early preview release with prebuilt downloads for Windows, macOS, and Linux, and
+built-in signed self-updates. It covers rooms, messages, replies, reactions, direct messages,
+invitations, search, notifications with Do not disturb, running in the tray, and settings.
+**Please try it and tell us what breaks.**
 
 ## Download
 
