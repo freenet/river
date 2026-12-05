@@ -220,6 +220,7 @@ test.describe("Message action accessible names and reply announcements", () => {
     await targetReply.focus();
     await page.keyboard.press("Enter");
     await expect(cancelBtn).toBeVisible();
+    await expect(input).toBeFocused();
     await emojiBtn.focus();
     await page.keyboard.press("Enter");
     await expect(composerPicker).toBeVisible();
@@ -240,6 +241,7 @@ test.describe("Message action accessible names and reply announcements", () => {
     await targetReply.focus();
     await page.keyboard.press("Enter");
     await expect(cancelBtn).toBeVisible();
+    await expect(input).toBeFocused();
     await emojiBtn.focus();
     await page.keyboard.press("Enter");
     await expect(composerPicker).toBeVisible();
@@ -251,6 +253,7 @@ test.describe("Message action accessible names and reply announcements", () => {
     await page.keyboard.press("Escape");
     await expect(cancelBtn).toHaveCount(0);
     await expect(liveRegion).toHaveText("Reply cancelled");
+    await expect(input).toBeFocused();
     await expect(input).toHaveAccessibleName("Message");
 
     // Completing the reply quotes the chosen message and clears the live region.

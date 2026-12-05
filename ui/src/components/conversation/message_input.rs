@@ -279,15 +279,14 @@ pub fn MessageInput(
                 applied_cancel_seq.set(c_seq);
                 focus_textarea = true;
             }
+            let focus_emoji_btn = e_seq != applied_emoji_seq.get();
+            applied_emoji_seq.set(e_seq);
             if focus_textarea {
                 if let Some(el) = get_message_textarea() {
                     let _ = el.focus();
                 }
-            } else if e_seq != applied_emoji_seq.get() {
-                applied_emoji_seq.set(e_seq);
+            } else if focus_emoji_btn {
                 focus_element_by_id("composer-emoji-button");
-            } else {
-                applied_emoji_seq.set(e_seq);
             }
         });
     }
@@ -356,7 +355,22 @@ pub fn MessageInput(
             // -> emoji picker (restoring focus to the emoji button if focus was inside)
             // -> active reply (announcing cancellation and returning focus to the textarea).
             onkeydown: move |evt: KeyboardEvent| {
-                if evt.key() != Key::Escape {
+                if evt.key() != Key::Escape || evt.is_auto_repeating() {
+                    return;
+                }
+                if mention.try_peek().is_ok_and(|m| m.is_some()) {
+                    evt.prevent_default();
+                    let focus_textarea = !focus_is_element("message-input");
+                    crate::util::defer(move || {
+                        if let Ok(mut m) = mention.try_write() {
+                            *m = None;
+                        }
+                        if focus_textarea {
+                            if let Ok(mut seq) = cancel_focus_seq.try_write() {
+                                *seq = seq.wrapping_add(1);
+                            }
+                        }
+                    });
                     return;
                 }
                 if show_emoji_picker.try_peek().is_ok_and(|open| *open) {
@@ -712,6 +726,20 @@ mod tests {
         assert_eq!(
             composer_reply_status(Some(&empty_author), false),
             ("Replying: orphan text".to_string(), "Reply".to_string())
+        );
+        let long_preview = ReplyContext {
+            message_id: ctx.message_id,
+            author_name: "Alice".to_string(),
+            content_preview: "this is a very long preview string that definitely exceeds sixty characters altogether".to_string(),
+        };
+        assert_eq!(
+            composer_reply_status(Some(&long_preview), false),
+            (
+                "Replying to Alice: this is a very long preview string that definitely exceeds\u{2026}"
+                    .to_string(),
+                "Reply to Alice".to_string()
+            ),
+            "live-region reply announcement truncates long previews at ACCESSIBLE_SNIPPET_MAX_CHARS"
         );
     }
 }
