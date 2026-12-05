@@ -76,8 +76,23 @@ fn room_key(owner: &VerifyingKey) -> String {
 pub struct PurgeRecord {
     path: Option<PathBuf>,
     book: Book,
+    /// Maps owner verifying-key bytes to the base58 key in `book.rooms` so `for_room` avoids
+    /// calling `bs58::encode` on every 100ms session tick.
+    index: std::collections::HashMap<[u8; 32], String>,
     /// Counts the changes this record has seen, so a caller can tell cheaply whether it moved.
     rev: u64,
+}
+
+fn build_index(book: &Book) -> std::collections::HashMap<[u8; 32], String> {
+    let mut index = std::collections::HashMap::with_capacity(book.rooms.len());
+    for key in book.rooms.keys() {
+        if let Ok(bytes) = bs58::decode(key).into_vec()
+            && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+        {
+            index.insert(arr, key.clone());
+        }
+    }
+    index
 }
 
 impl std::fmt::Debug for PurgeRecord {
@@ -106,9 +121,11 @@ impl PurgeRecord {
                 Book::default()
             }
         };
+        let index = build_index(&book);
         PurgeRecord {
             path: Some(path),
             book,
+            index,
             rev: 0,
         }
     }
@@ -125,7 +142,8 @@ impl PurgeRecord {
 
     /// The record of `owner`'s room, if there is one.
     pub fn for_room(&self, owner: &VerifyingKey) -> Option<&OwnPurges> {
-        self.book.rooms.get(&room_key(owner))
+        let key = self.index.get(owner.as_bytes())?;
+        self.book.rooms.get(key)
     }
 
     /// Record that the user deleted `tokens`, signed as `me`, in `owner`'s room. Returns the
@@ -221,6 +239,7 @@ impl PurgeRecord {
     fn change(&mut self, mut edit: impl FnMut(&mut Book) -> bool) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
             edit(&mut self.book);
+            self.index = build_index(&self.book);
             self.rev += 1;
             return Ok(());
         };
@@ -257,12 +276,14 @@ impl PurgeRecord {
                     self.rev += 1;
                 }
                 self.book = book;
+                self.index = build_index(&self.book);
                 return Ok(());
             }
             break book;
         };
         write_book(&path, &book)?;
         self.book = book;
+        self.index = build_index(&self.book);
         self.rev += 1;
         Ok(())
     }

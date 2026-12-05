@@ -147,6 +147,24 @@ impl Zoom {
 }
 
 impl Chat {
+    /// Commit a zoom change without animating or tripping Rune's `WidthHold` rewrap delay on
+    /// virtualized growth stacks. When the active history viewport is already pinned to its bottom
+    /// we settle (which clears `WidthHold` directly); when the reader is scrolled up we use
+    /// `tx.instant()` so Rune preserves the unpinned scroll position (Rune's `reading` branch
+    /// already clears `WidthHold` for unpinned viewports).
+    pub(crate) fn commit_zoom(&self, tx: &mut rune::Tx) {
+        let pinned = if self.dm.open.is_some() {
+            self.dm.at_bottom
+        } else {
+            self.at_bottom
+        };
+        if pinned {
+            tx.settle();
+        } else {
+            tx.instant();
+        }
+    }
+
     /// A zoom key: acts and returns whether `ev` was one.
     pub fn zoom_key(&mut self, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         let Some(step) = step_of(ev) else {
@@ -154,7 +172,7 @@ impl Chat {
         };
         // The new layout lands at once: a key commit animates by default, and the inner
         // frame's size changes with the zoom, so it would be drawn at in-between sizes.
-        tx.instant();
+        self.commit_zoom(tx);
         self.zoom.apply(step);
         true
     }
@@ -238,7 +256,7 @@ pub(super) fn badge(chat: &Chat) -> Option<El> {
             .hover(p.surface_hover)
             .cursor(rune::Cursor::Pointer)
             .on_press_tx(|s: &mut RiverApp, tx: &mut rune::Tx| {
-                tx.instant();
+                s.chat.commit_zoom(tx);
                 s.chat.zoom.apply(Step::Reset);
             })
             .child(super::view::label(

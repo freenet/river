@@ -268,6 +268,11 @@ pub fn displayed_text(m: &Message) -> String {
 
 /// The search over a whole room.
 pub fn search_room(query: &str, room: &Room) -> Results {
+    let nicknames: std::collections::HashMap<super::model::MemberId, &str> = room
+        .members
+        .iter()
+        .map(|m| (m.id, m.nickname.as_str()))
+        .collect();
     let texts: Vec<String> = room.messages.iter().map(displayed_text).collect();
     let items: Vec<Item> = room
         .messages
@@ -275,7 +280,7 @@ pub fn search_room(query: &str, room: &Room) -> Results {
         .zip(&texts)
         .map(|(m, text)| Item {
             key: &m.key,
-            author: room.nickname(m.author),
+            author: nicknames.get(&m.author).copied().unwrap_or("Unknown"),
             time: m.time,
             text,
         })
@@ -306,6 +311,14 @@ pub fn is_chord(ev: &KeyEvent) -> bool {
     ev.is_command('f') && !ev.mods.shift && !ev.mods.alt
 }
 
+struct SearchCache {
+    room_key: String,
+    rooms_rev: u64,
+    query: String,
+    sig: u64,
+    found: Rc<Results>,
+}
+
 /// The search panel while it is open.
 pub struct Search {
     pub query: TextEdit,
@@ -316,7 +329,7 @@ pub struct Search {
     /// Whether the composer had the keyboard when the panel opened, to give it back on close.
     pub(super) restore_composer: bool,
     /// The last results, with what they were computed for (see [`Chat::search_results`]).
-    cache: RefCell<Option<(u64, Rc<Results>)>>,
+    cache: RefCell<Option<SearchCache>>,
     /// How many times the search has run, for tests.
     pub runs: Cell<u32>,
 }
@@ -430,15 +443,33 @@ impl Chat {
         let (Some(s), Some(room)) = (&self.search, self.room()) else {
             return Rc::default();
         };
-        let sig = signature(&s.query.text, room);
-        if let Some((have, found)) = &*s.cache.borrow()
-            && *have == sig
+        let query = s.query.text.as_str();
+        if let Some(c) = &*s.cache.borrow()
+            && c.room_key == room.key
+            && c.rooms_rev == self.rooms_rev
+            && c.query == query
         {
-            return found.clone();
+            return c.found.clone();
+        }
+        let sig = signature(query, room);
+        if let Some(c) = &mut *s.cache.borrow_mut()
+            && c.sig == sig
+        {
+            c.room_key.clone_from(&room.key);
+            c.rooms_rev = self.rooms_rev;
+            c.query.clear();
+            c.query.push_str(query);
+            return c.found.clone();
         }
         s.runs.set(s.runs.get() + 1);
-        let found = Rc::new(search_room(&s.query.text, room));
-        *s.cache.borrow_mut() = Some((sig, found.clone()));
+        let found = Rc::new(search_room(query, room));
+        *s.cache.borrow_mut() = Some(SearchCache {
+            room_key: room.key.clone(),
+            rooms_rev: self.rooms_rev,
+            query: query.to_owned(),
+            sig,
+            found: found.clone(),
+        });
         found
     }
 

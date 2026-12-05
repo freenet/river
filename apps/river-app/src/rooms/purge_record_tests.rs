@@ -377,3 +377,25 @@ fn without_the_lock_a_change_made_in_between_is_kept() {
         "the other River's change survived"
     );
 }
+
+#[test]
+fn for_room_stays_in_sync_across_record_unrecord_forget_and_reopen() {
+    let dir = dir("for-room-index");
+    let mut record = PurgeRecord::open(&dir);
+    assert!(record.for_room(&owner(1)).is_none());
+
+    record.record(&owner(1), id(2), &[t(10)]).unwrap();
+    assert!(record.for_room(&owner(1)).is_some());
+    assert!(record.for_room(&owner(2)).is_none());
+
+    let reopened = PurgeRecord::open(&dir);
+    assert!(reopened.for_room(&owner(1)).is_some());
+
+    record.unrecord(&owner(1), id(2), &[t(10)]).unwrap();
+    assert!(record.for_room(&owner(1)).is_none());
+
+    record.record(&owner(1), id(2), &[t(11)]).unwrap();
+    assert!(record.for_room(&owner(1)).is_some());
+    record.forget(&owner(1)).unwrap();
+    assert!(record.for_room(&owner(1)).is_none());
+}

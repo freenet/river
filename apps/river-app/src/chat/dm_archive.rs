@@ -469,19 +469,23 @@ struct Listed {
 }
 
 fn listed(chat: &Chat) -> Vec<Listed> {
+    let threads: std::collections::HashMap<(&str, &str), &super::dm_model::DmThread> = chat
+        .dm
+        .snapshot()
+        .threads
+        .iter()
+        .map(|t| ((t.room.as_str(), t.peer_key.as_str()), t.as_ref()))
+        .collect();
+    let rooms: std::collections::HashMap<&str, &super::Room> =
+        chat.rooms().iter().map(|r| (r.key.as_str(), r)).collect();
     let mut out: Vec<Listed> = chat
         .dm
         .archive
         .hidden
         .iter()
         .map(|(room, peer)| {
-            let thread = chat
-                .dm
-                .snapshot()
-                .threads
-                .iter()
-                .find(|t| &t.room == room && &t.peer_key == peer);
-            let r = chat.rooms().iter().find(|r| &r.key == room);
+            let thread = threads.get(&(room.as_str(), peer.as_str())).copied();
+            let r = rooms.get(room.as_str()).copied();
             let name = thread
                 .map(|t| t.peer_name.clone())
                 .or_else(|| {
@@ -549,12 +553,20 @@ pub(super) fn fold_out(chat: &Chat, p: &Palette) -> Vec<El> {
         );
     let mut out = vec![toggle];
     if open {
+        let dark = st::is_dark();
         for l in listed(chat) {
-            let (room, peer) = (l.room.clone(), l.peer.clone());
-            let (r2, p2) = (l.room.clone(), l.peer.clone());
-            out.push(
+            let row_key = format!("dm-archived-{}-{}", l.room, l.peer);
+            let version = (
+                dark,
+                l.room.clone(),
+                l.peer.clone(),
+                l.name.clone(),
+                l.room_name.clone(),
+            );
+            out.push(rune::memo(row_key, version, || {
+                let (room, peer) = (l.room.clone(), l.peer.clone());
+                let (r2, p2) = (l.room.clone(), l.peer.clone());
                 row()
-                    .key(format!("dm-archived-{}-{}", l.room, l.peer))
                     .w_full()
                     .px(10.0)
                     .py(4.0)
@@ -589,8 +601,8 @@ pub(super) fn fold_out(chat: &Chat, p: &Palette) -> Vec<El> {
                             }
                             enter
                         }),
-                    ),
-            );
+                    )
+            }));
         }
     }
     out

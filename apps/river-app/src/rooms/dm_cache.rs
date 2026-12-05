@@ -309,10 +309,15 @@ impl OutboundCache {
     /// `began_at`. A save that ended since then may not be in what the read returned, so a
     /// saved entry the read lacks says nothing: it is not counted as lost.
     pub fn note_read_from(&mut self, read: DmRead, list_authoritative: bool, began_at: u64) {
-        let epoch = self.epoch.wrapping_add(1);
+        let mut changed = false;
         match read {
             DmRead::Read(fresh) => {
                 let before = self.archived();
+                let old_hydrated = self.hydrated;
+                let old_listed = self.listed;
+                let old_archive_rev = self.archive_rev;
+                let old_local_len = self.local.len();
+                let old_entries = std::mem::take(&mut self.entries);
                 let local = std::mem::take(&mut self.local);
                 let saved = std::mem::take(&mut self.saved);
                 let resaves = std::mem::take(&mut self.resaves);
@@ -320,7 +325,9 @@ impl OutboundCache {
                 let archive_owed = std::mem::take(&mut self.archive_owed);
                 let archive_recent = std::mem::take(&mut self.archive_recent);
                 let archive_rev = self.archive_rev;
+                let epoch = self.epoch;
                 *self = *fresh;
+                self.epoch = epoch;
                 // A read shows what the store holds: nothing is held back from revival now.
                 self.revival_held.clear();
                 self.local = local;
@@ -363,8 +370,20 @@ impl OutboundCache {
                 if began_at == self.save_seq {
                     self.note_lost();
                 }
+                // Only bump `epoch` when the observable cache changed; otherwise the 60-second
+                // reload would bust `dm_memo` and re-verify/re-decrypt every DM thread while idle.
+                changed = self.hydrated != old_hydrated
+                    || self.listed != old_listed
+                    || self.archive_rev != old_archive_rev
+                    || self.local.len() != old_local_len
+                    || self.entries != old_entries;
             }
-            DmRead::Unreadable => self.hydrated = false,
+            DmRead::Unreadable => {
+                if self.hydrated {
+                    self.hydrated = false;
+                    changed = true;
+                }
+            }
             DmRead::NotListed => {
                 // A trustworthy list without the key says it is gone, which a value read as
                 // empty ([`super::dm_store::Refusal::Vanished`]) waits on.
@@ -375,9 +394,23 @@ impl OutboundCache {
                     return;
                 }
                 self.hydrated = true;
+                changed = true;
             }
         }
-        self.epoch = epoch;
+        if changed {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    /// Cheap O(1) check for whether any thread is currently archived (avoids cloning/sorting
+    /// `hidden` on idle ticks when empty).
+    pub fn has_archived(&self) -> bool {
+        !self.hidden.is_empty() || !self.archive_owed.is_empty()
+    }
+
+    /// Number of threads currently held back from automatic revival.
+    pub fn revival_held_len(&self) -> usize {
+        self.revival_held.len()
     }
 
     /// Changes whenever a save ends well.
@@ -1809,5 +1842,44 @@ mod tests {
     #[test]
     fn the_key_is_outbound_dms() {
         assert_eq!(KEY, b"outbound_dms");
+    }
+
+    #[test]
+    fn note_read_from_keeps_epoch_when_store_is_unchanged() {
+        let make_store = |text: &str| {
+            let store = OutboundDmStore {
+                entries: vec![OutboundDmEntry {
+                    room_owner_vk: vk(1).to_bytes(),
+                    sender: id(1),
+                    recipient: id(2),
+                    timestamp: 100,
+                    purge_token: PurgeToken([7; 16]),
+                    plaintext: text.to_owned(),
+                }],
+                hidden_threads: vec![HiddenDmThreadEntry {
+                    room_owner_vk: vk(1).to_bytes(),
+                    peer: id(3),
+                    hidden_at_ts: 50,
+                }],
+            };
+            OutboundCache::from_bytes(&encode(&store)).unwrap()
+        };
+        let mut cache = OutboundCache::default();
+        let epoch0 = cache.epoch();
+        cache.note_read_from(DmRead::Read(Box::new(make_store("hello"))), true, 0);
+        let epoch1 = cache.epoch();
+        assert_ne!(epoch1, epoch0, "initial hydration bumps epoch");
+        cache.note_read_from(DmRead::Read(Box::new(make_store("hello"))), true, 0);
+        assert_eq!(
+            cache.epoch(),
+            epoch1,
+            "re-reading an identical delegate store must not bump epoch"
+        );
+        cache.note_read_from(DmRead::Read(Box::new(make_store("changed"))), true, 0);
+        assert_ne!(
+            cache.epoch(),
+            epoch1,
+            "a real change in entries must still bump epoch"
+        );
     }
 }

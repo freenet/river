@@ -3,8 +3,29 @@
 //! mention chips, plain text for input too costly to parse, and links that only ever open
 //! over http(s).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use rune::{Color, El, Span};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
+
+/// Upper bound on entries in each thread-local markdown cache. Clearing on overflow keeps
+/// memory bounded while staying large enough to hold an entire multi-room transcript.
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct RenderPrepCache {
+    authority: String,
+    breaks: HashMap<String, Option<Rc<str>>>,
+    plain: HashMap<String, Option<Rc<str>>>,
+}
+
+thread_local! {
+    static STRIP_HTML_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static STRIP_PLAIN_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static RENDER_PREP_CACHE: RefCell<RenderPrepCache> = RefCell::new(RenderPrepCache::default());
+}
 
 use super::model;
 use super::style::Palette;
@@ -90,6 +111,26 @@ pub fn strip(text: &str) -> String {
 /// [`strip`], with `keep_html` false to leave out raw HTML, which the message renderer does not
 /// draw (message search compares what is drawn).
 pub fn strip_with(text: &str, keep_html: bool) -> String {
+    let cache = if keep_html {
+        &STRIP_HTML_CACHE
+    } else {
+        &STRIP_PLAIN_CACHE
+    };
+    if let Some(hit) = cache.with(|c| c.borrow().get(text).cloned()) {
+        return hit;
+    }
+    let out = strip_with_uncached(text, keep_html);
+    cache.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= MAX_CACHE_ENTRIES {
+            c.clear();
+        }
+        c.insert(text.to_owned(), out.clone());
+    });
+    out
+}
+
+fn strip_with_uncached(text: &str, keep_html: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, TagEnd};
     if !is_cheap(text) {
         return text.to_owned();
@@ -138,6 +179,9 @@ pub fn strip_with(text: &str, keep_html: bool) -> String {
 /// markup. A reference image's definition stays in the text, and `links::prepare` shows any
 /// text with a definition as plain text.
 pub(super) fn images_to_text(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains('!') {
+        return src.into();
+    }
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = String::new();
     let mut copied = 0;
@@ -202,6 +246,9 @@ pub(super) fn images_to_text(src: &str) -> std::borrow::Cow<'_, str> {
 
 /// Whether the widget's parser finds an image in `src`.
 fn has_image(src: &str) -> bool {
+    if !src.contains('!') {
+        return false;
+    }
     use pulldown_cmark::{Event, Parser, Tag};
     Parser::new_ext(src, super::links::options())
         .any(|e| matches!(e, Event::Start(Tag::Image { .. })))
@@ -337,19 +384,40 @@ pub fn header_inline(line: &str) -> Option<&str> {
     .then_some(t)
 }
 
-/// Markdown for `src` under `key`. `keep_breaks` is true for messages. `None` when the text
-/// cannot be made safe to draw as markdown (see `links::prepare`): show it as plain text.
-#[allow(clippy::too_many_arguments)] // one call site per kind of text; a struct would only rename them
-pub fn render(
-    src: &str,
-    keep_breaks: bool,
-    font: rune::tok::TextStyle,
-    color: Color,
-    key: String,
-    p: &Palette,
-    k: &Kit,
-    selectable: bool,
-) -> Option<El> {
+fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
+    let authority = crate::address::current_authority();
+    if let Some(hit) = RENDER_PREP_CACHE.with(|c| {
+        let c = c.borrow();
+        if c.authority != authority {
+            return None;
+        }
+        let map = if keep_breaks { &c.breaks } else { &c.plain };
+        map.get(src).cloned()
+    }) {
+        return hit;
+    }
+    let prepared = prepare_rendered_uncached(src, keep_breaks).map(Rc::<str>::from);
+    RENDER_PREP_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.authority != authority {
+            c.authority = authority;
+            c.breaks.clear();
+            c.plain.clear();
+        }
+        let map = if keep_breaks {
+            &mut c.breaks
+        } else {
+            &mut c.plain
+        };
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(src.to_owned(), prepared.clone());
+    });
+    prepared
+}
+
+fn prepare_rendered_uncached(src: &str, keep_breaks: bool) -> Option<String> {
     let src = if keep_breaks {
         keep_line_breaks(src)
     } else {
@@ -367,10 +435,26 @@ pub fn render(
     if !is_cheap(&src) || has_image(&src) {
         return None;
     }
-    let src = super::links::prepare(&src)?;
+    super::links::prepare(&src)
+}
+
+/// Markdown for `src` under `key`. `keep_breaks` is true for messages. `None` when the text
+/// cannot be made safe to draw as markdown (see `links::prepare`): show it as plain text.
+#[allow(clippy::too_many_arguments)] // one call site per kind of text; a struct would only rename them
+pub fn render(
+    src: &str,
+    keep_breaks: bool,
+    font: rune::tok::TextStyle,
+    color: Color,
+    key: String,
+    p: &Palette,
+    k: &Kit,
+    selectable: bool,
+) -> Option<El> {
+    let src = prepare_rendered(src, keep_breaks)?;
     let (accent, soft, line, muted) = (p.accent, p.accent_soft, p.accent_line, p.text_muted);
     Some(
-        Markdown::new(src)
+        Markdown::new(src.as_ref())
             // Nothing is linked unless `links::prepare` wrote it as a link, so a bare URL
             // it has not checked is only text.
             .autolink(false)

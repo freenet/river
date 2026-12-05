@@ -184,6 +184,9 @@ impl Chat {
         let unread = mark.unread(room).min(room.unread);
         let moved = unread != room.unread;
         room.unread = unread;
+        if moved {
+            self.bump_rooms_rev();
+        }
         let later = self
             .read
             .get(key)

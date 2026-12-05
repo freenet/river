@@ -2,8 +2,12 @@
 //! panel. The conversation in the middle is in `conversation.rs`. Sizes and colours follow the
 //! web UI (`ui/src/components/`, `ui/assets/tailwind.css`).
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, El, GrowthSpec, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, ScrollBar, ScrollBarStyle, TextInput};
 
 use super::conversation::{avatar, conversation, mention_overlay, picker_overlay};
@@ -1000,19 +1004,61 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     // The web UI's order: you first, then the invite tree from the owner down with deputies
     // under who appointed them, narrowed by the search box (see `member_list`).
     let rows = chat.member_rows();
-    let imitations = chat.imitations();
     let searching = chat.member_search.open;
-    let mut list = col().key("member-list").gap(2.0).px(8.0).pt(8.0);
-    for &i in rows.iter() {
-        list = list.child(member_row(room, &room.members[i], &imitations, p));
-    }
-    if rows.is_empty() && searching && !chat.member_search.query.text.trim().is_empty() {
-        list = list.child(
-            label("No matching members", st::SMALL, p.text_muted)
-                .key("member-search-empty")
-                .px(8.0)
-                .py(6.0),
-        );
+    let query = if searching {
+        chat.member_search.query.text.as_str()
+    } else {
+        ""
+    };
+    let dark = st::is_dark();
+    let mut list = col().key("member-list");
+    if rows.is_empty() {
+        if searching && !query.trim().is_empty() {
+            list = list.px(8.0).pt(8.0).child(
+                label("No matching members", st::SMALL, p.text_muted)
+                    .key("member-search-empty")
+                    .px(8.0)
+                    .py(6.0),
+            );
+        }
+    } else {
+        let count = rows.len();
+        let mut vh = std::collections::hash_map::DefaultHasher::new();
+        room.key.hash(&mut vh);
+        chat.rooms_rev.hash(&mut vh);
+        query.hash(&mut vh);
+        let version = vh.finish();
+        let room_key = room.key.clone();
+        let room_key_for_keys = room.key.clone();
+        let rows_for_keys = Rc::clone(&rows);
+        let rows_for_build = rows;
+        let inner = col()
+            .key("member-rows")
+            .w_full()
+            .gap(2.0)
+            .px(8.0)
+            .pt(8.0)
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_rows(
+                count,
+                40.0,
+                move |s: &RiverApp, i: usize| {
+                    let id = s
+                        .chat
+                        .rooms()
+                        .iter()
+                        .find(|r| r.key == room_key_for_keys)
+                        .and_then(|r| rows_for_keys.get(i).and_then(|&idx| r.members.get(idx)))
+                        .map_or(i as u32, |m| m.id);
+                    Cow::Owned(format!("member-{id}"))
+                },
+                move |s: &RiverApp, i: usize| {
+                    build_member_row(&s.chat, &room_key, &rows_for_build, i, dark)
+                },
+            )
+            .virtual_rows_version(version);
+        list = list.child(inner);
     }
     let mut header = row()
         .h(HEADER_H)
@@ -1200,12 +1246,42 @@ fn member_search_box(chat: &Chat, p: &Palette, k: &Kit) -> Option<El> {
     )
 }
 
-fn member_row(room: &Room, m: &Member, imitations: &Imitations, p: &Palette) -> El {
+fn build_member_row(chat: &Chat, room_key: &str, rows: &[usize], index: usize, dark: bool) -> El {
+    st::set_dark(dark);
+    let p = st::palette();
+    let Some(room) = chat.rooms().iter().find(|r| r.key == room_key) else {
+        return el();
+    };
+    let Some(&member_idx) = rows.get(index) else {
+        return el();
+    };
+    let Some(m) = room.members.get(member_idx) else {
+        return el();
+    };
+    let imitations = chat.imitations();
+    let imitated = imitations.get(room, m.id);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    room.key.hash(&mut h);
+    room.me.hash(&mut h);
+    m.id.hash(&mut h);
+    m.full_id.hash(&mut h);
+    m.uid.hash(&mut h);
+    m.nickname.hash(&mut h);
+    (m.role as u8).hash(&mut h);
+    m.deputy_tooltip().hash(&mut h);
+    imitated.as_ref().map(|i| i.text).hash(&mut h);
+    rune::memo(format!("member-{}", m.id), h.finish(), || {
+        member_row_body(room, m, &imitations, &p)
+    })
+}
+
+fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette) -> El {
     let uid = m.full_id;
     let imitated = imitations.get(room, m.id);
     let mut r = row()
-        .key(format!("member-{}", m.id))
         .h(40.0)
+        .w_full()
         .px(8.0)
         .gap(10.0)
         .radius(8.0)

@@ -413,7 +413,8 @@ impl Room {
     /// The member a direct-message thread names (`DmThread::peer_key`): by their full id, which
     /// no two members share.
     pub fn member_by_peer_key(&self, key: &str) -> Option<&Member> {
-        self.members.iter().find(|m| m.full_id.to_string() == key)
+        let full_id: i64 = key.parse().ok()?;
+        self.members.iter().find(|m| m.full_id == full_id)
     }
 
     /// Whether another member has the same `uid` label as `m`.
@@ -557,8 +558,9 @@ impl Room {
     /// reply to a message that is no longer in the room is not counted, as in the web UI. A
     /// message you can't read has no mention to find.
     pub fn is_for_me(&self, m: &Message) -> bool {
-        m.md.contains(&format!("{}:self", mention_scheme()))
-            || m.reply_to.as_ref().is_some_and(|r| r.author == self.me)
+        static SELF_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let tag = SELF_TAG.get_or_init(|| format!("{}:self", mention_scheme()));
+        m.md.contains(tag.as_str()) || m.reply_to.as_ref().is_some_and(|r| r.author == self.me)
     }
 
     /// How many of the newest `unread` messages from others mention you or reply to yours:

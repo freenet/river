@@ -7439,3 +7439,162 @@ fn the_room_menu_opened_by_keyboard_works_by_keyboard_and_returns_focus_to_the_r
         "Enter picks the first item, Move up"
     );
 }
+
+#[test]
+fn a_large_room_virtualizes_history_and_members_without_mounting_every_row() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let member_template = r.members[0].clone();
+        let base_member = r.members.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        for i in 0..300u32 {
+            let mut m = member_template.clone();
+            m.id = base_member + i;
+            m.full_id = i64::from(base_member + i);
+            m.nickname = format!("Member {i:03}");
+            m.role = super::model::Role::Member;
+            r.members.push(m);
+        }
+        let msg_template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = msg_template.time;
+        for i in 0..1_000u32 {
+            let mut m = msg_template.clone();
+            m.key = format!("big-{i}");
+            m.id = base_id + i;
+            // Alternate single-author bursts and speaker changes.
+            m.author = if (i / 10) % 2 == 0 {
+                r.members[0].id
+            } else {
+                r.members[1].id
+            };
+            m.time = base_time + i + 1;
+            m.text = format!("message number {i}");
+            m.md = format!("message **number** {i}");
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let mounted_messages = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+        .count();
+    let mounted_members = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key.as_deref().is_some_and(|k| {
+                k.strip_prefix("member-").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        })
+        .count();
+    assert!(
+        mounted_messages > 0 && mounted_messages < 160,
+        "history should be virtualized, mounted {mounted_messages} message rows out of 1000+"
+    );
+    assert!(
+        mounted_members > 0 && mounted_members < 100,
+        "member list should be virtualized, mounted {mounted_members} member rows out of 300+"
+    );
+    assert!(
+        rt.find("row-big-999").is_some(),
+        "the newest message is mounted at the bottom"
+    );
+    assert!(
+        rt.find("row-big-0").is_none(),
+        "an old offscreen message is not mounted"
+    );
+    // Typing in the composer keeps history virtualized and updates the draft cleanly.
+    let (cx, cy) = rt.find("composer-field").expect("composer");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    key(&mut rt, Key::Text("x".into()));
+    assert_eq!(rt.state.chat.composer.text, "x");
+    let after_type_messages = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+        .count();
+    assert!(
+        after_type_messages < 160,
+        "typing should not remount full history: {after_type_messages}"
+    );
+}
+
+#[test]
+fn reply_jump_to_unmounted_message_in_a_large_room_centers_it() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let base_id = r.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let base_time = template.time;
+        for i in 0..500u32 {
+            let mut m = template.clone();
+            m.key = format!("big-{i}");
+            m.id = base_id + i;
+            m.author = r.members[(i as usize / 3) % 2].id;
+            m.time = base_time + i + 1;
+            m.text = format!("large room line {i}");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+        let target = r
+            .messages
+            .iter()
+            .find(|m| m.key == "big-50")
+            .unwrap()
+            .clone();
+        let mut reply = template;
+        reply.key = "big-reply".into();
+        reply.id = base_id + 500;
+        reply.time = base_time + 501;
+        reply.text = "replying way back".into();
+        reply.md = reply.text.clone();
+        reply.reactions.clear();
+        reply.reply_to = Some(super::ReplyTo {
+            message: target.id,
+            author: target.author,
+            preview: super::model::preview(&target.text, 100),
+        });
+        r.messages.push(reply);
+    });
+    assert!(
+        rt.find("row-big-50").is_none(),
+        "target starts unmounted in the virtualized history"
+    );
+    let (x, y) = rt.find("msg-big-reply/reply").expect("reply strip");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..10 {
+        let mut again = false;
+        rt.update(|s, tx| again = s.chat.apply_reveal(tx));
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        if !again {
+            break;
+        }
+    }
+    let scope = format!("history-scroll-{}", rt.state.chat.selected);
+    let view = rt.presented(&scope).expect("history viewport").0;
+    let target = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("row-big-50"))
+        .expect("target row is now mounted");
+    let center = target.rect[1] + target.rect[3] / 2.0;
+    let mid = view[1] + view[3] / 2.0;
+    assert!(
+        (center - mid).abs() < 6.0,
+        "big-50 is centred after jumping from unmounted: centre {center}, mid {mid}"
+    );
+}

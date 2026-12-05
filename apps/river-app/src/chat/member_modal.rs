@@ -149,19 +149,34 @@ impl Chat {
         let Some(room) = self.room() else {
             return Rc::default();
         };
+        {
+            let cache = self.imitation_cache.borrow();
+            if let Some((ref key, rev, _, ref got)) = *cache
+                && key == &room.key
+                && rev == self.rooms_rev
+            {
+                return Rc::clone(got);
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         room.key.hash(&mut h);
         for m in &room.members {
             (m.id, &m.nickname, m.role as u8, m.claimed, m.order).hash(&mut h);
         }
         let sig = h.finish();
-        if let Some((have, got)) = &*self.imitation_cache.borrow()
-            && *have == sig
         {
-            return Rc::clone(got);
+            let mut cache = self.imitation_cache.borrow_mut();
+            if let Some((ref mut key, ref mut rev, have, ref got)) = *cache
+                && have == sig
+            {
+                *key = room.key.clone();
+                *rev = self.rooms_rev;
+                return Rc::clone(got);
+            }
         }
         let got = Rc::new(Imitations::new(room));
-        *self.imitation_cache.borrow_mut() = Some((sig, Rc::clone(&got)));
+        *self.imitation_cache.borrow_mut() =
+            Some((room.key.clone(), self.rooms_rev, sig, Rc::clone(&got)));
         got
     }
 }

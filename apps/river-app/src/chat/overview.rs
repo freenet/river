@@ -251,16 +251,19 @@ impl Chat {
             r.wait -= 1;
             return true;
         }
-        let (scope, row) = (
-            format!("history-scroll-{}", r.room),
-            format!("msg-{}", r.message),
-        );
+        let Some(r) = self.reveal.take() else {
+            return false;
+        };
+        let scope = format!("history-scroll-{}", r.room);
+        let row = match self.history_group_for(&r.room, &r.message) {
+            Some(first) => format!("group-{first}/row-{0}/msg-{0}", r.message),
+            None => format!("msg-{}", r.message),
+        };
         if r.centre {
             tx.scroll_center_in_instant(scope, row);
         } else {
             tx.scroll_into_view_in(scope, row);
         }
-        self.reveal = None;
         false
     }
 }

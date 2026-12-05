@@ -32,14 +32,19 @@
 //!   Sending full messages only for the open thread would hold less, and needs a request from
 //!   the window to the background work: a follow-up.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
 
 use rune::tok::TextStyle;
-use rune::{El, ScrollSpec, col, el, icon, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle};
 
 use super::Chat;
-use super::conversation::{day_divider, message_body};
+use super::conversation::{day_divider_body, message_body};
 use super::dm_model::{DmArrival, DmBody, DmMessage, DmSnapshot, DmThread, Placeholder};
 use super::icons;
 use super::model::{self, MINUTES_PER_DAY, Message};
@@ -143,6 +148,8 @@ pub struct DmUi {
     arrivals: Vec<DmArrival>,
     /// How many times the rail rows were rebuilt, for tests.
     rebuilds: usize,
+    /// Cached virtual-row plan for the open direct-message thread.
+    history_cache: RefCell<Option<Rc<DmHistoryPlan>>>,
 }
 
 /// How old (by the time its sender signed) a direct message may be and still raise a
@@ -1188,6 +1195,152 @@ fn as_messages(chat: &Chat, messages: &[DmMessage]) -> Vec<Message> {
         .collect()
 }
 
+const DM_ROW_ESTIMATE: f32 = 72.0;
+
+/// Maximum consecutive messages placed into one virtualized DM group row, matching room history.
+const DM_MAX_GROUP_MESSAGES: usize = 2;
+
+/// Threads with more than this many messages use Rune's `virtual_rows` windowing; shorter threads
+/// still memoize non-invite rows while keeping exact scroll layout and card transitions.
+const VIRTUALIZE_DM_THRESHOLD: usize = 80;
+
+enum DmHistoryItem {
+    Day {
+        day: u32,
+        spaced: bool,
+    },
+    Group {
+        range: Range<usize>,
+        continuation: bool,
+        spaced: bool,
+    },
+}
+
+struct DmHistoryPlan {
+    room: String,
+    uid: String,
+    day_zero: i64,
+    today: u32,
+    sig: u64,
+    version: u64,
+    msgs: Vec<Message>,
+    items: Vec<DmHistoryItem>,
+    keys: Vec<String>,
+}
+
+fn dm_messages_sig(messages: &[DmMessage]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    messages.len().hash(&mut h);
+    for m in messages {
+        m.key.hash(&mut h);
+        m.outgoing.hash(&mut h);
+        m.timestamp.hash(&mut h);
+        match &m.body {
+            DmBody::Text(t) => {
+                0u8.hash(&mut h);
+                t.hash(&mut h);
+            }
+            DmBody::Invite {
+                room,
+                room_label,
+                note,
+            } => {
+                1u8.hash(&mut h);
+                room.hash(&mut h);
+                room_label.hash(&mut h);
+                note.hash(&mut h);
+            }
+            DmBody::SentInvite { note } => {
+                2u8.hash(&mut h);
+                note.hash(&mut h);
+            }
+            DmBody::Placeholder(ph) => {
+                3u8.hash(&mut h);
+                std::mem::discriminant(ph).hash(&mut h);
+            }
+        }
+        if let Some(p) = &m.pending {
+            true.hash(&mut h);
+            p.entry.hash(&mut h);
+            p.retry.hash(&mut h);
+            p.failed.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
+    let sig = dm_messages_sig(shown.messages);
+    let mut cache = chat.dm.history_cache.borrow_mut();
+    if let Some(cached) = cache.as_ref()
+        && cached.room == shown.room
+        && cached.uid == shown.uid
+        && cached.day_zero == chat.day_zero
+        && cached.today == chat.today
+        && cached.sig == sig
+    {
+        return Rc::clone(cached);
+    }
+    let msgs = as_messages(chat, shown.messages);
+    let mut items = Vec::new();
+    let mut keys = Vec::new();
+    let mut day = None;
+    let mut at = 0;
+    for group in model::groups(&msgs) {
+        let d = group.messages[0].time / MINUTES_PER_DAY;
+        if day != Some(d) {
+            day = Some(d);
+            let spaced = !items.is_empty();
+            items.push(DmHistoryItem::Day { day: d, spaced });
+            keys.push(format!("day-{d}"));
+        }
+        let n = group.messages.len();
+        let mut pos = 0;
+        while pos < n {
+            let chunk_len = (n - pos).min(DM_MAX_GROUP_MESSAGES);
+            let chunk_start = at + pos;
+            let chunk_end = chunk_start + chunk_len;
+            let continuation = pos > 0;
+            let spaced = !continuation && !items.is_empty();
+            keys.push(format!("dm-group-{}", msgs[chunk_start].key));
+            items.push(DmHistoryItem::Group {
+                range: chunk_start..chunk_end,
+                continuation,
+                spaced,
+            });
+            pos += chunk_len;
+        }
+        at += n;
+    }
+    let version = match cache.as_deref() {
+        Some(prev)
+            if prev.room == shown.room
+                && prev.uid == shown.uid
+                && prev.keys.len() <= keys.len()
+                && keys[..prev.keys.len()] == prev.keys[..] =>
+        {
+            prev.version
+        }
+        Some(prev) => prev.version.wrapping_add(1),
+        None => 1,
+    };
+    let next = Rc::new(DmHistoryPlan {
+        room: shown.room.to_owned(),
+        uid: shown.uid.to_owned(),
+        day_zero: chat.day_zero,
+        today: chat.today,
+        sig,
+        version,
+        msgs,
+        items,
+        keys,
+    });
+    *cache = Some(Rc::clone(&next));
+    next
+}
+
 fn history(chat: &Chat, shown: &Shown<'_>, hydrated: bool, p: &Palette, k: &Kit) -> El {
     if shown.messages.is_empty() {
         return col()
@@ -1219,39 +1372,60 @@ fn history(chat: &Chat, shown: &Shown<'_>, hydrated: bool, p: &Palette, k: &Kit)
                 .max_w(420.0),
             );
     }
-    let msgs = as_messages(chat, shown.messages);
-    let mut items = col()
-        .key("dm-history")
-        .w_full()
-        .max_w(COLUMN_MAX_W)
-        .self_center()
-        .pt(16.0)
-        .pb(26.0)
-        .gap(14.0);
-    let mut day = None;
-    let mut at = 0;
-    for group in model::groups(&msgs) {
-        let d = group.messages[0].time / MINUTES_PER_DAY;
-        if day != Some(d) {
-            day = Some(d);
-            let text = model::day_label(
-                chat.day_zero + i64::from(d),
-                chat.day_zero + i64::from(chat.today),
-            );
-            items = items.child(day_divider(d, text, p));
+    let plan = dm_history_plan(chat, shown);
+    let count = plan.items.len();
+    let version = plan.version;
+    let dark = st::is_dark();
+    let peer_name = shown.peer_name.clone();
+    let room_name = shown.room_name.clone();
+    let room_key = shown.room.to_owned();
+    let uid = shown.uid.to_owned();
+    let items = if shown.messages.len() > VIRTUALIZE_DM_THRESHOLD {
+        let plan_keys = Rc::clone(&plan);
+        let plan_build = plan;
+        col()
+            .key("dm-history")
+            .w_full()
+            .max_w(COLUMN_MAX_W)
+            .self_center()
+            .pt(16.0)
+            .pb(26.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                DM_ROW_ESTIMATE,
+                move |_s: &RiverApp, i: usize| Cow::Owned(plan_keys.keys[i].clone()),
+                move |s: &RiverApp, i: usize| {
+                    build_dm_row(
+                        &s.chat,
+                        &room_key,
+                        &uid,
+                        &peer_name,
+                        &room_name,
+                        &plan_build,
+                        i,
+                        hydrated,
+                        dark,
+                    )
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_rows_append_only()
+    } else {
+        let mut list = col()
+            .key("dm-history")
+            .w_full()
+            .max_w(COLUMN_MAX_W)
+            .self_center()
+            .pt(16.0)
+            .pb(26.0);
+        for i in 0..count {
+            list = list.child(build_dm_row(
+                chat, &room_key, &uid, &peer_name, &room_name, &plan, i, hydrated, dark,
+            ));
         }
-        let n = group.messages.len();
-        items = items.child(group_el(
-            chat,
-            shown,
-            &group,
-            &shown.messages[at..at + n],
-            hydrated,
-            p,
-            k,
-        ));
-        at += n;
-    }
+        list
+    };
     let scroll_key = scroll_key(shown.room, shown.uid);
     let mut frame = col().key("dm-frame").grow(1.0).min_h(0.0).w_full().child(
         col()
@@ -1296,6 +1470,105 @@ fn history(chat: &Chat, shown: &Shown<'_>, hydrated: bool, p: &Palette, k: &Kit)
     frame
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_dm_row(
+    chat: &Chat,
+    room_key: &str,
+    uid: &str,
+    peer_name: &str,
+    room_name: &str,
+    plan: &DmHistoryPlan,
+    index: usize,
+    hydrated: bool,
+    dark: bool,
+) -> El {
+    st::set_dark(dark);
+    let p = st::palette();
+    let k = Kit::neutral(dark);
+    let Some(item) = plan.items.get(index) else {
+        return el();
+    };
+    let row_key = &plan.keys[index];
+    match item {
+        DmHistoryItem::Day { day: d, spaced } => {
+            let d = *d;
+            let spaced = *spaced;
+            let version = (dark, d, spaced, chat.day_zero, chat.today);
+            rune::memo(row_key.clone(), version, || {
+                let text = model::day_label(
+                    chat.day_zero + i64::from(d),
+                    chat.day_zero + i64::from(chat.today),
+                );
+                let body = day_divider_body(text, &p);
+                if spaced {
+                    col().w_full().pt(14.0).child(body)
+                } else {
+                    body
+                }
+            })
+        }
+        DmHistoryItem::Group {
+            range,
+            continuation,
+            spaced,
+        } => {
+            let Some(thread) = chat.dm.thread(room_key, uid) else {
+                return el();
+            };
+            let Some(dms) = thread.messages.get(range.clone()) else {
+                return el();
+            };
+            let Some(msgs) = plan.msgs.get(range.clone()) else {
+                return el();
+            };
+            if msgs.is_empty() {
+                return el();
+            }
+            let continuation = *continuation;
+            let spaced = *spaced;
+            let shown = Shown {
+                room: room_key,
+                uid,
+                peer_name: peer_name.to_owned(),
+                room_name: room_name.to_owned(),
+                messages: &thread.messages,
+            };
+            let has_invite = dms
+                .iter()
+                .any(|m| matches!(m.body, DmBody::Invite { .. } | DmBody::SentInvite { .. }));
+            if has_invite {
+                let body = group_el_body(chat, &shown, msgs, dms, continuation, hydrated, &p, &k);
+                let row_el = if spaced {
+                    col().w_full().pt(14.0).child(body)
+                } else {
+                    body
+                };
+                return row_el.key(row_key.clone());
+            }
+            let authority = crate::address::current_authority();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dark.hash(&mut h);
+            continuation.hash(&mut h);
+            spaced.hash(&mut h);
+            authority.hash(&mut h);
+            room_key.hash(&mut h);
+            uid.hash(&mut h);
+            peer_name.hash(&mut h);
+            hydrated.hash(&mut h);
+            chat.day_zero.hash(&mut h);
+            dm_messages_sig(dms).hash(&mut h);
+            rune::memo(row_key.clone(), h.finish(), || {
+                let body = group_el_body(chat, &shown, msgs, dms, continuation, hydrated, &p, &k);
+                if spaced {
+                    col().w_full().pt(14.0).child(body)
+                } else {
+                    body
+                }
+            })
+        }
+    }
+}
+
 /// A face: the initials of `name` on a colour taken from `seed`.
 fn face(name: &str, seed: &str, ring: Option<rune::Color>) -> El {
     let id = seed
@@ -1327,48 +1600,54 @@ fn face(name: &str, seed: &str, ring: Option<rune::Color>) -> El {
 
 /// One author's run of messages, as the room's conversation draws it: the first row has the
 /// face and the name line, the others their time in the gutter while the pointer is over them.
-fn group_el(
+/// Returned without an outer key because its `memo` / `virtual_rows` wrapper supplies
+/// `dm-group-{first.key}`.
+#[allow(clippy::too_many_arguments)]
+fn group_el_body(
     chat: &Chat,
     shown: &Shown<'_>,
-    group: &model::Group<'_>,
+    msgs: &[Message],
     dms: &[DmMessage],
+    continuation: bool,
     hydrated: bool,
     p: &Palette,
     k: &Kit,
 ) -> El {
-    let first = &group.messages[0];
+    let first = &msgs[0];
     let mine = dms[0].outgoing;
-    let name = if mine {
-        "You"
+    let (mut face, mut name_row) = if continuation {
+        (None, None)
     } else {
-        shown.peer_name.as_str()
+        let name = if mine {
+            "You"
+        } else {
+            shown.peer_name.as_str()
+        };
+        let seed = if mine { "you" } else { shown.uid };
+        let face = face(name, seed, mine.then_some(p.accent));
+        let name_row = row()
+            .gap(8.0)
+            .center_y()
+            .child(label(
+                name.to_owned(),
+                st::NAME,
+                if mine { p.accent } else { p.text },
+            ))
+            .child(
+                label(model::clock(first.time), st::SMALL, p.text_muted)
+                    .key(format!("dm-time-{}", first.key))
+                    .help(model::full_time(chat.day_zero, first.time)),
+            );
+        (Some(face), Some(name_row))
     };
-    let seed = if mine { "you" } else { shown.uid };
-    let face = face(name, seed, mine.then_some(p.accent));
-    let name_row = row()
-        .gap(8.0)
-        .center_y()
-        .child(label(
-            name.to_owned(),
-            st::NAME,
-            if mine { p.accent } else { p.text },
-        ))
-        .child(
-            label(model::clock(first.time), st::SMALL, p.text_muted)
-                .key(format!("dm-time-{}", first.key))
-                .help(model::full_time(chat.day_zero, first.time)),
-        );
-    let (mut face, mut name_row) = (Some(face), Some(name_row));
-    let mut rows = col()
-        .key(format!("dm-group-{}", first.key))
-        .w_full()
-        .radius(8.0);
+    let mut rows = col().w_full().radius(8.0);
     if mine {
         rows = rows.fill(p.own_row);
     }
-    for (i, (m, dm)) in group.messages.iter().zip(dms).enumerate() {
+    for (i, (m, dm)) in msgs.iter().zip(dms).enumerate() {
+        let is_first = i == 0 && !continuation;
         let body = body_el(chat, shown, m, dm, hydrated, p, k);
-        let (gutter, content) = if i == 0 {
+        let (gutter, content) = if is_first {
             (
                 row()
                     .w(GUTTER)
@@ -1397,7 +1676,7 @@ fn group_el(
             row()
                 .key(format!("dm-row-{}", m.key))
                 .w_full()
-                .pt(if i == 0 { 6.0 } else { 3.0 })
+                .pt(if is_first { 6.0 } else { 3.0 })
                 .pb(3.0)
                 .pr(24.0)
                 .radius(8.0)

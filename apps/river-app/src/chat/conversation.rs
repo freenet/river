@@ -1,14 +1,20 @@
 //! The open room's conversation: its header, the message history and the composer.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
+
 use rune::tok::TextStyle;
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
 
 use super::emoji;
 use super::icons;
 use super::links;
 use super::markdown;
-use super::model::{self, Group, MINUTES_PER_DAY, Member, Message, Notice, Pending, Role, Room};
+use super::model::{self, MINUTES_PER_DAY, Member, Message, Notice, Pending, Role, Room};
 use super::style::{self as st, Palette};
 use super::view::{HEADER_H, hline, label};
 use super::{Chat, Mode};
@@ -183,6 +189,197 @@ fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
     header.child(toggle)
 }
 
+/// Estimated height in points of one unvisited row in the conversation history virtual list
+/// (a day divider, join line, or message group).
+const HISTORY_ROW_ESTIMATE: f32 = 72.0;
+
+/// Rooms with more than this many messages + join lines use Rune's `virtual_rows` windowing so
+/// multi-thousand-message rooms keep a bounded element tree. Smaller rooms still memoize every
+/// row via `rune::memo`, while avoiding virtual height-estimate drift on exact scroll offsets.
+const VIRTUALIZE_HISTORY_THRESHOLD: usize = 80;
+
+/// Maximum consecutive messages placed into one virtualized group row. Longer single-author
+/// runs (such as bot bursts) split into flush continuation chunks so virtualization stays fine-
+/// grained and Tab focus at the bottom never pulls in rows far above the viewport.
+const MAX_GROUP_MESSAGES: usize = 2;
+
+pub(super) enum HistoryItem {
+    Day {
+        day: u32,
+        spaced: bool,
+    },
+    Join {
+        index: usize,
+        spaced: bool,
+    },
+    Group {
+        author: model::MemberId,
+        range: Range<usize>,
+        continuation: bool,
+        spaced: bool,
+    },
+}
+
+/// Flattened, cached row plan for the open room's virtualized conversation history.
+pub(super) struct HistoryPlan {
+    room_key: String,
+    rooms_rev: u64,
+    day_zero: i64,
+    today: u32,
+    version: u64,
+    items: Vec<HistoryItem>,
+    keys: Vec<String>,
+    present: HashSet<model::MessageId>,
+    member_by_id: HashMap<model::MemberId, usize>,
+    msg_to_group: HashMap<String, String>,
+}
+
+impl HistoryPlan {
+    fn build(room: &Room, rooms_rev: u64, day_zero: i64, today: u32, prev: Option<&Self>) -> Self {
+        let present: HashSet<model::MessageId> = room.messages.iter().map(|m| m.id).collect();
+        let member_by_id: HashMap<model::MemberId, usize> = room
+            .members
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| (m.id, idx))
+            .collect();
+        let mut items = Vec::new();
+        let mut keys = Vec::new();
+        let mut msg_to_group = HashMap::with_capacity(room.messages.len());
+        let mut day = None;
+        let push_day = |time: u32,
+                        day: &mut Option<u32>,
+                        items: &mut Vec<HistoryItem>,
+                        keys: &mut Vec<String>| {
+            let d = time / MINUTES_PER_DAY;
+            if *day != Some(d) {
+                *day = Some(d);
+                let spaced = !items.is_empty();
+                items.push(HistoryItem::Day { day: d, spaced });
+                keys.push(format!("day-{d}"));
+            }
+        };
+        let mut at = 0;
+        let mut join_idx = 0;
+        loop {
+            while join_idx < room.joins.len()
+                && room.joins[join_idx].before.min(room.messages.len()) <= at
+            {
+                let j = &room.joins[join_idx];
+                push_day(j.time, &mut day, &mut items, &mut keys);
+                let spaced = !items.is_empty();
+                items.push(HistoryItem::Join {
+                    index: join_idx,
+                    spaced,
+                });
+                keys.push(format!("join-{}-item", j.key));
+                join_idx += 1;
+            }
+            let end = room
+                .joins
+                .get(join_idx)
+                .map_or(room.messages.len(), |j| j.before.min(room.messages.len()));
+            if at >= room.messages.len() && join_idx >= room.joins.len() {
+                break;
+            }
+            let mut offset = at;
+            for group in model::groups(&room.messages[at..end]) {
+                let len = group.messages.len();
+                push_day(group.messages[0].time, &mut day, &mut items, &mut keys);
+                let mut pos = 0;
+                while pos < len {
+                    let chunk_len = (len - pos).min(MAX_GROUP_MESSAGES);
+                    let chunk_start = offset + pos;
+                    let chunk_end = chunk_start + chunk_len;
+                    let chunk_first_key = room.messages[chunk_start].key.clone();
+                    let continuation = pos > 0;
+                    let spaced = !continuation && !items.is_empty();
+                    for m in &room.messages[chunk_start..chunk_end] {
+                        msg_to_group.insert(m.key.clone(), chunk_first_key.clone());
+                    }
+                    keys.push(format!("group-{chunk_first_key}"));
+                    items.push(HistoryItem::Group {
+                        author: group.author,
+                        range: chunk_start..chunk_end,
+                        continuation,
+                        spaced,
+                    });
+                    pos += chunk_len;
+                }
+                offset += len;
+            }
+            at = end;
+        }
+        // Keep `version` unchanged across pure appends in the same room so Rune's
+        // `virtual_rows_append_only` skips rekeying the prefix.
+        let version = match prev {
+            Some(p)
+                if p.room_key == room.key
+                    && p.keys.len() <= keys.len()
+                    && keys[..p.keys.len()] == p.keys[..] =>
+            {
+                p.version
+            }
+            Some(p) => p.version.wrapping_add(1),
+            None => 1,
+        };
+        HistoryPlan {
+            room_key: room.key.clone(),
+            rooms_rev,
+            day_zero,
+            today,
+            version,
+            items,
+            keys,
+            present,
+            member_by_id,
+            msg_to_group,
+        }
+    }
+
+    fn member<'a>(&self, room: &'a Room, id: model::MemberId) -> Option<&'a Member> {
+        self.member_by_id
+            .get(&id)
+            .and_then(|&idx| room.members.get(idx))
+    }
+
+    fn nickname<'a>(&self, room: &'a Room, id: model::MemberId) -> &'a str {
+        self.member(room, id)
+            .map_or("Unknown", |m| m.nickname.as_str())
+    }
+}
+
+impl Chat {
+    pub(super) fn history_plan(&self, room: &Room) -> Rc<HistoryPlan> {
+        let mut cache = self.history_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.room_key == room.key
+            && cached.rooms_rev == self.rooms_rev
+            && cached.day_zero == self.day_zero
+            && cached.today == self.today
+        {
+            return Rc::clone(cached);
+        }
+        let next = Rc::new(HistoryPlan::build(
+            room,
+            self.rooms_rev,
+            self.day_zero,
+            self.today,
+            cache.as_deref(),
+        ));
+        *cache = Some(Rc::clone(&next));
+        next
+    }
+
+    /// The `first_key` of the message group holding `msg_key` in `room_key`, so `apply_reveal`
+    /// can address an unmounted virtual row as `group-{first}/row-{msg}/msg-{msg}`.
+    pub(super) fn history_group_for(&self, room_key: &str, msg_key: &str) -> Option<String> {
+        let room = self.rooms().iter().find(|r| r.key == room_key)?;
+        let plan = self.history_plan(room);
+        plan.msg_to_group.get(msg_key).cloned()
+    }
+}
+
 fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     if room.messages.is_empty() && room.joins.is_empty() {
         return col()
@@ -207,40 +404,46 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 p.text_secondary,
             ));
     }
-    let mut items = col()
-        .key("history")
-        .w_full()
-        .max_w(COLUMN_MAX_W)
-        .self_center()
-        .pt(16.0)
-        .pb(26.0)
-        .gap(14.0);
-    // The ids a reply's strip can jump to, built once for the whole history.
-    let present: std::collections::HashSet<model::MessageId> =
-        room.messages.iter().map(|m| m.id).collect();
-    let imitations = chat.imitations();
-    let mut day = None;
-    // A join line is not part of a message group: it ends the group before it, so the same
-    // author's messages either side of it are two groups, as in the web UI.
-    let mut at = 0;
-    let mut joins = room.joins.iter().peekable();
-    loop {
-        while let Some(j) = joins.next_if(|j| j.before.min(room.messages.len()) <= at) {
-            items = day_break(items, &mut day, j.time, chat, p);
-            items = items.child(join_el(chat, j, p));
+    let plan = chat.history_plan(room);
+    let count = plan.items.len();
+    let version = plan.version;
+    let dark = st::is_dark();
+    let room_key = room.key.clone();
+    let items = if room.messages.len() + room.joins.len() > VIRTUALIZE_HISTORY_THRESHOLD {
+        let plan_keys = Rc::clone(&plan);
+        let plan_build = plan;
+        col()
+            .key("history")
+            .w_full()
+            .max_w(COLUMN_MAX_W)
+            .self_center()
+            .pt(16.0)
+            .pb(26.0)
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_rows(
+                count,
+                HISTORY_ROW_ESTIMATE,
+                move |_s: &RiverApp, i: usize| Cow::Owned(plan_keys.keys[i].clone()),
+                move |s: &RiverApp, i: usize| {
+                    build_history_row(&s.chat, &room_key, &plan_build, i, dark)
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_rows_append_only()
+    } else {
+        let mut list = col()
+            .key("history")
+            .w_full()
+            .max_w(COLUMN_MAX_W)
+            .self_center()
+            .pt(16.0)
+            .pb(26.0);
+        for i in 0..count {
+            list = list.child(build_history_row(chat, &room_key, &plan, i, dark));
         }
-        let end = joins
-            .peek()
-            .map_or(room.messages.len(), |j| j.before.min(room.messages.len()));
-        if at >= room.messages.len() && joins.peek().is_none() {
-            break;
-        }
-        for group in model::groups(&room.messages[at..end]) {
-            items = day_break(items, &mut day, group.messages[0].time, chat, p);
-            items = items.child(group_el(chat, room, &group, &present, &imitations, p, k));
-        }
-        at = end;
-    }
+        list
+    };
     // Keyed by room, so each room's viewport is its own: a room opens at its newest message
     // instead of at the offset the previous room was scrolled to.
     let scroll_key = format!("history-scroll-{}", room.key);
@@ -295,24 +498,178 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     frame
 }
 
-/// `items` with the divider for `time`'s day first, when that is not the day of the last item.
-fn day_break(items: El, day: &mut Option<u32>, time: u32, chat: &Chat, p: &Palette) -> El {
-    let d = time / MINUTES_PER_DAY;
-    if *day == Some(d) {
-        return items;
+fn build_history_row(
+    chat: &Chat,
+    room_key: &str,
+    plan: &HistoryPlan,
+    index: usize,
+    dark: bool,
+) -> El {
+    // Scroll-only remounts skip `view()`, so restore the window's theme before reading `palette()`.
+    st::set_dark(dark);
+    let p = st::palette();
+    let k = Kit::neutral(dark);
+    let Some(room) = chat.rooms().iter().find(|r| r.key == room_key) else {
+        return el();
+    };
+    let Some(item) = plan.items.get(index) else {
+        return el();
+    };
+    let row_key = &plan.keys[index];
+    match item {
+        HistoryItem::Day { day, spaced } => {
+            let d = *day;
+            let spaced = *spaced;
+            let version = (dark, d, spaced, chat.day_zero, chat.today);
+            rune::memo(row_key.clone(), version, || {
+                let text = model::day_label(
+                    chat.day_zero + i64::from(d),
+                    chat.day_zero + i64::from(chat.today),
+                );
+                let div = day_divider_body(text, &p);
+                // Virtual rows must carry vertical spacing inside their border box (padding, not
+                // outer margin) because Rune's virtual prefix sums and `reveal_row` growth math
+                // sum border-box heights only.
+                if spaced {
+                    col().w_full().pt(14.0).child(div)
+                } else {
+                    div
+                }
+            })
+        }
+        HistoryItem::Join {
+            index: join_idx,
+            spaced,
+        } => {
+            let Some(j) = room.joins.get(*join_idx) else {
+                return el();
+            };
+            let spaced = *spaced;
+            let open = j.names.len() > 2 && chat.joins_open.contains(&j.key);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dark.hash(&mut h);
+            spaced.hash(&mut h);
+            room.key.hash(&mut h);
+            j.key.hash(&mut h);
+            j.time.hash(&mut h);
+            j.names.hash(&mut h);
+            open.hash(&mut h);
+            chat.day_zero.hash(&mut h);
+            rune::memo(row_key.clone(), h.finish(), || {
+                let body = join_el_body(chat, j, &p);
+                if spaced {
+                    col().w_full().pt(14.0).child(body)
+                } else {
+                    body
+                }
+            })
+        }
+        HistoryItem::Group {
+            author,
+            range,
+            continuation,
+            spaced,
+        } => {
+            let Some(messages) = room.messages.get(range.clone()) else {
+                return el();
+            };
+            if messages.is_empty() {
+                return el();
+            }
+            let continuation = *continuation;
+            let spaced = *spaced;
+            let imitations = chat.imitations();
+            let author_id = *author;
+            let author_member = plan.member(room, author_id);
+            let authority = crate::address::current_authority();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dark.hash(&mut h);
+            continuation.hash(&mut h);
+            spaced.hash(&mut h);
+            authority.hash(&mut h);
+            room.key.hash(&mut h);
+            chat.day_zero.hash(&mut h);
+            room.me.hash(&mut h);
+            room.send_block.is_some().hash(&mut h);
+            author_id.hash(&mut h);
+            if let Some(a) = author_member {
+                a.nickname.hash(&mut h);
+                a.full_id.hash(&mut h);
+                (a.role as u8).hash(&mut h);
+                a.deputy_tooltip().hash(&mut h);
+            }
+            author_member
+                .and_then(|m| imitations.get(room, m.id))
+                .map(|i| i.text)
+                .hash(&mut h);
+            let flashing = chat.flashing();
+            let picker = chat.picker.as_deref();
+            for m in messages {
+                m.key.hash(&mut h);
+                m.id.hash(&mut h);
+                m.time.hash(&mut h);
+                m.md.hash(&mut h);
+                m.text.hash(&mut h);
+                m.source.is_empty().hash(&mut h);
+                m.edited.hash(&mut h);
+                m.reply_gone.hash(&mut h);
+                if let Some(r) = &m.reply_to {
+                    true.hash(&mut h);
+                    r.message.hash(&mut h);
+                    r.author.hash(&mut h);
+                    plan.present.contains(&r.message).hash(&mut h);
+                    plan.nickname(room, r.author).hash(&mut h);
+                    r.preview.hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+                if let Some(pend) = &m.pending {
+                    true.hash(&mut h);
+                    pend.entry.hash(&mut h);
+                    pend.retry.hash(&mut h);
+                    pend.failed.hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+                m.reactions.len().hash(&mut h);
+                for r in &m.reactions {
+                    r.emoji.hash(&mut h);
+                    r.by.len().hash(&mut h);
+                    r.by.contains(&room.me).hash(&mut h);
+                    for id in &r.by {
+                        plan.nickname(room, *id).hash(&mut h);
+                    }
+                }
+                (flashing == Some(m.key.as_str())).hash(&mut h);
+                (picker == Some(m.key.as_str())).hash(&mut h);
+            }
+            rune::memo(row_key.clone(), h.finish(), || {
+                let body = group_el_body(
+                    chat,
+                    room,
+                    author_id,
+                    messages,
+                    continuation,
+                    plan,
+                    &imitations,
+                    &p,
+                    &k,
+                );
+                if spaced {
+                    col().w_full().pt(14.0).child(body)
+                } else {
+                    body
+                }
+            })
+        }
     }
-    *day = Some(d);
-    let label = model::day_label(
-        chat.day_zero + i64::from(d),
-        chat.day_zero + i64::from(chat.today),
-    );
-    items.child(day_divider(d, label, p))
 }
 
 /// A join line, as the web UI's `msg-event`: the icon in the avatar column, then one quiet line
 /// with the names in bold and the time. It has no actions and nothing to press; three or more
-/// people are named in its tooltip.
-fn join_el(chat: &Chat, j: &model::Join, p: &Palette) -> El {
+/// people are named in its tooltip. Returned without an outer key because its `memo` wrapper
+/// supplies `join-{key}-item`.
+fn join_el_body(chat: &Chat, j: &model::Join, p: &Palette) -> El {
     let (mut line, bold) = j.line();
     let said = line.clone();
     line.push_str(" \u{b7} ");
@@ -378,7 +735,7 @@ fn join_el(chat: &Chat, j: &model::Join, p: &Palette) -> El {
     }
     // Always a column, so the line keeps its place in the tree (and the keyboard focus) when
     // the names open under it.
-    let mut c = col().key(format!("{key}-item")).w_full().child(line_row);
+    let mut c = col().w_full().child(line_row);
     if open {
         c = c.child(
             row().w_full().pr(24.0).pb(3.0).child(el().w(GUTTER)).child(
@@ -393,9 +750,8 @@ fn join_el(chat: &Chat, j: &model::Join, p: &Palette) -> El {
     c
 }
 
-pub(super) fn day_divider(day: u32, text: String, p: &Palette) -> El {
+pub(super) fn day_divider_body(text: String, p: &Palette) -> El {
     row()
-        .key(format!("day-{day}"))
         .w_full()
         .px(24.0)
         .pt(12.0)
@@ -452,97 +808,104 @@ fn deputy_tag(tooltip: String, p: &Palette) -> El {
 
 /// One author's run of messages. Each message is its own row, as in the web UI: the first
 /// carries the avatar and the name line, and the others show their time in the gutter while
-/// the pointer is over them.
-fn group_el(
+/// the pointer is over them. Returned without an outer key because its `memo` wrapper supplies
+/// `group-{first.key}`.
+#[allow(clippy::too_many_arguments)]
+fn group_el_body(
     chat: &Chat,
     room: &Room,
-    group: &Group,
-    present: &std::collections::HashSet<model::MessageId>,
+    author_id: model::MemberId,
+    messages: &[Message],
+    continuation: bool,
+    plan: &HistoryPlan,
     imitations: &super::member_modal::Imitations,
     p: &Palette,
     k: &Kit,
 ) -> El {
-    let first = &group.messages[0];
-    let author = room.member(group.author);
-    let mine = group.author == room.me;
-    let mut face = avatar(author, group.author, AVATAR);
-    if mine {
-        // Your own avatar has a ring around it, outside the disc.
-        let outer = AVATAR + 2.0 * (RING_GAP + RING_W);
-        face = el()
-            .size(outer, outer)
-            .radius(outer / 2.0)
-            .center()
-            .border(RING_W, p.accent)
-            .child(face);
-    }
-    // The avatar and the name open the author's dialog, as in the web UI.
-    let author_uid = author.map(|m| m.full_id);
-    if let Some(uid) = author_uid {
-        face = face
-            .key(format!("author-avatar-{}", first.key))
-            .role("button")
-            .label(format!("Member info: {}", room.nickname(group.author)))
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
-    }
-    let mut name = label(
-        room.nickname(group.author).to_owned(),
-        st::NAME,
-        if mine { p.accent } else { p.text },
-    );
-    if let Some(uid) = author_uid {
-        name = name
-            .key(format!("author-name-{}", first.key))
-            .role("button")
-            .label(format!("Member info: {}", room.nickname(group.author)))
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
-    }
-    let mut name_row = row().gap(8.0).center_y().child(name);
-    if author.is_some_and(|m| m.role == Role::Owner) {
-        name_row = name_row.child(tag("OWNER", p));
-    } else if let Some(tooltip) = author.and_then(Member::deputy_tooltip) {
-        name_row = name_row.child(deputy_tag(tooltip, p));
-    }
-    // The web UI's `message-author-impersonation-warning`: after the role tags (a deputy's name
-    // can collide with another's, so both can show), the sign and "Similar name", the tooltip
-    // the full sentence.
-    if let Some(i) = author.and_then(|m| imitations.get(room, m.id)) {
-        name_row = name_row.child(
-            row()
-                .key(format!("author-impersonation-{}", first.key))
-                .gap(4.0)
-                .center_y()
-                // The sentence is on the sign, as the web UI's `aria-label` is, so a screen
-                // reader finds it where the warning is.
-                .child(
-                    label("\u{26a0}".to_owned(), st::SMALL_STRONG, p.warning_text)
-                        .key(format!("author-impersonation-sign-{}", first.key))
-                        .label(i.text)
-                        .help(i.text),
-                )
-                .child(
-                    label("Similar name".to_owned(), st::SMALL_STRONG, p.warning_text).help(i.text),
-                ),
+    let first = &messages[0];
+    let author = plan.member(room, author_id);
+    let mine = author_id == room.me;
+    let (mut face, mut name_row) = if continuation {
+        (None, None)
+    } else {
+        let mut face = avatar(author, author_id, AVATAR);
+        if mine {
+            // Your own avatar has a ring around it, outside the disc.
+            let outer = AVATAR + 2.0 * (RING_GAP + RING_W);
+            face = el()
+                .size(outer, outer)
+                .radius(outer / 2.0)
+                .center()
+                .border(RING_W, p.accent)
+                .child(face);
+        }
+        // The avatar and the name open the author's dialog, as in the web UI.
+        let author_uid = author.map(|m| m.full_id);
+        let author_name = plan.nickname(room, author_id);
+        if let Some(uid) = author_uid {
+            face = face
+                .key(format!("author-avatar-{}", first.key))
+                .role("button")
+                .label(format!("Member info: {author_name}"))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
+        }
+        let mut name = label(
+            author_name.to_owned(),
+            st::NAME,
+            if mine { p.accent } else { p.text },
         );
-    }
-    name_row = name_row.child(
-        label(model::clock(first.time), st::SMALL, p.text_muted)
-            .key(format!("time-{}", first.key))
-            .help(model::full_time(chat.day_zero, first.time)),
-    );
-    // Both go in the first row only.
-    let (mut face, mut name_row) = (Some(face), Some(name_row));
-    let mut rows = col()
-        .key(format!("group-{}", first.key))
-        .w_full()
-        .radius(8.0);
+        if let Some(uid) = author_uid {
+            name = name
+                .key(format!("author-name-{}", first.key))
+                .role("button")
+                .label(format!("Member info: {author_name}"))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
+        }
+        let mut name_row = row().gap(8.0).center_y().child(name);
+        if author.is_some_and(|m| m.role == Role::Owner) {
+            name_row = name_row.child(tag("OWNER", p));
+        } else if let Some(tooltip) = author.and_then(Member::deputy_tooltip) {
+            name_row = name_row.child(deputy_tag(tooltip, p));
+        }
+        // The web UI's `message-author-impersonation-warning`: after the role tags (a deputy's name
+        // can collide with another's, so both can show), the sign and "Similar name", the tooltip
+        // the full sentence.
+        if let Some(i) = author.and_then(|m| imitations.get(room, m.id)) {
+            name_row = name_row.child(
+                row()
+                    .key(format!("author-impersonation-{}", first.key))
+                    .gap(4.0)
+                    .center_y()
+                    // The sentence is on the sign, as the web UI's `aria-label` is, so a screen
+                    // reader finds it where the warning is.
+                    .child(
+                        label("\u{26a0}".to_owned(), st::SMALL_STRONG, p.warning_text)
+                            .key(format!("author-impersonation-sign-{}", first.key))
+                            .label(i.text)
+                            .help(i.text),
+                    )
+                    .child(
+                        label("Similar name".to_owned(), st::SMALL_STRONG, p.warning_text)
+                            .help(i.text),
+                    ),
+            );
+        }
+        name_row = name_row.child(
+            label(model::clock(first.time), st::SMALL, p.text_muted)
+                .key(format!("time-{}", first.key))
+                .help(model::full_time(chat.day_zero, first.time)),
+        );
+        (Some(face), Some(name_row))
+    };
+    let mut rows = col().w_full().radius(8.0);
     if mine {
         rows = rows.fill(p.own_row);
     }
-    for (i, m) in group.messages.iter().enumerate() {
-        let (gutter, content) = if i == 0 {
+    for (i, m) in messages.iter().enumerate() {
+        let is_first = i == 0 && !continuation;
+        let (gutter, content) = if is_first {
             (
                 row()
                     .w(GUTTER)
@@ -554,7 +917,7 @@ fn group_el(
                     .min_w(0.0)
                     .gap(4.0)
                     .child(name_row.take().unwrap_or_else(row))
-                    .child(message_el(room, m, present, p, k)),
+                    .child(message_el(room, m, plan, p, k)),
             )
         } else {
             (
@@ -567,14 +930,14 @@ fn group_el(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(message_el(room, m, present, p, k)),
+                    .child(message_el(room, m, plan, p, k)),
             )
         };
         let flashing = chat.flashing() == Some(m.key.as_str());
         let mut line = row()
             .key(format!("row-{}", m.key))
             .w_full()
-            .pt(if i == 0 { 6.0 } else { 3.0 })
+            .pt(if is_first { 6.0 } else { 3.0 })
             .pb(3.0)
             .pr(24.0)
             .radius(8.0)
@@ -802,13 +1165,7 @@ pub(super) fn text_button(
         .child(label(name, st::SMALL_STRONG, color))
 }
 
-fn message_el(
-    room: &Room,
-    m: &Message,
-    present: &std::collections::HashSet<model::MessageId>,
-    p: &Palette,
-    k: &Kit,
-) -> El {
+fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit) -> El {
     let mut c = col().key(format!("msg-{}", m.key)).w_full().gap(5.0);
     // As the web UI: a quote of a message that is in the room jumps to it; a reply whose
     // target is not (pruned, deleted, moderated) says so and is not pressable. The web UI
@@ -816,7 +1173,7 @@ fn message_el(
     if m.reply_gone
         || m.reply_to
             .as_ref()
-            .is_some_and(|r| !present.contains(&r.message))
+            .is_some_and(|r| !plan.present.contains(&r.message))
     {
         c = c.child(
             row()
@@ -833,7 +1190,7 @@ fn message_el(
                 ),
         );
     } else if let Some(reply) = &m.reply_to {
-        let author = room.nickname(reply.author).to_owned();
+        let author = plan.nickname(room, reply.author).to_owned();
         let target = reply.message;
         let line = format!("{author}  {}", reply.preview);
         let text = rune::rich(
@@ -902,7 +1259,7 @@ fn message_el(
             // Who reacted, as the web UI's chip tooltip.
             let names =
                 r.by.iter()
-                    .map(|id| room.nickname(*id))
+                    .map(|id| plan.nickname(room, *id))
                     .collect::<Vec<_>>()
                     .join(", ");
             let mut pill = row().help(if mine {
@@ -1050,7 +1407,8 @@ pub(super) fn composer_key(s: &mut RiverApp, ev: &rune::KeyEvent) -> bool {
 
 fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     let can_send = room.send_block.is_none();
-    let over = chat.over_limit();
+    let draft_size = chat.draft_size();
+    let over = draft_size.is_some_and(|(bytes, max)| bytes > max);
     let has_text = can_send && !over && !chat.composer.text.trim().is_empty();
     let placeholder = match &room.send_block {
         None => format!("Message {}", room.name),
@@ -1105,7 +1463,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     }
     if can_send
         && over
-        && let Some((_, max)) = chat.draft_size()
+        && let Some((_, max)) = draft_size
     {
         send = send.help(format!("Message exceeds the {max} byte limit"));
     }
@@ -1207,7 +1565,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     // The byte counter, as the web UI's: from 80% of the room's limit, and in the danger colour
     // with the reason once over it.
     if can_send
-        && let Some((bytes, max)) = chat.draft_size()
+        && let Some((bytes, max)) = draft_size
         && bytes > max / 5 * 4
     {
         column = column.child(if bytes > max {

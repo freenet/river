@@ -276,6 +276,8 @@ impl ReadMark {
     }
 }
 
+type ImitationCacheEntry = (String, u64, u64, std::rc::Rc<member_modal::Imitations>);
+
 pub struct Chat {
     pub source: Source,
     /// The node River uses, and the form that picks another.
@@ -283,6 +285,9 @@ pub struct Chat {
     /// The rooms, in the room list's order. Private so every change goes through
     /// [`Chat::set_rooms`], which keeps a room open whenever there is one.
     rooms: Vec<Room>,
+    /// Monotonic revision bumped whenever `rooms` or any room inside it is mutated, so
+    /// per-frame UI caches (history plan, member rows, imitations) validate in O(1).
+    pub(super) rooms_rev: u64,
     /// The key of the open room. Rooms are looked up by key, so adding or removing other rooms
     /// never opens a different one.
     selected: String,
@@ -431,7 +436,9 @@ pub struct Chat {
     /// The members panel's search box ([`member_list`]); closed and cleared when the room changes.
     pub member_search: member_list::MemberSearch,
     /// Who imitates whom in the open room, with what it was computed for ([`Chat::imitations`]).
-    imitation_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<member_modal::Imitations>)>>,
+    imitation_cache: std::cell::RefCell<Option<ImitationCacheEntry>>,
+    /// Cached virtual-row plan for the open room's conversation history.
+    history_cache: std::cell::RefCell<Option<std::rc::Rc<conversation::HistoryPlan>>>,
     /// Whether the window was last laid out narrow (set by the screen's layout hook), which
     /// decides which members flag shows the panel.
     pub(crate) narrow: bool,
@@ -595,6 +602,7 @@ impl Chat {
         };
         let room = self.rooms.remove(at);
         self.rooms.insert(to as usize, room);
+        self.bump_rooms_rev();
         if matches!(self.source, Source::Node(_)) {
             self.emit(key.to_owned(), Action::MoveRoom { before });
         }
@@ -717,6 +725,7 @@ impl Chat {
         let mut chat = Chat {
             source,
             rooms: Vec::new(),
+            rooms_rev: 0,
             selected: String::new(),
             last_open: String::new(),
             reads_held: false,
@@ -784,6 +793,7 @@ impl Chat {
             search: None,
             member_search: Default::default(),
             imitation_cache: Default::default(),
+            history_cache: Default::default(),
             narrow: false,
             flash: None,
             reply_dragged: false,
@@ -822,6 +832,7 @@ impl Chat {
             && let Some(m) = r.messages.first_mut()
         {
             m.pending = Some(pending);
+            self.bump_rooms_rev();
         }
     }
 
@@ -892,8 +903,13 @@ impl Chat {
     /// Drafts are never dropped here. A list can refill in steps (empty, then some rooms, then
     /// all of them), and a room missing from one step may be in the next; a draft costs a few
     /// bytes, and losing typed text costs the user.
+    pub(super) fn bump_rooms_rev(&mut self) {
+        self.rooms_rev = self.rooms_rev.wrapping_add(1);
+    }
+
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
         self.rooms = rooms;
+        self.bump_rooms_rev();
         if self.full_list {
             self.scroll_memory.retain_rooms(&self.rooms);
         }
@@ -1060,22 +1076,19 @@ impl Chat {
     /// `extra` is the open room's messages the window missed while away, `(room key, count)`:
     /// they are on the badge, so they are on that room's row.
     pub fn unread_rooms(&self, cap: usize, extra: (&str, usize)) -> Vec<crate::notify::UnreadRoom> {
-        let mut v: Vec<(&Room, usize)> = self
+        let mut v: Vec<(&Room, usize, Option<u32>)> = self
             .rooms
             .iter()
-            .map(|r| {
+            .filter_map(|r| {
                 let more = if r.key == extra.0 { extra.1 } else { 0 };
-                (r, self.unread_of(r) + more)
+                let count = self.unread_of(r) + more;
+                (count > 0).then(|| (r, count, r.messages.iter().map(|m| m.time).max()))
             })
-            .filter(|(_, n)| *n > 0)
             .collect();
-        v.sort_by(|(a, _), (b, _)| {
-            let newest = |r: &Room| r.messages.iter().map(|m| m.time).max();
-            newest(b).cmp(&newest(a)).then_with(|| a.key.cmp(&b.key))
-        });
+        v.sort_by(|(a, _, ta), (b, _, tb)| tb.cmp(ta).then_with(|| a.key.cmp(&b.key)));
         v.into_iter()
             .take(cap)
-            .map(|(r, count)| crate::notify::UnreadRoom {
+            .map(|(r, count, _)| crate::notify::UnreadRoom {
                 key: r.key.clone(),
                 name: r.name.clone(),
                 count,
@@ -1092,6 +1105,7 @@ impl Chat {
         if let Some(mark) = ReadMark::of(room) {
             self.read.insert(key.to_owned(), mark);
         }
+        self.bump_rooms_rev();
     }
 
     /// Bring the room keyed `key` to the front, as a click on its notification does: open it,
@@ -1119,6 +1133,7 @@ impl Chat {
     }
 
     fn room_mut(&mut self) -> Option<&mut Room> {
+        self.bump_rooms_rev();
         self.rooms.iter_mut().find(|r| r.key == self.selected)
     }
 
@@ -1140,6 +1155,7 @@ impl Chat {
         if let Some(mark) = ReadMark::of(room) {
             self.read.insert(key.to_owned(), mark);
         }
+        self.bump_rooms_rev();
         // Choosing a room shows its conversation, whatever thread was open.
         self.leave_dm();
         if key == self.selected {

@@ -94,6 +94,8 @@ pub struct RiverApp {
     pending_notice: Option<(String, String)>,
     /// The unread count last given to the notifier, so it hears only changes.
     reported_unread: Option<usize>,
+    /// The window title last given to the runtime, so `tx.set_title` runs only on changes.
+    reported_title: Option<String>,
     /// The connection state last given to the notifier, so it hears only changes.
     reported_connection: Option<chat::node_status::Connection>,
     /// The tray menu's contents last given to the notifier, so it hears only changes.
@@ -225,6 +227,7 @@ impl RiverApp {
             blurred_at: None,
             missed: Default::default(),
             reported_unread: None,
+            reported_title: None,
             reported_connection: None,
             reported_menu: None,
             limiter: Default::default(),
@@ -312,6 +315,7 @@ impl RiverApp {
             blurred_at: None,
             missed: Default::default(),
             reported_unread: None,
+            reported_title: None,
             reported_connection: None,
             reported_menu: None,
             limiter: Default::default(),
@@ -773,7 +777,11 @@ impl RiverApp {
             tx.wake_after(wait);
         }
         let unread = self.unread();
-        tx.set_title(self.window_title(unread));
+        let title = self.window_title(unread);
+        if self.reported_title.as_deref() != Some(title.as_str()) {
+            self.reported_title = Some(title.clone());
+            tx.set_title(title);
+        }
         if self.reported_unread != Some(unread) {
             self.reported_unread = Some(unread);
             self.notifier.set_unread(unread);
@@ -1169,6 +1177,7 @@ impl RiverApp {
         self.missed = Default::default();
         self.limiter = Default::default();
         self.reported_unread = None;
+        self.reported_title = None;
         self.reported_connection = None;
         self.reported_menu = None;
         if let Some(ctl) = &self.ctl {

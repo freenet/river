@@ -280,6 +280,14 @@ pub fn filter(members: &[Member], order: &[usize], query: &str) -> Vec<usize> {
         .collect()
 }
 
+struct MemberCache {
+    room_key: String,
+    rooms_rev: u64,
+    query: String,
+    sig: u64,
+    rows: Rc<Vec<usize>>,
+}
+
 /// The members box: whether it is open, what is typed, and the last result.
 pub struct MemberSearch {
     pub open: bool,
@@ -287,7 +295,7 @@ pub struct MemberSearch {
     /// Whether the composer had the keyboard when the box opened, to give it back on close.
     restore_composer: bool,
     /// The last rows, with what they were computed for.
-    cache: RefCell<Option<(u64, Rc<Vec<usize>>)>>,
+    cache: RefCell<Option<MemberCache>>,
     /// How many times the order and filter have run, for tests.
     pub runs: Cell<u32>,
 }
@@ -334,16 +342,33 @@ impl Chat {
         };
         let s = &self.member_search;
         let query = if s.open { s.query.text.as_str() } else { "" };
-        let sig = signature(query, room);
-        if let Some((have, rows)) = &*s.cache.borrow()
-            && *have == sig
+        if let Some(c) = &*s.cache.borrow()
+            && c.room_key == room.key
+            && c.rooms_rev == self.rooms_rev
+            && c.query == query
         {
-            return Rc::clone(rows);
+            return Rc::clone(&c.rows);
+        }
+        let sig = signature(query, room);
+        if let Some(c) = &mut *s.cache.borrow_mut()
+            && c.sig == sig
+        {
+            c.room_key.clone_from(&room.key);
+            c.rooms_rev = self.rooms_rev;
+            c.query.clear();
+            c.query.push_str(query);
+            return Rc::clone(&c.rows);
         }
         s.runs.set(s.runs.get() + 1);
         let order = display_order(&room.members, room.me);
         let rows = Rc::new(filter(&room.members, &order, query));
-        *s.cache.borrow_mut() = Some((sig, Rc::clone(&rows)));
+        *s.cache.borrow_mut() = Some(MemberCache {
+            room_key: room.key.clone(),
+            rooms_rev: self.rooms_rev,
+            query: query.to_owned(),
+            sig,
+            rows: Rc::clone(&rows),
+        });
         rows
     }
 
