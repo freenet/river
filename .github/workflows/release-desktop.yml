@@ -155,8 +155,8 @@ jobs:
       # apps/rust-toolchain.toml pins the compiler; this installs it.
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Tests
-        run: cargo test --locked
+      # Unit tests run in parallel in `test-release` (tags/dry-runs) and in `apps.yml` (PRs),
+      # keeping this signed-artifact build job cold, cache-isolated, and release-only.
       # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
       # public key, changed only by a reviewed PR). Read and validate it here, then export it
       # for the Build step; nothing from outside the repository is interpolated into a script.
@@ -200,14 +200,48 @@ jobs:
           path: dist/River-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
-  build-macos:
+  # Full unit test suite on all three platforms for tags and dry runs, running in parallel with
+  # the cold release builds so signing and release creation still require green tests everywhere
+  # without adding 12 to 18 minutes sequentially before every release build. Pull requests already
+  # run `cargo test --locked` on Linux, macOS, and Windows in `apps.yml`.
+  # Restoring `apps.yml`'s main cache here carries zero supply-chain risk because this job never
+  # produces or uploads any release artifact.
+  test-release:
     needs: verify
-    # Apple silicon. x86_64 is cross-compiled here (GitHub is retiring the
-    # Intel runners), and the two are combined into one universal binary.
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: apps
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps
+          shared-key: ${{ matrix.os == 'ubuntu-latest' && 'apps-desktop' || 'apps-other-platforms' }}
+          save-if: false
+      - name: Tests
+        run: cargo test --locked
+
+  build-macos-arm64:
+    needs: verify
     runs-on: macos-latest
-    timeout-minutes: 60
-    env:
-      VERSION: ${{ needs.verify.outputs.version }}
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: apps
@@ -215,13 +249,10 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Install toolchain and targets
+      - name: Install toolchain and target
         run: |
           rustup show active-toolchain || rustup toolchain install
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      # Native arm64 only: the runner cannot execute x86_64 test binaries.
-      - name: Tests
-        run: cargo test --locked
+          rustup target add aarch64-apple-darwin
       # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
       # public key, changed only by a reviewed PR). Read and validate it here, then export it
       # for the Build step; nothing from outside the repository is interpolated into a script.
@@ -233,15 +264,12 @@ jobs:
             exit 1
           fi
           echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
-      - name: Build arm64 and x86_64
-        run: |
-          cargo build --release --locked -p river-desktop --target aarch64-apple-darwin
-          cargo build --release --locked -p river-desktop --target x86_64-apple-darwin
+      - name: Build arm64
+        run: cargo build --release --locked -p river-desktop --target aarch64-apple-darwin
       # A real release (a tag) that cannot verify updates can never be updated: fail when the
       # update key is the placeholder, and when the key compiled into the binary is not the one
       # committed in apps/desktop/update-pubkey.hex (`--update-status` prints it). Pull requests
-      # and dry runs skip this check. Only the arm64 binary is run: the x86_64 build shares this
-      # job's env, and the runner cannot execute it.
+      # and dry runs skip this check.
       - name: Check the build has an update key
         if: github.ref_type == 'tag'
         run: |
@@ -257,11 +285,88 @@ jobs:
             echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
             exit 1
           fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-bin-arm64
+          path: apps/target/aarch64-apple-darwin/release/river
+          if-no-files-found: error
+
+  build-macos-x86_64:
+    needs: verify
+    # Cross-compiled on Apple silicon in parallel with arm64 (GitHub is retiring Intel runners).
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain and target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-apple-darwin
+      # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
+      # public key, changed only by a reviewed PR). Read and validate it here, then export it
+      # for the Build step; nothing from outside the repository is interpolated into a script.
+      - name: Read the update key
+        run: |
+          key=$(cat desktop/update-pubkey.hex)
+          if ! echo "$key" | grep -Eq '^[0-9a-f]{64}$' || [ "$key" = "$(printf '%064d' 0)" ]; then
+            echo "::error::apps/desktop/update-pubkey.hex must hold exactly 64 lowercase hex digits and not be all zeros."
+            exit 1
+          fi
+          echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
+      - name: Build x86_64
+        run: cargo build --release --locked -p river-desktop --target x86_64-apple-darwin
+      # The arm64 runner cannot execute x86_64 binaries, so verify the exact 32 committed key
+      # bytes are embedded in the cross-compiled slice.
+      - name: Check the build has an update key
+        if: github.ref_type == 'tag'
+        run: |
+          expected=$(cat desktop/update-pubkey.hex)
+          python3 - "$expected" target/x86_64-apple-darwin/release/river <<'PY'
+          import sys
+          want = bytes.fromhex(sys.argv[1].strip())
+          data = open(sys.argv[2], "rb").read()
+          if want not in data:
+              sys.exit("x86_64 binary does not contain the committed update-pubkey.hex bytes")
+          print("verified 32-byte update key in x86_64 binary")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-bin-x86_64
+          path: apps/target/x86_64-apple-darwin/release/river
+          if-no-files-found: error
+
+  package-macos:
+    needs: [verify, build-macos-arm64, build-macos-x86_64]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-bin-arm64
+          path: bins/arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-bin-x86_64
+          path: bins/x86_64
       - name: Assemble River.app (unsigned)
         run: |
+          chmod +x ../bins/arm64/river ../bins/x86_64/river
           desktop/packaging/package-macos.sh \
-            target/aarch64-apple-darwin/release/river \
-            target/x86_64-apple-darwin/release/river \
+            ../bins/arm64/river \
+            ../bins/x86_64/river \
             "$VERSION" ../dist
       # Catches a bundle layout codesign would reject (stray files, bad
       # Info.plist) on pull requests, before a release needs the real identity.
@@ -305,8 +410,8 @@ jobs:
           persist-credentials: false
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Tests
-        run: cargo test --locked
+      # Unit tests run in parallel in `test-release` (tags/dry-runs) and in `apps.yml` (PRs),
+      # keeping this signed-artifact build job cold, cache-isolated, and release-only.
       # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
       # public key, changed only by a reviewed PR). Read and validate it here, then export it
       # for the Build step; nothing from outside the repository is interpolated into a script.
@@ -394,7 +499,7 @@ jobs:
           if-no-files-found: error
 
   sign-macos:
-    needs: [verify, build-macos]
+    needs: [verify, test-release, package-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: macos-latest
     # App notarization (up to ~25 min when Apple is slow) plus the optional DMG step (bounded
@@ -514,7 +619,7 @@ jobs:
           if-no-files-found: error
 
   sign-windows:
-    needs: [verify, build-windows]
+    needs: [verify, test-release, build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: windows-latest
     timeout-minutes: 30
@@ -652,7 +757,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    needs: [verify, build-linux, release-notes, sign-macos, sign-windows]
+    needs: [verify, test-release, build-linux, release-notes, sign-macos, sign-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/river-desktop-v')
     runs-on: ubuntu-latest
     timeout-minutes: 20

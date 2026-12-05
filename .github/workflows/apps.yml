@@ -69,6 +69,11 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded PR runs when a newer push lands; pushes to main never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -126,6 +131,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
+          shared-key: apps-other-platforms
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -191,6 +198,7 @@ jobs:
         with:
           workspaces: apps
           shared-key: apps-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -365,6 +373,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
+          shared-key: apps-desktop
+          # Restore only from desktop's main cache (avoids duplicate ~2 GB e2e caches).
+          save-if: false
 
       # Checked against the release's SHA256SUMS.txt. The app's own installer also
       # verifies that file's signature; this job only needs the binary to be the one

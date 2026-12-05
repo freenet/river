@@ -62,7 +62,7 @@ fn every_release_build_job_reads_the_committed_key() {
         checked += 1;
     }
     assert_eq!(
-        checked, 3,
-        "expected the linux, macos and windows build jobs"
+        checked, 4,
+        "expected the linux, macos-arm64, macos-x86_64 and windows build jobs"
     );
 }
