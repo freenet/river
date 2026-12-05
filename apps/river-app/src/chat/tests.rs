@@ -7696,6 +7696,13 @@ fn a_large_dm_thread_virtualizes_and_updates_invite_cards_live() {
 
 #[test]
 fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() {
+    struct RestoreDark;
+    impl Drop for RestoreDark {
+        fn drop(&mut self) {
+            super::style::set_dark(true);
+        }
+    }
+    let _restore_dark = RestoreDark;
     const SAMPLE_ID: &str = "UDzGbcWrKN748tYbhvbPCCCQrZc9r9xkN3tUuun5Rts";
     let _guard = crate::address::use_authority_in_test("127.0.0.1:7509");
     let mut rt = node_rooms(|rooms| {
@@ -7758,19 +7765,27 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
         dark_color, light_color,
         "memoized history row must repaint with light palette when theme toggles"
     );
-    // Scroll to the top (unmounted virtual rows) and ensure scroll-only remounts use light theme.
+    // Scroll to the top via wheel events (which skip `view()`) after poisoning thread-local DARK
+    // back to `true`, proving `build_history_row`'s `st::set_dark(dark)` restores the light palette
+    // on scroll-only remounts.
     let scope = format!("history-scroll-{}", rt.state.chat.selected);
-    rt.update({
-        let scope = scope.clone();
-        move |_, tx| tx.scroll_to_y(scope, 0.0)
-    });
-    for _ in 0..10 {
+    let (hx, hy) = rt.find(&scope).expect("history scroll pane");
+    assert!(
+        rt.find("time-theme-0").is_none(),
+        "theme-0 starts unmounted before scrolling up"
+    );
+    super::style::set_dark(true);
+    for _ in 0..40 {
+        if rt.find("time-theme-0").is_some() {
+            break;
+        }
+        rt.wheel(hx, hy, 2000.0);
         rt.frame(1.0 / 60.0);
     }
     let top_light_color = text_color_of(&rt, "time-theme-0");
     assert_eq!(
         top_light_color, light_color,
-        "scroll-remounted virtual row must use the active light palette"
+        "scroll-remounted virtual row must use the active light palette without re-running view()"
     );
 
     // Verify rendered Freenet link targets the initial authority (127.0.0.1:7509).
@@ -7798,10 +7813,6 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(click_link(&mut rt, &new_url), vec![new_url]);
-
-    // Restore default dark theme so thread-local palette state does not leak to other tests.
-    rt.update(|s, _| s.chat.set_theme(super::style::Mode::Dark));
-    rt.frame(1.0 / 60.0);
 }
 
 #[test]
@@ -7837,17 +7848,32 @@ fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
         });
         rt.frame(1.0 / 60.0);
     };
+    let width_of = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect[2])
+            .unwrap_or_else(|| panic!("expected element {key}"))
+    };
+    let moving_paths = |rt: &Runtime<RiverApp>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.moving)
+            .map(|e| e.path)
+            .collect()
+    };
 
-    // Pinned at bottom in a virtualized room: zoom finishes on frame 1 with zero motion.
+    // Pinned at bottom in a virtualized room: zoom shrinks history width and finishes on frame 1.
     settle(&mut rt);
     assert!(rt.state.chat.at_bottom, "starts pinned at bottom");
+    let w_before = width_of(&rt, "history");
     zoom_key(&mut rt, '=');
-    let moving: Vec<_> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.moving)
-        .map(|e| e.path)
-        .collect();
+    let w_after = width_of(&rt, "history");
+    assert!(
+        (w_before - w_after).abs() > 1.0,
+        "room zoom must actually change history width to exercise WidthHold ({w_before} -> {w_after})"
+    );
+    let moving = moving_paths(&rt);
     assert!(
         moving.is_empty(),
         "virtualized room zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
@@ -7857,20 +7883,23 @@ fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
         "virtualized room stays pinned at bottom after zoom"
     );
 
-    // Scrolled up in a virtualized room: zoom preserves unpinned scroll position instead of re-pinning.
+    // Scrolled up in a virtualized room: zoom preserves unpinned scroll position with zero motion.
     let scope = format!("history-scroll-{}", rt.state.chat.selected);
     rt.update({
         let scope = scope.clone();
         move |_, tx| tx.scroll_to_y(scope, 0.0)
     });
-    for _ in 0..10 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt);
     assert!(
         !rt.state.chat.at_bottom,
         "room should report unpinned after scrolling to top"
     );
     zoom_key(&mut rt, '=');
+    let moving = moving_paths(&rt);
+    assert!(
+        moving.is_empty(),
+        "virtualized room zoom while scrolled up should leave no moving elements after 1 frame: {moving:?}"
+    );
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
@@ -7930,24 +7959,47 @@ fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
     });
     settle(&mut rt);
     assert!(rt.state.chat.dm.at_bottom, "DM starts pinned at bottom");
-    zoom_key(&mut rt, '=');
-    let moving: Vec<_> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.moving)
-        .map(|e| e.path)
-        .collect();
+    // DM pane has no members sidebar, so zoom past 100% until `dm-history` shrinks below
+    // `COLUMN_MAX_W` (688px), genuinely triggering Rune's `WidthHold::rewrap` check.
+    let mut dm_shrank = false;
+    for _ in 0..6 {
+        let w_before = width_of(&rt, "dm-history");
+        zoom_key(&mut rt, '=');
+        let w_after = width_of(&rt, "dm-history");
+        let moving = moving_paths(&rt);
+        assert!(
+            moving.is_empty(),
+            "virtualized DM zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+        );
+        if (w_before - w_after).abs() > 1.0 {
+            dm_shrank = true;
+            break;
+        }
+    }
     assert!(
-        moving.is_empty(),
-        "virtualized DM zoom while pinned should leave no moving elements after 1 frame: {moving:?}"
+        dm_shrank,
+        "DM zoom test must actually shrink dm-history width to exercise WidthHold"
     );
     let dm_scope = format!("dm-scroll-{room_key}-{uid}");
     rt.update(move |_, tx| tx.scroll_to_y(dm_scope, 0.0));
-    for _ in 0..10 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt);
     assert!(!rt.state.chat.dm.at_bottom, "DM scrolled to top");
+    // Re-selecting the already-open scrolled-up DM thread must not reset `at_bottom` to `true`.
+    rt.update({
+        let rk = room_key.clone();
+        let u = uid.clone();
+        move |s, _| assert!(s.chat.open_dm(&rk, &u))
+    });
+    assert!(
+        !rt.state.chat.dm.at_bottom,
+        "re-opening the already-open scrolled-up DM must preserve at_bottom == false"
+    );
     zoom_key(&mut rt, '=');
+    let moving = moving_paths(&rt);
+    assert!(
+        moving.is_empty(),
+        "virtualized DM zoom while scrolled up should leave no moving elements after 1 frame: {moving:?}"
+    );
     for _ in 0..5 {
         rt.frame(1.0 / 60.0);
     }
@@ -7958,6 +8010,21 @@ fn commit_zoom_on_virtualized_room_and_dm_preserves_scroll_and_avoids_motion() {
     assert!(
         rt.find("dm-row-zdm-0").is_some(),
         "top DM row remains mounted after zoom while scrolled up"
+    );
+
+    // Purging all messages in the open DM thread clears `dm.history_cache` so deleted plaintext
+    // does not stay resident.
+    let empty_snap = super::dm_model::DmSnapshot {
+        threads: Vec::new(),
+        room_keys: vec![room_key],
+        hydrated: true,
+        ..Default::default()
+    };
+    rt.update(move |s, _| s.chat.apply_dms(empty_snap));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.chat.dm.has_cached_history(),
+        "purging DM thread must drop cached DmHistoryPlan plaintext"
     );
 }
 
@@ -8011,7 +8078,7 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
         "oldest message is unmounted once crossing above the virtualization threshold"
     );
     assert!(
-        rt.find("row-thr-99").is_some(),
+        visible(&rt, "row-thr-99"),
         "newest message stays visible after crossing above the virtualization threshold"
     );
     // Shrink back below <= 80 (non-virtualized).
@@ -8038,7 +8105,7 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
         .key
         .clone();
     assert!(
-        rt.find(&format!("row-{last_key}")).is_some(),
+        visible(&rt, &format!("row-{last_key}")),
         "newest message stays visible after shrinking back below the virtualization threshold"
     );
 }

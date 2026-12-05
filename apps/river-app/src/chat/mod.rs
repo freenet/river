@@ -908,13 +908,15 @@ impl Chat {
     /// all of them), and a room missing from one step may be in the next; a draft costs a few
     /// bytes, and losing typed text costs the user.
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
-        let departed = self
-            .rooms
-            .iter()
-            .any(|old| !rooms.iter().any(|r| r.key == old.key));
+        let removed_or_shrunk = self.rooms.iter().any(|old| {
+            rooms
+                .iter()
+                .find(|r| r.key == old.key)
+                .is_none_or(|r| r.messages.len() < old.messages.len())
+        });
         self.rooms = rooms;
         self.bump_rooms_rev();
-        if departed {
+        if removed_or_shrunk {
             markdown::clear_caches();
         }
         if self.full_list {
@@ -1132,9 +1134,23 @@ impl Chat {
 
     /// Change the rooms in place, then settle the open room as [`Chat::set_rooms`] does.
     pub fn edit_rooms(&mut self, f: impl FnOnce(&mut Vec<Room>)) {
+        let before: Vec<(String, usize)> = self
+            .rooms
+            .iter()
+            .map(|r| (r.key.clone(), r.messages.len()))
+            .collect();
         let mut rooms = std::mem::take(&mut self.rooms);
         f(&mut rooms);
+        let removed_or_shrunk = before.iter().any(|(key, len)| {
+            rooms
+                .iter()
+                .find(|r| &r.key == key)
+                .is_none_or(|r| r.messages.len() < *len)
+        });
         self.set_rooms(rooms);
+        if removed_or_shrunk {
+            markdown::clear_caches();
+        }
     }
 
     /// The open room. `None` only when there are no rooms.

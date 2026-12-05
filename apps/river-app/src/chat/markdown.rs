@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Color, El, Span};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
@@ -14,16 +15,27 @@ use rune_kit::{Kit, Markdown, MarkdownStyle};
 /// memory bounded while staying large enough to hold an entire multi-room transcript.
 const MAX_CACHE_ENTRIES: usize = 4096;
 
+/// Monotonic generation bumped by [`clear_caches`] so every thread (including the background
+/// session worker that calls [`strip`] for reply previews) drops stale entries lazily on next use.
+static CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct StripCache {
+    epoch: u64,
+    map: HashMap<String, String>,
+}
+
 #[derive(Default)]
 struct RenderPrepCache {
+    epoch: u64,
     authority: String,
     breaks: HashMap<String, Option<Rc<str>>>,
     plain: HashMap<String, Option<Rc<str>>>,
 }
 
 thread_local! {
-    static STRIP_HTML_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    static STRIP_PLAIN_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static STRIP_HTML_CACHE: RefCell<StripCache> = RefCell::new(StripCache::default());
+    static STRIP_PLAIN_CACHE: RefCell<StripCache> = RefCell::new(StripCache::default());
     static RENDER_PREP_CACHE: RefCell<RenderPrepCache> = RefCell::new(RenderPrepCache::default());
 }
 
@@ -108,13 +120,24 @@ pub fn strip(text: &str) -> String {
     strip_with(text, true)
 }
 
-/// Clear the thread-local markdown caches (called on session/node switches or room leaves so
-/// plaintext from departed or purged conversations does not remain resident).
+/// Clear the thread-local markdown caches across all threads (called on session/node switches,
+/// room leaves/deletions, or DM purges so plaintext from departed or purged conversations does
+/// not remain resident).
 pub(crate) fn clear_caches() {
-    STRIP_HTML_CACHE.with(|c| c.borrow_mut().clear());
-    STRIP_PLAIN_CACHE.with(|c| c.borrow_mut().clear());
+    let next_epoch = CACHE_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    STRIP_HTML_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
+        c.map.clear();
+    });
+    STRIP_PLAIN_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
+        c.map.clear();
+    });
     RENDER_PREP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        c.epoch = next_epoch;
         c.breaks.clear();
         c.plain.clear();
     });
@@ -126,21 +149,31 @@ pub fn strip_with(text: &str, keep_html: bool) -> String {
     if text.len() > MAX_SOURCE_BYTES {
         return text.to_owned();
     }
+    let epoch = CACHE_GEN.load(Ordering::Relaxed);
     let cache = if keep_html {
         &STRIP_HTML_CACHE
     } else {
         &STRIP_PLAIN_CACHE
     };
-    if let Some(hit) = cache.with(|c| c.borrow().get(text).cloned()) {
+    if let Some(hit) = cache.with(|c| {
+        let c = c.borrow();
+        (c.epoch == epoch)
+            .then(|| c.map.get(text).cloned())
+            .flatten()
+    }) {
         return hit;
     }
     let out = strip_with_uncached(text, keep_html);
     cache.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() >= MAX_CACHE_ENTRIES {
-            c.clear();
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.map.clear();
         }
-        c.insert(text.to_owned(), out.clone());
+        if c.map.len() >= MAX_CACHE_ENTRIES {
+            c.map.clear();
+        }
+        c.map.insert(text.to_owned(), out.clone());
     });
     out
 }
@@ -403,10 +436,11 @@ fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
     if src.len() > MAX_SOURCE_BYTES {
         return None;
     }
+    let epoch = CACHE_GEN.load(Ordering::Relaxed);
     let authority = crate::address::current_authority();
     if let Some(hit) = RENDER_PREP_CACHE.with(|c| {
         let c = c.borrow();
-        if c.authority != authority {
+        if c.epoch != epoch || c.authority != authority {
             return None;
         }
         let map = if keep_breaks { &c.breaks } else { &c.plain };
@@ -417,7 +451,8 @@ fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
     let prepared = prepare_rendered_uncached(src, keep_breaks).map(Rc::<str>::from);
     RENDER_PREP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.authority != authority {
+        if c.epoch != epoch || c.authority != authority {
+            c.epoch = epoch;
             c.authority = authority;
             c.breaks.clear();
             c.plain.clear();
@@ -770,5 +805,34 @@ mod tests {
     #[test]
     fn messages_keep_their_line_breaks() {
         assert_eq!(keep_line_breaks("a\nb\r\nc\rd"), "a  \nb  \nc  \nd");
+    }
+
+    #[test]
+    fn clear_caches_invalidates_current_and_worker_thread_caches() {
+        let secret = "purge-sensitive **plaintext** 98765";
+        assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+        assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert_eq!(strip(secret), "purge-sensitive plaintext 98765");
+            assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret)));
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            // Next access on the worker thread must notice CACHE_GEN bumped and drop `secret`.
+            assert_eq!(strip("other"), "other");
+            STRIP_HTML_CACHE.with(|c| c.borrow().map.contains_key(secret))
+        });
+
+        ready_rx.recv().unwrap();
+        clear_caches();
+        assert!(STRIP_HTML_CACHE.with(|c| c.borrow().map.is_empty()));
+        go_tx.send(()).unwrap();
+        let still_cached_on_worker = worker.join().unwrap();
+        assert!(
+            !still_cached_on_worker,
+            "worker thread's STRIP_HTML_CACHE must drop entries after clear_caches()"
+        );
     }
 }

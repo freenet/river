@@ -283,6 +283,11 @@ impl DmUi {
         self.apply_at(snapshot, now_secs());
     }
 
+    #[cfg(test)]
+    pub(super) fn has_cached_history(&self) -> bool {
+        self.history_cache.borrow().is_some()
+    }
+
     /// [`DmUi::apply`] at the time `now` (unix seconds), which decides how old a message may be
     /// and still notify ([`MAX_NOTIFY_AGE_SECS`]).
     pub fn apply_at(&mut self, snapshot: DmSnapshot, now: u64) {
@@ -315,19 +320,35 @@ impl DmUi {
                 seen.retain(|k| present.contains(k.as_str()));
             }
         }
-        let purged_or_shrunk = !snapshot.purges.is_empty()
+        let plaintext_removed = snapshot.purges != self.snapshot.purges
             || self.snapshot.threads.iter().any(|old| {
-                snapshot
+                let Some(next) = snapshot
                     .threads
                     .iter()
                     .find(|t| t.room == old.room && t.peer_key == old.peer_key)
-                    .is_none_or(|t| t.messages.len() < old.messages.len())
+                else {
+                    return old
+                        .messages
+                        .iter()
+                        .any(|m| matches!(m.body, DmBody::Text(_)));
+                };
+                let next_texts: HashSet<&str> = next
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m.body, DmBody::Text(_)))
+                    .map(|m| m.key.as_str())
+                    .collect();
+                old.messages
+                    .iter()
+                    .filter(|m| matches!(m.body, DmBody::Text(_)))
+                    .any(|m| !next_texts.contains(m.key.as_str()))
             });
         self.archive.reconcile(&snapshot);
         self.snapshot = snapshot;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-        if purged_or_shrunk {
+        if plaintext_removed {
             super::markdown::clear_caches();
+            self.history_cache.borrow_mut().take();
         }
         self.forget_deleted();
         self.rebuild();
@@ -796,6 +817,7 @@ impl Chat {
     /// the thread's stash always reaches its draft ([`Chat::merge_stash`]). Returns the thread.
     pub(super) fn leave_dm(&mut self) -> Option<(String, String)> {
         let closed = self.dm.open.take()?;
+        self.dm.history_cache.borrow_mut().take();
         // The room's history is drawn afresh, back where it was left.
         self.stage_restore();
         self.merge_stash(&closed);
@@ -806,6 +828,15 @@ impl Chat {
     /// What waits for an answer for a room that is gone will not get one.
     fn dm_forget_gone(&mut self) {
         let keys: Vec<String> = self.rooms().iter().map(|r| r.key.clone()).collect();
+        if self
+            .dm
+            .history_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| !keys.iter().any(|k| k == &c.room))
+        {
+            self.dm.history_cache.borrow_mut().take();
+        }
         self.dm
             .compose
             .forget_rooms(|r| keys.iter().any(|k| k == r));
@@ -860,8 +891,15 @@ impl Chat {
         self.deputy_confirm = None;
         self.mention_off = None;
         self.composer.focused = false;
+        let switching = self
+            .dm
+            .open
+            .as_ref()
+            .is_none_or(|(r, u)| r != room || u != uid);
         self.dm.open = Some((room.to_owned(), uid.to_owned()));
-        self.dm.at_bottom = true;
+        if switching {
+            self.dm.at_bottom = true;
+        }
         // The thread's own box takes the keyboard, with the draft it kept, if it can take text.
         // A box that cannot (the peer left the room) has no edit handler, so rune could never
         // clear the flag again: a click in the thread would leave it focused (#1022).
@@ -1370,6 +1408,7 @@ fn dm_history_plan(chat: &Chat, shown: &Shown<'_>) -> Rc<DmHistoryPlan> {
 
 fn history(chat: &Chat, shown: &Shown<'_>, hydrated: bool, p: &Palette, k: &Kit) -> El {
     if shown.messages.is_empty() {
+        chat.dm.history_cache.borrow_mut().take();
         return col()
             .key("dm-empty")
             .grow(1.0)
