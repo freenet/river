@@ -505,6 +505,9 @@ pub fn MemberInfoModal() -> Element {
                 "data-testid": "member-info-backdrop",
                 class: "fixed inset-0 z-50 flex items-center justify-center",
                 tabindex: "0",
+                // Also focus on mount/remount in case ROOMS was transiently
+                // contended when MEMBER_INFO_MODAL transitioned to Some(_).
+                onmounted: move |_| focus_member_info_backdrop(),
                 onkeydown: move |evt: KeyboardEvent| {
                     // Only Escape dismisses the modal; Enter must reach focused
                     // child buttons (DM, Ban, Deputize, Copy, Nickname) and inputs.
@@ -683,6 +686,7 @@ pub fn MemberInfoModal() -> Element {
                         }
 
                         NicknameField {
+                            key: "{member_id_str}",
                             member_info: member_info.clone()
                         }
 

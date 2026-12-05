@@ -23,14 +23,10 @@ import {
 // - Active room exposes aria-current="page", notification modes expose aria-pressed,
 //   and hidden QR file input is excluded from keyboard Tab order.
 
-async function waitForMemberInfoFocus(page: Page) {
+async function waitForMemberInfoBackdropFocus(page: Page) {
   await expect
     .poll(
-      () =>
-        page.evaluate(() => {
-          const backdrop = document.getElementById("member-info-backdrop");
-          return Boolean(backdrop && backdrop.contains(document.activeElement));
-        }),
+      () => page.evaluate(() => document.activeElement?.id === "member-info-backdrop"),
       { timeout: 5_000 },
     )
     .toBe(true);
@@ -61,7 +57,11 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await waitForApp(page);
     await selectRoom(page, "Public Discussion Room");
 
-    // Create Room icon button has explicit accessible name and active room exposes aria-current="page".
+    // Create Room icon button has explicit aria-label (not just title fallback) and active room exposes aria-current="page".
+    await expect(page.getByTestId("create-room-button")).toHaveAttribute(
+      "aria-label",
+      "Create Room",
+    );
     await expect(page.getByTestId("create-room-button")).toHaveAccessibleName("Create Room");
     const activeRooms = page.locator('[data-testid="room-list"] button[aria-current="page"]');
     await expect(activeRooms).toHaveCount(1);
@@ -131,7 +131,7 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
       .click();
     const modal = page.getByTestId("member-info-modal");
     await expect(modal).toBeVisible({ timeout: 5_000 });
-    await waitForMemberInfoFocus(page);
+    await waitForMemberInfoBackdropFocus(page);
     await expect(page.getByTestId("member-info-close-button")).toHaveAccessibleName("Close dialog");
 
     // Focus the Direct Message button and press Enter: must open the DM thread modal
@@ -148,14 +148,17 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await expect(dmModal).toHaveCount(0);
 
     // Open MemberInfoModal for a non-owner member so InvitedByField renders as a
-    // native <button>, activate it via keyboard Enter, and confirm Escape still
-    // dismisses the modal after switching to the inviter.
+    // native <button>, activate it via keyboard Enter, confirm the displayed member
+    // switches to the inviter, confirm focus returns to #member-info-backdrop, and
+    // confirm Escape dismisses the modal.
     await memberRows(page)
       .filter({ hasNot: page.getByTestId("member-list-owner") })
       .first()
       .click();
     await expect(modal).toBeVisible({ timeout: 5_000 });
-    await waitForMemberInfoFocus(page);
+    await waitForMemberInfoBackdropFocus(page);
+    const memberIdInput = page.getByTestId("member-info-id-input");
+    const beforeSwitchId = await memberIdInput.inputValue();
     const inviterBtn = modal
       .locator("div.mb-4")
       .filter({ hasText: "Invited by" })
@@ -165,9 +168,28 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
     await inviterBtn.focus();
     await expect(inviterBtn).toBeFocused();
     await page.keyboard.press("Enter");
-    // Focus must move back inside #member-info-backdrop after switching members so Escape works.
+    // Wait for the member switch to commit (ID changes) BEFORE checking focus return.
+    await expect(memberIdInput).not.toHaveValue(beforeSwitchId, { timeout: 5_000 });
+    await waitForMemberInfoBackdropFocus(page);
+    await page.keyboard.press("Escape");
+    await expect(modal).toHaveCount(0, { timeout: 5_000 });
+
+    // Open MemberInfoModal for self (editable NicknameField): pressing Enter in
+    // the nickname input keeps the modal open and returns focus to #member-info-backdrop
+    // so Escape still closes the modal.
+    await memberRows(page)
+      .filter({ has: page.getByTestId("member-list-self") })
+      .first()
+      .click();
+    await expect(modal).toBeVisible({ timeout: 5_000 });
+    await waitForMemberInfoBackdropFocus(page);
+    const nicknameInput = modal.locator('input:not([readonly])').first();
+    await expect(nicknameInput).toBeVisible();
+    await nicknameInput.focus();
+    await expect(nicknameInput).toBeFocused();
+    await page.keyboard.press("Enter");
     await expect(modal).toBeVisible();
-    await waitForMemberInfoFocus(page);
+    await waitForMemberInfoBackdropFocus(page);
     await page.keyboard.press("Escape");
     await expect(modal).toHaveCount(0, { timeout: 5_000 });
     expect(panics).toEqual([]);

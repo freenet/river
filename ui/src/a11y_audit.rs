@@ -487,13 +487,16 @@ fn skip_attribute_value(body: &[Token], val_start: usize) -> usize {
             let prev = &body[i - 1].kind;
             let prev_is_expr_prefix = matches!(
                 prev,
-                TokenKind::Colon | TokenKind::Other('.' | '=' | '+' | '-' | '&' | '|' | '!')
+                TokenKind::Colon
+                    | TokenKind::Other(
+                        '.' | '=' | '+' | '-' | '&' | '|' | '!' | '<' | '>' | '*' | '/' | '%' | '^'
+                    )
             ) || matches!(
                 prev,
                 TokenKind::Ident(kw)
                     if matches!(
                         kw.as_str(),
-                        "if" | "else" | "match" | "return" | "in" | "for" | "while" | "let"
+                        "if" | "else" | "match" | "return" | "in" | "for" | "while" | "let" | "as"
                     )
             );
             if !prev_is_expr_prefix
