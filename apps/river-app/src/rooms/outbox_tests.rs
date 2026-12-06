@@ -6043,3 +6043,34 @@ fn offline_a_message_that_needs_a_proof_waits_for_a_connection() {
         Some(crate::chat::model::Proof::Starting)
     );
 }
+
+#[test]
+fn a_refused_rejoin_retried_after_a_raise_waits_for_a_proof_and_cancel_stops_it() {
+    let f = Fixture::new();
+    let mut room = pruned_after_holding(&f, BASE - 50);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("bounced")));
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out with the held entry");
+    assert!(d.provisional.is_some());
+    assert!(ob.answered(&mut room, Err("the room refused it".into())));
+    // The room now asks for more, and River is offline when the user tries again.
+    raise_difficulty(&f, &mut room, 30);
+    ob.pause_solves(true);
+    let entry = ob.view(&room, &minutes).notices[0].entry;
+    assert!(ob.command(&room, Action::Retry { entry }));
+    let rejoin = ob.view(&room, &minutes).rejoin.expect("the note");
+    assert_eq!(
+        rejoin.proof,
+        Some(crate::chat::model::Proof::WaitingForConnection)
+    );
+    assert_eq!(rejoin.waiting, vec!["bounced".to_owned()]);
+    assert!(ob.command(&room, Action::CancelRejoin));
+    let notices = ob.view(&room, &minutes).notices;
+    assert!(notices[0].text.contains(REJOIN_CANCELLED), "{notices:?}");
+    ob.pause_solves(false);
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    assert!(
+        !ob.solving(&room.stored.owner_vk),
+        "cancelled stays cancelled"
+    );
+}

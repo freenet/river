@@ -2225,8 +2225,9 @@ impl Outbox {
         self.solves_paused.store(paused, Ordering::Relaxed);
     }
 
-    /// Whether a proof of work that rejoins a room is under way (running or paused), or
-    /// anything waits for one: what shows for it depends on the connection.
+    /// Whether a proof of work that rejoins a room is under way (running or paused), or any
+    /// message is unsent (in a pruned room it may wait for one): what shows for either depends
+    /// on the connection, so a dropped connection is reported when this holds.
     pub fn waits_on_proof(&self) -> bool {
         !self.solves.is_empty() || self.entries.iter().any(awaits_proof)
     }
@@ -3108,7 +3109,13 @@ impl Outbox {
             let label = BAN_LABEL;
             // As `bans::build` checks when it signs: a ban needs a listed member, and the reason
             // is that (a pruned newcomer, say), not the depth check below that follows from it.
-            participation(room).map_err(|b| (label, b.reason().to_owned()))?;
+            // A passing condition (a secret not here yet) is left to the send, which can retry.
+            if let Err(
+                b @ (Blocked::Pruned | Blocked::Newcomer | Blocked::NotMember | Blocked::Banned),
+            ) = participation(room)
+            {
+                return Err((label, b.reason().to_owned()));
+            }
             let target = room
                 .stored
                 .room_state
@@ -3342,6 +3349,9 @@ impl Outbox {
                 entry.time = now;
                 entry.status = Status::Queued;
                 entry.sent = false;
+                // The entry it went with is decided again for the room as it is now; until
+                // then it waits like any unsent message (for a proof, if one is needed).
+                entry.admit = None;
                 // A refused nickname is signed again at a fresh version, never one it already
                 // had: the node may have kept the refused record's version for another.
                 let above_old = entry
