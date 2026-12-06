@@ -355,12 +355,67 @@ fn execute(pending: PendingNewcomerBan) {
     });
 }
 
+/// Whether the dialog is on screen, for the document-level Escape listener.
+/// Set as the dialog renders, so Escape closes it from its first frame, before
+/// focus has moved into it.
+static DIALOG_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Escape closes the dialog wherever focus is: it is caught on the document in
+/// the capture phase, so neither the element behind the dialog that still has
+/// focus nor a key pressed before focus arrives can miss it.
+#[cfg(target_arch = "wasm32")]
+fn install_escape_listener() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wasm_bindgen::{closure::Closure, JsCast};
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let cb = Closure::wrap(Box::new(move |evt: web_sys::Event| {
+        if !DIALOG_SHOWN.load(Ordering::SeqCst) {
+            return;
+        }
+        let key = js_sys::Reflect::get(&evt, &"key".into())
+            .ok()
+            .and_then(|k| k.as_string());
+        if key.as_deref() != Some("Escape") {
+            return;
+        }
+        evt.prevent_default();
+        evt.stop_propagation();
+        crate::util::defer(|| *PENDING_NEWCOMER_BAN.write() = None);
+    }) as Box<dyn FnMut(web_sys::Event)>);
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        INSTALLED.store(false, Ordering::SeqCst);
+        return;
+    };
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_capture(true);
+    if let Err(e) = doc.add_event_listener_with_callback_and_add_event_listener_options(
+        "keydown",
+        cb.as_ref().unchecked_ref(),
+        &options,
+    ) {
+        warn!("newcomer ban dialog: addEventListener failed: {:?}", e);
+        INSTALLED.store(false, Ordering::SeqCst);
+        return;
+    }
+    // The dialog is mounted once, at the app root, for the life of the page.
+    cb.forget();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_escape_listener() {}
+
 /// The confirmation dialog for [`request_ban`], rendered once, by the app root
 /// (the message menu and the members panel both open it; a pin keeps it to one
 /// mount).
 #[component]
 pub(crate) fn NewcomerBanDialog() -> Element {
+    use std::sync::atomic::Ordering;
+    use_hook(install_escape_listener);
     let pending = PENDING_NEWCOMER_BAN.read().clone();
+    DIALOG_SHOWN.store(false, Ordering::SeqCst);
     let Some(p) = pending else {
         return rsx! {};
     };
@@ -373,6 +428,7 @@ pub(crate) fn NewcomerBanDialog() -> Element {
         crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
         return rsx! {};
     }
+    DIALOG_SHOWN.store(true, Ordering::SeqCst);
     let name = p.name.clone();
     let cancel = move || crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
     rsx! {
@@ -383,13 +439,7 @@ pub(crate) fn NewcomerBanDialog() -> Element {
             "aria-labelledby": "newcomer-ban-title",
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
             onclick: move |_| cancel(),
-            // Escape closes it, wherever the focus is inside.
-            onkeydown: move |e: KeyboardEvent| {
-                if e.key() == Key::Escape {
-                    e.prevent_default();
-                    cancel();
-                }
-            },
+            // Escape: `install_escape_listener`, on the document.
             div {
                 class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",
                 onclick: move |e| e.stop_propagation(),
@@ -407,7 +457,7 @@ pub(crate) fn NewcomerBanDialog() -> Element {
                     button {
                         "data-testid": "newcomer-ban-cancel",
                         // Focus starts on the safe choice, so a key press does not
-                        // ban by accident and Escape reaches the dialog.
+                        // ban by accident.
                         onmounted: move |cx| {
                             let element = cx.data();
                             crate::util::safe_spawn_local(async move {

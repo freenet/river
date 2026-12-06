@@ -369,6 +369,8 @@ test("while the solve is pending the queued message shows the delay, progress, k
   await expect(progress).toContainText("Keep this tab open: a phone may pause a hidden tab.");
   await expect(progress).not.toContainText(/proof|bot|bits|hash/i);
   await expect(page.getByTestId("viewed-room-join-cancel")).toBeVisible();
+  // "Your first message joins you." no longer applies once it is on its way.
+  await expect(page.getByTestId("viewed-room-composer-note")).not.toContainText("joins you");
 
   await callRiverTest(page, "holdSolver", false);
   await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
@@ -402,6 +404,23 @@ test("a queued message is shown as pending and is not lost when the join is canc
   // Nothing was posted and the visitor is not a member.
   await expect(page.getByTestId("viewed-room")).toBeVisible();
   await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
+
+  // Typing again does not undo the cancel behind their back: the proof waits
+  // for Send. (The start on interaction is deferred to a timer; two frames
+  // and a timer tick are past it.)
+  const composer = page.getByTestId("viewed-room-composer");
+  await composer.focus();
+  await composer.pressSequentially(" again");
+  await page.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50))),
+      ),
+  );
+  expect(await callRiverTest(page, "joinPhase")).toBe("idle");
+  // Send does start it (the name was asked at the first send).
+  await page.getByTestId("viewed-room-send").click();
+  await expect.poll(() => callRiverTest(page, "joinPhase")).toBe("solving");
   expect(panics).toEqual([]);
 });
 

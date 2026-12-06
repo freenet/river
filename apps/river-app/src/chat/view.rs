@@ -193,6 +193,12 @@ fn room_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
 type Get = fn(&mut RiverApp) -> &mut rune::TextEdit;
 
 /// What the join dialog says of a pasted link to a room that is not in the list.
+/// What the join dialog says when River could not open a room link in the browser: the link,
+/// so the user can open it themselves.
+pub(crate) fn room_link_not_opened(url: &str, why: &dyn std::fmt::Display) -> String {
+    format!("River couldn't open your browser ({why}). Open this link in it yourself: {url}")
+}
+
 pub(crate) const ROOM_LINK_NOTE: &str = "This is a link to a room, not an invite code. In a room \
 anyone can join, you join by sending a message in River in your browser, and the room then shows \
 up here too. For an invite-only room, ask a member for an invitation.";
@@ -413,8 +419,11 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Open in browser")
                 .variant(ButtonVariant::Contrast)
                 .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(&url);
-                    s.chat.close_dialog();
+                    // If it can't be opened, the dialog stays and says where to go instead.
+                    match tx.open_url(&url) {
+                        Ok(()) => s.chat.close_dialog(),
+                        Err(e) => s.chat.form.error = Some(room_link_not_opened(&url, &e)),
+                    }
                 })
                 .build(k)
                 .key("form-submit")

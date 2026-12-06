@@ -5217,7 +5217,57 @@ mod tests {
     /// room anyone can join is joined, not refused as "not a valid invite code". A room in the
     /// list is opened.
     #[test]
+    fn open_in_browser_opens_the_room_link_or_says_where_to_go() {
+        let elsewhere = bs58::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .into_string();
+        let paste = |rt: &mut Runtime<RiverApp>| {
+            press(rt, "enter-invite");
+            let link = chat::details_public_room_link(&elsewhere);
+            rt.update(move |s, _| {
+                s.chat.form.code.replace_text(&link);
+                s.chat.join_code_edited();
+            });
+            settle(rt);
+        };
+        // Opened: the browser gets the link on the user's node, and the dialog closes.
+        {
+            let _node = address::use_authority_in_test("192.168.1.20:7600");
+            let board = rune::clipboard::memory();
+            let mut rt = node_rooms(&board);
+            paste(&mut rt);
+            press(&mut rt, "form-submit");
+            assert_eq!(
+                rt.take_url_requests(),
+                [format!(
+                    "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
+                    rooms::grant::RIVER_WEB_APP
+                )]
+            );
+            assert!(rt.find("join-room-dialog").is_none());
+        }
+        // Not openable: the dialog stays, and says the link to open by hand.
+        let _node = address::use_authority_in_test("not a host");
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        paste(&mut rt);
+        press(&mut rt, "form-submit");
+        assert!(rt.take_url_requests().is_empty());
+        assert!(rt.find("join-room-dialog").is_some(), "the dialog stays");
+        let error = rt.state.chat.form.error.clone().expect("it says why");
+        assert!(
+            error.contains("http://not a host/v1/contract/web/"),
+            "{error}"
+        );
+        assert!(rt.find("form-error").is_some());
+    }
+
+    #[test]
     fn a_pasted_room_link_is_opened_not_refused() {
+        let _node = address::use_authority_in_test("192.168.1.20:7600");
         let board = rune::clipboard::memory();
         let mut rt = node_rooms(&board);
         let elsewhere = bs58::encode(
@@ -5239,7 +5289,13 @@ mod tests {
         };
         assert_eq!(target, elsewhere);
         assert_eq!(name, None);
-        assert_eq!(url, rooms::create::room_link_on_node(&elsewhere));
+        assert_eq!(
+            url,
+            format!(
+                "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
+                rooms::grant::RIVER_WEB_APP
+            )
+        );
         assert!(rt.find("join-note").is_some(), "the note says what to do");
         assert!(
             rt.find("join-nickname").is_none(),

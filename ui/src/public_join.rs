@@ -489,6 +489,10 @@ pub struct Machine {
     /// message. Kept across a cancel (the key is not), dropped when the join
     /// ends or the viewer closes.
     nickname: Option<String>,
+    /// The room whose join the user cancelled. Typing in it does not start the
+    /// proof again (that would undo the cancel behind their back); Send, Join
+    /// or Try again does.
+    cancelled: Option<VerifyingKey>,
 }
 
 impl Machine {
@@ -508,6 +512,7 @@ impl Machine {
             joined: None,
             draft: None,
             nickname: None,
+            cancelled: None,
         }
     }
 
@@ -606,6 +611,7 @@ impl Machine {
         };
         self.generation += 1;
         self.owner = Some(owner);
+        self.cancelled = None;
         self.signing_key = Some(key);
         self.entry = plan.entry;
         self.readmit = plan.readmit;
@@ -627,6 +633,21 @@ impl Machine {
             // Another room's join: only an unfinished one that is not posting
             // is dropped for this one.
             _ => true,
+        }
+    }
+
+    /// Whether a focus or keystroke in `owner`'s composer may start a join:
+    /// this room's join is idle and was not cancelled, and no other room's join
+    /// is under way (solving, holding a proof, or posting), so typing in one
+    /// room never throws away another room's proof or its queued messages.
+    pub fn may_start_on_interaction(&self, owner: &VerifyingKey) -> bool {
+        if self.cancelled.as_ref() == Some(owner) {
+            return false;
+        }
+        match &self.owner {
+            Some(o) if o == owner => matches!(self.phase, JoinPhase::Idle),
+            Some(_) => !self.active(),
+            None => true,
         }
     }
 
@@ -768,6 +789,7 @@ impl Machine {
         self.clear_secrets();
         self.notice = None;
         self.phase = JoinPhase::Idle;
+        self.cancelled = self.owner;
     }
 
     /// The viewer closed or the room changed: as cancel, and no room is
@@ -776,6 +798,7 @@ impl Machine {
         self.cancel();
         self.nickname = None;
         self.owner = None;
+        self.cancelled = None;
     }
 
     /// The batch is in the room. Returns the messages that were posted.
@@ -1233,15 +1256,10 @@ pub fn start_readmit_on_interaction(owner_vk: VerifyingKey) {
     }
 }
 
-/// Whether nothing is under way for `owner_vk` that a start on interaction
-/// would disturb: this room's join is idle, or another room's is not posting.
+/// Whether a start on interaction may begin a join for `owner_vk`
+/// ([`Machine::may_start_on_interaction`]).
 fn idle_for(owner_vk: &VerifyingKey) -> bool {
-    let m = machine();
-    match (&m.owner, &m.phase) {
-        (Some(o), p) if o == owner_vk => matches!(p, JoinPhase::Idle),
-        (Some(_), p) => !matches!(p, JoinPhase::Submitting),
-        (None, _) => true,
-    }
+    machine().may_start_on_interaction(owner_vk)
 }
 
 /// The display name this join would publish if the visitor chooses none, once
@@ -2559,6 +2577,61 @@ mod tests {
         assert_eq!(returned(&mut m, &a), "again");
         assert!(m.ui().notice.is_some());
         assert_eq!(m.ui().queued, vec!["first"], "the batch is untouched");
+    }
+
+    #[test]
+    fn typing_in_one_room_never_abandons_another_rooms_join() {
+        let (a, b, mut m) = (vk(1), vk(2), Machine::new());
+        assert!(m.may_start_on_interaction(&a), "nothing under way");
+        let Action::Solve(g) = m.start(a, fresh()) else {
+            panic!()
+        };
+        // Solving for a: a keystroke in b's composer starts nothing.
+        assert!(!m.may_start_on_interaction(&b));
+        assert!(!m.may_start_on_interaction(&a), "already under way here");
+        // Holding a proof for a: still nothing.
+        m.solved(g, some_entry());
+        assert!(matches!(m.ui().phase, JoinPhase::Ready));
+        assert!(!m.may_start_on_interaction(&b));
+        // a's join failed: nothing is lost by starting b's.
+        let (c, mut m) = (vk(3), Machine::new());
+        let Action::Solve(g) = m.start(c, fresh()) else {
+            panic!()
+        };
+        m.fail(g, JoinFailure::Banned);
+        assert!(m.may_start_on_interaction(&b));
+        assert!(
+            !m.may_start_on_interaction(&c),
+            "a failure is retried by Try again"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_join_is_not_restarted_by_typing_until_send() {
+        let (a, b, mut m) = (vk(1), vk(2), Machine::new());
+        m.start(a, fresh());
+        m.cancel();
+        assert!(matches!(m.ui().phase, JoinPhase::Idle));
+        assert!(
+            !m.may_start_on_interaction(&a),
+            "typing does not undo Cancel"
+        );
+        assert!(
+            m.may_start_on_interaction(&b),
+            "another room is not affected"
+        );
+        // Send starts it again, and typing works as before afterwards.
+        assert!(matches!(
+            m.send(a, "hi", limits(), fresh()),
+            Action::Solve(_)
+        ));
+        m.cancel();
+        assert!(!m.may_start_on_interaction(&a));
+        m.start(a, fresh());
+        m.cancel();
+        // Closing the viewer or changing room forgets the cancel.
+        m.reset();
+        assert!(m.may_start_on_interaction(&a));
     }
 
     #[test]

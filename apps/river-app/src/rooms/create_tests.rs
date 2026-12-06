@@ -700,18 +700,13 @@ fn what_is_not_a_room_link_is_not_read_as_one() {
     }
 }
 
-/// The node's address is process-global and other tests change it, so this checks the shape
-/// around whatever address is current, not a fixed one.
 #[test]
 fn a_room_link_opens_river_on_the_users_own_node() {
-    let url = room_link_on_node(ROOM_KEY);
-    let rest = url.strip_prefix("http://").expect(&url);
-    let (authority, path) = rest.split_once('/').expect(&url);
-    assert!(!authority.is_empty(), "{url}");
+    let _node = crate::address::use_authority_in_test("192.168.1.20:7600");
     assert_eq!(
-        path,
+        room_link_on_node(ROOM_KEY),
         format!(
-            "v1/contract/web/{}/?room={ROOM_KEY}",
+            "http://192.168.1.20:7600/v1/contract/web/{}/?room={ROOM_KEY}",
             crate::rooms::grant::RIVER_WEB_APP
         )
     );

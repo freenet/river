@@ -164,6 +164,17 @@ mod tests {
         assert!(mint(&candidate).is_ok());
     }
 
+    /// The desktop app refuses a newcomer's invitation in the same words. This
+    /// side runs on every pull request, so a change to either copy fails here.
+    #[test]
+    fn the_desktop_app_says_the_same() {
+        let desktop = include_str!("../../../../apps/river-app/src/rooms/create.rs");
+        assert!(
+            desktop.contains(&format!("\"{NEWCOMER_CANNOT_INVITE}\"")),
+            "apps/river-app/src/rooms/create.rs no longer says {NEWCOMER_CANNOT_INVITE:?}"
+        );
+    }
+
     #[test]
     fn the_owner_and_a_listed_member_may_invite() {
         let owner = SigningKey::from_bytes(&OWNER);

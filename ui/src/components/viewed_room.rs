@@ -1112,7 +1112,7 @@ fn solving_line(phase: &JoinPhase, raised: bool, readmit: bool) -> Option<String
             "Room security was raised; confirming you're human. You can keep writing.".to_string()
         }
         (true, false) => format!(
-            "Joining: proving you are not a bot ({pct:\u{a0}>3}%). You can keep writing. Keep this tab open: a phone may pause a hidden tab."
+            "Rejoining: proving you are not a bot (about\u{a0}{pct:\u{a0}>2}%). You can keep writing. Keep this tab open: a phone may pause a hidden tab."
         ),
         (false, true) => format!(
             "The room asked for a longer wait while you were queued ({pct:\u{a0}>3}%). Keep this tab open: a phone may pause a hidden tab."
@@ -1126,7 +1126,9 @@ fn solving_line(phase: &JoinPhase, raised: bool, readmit: bool) -> Option<String
 /// The composer of a public room that admits by proof of work. A visitor just
 /// types and sends: the proof starts on the first focus or keystroke, and a
 /// message sent before it is done waits, shown as pending above, and posts
-/// when it completes. A re-admitted member (`readmit`) keeps the Rejoin button.
+/// when it completes. A member the room pruned (`readmit`) rejoins the same
+/// way: the proof starts on their first keystroke, and their next message
+/// rejoins.
 #[component]
 pub(crate) fn JoinComposer(
     owner_vk: ed25519_dalek::VerifyingKey,
@@ -1273,7 +1275,11 @@ pub(crate) fn JoinComposer(
     } else {
         match &phase {
             JoinPhase::Failed(f) => ("viewed-room-join-error", f.message()),
-            // What the first message does, so Send is not a surprise.
+            // What the first message does, so Send is not a surprise. The
+            // proof starts on focus, so it shows while that runs too, until a
+            // message is on its way (then the pending message says what happens).
+            JoinPhase::Submitting => ("viewed-room-composer-note", String::new()),
+            _ if !queued_here.is_empty() => ("viewed-room-composer-note", String::new()),
             _ => ("viewed-room-composer-note", note.clone()),
         }
     };
@@ -1471,6 +1477,29 @@ mod view_tests {
         assert_eq!(member_count_label(1), "1 member");
         assert_eq!(member_count_label(0), "0 members");
         assert_eq!(member_count_label(12), "12 members");
+    }
+}
+
+#[cfg(test)]
+mod rejoin_wording_tests {
+    use super::*;
+
+    /// A pruned member rejoining is told the same thing here and in the desktop
+    /// app (`apps/river-app/src/chat/conversation.rs`, `rejoin_note`). This side
+    /// runs on every pull request, so a change to either copy fails here.
+    #[test]
+    fn rejoin_progress_is_worded_as_in_the_desktop_app() {
+        let solving = JoinPhase::Solving {
+            tried: 42,
+            expected: 100.0,
+        };
+        let line = solving_line(&solving, false, true).unwrap();
+        assert!(
+            line.starts_with("Rejoining: proving you are not a bot (about\u{a0}42%)."),
+            "{line}"
+        );
+        let desktop = include_str!("../../../apps/river-app/src/chat/conversation.rs");
+        assert!(desktop.contains("\"Rejoining: proving you are not a bot (about {percent}%)\""));
     }
 }
 

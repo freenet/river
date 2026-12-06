@@ -306,6 +306,24 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The desktop app shows this note above its composer in the same words
+    /// (`apps/river-app/src/rooms/outbox.rs`, `newcomer_note`). This side runs
+    /// on every pull request, so a change to either copy fails here.
+    #[test]
+    fn the_desktop_app_shows_the_same_note() {
+        let desktop = include_str!("../../../../apps/river-app/src/rooms/outbox.rs");
+        for said in [
+            newcomer_note(0),
+            newcomer_note(1),
+            newcomer_note(2).replace('2', "{n}"),
+        ] {
+            assert!(
+                desktop.contains(&format!("\"{said}\"")),
+                "the desktop app no longer says {said:?}"
+            );
+        }
+    }
     use ed25519_dalek::SigningKey;
     use freenet_scaffold::util::FastHash;
     use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
