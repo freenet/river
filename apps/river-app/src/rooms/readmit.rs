@@ -394,15 +394,28 @@ mod wording_tests {
 
     /// The web UI's source, with Rust's `\` line continuations joined, as its strings read.
     fn web_ui_text() -> String {
-        let src = include_str!("../../../../ui/src/public_join.rs");
+        joined(include_str!("../../../../ui/src/public_join.rs"))
+    }
+
+    /// `src` with its `\` line continuations joined. Line ends are made `\n` first: a Windows
+    /// checkout has `\r\n`, which would leave every continuation unjoined.
+    fn joined(src: &str) -> String {
+        let src = src.replace("\r\n", "\n").replace('\r', "\n");
         let mut out = String::new();
-        let mut rest = src;
+        let mut rest = src.as_str();
         while let Some(i) = rest.find("\\\n") {
             out.push_str(&rest[..i]);
             rest = rest[i + 2..].trim_start();
         }
         out.push_str(rest);
         out
+    }
+
+    /// The same source with Windows line ends reads the same.
+    #[test]
+    fn the_web_ui_wording_reads_the_same_from_a_windows_checkout() {
+        let src = include_str!("../../../../ui/src/public_join.rs").replace("\r\n", "\n");
+        assert_eq!(joined(&src.replace('\n', "\r\n")), joined(&src));
     }
 
     /// Every rejoin note and refusal this app shows is word for word one the web UI shows
