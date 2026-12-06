@@ -220,7 +220,7 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await expect(confirm).toBeVisible();
     // What closing does, as the room does it (provisional.rs P0): the open members,
     // their messages and the provisional bans go; full members keep theirs.
-    await expect(confirm).toContainText("removes the open (provisional) members, their messages and their provisional bans");
+    await expect(confirm).toContainText("removes the newcomers (people who joined without an invitation and have not been sponsored), their messages and the bans on newcomers");
     await expect(confirm).toContainText("Full members keep their rights");
     expect((await admission(page))?.max_provisional).toBe(8);
     await page.getByTestId("edit-room-anyone-can-join-cancel-button").click();

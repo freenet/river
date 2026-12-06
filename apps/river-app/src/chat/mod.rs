@@ -78,6 +78,9 @@ pub(crate) mod visual_fold;
 pub mod zoom;
 
 pub use background::{BackgroundHost, BackgroundUi, GraphicsChoice};
+/// The link room details shares for a public room, for the join dialog's tests.
+#[cfg(test)]
+pub(crate) use details::public_room_link as details_public_room_link;
 pub use diagnostics::{DiagnosticsUi, LogHost, LogState};
 pub use dm_model::DmArrival;
 /// The preference key of [`Chat::private_previews`], unchanged from before it had a switch.
@@ -180,6 +183,17 @@ pub enum JoinPreview {
         room: String,
         /// Its name.
         name: String,
+    },
+    /// A link to a room (`?room=<key>`), not an invitation. The app does not join a room by
+    /// its link: a room anyone can join is joined in River in the browser, which shares this
+    /// node's rooms, so the dialog opens the link there.
+    RoomLink {
+        /// The `room=` value: the owner's key, or a short handle.
+        target: String,
+        /// The room's name, when it is already in the list (then the dialog opens it).
+        name: Option<String>,
+        /// The room in River on the user's own node.
+        url: String,
     },
     /// An invitation to a room that is in the list but the user is not a current member of
     /// (removed, banned, or their key not known here). This invitation is not used for it.
@@ -2134,6 +2148,18 @@ impl Chat {
         }
     }
 
+    fn room_link_preview(&self, target: String) -> JoinPreview {
+        JoinPreview::RoomLink {
+            name: self
+                .rooms
+                .iter()
+                .find(|r| r.key == target)
+                .map(|r| r.name.clone()),
+            url: crate::rooms::create::room_link_on_node(&target),
+            target,
+        }
+    }
+
     /// The code in the join dialog was edited: decide what it is, and offer the nickname the
     /// invitation's key gives (as the web UI does), unless one was typed.
     pub fn join_code_edited(&mut self) {
@@ -2159,7 +2185,11 @@ impl Chat {
         let invitation = match crate::rooms::create::decode_invitation(&self.form.code.text) {
             Ok(i) => i,
             Err(why) => {
-                self.form.join = JoinPreview::Refused(why);
+                self.form.join = match crate::rooms::create::room_link_target(&self.form.code.text)
+                {
+                    Some(target) => self.room_link_preview(target),
+                    None => JoinPreview::Refused(why),
+                };
                 return;
             }
         };
@@ -2186,6 +2216,17 @@ impl Chat {
         let invitation = match crate::rooms::create::decode_invitation(&self.form.code.text) {
             Ok(i) => i,
             Err(why) => {
+                // A room link: a room in the list opens; another is opened in the browser by
+                // the dialog's button (this has no way to open a URL), as its note says.
+                if let Some(target) = crate::rooms::create::room_link_target(&self.form.code.text) {
+                    if self.rooms.iter().any(|r| r.key == target) {
+                        self.close_dialog();
+                        self.select(&target);
+                    } else {
+                        self.form.join = self.room_link_preview(target);
+                    }
+                    return;
+                }
                 self.form.error = Some(why);
                 return;
             }

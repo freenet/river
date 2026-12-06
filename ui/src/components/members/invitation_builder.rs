@@ -4,6 +4,11 @@ use crate::room_data::RoomData;
 use ed25519_dalek::SigningKey;
 use river_core::room_state::member::{AuthorizedMember, Member};
 
+/// Why a newcomer is offered no invitation. The desktop app says the same
+/// (`apps/river-app/src/rooms/create.rs`).
+pub(crate) const NEWCOMER_CANNOT_INVITE: &str =
+    "Newcomers can't invite people yet. Once a member sponsors you, you can.";
+
 pub(crate) async fn create_invitation(room: &RoomData) -> Result<Invitation, String> {
     let Some(inviter) = room.signing_key() else {
         return Err(
@@ -11,6 +16,11 @@ pub(crate) async fn create_invitation(room: &RoomData) -> Result<Invitation, Str
                 .into(),
         );
     };
+    // A newcomer's invitation would be signed by a key the room does not list
+    // as a member, so the room would never accept the person who uses it.
+    if !room.can_invite() {
+        return Err(NEWCOMER_CANNOT_INVITE.into());
+    }
     let invitee_signing_key = SigningKey::generate(&mut rand::thread_rng());
     let member = Member {
         owner_member_id: room.owner_vk.into(),
@@ -52,9 +62,21 @@ mod tests {
         })
     }
 
+    const OWNER: [u8; 32] = [3; 32];
+
+    // `inviter` holds an invitation from the owner: a member who may invite.
     fn room(inviter: &SigningKey, private: bool) -> RoomData {
-        let mut room = test_minimal_room_data(SigningKey::from_bytes(&[3; 32]).verifying_key());
+        let owner = SigningKey::from_bytes(&OWNER);
+        let mut room = test_minimal_room_data(owner.verifying_key());
         room.self_sk = Some(inviter.clone());
+        room.self_authorized_member = Some(AuthorizedMember::new(
+            Member {
+                owner_member_id: owner.verifying_key().into(),
+                invited_by: owner.verifying_key().into(),
+                member_vk: inviter.verifying_key(),
+            },
+            &owner,
+        ));
         if private {
             room.room_state.configuration.configuration.privacy_mode = PrivacyMode::Private;
         }
@@ -98,5 +120,31 @@ mod tests {
             inv.room_secrets,
             vec![(0, [1; 32]), (4, [4; 32]), (9, [9; 32])]
         );
+    }
+
+    #[test]
+    fn a_newcomer_is_told_why_and_gets_no_invitation() {
+        // Admitted by proof of work: no member record and no stored invitation.
+        let newcomer = SigningKey::from_bytes(&[7; 32]);
+        let mut candidate = room(&newcomer, false);
+        candidate.self_authorized_member = None;
+        assert_eq!(
+            mint(&candidate).err().as_deref(),
+            Some(NEWCOMER_CANNOT_INVITE)
+        );
+    }
+
+    #[test]
+    fn the_owner_and_a_listed_member_may_invite() {
+        let owner = SigningKey::from_bytes(&OWNER);
+        let mut as_owner = room(&owner, false);
+        as_owner.self_authorized_member = None;
+        assert!(mint(&as_owner).is_ok());
+
+        let member = SigningKey::from_bytes(&[8; 32]);
+        let mut listed = room(&member, false);
+        let record = listed.self_authorized_member.take().unwrap();
+        listed.room_state.members.members.push(record);
+        assert!(mint(&listed).is_ok());
     }
 }

@@ -1217,16 +1217,30 @@ pub fn send(owner_vk: VerifyingKey, text: String) {
 /// bot or a link previewer that never interacts is not charged. The one place
 /// that decides when it starts. A no-op unless the join is idle for this room.
 pub fn start_on_interaction(owner_vk: VerifyingKey) {
-    let idle = {
-        let m = machine();
-        match (&m.owner, &m.phase) {
-            (Some(o), p) if *o == owner_vk => matches!(p, JoinPhase::Idle),
-            (Some(_), p) => !matches!(p, JoinPhase::Submitting),
-            (None, _) => true,
-        }
-    };
-    if idle && matches!(viewed_state(), Some((o, _)) if o == owner_vk) {
+    if idle_for(&owner_vk) && matches!(viewed_state(), Some((o, _)) if o == owner_vk) {
         start(owner_vk);
+    }
+}
+
+/// [`start_on_interaction`] for a member the room pruned: the re-admission
+/// proof starts on the first keystroke in the composer, so the member never
+/// has to press anything before Send. A no-op unless the join is idle for this
+/// room, so a failure is not retried behind the member's back: Try again does
+/// that.
+pub fn start_readmit_on_interaction(owner_vk: VerifyingKey) {
+    if idle_for(&owner_vk) {
+        start_readmit(owner_vk);
+    }
+}
+
+/// Whether nothing is under way for `owner_vk` that a start on interaction
+/// would disturb: this room's join is idle, or another room's is not posting.
+fn idle_for(owner_vk: &VerifyingKey) -> bool {
+    let m = machine();
+    match (&m.owner, &m.phase) {
+        (Some(o), p) if o == owner_vk => matches!(p, JoinPhase::Idle),
+        (Some(_), p) => !matches!(p, JoinPhase::Submitting),
+        (None, _) => true,
     }
 }
 

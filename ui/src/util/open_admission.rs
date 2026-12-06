@@ -28,8 +28,8 @@ members. No moderator is set up for you.";
 /// member's messages go with their entry, since a provisional author's message
 /// is kept only while the room has a policy and the author an entry.
 pub const TURN_OFF_CONFIRMATION: &str =
-    "Turning this off removes the open (provisional) members, their messages and their \
-provisional bans. Full members keep their rights and their messages.";
+    "Turning this off removes the newcomers (people who joined without an invitation and \
+have not been sponsored), their messages and the bans on newcomers. Full members keep their rights and their messages.";
 
 pub const DEFAULT_MAX_PROVISIONAL: u32 = 8;
 pub const DEFAULT_MAX_PROVISIONAL_BANS: u32 = 16;

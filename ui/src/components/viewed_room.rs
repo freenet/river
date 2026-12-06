@@ -814,7 +814,7 @@ fn PublicRoomView(
                 JoinComposer {
                     key: "{crate::public_room::owner_key_b58(&owner)}",
                     owner_vk: owner,
-                    note: String::new(),
+                    note: note.to_string(),
                     readmit: false,
                 }
             }
@@ -1241,8 +1241,9 @@ pub(crate) fn JoinComposer(
         }
     };
 
-    // A visitor's first interaction starts the proof; a re-admitted member's
-    // Rejoin button does.
+    // A visitor's first interaction starts the proof. A re-admitted member's
+    // starts on their first keystroke (`oninput`), so the note that explains
+    // the prune stays up until they start writing.
     let wake = move || {
         if !readmit {
             crate::util::defer(move || public_join::start_on_interaction(owner_vk));
@@ -1250,7 +1251,6 @@ pub(crate) fn JoinComposer(
     };
 
     let retryable = matches!(&phase, JoinPhase::Failed(f) if f.retryable());
-    let failed = matches!(phase, JoinPhase::Failed(_));
     let solving = matches!(phase, JoinPhase::Solving { .. });
     // The line under the composer. A visitor's progress sits under the
     // pending message; here they get only the notice and Cancel. A
@@ -1265,7 +1265,7 @@ pub(crate) fn JoinComposer(
             ),
             JoinPhase::Ready => (
                 "viewed-room-join-ready",
-                "Ready. Your first message makes you a member.".to_string(),
+                "Ready. Your next message rejoins the room.".to_string(),
             ),
             JoinPhase::Submitting => ("viewed-room-join-submitting", "Posting...".to_string()),
             JoinPhase::Failed(f) => ("viewed-room-join-error", f.message()),
@@ -1273,13 +1273,15 @@ pub(crate) fn JoinComposer(
     } else {
         match &phase {
             JoinPhase::Failed(f) => ("viewed-room-join-error", f.message()),
-            _ => ("viewed-room-join-status", String::new()),
+            // What the first message does, so Send is not a surprise.
+            _ => ("viewed-room-composer-note", note.clone()),
         }
     };
     let show_cancel = solving && (readmit || !queued_here.is_empty());
     let show_status_line = !status.is_empty() || notice.is_some() || show_cancel;
-    let can_start = readmit && (matches!(phase, JoinPhase::Idle) || retryable);
-    let show_retry = !readmit && retryable;
+    // Only a failure that trying again can fix offers a button: the proof
+    // otherwise starts by itself when the person writes.
+    let show_retry = retryable;
 
     // A re-admitted member's messages wait here: they are not in the room yet.
     let pending = if readmit { queued_here } else { Vec::new() };
@@ -1309,6 +1311,11 @@ pub(crate) fn JoinComposer(
                     oninput: move |evt| {
                         let value = evt.value();
                         public_join::note_draft(owner_vk, &value);
+                        if readmit && !value.trim().is_empty() {
+                            crate::util::defer(move || {
+                                public_join::start_readmit_on_interaction(owner_vk)
+                            });
+                        }
                         draft.set(value);
                         wake();
                     },
@@ -1319,7 +1326,7 @@ pub(crate) fn JoinComposer(
                         }
                     },
                 }
-                if can_start || show_retry {
+                if show_retry {
                     button {
                         r#type: "button",
                         "data-testid": "viewed-room-join",
@@ -1333,7 +1340,7 @@ pub(crate) fn JoinComposer(
                                 }
                             });
                         },
-                        if failed { "Try again" } else { "Rejoin" }
+                        "Try again"
                     }
                 }
                 button {

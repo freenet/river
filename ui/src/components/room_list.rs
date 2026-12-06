@@ -557,7 +557,7 @@ pub fn RoomList() -> Element {
                             "data-testid": "room-list-empty",
                             class: "flex flex-col items-center justify-center gap-1 py-10 px-4 text-center",
                             span { class: "text-sm text-text-muted", "No rooms yet" }
-                            span { class: "text-xs text-text-muted opacity-70", "Create a room or join one with an invite code." }
+                            span { class: "text-xs text-text-muted opacity-70", "Create a room, find a public one with Discover rooms, or join with an invite code." }
                             button {
                                 r#type: "button",
                                 "data-testid": "room-list-empty-discover",

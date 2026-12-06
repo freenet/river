@@ -105,6 +105,27 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
   await expect.poll(() => callRiverTest(page, "newcomerMarkerCount")).toBe(0);
 });
 
+// An invitation from a newcomer is signed by a key the room does not list as a
+// member, so the room would never accept the person who uses it: the dialog
+// says why instead of handing out one that cannot work, until a sponsor.
+test("a newcomer is told they cannot invite yet, and can once sponsored", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Hello from a newcomer");
+  await page.getByTestId("invite-member-button").click();
+  await expect(page.getByTestId("invite-member-newcomer")).toHaveText(
+    "Newcomers can't invite people yet. Once a member sponsors you, you can.",
+  );
+  await expect(page.getByTestId("invite-link-input")).toHaveCount(0);
+  await page.getByTestId("invite-member-close-button").click();
+
+  await callRiverTest(page, "sponsorSelf");
+  await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
+  await page.getByTestId("invite-member-button").click();
+  await expect(page.getByTestId("invite-member-newcomer")).toHaveCount(0);
+  await expect(page.getByTestId("invite-link-input")).toHaveValue(/\?invitation=/);
+  expect(panics).toEqual([]);
+});
+
 test("sending in a browser without the Notifications API raises no page error", async ({ page }) => {
   // iOS Safari in a tab has no `Notification`: touching it raises a
   // ReferenceError that aborts the WASM module, so every use is behind a check.

@@ -262,6 +262,11 @@ pub fn new_room(
     })
 }
 
+/// Why a newcomer gets no invitation, in the web UI's words
+/// (`ui/src/components/members/invitation_builder.rs`).
+pub const NEWCOMER_CANNOT_INVITE: &str =
+    "Newcomers can't invite people yet. Once a member sponsors you, you can.";
+
 /// An invitation to `room` from the user, and the link that carries it. `web_app` is the web
 /// app's address on the user's node (`http://<authority>/v1/contract/web/<id>/`).
 pub fn invitation(room: &LiveRoom, web_app: &str) -> Result<(Invitation, String), String> {
@@ -281,6 +286,22 @@ pub fn mint_invitation(room: &LiveRoom) -> Result<Invitation, String> {
                 .into(),
         );
     };
+    // The room takes an invited member only through a chain of listed members back to the
+    // owner: a newcomer's invitation would never be accepted (the web UI's
+    // `RoomData::can_invite`).
+    let vk = inviter.verifying_key();
+    let can_invite = vk == room.stored.owner_vk
+        || room.stored.self_authorized_member.is_some()
+        || room
+            .stored
+            .room_state
+            .members
+            .members
+            .iter()
+            .any(|m| m.member.member_vk == vk);
+    if !can_invite {
+        return Err(NEWCOMER_CANNOT_INVITE.into());
+    }
     let invitee = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
     let member = Member {
         owner_member_id: MemberId::from(&room.stored.owner_vk),
@@ -400,6 +421,46 @@ pub fn invitation_message(room_name: &str, link: &str) -> String {
          IMPORTANT: This invitation is for you only \u{2014} do not share it with anyone else. \
          It contains a unique identity key. If someone else uses this link, you will both \
          share the same identity and neither will work correctly."
+    )
+}
+
+/// The room a pasted room link names: the `room=` value of a link such as
+/// `https://freenet.org/open#<River>/?room=<key>` (what room details and the web UI share for
+/// a public room), the same link on a node, or a bare `?room=<key>`. The value is an owner key
+/// (32 bytes in base58) or a short handle (16 bytes). `None` for anything else, an invitation
+/// included: a room link is not a credential, and joining by one is done in the browser.
+pub fn room_link_target(pasted: &str) -> Option<String> {
+    let text = pasted.trim();
+    if text.len() > MAX_ROOM_LINK_LEN || text.contains("invitation=") {
+        return None;
+    }
+    let start = ["?room=", "&room="]
+        .iter()
+        .filter_map(|m| text.find(m).map(|i| i + m.len()))
+        .min()?;
+    let value: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let rest = &text[start + value.len()..];
+    if !(rest.is_empty() || rest.starts_with(['&', '#'])) {
+        return None;
+    }
+    let bytes = bs58::decode(&value).into_vec().ok()?;
+    matches!(bytes.len(), 32 | 16).then_some(value)
+}
+
+/// The longest pasted text read as a room link: a share link with a room key is under 150
+/// characters.
+const MAX_ROOM_LINK_LEN: usize = 1024;
+
+/// The River web app on the user's own node, opened at the room `target` names
+/// ([`room_link_target`]): where a room anyone can join is joined.
+pub fn room_link_on_node(target: &str) -> String {
+    format!(
+        "http://{}/v1/contract/web/{}/?room={target}",
+        crate::address::current_authority(),
+        super::grant::RIVER_WEB_APP
     )
 }
 
