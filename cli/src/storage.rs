@@ -2620,6 +2620,45 @@ mod tests {
         );
     }
 
+    /// Source-grep pin (freenet/river#1178): every stream line for a message
+    /// kind is printed only when that kind is selected, and by the right
+    /// kind. The default selection contains all three
+    /// (`the_default_selection_is_the_original_three_kinds`), so together
+    /// these keep the no-`--events` output what it was. In storage.rs so the
+    /// pinned strings are not satisfied by this test's own source.
+    #[test]
+    fn stream_message_output_is_gated_by_its_own_kind() {
+        let api_src = include_str!("api.rs");
+        for (call, kind, expected) in [
+            ("Self::output_message(", "Messages", 3),
+            ("Self::output_deletion(", "Deletes", 1),
+            ("Self::output_reaction_change(", "Reactions", 1),
+        ] {
+            let gate =
+                format!("if events.contains(crate::stream_events::StreamEventKind::{kind}) {{");
+            let sites: Vec<usize> = api_src.match_indices(call).map(|(i, _)| i).collect();
+            assert_eq!(
+                sites.len(),
+                expected,
+                "{call} call sites changed; re-check the gating"
+            );
+            for i in sites {
+                let before = &api_src[..i];
+                let line_start = before
+                    .rfind(&gate)
+                    .unwrap_or_else(|| panic!("{call} at byte {i} is not behind `{gate}`"));
+                assert!(
+                    !api_src[line_start..i].contains("\n    }"),
+                    "{call} at byte {i} must sit inside its own `{kind}` gate"
+                );
+                assert!(
+                    !api_src[line_start + gate.len()..i].contains("if events.contains("),
+                    "{call} at byte {i} is gated by a different kind"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_update_self_nickname_missing_room_is_noop() {
         let (storage, _temp_dir) = create_test_storage();

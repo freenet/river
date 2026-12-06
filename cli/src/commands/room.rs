@@ -201,6 +201,12 @@ pub enum RoomCommands {
         /// Short handle (21-22 base58 characters)
         handle: String,
     },
+
+    /// Stream room events: messages, reactions, deletes, and with --events
+    /// also members, bans, nicknames and configuration changes.
+    ///
+    /// The same command as `message stream`, with the same flags and output.
+    Events(crate::commands::message::StreamArgs),
 }
 
 /// Build the JSON payload emitted by `room join --format json`.
@@ -220,6 +226,7 @@ fn join_requires_invitation_json(room_id: &str) -> serde_json::Value {
 
 pub async fn execute(command: RoomCommands, api: ApiClient, format: OutputFormat) -> Result<()> {
     match command {
+        RoomCommands::Events(args) => crate::commands::message::run_stream(args, api, format).await,
         RoomCommands::Create {
             name,
             nickname,
@@ -1032,6 +1039,23 @@ mod tests {
             help.contains(&format!("at once (1 to {MAX_PROVISIONAL_CEILING})")),
             "{help}"
         );
+    }
+
+    /// `room events` is `message stream` under a clearer name: same
+    /// arguments, same handler.
+    #[test]
+    fn room_events_parses_the_stream_arguments() {
+        use clap::Parser;
+        let h = Harness::try_parse_from(["t", "events", "ROOM", "--events", "all", "-s"])
+            .expect("parses");
+        match h.cmd {
+            RoomCommands::Events(args) => {
+                assert_eq!(args.room_id, "ROOM");
+                assert!(args.subscribe);
+                assert_eq!(args.events, [crate::stream_events::StreamEventKind::All]);
+            }
+            _ => panic!("not events"),
+        }
     }
 
     #[test]

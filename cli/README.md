@@ -35,6 +35,7 @@ riverctl room list    # Copy the Room Owner VK from the output.
 riverctl message send   <room-owner-vk> "Hello, River!"
 riverctl message list   <room-owner-vk>        # Recent history.
 riverctl message stream <room-owner-vk>        # Live stream, Ctrl-C to stop.
+riverctl room events <room-owner-vk> --events all  # Also members, bans, nicknames, config.
 riverctl message reply  <room-owner-vk> <message-id> "Thread reply."
 riverctl message react  <room-owner-vk> <message-id> 👍
 riverctl message edit   <room-owner-vk> <message-id> "Fixed typo."
@@ -202,7 +203,7 @@ short ID can be ambiguous; the full key cannot.
 
 Two event fields are not identities you can trust on:
 
-- `reactors` carries short IDs only ([event types](#message-stream---format-json-event-types)).
+- `reactors` carries short IDs only ([stream events](#stream-events)).
 - `reply_to.author` is a display nickname, not an ID ([`reply_to`](#reply_to)).
 
 ## Member management
@@ -379,9 +380,43 @@ the resolved key with it.
 
 Run `riverctl <group> --help` or `riverctl <group> <cmd> --help` for full flags. All commands accept `--format json` for scripting.
 
-### `message stream --format json` event types
+### Stream events
 
-`message stream` emits one JSON object per line (JSONL). Each carries a `type`:
+`riverctl message stream <room>` and `riverctl room events <room>` are the same
+command. Each prints one event per line; with `--format json`, one JSON object
+per line (JSONL), each with a `type` field.
+
+`--events <kinds>` chooses which kinds are printed. It takes a comma-separated
+list, or the flag repeated:
+
+| Kind | Event `type`s | Default |
+|------|---------------|---------|
+| `messages` | `message`, `edit` | yes |
+| `reactions` | `reaction` | yes |
+| `deletes` | `delete` | yes |
+| `members` | `member_added`, `member_removed` | no |
+| `bans` | `ban_added`, `ban_removed` | no |
+| `nicknames` | `nickname_changed` | no |
+| `config` | `config_changed` | no |
+| `all` | every kind above, and kinds added in later releases | no |
+
+Without `--events` the stream prints `messages,reactions,deletes`, exactly the
+output it had before the flag existed; that default will not change. A list
+replaces the default, so `--events members` prints membership changes and no
+messages. Use `--events messages,reactions,deletes,members` to get both. `all`
+grows when a riverctl release adds a kind, so a consumer that rejects unknown
+types should list the kinds it handles instead.
+
+The room as it is when the stream starts is not reported: there is no burst of
+`member_added` for the existing roster, and only `-i N` replays messages.
+Leaving out `messages` only stops message lines being printed. A message that
+arrives after the start is still tracked, so its later reactions and deletion
+are reported if those kinds are selected, and `-n` still counts it.
+
+Within one update, events are printed in the order of the event reference
+below, with `message` and `edit` events interleaved in message order.
+
+#### Event reference
 
 | `type` | Meaning | Fields |
 |--------|---------|--------|
@@ -389,10 +424,26 @@ Run `riverctl <group> --help` or `riverctl <group> <cmd> --help` for full flags.
 | `edit` | A previously-streamed message's content changed | same as `message` (with the new `content` and `edited: true`) |
 | `delete` | A previously-streamed message was deleted | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp` (no `content`) |
 | `reaction` | A surfaced message's reactions changed | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp`, `reactions` (emoji → count), `reactors` (emoji → member IDs) |
+| `config_changed` | The owner changed the room configuration | `room`, `configuration_version`, `previous_configuration_version`, `changed` |
+| `ban_added` | A ban appeared | `room`, `ban_id`, `banned_member`, `banned_member_verifying_key`, `banned_by`, `banned_by_verifying_key`, `banned_at`, `provisional` |
+| `ban_removed` | A ban is no longer in the room's ban list | same as `ban_added` |
+| `member_removed` | Someone left the member list | `room`, `member`, `member_verifying_key`, `nickname`, `provisional`, `reason` |
+| `member_added` | Someone joined | `room`, `member`, `member_verifying_key`, `nickname`, `how`, `provisional`, `invited_by`, `invited_by_verifying_key` |
+| `nickname_changed` | A present member's nickname changed | `room`, `member`, `member_verifying_key`, `previous_nickname`, `nickname` |
 
-`author` is the sender's member ID and `author_verifying_key` their full key.
+`room` is the room owner's key in base58. Every member is identified twice: an
+8-character member ID (`author`, `member`, `invited_by`, `banned_member`,
+`banned_by`) and the full base58 key in the matching `*_verifying_key` field.
 Compare each only with its own kind from `riverctl identity whoami`
-([Member IDs and verifying keys](#member-ids-and-verifying-keys)).
+([Member IDs and verifying keys](#member-ids-and-verifying-keys)), and act on
+the full key. A key is `null` when riverctl cannot find the member in the room
+state (for `author_verifying_key`, the author has left the room).
+
+Bridges should key off `type` and tolerate unknown fields. New fields are added
+to these events (the message table has grown twice), so a strict schema that
+rejects them will break on an ordinary riverctl upgrade.
+
+#### Message events
 
 On a `reaction` event, `author` and `author_verifying_key` identify the author of
 the message that was reacted to, not the person who reacted. Read `reactors`
@@ -404,40 +455,13 @@ It must resolve those IDs through `member list`'s `verifying_key` before
 treating one as an identity. Do not substitute the event's
 `author_verifying_key`: on a reaction event it names an uninvolved party.
 
-`edit`/`delete` events are emitted only for messages the stream actually surfaced. Bridges should key off `type` and tolerate unknown future types **and unknown fields**. New fields are added to these events (this table has grown twice), so a strict schema that rejects them will break on an ordinary riverctl upgrade.
+`edit`/`delete` events are emitted only for messages the stream actually surfaced.
 
-#### Opt-in room events (`--events`)
+#### Room events
 
-`message stream --events <kinds>` adds events for changes to the room itself.
-`<kinds>` is a comma-separated list of `membership`, `bans`, `nicknames` and
-`config` (the flag may also be repeated). Without `--events` none of these is
-emitted and the output is exactly the four types above, so consumers that
-reject unknown types are unaffected. Request only the kinds your consumer
-handles.
-
-The room as it is when the stream starts (and again after a restart) is the
-baseline and is not reported: there is no burst of `member_added` for the
-existing roster. Changes are found by comparing each new room state with the
-previous one, so a change that is made and undone between two states is not
-seen, and the events carry no time of their own (bans carry `banned_at`).
-Within one update the events come in this order: `config_changed`,
-`ban_added`, `ban_removed`, `member_removed`, `member_added`,
-`nickname_changed`.
-
-Every member is identified twice, as with `author` and `author_verifying_key`:
-an 8-character member ID (`member`, `invited_by`, `banned_member`,
-`banned_by`) and the full base58 key in the matching `*_verifying_key` field.
-Act on the full key. A key is `null` only when riverctl cannot find it in the
-current or previous room state.
-
-| `type` | Kind | Meaning | Fields |
-|--------|------|---------|--------|
-| `member_added` | `membership` | Someone joined | `room`, `member`, `member_verifying_key`, `nickname`, `how`, `provisional`, `invited_by`, `invited_by_verifying_key` |
-| `member_removed` | `membership` | Someone left the member list | `room`, `member`, `member_verifying_key`, `nickname`, `provisional`, `reason` |
-| `ban_added` | `bans` | A ban appeared | `room`, `ban_id`, `banned_member`, `banned_member_verifying_key`, `banned_by`, `banned_by_verifying_key`, `banned_at`, `provisional` |
-| `ban_removed` | `bans` | A ban is no longer in the room's ban list | same as `ban_added` |
-| `nickname_changed` | `nicknames` | A present member's nickname changed | `room`, `member`, `member_verifying_key`, `previous_nickname`, `nickname` |
-| `config_changed` | `config` | The owner changed the room configuration | `room`, `configuration_version`, `previous_configuration_version`, `changed` |
+These come from comparing each new room state with the previous one, so a
+change made and undone between two states is not seen, and only bans carry a
+time of their own (`banned_at`).
 
 - `how` on `member_added` is `"invited"` (a member invited them; `invited_by`
   names who), `"proof_of_work"` (admitted by proof of work in an open public
