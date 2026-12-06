@@ -555,6 +555,8 @@ jobs:
     # with neither. Build that shape (replacing the output served above, which
     # the tests no longer need) and check the open-room control is in it.
     - name: Check the publish-shaped bundle has Anyone can join
+      # Once, not in every Playwright shard: the bundle is the same in each.
+      if: matrix.shard == 1
       run: ./scripts/check-release-bundle-open-admission.sh
 
     # `always()`, not `failure()`: with `retries: 2` an intermittent test is
