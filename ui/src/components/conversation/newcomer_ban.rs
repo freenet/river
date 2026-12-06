@@ -378,7 +378,7 @@ fn install_escape_listener() {
         let key = js_sys::Reflect::get(&evt, &"key".into())
             .ok()
             .and_then(|k| k.as_string());
-        if key.as_deref() != Some("Escape") {
+        if key.as_deref() != Some("Escape") || !dialog_on_top() {
             return;
         }
         evt.prevent_default();
@@ -406,6 +406,34 @@ fn install_escape_listener() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn install_escape_listener() {}
+
+/// Whether the ban dialog is the topmost thing on screen: what is at the
+/// middle of the viewport is inside it (its panel sits there). A modal opened
+/// over it covers that point, and its Escape is left to it.
+#[cfg(target_arch = "wasm32")]
+fn dialog_on_top() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let (Some(doc), Ok(w), Ok(h)) = (
+        window.document(),
+        window.inner_width(),
+        window.inner_height(),
+    ) else {
+        return false;
+    };
+    let (x, y) = (
+        (w.as_f64().unwrap_or(0.0) / 2.0) as f32,
+        (h.as_f64().unwrap_or(0.0) / 2.0) as f32,
+    );
+    doc.element_from_point(x, y)
+        .and_then(|el| {
+            el.closest("[data-testid=\"newcomer-ban-dialog\"]")
+                .ok()
+                .flatten()
+        })
+        .is_some()
+}
 
 /// The confirmation dialog for [`request_ban`], rendered once, by the app root
 /// (the message menu and the members panel both open it; a pin keeps it to one

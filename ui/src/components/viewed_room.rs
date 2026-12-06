@@ -1128,13 +1128,16 @@ fn solving_line(phase: &JoinPhase, raised: bool, readmit: bool) -> Option<String
 /// message sent before it is done waits, shown as pending above, and posts
 /// when it completes. A member the room pruned (`readmit`) rejoins the same
 /// way: the proof starts on their first keystroke, and their next message
-/// rejoins.
+/// rejoins. After Cancel, typing does not start it again until Send, or until
+/// the user leaves the room and comes back.
 #[component]
 pub(crate) fn JoinComposer(
     owner_vk: ed25519_dalek::VerifyingKey,
     note: String,
     #[props(default = false)] readmit: bool,
 ) -> Element {
+    // Keyed by room: dropped when the user moves to another room.
+    use_drop(move || public_join::forget_cancel(owner_vk));
     let mut draft = use_signal(String::new);
     // The display-name prompt: `Some(default)` while it is open. Asked once
     // per composer, at the first message. The message waits (`hold_send`) for
@@ -1489,17 +1492,29 @@ mod rejoin_wording_tests {
     /// runs on every pull request, so a change to either copy fails here.
     #[test]
     fn rejoin_progress_is_worded_as_in_the_desktop_app() {
-        let solving = JoinPhase::Solving {
-            tried: 42,
-            expected: 100.0,
+        // The progress clause of the line, with the padding (non-breaking
+        // spaces that keep its width steady) read as one space.
+        let clause = |pct: u64| {
+            let solving = JoinPhase::Solving {
+                tried: pct,
+                expected: 100.0,
+            };
+            let line = solving_line(&solving, false, true).unwrap();
+            let clause = &line[..=line.find(')').expect("a (percent) clause")];
+            clause
+                .split('\u{a0}')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
-        let line = solving_line(&solving, false, true).unwrap();
-        assert!(
-            line.starts_with("Rejoining: proving you are not a bot (about\u{a0}42%)."),
-            "{line}"
-        );
+        let template = clause(42).replace("42", "{percent}");
         let desktop = include_str!("../../../apps/river-app/src/chat/conversation.rs");
-        assert!(desktop.contains("\"Rejoining: proving you are not a bot (about {percent}%)\""));
+        assert!(
+            desktop.contains(&format!("\"{template}\"")),
+            "the desktop app no longer says {template:?}"
+        );
+        // Padded single digits read the same as the desktop's.
+        assert_eq!(clause(7), template.replace("{percent}", "7"));
     }
 }
 

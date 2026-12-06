@@ -5212,10 +5212,8 @@ mod tests {
         assert!(why.contains("different room"), "{why}");
     }
 
-    /// The link room details shares for a public room (and the web UI's), pasted into the join
-    /// dialog: it is read as a room link and opened in River in the browser, which is where a
-    /// room anyone can join is joined, not refused as "not a valid invite code". A room in the
-    /// list is opened.
+    /// Open in browser, for a room link not in the list: the exact link on the user's node, and
+    /// the dialog closes; when River cannot open it, the dialog stays and gives the link.
     #[test]
     fn open_in_browser_opens_the_room_link_or_says_where_to_go() {
         let elsewhere = bs58::encode(
@@ -5265,6 +5263,10 @@ mod tests {
         assert!(rt.find("form-error").is_some());
     }
 
+    /// The link room details shares for a public room (and the web UI's), pasted into the join
+    /// dialog: it is read as a room link and opened in River in the browser, which is where a
+    /// room anyone can join is joined, not refused as "not a valid invite code". A room in the
+    /// list is opened.
     #[test]
     fn a_pasted_room_link_is_opened_not_refused() {
         let _node = address::use_authority_in_test("192.168.1.20:7600");

@@ -593,6 +593,9 @@ impl Machine {
     }
 
     fn begin(&mut self, owner: VerifyingKey, plan: StartPlan) -> Action {
+        // An explicit start (Send, Join, Try again) ends a cancel, whatever
+        // comes of it.
+        self.cancelled = None;
         if let Some(blocker) = plan.blocker {
             self.generation += 1;
             self.owner = Some(owner);
@@ -611,7 +614,6 @@ impl Machine {
         };
         self.generation += 1;
         self.owner = Some(owner);
-        self.cancelled = None;
         self.signing_key = Some(key);
         self.entry = plan.entry;
         self.readmit = plan.readmit;
@@ -648,6 +650,14 @@ impl Machine {
             Some(o) if o == owner => matches!(self.phase, JoinPhase::Idle),
             Some(_) => !self.active(),
             None => true,
+        }
+    }
+
+    /// The user left `owner`'s room: a cancel there no longer holds when they
+    /// come back.
+    pub fn forget_cancel(&mut self, owner: &VerifyingKey) {
+        if self.cancelled.as_ref() == Some(owner) {
+            self.cancelled = None;
         }
     }
 
@@ -1254,6 +1264,12 @@ pub fn start_readmit_on_interaction(owner_vk: VerifyingKey) {
     if idle_for(&owner_vk) {
         start_readmit(owner_vk);
     }
+}
+
+/// The composer of `owner_vk`'s room closed (the user moved to another room):
+/// forget a cancel there ([`Machine::forget_cancel`]).
+pub fn forget_cancel(owner_vk: VerifyingKey) {
+    machine().forget_cancel(&owner_vk);
 }
 
 /// Whether a start on interaction may begin a join for `owner_vk`
@@ -2629,9 +2645,27 @@ mod tests {
         assert!(!m.may_start_on_interaction(&a));
         m.start(a, fresh());
         m.cancel();
-        // Closing the viewer or changing room forgets the cancel.
+        // Closing the viewer forgets the cancel.
         m.reset();
         assert!(m.may_start_on_interaction(&a));
+        // So does leaving the room; leaving another room does not.
+        m.start(a, fresh());
+        m.cancel();
+        m.forget_cancel(&b);
+        assert!(!m.may_start_on_interaction(&a));
+        m.forget_cancel(&a);
+        assert!(m.may_start_on_interaction(&a));
+        // A start that fails at once still ends the cancel.
+        m.start(a, fresh());
+        m.cancel();
+        m.start(
+            a,
+            StartPlan {
+                key: None,
+                ..fresh()
+            },
+        );
+        assert!(m.cancelled.is_none());
     }
 
     #[test]
