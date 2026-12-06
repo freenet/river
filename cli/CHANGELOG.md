@@ -4,6 +4,8 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.33] - 2026-12-06
+
 ### Added
 - `room short-link` and `room resolve-handle`: short room handles resolved through the
   freenet-shortkey contract. The full link stays the canonical share link; the short link
