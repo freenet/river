@@ -350,6 +350,18 @@ pub enum Editable {
     Blocked(String),
 }
 
+/// What the composer says to a newcomer an open room pruned (the web UI's `readmit_note`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rejoin {
+    /// What their next message does, or why the room will not take them back now.
+    pub note: String,
+    /// While the proof of work that rejoins them is solved: how far along, in percent of the
+    /// expected work (held below 100). Cancel stops it.
+    pub progress: Option<u8>,
+    /// Messages waiting for the proof, oldest first.
+    pub waiting: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Stable across renames; River uses the owner's verifying key.
@@ -367,6 +379,9 @@ pub struct Room {
     pub unread: usize,
     /// Why you can't send here, if you can't: the composer says it instead of taking text.
     pub send_block: Option<String>,
+    /// For a newcomer an open room pruned: what their next message does, and the proof of work
+    /// that rejoins them while it is solved (`crate::rooms::readmit`).
+    pub rejoin: Option<Rejoin>,
     /// Whether the room no longer has you as a member: banned from it, or not in its member
     /// list. False for every other reason you can't send (no key here, no secret yet, a hold
     /// for an update): those are still your room. Decided from the same check as `send_block`.
@@ -892,6 +907,7 @@ mod tests {
             me: 1,
             unread: 0,
             send_block: None,
+            rejoin: None,
             not_member: false,
             notices: Vec::new(),
             nickname_limit: 50,
