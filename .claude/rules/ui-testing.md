@@ -12,7 +12,7 @@ paths:
 
 | Goal | Command | Serves |
 |---|---|---|
-| Quick iteration, no node | `cd ui && dx serve --port 8082 --features example-data,no-sync,open-admission-ui` | `127.0.0.1:8082`, rebuilds on save |
+| Quick iteration, no node | `cd ui && dx serve --port 8082 --features example-data,no-sync` | `127.0.0.1:8082`, rebuilds on save |
 | Same, from another machine | add `--addr 0.0.0.0` | all interfaces |
 | Built files for Playwright | `cargo make build-ui-example-no-sync`, then `cd target/dx/river-ui/release/web/public && python3 -m http.server 8082 &` | the release build, no rebuilds |
 | Full stack on a local node | `./scripts/local-republish.sh` | prints `http://127.0.0.1:7510/v1/contract/web/{CONTRACT_ID}/` |
@@ -21,7 +21,7 @@ paths:
 |---|---|
 | `example-data` | Sample rooms, members, messages and reactions (enough to test the emoji picker) |
 | `no-sync` | No Freenet connection, no WebSocket |
-| `open-admission-ui` | Owner controls that OPEN a room to anyone (create-room checkbox, turning it on in room details). Off in release builds and set by the example and test Makefile tasks. Closing an already open room is never gated. Launch by adding it to `default` in `ui/Cargo.toml` (and update the pin test in `ui/src/util/open_admission.rs`). CI sets `RIVER_EXPECT_OPEN_ADMISSION_UI=1` so the "Anyone can join" specs fail, not skip, if the bundle lacks it. For a release-like build: `cd ui && dx build --release --features example-data,no-sync`, serve it; the ON cases skip and the release case runs |
+| `open-admission-ui` | Owner controls that OPEN a room to anyone (create-room checkbox, turning it on in room details). A DEFAULT feature, so published builds have it. Closing an already open room is never gated. `--no-default-features` builds the gated-off shape, which only the unit tests (`cargo make test-ui`) cover: CI serves no `--no-default-features` bundle, so the `a gated-off build` spec case skips there and only runs if you serve such a bundle by hand. CI separately builds the publish shape (`UI_FEATURES=""`) and checks it contains the create-room checkbox (`scripts/check-release-bundle-open-admission.sh`). CI sets `RIVER_EXPECT_OPEN_ADMISSION_UI=1` so the "Anyone can join" specs fail, not skip, if the bundle lacks it. To serve a gated-off bundle: `cd ui && dx build --release --no-default-features --features example-data,no-sync`; the ON cases skip and the gated-off case runs |
 
 `dx serve` sometimes needs a manual restart. Check its output for build errors when the UI does not update.
 

@@ -5,16 +5,16 @@ edition.workspace = true
 authors = ["Ian Clarke <ian@freenet.org>"]
 
 [features]
-default = [] # Add a default feature set if needed, often empty
+default = ["open-admission-ui"]
 delegate = [] # Define the delegate feature
 # `lipsum` is only used by the (feature-gated) example_data module, so it is an
 # optional dependency pulled in only when example-data is enabled.
 example-data = ["dep:lipsum"]
 no-sync = []
 # Owner-facing "Anyone can join" actions that OPEN admission (the create-room
-# checkbox, and turning it on in room details). Off in release builds until the
-# open-admission launch; the example/test builds enable it. Closing an already
-# open room is never gated. To launch: add it to `default` (see the launch plan).
+# checkbox, and turning it on in room details). On by default, so published
+# builds have it; `--no-default-features` builds the gated-off shape, which the
+# unit tests still cover. Closing an already open room is never gated.
 open-admission-ui = []
 
 [dependencies]

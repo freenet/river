@@ -10,6 +10,11 @@ All notable changes to riverctl will be documented in this file.
   is optional and its resolver entry is published only by `room short-link --publish`
   (freenet/river#973). The published River UI resolves short links (#1054).
 
+### Changed
+- Opening a room to anyone ("Anyone can join", from the River UI or with the default
+  open-admission policy) raises its `max_user_bans` to at least 100, because the owner
+  moderates newcomers by banning them. It is never lowered.
+
 ## [0.2.32] - 2026-12-02
 
 ### Added
