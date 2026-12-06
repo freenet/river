@@ -1229,23 +1229,24 @@ impl RoomData {
         })
     }
 
-    /// Whether an invitation this user signs could be accepted by the room:
-    /// the room takes an invited member only through a chain of listed
-    /// members back to the owner, so the owner, a listed member, or a member
-    /// holding their invitation can invite, and a newcomer (admitted by proof
-    /// of work, not yet sponsored, or pushed out since) cannot.
-    pub fn can_invite(&self) -> bool {
+    /// Whether this user is in the room only as a newcomer: admitted by proof of
+    /// work and not yet sponsored (or pushed out since), so neither the owner,
+    /// a listed member, nor holding an invitation. The room takes an invited
+    /// member only through a chain of listed members back to the owner, so an
+    /// invitation a newcomer signs would never be accepted.
+    pub fn is_self_newcomer(&self) -> bool {
         let Some(vk) = self.self_verifying_key() else {
             return false;
         };
-        vk == self.owner_vk
+        let member = vk == self.owner_vk
             || self.self_authorized_member.is_some()
             || self
                 .room_state
                 .members
                 .members
                 .iter()
-                .any(|m| m.member.member_vk == vk)
+                .any(|m| m.member.member_vk == vk);
+        !member && (self.is_self_provisional() || self.is_pruned_open_member())
     }
 
     /// An open-admission member (no invitation) the room no longer holds: it

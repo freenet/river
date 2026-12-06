@@ -1562,6 +1562,17 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             column = column.child(bar);
         }
     }
+    // A newcomer is told what the room keeps of their messages before it drops one, as the web
+    // UI tells them above its composer.
+    if can_send && let Some(note) = &room.newcomer_note {
+        column = column.child(
+            label(note.clone(), st::SMALL, p.text_muted)
+                .key("newcomer-note")
+                .wrap()
+                .w_full()
+                .px(4.0),
+        );
+    }
     if chat.emoji_open && can_send {
         column = column.child(emoji_panel(chat, p, k));
     }

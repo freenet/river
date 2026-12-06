@@ -651,26 +651,6 @@ fn a_generated_nickname_is_cut_to_the_limit_with_a_fixed_fallback() {
     assert_eq!(fit_nickname("x", &cfg(0)), None);
 }
 
-#[test]
-fn a_newcomer_gets_no_invitation_and_is_told_why() {
-    // Admitted by proof of work: neither listed nor holding an invitation. An invitation signed
-    // by that key would never be accepted by the room.
-    let f = Fixture::new();
-    let mut newcomer = f.stored(f.private_state());
-    let me = f.me.verifying_key();
-    newcomer
-        .room_state
-        .members
-        .members
-        .retain(|m| m.member.member_vk != me);
-    newcomer.self_authorized_member = None;
-    let refused = invitation(&LiveRoom::new(newcomer.clone()), WEB_APP).err();
-    assert_eq!(refused.as_deref(), Some(NEWCOMER_CANNOT_INVITE));
-    // The same person listed as a member may invite.
-    let listed = f.stored(f.private_state());
-    assert!(invitation(&LiveRoom::new(listed), WEB_APP).is_ok());
-}
-
 // A pasted room link ------------------------------------------------------------------------
 
 const ROOM_KEY: &str = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4";
@@ -720,15 +700,19 @@ fn what_is_not_a_room_link_is_not_read_as_one() {
     }
 }
 
+/// The node's address is process-global and other tests change it, so this checks the shape
+/// around whatever address is current, not a fixed one.
 #[test]
 fn a_room_link_opens_river_on_the_users_own_node() {
+    let url = room_link_on_node(ROOM_KEY);
+    let rest = url.strip_prefix("http://").expect(&url);
+    let (authority, path) = rest.split_once('/').expect(&url);
+    assert!(!authority.is_empty(), "{url}");
     assert_eq!(
-        room_link_on_node(ROOM_KEY),
+        path,
         format!(
-            "http://{}/v1/contract/web/{}/?room={ROOM_KEY}",
-            crate::address::current_authority(),
+            "v1/contract/web/{}/?room={ROOM_KEY}",
             crate::rooms::grant::RIVER_WEB_APP
         )
     );
-    assert!(room_link_on_node(ROOM_KEY).starts_with("http://127.0.0.1:7509/v1/contract/web/"));
 }

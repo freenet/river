@@ -18,7 +18,7 @@ pub(crate) async fn create_invitation(room: &RoomData) -> Result<Invitation, Str
     };
     // A newcomer's invitation would be signed by a key the room does not list
     // as a member, so the room would never accept the person who uses it.
-    if !room.can_invite() {
+    if room.is_self_newcomer() {
         return Err(NEWCOMER_CANNOT_INVITE.into());
     }
     let invitee_signing_key = SigningKey::generate(&mut rand::thread_rng());
@@ -53,6 +53,9 @@ mod tests {
     use dioxus::prelude::*;
     use river_core::room_state::member::MemberId;
     use river_core::room_state::privacy::PrivacyMode;
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+    };
 
     // Natively the delegate send fails at once, so the room's own key signs (the same bytes).
     fn mint(room: &RoomData) -> Result<Invitation, String> {
@@ -128,10 +131,37 @@ mod tests {
         let newcomer = SigningKey::from_bytes(&[7; 32]);
         let mut candidate = room(&newcomer, false);
         candidate.self_authorized_member = None;
+        candidate
+            .room_state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &candidate.owner_vk,
+                ProvisionalMember {
+                    member_vk: newcomer.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 1 },
+                },
+                &newcomer,
+            ));
         assert_eq!(
             mint(&candidate).err().as_deref(),
             Some(NEWCOMER_CANNOT_INVITE)
         );
+        // Sponsored: listed as a member, the entry superseded. Now they may.
+        let owner = SigningKey::from_bytes(&OWNER);
+        candidate
+            .room_state
+            .members
+            .members
+            .push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner.verifying_key().into(),
+                    invited_by: owner.verifying_key().into(),
+                    member_vk: newcomer.verifying_key(),
+                },
+                &owner,
+            ));
+        assert!(mint(&candidate).is_ok());
     }
 
     #[test]

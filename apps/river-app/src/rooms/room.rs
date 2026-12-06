@@ -855,6 +855,7 @@ impl LiveRoom {
             ban_offers: super::bans::offers(self),
             ban_preview: Default::default(),
             deputies_full: my_deputies.len() >= river_core::room_state::member_info::MAX_DEPUTIES,
+            newcomer_note: None,
             details: self.details(),
             wraps: Some(wraps),
         }

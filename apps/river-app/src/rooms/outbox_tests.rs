@@ -4924,6 +4924,117 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
     LiveRoom::new(stored)
 }
 
+/// The view tells a newcomer (held, not pushed out) what the room keeps of their messages; a
+/// member, a pushed-out newcomer (told to rejoin instead) and a room with no open admission
+/// say nothing.
+#[test]
+fn a_newcomer_is_told_what_the_room_keeps_of_their_messages() {
+    let f = Fixture::new();
+    let held = open_room(&f, true);
+    let config = &held.stored.room_state.configuration.configuration;
+    let allowance = config
+        .public_admission
+        .as_ref()
+        .unwrap()
+        .quota(config.max_recent_messages)
+        .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR);
+    let view = outbox().view(&held, &minutes);
+    let note = view.newcomer_note.expect("a newcomer is told");
+    assert!(note.ends_with("until a member sponsors them."), "{note}");
+    assert_eq!(Some(note), newcomer_note(config));
+    assert!(allowance > 0);
+    assert!(
+        outbox()
+            .view(&open_room(&f, false), &minutes)
+            .newcomer_note
+            .is_none()
+    );
+    let member = LiveRoom::new(f.stored(f.private_state()));
+    assert!(outbox().view(&member, &minutes).newcomer_note.is_none());
+}
+
+/// Word for word the web UI's `newcomer_limit::newcomer_note`, for every allowance it can say:
+/// the web source holds each piece the native note is built from.
+#[test]
+fn the_newcomer_note_is_the_web_uis() {
+    use river_core::room_state::provisional::PublicRoomPolicy;
+    let web = include_str!("../../../../ui/src/components/conversation/newcomer_limit.rs");
+    for piece in [
+        "\"This room keeps no messages from newcomers until a member sponsors them.\"",
+        "\"Newcomers keep their {} until a member sponsors them.\"",
+        "\"latest message\"",
+        "\"{n} latest messages\"",
+    ] {
+        assert!(web.contains(piece), "the web UI no longer says {piece}");
+    }
+    let mut config = Configuration::default();
+    assert_eq!(newcomer_note(&config), None, "no open admission, no note");
+    for (quota, said) in [
+        (
+            0,
+            "This room keeps no messages from newcomers until a member sponsors them.",
+        ),
+        (
+            1,
+            "Newcomers keep their latest message until a member sponsors them.",
+        ),
+        (
+            2,
+            "Newcomers keep their 2 latest messages until a member sponsors them.",
+        ),
+        // One author keeps at most 2, whatever the room's quota.
+        (
+            9,
+            "Newcomers keep their 2 latest messages until a member sponsors them.",
+        ),
+    ] {
+        config.public_admission = Some(PublicRoomPolicy {
+            listed: false,
+            max_provisional: 8,
+            max_provisional_messages: quota,
+            max_provisional_bans: 16,
+            pow: None,
+        });
+        assert_eq!(
+            newcomer_note(&config).as_deref(),
+            Some(said),
+            "quota {quota}"
+        );
+    }
+}
+
+/// A newcomer's invitation would be signed by a key the room does not list, so the room would
+/// never accept it: none is made, held or pushed out, and the reason is the web UI's words.
+/// Listed (sponsored), the same person may invite.
+#[test]
+fn a_newcomer_gets_no_invitation_and_is_told_why() {
+    use crate::rooms::create::{NEWCOMER_CANNOT_INVITE, invitation};
+    let f = Fixture::new();
+    for held in [true, false] {
+        let room = open_room(&f, held);
+        let refused = invitation(&room, "http://x/").err();
+        assert_eq!(
+            refused.as_deref(),
+            Some(NEWCOMER_CANNOT_INVITE),
+            "held: {held}"
+        );
+    }
+    let mut sponsored = open_room(&f, true).stored;
+    sponsored
+        .room_state
+        .members
+        .members
+        .push(AuthorizedMember::new(
+            Member {
+                owner_member_id: f.owner_id(),
+                invited_by: f.owner_id(),
+                member_vk: f.me.verifying_key(),
+            },
+            &f.owner,
+        ));
+    assert!(invitation(&LiveRoom::new(sponsored), "http://x/").is_ok());
+}
+
 #[test]
 fn a_provisional_member_can_post_but_not_do_what_needs_a_listed_member() {
     let f = Fixture::new();

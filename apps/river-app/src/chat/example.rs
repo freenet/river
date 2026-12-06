@@ -208,6 +208,7 @@ fn town_square() -> Room {
         ban_offers: Default::default(),
         ban_preview: Default::default(),
         deputies_full: false,
+        newcomer_note: None,
         wraps: None,
         details: Details::default(),
     }
@@ -268,6 +269,7 @@ fn design_crew() -> Room {
         ban_offers: Default::default(),
         ban_preview: Default::default(),
         deputies_full: false,
+        newcomer_note: None,
         wraps: None,
         details: Details::default(),
     }
@@ -318,6 +320,7 @@ fn rust_help() -> Room {
         ban_offers: Default::default(),
         ban_preview: Default::default(),
         deputies_full: false,
+        newcomer_note: None,
         wraps: None,
         details: Details::default(),
     }
@@ -357,6 +360,7 @@ fn family() -> Room {
         ban_offers: Default::default(),
         ban_preview: Default::default(),
         deputies_full: false,
+        newcomer_note: None,
         wraps: None,
         details: Details::default(),
     }
@@ -386,6 +390,7 @@ fn book_club() -> Room {
         ban_offers: Default::default(),
         ban_preview: Default::default(),
         deputies_full: false,
+        newcomer_note: None,
         wraps: None,
         details: Details::default(),
     }

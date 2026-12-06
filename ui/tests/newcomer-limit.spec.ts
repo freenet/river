@@ -108,22 +108,27 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
 // An invitation from a newcomer is signed by a key the room does not list as a
 // member, so the room would never accept the person who uses it: the dialog
 // says why instead of handing out one that cannot work, until a sponsor.
-test("a newcomer is told they cannot invite yet, and can once sponsored", async ({ page }) => {
-  const panics = panicsOf(page);
-  await joinOpenRoom(page, "Hello from a newcomer");
-  await page.getByTestId("invite-member-button").click();
-  await expect(page.getByTestId("invite-member-newcomer")).toHaveText(
-    "Newcomers can't invite people yet. Once a member sponsors you, you can.",
-  );
-  await expect(page.getByTestId("invite-link-input")).toHaveCount(0);
-  await page.getByTestId("invite-member-close-button").click();
+// Desktop width, where the members rail (and its Invite button) is on screen.
+test.describe("a newcomer and invitations", { tag: "@chromium-only" }, () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
 
-  await callRiverTest(page, "sponsorSelf");
-  await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
-  await page.getByTestId("invite-member-button").click();
-  await expect(page.getByTestId("invite-member-newcomer")).toHaveCount(0);
-  await expect(page.getByTestId("invite-link-input")).toHaveValue(/\?invitation=/);
-  expect(panics).toEqual([]);
+  test("a newcomer is told they cannot invite yet, and can once sponsored", async ({ page }) => {
+    const panics = panicsOf(page);
+    await joinOpenRoom(page, "Hello from a newcomer");
+    await page.getByTestId("invite-member-button").click();
+    await expect(page.getByTestId("invite-member-newcomer")).toHaveText(
+      "Newcomers can't invite people yet. Once a member sponsors you, you can.",
+    );
+    await expect(page.getByTestId("invite-link-input")).toHaveCount(0);
+    await page.getByTestId("invite-member-close-button").click();
+
+    await callRiverTest(page, "sponsorSelf");
+    await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
+    await page.getByTestId("invite-member-button").click();
+    await expect(page.getByTestId("invite-member-newcomer")).toHaveCount(0);
+    await expect(page.getByTestId("invite-link-input")).toHaveValue(/\?invitation=/);
+    expect(panics).toEqual([]);
+  });
 });
 
 test("sending in a browser without the Notifications API raises no page error", async ({ page }) => {

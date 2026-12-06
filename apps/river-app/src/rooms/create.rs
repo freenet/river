@@ -286,20 +286,13 @@ pub fn mint_invitation(room: &LiveRoom) -> Result<Invitation, String> {
                 .into(),
         );
     };
-    // The room takes an invited member only through a chain of listed members back to the
-    // owner: a newcomer's invitation would never be accepted (the web UI's
-    // `RoomData::can_invite`).
-    let vk = inviter.verifying_key();
-    let can_invite = vk == room.stored.owner_vk
-        || room.stored.self_authorized_member.is_some()
-        || room
-            .stored
-            .room_state
-            .members
-            .members
-            .iter()
-            .any(|m| m.member.member_vk == vk);
-    if !can_invite {
+    // A newcomer (admitted by proof of work, not yet sponsored, or pushed out since): the room
+    // takes an invited member only through a chain of listed members back to the owner, so
+    // their invitation would never be accepted (the web UI's `RoomData::is_self_newcomer`).
+    if matches!(
+        super::outbox::participation(room),
+        Err(super::outbox::Blocked::Newcomer | super::outbox::Blocked::Pruned)
+    ) {
         return Err(NEWCOMER_CANNOT_INVITE.into());
     }
     let invitee = SigningKey::from_bytes(&rand::random::<[u8; 32]>());

@@ -622,6 +622,30 @@ fn a_room_the_user_cannot_send_in_says_why_and_takes_nothing() {
     assert!(rt.state.chat.outgoing.is_empty());
 }
 
+/// A newcomer is told above the composer what the room keeps of their messages, as the web UI
+/// tells them; a member, or a newcomer who cannot send, is not.
+#[test]
+fn a_newcomer_is_told_the_limit_above_the_composer() {
+    let note = "Newcomers keep their 2 latest messages until a member sponsors them.";
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.newcomer_note = Some(note.into());
+        }
+    });
+    assert!(rt.find("newcomer-note").is_some());
+    assert!(shows(&rt, note));
+    for r in &mut rt.state.chat.rooms {
+        r.send_block = Some("You have been banned.".into());
+    }
+    rt.invalidate();
+    for i in 0..10 {
+        rt.frame(1.0 + f64::from(i) * 0.1);
+    }
+    assert!(rt.find("newcomer-note").is_none());
+    let members = node_rooms(|_| {});
+    assert!(members.find("newcomer-note").is_none());
+}
+
 #[test]
 fn reply_edit_delete_and_react_become_commands() {
     let mut rt = node_rooms(|_| {});
