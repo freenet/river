@@ -512,6 +512,8 @@ struct KeepOutbox<'a> {
 
 impl Drop for KeepOutbox<'_> {
     fn drop(&mut self) {
+        // No connection now: a proof of work waits for the next one.
+        self.rooms.outbox.pause_solves(true);
         self.rooms.outbox.requeue();
         *self.outbox = std::mem::take(&mut self.rooms.outbox);
     }
@@ -640,6 +642,11 @@ fn run_with(
                 read_first_retry = false;
                 early_read = pace.early_read;
                 rooms.lost(&err.to_string(), report);
+                // A proof of work under way, or one waiting to start, is paused now (`follow`):
+                // show it as paused, or as waiting for a connection.
+                if rooms.loaded && rooms.outbox.waits_on_proof() {
+                    rooms.report(LinkStatus::Reconnecting, report);
+                }
                 pause(&mut backoff, pace, stop, &mut || {
                     rooms.idle(commands, report)
                 });
@@ -708,6 +715,8 @@ fn follow(
     );
     // Updates belong to the connection: what was out goes again on the next one.
     rooms.outbox.requeue();
+    // Nothing can be sent until there is a connection again: a proof of work waits for it.
+    rooms.outbox.pause_solves(true);
     Ended {
         error,
         connected: true,
@@ -861,6 +870,7 @@ fn follow_on(
     commands: &Receiver<Command>,
 ) -> SocketError {
     let connected_at = Instant::now();
+    rooms.outbox.pause_solves(false);
     // Whatever the signing key sweep had out went with the last connection: a failure of it.
     let key_pace = (pace.key_retry_first, pace.key_retry_max);
     rooms.keys.connection_lost(key_pace, Instant::now());
@@ -2415,6 +2425,13 @@ impl Rooms {
                 }
                 Some(previous) => {
                     let mut fresh = LiveRoom::new(slot);
+                    // The open-admission entry last seen for the user ([`super::readmit`]) is
+                    // kept when the identity is the same.
+                    if fresh.own_entry.is_none()
+                        && fresh.stored.self_verifying_key() == previous.stored.self_verifying_key()
+                    {
+                        fresh.own_entry = previous.own_entry.clone();
+                    }
                     if fresh.contract_id() == previous.contract_id() {
                         // A replaced identity with its member-info check waiting needs the
                         // network's current state: ask for it again.

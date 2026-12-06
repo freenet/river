@@ -53,6 +53,10 @@ pub struct LiveRoom {
     secrets: HashMap<u32, [u8; 32]>,
     /// Monotonic revision bumped whenever `stored.room_state` is initialized or refreshed.
     state_rev: u64,
+    /// The last open-admission entry this copy of the room held for the user, kept after the room
+    /// prunes it so their next message can re-attach it ([`super::readmit`]). Signed, public
+    /// data, in memory only (as the web UI keeps its proofs).
+    pub(super) own_entry: Option<super::readmit::Held>,
 }
 
 fn next_state_rev() -> u64 {
@@ -81,6 +85,7 @@ impl LiveRoom {
             stored,
             secrets: HashMap::new(),
             state_rev: 0,
+            own_entry: None,
         };
         room.refresh();
         room
@@ -457,12 +462,34 @@ impl LiveRoom {
     /// and reactions (which, in a private room, need the secrets).
     fn refresh(&mut self) {
         self.state_rev = next_state_rev();
+        self.remember_own_entry();
         self.repopulate_secrets();
         let decrypted = self.decrypted_private_actions();
         self.stored
             .room_state
             .recent_messages
             .rebuild_actions_state_with_decrypted(&decrypted);
+    }
+
+    /// Keep the user's own open-admission entry while the room holds it, with the difficulty the
+    /// room asked for then.
+    fn remember_own_entry(&mut self) {
+        let Some(vk) = self.stored.self_verifying_key() else {
+            return;
+        };
+        if let Some(entry) = self
+            .stored
+            .room_state
+            .provisional
+            .entries
+            .iter()
+            .find(|e| e.provisional.member_vk == vk)
+        {
+            self.own_entry = Some((
+                entry.clone(),
+                super::readmit::policy_bits_of(&self.stored.room_state),
+            ));
+        }
     }
 
     /// The web UI's `repopulate_secrets_from_state`: the owner-signed blobs sealed to this
@@ -812,6 +839,7 @@ impl LiveRoom {
             me: me_id,
             unread,
             send_block: None,
+            rejoin: None,
             not_member: false,
             notices: Vec::new(),
             nickname_limit: state

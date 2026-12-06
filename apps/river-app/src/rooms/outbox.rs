@@ -34,6 +34,12 @@
 //!   the room itself allows (it admits any version it has a record of).
 //!   A message written as an identity the room no longer uses is never sent under the new one.
 //!
+//! - **Rejoining an open room.** A newcomer the room pruned posts as before; their message
+//!   carries the entry that rejoins them: the one this app holds when the room's policy still
+//!   accepts it, else a fresh proof of work solved first (the message waits for it, in order,
+//!   and Cancel fails it with Retry). The room being full fails it with the web UI's words. As
+//!   the web UI's `readmit_note` and riverctl's `attachment_for_send` ([`super::readmit`]).
+//!
 //! - **Your nickname.** A new signed `member_info` record (`Action::SetNickname`), as the web UI's
 //!   `NicknameField` builds it: sealed under the room's current secret in a private room (a
 //!   private room with no secret here refuses, freenet/river#299), signed with your key, at one
@@ -100,6 +106,8 @@
 //! the web UI's own repair publishes one later.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ed25519_dalek::VerifyingKey;
@@ -115,9 +123,10 @@ use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageId, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::SealedBytes;
-use river_core::room_state::provisional::ProvisionalDelta;
+use river_core::room_state::provisional::{AuthorizedProvisionalMember, ProvisionalDelta};
 use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 
+use super::readmit::Readmit;
 use super::room::{LiveRoom, message_key};
 use crate::chat::model::{DeputyChange, Notice, Pending, ReplyWrap, Room};
 
@@ -285,6 +294,9 @@ pub enum Action {
     UnarchiveDm {
         peer: MemberId,
     },
+    /// Stop the proof of work that would rejoin the room ([`super::readmit`]); what waits for it
+    /// is shown as not sent, with Retry.
+    CancelRejoin,
     /// The window now shows the command's room. Not something the user sends: the background
     /// work reads that room again from the node when it has heard nothing about it for a while
     /// ([`super::resync`]). Never kept in the outbox.
@@ -355,6 +367,7 @@ impl std::fmt::Debug for Action {
             Action::MarkRead { up_to } => f.debug_struct("MarkRead").field("up_to", up_to).finish(),
             Action::FlushReads => f.write_str("FlushReads"),
             Action::LeaveRoom => f.write_str("LeaveRoom"),
+            Action::CancelRejoin => f.write_str("CancelRejoin"),
             Action::Viewing => f.write_str("Viewing"),
             Action::Resync => f.write_str("Resync"),
             Action::ExportId => f.write_str("ExportId"),
@@ -671,8 +684,9 @@ pub enum Blocked {
     NoKey,
     Banned,
     NotMember,
-    /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`): the web UI
-    /// re-admits them with a short proof of work, which this app cannot do.
+    /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`). They can
+    /// post: their next message rejoins with their stored entry or a fresh proof of work
+    /// ([`super::readmit`]). What needs a listed member stays closed to them.
     Pruned,
     /// A provisional (open-admission) newcomer: the room takes their messages and nickname, but
     /// not direct messages, invitations, bans or purges, which need a listed member.
@@ -693,9 +707,8 @@ impl Blocked {
             }
             Blocked::Pruned => {
                 "The room keeps a limited number of newcomers and their recent messages, and \
-                 newer activity pushed yours out. Rejoining needs a short proof of work, which \
-                 this app can't do yet: use River in your browser, or ask a member for an \
-                 invitation."
+                 newer activity pushed yours out. Send a message in the room to rejoin; direct \
+                 messages, invitations and bans need full membership."
             }
             Blocked::Newcomer => {
                 "Newcomers can post in the room; direct messages, invitations and bans need full \
@@ -710,10 +723,12 @@ impl Blocked {
 }
 
 /// Whether the user can post in `room` (a message, a reaction, a nickname): everyone
-/// [`participation`] admits, and a provisional newcomer, as the web UI's `can_participate`.
+/// [`participation`] admits, a provisional newcomer, as the web UI's `can_participate`, and a
+/// newcomer the room pruned, whose next message rejoins ([`super::readmit`]; a nickname waits
+/// for that message, [`build_record`]).
 pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
     match participation(room) {
-        Err(Blocked::Newcomer) => secret_check(room),
+        Err(Blocked::Newcomer | Blocked::Pruned) => secret_check(room),
         other => other,
     }
 }
@@ -893,15 +908,32 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
 }
 
 /// The update that publishes `messages` in `room`, re-adding the member first if needed.
+#[cfg(test)]
 pub(super) fn delta(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> ChatRoomStateV1Delta {
+    delta_with(room, messages, None)
+}
+
+/// [`delta`], with `admit`, the entry that rejoins a newcomer the room pruned
+/// ([`super::readmit`]), when the room holds none for them.
+fn delta_with(
+    room: &LiveRoom,
+    messages: &[AuthorizedMessageV1],
+    admit: Option<&AuthorizedProvisionalMember>,
+) -> ChatRoomStateV1Delta {
     let (members, mut member_info) = rejoin(room);
-    let provisional = newcomer_entry(room);
+    let provisional = newcomer_entry(room).or_else(|| {
+        admit.map(|e| ProvisionalDelta {
+            entries: vec![e.clone()],
+            bans: Vec::new(),
+        })
+    });
     if provisional.is_some()
         && member_info.is_none()
         && let Some(sk) = &room.stored.self_sk
     {
-        // The node that pruned the newcomer also dropped their record, so the message would show
-        // under an id: send the held record (or the cached one), as the rejoin of a member does.
+        // The node that pruned the newcomer also dropped their record (and a pruned newcomer
+        // rejoining has none in the room either), so the message would show under an id: send
+        // the held record (or the cached one), as the rejoin of a member does.
         let me = MemberId::from(&sk.verifying_key());
         member_info = room
             .stored
@@ -1278,7 +1310,8 @@ fn build_record(
     // The room removes a member with no recent message as soon as it applies anything, so a
     // record sent with the re-adding would be dropped with the member. A message re-adds them
     // for good, and a change after it holds.
-    if rejoin(room).0.is_some() {
+    // A newcomer the room pruned likewise: the room takes their record only with a message.
+    if rejoin(room).0.is_some() || participation(room) == Err(Blocked::Pruned) {
         return Err(if edit.nickname.is_some() {
             PRUNED
         } else {
@@ -1466,6 +1499,7 @@ fn build_config(
 }
 
 /// What a configuration is built on, and at which version.
+#[derive(Clone)]
 struct BuildCtx {
     /// The configuration to apply the owner's changes to: the room's, or one of this app's own
     /// that the node may yet take (sent and not refused), so a change made while another is on
@@ -1479,6 +1513,9 @@ struct BuildCtx {
     /// while a deputy change is on its way keeps that deputy, and the other way round. `None`
     /// when there is none.
     info: Option<AuthorizedMemberInfo>,
+    /// For a newcomer the room pruned: the entry to rejoin with, if this app holds one
+    /// ([`super::readmit::pick`]).
+    stored: Option<super::readmit::Held>,
 }
 
 /// Where `config` stands in `room`.
@@ -1731,10 +1768,15 @@ fn build(
     Ok((sk.verifying_key(), messages))
 }
 
-/// `room` with `messages` applied, or why the room would not take them.
-fn applied(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> Result<LiveRoom, String> {
+/// `room` with `messages` (and `admit`, see [`delta_with`]) applied, or why the room would not
+/// take them.
+fn applied(
+    room: &LiveRoom,
+    messages: &[AuthorizedMessageV1],
+    admit: Option<&AuthorizedProvisionalMember>,
+) -> Result<LiveRoom, String> {
     let mut next = room.clone();
-    next.apply_delta(delta(room, messages))
+    next.apply_delta(delta_with(room, messages, admit))
         .map_err(|e| format!("The room refused it: {e}"))?;
     if !held(&next, messages) {
         return Err(why_not_kept(&next, messages));
@@ -1772,6 +1814,8 @@ fn why_not_kept(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> String {
     REMOVED.into()
 }
 
+pub(super) const REJOIN_CANCELLED: &str =
+    "You stopped the proof of work that rejoins the room, so this was not sent.";
 pub(super) const KEY_NOT_HERE: &str =
     "The room's copy on this computer doesn't have the key it was sealed with yet.";
 pub(super) const CAPPED: &str = "The room keeps only its newest messages, and this was not among \
@@ -1860,6 +1904,10 @@ struct Entry {
     /// it when still right) while it has not gone out and when a refused or unconfirmed one is
     /// retried; once out, only ever sent again as it is.
     purge: Option<super::dm_purge::Work>,
+    /// For a message of a newcomer the room pruned: the entry that rejoins them, carried with it
+    /// ([`super::readmit`]). Set when it is built, or once its proof of work is solved; sent as
+    /// it is from then on, like the messages.
+    admit: Option<AuthorizedProvisionalMember>,
     /// For a direct message whose recipient the room no longer lists (the typed
     /// `Refusal::NotMember`, the only refusal that cannot heal): sending it again can only be
     /// refused again, so only Discard is offered. Other refusals keep Retry.
@@ -1933,7 +1981,7 @@ impl Entry {
         match (&self.info, &self.config) {
             (Some(info), _) => info_delta(room, info),
             (None, Some(config)) => config_delta(config),
-            (None, None) => delta(room, &self.messages),
+            (None, None) => delta_with(room, &self.messages, self.admit.as_ref()),
         }
     }
 
@@ -1967,7 +2015,7 @@ impl Entry {
             };
         }
         let Some(info) = &self.info else {
-            return applied(room, &self.messages);
+            return applied(room, &self.messages, self.admit.as_ref());
         };
         let mut next = room.clone();
         next.apply_delta(info_delta(room, info))
@@ -2105,6 +2153,14 @@ pub(super) struct Outbox {
     /// failed): entry, room, recipient and tokens. Tried again by [`Outbox::retry_takebacks`];
     /// meanwhile the tokens are kept out of re-signing.
     takeback_owed: Vec<(u64, VerifyingKey, MemberId, Vec<PurgeToken>)>,
+    /// By room, the entry a proof of work solved here for a newcomer the room pruned
+    /// ([`super::readmit`]). In memory only, as the web UI keeps its proofs.
+    held: HashMap<VerifyingKey, super::readmit::Held>,
+    /// By room, the proof of work being solved for a newcomer the room pruned. Dropping one
+    /// stops it.
+    solves: HashMap<VerifyingKey, super::readmit::Solve>,
+    /// Set while there is no connection: the proofs of work wait, as nothing could be sent.
+    solves_paused: Arc<AtomicBool>,
 }
 
 impl Default for Outbox {
@@ -2123,6 +2179,10 @@ impl Default for Outbox {
             purge_record: Default::default(),
             resent: HashSet::new(),
             takeback_owed: Vec::new(),
+            held: HashMap::new(),
+            solves: HashMap::new(),
+            // Paused until the first connection: nothing can be sent before one.
+            solves_paused: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -2144,16 +2204,84 @@ impl Outbox {
         crate::signed_time::whole_millis((self.clock)())
     }
 
+    /// An outbox reading `clock`, connected: tests drive [`Self::next_update`] as a connection
+    /// does, so its proofs of work run.
     #[cfg(test)]
     pub fn with_clock(clock: Clock) -> Self {
-        Outbox {
+        let outbox = Outbox {
             clock,
             ..Outbox::default()
-        }
+        };
+        outbox.pause_solves(false);
+        outbox
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Pause the proofs of work while there is no connection, and resume them on one.
+    pub fn pause_solves(&self, paused: bool) {
+        self.solves_paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Whether a proof of work that rejoins a room is under way (running or paused), or any
+    /// message is unsent (in a pruned room it may wait for one): what shows for either depends
+    /// on the connection, so a dropped connection is reported when this holds.
+    pub fn waits_on_proof(&self) -> bool {
+        !self.solves.is_empty() || self.entries.iter().any(awaits_proof)
+    }
+
+    /// Whether the proofs of work are paused (tests).
+    #[cfg(test)]
+    pub(super) fn solves_paused(&self) -> bool {
+        self.solves_paused.load(Ordering::Relaxed)
+    }
+
+    /// Stop every proof of work no message waits for any more (sent, failed, discarded, or its
+    /// room left): dropping a [`super::readmit::Solve`] stops its threads.
+    fn retain_solves(&mut self) {
+        let entries = &self.entries;
+        self.solves
+            .retain(|vk, _| entries.iter().any(|e| e.room == *vk && awaits_proof(e)));
+    }
+
+    /// Whether a proof of work is being solved for `room` (tests).
+    #[cfg(test)]
+    pub(super) fn solving(&self, room: &VerifyingKey) -> bool {
+        self.solves.contains_key(room)
+    }
+
+    /// How many nonces the proof of work being solved for `room` has tried (tests).
+    #[cfg(test)]
+    pub(super) fn solve_tried(&self, room: &VerifyingKey) -> Option<u64> {
+        self.solves.get(room).map(|s| s.tried())
+    }
+
+    /// The running-thread count of the proof of work being solved for `room` (tests).
+    #[cfg(test)]
+    pub(super) fn solve_threads(
+        &self,
+        room: &VerifyingKey,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        self.solves.get(room).map(|s| s.threads())
+    }
+
+    /// The entry the user would rejoin `room` with: one solved here, else the last one the room
+    /// was seen to hold ([`super::readmit::pick`]).
+    fn stored_entry(&self, room: &LiveRoom) -> Option<super::readmit::Held> {
+        // Only a newcomer the room pruned rejoins: nothing to check for anyone else.
+        if participation(room) != Err(Blocked::Pruned) {
+            return None;
+        }
+        super::readmit::pick(
+            room,
+            self.held
+                .get(&room.stored.owner_vk)
+                .into_iter()
+                .chain(room.own_entry.iter()),
+        )
+        .cloned()
     }
 
     /// The version a new record of yours takes: above what the room holds and above every
@@ -2215,6 +2343,7 @@ impl Outbox {
             base,
             version: top.checked_add(1),
             info,
+            stored: self.stored_entry(room),
         }
     }
 
@@ -2257,6 +2386,7 @@ impl Outbox {
             dm_text: None,
             purge: None,
             no_retry: false,
+            admit: None,
             status: Status::Unconfirmed(reason),
             sent: false,
             forced: 0,
@@ -2283,6 +2413,7 @@ impl Outbox {
             dm_text: None,
             purge: None,
             no_retry: false,
+            admit: None,
             status: Status::Failed(reason),
             sent: false,
             forced: 0,
@@ -2563,6 +2694,7 @@ impl Outbox {
             dm_text: None,
             purge: None,
             no_retry: false,
+            admit: None,
             status: Status::Queued,
             sent: false,
             forced: 0,
@@ -2613,6 +2745,7 @@ impl Outbox {
             dm_text: Some(super::dm_cache::Plaintext::new(text.to_owned())),
             purge: None,
             no_retry: false,
+            admit: None,
             status: Status::Queued,
             sent: false,
             forced: 0,
@@ -2661,6 +2794,7 @@ impl Outbox {
             dm_text: Some(super::dm_cache::Plaintext::new(summary.clone())),
             purge: None,
             no_retry: false,
+            admit: None,
             status: Status::Queued,
             sent: false,
             forced: 0,
@@ -2822,6 +2956,7 @@ impl Outbox {
             dm_text: None,
             purge: Some(work),
             no_retry: false,
+            admit: None,
             status: Status::Queued,
             sent: false,
             forced: 0,
@@ -2866,6 +3001,36 @@ impl Outbox {
                 let changed = self.preview != next;
                 self.preview = next;
                 return changed;
+            }
+            Action::CancelRejoin => {
+                let vk = room.stored.owner_vk;
+                // Only what needs a proof is stopped: a message an entry re-attaches, or one
+                // that is refused, is left to go out or fail on its own. Decided before a proof
+                // found meanwhile is kept, since the user stopped the one they were shown.
+                let stored = self.stored_entry(room);
+                let decided =
+                    super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now());
+                // A proof already found is kept, so a Retry goes out at once.
+                let stopped = match self.solves.remove(&vk) {
+                    Some(solve) => {
+                        if let Some(found) = solve.poll() {
+                            self.held.insert(vk, found);
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                if !matches!(decided, Readmit::Solve { .. }) {
+                    return stopped;
+                }
+                let mut any = false;
+                for e in &mut self.entries {
+                    if e.room == vk && awaits_proof(e) {
+                        e.status = Status::Failed(REJOIN_CANCELLED.into());
+                        any = true;
+                    }
+                }
+                return stopped || any;
             }
             Action::Discard { entry } => {
                 // Only what is shown as not sent, and only in the room it was written in.
@@ -2942,6 +3107,15 @@ impl Outbox {
         }
         if let Action::Ban { target } = &action {
             let label = BAN_LABEL;
+            // As `bans::build` checks when it signs: a ban needs a listed member, and the reason
+            // is that (a pruned newcomer, say), not the depth check below that follows from it.
+            // A passing condition (a secret not here yet) is left to the send, which can retry.
+            if let Err(
+                b @ (Blocked::Pruned | Blocked::Newcomer | Blocked::NotMember | Blocked::Banned),
+            ) = participation(room)
+            {
+                return Err((label, b.reason().to_owned()));
+            }
             let target = room
                 .stored
                 .room_state
@@ -3119,6 +3293,7 @@ impl Outbox {
             | Action::AcceptInviteDm { .. }
             | Action::ArchiveDm { .. }
             | Action::UnarchiveDm { .. }
+            | Action::CancelRejoin
             | Action::Viewing
             | Action::Resync => Err(("Your message", "Nothing to do.".to_owned())),
         }
@@ -3174,6 +3349,9 @@ impl Outbox {
                 entry.time = now;
                 entry.status = Status::Queued;
                 entry.sent = false;
+                // The entry it went with is decided again for the room as it is now; until
+                // then it waits like any unsent message (for a proof, if one is needed).
+                entry.admit = None;
                 // A refused nickname is signed again at a fresh version, never one it already
                 // had: the node may have kept the refused record's version for another.
                 let above_old = entry
@@ -3218,11 +3396,14 @@ impl Outbox {
         changed: &mut bool,
     ) -> Option<ChatRoomStateV1Delta> {
         let vk = room.stored.owner_vk;
+        self.retain_solves();
+        self.take_found_proof(room, changed);
         if self.owed.get(&vk).is_some_and(|o| !o.is_empty()) {
             return None;
         }
         self.settle_deputy_changes(room, changed);
         self.settle_bans(room, changed);
+        let send_time = self.stamp_for_send(room, changed);
         let current = room.current_secret().map(|(_, v)| v);
         let me = room.stored.self_verifying_key();
         let fresh = self.fresh_info_version(room, 0);
@@ -3231,6 +3412,7 @@ impl Outbox {
             .iter()
             .map(|e| self.config_ctx(room, e.id))
             .collect();
+        let mut wait_for_proof = false;
         for (entry, ctx) in self.entries.iter_mut().zip(&ctxs) {
             if entry.room != vk || entry.status != Status::Queued {
                 continue;
@@ -3286,9 +3468,13 @@ impl Outbox {
                 }
             }
             if !entry.sent {
-                // A direct message or purge needs a listed member; the rest a poster.
+                // A direct message or purge needs a listed member; the rest a poster, and only a
+                // message rejoins a newcomer the room pruned: anything else queued before the
+                // prune (a nickname, a ban) fails with that reason.
                 let allowed = if entry.dm.is_some() || entry.purge.is_some() {
                     participation(room)
+                } else if !is_message_entry(entry) && participation(room) == Err(Blocked::Pruned) {
+                    Err(Blocked::Pruned)
                 } else {
                     can_post(room)
                 };
@@ -3321,6 +3507,32 @@ impl Outbox {
                         *changed = true;
                         if entry.status != Status::Queued {
                             continue;
+                        }
+                    }
+                    // A newcomer the room pruned: the entry that rejoins them goes with it, as
+                    // the room is now (the stored one may have gone stale since it was built).
+                    if is_message_entry(entry) {
+                        match gate(
+                            room,
+                            ctx.stored.as_ref(),
+                            send_time.unwrap_or(entry.time),
+                            &mut self.solves,
+                            &self.solves_paused,
+                            now,
+                            changed,
+                        ) {
+                            Gate::Go(admit) => entry.admit = admit.map(|e| *e),
+                            // Nothing of this room goes out before it: one update at a time, in
+                            // order. Every unsent message of the room waits for the proof (below).
+                            Gate::Wait => {
+                                wait_for_proof = true;
+                                break;
+                            }
+                            Gate::Fail(why) => {
+                                entry.status = Status::Failed(why);
+                                *changed = true;
+                                continue;
+                            }
                         }
                     }
                     if let Err(e) = entry.applied(room) {
@@ -3395,7 +3607,71 @@ impl Outbox {
             self.owed.entry(vk).or_default().push_back((entry.id, now));
             return Some(entry.delta(room));
         }
+        if wait_for_proof {
+            // Every unsent message of the room waits for the same proof, whatever entry it was
+            // built with (one that passed then no longer does): Cancel and the waiting list
+            // count them all, and all are stamped again when it is found.
+            for e in &mut self.entries {
+                if e.room == vk && e.status == Status::Queued && !e.sent && is_message_entry(e) {
+                    e.admit = None;
+                }
+            }
+        }
         None
+    }
+
+    /// Take up the proof of work found for `room`, if one was: keep it in `held`, where
+    /// [`Self::stamp_for_send`] finds it for the messages waiting on it.
+    fn take_found_proof(&mut self, room: &LiveRoom, changed: &mut bool) {
+        let vk = room.stored.owner_vk;
+        let Some(found) = self.solves.get(&vk).and_then(|s| s.poll()) else {
+            return;
+        };
+        self.solves.remove(&vk);
+        self.held.insert(vk, found);
+        *changed = true;
+    }
+
+    /// For a newcomer `room` pruned, the time their messages are decided at, which is now: a
+    /// message may have waited offline or behind a proof of work, and the room's capacity is
+    /// judged against the time it carries. When an entry rejoins them now, every unsent message
+    /// of the room is built again with it, stamped now a millisecond apart in the order written,
+    /// as the web UI stamps a message when its admission goes out (an older time would date
+    /// them before newer messages in the room, and the room prunes the oldest first). `None`
+    /// when nothing in the room waits on a rejoin.
+    fn stamp_for_send(&mut self, room: &LiveRoom, changed: &mut bool) -> Option<SystemTime> {
+        if participation(room) != Err(Blocked::Pruned) {
+            return None;
+        }
+        let vk = room.stored.owner_vk;
+        let waiting: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.room == vk && e.status == Status::Queued && !e.sent && is_message_entry(e)
+            })
+            .map(|e| e.id)
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let base = self.now();
+        let stored = self.stored_entry(room);
+        if !matches!(
+            super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), base),
+            Readmit::Attach(_)
+        ) {
+            return Some(base);
+        }
+        for (i, id) in waiting.into_iter().enumerate() {
+            let ctx = self.config_ctx(room, id);
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                entry.time = base + Duration::from_millis(i as u64);
+                rebuild(entry, room, None, &ctx);
+            }
+        }
+        *changed = true;
+        Some(base)
     }
 
     /// Fail everything waiting to be sent, with `why`: River has moved on and this build
@@ -3409,6 +3685,7 @@ impl Outbox {
                 changed = true;
             }
         }
+        self.retain_solves();
         changed
     }
 
@@ -3790,6 +4067,8 @@ impl Outbox {
     pub fn purge_room(&mut self, room: &VerifyingKey, id: ContractInstanceId) {
         self.preview = self.preview.take().filter(|(vk, _)| vk != room);
         self.entries.retain(|e| e.room != *room);
+        self.held.remove(room);
+        self.retain_solves();
         if let Some(owed) = self.owed.remove(room)
             && !owed.is_empty()
         {
@@ -3824,6 +4103,8 @@ impl Outbox {
         self.preview = self.preview.take().filter(|(vk, _)| shown.contains(vk));
         self.entries.retain(|e| shown.contains(&e.room));
         self.owed.retain(|room, _| shown.contains(room));
+        self.held.retain(|room, _| shown.contains(room));
+        self.retain_solves();
     }
 
     /// `room` with what is on its way applied, which entries show as rows (by message key),
@@ -4030,7 +4311,20 @@ impl Outbox {
             participation(room),
             Err(Blocked::Banned | Blocked::NotMember | Blocked::Pruned)
         );
-        view.nickname_block = rejoin(room).0.is_some().then(|| PRUNED.to_owned());
+        let pruned = participation(room) == Err(Blocked::Pruned);
+        if pruned && view.send_block.is_none() {
+            view.rejoin = self.rejoin_view(room);
+            // Banned, another key holds the id, or the room stopped admitting: no message helps.
+            let stored = self.stored_entry(room);
+            if let Readmit::Refused(r) =
+                super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now())
+                && r.blocks()
+            {
+                view.send_block = Some(r.text().to_owned());
+                view.rejoin = None;
+            }
+        }
+        view.nickname_block = (rejoin(room).0.is_some() || pruned).then(|| PRUNED.to_owned());
         // A change to your deputies is a change to your record: the room must take it, and it
         // must have a nickname to carry over.
         view.deputy_block = view.send_block.clone().or_else(|| {
@@ -4052,6 +4346,44 @@ impl Outbox {
                 .filter(|why| why != GONE_MEMBER)
         })();
         view
+    }
+}
+
+impl Outbox {
+    /// What the composer says to a newcomer the room pruned: what their next message does, the
+    /// proof of work under way, and what waits for it.
+    fn rejoin_view(&self, room: &LiveRoom) -> Option<crate::chat::model::Rejoin> {
+        let vk = room.stored.owner_vk;
+        let stored = self.stored_entry(room);
+        let decided = super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now());
+        let note = super::readmit::note(room, stored.as_ref(), &decided)?;
+        let waiting: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.room == vk && awaits_proof(e))
+            .filter_map(|e| match &e.intent {
+                Some(Intent::Text { text, .. }) => Some(text.clone()),
+                Some(intent) => Some(intent.label().to_owned()),
+                None => None,
+            })
+            .collect();
+        use crate::chat::model::Proof;
+        let paused = self.solves_paused.load(Ordering::Relaxed);
+        let proof = match self.solves.get(&vk) {
+            Some(s) if paused => Some(Proof::Paused(s.progress())),
+            Some(s) => Some(Proof::Working(s.progress())),
+            // Only a message that needs a proof waits for one: one that an entry re-attaches,
+            // or that is refused, does not.
+            None if waiting.is_empty() || !matches!(decided, Readmit::Solve { .. }) => None,
+            None if !self.solves.is_empty() => Some(Proof::BehindAnotherRoom),
+            None if paused => Some(Proof::WaitingForConnection),
+            None => Some(Proof::Starting),
+        };
+        Some(crate::chat::model::Rejoin {
+            note,
+            proof,
+            waiting,
+        })
     }
 }
 
@@ -4188,12 +4520,112 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
             }
             entry.author = Some(author);
             entry.messages = messages;
+            // A newcomer the room pruned rejoins with this message ([`super::readmit`]).
+            let stored = ctx.stored.as_ref().map(|(e, _)| e);
+            match super::readmit::decide(room, stored, entry.time) {
+                Readmit::NotNeeded => entry.admit = None,
+                Readmit::Attach(e) => entry.admit = Some(*e),
+                // Waits for its proof of work, which `next_update` starts.
+                Readmit::Solve { .. } => {
+                    entry.admit = None;
+                    return;
+                }
+                Readmit::Refused(r) => {
+                    entry.status = Status::Failed(r.text().into());
+                    return;
+                }
+            }
             if let Err(e) = entry.applied(room) {
                 entry.status = Status::Failed(e);
             }
         }
         Err(e) => entry.status = Status::Failed(e),
     }
+}
+
+/// Whether an entry carries room messages only (a message, reply, edit, deletion or reaction):
+/// what a newcomer the room pruned rejoins with.
+fn is_message_entry(entry: &Entry) -> bool {
+    matches!(
+        entry.intent,
+        Some(Intent::Text { .. } | Intent::Actions { .. })
+    ) && !entry.messages.is_empty()
+}
+
+/// Whether `entry` is an unsent message waiting for the proof of work that rejoins its room.
+fn awaits_proof(entry: &Entry) -> bool {
+    entry.status == Status::Queued
+        && !entry.sent
+        && entry.admit.is_none()
+        && is_message_entry(entry)
+}
+
+/// What an unsent message of a newcomer the room pruned waits for.
+enum Gate {
+    /// Send it, with this entry (or none: the room no longer needs one).
+    Go(Option<Box<AuthorizedProvisionalMember>>),
+    /// Its proof of work is being solved.
+    Wait,
+    Fail(String),
+}
+
+/// The readmission step of [`Outbox::next_update`] for a message stamped `time` in `room`:
+/// re-attach the stored entry, or solve a fresh proof (started here, polled each tick, kept in
+/// `held` once solved), or refuse with the web UI's words.
+fn gate(
+    room: &LiveRoom,
+    stored: Option<&super::readmit::Held>,
+    time: SystemTime,
+    solves: &mut HashMap<VerifyingKey, super::readmit::Solve>,
+    paused: &Arc<AtomicBool>,
+    now: Instant,
+    changed: &mut bool,
+) -> Gate {
+    let vk = room.stored.owner_vk;
+    let req = match super::readmit::decide(room, stored.map(|(e, _)| e), time) {
+        // A proof still under way is no longer needed.
+        Readmit::NotNeeded => {
+            solves.remove(&vk);
+            return Gate::Go(None);
+        }
+        Readmit::Attach(e) => {
+            solves.remove(&vk);
+            return Gate::Go(Some(e));
+        }
+        Readmit::Refused(r) => {
+            solves.remove(&vk);
+            return Gate::Fail(r.text().into());
+        }
+        Readmit::Solve { req, .. } => req,
+    };
+    let Some(sk) = room.stored.self_sk.clone() else {
+        return Gate::Fail(Blocked::NoKey.reason().into());
+    };
+    let solve = match solves.get_mut(&vk) {
+        Some(s) if s.is_for(&req, &sk.verifying_key()) => s,
+        // None yet, or one for an earlier policy or identity (dropped, so stopped).
+        _ => {
+            // One proof at a time across rooms, so being pruned in several rooms does not
+            // multiply the load: this one starts when the other's ends. Nothing changed.
+            if solves.keys().any(|k| *k != vk) {
+                return Gate::Wait;
+            }
+            solves.remove(&vk);
+            *changed = true;
+            return match super::readmit::Solve::start(vk, sk, req, paused.clone()) {
+                Ok(solve) => {
+                    solves.insert(vk, solve);
+                    Gate::Wait
+                }
+                Err(why) => Gate::Fail(why),
+            };
+        }
+    };
+    // A proof found is taken up by `Outbox::take_found_proof` before this runs.
+    if solve.due_to_show(now) {
+        *changed = true;
+    }
+    Gate::Wait
 }
 
 #[cfg(test)]

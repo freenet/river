@@ -1528,3 +1528,37 @@ fn the_view_previews_only_the_member_asked_about() {
     );
     assert_eq!(o.view(&room, &minutes).ban_preview.len(), 1);
 }
+
+/// A ban refused only because the room's secret has not reached this computer yet is kept as a
+/// ban, so Retry tries it again; the early refusal is for who the user is in the room, which
+/// retrying does not change.
+#[test]
+fn a_ban_waiting_for_the_secret_stays_a_retryable_ban() {
+    let w = World::new();
+    let mut room = w.room(w.state(true), w.owner());
+    room.stored.invitation_secrets.clear();
+    room.stored.room_state.secrets = Default::default();
+    let room = crate::rooms::room::LiveRoom::new(room.stored);
+    assert_eq!(
+        crate::rooms::outbox::participation(&room),
+        Err(crate::rooms::outbox::Blocked::NoSecret)
+    );
+    let mut ob = crate::rooms::outbox::Outbox::default();
+    let ann = river_core::room_state::member::MemberId::from(&w.ann.verifying_key());
+    assert!(ob.command(
+        &room,
+        crate::rooms::outbox::Action::Ban {
+            target: ann.to_string(),
+        }
+    ));
+    let mut changed = false;
+    assert!(
+        ob.next_update(&room, std::time::Instant::now(), &mut changed)
+            .is_none()
+    );
+    let notices = ob.view(&room, &|_| 0).notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].retry, "{notices:?}");
+    let entry = notices[0].entry;
+    assert!(ob.command(&room, crate::rooms::outbox::Action::Retry { entry }));
+}

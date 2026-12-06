@@ -8159,3 +8159,76 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
         "newest message stays visible after shrinking back below the virtualization threshold"
     );
 }
+
+#[test]
+fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof() {
+    use super::model::Rejoin;
+    let note = "The room keeps a limited number of newcomers and their recent messages, and \
+                newer activity pushed yours out. Your next message rejoins after a short proof \
+                of work.";
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.rejoin = Some(Rejoin {
+                note: note.into(),
+                proof: None,
+                waiting: Vec::new(),
+            });
+        }
+    });
+    assert!(shows(&rt, note));
+    assert!(rt.find("rejoin-cancel").is_none(), "nothing to cancel yet");
+    // A reply still says what it replies to, under the note.
+    let theirs = message_of(&rt, false);
+    rt.state.chat.start_reply(&theirs);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("replying").is_some(), "the reply bar shows");
+    assert!(shows(&rt, note));
+    // The composer still takes text: the message is what rejoins.
+    rt.state.chat.composer.replace_text("back");
+    assert!(rt.state.chat.send());
+    rt.state.chat.outgoing.clear();
+
+    // Every state of the proof shows what waits for it, what it is doing, and Cancel.
+    use super::model::Proof;
+    for (i, (proof, says)) in [
+        (Proof::Starting, "Starting the proof of work to rejoin"),
+        (
+            Proof::Paused(17),
+            "paused until River reconnects: about 17% done",
+        ),
+        (
+            Proof::BehindAnotherRoom,
+            "Waiting for another room's proof of work to finish first",
+        ),
+        (Proof::WaitingForConnection, "starts once River reconnects"),
+        (Proof::Working(42), "about 42%"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for r in &mut rt.state.chat.rooms {
+            r.rejoin = Some(Rejoin {
+                note: note.into(),
+                proof: Some(proof),
+                waiting: vec!["back".into(), "Your reaction".into()],
+            });
+        }
+        rt.invalidate();
+        rt.frame(1.0 + i as f64);
+        assert!(shows(&rt, says), "{proof:?}");
+        assert!(shows(&rt, "Waiting to send: back"), "{proof:?}");
+        assert!(shows(&rt, "Waiting to send: Your reaction"), "{proof:?}");
+        assert!(rt.find("rejoin-cancel").is_some(), "{proof:?}");
+    }
+    press(&mut rt, "rejoin-cancel");
+    assert!(
+        rt.state
+            .chat
+            .outgoing
+            .iter()
+            .any(|c| c.action == Action::CancelRejoin),
+        "{:?}",
+        rt.state.chat.outgoing
+    );
+}

@@ -1900,12 +1900,13 @@ fn a_node_that_cannot_check_the_token_yet_is_retried_with_the_same_token() {
     });
     assert_eq!(saved(&dir), Some(GrantToken::new("kept-token".into())));
     node.with(|w| assert_eq!(w.bearers, ["kept-token", "kept-token"]));
-    assert!(
+    // Ready is reported just after the rooms, so it may not be there yet when they are.
+    session.wait_until("the connection is reported ready", || {
         session
             .updates()
             .iter()
             .any(|u| matches!(u, RoomsUpdate::Access(Access::Ready)))
-    );
+    });
 }
 
 #[test]
@@ -11578,4 +11579,200 @@ fn a_busy_room_read_by_the_user_causes_one_write_not_one_per_message() {
     }
     assert_eq!(writes_before_the_interval, 1, "the first goes out at once");
     assert!(rooms.outbox.work.read_held(&a.vk()), "the rest is one held");
+}
+
+/// A newcomer the room held, then pruned through a network merge, keeps the entry this app saw
+/// across re-reads of the stored rooms (the kept room, and a room rebuilt from its slot), and
+/// their next message rejoins with it at once (freenet/river#1171).
+#[test]
+fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    use river_core::room_state::privacy::SealedBytes;
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, PowPolicy, ProvisionalMember,
+        PublicRoomPolicy,
+    };
+    let mut room = TestRoom::new(41, "Lobby", 1, &["welcome"]);
+    let owner_vk = room.vk();
+    let mut config = room.state.configuration.configuration.clone();
+    config.public_admission = Some(PublicRoomPolicy {
+        listed: false,
+        max_provisional: 2,
+        max_provisional_messages: 8,
+        max_provisional_bans: 0,
+        pow: Some(PowPolicy {
+            difficulty_bits: 0,
+            epoch: 1,
+        }),
+    });
+    config.configuration_version += 1;
+    room.state.configuration = AuthorizedConfigurationV1::new(config, &room.owner);
+    let entry_of = |k: &SigningKey, nonce: u64| {
+        AuthorizedProvisionalMember::new(
+            &owner_vk,
+            ProvisionalMember {
+                member_vk: k.verifying_key(),
+                evidence: AdmissionEvidence::Pow { nonce },
+            },
+            k,
+        )
+    };
+    let from = |k: &SigningKey, secs_ago: u64, text: &str| {
+        AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId::from(&owner_vk),
+                author: MemberId::from(&k.verifying_key()),
+                time: (SystemTime::now() - Duration::from_secs(secs_ago)).into(),
+                content: RoomMessageBody::public(text.into()),
+            },
+            k,
+        )
+    };
+    let me = SigningKey::from_bytes(&[42; 32]);
+    // A nonce a fresh solve would not pick first, so the entry sent tells which it is.
+    let mine = entry_of(&me, 12_345);
+    room.state.provisional.entries.push(mine.clone());
+    room.state
+        .recent_messages
+        .messages
+        .push(from(&me, 100, "my first"));
+    let mut stored = room.stored();
+    stored.self_sk = Some(me.clone());
+    stored.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: MemberId::from(&me.verifying_key()),
+            version: 0,
+            preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
+            deputies: Vec::new(),
+        },
+        &me,
+    ));
+    let mut rooms = Rooms::default();
+    rooms.replace(loaded(vec![stored.clone()]));
+
+    // The network: two newer newcomers took the pool of two, and the room pruned me (a
+    // network state is already cleaned up, so it holds neither my entry nor my message).
+    let mut network = room.state.clone();
+    network.provisional.entries.clear();
+    network
+        .recent_messages
+        .messages
+        .retain(|m| m.message.author != MemberId::from(&me.verifying_key()));
+    for (i, seed) in [43u8, 44].into_iter().enumerate() {
+        let k = SigningKey::from_bytes(&[seed; 32]);
+        network.provisional.entries.push(entry_of(&k, 0));
+        network
+            .recent_messages
+            .messages
+            .push(from(&k, 50 - i as u64, "newer"));
+    }
+    assert!(rooms.merge_bytes(&room.id(), &cbor(&network)));
+    let pruned = shown(&rooms, &room).stored.room_state.clone();
+    assert!(
+        pruned
+            .provisional
+            .entries
+            .iter()
+            .all(|e| e.provisional.member_vk != me.verifying_key()),
+        "pruned"
+    );
+    assert_eq!(
+        crate::rooms::outbox::participation(shown(&rooms, &room)),
+        Err(crate::rooms::outbox::Blocked::Pruned)
+    );
+
+    // The store is read again: its copy is the pruned one (the web UI stored it since).
+    let mut reread = stored.clone();
+    reread.room_state = pruned;
+    rooms.replace(loaded(vec![reread.clone()]));
+    // And once more with a slot that differs, so the room is rebuilt from it.
+    reread.invitation_secrets.insert(9, [9; 32]);
+    rooms.replace(loaded(vec![reread.clone()]));
+    let live = shown(&rooms, &room).clone();
+    // A rebuild for another identity does not carry it: the entry is this key's.
+    let mut other = Rooms::default();
+    other.replace(loaded(vec![reread.clone()]));
+    assert!(
+        shown(&other, &room).own_entry.is_none(),
+        "the slot alone holds none"
+    );
+    other.list[0].own_entry = live.own_entry.clone();
+    let mut someone_else = reread;
+    // A key the room holds no entry for.
+    someone_else.self_sk = Some(SigningKey::from_bytes(&[99; 32]));
+    other.replace(loaded(vec![someone_else]));
+    assert!(
+        shown(&other, &room).own_entry.is_none(),
+        "another key's entry is not kept"
+    );
+    assert_eq!(
+        crate::rooms::outbox::participation(&live),
+        Err(crate::rooms::outbox::Blocked::Pruned)
+    );
+
+    assert!(rooms.outbox.command(
+        &live,
+        Action::Send {
+            text: "back".into(),
+            reply_to: None,
+        }
+    ));
+    let mut changed = false;
+    let d = rooms
+        .outbox
+        .next_update(&live, Instant::now(), &mut changed)
+        .expect("goes out at once, with the entry seen before");
+    assert_eq!(d.provisional.unwrap().entries, vec![mine]);
+    // The record goes with it, so the message shows under the nickname.
+    let info = d.member_info.expect("the record rides along");
+    assert_eq!(
+        info[0].member_info.member_id,
+        MemberId::from(&me.verifying_key())
+    );
+}
+
+/// The lines of `body` that are code, not comments, so a pin cannot pass on commented-out code.
+fn code_lines(body: &str) -> String {
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The body of `fn name(` in this module's source, up to the next top-level item.
+fn source_of(name: &str) -> String {
+    let src = include_str!("session.rs");
+    let start = src
+        .find(&format!("\nfn {name}("))
+        .unwrap_or_else(|| panic!("fn {name} is gone"));
+    let end = src[start + 1..]
+        .find("\n}\n")
+        .map_or(src.len(), |e| start + 1 + e);
+    code_lines(&src[start..end])
+}
+
+/// Proofs of work that rejoin a room run only while connected: paused before the first
+/// connection, resumed when one starts (`follow_on`), and paused again when it ends (`follow`).
+/// Driving a session through a dropped connection is heavier than this pin of the two calls.
+/// What it cannot catch: a call that is present but never reached (an early `return` in
+/// `follow_on` before it, or a path out of `follow` that skips it), and `KeepOutbox::drop`.
+#[test]
+fn proofs_of_work_run_only_while_connected() {
+    assert!(
+        Rooms::default().outbox.solves_paused(),
+        "paused before any connection"
+    );
+    let on = source_of("follow_on");
+    let resume = on
+        .find("rooms.outbox.pause_solves(false);")
+        .expect("resumed on a connection");
+    let first_send = on.find("send_updates(").expect("follow_on sends");
+    assert!(resume < first_send, "resumed before anything is sent");
+    let follow = source_of("follow");
+    let call = follow.find("follow_on(").expect("follow runs follow_on");
+    assert!(
+        follow[call..].contains("rooms.outbox.pause_solves(true);"),
+        "paused when the connection ends"
+    );
 }

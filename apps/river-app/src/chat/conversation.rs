@@ -1554,8 +1554,13 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .w_full()
                 .px(4.0),
         );
-    } else if let Some(bar) = mode_bar(chat, room, p) {
-        column = column.child(bar);
+    } else {
+        if let Some(rejoin) = &room.rejoin {
+            column = column.child(rejoin_note(rejoin, p));
+        }
+        if let Some(bar) = mode_bar(chat, room, p) {
+            column = column.child(bar);
+        }
     }
     if chat.emoji_open && can_send {
         column = column.child(emoji_panel(chat, p, k));
@@ -1607,6 +1612,68 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
         });
     }
     column
+}
+
+/// What the composer says to a newcomer the room pruned: what their next message does, and
+/// while its proof of work is solved, how far along it is, what waits for it, and Cancel.
+fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
+    let mut note = col().key("rejoin-note").w_full().gap(4.0).px(4.0).child(
+        label(rejoin.note.clone(), st::SMALL, p.text_secondary)
+            .key("rejoin-text")
+            .wrap()
+            .w_full(),
+    );
+    if let Some(proof) = rejoin.proof {
+        use crate::chat::model::Proof;
+        for text in &rejoin.waiting {
+            note = note.child(
+                label(format!("Waiting to send: {text}"), st::SMALL, p.text_muted)
+                    .key("rejoin-waiting")
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        note = note.child(
+            row()
+                .key("rejoin-progress")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    label(
+                        match proof {
+                            Proof::Starting => "Starting the proof of work to rejoin".to_owned(),
+                            Proof::Working(percent) => {
+                                format!("Working on the proof of work to rejoin: about {percent}%")
+                            }
+                            Proof::Paused(percent) => format!(
+                                "The proof of work to rejoin is paused until River reconnects: \
+                                 about {percent}% done"
+                            ),
+                            Proof::BehindAnotherRoom => {
+                                "Waiting for another room's proof of work to finish first"
+                                    .to_owned()
+                            }
+                            Proof::WaitingForConnection => {
+                                "The proof of work to rejoin starts once River reconnects"
+                                    .to_owned()
+                            }
+                        },
+                        st::SMALL,
+                        p.text_secondary,
+                    )
+                    .key("rejoin-progress-text")
+                    .grow(1.0),
+                )
+                .child(text_button(
+                    "rejoin-cancel".to_owned(),
+                    "Cancel",
+                    p.text_secondary,
+                    |s| s.chat.cancel_rejoin(),
+                )),
+        );
+    }
+    note
 }
 
 /// The composer's emoji picker: the web UI's categories as a row of tabs, and the chosen

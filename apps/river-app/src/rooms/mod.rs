@@ -79,6 +79,7 @@ pub mod order;
 pub mod outbox;
 pub mod purge_record;
 pub mod read;
+mod readmit;
 pub mod rekey;
 mod resync;
 pub mod room;
