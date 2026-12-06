@@ -106,6 +106,8 @@
 //! the web UI's own repair publishes one later.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ed25519_dalek::VerifyingKey;
@@ -2157,6 +2159,8 @@ pub(super) struct Outbox {
     /// By room, the proof of work being solved for a newcomer the room pruned. Dropping one
     /// stops it.
     solves: HashMap<VerifyingKey, super::readmit::Solve>,
+    /// Set while there is no connection: the proofs of work wait, as nothing could be sent.
+    solves_paused: Arc<AtomicBool>,
 }
 
 impl Default for Outbox {
@@ -2177,6 +2181,7 @@ impl Default for Outbox {
             takeback_owed: Vec::new(),
             held: HashMap::new(),
             solves: HashMap::new(),
+            solves_paused: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -2212,6 +2217,11 @@ impl Outbox {
 
     /// Stop every proof of work no message waits for any more (sent, failed, discarded, or its
     /// room left): dropping a [`super::readmit::Solve`] stops its threads.
+    /// Pause the proofs of work while there is no connection, and resume them on one.
+    pub fn pause_solves(&self, paused: bool) {
+        self.solves_paused.store(paused, Ordering::Relaxed);
+    }
+
     fn retain_solves(&mut self) {
         let entries = &self.entries;
         self.solves
@@ -2222,6 +2232,12 @@ impl Outbox {
     #[cfg(test)]
     pub(super) fn solving(&self, room: &VerifyingKey) -> bool {
         self.solves.contains_key(room)
+    }
+
+    /// How many nonces the proof of work being solved for `room` has tried (tests).
+    #[cfg(test)]
+    pub(super) fn solve_tried(&self, room: &VerifyingKey) -> Option<u64> {
+        self.solves.get(room).map(|s| s.tried())
     }
 
     /// The running-thread count of the proof of work being solved for `room` (tests).
@@ -3000,7 +3016,6 @@ impl Outbox {
                 self.entries.retain(|e| {
                     e.id != entry || e.room != room.stored.owner_vk || e.trouble().is_none()
                 });
-                self.retain_solves();
                 return self.entries.len() != before;
             }
             action => self.intent(room, action),
@@ -3352,6 +3367,7 @@ impl Outbox {
         }
         self.settle_deputy_changes(room, changed);
         self.settle_bans(room, changed);
+        let send_time = self.stamp_for_send(room, changed);
         let current = room.current_secret().map(|(_, v)| v);
         let me = room.stored.self_verifying_key();
         let fresh = self.fresh_info_version(room, 0);
@@ -3416,9 +3432,13 @@ impl Outbox {
                 }
             }
             if !entry.sent {
-                // A direct message or purge needs a listed member; the rest a poster.
+                // A direct message or purge needs a listed member; the rest a poster, and only a
+                // message rejoins a newcomer the room pruned: anything else queued before the
+                // prune (a nickname, a ban) fails with that reason.
                 let allowed = if entry.dm.is_some() || entry.purge.is_some() {
                     participation(room)
+                } else if !is_message_entry(entry) && participation(room) == Err(Blocked::Pruned) {
+                    Err(Blocked::Pruned)
                 } else {
                     can_post(room)
                 };
@@ -3459,8 +3479,9 @@ impl Outbox {
                         match gate(
                             room,
                             ctx.stored.as_ref(),
-                            entry.time,
+                            send_time.unwrap_or(entry.time),
                             &mut self.solves,
+                            &self.solves_paused,
                             now,
                             changed,
                         ) {
@@ -3563,10 +3584,8 @@ impl Outbox {
         None
     }
 
-    /// Take up the proof of work found for `room`, if one was: keep it in `held`, then build
-    /// every message waiting for it again with it, in order, stamped now a millisecond apart, as
-    /// the web UI stamps a message when its admission goes out (a long solve would otherwise
-    /// date them before newer messages in the room, and the room prunes the oldest first).
+    /// Take up the proof of work found for `room`, if one was: keep it in `held`, where
+    /// [`Self::stamp_for_send`] finds it for the messages waiting on it.
     fn take_found_proof(&mut self, room: &LiveRoom, changed: &mut bool) {
         let vk = room.stored.owner_vk;
         let Some(found) = self.solves.get(&vk).and_then(|s| s.poll()) else {
@@ -3575,13 +3594,39 @@ impl Outbox {
         self.solves.remove(&vk);
         self.held.insert(vk, found);
         *changed = true;
+    }
+
+    /// For a newcomer `room` pruned, the time their messages are decided at, which is now: a
+    /// message may have waited offline or behind a proof of work, and the room's capacity is
+    /// judged against the time it carries. When an entry rejoins them now, every unsent message
+    /// of the room is built again with it, stamped now a millisecond apart in the order written,
+    /// as the web UI stamps a message when its admission goes out (an older time would date
+    /// them before newer messages in the room, and the room prunes the oldest first). `None`
+    /// when nothing in the room waits on a rejoin.
+    fn stamp_for_send(&mut self, room: &LiveRoom, changed: &mut bool) -> Option<SystemTime> {
+        if participation(room) != Err(Blocked::Pruned) {
+            return None;
+        }
+        let vk = room.stored.owner_vk;
         let waiting: Vec<u64> = self
             .entries
             .iter()
-            .filter(|e| e.room == vk && awaits_proof(e))
+            .filter(|e| {
+                e.room == vk && e.status == Status::Queued && !e.sent && is_message_entry(e)
+            })
             .map(|e| e.id)
             .collect();
+        if waiting.is_empty() {
+            return None;
+        }
         let base = self.now();
+        let stored = self.stored_entry(room);
+        if !matches!(
+            super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), base),
+            Readmit::Attach(_)
+        ) {
+            return Some(base);
+        }
         for (i, id) in waiting.into_iter().enumerate() {
             let ctx = self.config_ctx(room, id);
             if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
@@ -3589,6 +3634,8 @@ impl Outbox {
                 rebuild(entry, room, None, &ctx);
             }
         }
+        *changed = true;
+        Some(base)
     }
 
     /// Fail everything waiting to be sent, with `why`: River has moved on and this build
@@ -4480,6 +4527,7 @@ fn gate(
     stored: Option<&super::readmit::Held>,
     time: SystemTime,
     solves: &mut HashMap<VerifyingKey, super::readmit::Solve>,
+    paused: &Arc<AtomicBool>,
     now: Instant,
     changed: &mut bool,
 ) -> Gate {
@@ -4509,7 +4557,12 @@ fn gate(
         _ => {
             solves.remove(&vk);
             *changed = true;
-            return match super::readmit::Solve::start(vk, sk, req) {
+            // One proof at a time across rooms, so being pruned in several rooms does not
+            // multiply the load: this one starts when the other's ends.
+            if !solves.is_empty() {
+                return Gate::Wait;
+            }
+            return match super::readmit::Solve::start(vk, sk, req, paused.clone()) {
                 Ok(solve) => {
                     solves.insert(vk, solve);
                     Gate::Wait

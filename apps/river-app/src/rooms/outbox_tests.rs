@@ -5568,7 +5568,8 @@ fn a_proof_stops_when_its_room_is_left_its_message_discarded_or_river_moves_on()
     assert!(ob.fail_queued("River moved on."));
     assert!(!ob.solving(&room.stored.owner_vk), "nothing waits any more");
 
-    // Retry starts it again; Discard of the failed message stops it.
+    // Retry starts it again; Cancel stops it, and Discard of the failed message does not start
+    // it again.
     let entry = ob.view(&room, &minutes).notices[0].entry;
     assert!(ob.command(&room, Action::Retry { entry }));
     assert!(next(&mut ob, &room, Instant::now()).is_none());
@@ -5576,6 +5577,7 @@ fn a_proof_stops_when_its_room_is_left_its_message_discarded_or_river_moves_on()
     assert!(ob.command(&room, Action::CancelRejoin));
     let entry = ob.view(&room, &minutes).notices[0].entry;
     assert!(ob.command(&room, Action::Discard { entry }));
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
     assert!(!ob.solving(&room.stored.owner_vk));
 }
 
@@ -5703,4 +5705,284 @@ fn a_proof_found_before_cancel_is_kept_so_retry_sends_at_once() {
     assert!(ob.command(&room, Action::Retry { entry }));
     let d = next(&mut ob, &room, Instant::now()).expect("goes out at once");
     rejoins_with(&f, &room, d, "again");
+}
+
+/// Newcomers `seeds` join `room` through the network, each with a message at `secs`.
+fn push_newcomers(f: &Fixture, room: &mut LiveRoom, seeds: &[u8], secs: u64) {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalDelta, ProvisionalMember,
+    };
+    let keys: Vec<SigningKey> = seeds
+        .iter()
+        .map(|s| SigningKey::from_bytes(&[*s; 32]))
+        .collect();
+    let entries = keys
+        .iter()
+        .map(|k| {
+            AuthorizedProvisionalMember::new(
+                &f.owner.verifying_key(),
+                ProvisionalMember {
+                    member_vk: k.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                k,
+            )
+        })
+        .collect();
+    let messages = keys
+        .iter()
+        .enumerate()
+        .map(|(n, k)| f.message(k, secs + n as u64, RoomMessageBody::public("newer".into())))
+        .collect();
+    room.apply_delta(ChatRoomStateV1Delta {
+        recent_messages: Some(messages),
+        provisional: Some(ProvisionalDelta {
+            entries,
+            bans: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+/// A room whose open admission needs `bits` and holds at most `max` newcomers, the user never
+/// admitted; their message waits on a proof that `ob` is solving.
+fn solving_in(
+    f: &Fixture,
+    bits: u8,
+    max: u32,
+) -> (LiveRoom, Outbox, Arc<std::sync::atomic::AtomicUsize>) {
+    let mut room = open_room(f, false);
+    room.stored.room_state = with_config(f, room.stored.room_state.clone(), |c| {
+        let p = c.public_admission.as_mut().unwrap();
+        p.max_provisional = max;
+        p.max_provisional_bans = 4;
+        p.pow.as_mut().unwrap().difficulty_bits = bits;
+    });
+    let room = LiveRoom::new(room.stored);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("waiting")));
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    let alive = ob.solve_threads(&room.stored.owner_vk).expect("solving");
+    (room, ob, alive)
+}
+
+#[test]
+fn a_nickname_queued_before_the_room_pruned_its_newcomer_fails_with_that_reason() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, true);
+    room.stored.room_state = with_config(&f, room.stored.room_state.clone(), |c| {
+        c.public_admission.as_mut().unwrap().max_provisional = 1;
+    });
+    let mut room = LiveRoom::new(room.stored);
+    assert_eq!(participation(&room), Err(Blocked::Newcomer));
+    let mut ob = outbox();
+    assert!(ob.command(
+        &room,
+        Action::SetNickname {
+            nickname: "Mira".into()
+        }
+    ));
+    push_newcomers(&f, &mut room, &[90], BASE + 500);
+    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "nothing sent"
+    );
+    let notices = ob.view(&room, &minutes).notices;
+    assert!(
+        notices[0].text.contains(Blocked::Pruned.reason()),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_message_written_long_before_it_rejoins_is_stamped_when_it_goes_out() {
+    let f = Fixture::new();
+    // Pruned, holding an entry the room still accepts.
+    let mut room = pruned_after_holding(&f, BASE - 50);
+    let clock = Arc::new(AtomicU64::new(BASE));
+    let mut ob = outbox_at(&clock);
+    assert!(ob.command(&room, say("written offline")));
+    // Before it goes out, newer newcomers fill the room past its writing time.
+    push_newcomers(&f, &mut room, &[92, 93], BASE + 500);
+    clock.store(BASE + 1000, Ordering::Relaxed);
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out at once, with the held entry");
+    assert!(!ob.solving(&room.stored.owner_vk));
+    assert!(message_times(&d)[0] >= at(BASE + 1000));
+    rejoins_with(&f, &room, d, "written offline");
+}
+
+#[test]
+fn a_new_policy_or_identity_mid_proof_starts_a_new_one_and_ends_the_old() {
+    let f = Fixture::new();
+    let vk = f.owner.verifying_key();
+    // Difficulty, then epoch.
+    for change in [
+        (|p: &mut river_core::room_state::provisional::PowPolicy| p.difficulty_bits += 1)
+            as fn(&mut _),
+        |p| p.epoch += 1,
+    ] {
+        let (room, mut ob, old) = solving_in(&f, 30, 4);
+        let mut changed = room.clone();
+        changed.stored.room_state = with_config(&f, room.stored.room_state.clone(), |c| {
+            change(c.public_admission.as_mut().unwrap().pow.as_mut().unwrap())
+        });
+        let changed = LiveRoom::new(changed.stored);
+        assert!(next(&mut ob, &changed, Instant::now()).is_none());
+        let new = ob.solve_threads(&vk).expect("a new proof");
+        assert!(!Arc::ptr_eq(&old, &new));
+        threads_end(&old);
+        assert!(new.load(Ordering::SeqCst) > 0);
+    }
+    // A new identity: the old message cannot go out under it, and a new one gets its own proof.
+    let (room, mut ob, old) = solving_in(&f, 30, 4);
+    let mut other = room.stored.clone();
+    other.self_sk = Some(SigningKey::from_bytes(&[77; 32]));
+    let other = LiveRoom::new(other);
+    assert!(ob.command(&other, say("as someone new")));
+    assert!(next(&mut ob, &other, Instant::now()).is_none());
+    let new = ob.solve_threads(&vk).expect("a new proof");
+    assert!(!Arc::ptr_eq(&old, &new));
+    threads_end(&old);
+}
+
+#[test]
+fn a_proof_under_way_ends_when_the_room_fills_bans_or_re_adds_the_user() {
+    use river_core::room_state::provisional::{
+        AuthorizedProvisionalBan, ProvisionalBan, ProvisionalDelta,
+    };
+    let f = Fixture::new();
+    let vk = f.owner.verifying_key();
+
+    // Full: river-core judges capacity only for an entry that passes, so it is the held one
+    // passing again (the raise taken back) while newer newcomers hold every place.
+    let held = pruned_after_holding(&f, BASE - 50);
+    let mut room = held.clone();
+    raise_difficulty(&f, &mut room, 30);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("waiting")));
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    let alive = ob.solve_threads(&vk).expect("solving");
+    let mut room = held;
+    push_newcomers(&f, &mut room, &[92, 93], BASE + 1000);
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    threads_end(&alive);
+    assert!(!ob.solving(&vk));
+    let notices = ob.view(&room, &minutes).notices;
+    assert!(
+        notices[0]
+            .text
+            .contains(crate::rooms::readmit::Refusal::RoomFull.text()),
+        "{notices:?}"
+    );
+
+    // Banned.
+    let (mut room, mut ob, alive) = solving_in(&f, 30, 4);
+    room.apply_delta(ChatRoomStateV1Delta {
+        provisional: Some(ProvisionalDelta {
+            entries: Vec::new(),
+            bans: vec![AuthorizedProvisionalBan::new(
+                &vk,
+                ProvisionalBan {
+                    banned_by: f.owner_id(),
+                    banned_at: at(BASE - 10).into(),
+                    target: f.me_id(),
+                },
+                &f.owner,
+            )],
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    threads_end(&alive);
+    assert!(!ob.solving(&vk));
+
+    // Re-added as a member: the message goes out without a proof.
+    let (mut room, mut ob, alive) = solving_in(&f, 30, 4);
+    room.apply_delta(ChatRoomStateV1Delta {
+        members: Some(river_core::room_state::member::MembersDelta::new(vec![
+            admitted(&f),
+        ])),
+        // The room keeps a member while they have a message in it.
+        recent_messages: Some(vec![f.message(
+            &f.me,
+            BASE - 5,
+            RoomMessageBody::public("from another device".into()),
+        )]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(participation(&room), Ok(()));
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out as a member");
+    assert!(d.provisional.is_none());
+    threads_end(&alive);
+    assert!(!ob.solving(&vk));
+}
+
+#[test]
+fn one_proof_runs_at_a_time_across_rooms() {
+    let f = Fixture::new();
+    let g = Fixture {
+        owner: SigningKey::from_bytes(&[7; 32]),
+        me: f.me.clone(),
+    };
+    let (a, mut ob, alive) = solving_in(&f, 30, 4);
+    let (b, _, other) = solving_in(&g, 30, 4);
+    threads_end(&other);
+    assert!(ob.command(&b, say("in the second room")));
+    assert!(next(&mut ob, &b, Instant::now()).is_none());
+    assert!(
+        !ob.solving(&b.stored.owner_vk),
+        "waits for the first room's proof"
+    );
+    assert_eq!(
+        ob.view(&b, &minutes).rejoin.unwrap().waiting,
+        vec!["in the second room".to_owned()]
+    );
+    assert!(ob.command(&a, Action::CancelRejoin));
+    threads_end(&alive);
+    assert!(next(&mut ob, &b, Instant::now()).is_none());
+    assert!(
+        ob.solving(&b.stored.owner_vk),
+        "starts once the first has ended"
+    );
+}
+
+#[test]
+fn a_proof_pauses_without_a_connection() {
+    let f = Fixture::new();
+    let (room, ob, _alive) = solving_in(&f, 30, 4);
+    ob.pause_solves(true);
+    std::thread::sleep(Duration::from_millis(200));
+    let vk = room.stored.owner_vk;
+    let tried = ob.solve_tried(&vk).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ob.solve_tried(&vk), Some(tried), "no work while paused");
+    ob.pause_solves(false);
+    let until = Instant::now() + Duration::from_secs(10);
+    while ob.solve_tried(&vk) == Some(tried) {
+        assert!(Instant::now() < until, "resumed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_raise_after_the_entry_was_seen_is_told_as_one_once_pruned() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, true);
+    room.stored.room_state = with_config(&f, room.stored.room_state.clone(), |c| {
+        c.public_admission.as_mut().unwrap().max_provisional = 2;
+    });
+    let mut room = LiveRoom::new(room.stored);
+    raise_difficulty(&f, &mut room, 8);
+    // The room drops an entry its policy no longer accepts, so the one remembered keeps the
+    // difficulty it was seen at.
+    assert!(room.stored.room_state.provisional.entries.is_empty());
+    push_newcomers(&f, &mut room, &[90, 91], BASE + 500);
+    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    let note = outbox().view(&room, &minutes).rejoin.expect("a note").note;
+    assert!(note.starts_with("Room security was raised."), "{note}");
 }

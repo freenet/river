@@ -208,6 +208,9 @@ pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, now: SystemTime) -> O
 /// Nonces each solver thread tries between two looks at whether it was cancelled.
 const SLICE: u64 = 4_096;
 
+/// How often a paused solver thread looks at whether it may go on or was cancelled.
+const PAUSED_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// A proof-of-work search for one room, on threads of its own (one per core but one, so the
 /// window and the connection keep a core). Cancelled when dropped.
 pub(super) struct Solve {
@@ -238,6 +241,7 @@ impl Solve {
         owner_vk: VerifyingKey,
         sk: SigningKey,
         req: PowRequirement,
+        paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get().saturating_sub(1))
@@ -250,6 +254,7 @@ impl Solve {
         let mut started = 0;
         for i in 0..threads {
             let (stop, tried, tx) = (stop.clone(), tried.clone(), tx.clone());
+            let paused = paused.clone();
             let running = Running::new(alive.clone());
             let mut solver = PowSolver::new(&owner_vk, &member_vk, &req, req.difficulty_bits)
                 .with_partition(i as u64, threads as u64);
@@ -258,6 +263,10 @@ impl Solve {
                 .spawn(move || {
                     let _running = running;
                     while !stop.load(Ordering::Relaxed) {
+                        if paused.load(Ordering::Relaxed) {
+                            std::thread::sleep(PAUSED_LOOK);
+                            continue;
+                        }
                         match solver.step(SLICE) {
                             PowStep::Found { nonce, .. } => {
                                 stop.store(true, Ordering::Relaxed);
@@ -363,6 +372,12 @@ impl Solve {
     #[cfg(test)]
     pub(super) fn threads(&self) -> Arc<AtomicUsize> {
         self.alive.clone()
+    }
+
+    /// How many nonces its threads have tried (tests).
+    #[cfg(test)]
+    pub(super) fn tried(&self) -> u64 {
+        self.tried.load(Ordering::Relaxed)
     }
 }
 

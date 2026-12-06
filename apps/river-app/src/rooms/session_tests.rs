@@ -11706,4 +11706,10 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
         .next_update(&live, Instant::now(), &mut changed)
         .expect("goes out at once, with the entry seen before");
     assert_eq!(d.provisional.unwrap().entries, vec![mine]);
+    // The record goes with it, so the message shows under the nickname.
+    let info = d.member_info.expect("the record rides along");
+    assert_eq!(
+        info[0].member_info.member_id,
+        MemberId::from(&me.verifying_key())
+    );
 }
