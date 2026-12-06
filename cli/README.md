@@ -406,6 +406,62 @@ treating one as an identity. Do not substitute the event's
 
 `edit`/`delete` events are emitted only for messages the stream actually surfaced. Bridges should key off `type` and tolerate unknown future types **and unknown fields**. New fields are added to these events (this table has grown twice), so a strict schema that rejects them will break on an ordinary riverctl upgrade.
 
+#### Opt-in room events (`--events`)
+
+`message stream --events <kinds>` adds events for changes to the room itself.
+`<kinds>` is a comma-separated list of `membership`, `bans`, `nicknames` and
+`config` (the flag may also be repeated). Without `--events` none of these is
+emitted and the output is exactly the four types above, so consumers that
+reject unknown types are unaffected. Request only the kinds your consumer
+handles.
+
+The room as it is when the stream starts (and again after a restart) is the
+baseline and is not reported: there is no burst of `member_added` for the
+existing roster. Changes are found by comparing each new room state with the
+previous one, so a change that is made and undone between two states is not
+seen, and the events carry no time of their own (bans carry `banned_at`).
+Within one update the events come in this order: `config_changed`,
+`ban_added`, `ban_removed`, `member_removed`, `member_added`,
+`nickname_changed`.
+
+Every member is identified twice, as with `author` and `author_verifying_key`:
+an 8-character member ID (`member`, `invited_by`, `banned_member`,
+`banned_by`) and the full base58 key in the matching `*_verifying_key` field.
+Act on the full key. A key is `null` only when riverctl cannot find it in the
+current or previous room state.
+
+| `type` | Kind | Meaning | Fields |
+|--------|------|---------|--------|
+| `member_added` | `membership` | Someone joined | `room`, `member`, `member_verifying_key`, `nickname`, `how`, `provisional`, `invited_by`, `invited_by_verifying_key` |
+| `member_removed` | `membership` | Someone left the member list | `room`, `member`, `member_verifying_key`, `nickname`, `provisional`, `reason` |
+| `ban_added` | `bans` | A ban appeared | `room`, `ban_id`, `banned_member`, `banned_member_verifying_key`, `banned_by`, `banned_by_verifying_key`, `banned_at`, `provisional` |
+| `ban_removed` | `bans` | A ban is no longer in the room's ban list | same as `ban_added` |
+| `nickname_changed` | `nicknames` | A present member's nickname changed | `room`, `member`, `member_verifying_key`, `previous_nickname`, `nickname` |
+| `config_changed` | `config` | The owner changed the room configuration | `room`, `configuration_version`, `previous_configuration_version`, `changed` |
+
+- `how` on `member_added` is `"invited"` (a member invited them; `invited_by`
+  names who), `"proof_of_work"` (admitted by proof of work in an open public
+  room; `provisional` is `true` and `invited_by` and its key are `null`), or
+  `"sponsored"` (a provisional member became a full member; `invited_by` names
+  the sponsor).
+- `provisional` is `true` for proof-of-work admitted members and for bans of
+  them (provisional bans).
+- `reason` on `member_removed` is `"banned"` when a ban in the new state names
+  the member, otherwise `"pruned"` (inactivity, the removal of the member who
+  invited them, or the room's member cap). A banned member therefore usually
+  appears as both `ban_added` and `member_removed`.
+- `ban_removed` usually means the ban fell off the list because of the room's
+  `max_user_bans` cap, not that anyone lifted it. `ban_id` is an opaque string
+  that matches a `ban_added` to its `ban_removed`.
+- `nickname` and `previous_nickname` are raw and attacker-controlled; `null`
+  means no nickname record. A new member's nickname arrives on `member_added`,
+  not as a `nickname_changed`.
+- `changed` on `config_changed` lists the fields that differ, from
+  `privacy_mode`, `name`, `description`, `max_recent_messages`,
+  `max_user_bans`, `max_message_size`, `max_nickname_size`, `max_members`,
+  `max_room_name`, `max_room_description`, `max_direct_messages` and
+  `public_admission`, or `["other"]` when none of those changed.
+
 #### `mentions`
 
 `message list --format json` and `message stream` carry `mentions` on every

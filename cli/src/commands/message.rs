@@ -60,6 +60,14 @@ pub enum MessageCommands {
         /// Use Freenet subscription for real-time updates instead of polling
         #[arg(short = 's', long, default_value = "false")]
         subscribe: bool,
+        /// Also emit room events of these kinds (comma-separated). Off by
+        /// default, so the output is unchanged unless asked for.
+        ///
+        /// The room as it is when the stream starts is the baseline and is
+        /// not reported. Field reference: the riverctl README, section
+        /// "Opt-in room events".
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
+        events: Vec<crate::room_events::StreamEventKind>,
     },
     /// Edit a message you sent
     Edit {
@@ -451,6 +459,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
             max_messages,
             initial_messages,
             subscribe,
+            events,
         } => {
             // Parse room ID
             let room_owner_key_bytes = bs58::decode(&room_id)
@@ -476,6 +485,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                     max_messages,
                     initial_messages,
                     format,
+                    &events,
                 )
                 .await?;
             } else {
@@ -487,6 +497,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
                     max_messages,
                     initial_messages,
                     format,
+                    &events,
                 )
                 .await?;
             }
@@ -820,5 +831,48 @@ mod tests {
             squashed.contains("reply_message_id.0.0"),
             "reply must emit the inner i64, matching what `message delete` accepts"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_flag_tests {
+    use super::MessageCommands;
+    use crate::room_events::StreamEventKind;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(subcommand)]
+        cmd: MessageCommands,
+    }
+
+    fn events_of(args: &[&str]) -> Vec<StreamEventKind> {
+        let argv = ["riverctl", "stream", "ROOM"].iter().chain(args);
+        match Wrap::try_parse_from(argv).expect("parses").cmd {
+            MessageCommands::Stream { events, .. } => events,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Without `--events` no opt-in event is requested, so `message stream`
+    /// prints exactly what it did before freenet/river#1178.
+    #[test]
+    fn events_default_to_none() {
+        assert!(events_of(&[]).is_empty());
+        assert!(events_of(&["--subscribe"]).is_empty());
+    }
+
+    #[test]
+    fn events_take_a_comma_separated_list() {
+        assert_eq!(
+            events_of(&["--events", "membership,bans"]),
+            [StreamEventKind::Membership, StreamEventKind::Bans]
+        );
+        assert_eq!(
+            events_of(&["--events", "nicknames", "--events", "config"]),
+            [StreamEventKind::Nicknames, StreamEventKind::Config]
+        );
+        let argv = ["riverctl", "stream", "ROOM", "--events", "everything"];
+        assert!(Wrap::try_parse_from(argv).is_err());
     }
 }

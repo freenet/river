@@ -5856,6 +5856,7 @@ impl ApiClient {
     }
 
     /// Stream messages from a room by polling for updates
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_messages(
         &self,
         room_owner_key: &VerifyingKey,
@@ -5864,6 +5865,7 @@ impl ApiClient {
         max_messages: usize,
         initial_messages: usize,
         format: OutputFormat,
+        events: &[crate::room_events::StreamEventKind],
     ) -> Result<()> {
         // Get the contract key for the room
         let room = self.storage.get_room(room_owner_key)?.ok_or_else(|| {
@@ -5896,6 +5898,9 @@ impl ApiClient {
         // emit_reaction_changes only acts on messages already in this map, so a
         // brand-new message's initial reactions are not re-emitted as a change.
         let mut seen_reactions: HashMap<String, String> = HashMap::new();
+        // Opt-in membership / ban / nickname / config events (`--events`,
+        // freenet/river#1178). Inert without the flag: no baseline, no output.
+        let mut room_events = crate::room_events::RoomEventTracker::new(events);
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
@@ -5918,6 +5923,7 @@ impl ApiClient {
                     &format,
                 )?;
                 seeded = true;
+                room_events.seed(&room_state);
             }
             // Once, on stderr: this used to exit with `-i N`, and it is now a
             // silent retry unless said. Later poll failures stay at `debug!`, as
@@ -5982,6 +5988,7 @@ impl ApiClient {
                         &format,
                     )?;
                     seeded = true;
+                    room_events.seed(&room_state);
                 }
                 Ok(mut room_state) => {
                     // Decrypt private-room content for display (no-op for public rooms).
@@ -6015,6 +6022,7 @@ impl ApiClient {
                         &format,
                         &secrets,
                     )?;
+                    room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
                     if max_messages > 0 && new_message_count >= max_messages {
                         return Ok(());
                     }
@@ -7007,6 +7015,7 @@ impl ApiClient {
         max_messages: usize,
         initial_messages: usize,
         format: OutputFormat,
+        events: &[crate::room_events::StreamEventKind],
     ) -> Result<()> {
         // Verify room exists in local storage before attempting to subscribe
         self.storage.get_room(room_owner_key)?.ok_or_else(|| {
@@ -7036,6 +7045,9 @@ impl ApiClient {
         // never showed is therefore NOT surfaced — the same "only for messages
         // the stream displayed" rule the deletion path follows (#324 review).
         let mut seen_reactions: HashMap<String, String> = HashMap::new();
+        // Opt-in membership / ban / nickname / config events (`--events`,
+        // freenet/river#1178). Inert without the flag: no baseline, no output.
+        let mut room_events = crate::room_events::RoomEventTracker::new(events);
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
@@ -7050,6 +7062,9 @@ impl ApiClient {
             // Decrypt private-room content for display (no-op for public rooms).
             // Must run before the immutable `display_msgs` borrow below.
             let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
+            // The starting roster, bans and configuration are the baseline,
+            // recorded silently like the seen-message set below.
+            room_events.seed(&room_state);
 
             // Determine which messages will be displayed initially (the last N
             // non-deleted). Only these count as "shown" for deletion purposes.
@@ -7304,6 +7319,7 @@ impl ApiClient {
                                 &format,
                                 &secrets,
                             )?;
+                            room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
                         }
                         Err(e) => {
                             debug!("Failed to fetch room state after notification: {}", e);
