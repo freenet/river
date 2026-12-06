@@ -5408,10 +5408,6 @@ fn a_pruned_newcomer_this_app_never_saw_held_solves_a_proof_and_rejoins() {
     let mut ob = outbox();
     assert!(ob.command(&room, say("hello again")));
     let d = next_solved(&mut ob, &room);
-    // Stamped when its proof was found, not when it was written (the outbox clock moves a second
-    // each read), as the web UI stamps a message when its admission goes out.
-    let written = SystemTime::from(d.recent_messages.as_ref().unwrap()[0].message.time);
-    assert!(written > at(BASE), "{written:?}");
     rejoins_with(&f, &room, d, "hello again");
 }
 
@@ -5557,12 +5553,16 @@ fn a_proof_stops_when_its_room_is_left_its_message_discarded_or_river_moves_on()
         (room, ob)
     };
     let (room, mut ob) = slow();
+    let alive = ob.solve_threads(&room.stored.owner_vk).unwrap();
     ob.purge_room(&room.stored.owner_vk, room.contract_id());
     assert!(!ob.solving(&room.stored.owner_vk), "left");
+    threads_end(&alive);
 
     let (room, mut ob) = slow();
+    let alive = ob.solve_threads(&room.stored.owner_vk).unwrap();
     ob.keep_rooms(&HashSet::new());
     assert!(!ob.solving(&room.stored.owner_vk), "no longer shown");
+    threads_end(&alive);
 
     let (room, mut ob) = slow();
     assert!(ob.fail_queued("River moved on."));
@@ -5577,4 +5577,130 @@ fn a_proof_stops_when_its_room_is_left_its_message_discarded_or_river_moves_on()
     let entry = ob.view(&room, &minutes).notices[0].entry;
     assert!(ob.command(&room, Action::Discard { entry }));
     assert!(!ob.solving(&room.stored.owner_vk));
+}
+
+/// An outbox whose clock reads `secs` (seconds since the epoch), which the test moves.
+fn outbox_at(secs: &Arc<AtomicU64>) -> Outbox {
+    let secs = secs.clone();
+    Outbox::with_clock(Box::new(move || {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.load(Ordering::Relaxed))
+    }))
+}
+
+/// Waits until every thread of a proof of work has ended. Fails after 10 s.
+fn threads_end(alive: &std::sync::atomic::AtomicUsize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while alive.load(Ordering::SeqCst) > 0 {
+        assert!(Instant::now() < until, "the solver threads kept running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn message_times(d: &ChatRoomStateV1Delta) -> Vec<SystemTime> {
+    d.recent_messages
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|m| SystemTime::from(m.message.time))
+        .collect()
+}
+
+#[test]
+fn messages_queued_behind_one_proof_go_out_in_order_stamped_when_it_is_found() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, false);
+    raise_difficulty(&f, &mut room, 10);
+    let clock = Arc::new(AtomicU64::new(BASE));
+    let mut ob = outbox_at(&clock);
+    assert!(ob.command(&room, say("first")));
+    clock.store(BASE + 5, Ordering::Relaxed);
+    assert!(ob.command(&room, say("second")));
+    // Found later: both are stamped then, in the order written.
+    clock.store(BASE + 1000, Ordering::Relaxed);
+    let d1 = next_solved(&mut ob, &room);
+    let t1 = message_times(&d1);
+    assert_eq!(t1.len(), 1);
+    assert!(t1[0] >= at(BASE + 1000), "{t1:?}");
+    rejoins_with(&f, &room, d1, "first");
+    assert!(ob.answered(&mut room, Ok(())));
+    let d2 = next(&mut ob, &room, Instant::now()).expect("the second follows");
+    let t2 = message_times(&d2);
+    assert!(
+        t2[0] > t1[0],
+        "the second is dated after the first: {t1:?} {t2:?}"
+    );
+    let mut after = room.clone();
+    after.apply_delta(d2).unwrap();
+    assert!(holds(&after, "first") && holds(&after, "second"));
+}
+
+#[test]
+fn a_message_stamped_when_its_proof_is_found_is_kept_where_its_writing_time_is_not() {
+    let f = Fixture::new();
+    // Two newer newcomers hold the pool at BASE + 500. Written at BASE, the message would be
+    // older than both, and the room would not keep it.
+    let mut room = pruned_after_holding(&f, BASE + 500);
+    room.own_entry = None;
+    let clock = Arc::new(AtomicU64::new(BASE));
+    let mut ob = outbox_at(&clock);
+    assert!(ob.command(&room, say("late but kept")));
+    clock.store(BASE + 1000, Ordering::Relaxed);
+    let d = next_solved(&mut ob, &room);
+    rejoins_with(&f, &room, d, "late but kept");
+}
+
+#[test]
+fn cancel_fails_every_message_waiting_for_the_proof_and_ends_its_threads() {
+    let f = Fixture::new();
+    let built = pruned_after_holding(&f, BASE - 20);
+    let mut ob = outbox();
+    // Both built while the stored entry passes, so both carry it.
+    assert!(ob.command(&built, say("one")));
+    assert!(ob.command(&built, say("two")));
+    let mut room = built.clone();
+    raise_difficulty(&f, &mut room, 30);
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "waits for a proof"
+    );
+    let vk = room.stored.owner_vk;
+    assert_eq!(
+        ob.view(&room, &minutes).rejoin.unwrap().waiting,
+        vec!["one".to_owned(), "two".to_owned()]
+    );
+    let alive = ob.solve_threads(&vk).expect("solving");
+    assert!(alive.load(Ordering::SeqCst) > 0);
+    assert!(ob.command(&room, Action::CancelRejoin));
+    threads_end(&alive);
+    let notices = ob.view(&room, &minutes).notices;
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.text.contains(REJOIN_CANCELLED))
+            .count(),
+        2,
+        "{notices:?}"
+    );
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    assert!(!ob.solving(&vk), "no new proof started");
+}
+
+#[test]
+fn a_proof_found_before_cancel_is_kept_so_retry_sends_at_once() {
+    let f = Fixture::new();
+    let room = open_room(&f, false);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("again")));
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "starts the proof"
+    );
+    let vk = room.stored.owner_vk;
+    // No work is needed here: the threads end once a nonce is found.
+    threads_end(&ob.solve_threads(&vk).unwrap());
+    assert!(ob.command(&room, Action::CancelRejoin));
+    let entry = ob.view(&room, &minutes).notices[0].entry;
+    assert!(ob.command(&room, Action::Retry { entry }));
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out at once");
+    rejoins_with(&f, &room, d, "again");
 }

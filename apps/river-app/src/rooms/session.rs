@@ -2415,6 +2415,11 @@ impl Rooms {
                 }
                 Some(previous) => {
                     let mut fresh = LiveRoom::new(slot);
+                    // The open-admission entry last seen for the user ([`super::readmit`]) is
+                    // kept when the identity is the same; one for another key is never used.
+                    if fresh.own_entry.is_none() {
+                        fresh.own_entry = previous.own_entry.clone();
+                    }
                     if fresh.contract_id() == previous.contract_id() {
                         // A replaced identity with its member-info check waiting needs the
                         // network's current state: ask for it again.

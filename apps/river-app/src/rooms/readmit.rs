@@ -18,7 +18,7 @@
 //! its proofs; after a restart a proof is solved again, with the same key.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -139,8 +139,12 @@ pub(super) fn decide(
         } => match reason {
             NeedsAdmissionReason::Pruned => match stored {
                 Some(e) => Readmit::Attach(Box::new(e.clone())),
-                // `Pruned` is only given for a stored entry.
-                None => Readmit::Refused(Refusal::NotOpen),
+                // river-core gives `Pruned` only for a stored entry; refuse rather than
+                // send without one if that ever changes.
+                None => {
+                    debug_assert!(false, "admission_status gave Pruned with no stored entry");
+                    Readmit::Refused(Refusal::NotOpen)
+                }
             },
             NeedsAdmissionReason::RoomFull => Readmit::Refused(Refusal::RoomFull),
             NeedsAdmissionReason::Shadowed => Readmit::Refused(Refusal::Shadowed),
@@ -212,6 +216,9 @@ pub(super) struct Solve {
     req: PowRequirement,
     stop: Arc<AtomicBool>,
     tried: Arc<AtomicU64>,
+    /// How many of its threads are still running (read by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    alive: Arc<AtomicUsize>,
     found: Receiver<u64>,
     /// When progress was last reported as a change to what shows.
     pub(super) shown_at: Instant,
@@ -237,16 +244,19 @@ impl Solve {
             .max(1);
         let stop = Arc::new(AtomicBool::new(false));
         let tried = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(AtomicUsize::new(0));
         let (tx, found) = mpsc::channel();
         let member_vk = sk.verifying_key();
         let mut started = 0;
         for i in 0..threads {
             let (stop, tried, tx) = (stop.clone(), tried.clone(), tx.clone());
+            let running = Running::new(alive.clone());
             let mut solver = PowSolver::new(&owner_vk, &member_vk, &req, req.difficulty_bits)
                 .with_partition(i as u64, threads as u64);
             let spawned = std::thread::Builder::new()
                 .name("river-pow".into())
                 .spawn(move || {
+                    let _running = running;
                     while !stop.load(Ordering::Relaxed) {
                         match solver.step(SLICE) {
                             PowStep::Found { nonce, .. } => {
@@ -280,6 +290,7 @@ impl Solve {
             req,
             stop,
             tried,
+            alive,
             found,
             shown_at: Instant::now(),
         })
@@ -331,8 +342,70 @@ impl Solve {
     }
 }
 
+/// One running solver thread, counted in `Solve::alive` until it ends (or never starts).
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(alive: Arc<AtomicUsize>) -> Self {
+        alive.fetch_add(1, Ordering::SeqCst);
+        Running(alive)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Solve {
+    /// How many of its threads are still running (tests: a dropped search must end them).
+    #[cfg(test)]
+    pub(super) fn threads(&self) -> Arc<AtomicUsize> {
+        self.alive.clone()
+    }
+}
+
 impl Drop for Solve {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+
+    /// The web UI's source, with Rust's `\` line continuations joined, as its strings read.
+    fn web_ui_text() -> String {
+        let src = include_str!("../../../../ui/src/public_join.rs");
+        let mut out = String::new();
+        let mut rest = src;
+        while let Some(i) = rest.find("\\\n") {
+            out.push_str(&rest[..i]);
+            rest = rest[i + 2..].trim_start();
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Every rejoin note and refusal this app shows is word for word one the web UI shows
+    /// (`readmit_note`, `JoinFailure::message`), so the two cannot drift apart unnoticed.
+    #[test]
+    fn the_rejoin_wording_is_the_web_uis() {
+        let web = web_ui_text();
+        let ours = [
+            format!("{PUSHED_OUT} Your next message rejoins."),
+            "Room security was raised. Your next message rejoins after a short proof of work."
+                .to_owned(),
+            format!("{PUSHED_OUT} Your next message rejoins after a short proof of work."),
+            Refusal::RoomFull.text().to_owned(),
+            Refusal::Banned.text().to_owned(),
+            Refusal::Shadowed.text().to_owned(),
+            Refusal::NotOpen.text().to_owned(),
+        ];
+        for text in ours {
+            assert!(web.contains(&text), "not in ui/src/public_join.rs: {text}");
+        }
     }
 }

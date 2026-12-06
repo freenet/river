@@ -292,12 +292,12 @@ pub enum Action {
     UnarchiveDm {
         peer: MemberId,
     },
-    /// The window now shows the command's room. Not something the user sends: the background
-    /// work reads that room again from the node when it has heard nothing about it for a while
-    /// ([`super::resync`]). Never kept in the outbox.
     /// Stop the proof of work that would rejoin the room ([`super::readmit`]); what waits for it
     /// is shown as not sent, with Retry.
     CancelRejoin,
+    /// The window now shows the command's room. Not something the user sends: the background
+    /// work reads that room again from the node when it has heard nothing about it for a while
+    /// ([`super::resync`]). Never kept in the outbox.
     Viewing,
     /// The window came to the front: read again from the node every room not heard about
     /// lately ([`super::resync`]). `room` is empty. Never kept in the outbox.
@@ -2224,6 +2224,15 @@ impl Outbox {
         self.solves.contains_key(room)
     }
 
+    /// The running-thread count of the proof of work being solved for `room` (tests).
+    #[cfg(test)]
+    pub(super) fn solve_threads(
+        &self,
+        room: &VerifyingKey,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        self.solves.get(room).map(|s| s.threads())
+    }
+
     /// The entry the user would rejoin `room` with: one solved here, else the last one the room
     /// was seen to hold ([`super::readmit::pick`]).
     fn stored_entry(&self, room: &LiveRoom) -> Option<super::readmit::Held> {
@@ -2961,7 +2970,16 @@ impl Outbox {
             }
             Action::CancelRejoin => {
                 let vk = room.stored.owner_vk;
-                let stopped = self.solves.remove(&vk).is_some();
+                // A proof already found is kept, so a Retry goes out at once.
+                let stopped = match self.solves.remove(&vk) {
+                    Some(solve) => {
+                        if let Some(found) = solve.poll() {
+                            self.held.insert(vk, found);
+                        }
+                        true
+                    }
+                    None => false,
+                };
                 if participation(room) != Err(Blocked::Pruned) {
                     return stopped;
                 }
@@ -3328,6 +3346,7 @@ impl Outbox {
     ) -> Option<ChatRoomStateV1Delta> {
         let vk = room.stored.owner_vk;
         self.retain_solves();
+        self.take_found_proof(room, changed);
         if self.owed.get(&vk).is_some_and(|o| !o.is_empty()) {
             return None;
         }
@@ -3341,6 +3360,7 @@ impl Outbox {
             .iter()
             .map(|e| self.config_ctx(room, e.id))
             .collect();
+        let mut wait_for_proof = false;
         for (entry, ctx) in self.entries.iter_mut().zip(&ctxs) {
             if entry.room != vk || entry.status != Status::Queued {
                 continue;
@@ -3441,34 +3461,15 @@ impl Outbox {
                             ctx.stored.as_ref(),
                             entry.time,
                             &mut self.solves,
-                            &mut self.held,
                             now,
                             changed,
                         ) {
                             Gate::Go(admit) => entry.admit = admit.map(|e| *e),
-                            // Its proof was just found: stamped now and signed again, as the web
-                            // UI stamps a message when its admission goes out (a long solve
-                            // would otherwise date it before newer messages in the room).
-                            Gate::Solved(held) => {
-                                entry.time = crate::signed_time::whole_millis((self.clock)());
-                                let ctx = BuildCtx {
-                                    stored: Some(*held),
-                                    ..ctx.clone()
-                                };
-                                rebuild(entry, room, None, &ctx);
-                                *changed = true;
-                                if entry.status != Status::Queued {
-                                    continue;
-                                }
-                                // The policy moved while it was solved: the next tick solves for
-                                // the new one, and nothing later goes out first.
-                                entry.admit.as_ref()?;
-                            }
                             // Nothing of this room goes out before it: one update at a time, in
-                            // order. Whatever it was built with no longer passes.
+                            // order. Every unsent message of the room waits for the proof (below).
                             Gate::Wait => {
-                                entry.admit = None;
-                                return None;
+                                wait_for_proof = true;
+                                break;
                             }
                             Gate::Fail(why) => {
                                 entry.status = Status::Failed(why);
@@ -3549,7 +3550,45 @@ impl Outbox {
             self.owed.entry(vk).or_default().push_back((entry.id, now));
             return Some(entry.delta(room));
         }
+        if wait_for_proof {
+            // Every unsent message of the room waits for the same proof, whatever entry it was
+            // built with (one that passed then no longer does): Cancel and the waiting list
+            // count them all, and all are stamped again when it is found.
+            for e in &mut self.entries {
+                if e.room == vk && e.status == Status::Queued && !e.sent && is_message_entry(e) {
+                    e.admit = None;
+                }
+            }
+        }
         None
+    }
+
+    /// Take up the proof of work found for `room`, if one was: keep it in `held`, then build
+    /// every message waiting for it again with it, in order, stamped now a millisecond apart, as
+    /// the web UI stamps a message when its admission goes out (a long solve would otherwise
+    /// date them before newer messages in the room, and the room prunes the oldest first).
+    fn take_found_proof(&mut self, room: &LiveRoom, changed: &mut bool) {
+        let vk = room.stored.owner_vk;
+        let Some(found) = self.solves.get(&vk).and_then(|s| s.poll()) else {
+            return;
+        };
+        self.solves.remove(&vk);
+        self.held.insert(vk, found);
+        *changed = true;
+        let waiting: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| e.room == vk && awaits_proof(e))
+            .map(|e| e.id)
+            .collect();
+        let base = self.now();
+        for (i, id) in waiting.into_iter().enumerate() {
+            let ctx = self.config_ctx(room, id);
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                entry.time = base + Duration::from_millis(i as u64);
+                rebuild(entry, room, None, &ctx);
+            }
+        }
     }
 
     /// Fail everything waiting to be sent, with `why`: River has moved on and this build
@@ -4428,8 +4467,6 @@ fn awaits_proof(entry: &Entry) -> bool {
 enum Gate {
     /// Send it, with this entry (or none: the room no longer needs one).
     Go(Option<Box<AuthorizedProvisionalMember>>),
-    /// Its proof of work was just found (kept in `held`): build it again with it, stamped now.
-    Solved(Box<super::readmit::Held>),
     /// Its proof of work is being solved.
     Wait,
     Fail(String),
@@ -4443,7 +4480,6 @@ fn gate(
     stored: Option<&super::readmit::Held>,
     time: SystemTime,
     solves: &mut HashMap<VerifyingKey, super::readmit::Solve>,
-    held: &mut HashMap<VerifyingKey, super::readmit::Held>,
     now: Instant,
     changed: &mut bool,
 ) -> Gate {
@@ -4482,16 +4518,11 @@ fn gate(
             };
         }
     };
-    let Some(found) = solve.poll() else {
-        if solve.due_to_show(now) {
-            *changed = true;
-        }
-        return Gate::Wait;
-    };
-    solves.remove(&vk);
-    held.insert(vk, found.clone());
-    *changed = true;
-    Gate::Solved(Box::new(found))
+    // A proof found is taken up by `Outbox::take_found_proof` before this runs.
+    if solve.due_to_show(now) {
+        *changed = true;
+    }
+    Gate::Wait
 }
 
 #[cfg(test)]

@@ -11579,3 +11579,131 @@ fn a_busy_room_read_by_the_user_causes_one_write_not_one_per_message() {
     assert_eq!(writes_before_the_interval, 1, "the first goes out at once");
     assert!(rooms.outbox.work.read_held(&a.vk()), "the rest is one held");
 }
+
+/// A newcomer the room held, then pruned through a network merge, keeps the entry this app saw
+/// across re-reads of the stored rooms (the kept room, and a room rebuilt from its slot), and
+/// their next message rejoins with it at once (freenet/river#1171).
+#[test]
+fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    use river_core::room_state::privacy::SealedBytes;
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, PowPolicy, ProvisionalMember,
+        PublicRoomPolicy,
+    };
+    let mut room = TestRoom::new(41, "Lobby", 1, &["welcome"]);
+    let owner_vk = room.vk();
+    let mut config = room.state.configuration.configuration.clone();
+    config.public_admission = Some(PublicRoomPolicy {
+        listed: false,
+        max_provisional: 2,
+        max_provisional_messages: 8,
+        max_provisional_bans: 0,
+        pow: Some(PowPolicy {
+            difficulty_bits: 0,
+            epoch: 1,
+        }),
+    });
+    config.configuration_version += 1;
+    room.state.configuration = AuthorizedConfigurationV1::new(config, &room.owner);
+    let entry_of = |k: &SigningKey, nonce: u64| {
+        AuthorizedProvisionalMember::new(
+            &owner_vk,
+            ProvisionalMember {
+                member_vk: k.verifying_key(),
+                evidence: AdmissionEvidence::Pow { nonce },
+            },
+            k,
+        )
+    };
+    let from = |k: &SigningKey, secs_ago: u64, text: &str| {
+        AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId::from(&owner_vk),
+                author: MemberId::from(&k.verifying_key()),
+                time: (SystemTime::now() - Duration::from_secs(secs_ago)).into(),
+                content: RoomMessageBody::public(text.into()),
+            },
+            k,
+        )
+    };
+    let me = SigningKey::from_bytes(&[42; 32]);
+    // A nonce a fresh solve would not pick first, so the entry sent tells which it is.
+    let mine = entry_of(&me, 12_345);
+    room.state.provisional.entries.push(mine.clone());
+    room.state
+        .recent_messages
+        .messages
+        .push(from(&me, 100, "my first"));
+    let mut stored = room.stored();
+    stored.self_sk = Some(me.clone());
+    stored.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: MemberId::from(&me.verifying_key()),
+            version: 0,
+            preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
+            deputies: Vec::new(),
+        },
+        &me,
+    ));
+    let mut rooms = Rooms::default();
+    rooms.replace(loaded(vec![stored.clone()]));
+
+    // The network: two newer newcomers took the pool of two, and the room pruned me (a
+    // network state is already cleaned up, so it holds neither my entry nor my message).
+    let mut network = room.state.clone();
+    network.provisional.entries.clear();
+    network
+        .recent_messages
+        .messages
+        .retain(|m| m.message.author != MemberId::from(&me.verifying_key()));
+    for (i, seed) in [43u8, 44].into_iter().enumerate() {
+        let k = SigningKey::from_bytes(&[seed; 32]);
+        network.provisional.entries.push(entry_of(&k, 0));
+        network
+            .recent_messages
+            .messages
+            .push(from(&k, 50 - i as u64, "newer"));
+    }
+    assert!(rooms.merge_bytes(&room.id(), &cbor(&network)));
+    let pruned = shown(&rooms, &room).stored.room_state.clone();
+    assert!(
+        pruned
+            .provisional
+            .entries
+            .iter()
+            .all(|e| e.provisional.member_vk != me.verifying_key()),
+        "pruned"
+    );
+    assert_eq!(
+        crate::rooms::outbox::participation(shown(&rooms, &room)),
+        Err(crate::rooms::outbox::Blocked::Pruned)
+    );
+
+    // The store is read again: its copy is the pruned one (the web UI stored it since).
+    let mut reread = stored.clone();
+    reread.room_state = pruned;
+    rooms.replace(loaded(vec![reread.clone()]));
+    // And once more with a slot that differs, so the room is rebuilt from it.
+    reread.invitation_secrets.insert(9, [9; 32]);
+    rooms.replace(loaded(vec![reread]));
+    let live = shown(&rooms, &room).clone();
+    assert_eq!(
+        crate::rooms::outbox::participation(&live),
+        Err(crate::rooms::outbox::Blocked::Pruned)
+    );
+
+    assert!(rooms.outbox.command(
+        &live,
+        Action::Send {
+            text: "back".into(),
+            reply_to: None,
+        }
+    ));
+    let mut changed = false;
+    let d = rooms
+        .outbox
+        .next_update(&live, Instant::now(), &mut changed)
+        .expect("goes out at once, with the entry seen before");
+    assert_eq!(d.provisional.unwrap().entries, vec![mine]);
+}
