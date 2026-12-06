@@ -5193,3 +5193,202 @@ fn a_newcomers_message_carries_their_entry_so_a_node_that_pruned_it_keeps_the_me
     let m = sent(&mut outbox(), &member, say("hi"));
     assert!(delta(&member, &m).provisional.is_none());
 }
+
+// Rejoining an open room after a prune (freenet/river#1171) ---------------------------------------
+
+/// `open_room(f, true)` (the room held `me`'s entry, so this app has seen it), with the pool cut
+/// to 2 authors and then two other newcomers posting at `others_at`: newer than `me`'s message,
+/// so the room prunes `me` (entry, message and record).
+fn pruned_after_holding(f: &Fixture, others_at: u64) -> LiveRoom {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalDelta, ProvisionalMember,
+    };
+    let mut room = open_room(f, true);
+    room.stored.room_state = with_config(f, room.stored.room_state.clone(), |c| {
+        c.public_admission.as_mut().unwrap().max_provisional = 2;
+    });
+    let mut room = LiveRoom::new(room.stored);
+    let others: Vec<SigningKey> = (0u8..2)
+        .map(|i| SigningKey::from_bytes(&[90 + i; 32]))
+        .collect();
+    let entries = others
+        .iter()
+        .map(|k| {
+            AuthorizedProvisionalMember::new(
+                &f.owner.verifying_key(),
+                ProvisionalMember {
+                    member_vk: k.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                k,
+            )
+        })
+        .collect();
+    let messages = others
+        .iter()
+        .enumerate()
+        .map(|(n, k)| {
+            f.message(
+                k,
+                others_at + n as u64,
+                RoomMessageBody::public(format!("newer {n}")),
+            )
+        })
+        .collect();
+    room.apply_delta(ChatRoomStateV1Delta {
+        recent_messages: Some(messages),
+        provisional: Some(ProvisionalDelta {
+            entries,
+            bans: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        room.stored
+            .room_state
+            .provisional
+            .entries
+            .iter()
+            .all(|e| e.provisional.member_vk != f.me.verifying_key()),
+        "the room pruned me"
+    );
+    assert!(!holds(&room, "first"), "and my message");
+    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    room
+}
+
+/// The next update for `room`, polling while a proof of work is solved in the background (the
+/// session's tick does the same). Fails after 20 s.
+fn next_solved(ob: &mut Outbox, room: &LiveRoom) -> ChatRoomStateV1Delta {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(d) = next(ob, room, Instant::now()) {
+            return d;
+        }
+        let failed: Vec<_> = ob
+            .view(room, &minutes)
+            .notices
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        assert!(failed.is_empty(), "failed instead: {failed:?}");
+        assert!(Instant::now() < until, "nothing went out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `d`'s provisional entry for `me`, checked against `room`'s current policy, and that `room`
+/// keeps the message `text` with it.
+fn rejoins_with(
+    f: &Fixture,
+    room: &LiveRoom,
+    d: ChatRoomStateV1Delta,
+    text: &str,
+) -> river_core::room_state::provisional::AuthorizedProvisionalMember {
+    let entry = d
+        .provisional
+        .as_ref()
+        .and_then(|p| {
+            p.entries
+                .iter()
+                .find(|e| e.provisional.member_vk == f.me.verifying_key())
+        })
+        .cloned()
+        .expect("the message carries an entry for me");
+    river_core::room_state::admission::check_admission(
+        &room.stored.room_state,
+        &room.params(),
+        &entry,
+    )
+    .expect("the room's current policy accepts it");
+    let mut after = room.clone();
+    after.apply_delta(d).unwrap();
+    assert!(holds(&after, text), "the room keeps the message");
+    assert_eq!(can_post(&after), Ok(()));
+    assert_eq!(participation(&after), Err(Blocked::Newcomer), "held again");
+    entry
+}
+
+#[test]
+fn a_pruned_newcomer_rejoins_with_the_entry_the_room_held_when_it_still_passes() {
+    let f = Fixture::new();
+    let held = open_room(&f, true).stored.room_state.provisional.entries[0].clone();
+    let room = pruned_after_holding(&f, BASE - 20);
+    let view = outbox().view(&room, &minutes);
+    assert!(view.send_block.is_none(), "{:?}", view.send_block);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("back again")));
+    // No proof of work: the stored entry goes out with the message at once.
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out at once");
+    let entry = rejoins_with(&f, &room, d, "back again");
+    assert_eq!(entry, held, "the same entry, not a new proof");
+}
+
+#[test]
+fn a_pruned_newcomer_whose_entry_the_raised_difficulty_refuses_solves_a_new_one() {
+    let f = Fixture::new();
+    let mut room = pruned_after_holding(&f, BASE - 20);
+    // The owner raises the difficulty: the held entry (no work) no longer passes.
+    room.apply_delta(ChatRoomStateV1Delta {
+        configuration: Some(
+            with_config(&f, room.stored.room_state.clone(), |c| {
+                c.public_admission
+                    .as_mut()
+                    .unwrap()
+                    .pow
+                    .as_mut()
+                    .unwrap()
+                    .difficulty_bits = 8;
+            })
+            .configuration,
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+    let held = open_room(&f, true).stored.room_state.provisional.entries[0].clone();
+    assert!(
+        river_core::room_state::admission::check_admission(
+            &room.stored.room_state,
+            &room.params(),
+            &held
+        )
+        .is_err(),
+        "the held entry is stale"
+    );
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("after the raise")));
+    let d = next_solved(&mut ob, &room);
+    let entry = rejoins_with(&f, &room, d, "after the raise");
+    assert_ne!(entry, held, "a new proof, not the stale one");
+}
+
+#[test]
+fn a_pruned_newcomer_this_app_never_saw_held_solves_a_proof_and_rejoins() {
+    let f = Fixture::new();
+    // The app never saw the room hold the entry (joined in the browser, pruned since).
+    let room = open_room(&f, false);
+    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("hello again")));
+    let d = next_solved(&mut ob, &room);
+    rejoins_with(&f, &room, d, "hello again");
+}
+
+#[test]
+fn a_pruned_newcomer_is_told_the_room_is_full_and_nothing_goes_out() {
+    let f = Fixture::new();
+    // The other newcomers' messages are newer than anything sent now: no slot comes free.
+    let room = pruned_after_holding(&f, BASE + 100_000);
+    let mut ob = outbox();
+    assert!(ob.command(&room, say("let me in")));
+    assert!(next(&mut ob, &room, Instant::now()).is_none(), "nothing sent");
+    let view = ob.view(&room, &minutes);
+    let full = "This room has no free spot for a new person right now. Try again later, or ask \
+                a member for an invitation.";
+    assert!(
+        view.notices.iter().any(|n| n.text.contains(full) && n.retry),
+        "{:?}",
+        view.notices
+    );
+}
