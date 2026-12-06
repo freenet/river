@@ -192,6 +192,17 @@ fn room_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
 
 type Get = fn(&mut RiverApp) -> &mut rune::TextEdit;
 
+/// What the join dialog says when River could not open a room link in the browser: the link,
+/// so the user can open it themselves.
+pub(crate) fn room_link_not_opened(url: &str, why: &dyn std::fmt::Display) -> String {
+    format!("River couldn't open your browser ({why}). Open this link in it yourself: {url}")
+}
+
+/// What the join dialog says of a pasted link to a room that is not in the list.
+pub(crate) const ROOM_LINK_NOTE: &str = "This is a link to a room, not an invite code. In a room \
+anyone can join, you join by sending a message in River in your browser, and the room then shows \
+up here too. For an invite-only room, ask a member for an invitation.";
+
 /// The join dialog's invite code box. Each edit decides what the code is
 /// ([`Chat::join_code_edited`]). The word keys edit without the field's change hook, so the
 /// change is noticed there, as in the import dialog.
@@ -314,6 +325,17 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                         crate::rooms::create::room_name_or_standin(name)
                     )));
                 }
+                JoinPreview::RoomLink {
+                    name: Some(name), ..
+                } => {
+                    body = body.child(note(format!(
+                        "“{}” is already in your list.",
+                        crate::rooms::create::room_name_or_standin(name)
+                    )));
+                }
+                JoinPreview::RoomLink { name: None, .. } => {
+                    body = body.child(note(ROOM_LINK_NOTE.to_owned()));
+                }
                 JoinPreview::Have { name, .. } => {
                     body = body.child(note(format!(
                         "You already have “{}” in your list, but you are not a current member \
@@ -324,7 +346,9 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             }
             if !matches!(
                 chat.form.join,
-                JoinPreview::Member { .. } | JoinPreview::Have { .. }
+                JoinPreview::Member { .. }
+                    | JoinPreview::Have { .. }
+                    | JoinPreview::RoomLink { .. }
             ) {
                 body = body.child(field(
                     "join-nickname",
@@ -374,11 +398,41 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
     let submit_text = if kind == DialogKind::Join
         && matches!(
             chat.form.join,
-            JoinPreview::Member { .. } | JoinPreview::Have { .. }
+            JoinPreview::Member { .. }
+                | JoinPreview::Have { .. }
+                | JoinPreview::RoomLink { name: Some(_), .. }
         ) {
         "Open room"
     } else {
         submit_label
+    };
+    // A link to a room not in the list is opened in River in the browser, where a room anyone
+    // can join is joined; the room then shows up here too.
+    let submit_button = match (&chat.form.join, kind) {
+        (
+            JoinPreview::RoomLink {
+                name: None, url, ..
+            },
+            DialogKind::Join,
+        ) => {
+            let url = url.clone();
+            Button::new("Open in browser")
+                .variant(ButtonVariant::Contrast)
+                .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+                    // If it can't be opened, the dialog stays and says where to go instead.
+                    match tx.open_url(&url) {
+                        Ok(()) => s.chat.close_dialog(),
+                        Err(e) => s.chat.form.error = Some(room_link_not_opened(&url, &e)),
+                    }
+                })
+                .build(k)
+                .key("form-submit")
+        }
+        _ => Button::new(submit_text)
+            .variant(ButtonVariant::Contrast)
+            .on_press(move |s: &mut RiverApp| submit(s))
+            .build(k)
+            .key("form-submit"),
     };
     body.footer(dk::footer(
         Vec::new(),
@@ -386,11 +440,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             dk::quiet_button(k, "Cancel", "form-cancel", |s: &mut RiverApp| {
                 s.chat.close_dialog()
             }),
-            Button::new(submit_text)
-                .variant(ButtonVariant::Contrast)
-                .on_press(move |s: &mut RiverApp| submit(s))
-                .build(k)
-                .key("form-submit"),
+            submit_button,
         ],
     ))
     .build(k, layer);

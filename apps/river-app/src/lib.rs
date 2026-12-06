@@ -5212,6 +5212,135 @@ mod tests {
         assert!(why.contains("different room"), "{why}");
     }
 
+    /// Open in browser, for a room link not in the list: the exact link on the user's node, and
+    /// the dialog closes; when River cannot open it, the dialog stays and gives the link.
+    #[test]
+    fn open_in_browser_opens_the_room_link_or_says_where_to_go() {
+        let elsewhere = bs58::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .into_string();
+        let paste = |rt: &mut Runtime<RiverApp>| {
+            press(rt, "enter-invite");
+            let link = chat::details_public_room_link(&elsewhere);
+            rt.update(move |s, _| {
+                s.chat.form.code.replace_text(&link);
+                s.chat.join_code_edited();
+            });
+            settle(rt);
+        };
+        // Opened: the browser gets the link on the user's node, and the dialog closes.
+        {
+            let _node = address::use_authority_in_test("192.168.1.20:7600");
+            let board = rune::clipboard::memory();
+            let mut rt = node_rooms(&board);
+            paste(&mut rt);
+            press(&mut rt, "form-submit");
+            assert_eq!(
+                rt.take_url_requests(),
+                [format!(
+                    "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
+                    rooms::grant::RIVER_WEB_APP
+                )]
+            );
+            assert!(rt.find("join-room-dialog").is_none());
+        }
+        // Not openable: the dialog stays, and says the link to open by hand.
+        let _node = address::use_authority_in_test("not a host");
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        paste(&mut rt);
+        press(&mut rt, "form-submit");
+        assert!(rt.take_url_requests().is_empty());
+        assert!(rt.find("join-room-dialog").is_some(), "the dialog stays");
+        let error = rt.state.chat.form.error.clone().expect("it says why");
+        assert!(
+            error.contains("http://not a host/v1/contract/web/"),
+            "{error}"
+        );
+        assert!(rt.find("form-error").is_some());
+    }
+
+    /// The link room details shares for a public room (and the web UI's), pasted into the join
+    /// dialog: it is read as a room link and opened in River in the browser, which is where a
+    /// room anyone can join is joined, not refused as "not a valid invite code". A room in the
+    /// list is opened.
+    #[test]
+    fn a_pasted_room_link_is_opened_not_refused() {
+        let _node = address::use_authority_in_test("192.168.1.20:7600");
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        let elsewhere = bs58::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[21; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .into_string();
+        press(&mut rt, "enter-invite");
+        let link = chat::details_public_room_link(&elsewhere);
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+        });
+        settle(&mut rt);
+        let chat::JoinPreview::RoomLink { target, name, url } = rt.state.chat.form.join.clone()
+        else {
+            panic!("a room link is not refused: {:?}", rt.state.chat.form.join);
+        };
+        assert_eq!(target, elsewhere);
+        assert_eq!(name, None);
+        assert_eq!(
+            url,
+            format!(
+                "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
+                rooms::grant::RIVER_WEB_APP
+            )
+        );
+        assert!(rt.find("join-note").is_some(), "the note says what to do");
+        assert!(
+            rt.find("join-nickname").is_none(),
+            "no nickname is asked for"
+        );
+        // Enter in the code box joins nothing and refuses nothing.
+        rt.update(|s, _| s.chat.submit_join());
+        assert!(rt.state.chat.outgoing.is_empty());
+        assert_eq!(rt.state.chat.form.error, None);
+        assert!(rt.find("join-room-dialog").is_some());
+
+        // A room in the list is opened by its link.
+        let key = bs58::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[22; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .into_string();
+        rt.update({
+            let key = key.clone();
+            move |s, _| {
+                let mut rooms = s.chat.rooms().to_vec();
+                rooms[2].key = key;
+                s.chat.set_rooms(rooms);
+            }
+        });
+        assert_ne!(rt.state.chat.room().unwrap().key, key);
+        let link = chat::details_public_room_link(&key);
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+        });
+        settle(&mut rt);
+        assert!(matches!(
+            rt.state.chat.form.join,
+            chat::JoinPreview::RoomLink { name: Some(_), .. }
+        ));
+        press(&mut rt, "form-submit");
+        assert!(rt.find("join-room-dialog").is_none());
+        assert_eq!(rt.state.chat.room().unwrap().key, key, "the room is opened");
+        assert!(rt.state.chat.outgoing.is_empty(), "nothing is joined");
+    }
+
     #[test]
     fn the_join_preview_holds_no_part_of_the_invitation() {
         let board = rune::clipboard::memory();

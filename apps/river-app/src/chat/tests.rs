@@ -622,6 +622,30 @@ fn a_room_the_user_cannot_send_in_says_why_and_takes_nothing() {
     assert!(rt.state.chat.outgoing.is_empty());
 }
 
+/// A newcomer is told above the composer what the room keeps of their messages, as the web UI
+/// tells them; a member, or a newcomer who cannot send, is not.
+#[test]
+fn a_newcomer_is_told_the_limit_above_the_composer() {
+    let note = "Newcomers keep their 2 latest messages until a member sponsors them.";
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.newcomer_note = Some(note.into());
+        }
+    });
+    assert!(rt.find("newcomer-note").is_some());
+    assert!(shows(&rt, note));
+    for r in &mut rt.state.chat.rooms {
+        r.send_block = Some("You have been banned.".into());
+    }
+    rt.invalidate();
+    for i in 0..10 {
+        rt.frame(1.0 + f64::from(i) * 0.1);
+    }
+    assert!(rt.find("newcomer-note").is_none());
+    let members = node_rooms(|_| {});
+    assert!(members.find("newcomer-note").is_none());
+}
+
 #[test]
 fn reply_edit_delete_and_react_become_commands() {
     let mut rt = node_rooms(|_| {});
@@ -8192,17 +8216,20 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
     // Every state of the proof shows what waits for it, what it is doing, and Cancel.
     use super::model::Proof;
     for (i, (proof, says)) in [
-        (Proof::Starting, "Starting the proof of work to rejoin"),
+        (Proof::Starting, "Rejoining: proving you are not a bot"),
         (
             Proof::Paused(17),
             "paused until River reconnects: about 17% done",
         ),
         (
             Proof::BehindAnotherRoom,
-            "Waiting for another room's proof of work to finish first",
+            "Rejoining starts when another room finishes rejoining",
         ),
         (Proof::WaitingForConnection, "starts once River reconnects"),
-        (Proof::Working(42), "about 42%"),
+        (
+            Proof::Working(42),
+            "Rejoining: proving you are not a bot (about 42%)",
+        ),
     ]
     .into_iter()
     .enumerate()

@@ -650,3 +650,64 @@ fn a_generated_nickname_is_cut_to_the_limit_with_a_fixed_fallback() {
     );
     assert_eq!(fit_nickname("x", &cfg(0)), None);
 }
+
+// A pasted room link ------------------------------------------------------------------------
+
+const ROOM_KEY: &str = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4";
+
+#[test]
+fn a_room_link_is_read_in_every_form_river_shares() {
+    for pasted in [
+        format!(
+            "https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?room={ROOM_KEY}"
+        ),
+        format!(
+            "  http://127.0.0.1:7509/v1/contract/web/raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?room={ROOM_KEY}\n"
+        ),
+        format!("freenet:raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?room={ROOM_KEY}"),
+        format!("?room={ROOM_KEY}"),
+        format!("https://example.org/?x=1&room={ROOM_KEY}#top"),
+    ] {
+        assert_eq!(
+            room_link_target(&pasted).as_deref(),
+            Some(ROOM_KEY),
+            "{pasted}"
+        );
+    }
+    // A short handle (16 bytes) is a room link too; the browser resolves it.
+    let handle = bs58::encode([7u8; 16]).into_string();
+    assert_eq!(
+        room_link_target(&format!("?room={handle}")).as_deref(),
+        Some(handle.as_str())
+    );
+}
+
+#[test]
+fn what_is_not_a_room_link_is_not_read_as_one() {
+    for pasted in [
+        String::new(),
+        ROOM_KEY.to_owned(),
+        "?room=".to_owned(),
+        "?room=notbase58!!".to_owned(),
+        format!("?room={ROOM_KEY}x"),
+        format!("?room={ROOM_KEY}/extra"),
+        "?room=3mJr7AoUXx2Wqd".to_owned(),
+        // An invitation link is an invitation, whatever else it carries.
+        format!("https://example.org/?invitation=3mJr7AoUXx2Wqd&room={ROOM_KEY}"),
+        format!("?room={ROOM_KEY}{}", " ".repeat(2000)) + "x",
+    ] {
+        assert_eq!(room_link_target(&pasted), None, "{pasted:?}");
+    }
+}
+
+#[test]
+fn a_room_link_opens_river_on_the_users_own_node() {
+    let _node = crate::address::use_authority_in_test("192.168.1.20:7600");
+    assert_eq!(
+        room_link_on_node(ROOM_KEY),
+        format!(
+            "http://192.168.1.20:7600/v1/contract/web/{}/?room={ROOM_KEY}",
+            crate::rooms::grant::RIVER_WEB_APP
+        )
+    );
+}

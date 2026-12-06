@@ -832,7 +832,7 @@ const RIVER_WEB_APP: &str = include_str!("../../../../published-contract/contrac
 /// The web UI's public link for the room with this owner key (base58):
 /// `https://freenet.org/open#<River web app id>/?room=<owner key>`, as
 /// `public_room::link_for` builds it.
-pub(super) fn public_room_link(owner_key: &str) -> String {
+pub(crate) fn public_room_link(owner_key: &str) -> String {
     format!(
         "https://freenet.org/open#{}/?room={owner_key}",
         RIVER_WEB_APP.trim()

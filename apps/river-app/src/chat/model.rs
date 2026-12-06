@@ -429,6 +429,10 @@ pub struct Room {
     pub ban_preview: std::collections::HashMap<String, BanPreview>,
     /// Whether you already have the most deputies a member can have, so nobody more can be added.
     pub deputies_full: bool,
+    /// For a newcomer (admitted by proof of work, not yet sponsored): what the room keeps of
+    /// their messages and until when, in the web UI's words (`newcomer_limit.rs`), shown above
+    /// the composer. `None` for everyone else.
+    pub newcomer_note: Option<String>,
     pub details: Details,
     /// For rooms read from the node: each message's reply wrapper, by key, exactly as sending
     /// builds it. A key missing from it is a message the node no longer shows, which a reply
@@ -935,6 +939,7 @@ mod tests {
             ban_offers: Default::default(),
             ban_preview: Default::default(),
             deputies_full: false,
+            newcomer_note: None,
             wraps: None,
             details: Details::default(),
         };

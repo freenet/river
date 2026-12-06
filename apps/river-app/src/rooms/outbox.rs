@@ -4325,6 +4325,9 @@ impl Outbox {
             }
         }
         view.nickname_block = (rejoin(room).0.is_some() || pruned).then(|| PRUNED.to_owned());
+        view.newcomer_note = (participation(room) == Err(Blocked::Newcomer))
+            .then(|| newcomer_note(&room.stored.room_state.configuration.configuration))
+            .flatten();
         // A change to your deputies is a change to your record: the room must take it, and it
         // must have a nickname to carry over.
         view.deputy_block = view.send_block.clone().or_else(|| {
@@ -4385,6 +4388,24 @@ impl Outbox {
             waiting,
         })
     }
+}
+
+/// What a newcomer is told above the composer: how many of their messages the room keeps
+/// until a member sponsors them. Word for word the web UI's `newcomer_limit::newcomer_note`,
+/// with its allowance (the room's newcomer quota, at most what one author keeps). `None` when
+/// the room has no open admission.
+pub fn newcomer_note(
+    config: &river_core::room_state::configuration::Configuration,
+) -> Option<String> {
+    let allowance = config.public_admission.as_ref().map(|p| {
+        p.quota(config.max_recent_messages)
+            .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR)
+    })?;
+    Some(match allowance {
+        0 => "This room keeps no messages from newcomers until a member sponsors them.".to_owned(),
+        1 => "Newcomers keep their latest message until a member sponsors them.".to_owned(),
+        n => format!("Newcomers keep their {n} latest messages until a member sponsors them."),
+    })
 }
 
 /// `room` with what is on its way applied, the pending message rows, the notices, the pending

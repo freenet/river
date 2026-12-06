@@ -92,6 +92,8 @@ test("cancelling the ban, or pressing Escape, bans nobody", async ({ page }) => 
   await expect(dialog).toHaveCount(0);
   await page.getByTestId("newcomer-ban-button").click();
   await expect(dialog).toBeVisible();
+  // Escape at once, before focus has moved into the dialog (that happens a
+  // moment after it opens): it must still close it.
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   // Nothing happened: no toast, and the newcomer is still listed.

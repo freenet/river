@@ -221,6 +221,26 @@ fn InviteMemberBody(is_active: Signal<bool>, room: Memo<Option<RoomData>>) -> El
                 }
             }
         }
+        // Not an error to retry: a newcomer cannot invite until sponsored.
+        Some(Err(err))
+            if err.as_str()
+                == crate::components::members::invitation_builder::NEWCOMER_CANNOT_INVITE =>
+        {
+            rsx! {
+                div { class: "text-center py-8",
+                    p {
+                        "data-testid": "invite-member-newcomer",
+                        class: "text-text mb-4",
+                        "{err}"
+                    }
+                    button {
+                        class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text rounded-lg transition-colors",
+                        onclick: move |_| is_active.set(false),
+                        "Close"
+                    }
+                }
+            }
+        }
         Some(Err(err)) => {
             rsx! {
                 div { class: "text-center py-8",

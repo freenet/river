@@ -53,6 +53,8 @@ test("the composer is enabled and Send before admission queues, then posts exact
   // No Join button, no read-only label: a visitor just writes.
   await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
   await expect(page.getByTestId("viewed-room")).not.toContainText("read-only");
+  // What the first message does is said before Send, not discovered after it.
+  await expect(page.getByTestId("viewed-room-composer-note")).toHaveText("Your first message joins you.");
 
   await composer.fill("Hello from a visitor");
   await sendFirst(page);
@@ -367,6 +369,8 @@ test("while the solve is pending the queued message shows the delay, progress, k
   await expect(progress).toContainText("Keep this tab open: a phone may pause a hidden tab.");
   await expect(progress).not.toContainText(/proof|bot|bits|hash/i);
   await expect(page.getByTestId("viewed-room-join-cancel")).toBeVisible();
+  // "Your first message joins you." no longer applies once it is on its way.
+  await expect(page.getByTestId("viewed-room-composer-note")).not.toContainText("joins you");
 
   await callRiverTest(page, "holdSolver", false);
   await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
@@ -400,6 +404,23 @@ test("a queued message is shown as pending and is not lost when the join is canc
   // Nothing was posted and the visitor is not a member.
   await expect(page.getByTestId("viewed-room")).toBeVisible();
   await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
+
+  // Typing again does not undo the cancel behind their back: the proof waits
+  // for Send. (The start on interaction is deferred to a timer; two frames
+  // and a timer tick are past it.)
+  const composer = page.getByTestId("viewed-room-composer");
+  await composer.focus();
+  await composer.pressSequentially(" again");
+  await page.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50))),
+      ),
+  );
+  expect(await callRiverTest(page, "joinPhase")).toBe("idle");
+  // Send does start it (the name was asked at the first send).
+  await page.getByTestId("viewed-room-send").click();
+  await expect.poll(() => callRiverTest(page, "joinPhase")).toBe("solving");
   expect(panics).toEqual([]);
 });
 
@@ -474,8 +495,16 @@ for (const forget of [false, true]) {
     expect(await callRiverTest(page, "roomMessageCount", "Joined")).toBe(0);
     await expect(page.getByTestId("send-message-button")).toHaveCount(0);
     await expect(page.getByTestId("viewed-room-join-idle")).toContainText("newer activity pushed yours out");
+    // Nothing to press before writing: no Rejoin button, and the proof waits
+    // for the first keystroke so the note stays up until then.
+    await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
+    expect(await callRiverTest(page, "joinPhase")).toBe("idle");
 
+    await callRiverTest(page, "holdSolver", true);
     await page.getByTestId("viewed-room-composer").fill("Back again");
+    // Typing started the re-admission (a held proof is Ready at once).
+    await expect.poll(() => callRiverTest(page, "joinPhase")).not.toBe("idle");
+    await callRiverTest(page, "holdSolver", false);
     await page.getByTestId("viewed-room-send").click();
     // It posts once, under the same identity, and the composer returns.
     await expect.poll(() => callRiverTest(page, "roomMessageCount", "Back again"), { timeout: 30_000 }).toBe(1);

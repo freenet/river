@@ -1562,6 +1562,17 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             column = column.child(bar);
         }
     }
+    // A newcomer is told what the room keeps of their messages before it drops one, as the web
+    // UI tells them above its composer.
+    if can_send && let Some(note) = &room.newcomer_note {
+        column = column.child(
+            label(note.clone(), st::SMALL, p.text_muted)
+                .key("newcomer-note")
+                .wrap()
+                .w_full()
+                .px(4.0),
+        );
+    }
     if chat.emoji_open && can_send {
         column = column.child(emoji_panel(chat, p, k));
     }
@@ -1642,21 +1653,20 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
                 .child(
                     label(
                         match proof {
-                            Proof::Starting => "Starting the proof of work to rejoin".to_owned(),
+                            // In the web UI's plain words ("proving you are not a bot"),
+                            // not "proof of work".
+                            Proof::Starting => "Rejoining: proving you are not a bot".to_owned(),
                             Proof::Working(percent) => {
-                                format!("Working on the proof of work to rejoin: about {percent}%")
+                                format!("Rejoining: proving you are not a bot (about {percent}%)")
                             }
                             Proof::Paused(percent) => format!(
-                                "The proof of work to rejoin is paused until River reconnects: \
-                                 about {percent}% done"
+                                "Rejoining is paused until River reconnects: about {percent}% done"
                             ),
                             Proof::BehindAnotherRoom => {
-                                "Waiting for another room's proof of work to finish first"
-                                    .to_owned()
+                                "Rejoining starts when another room finishes rejoining".to_owned()
                             }
                             Proof::WaitingForConnection => {
-                                "The proof of work to rejoin starts once River reconnects"
-                                    .to_owned()
+                                "Rejoining starts once River reconnects".to_owned()
                             }
                         },
                         st::SMALL,

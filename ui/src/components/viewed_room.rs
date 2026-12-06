@@ -814,7 +814,7 @@ fn PublicRoomView(
                 JoinComposer {
                     key: "{crate::public_room::owner_key_b58(&owner)}",
                     owner_vk: owner,
-                    note: String::new(),
+                    note: note.to_string(),
                     readmit: false,
                 }
             }
@@ -1112,7 +1112,7 @@ fn solving_line(phase: &JoinPhase, raised: bool, readmit: bool) -> Option<String
             "Room security was raised; confirming you're human. You can keep writing.".to_string()
         }
         (true, false) => format!(
-            "Joining: proving you are not a bot ({pct:\u{a0}>3}%). You can keep writing. Keep this tab open: a phone may pause a hidden tab."
+            "Rejoining: proving you are not a bot (about\u{a0}{pct:\u{a0}>2}%). You can keep writing. Keep this tab open: a phone may pause a hidden tab."
         ),
         (false, true) => format!(
             "The room asked for a longer wait while you were queued ({pct:\u{a0}>3}%). Keep this tab open: a phone may pause a hidden tab."
@@ -1126,13 +1126,18 @@ fn solving_line(phase: &JoinPhase, raised: bool, readmit: bool) -> Option<String
 /// The composer of a public room that admits by proof of work. A visitor just
 /// types and sends: the proof starts on the first focus or keystroke, and a
 /// message sent before it is done waits, shown as pending above, and posts
-/// when it completes. A re-admitted member (`readmit`) keeps the Rejoin button.
+/// when it completes. A member the room pruned (`readmit`) rejoins the same
+/// way: the proof starts on their first keystroke, and their next message
+/// rejoins. After Cancel, typing does not start it again until Send, or until
+/// the user leaves the room and comes back.
 #[component]
 pub(crate) fn JoinComposer(
     owner_vk: ed25519_dalek::VerifyingKey,
     note: String,
     #[props(default = false)] readmit: bool,
 ) -> Element {
+    // Keyed by room: dropped when the user moves to another room.
+    use_drop(move || public_join::forget_cancel(owner_vk));
     let mut draft = use_signal(String::new);
     // The display-name prompt: `Some(default)` while it is open. Asked once
     // per composer, at the first message. The message waits (`hold_send`) for
@@ -1241,8 +1246,9 @@ pub(crate) fn JoinComposer(
         }
     };
 
-    // A visitor's first interaction starts the proof; a re-admitted member's
-    // Rejoin button does.
+    // A visitor's first interaction starts the proof. A re-admitted member's
+    // starts on their first keystroke (`oninput`), so the note that explains
+    // the prune stays up until they start writing.
     let wake = move || {
         if !readmit {
             crate::util::defer(move || public_join::start_on_interaction(owner_vk));
@@ -1250,7 +1256,6 @@ pub(crate) fn JoinComposer(
     };
 
     let retryable = matches!(&phase, JoinPhase::Failed(f) if f.retryable());
-    let failed = matches!(phase, JoinPhase::Failed(_));
     let solving = matches!(phase, JoinPhase::Solving { .. });
     // The line under the composer. A visitor's progress sits under the
     // pending message; here they get only the notice and Cancel. A
@@ -1265,7 +1270,7 @@ pub(crate) fn JoinComposer(
             ),
             JoinPhase::Ready => (
                 "viewed-room-join-ready",
-                "Ready. Your first message makes you a member.".to_string(),
+                "Ready. Your next message rejoins the room.".to_string(),
             ),
             JoinPhase::Submitting => ("viewed-room-join-submitting", "Posting...".to_string()),
             JoinPhase::Failed(f) => ("viewed-room-join-error", f.message()),
@@ -1273,13 +1278,19 @@ pub(crate) fn JoinComposer(
     } else {
         match &phase {
             JoinPhase::Failed(f) => ("viewed-room-join-error", f.message()),
-            _ => ("viewed-room-join-status", String::new()),
+            // What the first message does, so Send is not a surprise. The
+            // proof starts on focus, so it shows while that runs too, until a
+            // message is on its way (then the pending message says what happens).
+            JoinPhase::Submitting => ("viewed-room-composer-note", String::new()),
+            _ if !queued_here.is_empty() => ("viewed-room-composer-note", String::new()),
+            _ => ("viewed-room-composer-note", note.clone()),
         }
     };
     let show_cancel = solving && (readmit || !queued_here.is_empty());
     let show_status_line = !status.is_empty() || notice.is_some() || show_cancel;
-    let can_start = readmit && (matches!(phase, JoinPhase::Idle) || retryable);
-    let show_retry = !readmit && retryable;
+    // Only a failure that trying again can fix offers a button: the proof
+    // otherwise starts by itself when the person writes.
+    let show_retry = retryable;
 
     // A re-admitted member's messages wait here: they are not in the room yet.
     let pending = if readmit { queued_here } else { Vec::new() };
@@ -1309,6 +1320,11 @@ pub(crate) fn JoinComposer(
                     oninput: move |evt| {
                         let value = evt.value();
                         public_join::note_draft(owner_vk, &value);
+                        if readmit && !value.trim().is_empty() {
+                            crate::util::defer(move || {
+                                public_join::start_readmit_on_interaction(owner_vk)
+                            });
+                        }
                         draft.set(value);
                         wake();
                     },
@@ -1319,7 +1335,7 @@ pub(crate) fn JoinComposer(
                         }
                     },
                 }
-                if can_start || show_retry {
+                if show_retry {
                     button {
                         r#type: "button",
                         "data-testid": "viewed-room-join",
@@ -1333,7 +1349,7 @@ pub(crate) fn JoinComposer(
                                 }
                             });
                         },
-                        if failed { "Try again" } else { "Rejoin" }
+                        "Try again"
                     }
                 }
                 button {
@@ -1464,6 +1480,41 @@ mod view_tests {
         assert_eq!(member_count_label(1), "1 member");
         assert_eq!(member_count_label(0), "0 members");
         assert_eq!(member_count_label(12), "12 members");
+    }
+}
+
+#[cfg(test)]
+mod rejoin_wording_tests {
+    use super::*;
+
+    /// A pruned member rejoining is told the same thing here and in the desktop
+    /// app (`apps/river-app/src/chat/conversation.rs`, `rejoin_note`). This side
+    /// runs on every pull request, so a change to either copy fails here.
+    #[test]
+    fn rejoin_progress_is_worded_as_in_the_desktop_app() {
+        // The progress clause of the line, with the padding (non-breaking
+        // spaces that keep its width steady) read as one space.
+        let clause = |pct: u64| {
+            let solving = JoinPhase::Solving {
+                tried: pct,
+                expected: 100.0,
+            };
+            let line = solving_line(&solving, false, true).unwrap();
+            let clause = &line[..=line.find(')').expect("a (percent) clause")];
+            clause
+                .split('\u{a0}')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let template = clause(42).replace("42", "{percent}");
+        let desktop = include_str!("../../../apps/river-app/src/chat/conversation.rs");
+        assert!(
+            desktop.contains(&format!("\"{template}\"")),
+            "the desktop app no longer says {template:?}"
+        );
+        // Padded single digits read the same as the desktop's.
+        assert_eq!(clause(7), template.replace("{percent}", "7"));
     }
 }
 
