@@ -2225,9 +2225,10 @@ impl Outbox {
         self.solves_paused.store(paused, Ordering::Relaxed);
     }
 
-    /// Whether a proof of work that rejoins a room is under way (running or paused).
-    pub fn has_solves(&self) -> bool {
-        !self.solves.is_empty()
+    /// Whether a proof of work that rejoins a room is under way (running or paused), or
+    /// anything waits for one: what shows for it depends on the connection.
+    pub fn waits_on_proof(&self) -> bool {
+        !self.solves.is_empty() || self.entries.iter().any(awaits_proof)
     }
 
     /// Whether the proofs of work are paused (tests).
@@ -3002,6 +3003,12 @@ impl Outbox {
             }
             Action::CancelRejoin => {
                 let vk = room.stored.owner_vk;
+                // Only what needs a proof is stopped: a message an entry re-attaches, or one
+                // that is refused, is left to go out or fail on its own. Decided before a proof
+                // found meanwhile is kept, since the user stopped the one they were shown.
+                let stored = self.stored_entry(room);
+                let decided =
+                    super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now());
                 // A proof already found is kept, so a Retry goes out at once.
                 let stopped = match self.solves.remove(&vk) {
                     Some(solve) => {
@@ -3012,7 +3019,7 @@ impl Outbox {
                     }
                     None => false,
                 };
-                if participation(room) != Err(Blocked::Pruned) {
+                if !matches!(decided, Readmit::Solve { .. }) {
                     return stopped;
                 }
                 let mut any = false;
@@ -3099,6 +3106,9 @@ impl Outbox {
         }
         if let Action::Ban { target } = &action {
             let label = BAN_LABEL;
+            // As `bans::build` checks when it signs: a ban needs a listed member, and the reason
+            // is that (a pruned newcomer, say), not the depth check below that follows from it.
+            participation(room).map_err(|b| (label, b.reason().to_owned()))?;
             let target = room
                 .stored
                 .room_state
@@ -4335,7 +4345,8 @@ impl Outbox {
     fn rejoin_view(&self, room: &LiveRoom) -> Option<crate::chat::model::Rejoin> {
         let vk = room.stored.owner_vk;
         let stored = self.stored_entry(room);
-        let note = super::readmit::note(room, stored.as_ref(), self.now())?;
+        let decided = super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now());
+        let note = super::readmit::note(room, stored.as_ref(), &decided)?;
         let waiting: Vec<String> = self
             .entries
             .iter()
@@ -4347,13 +4358,15 @@ impl Outbox {
             })
             .collect();
         use crate::chat::model::Proof;
+        let paused = self.solves_paused.load(Ordering::Relaxed);
         let proof = match self.solves.get(&vk) {
-            Some(s) if self.solves_paused.load(Ordering::Relaxed) => {
-                Some(Proof::Paused(s.progress()))
-            }
+            Some(s) if paused => Some(Proof::Paused(s.progress())),
             Some(s) => Some(Proof::Working(s.progress())),
-            None if waiting.is_empty() => None,
+            // Only a message that needs a proof waits for one: one that an entry re-attaches,
+            // or that is refused, does not.
+            None if waiting.is_empty() || !matches!(decided, Readmit::Solve { .. }) => None,
             None if !self.solves.is_empty() => Some(Proof::BehindAnotherRoom),
+            None if paused => Some(Proof::WaitingForConnection),
             None => Some(Proof::Starting),
         };
         Some(crate::chat::model::Rejoin {

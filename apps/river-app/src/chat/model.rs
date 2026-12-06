@@ -374,6 +374,8 @@ pub enum Proof {
     Paused(u8),
     /// Waiting for another room's proof to finish first (one runs at a time).
     BehindAnotherRoom,
+    /// Not started, and River is not connected to the node: it starts once it is.
+    WaitingForConnection,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

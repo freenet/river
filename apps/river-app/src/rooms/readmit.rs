@@ -183,8 +183,9 @@ const PUSHED_OUT: &str = "The room keeps a limited number of newcomers and their
 
 /// What to tell a pruned newcomer, and what their next message does: the web UI's
 /// `readmit_note`. `None` when the user is not a pruned open member.
-pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, now: SystemTime) -> Option<String> {
-    Some(match decide(room, stored.map(|(e, _)| e), now) {
+/// `decided` is what [`decide`] said for them.
+pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, decided: &Readmit) -> Option<String> {
+    Some(match decided {
         Readmit::NotNeeded => return None,
         Readmit::Attach(_) => format!("{PUSHED_OUT} Your next message rejoins."),
         Readmit::Solve {
@@ -201,7 +202,7 @@ pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, now: SystemTime) -> O
         Readmit::Solve { .. } => {
             format!("{PUSHED_OUT} Your next message rejoins after a short proof of work.")
         }
-        Readmit::Refused(r) => r.text().to_owned(),
+        Readmit::Refused(r) => (*r).text().to_owned(),
     })
 }
 

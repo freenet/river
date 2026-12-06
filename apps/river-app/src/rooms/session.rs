@@ -512,6 +512,8 @@ struct KeepOutbox<'a> {
 
 impl Drop for KeepOutbox<'_> {
     fn drop(&mut self) {
+        // No connection now: a proof of work waits for the next one.
+        self.rooms.outbox.pause_solves(true);
         self.rooms.outbox.requeue();
         *self.outbox = std::mem::take(&mut self.rooms.outbox);
     }
@@ -640,8 +642,9 @@ fn run_with(
                 read_first_retry = false;
                 early_read = pace.early_read;
                 rooms.lost(&err.to_string(), report);
-                // A proof of work under way is paused now (`follow`): show it as paused.
-                if rooms.loaded && rooms.outbox.has_solves() {
+                // A proof of work under way, or one waiting to start, is paused now (`follow`):
+                // show it as paused, or as waiting for a connection.
+                if rooms.loaded && rooms.outbox.waits_on_proof() {
                     rooms.report(LinkStatus::Reconnecting, report);
                 }
                 pause(&mut backoff, pace, stop, &mut || {

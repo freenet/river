@@ -1900,12 +1900,13 @@ fn a_node_that_cannot_check_the_token_yet_is_retried_with_the_same_token() {
     });
     assert_eq!(saved(&dir), Some(GrantToken::new("kept-token".into())));
     node.with(|w| assert_eq!(w.bearers, ["kept-token", "kept-token"]));
-    assert!(
+    // Ready is reported just after the rooms, so it may not be there yet when they are.
+    session.wait_until("the connection is reported ready", || {
         session
             .updates()
             .iter()
             .any(|u| matches!(u, RoomsUpdate::Access(Access::Ready)))
-    );
+    });
 }
 
 #[test]
@@ -11754,6 +11755,8 @@ fn source_of(name: &str) -> String {
 /// Proofs of work that rejoin a room run only while connected: paused before the first
 /// connection, resumed when one starts (`follow_on`), and paused again when it ends (`follow`).
 /// Driving a session through a dropped connection is heavier than this pin of the two calls.
+/// What it cannot catch: a call that is present but never reached (an early `return` in
+/// `follow_on` before it, or a path out of `follow` that skips it), and `KeepOutbox::drop`.
 #[test]
 fn proofs_of_work_run_only_while_connected() {
     assert!(

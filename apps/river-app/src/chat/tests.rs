@@ -8201,6 +8201,7 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
             Proof::BehindAnotherRoom,
             "Waiting for another room's proof of work to finish first",
         ),
+        (Proof::WaitingForConnection, "starts once River reconnects"),
         (Proof::Working(42), "about 42%"),
     ]
     .into_iter()

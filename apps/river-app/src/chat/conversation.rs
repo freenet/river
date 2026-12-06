@@ -1654,6 +1654,10 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
                                 "Waiting for another room's proof of work to finish first"
                                     .to_owned()
                             }
+                            Proof::WaitingForConnection => {
+                                "The proof of work to rejoin starts once River reconnects"
+                                    .to_owned()
+                            }
                         },
                         st::SMALL,
                         p.text_secondary,

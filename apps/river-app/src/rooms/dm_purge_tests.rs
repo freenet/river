@@ -1078,12 +1078,20 @@ fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
         Err(Blocked::Pruned)
     );
 
-    // Asked for while pruned.
+    // Asked for while pruned: refused with the reason.
+    let why = Blocked::Pruned.reason();
     let mut ob = outbox();
-    assert!(ob.send_dm(&pruned, them_id(), "hello").is_err());
-    assert!(ob.purge_dm(&pruned, them_id(), &tokens).is_err());
+    let dm = ob.send_dm(&pruned, them_id(), "hello").unwrap_err();
+    assert!(dm.contains(why), "{dm}");
+    let purge = ob.purge_dm(&pruned, them_id(), &tokens).unwrap_err();
+    assert!(purge.contains(why), "{purge}");
     assert!(ob.command(&pruned, ban.clone()));
     assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
+    let notices = ob.view(&pruned, &|_| 0).notices;
+    assert!(
+        notices.len() == 1 && notices[0].text.contains(why),
+        "the ban: {notices:?}"
+    );
 
     // Asked for while listed, then pruned before it went out.
     let mut ob = outbox();
@@ -1091,7 +1099,6 @@ fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
     ob.purge_dm(&listed, them_id(), &tokens).unwrap();
     assert!(ob.command(&listed, ban));
     assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
-    let why = Blocked::Pruned.reason();
     let vk = pruned.stored.owner_vk;
     let dm = ob.dm_rows(&vk);
     assert!(

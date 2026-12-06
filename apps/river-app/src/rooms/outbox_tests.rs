@@ -6005,3 +6005,41 @@ fn a_raise_after_the_entry_was_seen_is_told_as_one_once_pruned() {
     let note = outbox().view(&room, &minutes).rejoin.expect("a note").note;
     assert!(note.starts_with("Room security was raised."), "{note}");
 }
+
+#[test]
+fn offline_a_message_an_entry_rejoins_shows_no_proof_and_cancel_leaves_it() {
+    let f = Fixture::new();
+    let room = pruned_after_holding(&f, BASE - 50);
+    let mut ob = outbox();
+    ob.pause_solves(true);
+    assert!(ob.command(&room, say("back soon")));
+    let rejoin = ob.view(&room, &minutes).rejoin.expect("the note");
+    assert_eq!(rejoin.proof, None, "no proof is needed");
+    assert!(!ob.command(&room, Action::CancelRejoin), "nothing to stop");
+    assert!(ob.view(&room, &minutes).notices.is_empty());
+    ob.pause_solves(false);
+    let d = next(&mut ob, &room, Instant::now()).expect("goes out once connected");
+    rejoins_with(&f, &room, d, "back soon");
+}
+
+#[test]
+fn offline_a_message_that_needs_a_proof_waits_for_a_connection() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, false);
+    raise_difficulty(&f, &mut room, 30);
+    let mut ob = outbox();
+    ob.pause_solves(true);
+    assert!(ob.command(&room, say("later")));
+    assert!(ob.waits_on_proof(), "reported when the connection drops");
+    let rejoin = ob.view(&room, &minutes).rejoin.expect("the note");
+    assert_eq!(
+        rejoin.proof,
+        Some(crate::chat::model::Proof::WaitingForConnection)
+    );
+    assert_eq!(rejoin.waiting, vec!["later".to_owned()]);
+    ob.pause_solves(false);
+    assert_eq!(
+        ob.view(&room, &minutes).rejoin.unwrap().proof,
+        Some(crate::chat::model::Proof::Starting)
+    );
+}
