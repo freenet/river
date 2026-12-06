@@ -8216,17 +8216,20 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
     // Every state of the proof shows what waits for it, what it is doing, and Cancel.
     use super::model::Proof;
     for (i, (proof, says)) in [
-        (Proof::Starting, "Starting the proof of work to rejoin"),
+        (Proof::Starting, "Rejoining: proving you are not a bot"),
         (
             Proof::Paused(17),
             "paused until River reconnects: about 17% done",
         ),
         (
             Proof::BehindAnotherRoom,
-            "Waiting for another room's proof of work to finish first",
+            "Rejoining starts when another room finishes rejoining",
         ),
         (Proof::WaitingForConnection, "starts once River reconnects"),
-        (Proof::Working(42), "about 42%"),
+        (
+            Proof::Working(42),
+            "Rejoining: proving you are not a bot (about 42%)",
+        ),
     ]
     .into_iter()
     .enumerate()
