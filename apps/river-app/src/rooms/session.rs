@@ -640,6 +640,10 @@ fn run_with(
                 read_first_retry = false;
                 early_read = pace.early_read;
                 rooms.lost(&err.to_string(), report);
+                // A proof of work under way is paused now (`follow`): show it as paused.
+                if rooms.loaded && rooms.outbox.has_solves() {
+                    rooms.report(LinkStatus::Reconnecting, report);
+                }
                 pause(&mut backoff, pace, stop, &mut || {
                     rooms.idle(commands, report)
                 });

@@ -5147,7 +5147,7 @@ fn a_pruned_open_member_is_told_so_and_a_plain_non_member_is_not() {
         "The room keeps a limited number of newcomers and their recent messages, and newer \
          activity pushed yours out. Your next message rejoins after a short proof of work."
     );
-    assert_eq!(rejoin.progress, None);
+    assert_eq!(rejoin.proof, None);
     assert!(view.not_member);
 
     // Never admitted (no stored record): the plain refusal, as before.
@@ -5447,12 +5447,15 @@ fn a_rejoin_proof_shows_its_progress_and_cancel_stops_it_without_sending() {
         "waits for the proof"
     );
     let rejoin = ob.view(&room, &minutes).rejoin.expect("the rejoin note");
-    assert!(rejoin.progress.is_some(), "solving shows progress");
+    assert!(
+        matches!(rejoin.proof, Some(crate::chat::model::Proof::Working(_))),
+        "solving shows progress"
+    );
     assert_eq!(rejoin.waiting, vec!["slow one".to_owned()]);
 
     assert!(ob.command(&room, Action::CancelRejoin));
     let view = ob.view(&room, &minutes);
-    assert_eq!(view.rejoin.as_ref().and_then(|r| r.progress), None);
+    assert_eq!(view.rejoin.as_ref().and_then(|r| r.proof), None);
     assert!(view.rejoin.unwrap().waiting.is_empty());
     assert!(
         view.notices
@@ -5899,6 +5902,12 @@ fn a_proof_under_way_ends_when_the_room_fills_bans_or_re_adds_the_user() {
     assert!(next(&mut ob, &room, Instant::now()).is_none());
     threads_end(&alive);
     assert!(!ob.solving(&vk));
+    let notices = ob.view(&room, &minutes).notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].text.contains("You are banned from this room."),
+        "{notices:?}"
+    );
 
     // Re-added as a member: the message goes out without a proof.
     let (mut room, mut ob, alive) = solving_in(&f, 30, 4);
@@ -5938,9 +5947,19 @@ fn one_proof_runs_at_a_time_across_rooms() {
         !ob.solving(&b.stored.owner_vk),
         "waits for the first room's proof"
     );
+    // It says so, with Cancel (`chat::tests` renders each state), and reports nothing new
+    // while it waits.
+    let rejoin = ob.view(&b, &minutes).rejoin.unwrap();
+    assert_eq!(rejoin.waiting, vec!["in the second room".to_owned()]);
     assert_eq!(
-        ob.view(&b, &minutes).rejoin.unwrap().waiting,
-        vec!["in the second room".to_owned()]
+        rejoin.proof,
+        Some(crate::chat::model::Proof::BehindAnotherRoom)
+    );
+    let mut changed = false;
+    assert!(ob.next_update(&b, Instant::now(), &mut changed).is_none());
+    assert!(
+        !changed,
+        "a room waiting on another's proof reports nothing new"
     );
     assert!(ob.command(&a, Action::CancelRejoin));
     threads_end(&alive);

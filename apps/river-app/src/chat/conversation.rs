@@ -1623,7 +1623,8 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
             .wrap()
             .w_full(),
     );
-    if let Some(percent) = rejoin.progress {
+    if let Some(proof) = rejoin.proof {
+        use crate::chat::model::Proof;
         for text in &rejoin.waiting {
             note = note.child(
                 label(format!("Waiting to send: {text}"), st::SMALL, p.text_muted)
@@ -1640,7 +1641,20 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
                 .items_center()
                 .child(
                     label(
-                        format!("Working on the proof of work to rejoin: about {percent}%"),
+                        match proof {
+                            Proof::Starting => "Starting the proof of work to rejoin".to_owned(),
+                            Proof::Working(percent) => {
+                                format!("Working on the proof of work to rejoin: about {percent}%")
+                            }
+                            Proof::Paused(percent) => format!(
+                                "The proof of work to rejoin is paused until River reconnects: \
+                                 about {percent}% done"
+                            ),
+                            Proof::BehindAnotherRoom => {
+                                "Waiting for another room's proof of work to finish first"
+                                    .to_owned()
+                            }
+                        },
                         st::SMALL,
                         p.text_secondary,
                     )

@@ -1017,3 +1017,101 @@ fn our_own_envelope_reaching_the_room_from_the_network_settles_a_queued_deletion
     assert!(outbox.purge_rows(&owner).is_empty());
     assert!(outbox.is_empty());
 }
+
+/// `room(f)` admitting newcomers by proof of work, with `third()` invited by the user (so the
+/// user may ban them) and the user's own record held, as a member of an open room has.
+fn open_listed(f: &Fixture) -> LiveRoom {
+    use river_core::room_state::provisional::{PowPolicy, PublicRoomPolicy};
+    let mut state = state(f);
+    let mut config = state.configuration.configuration.clone();
+    config.public_admission = Some(PublicRoomPolicy {
+        listed: false,
+        max_provisional: 4,
+        max_provisional_messages: 8,
+        max_provisional_bans: 0,
+        pow: Some(PowPolicy {
+            difficulty_bits: 0,
+            epoch: 1,
+        }),
+    });
+    config.configuration_version += 1;
+    state.configuration = AuthorizedConfigurationV1::new(config, &f.owner);
+    state.members.members[2] = AuthorizedMember::new(
+        Member {
+            owner_member_id: f.owner_id(),
+            invited_by: f.me_id(),
+            member_vk: third().verifying_key(),
+        },
+        &f.me,
+    );
+    let mut stored = f.stored(state);
+    stored.self_member_info = Some(f.nickname(&f.me, "Mia"));
+    LiveRoom::new(stored)
+}
+
+/// `room` with the user no longer listed: the room pruned them.
+fn unlisted(room: &LiveRoom, f: &Fixture) -> LiveRoom {
+    let mut stored = room.stored.clone();
+    stored
+        .room_state
+        .members
+        .members
+        .retain(|m| m.member.member_vk != f.me.verifying_key());
+    LiveRoom::new(stored)
+}
+
+/// A direct message, a deletion and a ban need a listed member: a newcomer the room pruned,
+/// whose next message would rejoin them, is refused them when asking, and what they asked for
+/// while listed fails when it would go out.
+#[test]
+fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
+    let f = Fixture::new();
+    let mut listed = open_listed(&f);
+    let m = deliver(&f, &mut listed, &them(), &f.me, BASE - 20);
+    let tokens = [m.purge_token()];
+    let ban = Action::Ban {
+        target: third_id().to_string(),
+    };
+    let pruned = unlisted(&listed, &f);
+    assert_eq!(
+        crate::rooms::outbox::participation(&pruned),
+        Err(Blocked::Pruned)
+    );
+
+    // Asked for while pruned.
+    let mut ob = outbox();
+    assert!(ob.send_dm(&pruned, them_id(), "hello").is_err());
+    assert!(ob.purge_dm(&pruned, them_id(), &tokens).is_err());
+    assert!(ob.command(&pruned, ban.clone()));
+    assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
+
+    // Asked for while listed, then pruned before it went out.
+    let mut ob = outbox();
+    ob.send_dm(&listed, them_id(), "hello").unwrap();
+    ob.purge_dm(&listed, them_id(), &tokens).unwrap();
+    assert!(ob.command(&listed, ban));
+    assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
+    let why = Blocked::Pruned.reason();
+    let vk = pruned.stored.owner_vk;
+    let dm = ob.dm_rows(&vk);
+    assert!(
+        dm[0]
+            .pending
+            .failed
+            .as_deref()
+            .is_some_and(|t| t.contains(why)),
+        "{dm:?}"
+    );
+    let purge = ob.purge_rows(&vk);
+    assert!(
+        purge[0]
+            .pending
+            .failed
+            .as_deref()
+            .is_some_and(|t| t.contains(why)),
+        "{purge:?}"
+    );
+    let notices = ob.view(&pruned, &|_| 0).notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].text.contains(why), "the ban: {notices:?}");
+}

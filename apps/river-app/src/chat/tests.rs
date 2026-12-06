@@ -8170,7 +8170,7 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
         for r in rooms {
             r.rejoin = Some(Rejoin {
                 note: note.into(),
-                progress: None,
+                proof: None,
                 waiting: Vec::new(),
             });
         }
@@ -8189,17 +8189,37 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
     assert!(rt.state.chat.send());
     rt.state.chat.outgoing.clear();
 
-    for r in &mut rt.state.chat.rooms {
-        r.rejoin = Some(Rejoin {
-            note: note.into(),
-            progress: Some(42),
-            waiting: vec!["back".into()],
-        });
+    // Every state of the proof shows what waits for it, what it is doing, and Cancel.
+    use super::model::Proof;
+    for (i, (proof, says)) in [
+        (Proof::Starting, "Starting the proof of work to rejoin"),
+        (
+            Proof::Paused(17),
+            "paused until River reconnects: about 17% done",
+        ),
+        (
+            Proof::BehindAnotherRoom,
+            "Waiting for another room's proof of work to finish first",
+        ),
+        (Proof::Working(42), "about 42%"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for r in &mut rt.state.chat.rooms {
+            r.rejoin = Some(Rejoin {
+                note: note.into(),
+                proof: Some(proof),
+                waiting: vec!["back".into(), "Your reaction".into()],
+            });
+        }
+        rt.invalidate();
+        rt.frame(1.0 + i as f64);
+        assert!(shows(&rt, says), "{proof:?}");
+        assert!(shows(&rt, "Waiting to send: back"), "{proof:?}");
+        assert!(shows(&rt, "Waiting to send: Your reaction"), "{proof:?}");
+        assert!(rt.find("rejoin-cancel").is_some(), "{proof:?}");
     }
-    rt.invalidate();
-    rt.frame(1.0);
-    assert!(shows(&rt, "about 42%"));
-    assert!(shows(&rt, "Waiting to send: back"));
     press(&mut rt, "rejoin-cancel");
     assert!(
         rt.state

@@ -11686,8 +11686,24 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
     rooms.replace(loaded(vec![reread.clone()]));
     // And once more with a slot that differs, so the room is rebuilt from it.
     reread.invitation_secrets.insert(9, [9; 32]);
-    rooms.replace(loaded(vec![reread]));
+    rooms.replace(loaded(vec![reread.clone()]));
     let live = shown(&rooms, &room).clone();
+    // A rebuild for another identity does not carry it: the entry is this key's.
+    let mut other = Rooms::default();
+    other.replace(loaded(vec![reread.clone()]));
+    assert!(
+        shown(&other, &room).own_entry.is_none(),
+        "the slot alone holds none"
+    );
+    other.list[0].own_entry = live.own_entry.clone();
+    let mut someone_else = reread;
+    // A key the room holds no entry for.
+    someone_else.self_sk = Some(SigningKey::from_bytes(&[99; 32]));
+    other.replace(loaded(vec![someone_else]));
+    assert!(
+        shown(&other, &room).own_entry.is_none(),
+        "another key's entry is not kept"
+    );
     assert_eq!(
         crate::rooms::outbox::participation(&live),
         Err(crate::rooms::outbox::Blocked::Pruned)
@@ -11711,5 +11727,49 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
     assert_eq!(
         info[0].member_info.member_id,
         MemberId::from(&me.verifying_key())
+    );
+}
+
+/// The lines of `body` that are code, not comments, so a pin cannot pass on commented-out code.
+fn code_lines(body: &str) -> String {
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The body of `fn name(` in this module's source, up to the next top-level item.
+fn source_of(name: &str) -> String {
+    let src = include_str!("session.rs");
+    let start = src
+        .find(&format!("\nfn {name}("))
+        .unwrap_or_else(|| panic!("fn {name} is gone"));
+    let end = src[start + 1..]
+        .find("\n}\n")
+        .map_or(src.len(), |e| start + 1 + e);
+    code_lines(&src[start..end])
+}
+
+/// Proofs of work that rejoin a room run only while connected: paused before the first
+/// connection, resumed when one starts (`follow_on`), and paused again when it ends (`follow`).
+/// Driving a session through a dropped connection is heavier than this pin of the two calls.
+#[test]
+fn proofs_of_work_run_only_while_connected() {
+    assert!(
+        Rooms::default().outbox.solves_paused(),
+        "paused before any connection"
+    );
+    let on = source_of("follow_on");
+    let resume = on
+        .find("rooms.outbox.pause_solves(false);")
+        .expect("resumed on a connection");
+    let first_send = on.find("send_updates(").expect("follow_on sends");
+    assert!(resume < first_send, "resumed before anything is sent");
+    let follow = source_of("follow");
+    let call = follow.find("follow_on(").expect("follow runs follow_on");
+    assert!(
+        follow[call..].contains("rooms.outbox.pause_solves(true);"),
+        "paused when the connection ends"
     );
 }

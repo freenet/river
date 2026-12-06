@@ -355,11 +355,25 @@ pub enum Editable {
 pub struct Rejoin {
     /// What their next message does, or why the room will not take them back now.
     pub note: String,
-    /// While the proof of work that rejoins them is solved: how far along, in percent of the
-    /// expected work (held below 100). Cancel stops it.
-    pub progress: Option<u8>,
-    /// Messages waiting for the proof, oldest first.
+    /// Where the proof of work that rejoins them stands, while anything waits for it. Cancel
+    /// stops it.
+    pub proof: Option<Proof>,
+    /// What waits for the proof, oldest first: a message's text, else what it is ("Your
+    /// reaction").
     pub waiting: Vec<String>,
+}
+
+/// Where a rejoin's proof of work stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// Not started yet: it starts on the next send attempt.
+    Starting,
+    /// Being solved: how far along, in percent of the expected work (held below 100).
+    Working(u8),
+    /// Stopped until River is connected to the node again, this far along.
+    Paused(u8),
+    /// Waiting for another room's proof to finish first (one runs at a time).
+    BehindAnotherRoom,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

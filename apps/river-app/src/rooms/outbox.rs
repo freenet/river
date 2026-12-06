@@ -2181,7 +2181,8 @@ impl Default for Outbox {
             takeback_owed: Vec::new(),
             held: HashMap::new(),
             solves: HashMap::new(),
-            solves_paused: Arc::new(AtomicBool::new(false)),
+            // Paused until the first connection: nothing can be sent before one.
+            solves_paused: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -2203,25 +2204,40 @@ impl Outbox {
         crate::signed_time::whole_millis((self.clock)())
     }
 
+    /// An outbox reading `clock`, connected: tests drive [`Self::next_update`] as a connection
+    /// does, so its proofs of work run.
     #[cfg(test)]
     pub fn with_clock(clock: Clock) -> Self {
-        Outbox {
+        let outbox = Outbox {
             clock,
             ..Outbox::default()
-        }
+        };
+        outbox.pause_solves(false);
+        outbox
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Stop every proof of work no message waits for any more (sent, failed, discarded, or its
-    /// room left): dropping a [`super::readmit::Solve`] stops its threads.
     /// Pause the proofs of work while there is no connection, and resume them on one.
     pub fn pause_solves(&self, paused: bool) {
         self.solves_paused.store(paused, Ordering::Relaxed);
     }
 
+    /// Whether a proof of work that rejoins a room is under way (running or paused).
+    pub fn has_solves(&self) -> bool {
+        !self.solves.is_empty()
+    }
+
+    /// Whether the proofs of work are paused (tests).
+    #[cfg(test)]
+    pub(super) fn solves_paused(&self) -> bool {
+        self.solves_paused.load(Ordering::Relaxed)
+    }
+
+    /// Stop every proof of work no message waits for any more (sent, failed, discarded, or its
+    /// room left): dropping a [`super::readmit::Solve`] stops its threads.
     fn retain_solves(&mut self) {
         let entries = &self.entries;
         self.solves
@@ -4320,18 +4336,29 @@ impl Outbox {
         let vk = room.stored.owner_vk;
         let stored = self.stored_entry(room);
         let note = super::readmit::note(room, stored.as_ref(), self.now())?;
-        let waiting = self
+        let waiting: Vec<String> = self
             .entries
             .iter()
             .filter(|e| e.room == vk && awaits_proof(e))
             .filter_map(|e| match &e.intent {
                 Some(Intent::Text { text, .. }) => Some(text.clone()),
-                _ => None,
+                Some(intent) => Some(intent.label().to_owned()),
+                None => None,
             })
             .collect();
+        use crate::chat::model::Proof;
+        let proof = match self.solves.get(&vk) {
+            Some(s) if self.solves_paused.load(Ordering::Relaxed) => {
+                Some(Proof::Paused(s.progress()))
+            }
+            Some(s) => Some(Proof::Working(s.progress())),
+            None if waiting.is_empty() => None,
+            None if !self.solves.is_empty() => Some(Proof::BehindAnotherRoom),
+            None => Some(Proof::Starting),
+        };
         Some(crate::chat::model::Rejoin {
             note,
-            progress: self.solves.get(&vk).map(|s| s.progress()),
+            proof,
             waiting,
         })
     }
@@ -4555,13 +4582,13 @@ fn gate(
         Some(s) if s.is_for(&req, &sk.verifying_key()) => s,
         // None yet, or one for an earlier policy or identity (dropped, so stopped).
         _ => {
-            solves.remove(&vk);
-            *changed = true;
             // One proof at a time across rooms, so being pruned in several rooms does not
-            // multiply the load: this one starts when the other's ends.
-            if !solves.is_empty() {
+            // multiply the load: this one starts when the other's ends. Nothing changed.
+            if solves.keys().any(|k| *k != vk) {
                 return Gate::Wait;
             }
+            solves.remove(&vk);
+            *changed = true;
             return match super::readmit::Solve::start(vk, sk, req, paused.clone()) {
                 Ok(solve) => {
                     solves.insert(vk, solve);
