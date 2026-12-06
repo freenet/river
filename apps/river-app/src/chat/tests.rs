@@ -8159,3 +8159,48 @@ fn crossing_the_history_virtualization_threshold_preserves_messages() {
         "newest message stays visible after shrinking back below the virtualization threshold"
     );
 }
+
+#[test]
+fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof() {
+    use super::model::Rejoin;
+    let note = "The room keeps a limited number of newcomers and their recent messages, and \
+                newer activity pushed yours out. Your next message rejoins after a short proof \
+                of work.";
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.rejoin = Some(Rejoin {
+                note: note.into(),
+                progress: None,
+                waiting: Vec::new(),
+            });
+        }
+    });
+    assert!(shows(&rt, note));
+    assert!(rt.find("rejoin-cancel").is_none(), "nothing to cancel yet");
+    // The composer still takes text: the message is what rejoins.
+    rt.state.chat.composer.replace_text("back");
+    assert!(rt.state.chat.send());
+    rt.state.chat.outgoing.clear();
+
+    for r in &mut rt.state.chat.rooms {
+        r.rejoin = Some(Rejoin {
+            note: note.into(),
+            progress: Some(42),
+            waiting: vec!["back".into()],
+        });
+    }
+    rt.invalidate();
+    rt.frame(1.0);
+    assert!(shows(&rt, "about 42%"));
+    assert!(shows(&rt, "Waiting to send: back"));
+    press(&mut rt, "rejoin-cancel");
+    assert!(
+        rt.state
+            .chat
+            .outgoing
+            .iter()
+            .any(|c| c.action == Action::CancelRejoin),
+        "{:?}",
+        rt.state.chat.outgoing
+    );
+}

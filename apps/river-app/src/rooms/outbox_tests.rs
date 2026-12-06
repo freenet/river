@@ -5112,7 +5112,10 @@ fn a_pruned_open_member_is_told_to_send_a_message_before_changing_their_nickname
             nickname: "X".into(),
         },
     );
-    assert!(next(&mut ob, &room, Instant::now()).is_none(), "nothing sent");
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "nothing sent"
+    );
     let view = ob.view(&room, &minutes);
     assert!(view.send_block.is_none(), "{:?}", view.send_block);
     assert_eq!(view.nickname_block.as_deref(), Some(PRUNED));
@@ -5372,7 +5375,11 @@ fn a_pruned_newcomer_whose_entry_the_raised_difficulty_refuses_solves_a_new_one(
     // The owner raises the difficulty: the held entry (no work) no longer passes.
     raise_difficulty(&f, &mut room, 8);
     assert_eq!(
-        outbox().view(&room, &minutes).rejoin.map(|r| r.note).as_deref(),
+        outbox()
+            .view(&room, &minutes)
+            .rejoin
+            .map(|r| r.note)
+            .as_deref(),
         Some("Room security was raised. Your next message rejoins after a short proof of work.")
     );
     let held = open_room(&f, true).stored.room_state.provisional.entries[0].clone();
@@ -5411,12 +5418,17 @@ fn a_pruned_newcomer_is_told_the_room_is_full_and_nothing_goes_out() {
     let room = pruned_after_holding(&f, BASE + 100_000);
     let mut ob = outbox();
     assert!(ob.command(&room, say("let me in")));
-    assert!(next(&mut ob, &room, Instant::now()).is_none(), "nothing sent");
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "nothing sent"
+    );
     let view = ob.view(&room, &minutes);
     let full = "This room has no free spot for a new person right now. Try again later, or ask \
                 a member for an invitation.";
     assert!(
-        view.notices.iter().any(|n| n.text.contains(full) && n.retry),
+        view.notices
+            .iter()
+            .any(|n| n.text.contains(full) && n.retry),
         "{:?}",
         view.notices
     );
@@ -5430,7 +5442,10 @@ fn a_rejoin_proof_shows_its_progress_and_cancel_stops_it_without_sending() {
     raise_difficulty(&f, &mut room, 30);
     let mut ob = outbox();
     assert!(ob.command(&room, say("slow one")));
-    assert!(next(&mut ob, &room, Instant::now()).is_none(), "waits for the proof");
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "waits for the proof"
+    );
     let rejoin = ob.view(&room, &minutes).rejoin.expect("the rejoin note");
     assert!(rejoin.progress.is_some(), "solving shows progress");
     assert_eq!(rejoin.waiting, vec!["slow one".to_owned()]);
@@ -5446,7 +5461,10 @@ fn a_rejoin_proof_shows_its_progress_and_cancel_stops_it_without_sending() {
         "{:?}",
         view.notices
     );
-    assert!(next(&mut ob, &room, Instant::now()).is_none(), "nothing sent");
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "nothing sent"
+    );
 }
 
 #[test]
@@ -5485,5 +5503,8 @@ fn a_pruned_newcomer_with_a_provisional_ban_is_told_so_and_cannot_send() {
     assert!(view.rejoin.is_none());
     let mut ob = outbox();
     ob.command(&room, say("still here?"));
-    assert!(next(&mut ob, &room, Instant::now()).is_none(), "nothing sent");
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "nothing sent"
+    );
 }

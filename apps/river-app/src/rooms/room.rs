@@ -485,7 +485,10 @@ impl LiveRoom {
             .iter()
             .find(|e| e.provisional.member_vk == vk)
         {
-            self.own_entry = Some((entry.clone(), super::readmit::policy_bits_of(&self.stored.room_state)));
+            self.own_entry = Some((
+                entry.clone(),
+                super::readmit::policy_bits_of(&self.stored.room_state),
+            ));
         }
     }
 

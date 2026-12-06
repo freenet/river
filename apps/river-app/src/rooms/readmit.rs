@@ -23,12 +23,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
 use river_core::room_state::admission::{
     AdmissionRequirements, AdmissionStatus, NeedsAdmissionReason, PowRequirement, PowSolver,
     PowStep, admission_status, check_admission,
 };
 use river_core::room_state::provisional::AuthorizedProvisionalMember;
+use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
 
 use super::outbox::{Blocked, participation};
 use super::room::LiveRoom;
@@ -44,7 +44,7 @@ pub(super) enum Readmit {
     /// Nothing: the user is the owner, listed, held by the room, or not a pruned open member.
     NotNeeded,
     /// Re-attach this entry: it still passes the room's policy and the room would keep it.
-    Attach(AuthorizedProvisionalMember),
+    Attach(Box<AuthorizedProvisionalMember>),
     /// A fresh proof of work for this requirement. `policy_changed`: an entry is held but the
     /// room's policy no longer accepts it.
     Solve {
@@ -138,7 +138,7 @@ pub(super) fn decide(
             requirements,
         } => match reason {
             NeedsAdmissionReason::Pruned => match stored {
-                Some(e) => Readmit::Attach(e.clone()),
+                Some(e) => Readmit::Attach(Box::new(e.clone())),
                 // `Pruned` is only given for a stored entry.
                 None => Readmit::Refused(Refusal::NotOpen),
             },
@@ -256,7 +256,10 @@ impl Solve {
                     }
                 });
             if let Err(e) = spawned {
-                crate::diag!("River: a proof-of-work thread did not start: {e}");
+                crate::diag!(
+                    "River: a proof-of-work thread did not start: {}",
+                    crate::diag::scrub(&e)
+                );
             }
         }
         Solve {

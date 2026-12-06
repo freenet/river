@@ -34,6 +34,12 @@
 //!   the room itself allows (it admits any version it has a record of).
 //!   A message written as an identity the room no longer uses is never sent under the new one.
 //!
+//! - **Rejoining an open room.** A newcomer the room pruned posts as before; their message
+//!   carries the entry that rejoins them: the one this app holds when the room's policy still
+//!   accepts it, else a fresh proof of work solved first (the message waits for it, in order,
+//!   and Cancel fails it with Retry). The room being full fails it with the web UI's words. As
+//!   the web UI's `readmit_note` and riverctl's `attachment_for_send` ([`super::readmit`]).
+//!
 //! - **Your nickname.** A new signed `member_info` record (`Action::SetNickname`), as the web UI's
 //!   `NicknameField` builds it: sealed under the room's current secret in a private room (a
 //!   private room with no secret here refuses, freenet/river#299), signed with your key, at one
@@ -900,6 +906,7 @@ fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<Authori
 }
 
 /// The update that publishes `messages` in `room`, re-adding the member first if needed.
+#[cfg(test)]
 pub(super) fn delta(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> ChatRoomStateV1Delta {
     delta_with(room, messages, None)
 }
@@ -3419,7 +3426,7 @@ impl Outbox {
                             now,
                             changed,
                         ) {
-                            Gate::Go(admit) => entry.admit = admit,
+                            Gate::Go(admit) => entry.admit = admit.map(|e| *e),
                             // Nothing of this room goes out before it: one update at a time, in
                             // order.
                             Gate::Wait => return None,
@@ -4342,7 +4349,7 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
             let stored = ctx.stored.as_ref().map(|(e, _)| e);
             match super::readmit::decide(room, stored, entry.time) {
                 Readmit::NotNeeded => entry.admit = None,
-                Readmit::Attach(e) => entry.admit = Some(e),
+                Readmit::Attach(e) => entry.admit = Some(*e),
                 // Waits for its proof of work, which `next_update` starts.
                 Readmit::Solve { .. } => {
                     entry.admit = None;
@@ -4373,7 +4380,7 @@ fn is_message_entry(entry: &Entry) -> bool {
 /// What an unsent message of a newcomer the room pruned waits for.
 enum Gate {
     /// Send it, with this entry (or none: the room no longer needs one).
-    Go(Option<AuthorizedProvisionalMember>),
+    Go(Option<Box<AuthorizedProvisionalMember>>),
     /// Its proof of work is being solved.
     Wait,
     Fail(String),

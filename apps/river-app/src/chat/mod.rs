@@ -1657,6 +1657,14 @@ impl Chat {
         }
     }
 
+    /// Stop the proof of work that would rejoin the open room; what waits for it is shown as not
+    /// sent, with Retry.
+    pub fn cancel_rejoin(&mut self) {
+        if let Some(key) = self.room().map(|r| r.key.clone()) {
+            self.emit(key, Action::CancelRejoin);
+        }
+    }
+
     /// Send a failed message or action in the open room again.
     pub fn retry(&mut self, entry: u64) {
         if let Some(key) = self.room().map(|r| r.key.clone()) {
