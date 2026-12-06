@@ -8177,6 +8177,13 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
     });
     assert!(shows(&rt, note));
     assert!(rt.find("rejoin-cancel").is_none(), "nothing to cancel yet");
+    // A reply still says what it replies to, under the note.
+    let theirs = message_of(&rt, false);
+    rt.state.chat.start_reply(&theirs);
+    rt.invalidate();
+    rt.frame(0.5);
+    assert!(rt.find("replying").is_some(), "the reply bar shows");
+    assert!(shows(&rt, note));
     // The composer still takes text: the message is what rejoins.
     rt.state.chat.composer.replace_text("back");
     assert!(rt.state.chat.send());

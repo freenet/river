@@ -1497,6 +1497,7 @@ fn build_config(
 }
 
 /// What a configuration is built on, and at which version.
+#[derive(Clone)]
 struct BuildCtx {
     /// The configuration to apply the owner's changes to: the room's, or one of this app's own
     /// that the node may yet take (sent and not refused), so a change made while another is on
@@ -2209,9 +2210,27 @@ impl Outbox {
         self.entries.is_empty()
     }
 
+    /// Stop every proof of work no message waits for any more (sent, failed, discarded, or its
+    /// room left): dropping a [`super::readmit::Solve`] stops its threads.
+    fn retain_solves(&mut self) {
+        let entries = &self.entries;
+        self.solves
+            .retain(|vk, _| entries.iter().any(|e| e.room == *vk && awaits_proof(e)));
+    }
+
+    /// Whether a proof of work is being solved for `room` (tests).
+    #[cfg(test)]
+    pub(super) fn solving(&self, room: &VerifyingKey) -> bool {
+        self.solves.contains_key(room)
+    }
+
     /// The entry the user would rejoin `room` with: one solved here, else the last one the room
     /// was seen to hold ([`super::readmit::pick`]).
     fn stored_entry(&self, room: &LiveRoom) -> Option<super::readmit::Held> {
+        // Only a newcomer the room pruned rejoins: nothing to check for anyone else.
+        if participation(room) != Err(Blocked::Pruned) {
+            return None;
+        }
         super::readmit::pick(
             room,
             self.held
@@ -2943,14 +2962,12 @@ impl Outbox {
             Action::CancelRejoin => {
                 let vk = room.stored.owner_vk;
                 let stopped = self.solves.remove(&vk).is_some();
+                if participation(room) != Err(Blocked::Pruned) {
+                    return stopped;
+                }
                 let mut any = false;
                 for e in &mut self.entries {
-                    if e.room == vk
-                        && e.status == Status::Queued
-                        && !e.sent
-                        && e.admit.is_none()
-                        && is_message_entry(e)
-                    {
+                    if e.room == vk && awaits_proof(e) {
                         e.status = Status::Failed(REJOIN_CANCELLED.into());
                         any = true;
                     }
@@ -2965,6 +2982,7 @@ impl Outbox {
                 self.entries.retain(|e| {
                     e.id != entry || e.room != room.stored.owner_vk || e.trouble().is_none()
                 });
+                self.retain_solves();
                 return self.entries.len() != before;
             }
             action => self.intent(room, action),
@@ -3309,6 +3327,7 @@ impl Outbox {
         changed: &mut bool,
     ) -> Option<ChatRoomStateV1Delta> {
         let vk = room.stored.owner_vk;
+        self.retain_solves();
         if self.owed.get(&vk).is_some_and(|o| !o.is_empty()) {
             return None;
         }
@@ -3427,9 +3446,30 @@ impl Outbox {
                             changed,
                         ) {
                             Gate::Go(admit) => entry.admit = admit.map(|e| *e),
+                            // Its proof was just found: stamped now and signed again, as the web
+                            // UI stamps a message when its admission goes out (a long solve
+                            // would otherwise date it before newer messages in the room).
+                            Gate::Solved(held) => {
+                                entry.time = crate::signed_time::whole_millis((self.clock)());
+                                let ctx = BuildCtx {
+                                    stored: Some(*held),
+                                    ..ctx.clone()
+                                };
+                                rebuild(entry, room, None, &ctx);
+                                *changed = true;
+                                if entry.status != Status::Queued {
+                                    continue;
+                                }
+                                // The policy moved while it was solved: the next tick solves for
+                                // the new one, and nothing later goes out first.
+                                entry.admit.as_ref()?;
+                            }
                             // Nothing of this room goes out before it: one update at a time, in
-                            // order.
-                            Gate::Wait => return None,
+                            // order. Whatever it was built with no longer passes.
+                            Gate::Wait => {
+                                entry.admit = None;
+                                return None;
+                            }
                             Gate::Fail(why) => {
                                 entry.status = Status::Failed(why);
                                 *changed = true;
@@ -3523,6 +3563,7 @@ impl Outbox {
                 changed = true;
             }
         }
+        self.retain_solves();
         changed
     }
 
@@ -3904,6 +3945,8 @@ impl Outbox {
     pub fn purge_room(&mut self, room: &VerifyingKey, id: ContractInstanceId) {
         self.preview = self.preview.take().filter(|(vk, _)| vk != room);
         self.entries.retain(|e| e.room != *room);
+        self.held.remove(room);
+        self.retain_solves();
         if let Some(owed) = self.owed.remove(room)
             && !owed.is_empty()
         {
@@ -3938,6 +3981,8 @@ impl Outbox {
         self.preview = self.preview.take().filter(|(vk, _)| shown.contains(vk));
         self.entries.retain(|e| shown.contains(&e.room));
         self.owed.retain(|room, _| shown.contains(room));
+        self.held.retain(|room, _| shown.contains(room));
+        self.retain_solves();
     }
 
     /// `room` with what is on its way applied, which entries show as rows (by message key),
@@ -4192,13 +4237,7 @@ impl Outbox {
         let waiting = self
             .entries
             .iter()
-            .filter(|e| {
-                e.room == vk
-                    && e.status == Status::Queued
-                    && !e.sent
-                    && e.admit.is_none()
-                    && is_message_entry(e)
-            })
+            .filter(|e| e.room == vk && awaits_proof(e))
             .filter_map(|e| match &e.intent {
                 Some(Intent::Text { text, .. }) => Some(text.clone()),
                 _ => None,
@@ -4377,10 +4416,20 @@ fn is_message_entry(entry: &Entry) -> bool {
     ) && !entry.messages.is_empty()
 }
 
+/// Whether `entry` is an unsent message waiting for the proof of work that rejoins its room.
+fn awaits_proof(entry: &Entry) -> bool {
+    entry.status == Status::Queued
+        && !entry.sent
+        && entry.admit.is_none()
+        && is_message_entry(entry)
+}
+
 /// What an unsent message of a newcomer the room pruned waits for.
 enum Gate {
     /// Send it, with this entry (or none: the room no longer needs one).
     Go(Option<Box<AuthorizedProvisionalMember>>),
+    /// Its proof of work was just found (kept in `held`): build it again with it, stamped now.
+    Solved(Box<super::readmit::Held>),
     /// Its proof of work is being solved.
     Wait,
     Fail(String),
@@ -4422,9 +4471,15 @@ fn gate(
         Some(s) if s.is_for(&req, &sk.verifying_key()) => s,
         // None yet, or one for an earlier policy or identity (dropped, so stopped).
         _ => {
-            solves.insert(vk, super::readmit::Solve::start(vk, sk, req));
+            solves.remove(&vk);
             *changed = true;
-            return Gate::Wait;
+            return match super::readmit::Solve::start(vk, sk, req) {
+                Ok(solve) => {
+                    solves.insert(vk, solve);
+                    Gate::Wait
+                }
+                Err(why) => Gate::Fail(why),
+            };
         }
     };
     let Some(found) = solve.poll() else {
@@ -4436,13 +4491,7 @@ fn gate(
     solves.remove(&vk);
     held.insert(vk, found.clone());
     *changed = true;
-    match super::readmit::decide(room, Some(&found.0), time) {
-        Readmit::NotNeeded => Gate::Go(None),
-        Readmit::Attach(e) => Gate::Go(Some(e)),
-        Readmit::Refused(r) => Gate::Fail(r.text().into()),
-        // The policy moved while it was solved: the next tick solves for the new one.
-        Readmit::Solve { .. } => Gate::Wait,
-    }
+    Gate::Solved(Box::new(found))
 }
 
 #[cfg(test)]

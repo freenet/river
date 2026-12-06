@@ -5408,6 +5408,10 @@ fn a_pruned_newcomer_this_app_never_saw_held_solves_a_proof_and_rejoins() {
     let mut ob = outbox();
     assert!(ob.command(&room, say("hello again")));
     let d = next_solved(&mut ob, &room);
+    // Stamped when its proof was found, not when it was written (the outbox clock moves a second
+    // each read), as the web UI stamps a message when its admission goes out.
+    let written = SystemTime::from(d.recent_messages.as_ref().unwrap()[0].message.time);
+    assert!(written > at(BASE), "{written:?}");
     rejoins_with(&f, &room, d, "hello again");
 }
 
@@ -5507,4 +5511,70 @@ fn a_pruned_newcomer_with_a_provisional_ban_is_told_so_and_cannot_send() {
         next(&mut ob, &room, Instant::now()).is_none(),
         "nothing sent"
     );
+}
+
+#[test]
+fn cancel_stops_a_proof_for_a_message_built_with_an_entry_that_went_stale() {
+    let f = Fixture::new();
+    let built = pruned_after_holding(&f, BASE - 20);
+    let mut ob = outbox();
+    // Built while the stored entry still passes: it carries it.
+    assert!(ob.command(&built, say("written before the raise")));
+    let mut room = built.clone();
+    raise_difficulty(&f, &mut room, 30);
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "waits for a new proof"
+    );
+    assert!(ob.solving(&room.stored.owner_vk));
+    assert_eq!(
+        ob.view(&room, &minutes).rejoin.unwrap().waiting,
+        vec!["written before the raise".to_owned()]
+    );
+    assert!(ob.command(&room, Action::CancelRejoin));
+    assert!(!ob.solving(&room.stored.owner_vk));
+    assert!(
+        ob.view(&room, &minutes)
+            .notices
+            .iter()
+            .any(|n| n.text.contains(REJOIN_CANCELLED)),
+        "the message is failed, not left to start another proof"
+    );
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    assert!(!ob.solving(&room.stored.owner_vk), "no new proof started");
+}
+
+#[test]
+fn a_proof_stops_when_its_room_is_left_its_message_discarded_or_river_moves_on() {
+    let f = Fixture::new();
+    let slow = || {
+        let mut room = open_room(&f, false);
+        raise_difficulty(&f, &mut room, 30);
+        let mut ob = outbox();
+        assert!(ob.command(&room, say("waiting")));
+        assert!(next(&mut ob, &room, Instant::now()).is_none());
+        assert!(ob.solving(&room.stored.owner_vk));
+        (room, ob)
+    };
+    let (room, mut ob) = slow();
+    ob.purge_room(&room.stored.owner_vk, room.contract_id());
+    assert!(!ob.solving(&room.stored.owner_vk), "left");
+
+    let (room, mut ob) = slow();
+    ob.keep_rooms(&HashSet::new());
+    assert!(!ob.solving(&room.stored.owner_vk), "no longer shown");
+
+    let (room, mut ob) = slow();
+    assert!(ob.fail_queued("River moved on."));
+    assert!(!ob.solving(&room.stored.owner_vk), "nothing waits any more");
+
+    // Retry starts it again; Discard of the failed message stops it.
+    let entry = ob.view(&room, &minutes).notices[0].entry;
+    assert!(ob.command(&room, Action::Retry { entry }));
+    assert!(next(&mut ob, &room, Instant::now()).is_none());
+    assert!(ob.solving(&room.stored.owner_vk), "retried");
+    assert!(ob.command(&room, Action::CancelRejoin));
+    let entry = ob.view(&room, &minutes).notices[0].entry;
+    assert!(ob.command(&room, Action::Discard { entry }));
+    assert!(!ob.solving(&room.stored.owner_vk));
 }

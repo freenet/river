@@ -1554,10 +1554,13 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .w_full()
                 .px(4.0),
         );
-    } else if let Some(rejoin) = &room.rejoin {
-        column = column.child(rejoin_note(rejoin, p));
-    } else if let Some(bar) = mode_bar(chat, room, p) {
-        column = column.child(bar);
+    } else {
+        if let Some(rejoin) = &room.rejoin {
+            column = column.child(rejoin_note(rejoin, p));
+        }
+        if let Some(bar) = mode_bar(chat, room, p) {
+            column = column.child(bar);
+        }
     }
     if chat.emoji_open && can_send {
         column = column.child(emoji_panel(chat, p, k));

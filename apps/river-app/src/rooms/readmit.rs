@@ -226,8 +226,12 @@ impl std::fmt::Debug for Solve {
 }
 
 impl Solve {
-    /// Start solving `req` for `sk` in `owner_vk`'s room.
-    pub(super) fn start(owner_vk: VerifyingKey, sk: SigningKey, req: PowRequirement) -> Self {
+    /// Start solving `req` for `sk` in `owner_vk`'s room, or say why it could not start.
+    pub(super) fn start(
+        owner_vk: VerifyingKey,
+        sk: SigningKey,
+        req: PowRequirement,
+    ) -> Result<Self, String> {
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get().saturating_sub(1))
             .max(1);
@@ -235,6 +239,7 @@ impl Solve {
         let tried = Arc::new(AtomicU64::new(0));
         let (tx, found) = mpsc::channel();
         let member_vk = sk.verifying_key();
+        let mut started = 0;
         for i in 0..threads {
             let (stop, tried, tx) = (stop.clone(), tried.clone(), tx.clone());
             let mut solver = PowSolver::new(&owner_vk, &member_vk, &req, req.difficulty_bits)
@@ -255,14 +260,21 @@ impl Solve {
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                crate::diag!(
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => crate::diag!(
                     "River: a proof-of-work thread did not start: {}",
                     crate::diag::scrub(&e)
-                );
+                ),
             }
         }
-        Solve {
+        if started == 0 {
+            return Err(
+                "This computer could not start the proof of work that rejoins the room. Try again."
+                    .into(),
+            );
+        }
+        Ok(Solve {
             owner_vk,
             sk,
             req,
@@ -270,7 +282,7 @@ impl Solve {
             tried,
             found,
             shown_at: Instant::now(),
-        }
+        })
     }
 
     /// Whether this search is for `req` with `vk`: a new epoch or difficulty, or a new identity,
