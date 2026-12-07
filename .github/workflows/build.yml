@@ -196,7 +196,9 @@ jobs:
       # (`#![cfg(feature = "pq-kem")]` files); without it they are skipped.
       # `ecies-client` adds the X25519-only DM envelope that
       # `pq_state_size_test.rs` measures the post-quantum one against.
-      run: cargo test -p river-core --tests --features pq-kem-randomized,ecies-client
+      # RIVER_EXPECT_PQ_TESTS makes `pq_feature_sentinel_test.rs` fail if the
+      # feature is ever dropped from this line.
+      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --tests --features pq-kem-randomized,ecies-client
 
     - name: Test fork merges never hit the cleanup pass bound
       env:
@@ -257,7 +259,8 @@ jobs:
       # filters (and a second one is a hard "unexpected argument" error).
       # `ecies-randomized` enables `ecies` transitively; `pq-kem-randomized`
       # gates the `pq_kem` and `pq_secrets` tests.
-      run: cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
+      # RIVER_EXPECT_PQ_TESTS: see pq_wire.rs's sentinel test.
+      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
 
     - name: Test river-ui (UI crate unit tests)
       env:
