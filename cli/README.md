@@ -394,18 +394,22 @@ list, or the flag repeated:
 | `messages` | `message`, `edit` | yes |
 | `reactions` | `reaction` | yes |
 | `deletes` | `delete` | yes |
-| `members` | `member_added`, `member_removed` | no |
-| `bans` | `ban_added`, `ban_removed` | no |
-| `nicknames` | `nickname_changed` | no |
 | `config` | `config_changed` | no |
+| `bans` | `ban_added`, `ban_removed` | no |
+| `members` | `member_added`, `member_removed` | no |
+| `nicknames` | `nickname_changed` | no |
 | `all` | every kind above, and kinds added in later releases | no |
 
 Without `--events` the stream prints `messages,reactions,deletes`, exactly the
 output it had before the flag existed; that default will not change. A list
 replaces the default, so `--events members` prints membership changes and no
-messages. Use `--events messages,reactions,deletes,members` to get both. `all`
-grows when a riverctl release adds a kind, so a consumer that rejects unknown
-types should list the kinds it handles instead.
+messages. Use `--events messages,reactions,deletes,members` to get both.
+
+`all` is for people watching a room. A program should not use it: `all` gains
+every kind a later riverctl release adds, so after an automatic upgrade it
+prints event types the program has never seen. A consumer that rejects
+unknown types (River Moderator does) must list the kinds it handles, so new
+kinds never appear in its input unannounced.
 
 The room as it is when the stream starts is not reported: there is no burst of
 `member_added` for the existing roster, and only `-i N` replays messages.
@@ -425,7 +429,7 @@ below, with `message` and `edit` events interleaved in message order.
 | `delete` | A previously-streamed message was deleted | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp` (no `content`) |
 | `reaction` | A surfaced message's reactions changed | `message_id`, `room`, `author`, `author_verifying_key`, `nickname`, `timestamp`, `reactions` (emoji → count), `reactors` (emoji → member IDs) |
 | `config_changed` | The owner changed the room configuration | `room`, `configuration_version`, `previous_configuration_version`, `changed` |
-| `ban_added` | A ban appeared | `room`, `ban_id`, `banned_member`, `banned_member_verifying_key`, `banned_by`, `banned_by_verifying_key`, `banned_at`, `provisional` |
+| `ban_added` | A ban appeared | `room`, `ban_id`, `banned_member`, `banned_member_verifying_key`, `banned_by`, `banned_by_verifying_key`, `banned_at`, `provisional`, `effective` |
 | `ban_removed` | A ban is no longer in the room's ban list | same as `ban_added` |
 | `member_removed` | Someone left the member list | `room`, `member`, `member_verifying_key`, `nickname`, `provisional`, `reason` |
 | `member_added` | Someone joined | `room`, `member`, `member_verifying_key`, `nickname`, `how`, `provisional`, `invited_by`, `invited_by_verifying_key` |
@@ -459,9 +463,21 @@ treating one as an identity. Do not substitute the event's
 
 #### Room events
 
-These come from comparing each new room state with the previous one, so a
-change made and undone between two states is not seen, and only bans carry a
-time of their own (`banned_at`).
+These come from comparing room states, so a change made and undone between two
+reads is not seen, and only bans carry a time of their own (`banned_at`).
+
+A read can return an older state than one already seen: a GET that times out
+falls back to the room's previous contract generation, and a lagging replica
+can answer with an older state. riverctl ignores states from an older
+generation, and compares each new state merged with everything already seen,
+so an older state produces no events (no false `member_removed` followed by a
+`member_added` for the same member).
+
+Nothing is reported for changes made while the stream was not running,
+including the gap while it restarts after River re-keys the room (it exits
+with status 75; see below). A consumer that keeps a roster or ban list from
+these events should reload it with `riverctl member list` each time it
+(re)starts the stream, then apply events from there.
 
 - `how` on `member_added` is `"invited"` (a member invited them; `invited_by`
   names who), `"proof_of_work"` (admitted by proof of work in an open public
@@ -470,21 +486,37 @@ time of their own (`banned_at`).
   the sponsor).
 - `provisional` is `true` for proof-of-work admitted members and for bans of
   them (provisional bans).
-- `reason` on `member_removed` is `"banned"` when a ban in the new state names
-  the member, otherwise `"pruned"` (inactivity, the removal of the member who
-  invited them, or the room's member cap). A banned member therefore usually
-  appears as both `ban_added` and `member_removed`.
+- `reason` on `member_removed` is `"banned"` when a ban that takes effect
+  removes the member: as its target, as someone the target invited (directly
+  or further down), or as one side of a mutual ban. Otherwise it is
+  `"pruned"` (inactivity, or the room's member cap). A banned member therefore
+  usually appears as both `ban_added` and `member_removed`.
+- `effective` on a ban says whether it removes anyone. A ban whose issuer has
+  no authority over the target, or that a mutual ban or an owner ban
+  overrides, stays on the list with `effective: false`. Provisional bans are
+  always effective: the room keeps one only while its issuer may issue it.
+  On `ban_removed` it describes the ban before it went.
 - `ban_removed` usually means the ban fell off the list because of the room's
   `max_user_bans` cap, not that anyone lifted it. `ban_id` is an opaque string
   that matches a `ban_added` to its `ban_removed`.
-- `nickname` and `previous_nickname` are raw and attacker-controlled; `null`
-  means no nickname record. A new member's nickname arrives on `member_added`,
-  not as a `nickname_changed`.
+- `nickname` and `previous_nickname` are raw and attacker-controlled. `null`
+  means the member has no nickname riverctl can read: no record yet, or, in a
+  private room, one riverctl cannot decrypt. An unreadable nickname is never
+  reported as a change, and a nickname re-encrypted under a new room secret
+  is compared decrypted, so it is not a change either.
+- A member's nickname record can arrive in a later update than the member
+  (freenet/river#304). The member is then reported by `member_added` with
+  `nickname: null`, followed by `nickname_changed` with
+  `previous_nickname: null`.
 - `changed` on `config_changed` lists the fields that differ, from
   `privacy_mode`, `name`, `description`, `max_recent_messages`,
   `max_user_bans`, `max_message_size`, `max_nickname_size`, `max_members`,
   `max_room_name`, `max_room_description`, `max_direct_messages` and
-  `public_admission`, or `["other"]` when none of those changed.
+  `public_admission`, or `["other"]` for a field added to the configuration
+  after this list. A re-signed configuration that changes nothing a reader
+  sees (a bare version bump, or the same name re-encrypted) is not reported;
+  neither is a private room's `name` or `description` that riverctl cannot
+  decrypt.
 
 #### `mentions`
 

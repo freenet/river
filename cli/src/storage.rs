@@ -2659,6 +2659,78 @@ mod tests {
         }
     }
 
+    /// Source-grep pin (freenet/river#1178): both stream loops feed the room
+    /// event tracker. Each place a loop seeds its message state also seeds
+    /// the tracker (on the polling path that is twice: at startup, and on the
+    /// first successful poll when the startup fetch failed), each update
+    /// emits once after the message emitters, and every read says which
+    /// contract generation it came from. Dropping any of these is silent: no
+    /// events, or every member reported as new.
+    #[test]
+    fn both_stream_loops_feed_the_room_event_tracker() {
+        let api_src = include_str!("api.rs");
+        let body_of = |start: &str, end: &str| -> &str {
+            api_src
+                .split_once(start)
+                .and_then(|(_, rest)| rest.split_once(end))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
+        };
+        const SEED: &str = "room_events.seed(&room_state, generation_current);";
+        const EMIT: &str = "room_events.emit(";
+        for (name, body, seeds) in [
+            (
+                "stream_messages",
+                body_of("    pub async fn stream_messages(", "\n    fn seed_stream("),
+                2,
+            ),
+            (
+                "subscribe_and_stream",
+                body_of(
+                    "    pub async fn subscribe_and_stream(",
+                    "\n/// Resolve the caller",
+                ),
+                1,
+            ),
+        ] {
+            assert!(
+                body.contains("RoomEventTracker::new(events)"),
+                "{name} must build the tracker from the selection"
+            );
+            assert!(
+                !body.contains("self.get_room(room_owner_key"),
+                "{name} must read through get_room_with_generation, so a state from an \
+                 older generation is never diffed"
+            );
+            assert_eq!(body.matches(SEED).count(), seeds, "{name}: seed points");
+            assert_eq!(body.matches(EMIT).count(), 1, "{name}: one emit per update");
+            let emit = body.find(EMIT).unwrap();
+            let reactions = body
+                .find("Self::emit_reaction_changes(")
+                .expect("the loop emits reactions");
+            assert!(
+                reactions < emit,
+                "{name}: room events follow the message events"
+            );
+            assert!(
+                body[emit..].starts_with("room_events.emit(\n")
+                    && body[emit..body[emit..].find(')').map_or(body.len(), |i| emit + i)]
+                        .contains("generation_current"),
+                "{name}: emit must pass the read's generation"
+            );
+        }
+        // On the polling path each seed follows a message seed.
+        let polling = body_of("    pub async fn stream_messages(", "\n    fn seed_stream(");
+        for (i, _) in polling.match_indices(SEED) {
+            let before = &polling[..i];
+            let last_seed = before.rfind("Self::seed_stream(").expect("a message seed");
+            assert!(
+                !before[last_seed..].contains("Self::emit_"),
+                "the tracker must be seeded where the message state is"
+            );
+        }
+    }
+
     #[test]
     fn test_update_self_nickname_missing_room_is_noop() {
         let (storage, _temp_dir) = create_test_storage();

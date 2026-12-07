@@ -6,11 +6,13 @@ All notable changes to riverctl will be documented in this file.
 
 ### Added
 - `message stream --events <kinds>` chooses which event kinds are printed, from
-  `messages`, `reactions`, `deletes`, `members`, `bans`, `nicknames`, `config` and `all`.
+  `messages`, `reactions`, `deletes`, `config`, `bans`, `members`, `nicknames` and `all`.
   The new kinds emit `member_added` (with `how`: `invited`, `proof_of_work` or
   `sponsored`), `member_removed`, `ban_added`, `ban_removed`, `nickname_changed` and
-  `config_changed`, each with full verifying keys beside the 8-character member IDs. The
-  room as it is when the stream starts is not reported. Without `--events` the output is
+  `config_changed`, each with full verifying keys beside the 8-character member IDs; bans
+  say whether they take `effective`. The room as it is when the stream starts is not
+  reported, and a read that returns an older state (a lagging replica, or the fallback to
+  an older contract generation) reports nothing. Without `--events` the output is
   unchanged (`messages,reactions,deletes`) (freenet/river#1178).
 - `room events <room>`: the same command as `message stream`, under a name that fits
   non-message events. Every event type and its fields are documented under

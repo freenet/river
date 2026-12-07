@@ -3499,6 +3499,22 @@ impl ApiClient {
         room_owner_key: &VerifyingKey,
         subscribe: bool,
     ) -> Result<ChatRoomStateV1> {
+        Ok(self
+            .get_room_with_generation(room_owner_key, subscribe)
+            .await?
+            .0)
+    }
+
+    /// [`Self::get_room`], also saying whether the state came from the room's
+    /// CURRENT contract generation. It may not: when the current contract has
+    /// no state, or its GET times out, the read falls back to an older
+    /// generation. A stream's room-event diff must not compare such a state
+    /// with a newer one (freenet/river#1178).
+    pub async fn get_room_with_generation(
+        &self,
+        room_owner_key: &VerifyingKey,
+        subscribe: bool,
+    ) -> Result<(ChatRoomStateV1, bool)> {
         // Ensure room is migrated to the current contract version before any GET.
         // This handles the case where bundled WASM changed (e.g., after a release)
         // and no other client has migrated the state to the new contract key yet.
@@ -3559,7 +3575,7 @@ impl ApiClient {
         // omits is re-signed and published (best-effort, like the heal above).
         let room_state = self.heal_own_purges(room_owner_key, room_state).await;
 
-        Ok(room_state)
+        Ok((room_state, found_id == *contract_key.id()))
     }
 
     /// Re-publish a DM purge this client signed that `state`'s winning purge
@@ -5901,6 +5917,9 @@ impl ApiClient {
         // Opt-in membership / ban / nickname / config events (`--events`,
         // freenet/river#1178). Inert without the flag: no baseline, no output.
         let mut room_events = crate::stream_events::RoomEventTracker::new(events);
+        // Whether the last state read came from the current contract
+        // generation; room events ignore one that did not.
+        let mut generation_current = true;
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
@@ -5909,7 +5928,13 @@ impl ApiClient {
         // fatal — the loop retries — and until a fetch succeeds the stream simply
         // is not seeded yet; the first successful poll seeds instead of emitting.
         let mut seeded = false;
-        match self.get_room(room_owner_key, false).await {
+        match self
+            .get_room_with_generation(room_owner_key, false)
+            .await
+            .map(|(state, current)| {
+                generation_current = current;
+                state
+            }) {
             Ok(mut room_state) => {
                 let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
                 Self::seed_stream(
@@ -5924,7 +5949,7 @@ impl ApiClient {
                     events,
                 )?;
                 seeded = true;
-                room_events.seed(&room_state);
+                room_events.seed(&room_state, generation_current);
             }
             // Once, on stderr: this used to exit with `-i N`, and it is now a
             // silent retry unless said. Later poll failures stay at `debug!`, as
@@ -5975,7 +6000,13 @@ impl ApiClient {
             // Poll for new + edited messages. emit_new_and_edited re-emits a
             // message whose effective content changed (an edit) and emits ones
             // not seen before; it respects max_messages for NEW messages.
-            match self.get_room(room_owner_key, false).await {
+            match self
+                .get_room_with_generation(room_owner_key, false)
+                .await
+                .map(|(state, current)| {
+                    generation_current = current;
+                    state
+                }) {
                 Ok(mut room_state) if !seeded => {
                     let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
                     Self::seed_stream(
@@ -5990,7 +6021,7 @@ impl ApiClient {
                         events,
                     )?;
                     seeded = true;
-                    room_events.seed(&room_state);
+                    room_events.seed(&room_state, generation_current);
                 }
                 Ok(mut room_state) => {
                     // Decrypt private-room content for display (no-op for public rooms).
@@ -6027,7 +6058,13 @@ impl ApiClient {
                         events,
                         &secrets,
                     )?;
-                    room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
+                    room_events.emit(
+                        &room_state,
+                        generation_current,
+                        room_owner_key,
+                        &format,
+                        &secrets,
+                    )?;
                     if max_messages > 0 && new_message_count >= max_messages {
                         return Ok(());
                     }
@@ -7081,13 +7118,14 @@ impl ApiClient {
             .await?;
         let contract_instance_id = *contract_key.id();
         {
-            let mut room_state = self.get_room(room_owner_key, false).await?;
+            let (mut room_state, generation_current) =
+                self.get_room_with_generation(room_owner_key, false).await?;
             // Decrypt private-room content for display (no-op for public rooms).
             // Must run before the immutable `display_msgs` borrow below.
             let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
             // The starting roster, bans and configuration are the baseline,
             // recorded silently like the seen-message set below.
-            room_events.seed(&room_state);
+            room_events.seed(&room_state, generation_current);
 
             // Determine which messages will be displayed initially (the last N
             // non-deleted). Only these count as "shown" for deletion purposes.
@@ -7310,8 +7348,8 @@ impl ApiClient {
                     // still holds. The delta payload itself is advisory here.
                     let _ = update;
                     drop(web_api); // get_room needs the web_api lock
-                    match self.get_room(room_owner_key, false).await {
-                        Ok(mut room_state) => {
+                    match self.get_room_with_generation(room_owner_key, false).await {
+                        Ok((mut room_state, generation_current)) => {
                             // Decrypt private-room content for display (no-op for public rooms).
                             let secrets =
                                 self.room_display_secrets(room_owner_key, &mut room_state);
@@ -7347,7 +7385,13 @@ impl ApiClient {
                                 events,
                                 &secrets,
                             )?;
-                            room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
+                            room_events.emit(
+                                &room_state,
+                                generation_current,
+                                room_owner_key,
+                                &format,
+                                &secrets,
+                            )?;
                         }
                         Err(e) => {
                             debug!("Failed to fetch room state after notification: {}", e);
