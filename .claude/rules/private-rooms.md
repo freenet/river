@@ -155,18 +155,29 @@ the member-prune path first).
 
 A v2 blob at the current version counts as a v1 blob does. A member who
 has published no post-quantum key gets no blob at a new version
-(freenet/river#43), so at the first rotation after the re-key a member on an
-old client with no recent messages is pruned like any stale member. This is
-accepted (Ian, 2026-12-03): they are not banned, and when they next post
-their client re-adds them and, once updated, publishes its key, so they
-receive secrets from then on. There is deliberately no grace exemption for
-keyless members.
+(freenet/river#43), so the first rotation after the re-key leaves out every
+member whose app has not updated. Such a member is still kept while waiting
+(`RoomSecretsV1::awaiting_post_quantum_recipients`): one holding a v1 blob
+at the newest version any v1 blob is held for (no client seals a v1 blob
+after the switch, so that is the version current at the switch) and no key
+wrap yet. Without it a quiet member would be pruned, and a pruned member of
+a private room cannot rejoin by posting, because posting needs the current
+secret (an earlier note, and Ian's 2026-12-03 acceptance, assumed they
+could; Ian's decision on the exemption is recorded in the PR). Once the
+member's app publishes its key, the owner's back-fill gives a wrap and every
+version, and the ordinary current-version rule applies. A member who was
+already stale before the switch (blobs only below that newest version) is
+pruned as before. Residual: once every holder of the switch version has
+updated, the newest v1 version can fall to an older one held only by such a
+stale member, who is then kept until they update or are banned.
 
 Pinned by `test_member_with_encrypted_secret_survives_cleanup`,
 `test_banned_member_with_encrypted_secret_is_still_pruned`,
 `test_stale_secret_recipient_is_pruned_after_rotation`, and
 `test_ban_race_with_encrypted_secret_converges_to_pruned` in
-`common/src/room_state.rs`.
+`common/src/room_state.rs`, and the switch case by
+`quiet_member_waiting_for_post_quantum_records_is_kept` in
+`common/tests/pq_room_secrets_test.rs`.
 
 ## `member_info` must accompany every membership change
 
