@@ -210,8 +210,9 @@ jobs:
       # the pass counter this test asserts on; it is not in any published
       # build. Own target dir so the changed RUSTFLAGS do not invalidate the
       # main one. `pq-kem-randomized` so the post-quantum mode (`RichPq`)
-      # runs under the counters too.
-      run: RUSTFLAGS="--cfg river_cleanup_counters" cargo test -p river-core --test fork_merge_closure_test --features pq-kem-randomized
+      # runs under the counters too; RIVER_EXPECT_PQ_TESTS fails the step
+      # if that feature is dropped.
+      run: RIVER_EXPECT_PQ_TESTS=1 RUSTFLAGS="--cfg river_cleanup_counters" cargo test -p river-core --test fork_merge_closure_test --features pq-kem-randomized
 
     - name: Test riverctl (CLI crate unit tests, incl. #292 recovery)
       env:

@@ -1688,9 +1688,10 @@ impl RoomData {
         let authorized_info: Option<AuthorizedMemberInfo> =
             if let Some(stored_info) = reusable_stored {
                 // A record cached before freenet/river#43 carries no post-quantum key:
-                // republished as it is, the member would get no room secrets and no DMs, and
-                // the update heal that adds the key runs only for the owner. Re-sign it one
-                // version up with the key, as the desktop app's rejoin does.
+                // republished as it is, the member would get no room secrets and no DMs until
+                // a later heal adds the key (on the next load; on every update only on the
+                // owner's device). Re-sign it one version up with the key, as the desktop
+                // app's rejoin does.
                 Some(with_published_kem_key(stored_info, self_sk))
             } else {
                 let member_id = MemberId::from(&self_vk);

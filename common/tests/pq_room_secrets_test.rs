@@ -301,13 +301,63 @@ fn a_v2_blob_at_the_current_version_exempts_from_the_prune() {
     assert!(bare.members.members.is_empty());
 }
 
+/// `has_complete_distribution` counts a v2 blob at the current version, as
+/// it counts a v1 blob, and a member with no blob there is incomplete.
+#[test]
+fn a_complete_distribution_counts_v2_blobs() {
+    let r = room();
+    let mut s = r.base.clone();
+    s.secrets.versions.push(AuthorizedSecretVersionRecord::new(
+        SecretVersionRecordV1 {
+            version: 1,
+            cipher_spec: RoomCipherSpec::Aes256Gcm,
+            created_at: (SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_050)).into(),
+        },
+        &r.o,
+    ));
+    s.secrets.current_version = 1;
+    let keys: Vec<(MemberId, Vec<u8>)> = [&r.o, &r.x]
+        .iter()
+        .map(|k| (id(k), member_kem_public(k).to_bytes()))
+        .collect();
+    let recipients: Vec<(MemberId, Option<&[u8]>)> =
+        keys.iter().map(|(i, k)| (*i, Some(k.as_slice()))).collect();
+    let members: std::collections::HashMap<MemberId, &AuthorizedMember> = s
+        .members
+        .members
+        .iter()
+        .map(|m| (m.member.id(), m))
+        .collect();
+    assert!(
+        !s.secrets.has_complete_distribution(&members),
+        "no blob at the current version"
+    );
+    let d = build_distribution(
+        &r.o,
+        &BTreeMap::from([(0, SECRET), (1, [0x6b; 32])]),
+        &recipients,
+        &s.secrets,
+    );
+    assert!(d.missing_key.is_empty());
+    let s = with(s, &d);
+    assert!(s.secrets.encrypted_secrets.is_empty(), "premise: v2 only");
+    let members: std::collections::HashMap<MemberId, &AuthorizedMember> = s
+        .members
+        .members
+        .iter()
+        .map(|m| (m.member.id(), m))
+        .collect();
+    assert!(s.secrets.has_complete_distribution(&members));
+}
+
 /// The post-quantum switch in a room whose quiet member X has not updated:
 /// version 0 was sealed X25519-only to the owner and X, then the owner's
 /// updated client rotated to version 1, which reaches only members with a
 /// published key, so not X. X has authored nothing and holds no current
 /// secret, so cleanup removes X like any inactive member. A removed member of
 /// a private room cannot rejoin by posting (posting needs the current
-/// secret) and needs a new invitation. Decided by Ian, 2026-12-06, after an
+/// secret); once updated they can rejoin through a direct message, else they
+/// need a new invitation. Decided by Ian, 2026-12-06, after an
 /// exemption was weighed and dropped (private-rooms.md): no contract rule
 /// for the transition.
 #[test]

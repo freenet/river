@@ -133,6 +133,15 @@ thread_local! {
     static PQ_VIOLATIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The fork CI step sets `RIVER_EXPECT_PQ_TESTS=1`: without `pq-kem` the
+/// post-quantum fork modes are compiled out and the step still passes.
+#[test]
+fn the_post_quantum_fork_modes_are_compiled_in_where_ci_expects_them() {
+    if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") && !cfg!(feature = "pq-kem") {
+        panic!("RIVER_EXPECT_PQ_TESTS=1 but river-core was built without pq-kem");
+    }
+}
+
 /// The rules `normalize_pq` promises of every state an apply or merge
 /// produces, checked on the state itself: the convergence laws cannot see a
 /// rule both peers break the same way (a stale-key wrap both keep, a v1 blob
