@@ -988,7 +988,7 @@ fn secrets_for_member_opens_past_a_stale_wrap_listed_first() {
     assert_eq!(
         secrets_for_member(&r.x, &owner_vk, &s),
         BTreeMap::from([(1, NEXT)]),
-        "the first wrap that opens is used"
+        "every wrap is tried, so one sealed to an older key does not hide the secret"
     );
 }
 

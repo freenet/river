@@ -839,6 +839,15 @@ mod tests {
             .iter()
             .any(|m| m.id() == outcome.message_id));
         assert_eq!(state.provisional.entries.len(), 1);
+        // The join's record carries the post-quantum key: without it the
+        // newcomer is sent no room secrets and no direct messages.
+        assert_eq!(
+            state
+                .member_info
+                .kem_public_key_of(MemberId::from(&k.verifying_key())),
+            river_core::pq_kem::published_kem_public_key(&k).as_deref(),
+            "the join publishes the post-quantum key"
+        );
         // The room holds the entry: a send attaches nothing.
         let now = SystemTime::now();
         assert!(

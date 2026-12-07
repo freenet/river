@@ -7,6 +7,8 @@ globs:
   - ui/src/components/direct_messages/**
   - cli/src/commands/dm.rs
   - cli/src/private_room.rs
+  - common/src/pq_dm.rs
+  - apps/river-app/src/rooms/dm_send.rs
 paths:
   - "common/src/room_state/direct_messages.rs"
   - "common/src/ecies.rs"
@@ -14,6 +16,8 @@ paths:
   - "ui/src/components/direct_messages/**"
   - "cli/src/commands/dm.rs"
   - "cli/src/private_room.rs"
+  - "common/src/pq_dm.rs"
+  - "apps/river-app/src/rooms/dm_send.rs"
 ---
 
 # In-Room Direct Messages

@@ -14,6 +14,13 @@ globs:
   - common/tests/private_room_test.rs
   - common/src/room_state/member_info.rs
   - common/src/room_state/member.rs
+  - common/src/pq_secrets.rs
+  - common/src/pq_kem.rs
+  - common/src/pq_wire.rs
+  - common/tests/pq_room_secrets_test.rs
+  - apps/river-app/src/rooms/bans.rs
+  - apps/river-app/src/rooms/outbox.rs
+  - apps/river-app/src/rooms/session.rs
 paths:
   - "common/src/room_state/privacy.rs"
   - "common/src/room_state/secret.rs"
@@ -28,6 +35,13 @@ paths:
   - "common/tests/private_room_test.rs"
   - "common/src/room_state/member_info.rs"
   - "common/src/room_state/member.rs"
+  - "common/src/pq_secrets.rs"
+  - "common/src/pq_kem.rs"
+  - "common/src/pq_wire.rs"
+  - "common/tests/pq_room_secrets_test.rs"
+  - "apps/river-app/src/rooms/bans.rs"
+  - "apps/river-app/src/rooms/outbox.rs"
+  - "apps/river-app/src/rooms/session.rs"
 ---
 
 # Private Room Support
@@ -128,7 +142,9 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
   here (a nickname, or a deputy removed), ties with it, and the contract
   keeps one by signature digest, so the edit can be undone. This is the
   existing concurrent-edit tie between two devices; the upgrade adds one
-  side of it automatically, once per member, at the switch. The desktop app
+  side of it automatically, once per member, at the switch. The web UI's
+  rejoin (`build_rejoin_delta`) does the same when it adds the key to a
+  stored record. The desktop app
   queues no upgrade while an edit of its own is queued or out; a device
   cannot see another device's edit in flight.
 - Accepted residual (Ian, 2026-12-04): an owner the room holds no record
@@ -165,9 +181,16 @@ the member-prune path first).
 A v2 blob at the current version counts as a v1 blob does. A member who
 has published no post-quantum key gets no blob at a new version
 (freenet/river#43), so at the first rotation after the re-key a member on an
-old client with no recent messages is pruned like any stale member. A
-pruned member of a private room cannot rejoin by posting (posting needs the
-current secret, which they no longer receive), so they need a new
+old client with no recent messages is pruned like any stale member. For a
+room whose owner uses the web UI or the desktop app, that rotation comes as
+soon as the owner first loads the updated client (see "What the
+post-quantum layer protects" below), when few other members have updated,
+so in practice every quiet member not yet updated is pruned then. A pruned
+member cannot rejoin by posting in the room (posting needs the current
+secret, which they no longer receive). Once their client is updated they
+can rejoin by sending a direct message, which carries their member entry
+and their post-quantum key (`build_rejoin_delta`); the owner's next
+rotation then gives them every version. Otherwise they need a new
 invitation. Accepted (Ian, 2026-12-06): private rooms are barely used, and
 an exemption that kept such members until their app published its key was
 built, weighed and dropped so the contract carries no transition rule.

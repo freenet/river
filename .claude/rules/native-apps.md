@@ -110,7 +110,7 @@ The public key River's self-update trusts is committed in `apps/desktop/update-p
 
 ## What it shares with the root workspace
 
-It depends on `river-core` (`common/`) by path, with the client-only features `ecies-randomized`, `ecies-client`, `mentions`, `stored-rooms`, `invitation` and `migration`. A change under `common/`, or to the root `Cargo.toml` (river-core inherits versions from it), runs `apps.yml`.
+It depends on `river-core` (`common/`) by path, with the client-only features `ecies-randomized`, `pq-kem-randomized`, `ecies-client`, `mentions`, `stored-rooms`, `invitation`, `migration`, `own-purges` and `admission` (`pq-kem` itself is not client-only: the chat delegate enables it). A change under `common/`, or to the root `Cargo.toml` (river-core inherits versions from it), runs `apps.yml`.
 
 It compiles in three `ui/` files with `include_bytes!`. An edit to any of them runs `apps.yml`; nothing else under `ui/` is read by `apps/`. It also compiles in two registries from the repository root with `include_str!`: `pointer-records.toml` and `legacy_delegates.toml` (the earlier chat delegates it carries rooms over from); `apps.yml` runs for both. The earlier room-contract keys come from river-core's `migration` feature (`common/legacy_room_contracts.toml`).
 
