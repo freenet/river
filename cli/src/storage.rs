@@ -2623,6 +2623,111 @@ mod tests {
         );
     }
 
+    /// Source-grep pin (freenet/river#1178): every stream line for a message
+    /// kind is printed only when that kind is selected, and by the right
+    /// kind. The default selection contains all three
+    /// (`the_default_selection_is_the_original_three_kinds`), so together
+    /// these keep the no-`--events` output what it was. In storage.rs so the
+    /// pinned strings are not satisfied by this test's own source.
+    #[test]
+    fn stream_message_output_is_gated_by_its_own_kind() {
+        let api_src = include_str!("api.rs");
+        for (call, kind, expected) in [
+            ("Self::output_message(", "Messages", 3),
+            ("Self::output_deletion(", "Deletes", 1),
+            ("Self::output_reaction_change(", "Reactions", 1),
+        ] {
+            let gate =
+                format!("if events.contains(crate::stream_events::StreamEventKind::{kind}) {{");
+            let sites: Vec<usize> = api_src.match_indices(call).map(|(i, _)| i).collect();
+            assert_eq!(
+                sites.len(),
+                expected,
+                "{call} call sites changed; re-check the gating"
+            );
+            for i in sites {
+                let before = &api_src[..i];
+                let line_start = before
+                    .rfind(&gate)
+                    .unwrap_or_else(|| panic!("{call} at byte {i} is not behind `{gate}`"));
+                assert!(
+                    !api_src[line_start..i].contains("\n    }"),
+                    "{call} at byte {i} must sit inside its own `{kind}` gate"
+                );
+                assert!(
+                    !api_src[line_start + gate.len()..i].contains("if events.contains("),
+                    "{call} at byte {i} is gated by a different kind"
+                );
+            }
+        }
+    }
+
+    /// Source-grep pin (freenet/river#1178): both stream loops feed the room
+    /// event tracker. Each place a loop seeds its message state also seeds
+    /// the tracker (on the polling path that is twice: at startup, and on the
+    /// first successful poll when the startup fetch failed), and each update
+    /// emits once after the message emitters. Dropping any of these is
+    /// silent: no events, or every member reported as new.
+    #[test]
+    fn both_stream_loops_feed_the_room_event_tracker() {
+        let api_src = include_str!("api.rs");
+        let body_of = |start: &str, end: &str| -> &str {
+            api_src
+                .split_once(start)
+                .and_then(|(_, rest)| rest.split_once(end))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
+        };
+        const SEED: &str = "room_events.seed(&room_state, room_owner_key);";
+        const EMIT: &str = "room_events.emit(";
+        for (name, body, seeds) in [
+            (
+                "stream_messages",
+                body_of("    pub async fn stream_messages(", "\n    fn seed_stream("),
+                2,
+            ),
+            (
+                "subscribe_and_stream",
+                body_of(
+                    "    pub async fn subscribe_and_stream(",
+                    "\n/// Resolve the caller",
+                ),
+                1,
+            ),
+        ] {
+            assert!(
+                body.contains("RoomEventTracker::new(events)"),
+                "{name} must build the tracker from the selection"
+            );
+            assert_eq!(body.matches(SEED).count(), seeds, "{name}: seed points");
+            assert_eq!(body.matches(EMIT).count(), 1, "{name}: one emit per update");
+            let emit = body.find(EMIT).unwrap();
+            let reactions = body
+                .find("Self::emit_reaction_changes(")
+                .expect("the loop emits reactions");
+            assert!(
+                reactions < emit,
+                "{name}: room events follow the message events"
+            );
+            assert!(
+                body[emit..].starts_with(
+                    "room_events.emit(&room_state, room_owner_key, &format, &secrets)"
+                ),
+                "{name}: emit must be fed the state just read"
+            );
+        }
+        // On the polling path each seed follows a message seed.
+        let polling = body_of("    pub async fn stream_messages(", "\n    fn seed_stream(");
+        for (i, _) in polling.match_indices(SEED) {
+            let before = &polling[..i];
+            let last_seed = before.rfind("Self::seed_stream(").expect("a message seed");
+            assert!(
+                !before[last_seed..].contains("Self::emit_"),
+                "the tracker must be seeded where the message state is"
+            );
+        }
+    }
+
     #[test]
     fn test_update_self_nickname_missing_room_is_noop() {
         let (storage, _temp_dir) = create_test_storage();

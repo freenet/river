@@ -5017,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "riverctl"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "aes-gcm",
  "anyhow",

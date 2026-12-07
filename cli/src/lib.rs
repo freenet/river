@@ -12,4 +12,5 @@ pub mod private_room;
 pub mod shortkey;
 pub mod signed_time;
 pub mod storage;
+pub mod stream_events;
 pub mod version_check;
