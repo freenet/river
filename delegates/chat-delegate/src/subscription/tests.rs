@@ -949,6 +949,34 @@ fn delegate_backfill_sends_only_what_a_newly_keyed_member_lacks() {
         .map(|b| (b.secret.member_id, b.secret.secret_version))
         .collect();
     assert_eq!(blobs, [(bob_id, 0), (bob_id, 1)].into());
+
+    // Applied the way every peer applies it (the room's own `apply_delta`,
+    // which runs `normalize_pq`), the back-fill is kept, and the next
+    // notification sends nothing: no back-fill repeated on every
+    // notification.
+    use freenet_scaffold::ComposableState;
+    use river_core::room_state::ChatRoomParametersV1;
+    let params = ChatRoomParametersV1 {
+        owner: owner_sk.verifying_key(),
+    };
+    let mut after = state.clone();
+    after
+        .apply_delta(&state, &params, &Some(delta_with(&bytes)))
+        .expect("the back-fill applies");
+    assert!(after
+        .secrets
+        .member_key_wraps
+        .iter()
+        .any(|w| w.wrap.member_id == bob_id));
+    let n = notification_for(&after);
+    assert!(
+        super::backfill(&owner_sk, &after, "room", &n).is_none(),
+        "a kept back-fill is not sent again"
+    );
+}
+
+fn delta_with(bytes: &[u8]) -> river_core::room_state::ChatRoomStateV1Delta {
+    ciborium::de::from_reader(bytes).unwrap()
 }
 
 /// The subscription record is shared by every caller, so
