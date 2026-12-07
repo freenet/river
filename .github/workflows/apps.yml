@@ -190,8 +190,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the
-      # software Vulkan driver lets the headless renderer run with no GPU.
+      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the -dev
+      # packages are retained here to pull the runtime .so.0 libraries and match
+      # release-desktop.yml, and mesa-vulkan-drivers lets the headless renderer run with no GPU.
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -227,8 +228,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the
-      # software Vulkan driver lets the headless renderer run with no GPU.
+      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the -dev
+      # packages are retained here to pull the runtime .so.0 libraries and match
+      # release-desktop.yml, and mesa-vulkan-drivers lets the headless renderer run with no GPU.
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -310,7 +312,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Rune loads libxkbcommon and libwayland-client via dlopen at run time. This job renders
-      # nothing; it installs the same packages as the other two so the builds match.
+      # nothing; it installs the same packages as the other two so the runner environments match.
       - name: Install system libraries
         run: |
           sudo apt-get update

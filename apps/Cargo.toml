@@ -58,7 +58,8 @@ lto = "thin"
 
 # Rune vendors patched copies of nine crates and says "apps that build Rune patch it too":
 # a dependency's [patch] does not apply to the workspace that depends on it. (A tenth,
-# tiny-skia-path, is a path dependency inside Rune and needs nothing here.) Cargo finds
+# `rune-tiny-skia-path` under `vendor/tiny-skia-path`, is a path dependency inside Rune
+# and needs nothing here.) Cargo finds
 # each package by name inside the Rune git repository, so these name the same rev as
 # `rune` above. EVERY BUMP OF `rune` MUST CHANGE ALL ELEVEN REVS TOGETHER, and re-read the
 # `[patch.crates-io]` table in Rune's own Cargo.toml at the new rev in case a crate was

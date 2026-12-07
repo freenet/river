@@ -7019,8 +7019,8 @@ mod rune_bump {
     }
 
     /// Native pop-up menus stay enabled on macOS and Windows (and unsupported on Linux, where a
-    /// follow-up wires the in-window fallback), and River does not opt into in-window pop-up menus
-    /// by default.
+    /// follow-up wires the in-window fallback), and River's `app(...)` builder does not opt into
+    /// in-window pop-up menus by default.
     #[test]
     fn native_popup_menus_stay_enabled_on_macos_and_windows_by_default() {
         assert_eq!(
@@ -7028,10 +7028,16 @@ mod rune_bump {
             cfg!(any(target_os = "macos", target_os = "windows")),
             "platform native pop-up menu support matches expectation"
         );
-        let rt = render(connected(), WINDOW_SIZE);
+        let rt = crate::app(|_| connected()).headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
         assert!(
             !rt.in_window_popup_menus(),
-            "in_window_popup_menus must stay false so macOS and Windows keep native menus"
+            "river_app::app must keep in_window_popup_menus false so macOS and Windows use native menus"
         );
     }
 
@@ -7063,12 +7069,17 @@ mod rune_bump {
             link.rect[1] + link.rect[3] / 2.0,
         );
 
-        // 1. Plain single click opens the link.
+        // 1. Plain single click opens the link without selecting text.
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
         assert_eq!(rt.take_url_requests(), vec![URL.to_owned()]);
+        assert_eq!(
+            rt.selected_text(),
+            None,
+            "plain single click on a link should not create a selection"
+        );
 
         // 2. Second click within the double-click window selects the word instead of opening again.
         rt.pointer_down(x, y);
@@ -7084,8 +7095,15 @@ mod rune_bump {
             rt.selected_text()
         );
 
-        // 3. After the double-click window passes, dragging across the link selects without opening.
+        // 3. Clear the prior selection, wait past the double-click window, then drag across the
+        // link: the drag itself must create a selection without opening the link.
+        rt.update(|_, tx| tx.clear_text_selection());
         rt.frame(rt.double_click_interval + 0.1);
+        assert_eq!(
+            rt.selected_text(),
+            None,
+            "selection must be empty before testing link drag"
+        );
         let x0 = link.rect[0] + 2.0;
         let x1 = link.rect[0] + link.rect[2] - 2.0;
         rt.pointer_move(x0, y);
@@ -7097,9 +7115,12 @@ mod rune_bump {
             rt.take_url_requests().is_empty(),
             "dragging across a selectable link must not open it"
         );
+        let dragged = rt
+            .selected_text()
+            .expect("dragging across a selectable link selects text");
         assert!(
-            rt.selected_text().is_some_and(|s| !s.is_empty()),
-            "dragging across a selectable link selects text"
+            !dragged.is_empty() && "Freenet".contains(dragged.trim()),
+            "dragged selection should come from the link text: {dragged:?}"
         );
     }
 }

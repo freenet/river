@@ -4309,27 +4309,55 @@ mod tests {
             assert_eq!(*rev, first, "{name} names a different Rune rev");
         }
         // Confirm apps/Cargo.lock resolves every pinned crate exclusively to that exact Rune rev
-        // (catches an unused-patch warning silently falling back to crates.io).
+        // (catches an unused-patch warning silently falling back to crates.io) and that no
+        // transitive Rune crate resolves to a different rev.
         const LOCK: &str = include_str!("../../Cargo.lock");
         let want_source = format!("git+https://github.com/anomalyco/rune?rev={first}#{first}");
+        let packages: Vec<(&str, &str)> = LOCK
+            .split("[[package]]")
+            .skip(1)
+            .filter_map(|raw| {
+                let mut name = None;
+                let mut source = "<no source>";
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') {
+                        break;
+                    }
+                    if let Some(n) = trimmed
+                        .strip_prefix("name = \"")
+                        .and_then(|s| s.strip_suffix('"'))
+                    {
+                        name = Some(n);
+                    } else if let Some(s) = trimmed
+                        .strip_prefix("source = \"")
+                        .and_then(|s| s.strip_suffix('"'))
+                    {
+                        source = s;
+                    }
+                }
+                Some((name?, source))
+            })
+            .collect();
         for entry in want {
-            let needle = format!("name = \"{entry}\"\n");
-            let sources: Vec<&str> = LOCK
-                .split("[[package]]")
-                .skip(1)
-                .filter(|block| block.contains(&needle))
-                .map(|block| {
-                    block
-                        .lines()
-                        .find_map(|l| l.strip_prefix("source = \"")?.strip_suffix('"'))
-                        .unwrap_or("<no source>")
-                })
+            let sources: Vec<&str> = packages
+                .iter()
+                .filter(|(name, _)| *name == entry)
+                .map(|(_, source)| *source)
                 .collect();
             assert_eq!(
                 sources,
                 vec![want_source.as_str()],
                 "{entry} in apps/Cargo.lock did not resolve exclusively to {want_source}: {sources:?}"
             );
+        }
+        for (name, source) in &packages {
+            if source.contains("github.com/anomalyco/rune") {
+                assert_eq!(
+                    *source, want_source,
+                    "transitive Rune package {name} in apps/Cargo.lock resolved to {source}, expected {want_source}"
+                );
+            }
         }
     }
 
