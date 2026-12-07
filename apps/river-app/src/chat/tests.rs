@@ -6955,6 +6955,8 @@ mod rune_bump {
                 mods,
                 pressed,
                 repeat: false,
+                text: None,
+                consumed_mods: rune::Mods::default(),
             });
             rt.frame(0.3);
         };
@@ -7776,7 +7778,10 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
-        rt.frame(0.2);
+        // Advance past Rune's 0.5 s double-click window so a second click on the same
+        // link position (after switching authority) is a single click, not a double-click
+        // word selection (anomalyco/rune#2389).
+        rt.frame(0.5);
         rt.take_url_requests()
     };
 

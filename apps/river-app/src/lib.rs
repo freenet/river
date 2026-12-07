@@ -4229,7 +4229,7 @@ mod tests {
         assert!(w > px / 2 && h > px / 2 && w <= px && h <= px, "{w}x{h}");
     }
 
-    /// Rune is pinned by `rune`, `rune-kit` and six `[patch.crates-io]` entries, each naming a
+    /// Rune is pinned by `rune`, `rune-kit` and nine `[patch.crates-io]` entries, each naming a
     /// rev. Cargo has no variable for it, so a bump that changes some and not others would
     /// build Rune against vendored crates of another rev. Fail on any difference, and on a
     /// patch block that lost an entry.
@@ -4260,9 +4260,12 @@ mod tests {
             "rune-kit",
             "winit",
             "wgpu-hal",
+            "naga",
             "parley_engine",
             "sctk-adwaita",
             "accesskit_windows",
+            "accesskit_atspi_common",
+            "accesskit_unix",
             "accesskit_macos",
         ] {
             assert!(names.contains(&want), "{want} has no Rune entry: {names:?}");

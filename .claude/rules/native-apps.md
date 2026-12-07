@@ -128,7 +128,7 @@ A test checks that its `freenet-stdlib` (the client API's wire format) is the ve
 
 ## How to bump Rune
 
-Rune is pre-release, git-only and moves about 70 commits a day. `apps/Cargo.toml` pins one rev of its `dev` branch (never rewritten, so a revert is one line) in `rune`, `rune-kit` and six `[patch.crates-io]` entries. One bump per PR, never mixed with other work.
+Rune is pre-release, git-only and moves about 70 commits a day. `apps/Cargo.toml` pins one rev of its `dev` branch (never rewritten, so a revert is one line) in `rune`, `rune-kit` and nine `[patch.crates-io]` entries. One bump per PR, never mixed with other work.
 
 When: when a feature we need lands, otherwise about monthly. Waiting a quarter means reading about 2,000 changelog entries.
 
