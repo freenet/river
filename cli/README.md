@@ -472,8 +472,8 @@ and compares the result, so an older state produces no events (no false
 `member_removed` followed by a `member_added` for the same member). The merge
 uses the room-state rules bundled with this riverctl, the same code the room
 contract is built from; a riverctl older than the room's contract can differ
-from it. If a state cannot be merged at all, riverctl logs a warning and
-continues from that state, and the changes between the two are not reported.
+from it. A state that cannot be merged (a replica from before the owner
+lowered `max_members` or `max_user_bans`) is skipped with a warning.
 
 Nothing is reported for changes made while the stream was not running,
 including the gap while it restarts after River re-keys the room (it exits

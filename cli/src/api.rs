@@ -5924,7 +5924,7 @@ impl ApiClient {
                     events,
                 )?;
                 seeded = true;
-                room_events.seed(&room_state);
+                room_events.seed(&room_state, room_owner_key);
             }
             // Once, on stderr: this used to exit with `-i N`, and it is now a
             // silent retry unless said. Later poll failures stay at `debug!`, as
@@ -5990,7 +5990,7 @@ impl ApiClient {
                         events,
                     )?;
                     seeded = true;
-                    room_events.seed(&room_state);
+                    room_events.seed(&room_state, room_owner_key);
                 }
                 Ok(mut room_state) => {
                     // Decrypt private-room content for display (no-op for public rooms).
@@ -7087,7 +7087,7 @@ impl ApiClient {
             let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
             // The starting roster, bans and configuration are the baseline,
             // recorded silently like the seen-message set below.
-            room_events.seed(&room_state);
+            room_events.seed(&room_state, room_owner_key);
 
             // Determine which messages will be displayed initially (the last N
             // non-deleted). Only these count as "shown" for deletion purposes.

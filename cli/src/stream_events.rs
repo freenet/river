@@ -354,12 +354,21 @@ impl RoomEventTracker {
 
     /// Record `state` as the baseline without emitting anything, the same way
     /// a stream seeds its seen-message set: the room as it is at start is not
-    /// reported.
-    pub fn seed(&mut self, state: &ChatRoomStateV1) {
-        if self.is_enabled() {
-            tracing::debug!("room events: baseline seeded");
-            self.baseline = Some(state.clone());
+    /// reported. The baseline is the state after the room's cleanup rules,
+    /// so the first comparison does not report what cleanup alone removes.
+    pub fn seed(&mut self, state: &ChatRoomStateV1, room_owner_key: &VerifyingKey) {
+        if !self.is_enabled() {
+            return;
         }
+        let params = ChatRoomParametersV1 {
+            owner: *room_owner_key,
+        };
+        let baseline = state.normalized(&params).unwrap_or_else(|e| {
+            tracing::warn!("room events: seeding from a state that does not normalize ({e})");
+            state.clone()
+        });
+        tracing::debug!("room events: baseline seeded");
+        self.baseline = Some(baseline);
     }
 
     /// The events between what the stream has seen and `state`. With no
@@ -374,8 +383,7 @@ impl RoomEventTracker {
             return Vec::new();
         }
         let Some(prev) = self.baseline.as_ref() else {
-            tracing::debug!("room events: baseline seeded");
-            self.baseline = Some(state.clone());
+            self.seed(state, room_owner_key);
             return Vec::new();
         };
         // The usual case for a quiet room: nothing to merge or compare.
@@ -388,19 +396,21 @@ impl RoomEventTracker {
         // a state beyond the receiver's caps unless its configuration
         // outranks the receiver's. An older state merges to the baseline and
         // reports nothing. See the module docs.
+        //
+        // So a merge is refused only for a state whose configuration does not
+        // outrank the baseline's and which holds more than the baseline's
+        // caps allow: a stale replica from before the owner lowered a cap.
+        // Keep the baseline; adopting that state would re-report everything
+        // since it once the current state arrives again.
         let mut seen = prev.clone();
         let params = ChatRoomParametersV1 {
             owner: *room_owner_key,
         };
         if let Err(e) = seen.merge_from(&params, state) {
-            // Keeping a baseline nothing merges into would silence the
-            // stream for the rest of the run. Start again from this state:
-            // what changed between the two is not reported.
             tracing::warn!(
-                "room events: a room state did not merge with the one already seen ({e}); \
-                 continuing from the new state, changes between the two are not reported"
+                "room events: ignoring a room state that does not merge with the one \
+                 already seen ({e})"
             );
-            self.baseline = Some(state.clone());
             return Vec::new();
         }
         let events = room_events(prev, &seen, room_owner_key, secrets, &self.selection);
@@ -1871,9 +1881,9 @@ mod tests {
         assert_eq!(room.events(&before, &ALL).len(), 5);
 
         let mut off = RoomEventTracker::new(&EventSelection::new(&[]));
-        off.seed(&before);
-        assert!(off.baseline.is_none(), "an unused tracker keeps no state");
         let vk = room.owner_vk();
+        off.seed(&before, &vk);
+        assert!(off.baseline.is_none(), "an unused tracker keeps no state");
         assert!(off.observe(&room.state, &vk, &no_secrets()).is_empty());
         assert!(off.observe(&before, &vk, &no_secrets()).is_empty());
     }
@@ -1898,7 +1908,7 @@ mod tests {
         let all = EventSelection::new(&ALL);
 
         let mut seeded = RoomEventTracker::new(&all);
-        seeded.seed(&start);
+        seeded.seed(&start, &vk);
         assert!(seeded.observe(&start, &vk, &no_secrets()).is_empty());
 
         let mut unseeded = RoomEventTracker::new(&all);
@@ -1942,7 +1952,7 @@ mod tests {
 
         let vk = room.owner_vk();
         let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
-        tracker.seed(&newer);
+        tracker.seed(&newer, &vk);
         assert!(
             tracker.observe(&older, &vk, &no_secrets()).is_empty(),
             "an older state must not read as removals"
@@ -1982,7 +1992,7 @@ mod tests {
     impl Live {
         fn start(room: Room) -> Self {
             let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
-            tracker.seed(&room.normalized());
+            tracker.seed(&room.normalized(), &room.owner_vk());
             Live { room, tracker }
         }
 
@@ -2315,17 +2325,63 @@ mod tests {
     /// A provisional entry named by a MEMBER ban (cleanup P2) is reported as
     /// banned, not pruned.
     #[test]
-    fn a_provisional_member_removed_by_a_member_ban_is_banned() {
+    fn tracker_reports_a_provisional_member_removed_by_a_member_ban_as_banned() {
         let mut room = Room::new();
         let owner = room.owner.clone();
+        room.open(4);
         let carol = sk(4);
         room.admit_pow(&carol);
-        let prev = room.state.clone();
-        room.ban(&carol, &owner);
-        room.state.provisional.entries.clear();
-        let events = room.events(&prev, &[StreamEventKind::Members]);
-        assert_eq!(types(&events), ["member_removed"]);
-        assert_eq!(events[0]["provisional"], true);
-        assert_eq!(events[0]["reason"], "banned");
+        room.say(&carol, 10);
+        let mut live = Live::start(room);
+        assert_eq!(live.room.normalized().provisional.entries.len(), 1);
+        live.room.ban(&carol, &owner);
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["ban_added", "member_removed"],
+            "{events:#?}"
+        );
+        let gone = member_event(&events, "member_removed", &carol);
+        assert_eq!(gone["provisional"], true);
+        assert_eq!(gone["reason"], "banned");
+    }
+
+    /// Review of #1179 at c016413: a merge is refused only for a stale
+    /// replica from before the owner lowered a cap. The tracker keeps its
+    /// baseline, so the stale state reports nothing and the current state,
+    /// read again, reports nothing either.
+    #[test]
+    fn a_stale_state_from_before_a_lowered_cap_is_ignored() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.configure(|c| c.max_user_bans = 200);
+        for n in 0..150u64 {
+            let k = SigningKey::from_bytes(&{
+                let mut b = [9u8; 32];
+                b[..8].copy_from_slice(&n.to_le_bytes());
+                b
+            });
+            room.ban_at(id(&k), &owner, 100 + n);
+        }
+        room.invite(&sk(2), &owner);
+        room.say(&sk(2), 10);
+        let before = room.normalized();
+        assert!(before.bans.0.len() > 100);
+        room.configure(|c| c.max_user_bans = 5);
+        let current = room.normalized();
+        let vk = room.owner_vk();
+
+        let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
+        tracker.seed(&current, &vk);
+        let baseline = tracker.baseline.clone();
+        assert!(
+            tracker.observe(&before, &vk, &no_secrets()).is_empty(),
+            "a stale replica reports nothing"
+        );
+        assert_eq!(tracker.baseline, baseline, "and leaves the baseline alone");
+        assert!(
+            tracker.observe(&current, &vk, &no_secrets()).is_empty(),
+            "the current state again reports nothing"
+        );
     }
 }

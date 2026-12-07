@@ -2675,7 +2675,7 @@ mod tests {
                 .map(|(body, _)| body)
                 .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
         };
-        const SEED: &str = "room_events.seed(&room_state);";
+        const SEED: &str = "room_events.seed(&room_state, room_owner_key);";
         const EMIT: &str = "room_events.emit(";
         for (name, body, seeds) in [
             (
