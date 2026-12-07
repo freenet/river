@@ -122,6 +122,15 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
   for an owner's client to run: until the owner's updated client has
   published its key, a member banned meanwhile can still read new messages
   (not only the owner's nickname, below).
+- Residual: the background key upgrade (UI heal, riverctl heal, desktop
+  app) re-signs the member's canonical record one version up. A record edit
+  the same member signed on another device at that version, not yet seen
+  here (a nickname, or a deputy removed), ties with it, and the contract
+  keeps one by signature digest, so the edit can be undone. This is the
+  existing concurrent-edit tie between two devices; the upgrade adds one
+  side of it automatically, once per member, at the switch. The desktop app
+  queues no upgrade while an edit of its own is queued or out; a device
+  cannot see another device's edit in flight.
 - Accepted residual (Ian, 2026-12-04): an owner the room holds no record
   for, whose first record the heal publishes while a ban's rotation is still
   owed (a deputy's ban, or riverctl's, which never rotates; the delegate
