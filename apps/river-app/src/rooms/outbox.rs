@@ -3045,6 +3045,16 @@ impl Outbox {
         })
     }
 
+    /// Whether a ban or rotation in `room` was refused only because the owner's record lacks
+    /// the post-quantum key ([`super::bans::OWNER_KEY_PENDING`]): publishing the key is what it
+    /// waits for.
+    pub fn owner_key_refused(&self, room: &VerifyingKey) -> bool {
+        self.entries.iter().any(|e| {
+            e.room == *room
+                && matches!(&e.status, Status::Failed(reason) if reason == super::bans::OWNER_KEY_PENDING)
+        })
+    }
+
     /// Whether a key upgrade for `room` is in the outbox, whatever became of it.
     pub fn kem_upgrade_held(&self, room: &VerifyingKey) -> bool {
         self.entries

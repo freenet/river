@@ -3284,10 +3284,17 @@ impl Rooms {
                 held.map(|h| h.signature.to_bytes()),
                 room.current_secret().map(|(_, v)| v),
             );
+            // A ban or rotation the user asked for that was refused only because the owner's
+            // record lacks the key waits on this, so it is retried sooner.
+            let wait = if self.outbox.owner_key_refused(&vk) {
+                KEM_RETRY_OWED
+            } else {
+                KEM_RETRY
+            };
             if self
                 .kem_looked
                 .get(&vk)
-                .is_some_and(|(l, at)| *l == look && now < *at + KEM_RETRY)
+                .is_some_and(|(l, at)| *l == look && now < *at + wait)
             {
                 continue;
             }
@@ -4324,6 +4331,10 @@ const PURGE_STORAGE_RETRY: Duration = Duration::from_secs(5);
 /// user has not changed: an upgrade the node refused or the room did not keep is signed again
 /// no sooner than this.
 const KEM_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// [`KEM_RETRY`] while a ban or rotation of the user's was refused with
+/// [`super::bans::OWNER_KEY_PENDING`] (an owner whose record lacks the key cannot rotate).
+const KEM_RETRY_OWED: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 #[path = "session_tests.rs"]

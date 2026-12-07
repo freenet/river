@@ -1606,3 +1606,58 @@ fn a_ban_and_a_rotation_wait_for_the_owners_key() {
     assert!(build_rotation(&room, at(TIME)).is_ok());
     assert!(build(&room, id(&w.ann), at(TIME)).is_ok());
 }
+
+/// A ban the outbox could not sign because the owner's record lacks the key is marked so
+/// (`Outbox::owner_key_refused`), which makes the background key publish retry sooner.
+#[test]
+fn a_ban_refused_for_the_owners_key_is_marked_so() {
+    let w = World::new();
+    let oid = id(w.owner());
+    let mut state = w.state(true);
+    state
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != oid);
+    state
+        .member_info
+        .member_info
+        .push(AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: oid,
+                version: 0,
+                preferred_nickname: SealedBytes::public(b"Olive".to_vec()),
+                deputies: Vec::new(),
+                kem_public_key: None,
+            },
+            w.owner(),
+        ));
+    let room = w.room(state, w.owner());
+    let mut ob = crate::rooms::outbox::Outbox::default();
+    assert!(!ob.owner_key_refused(&room.stored.owner_vk));
+    assert!(ob.command(
+        &room,
+        crate::rooms::outbox::Action::Ban {
+            target: id(&w.ann).to_string(),
+        }
+    ));
+    let mut changed = false;
+    assert!(
+        ob.next_update(&room, std::time::Instant::now(), &mut changed)
+            .is_none()
+    );
+    assert!(ob.owner_key_refused(&room.stored.owner_vk));
+    // Control: with the keyed record the ban goes out and nothing is marked.
+    let room = w.room(w.state(true), w.owner());
+    let mut ob = crate::rooms::outbox::Outbox::default();
+    assert!(ob.command(
+        &room,
+        crate::rooms::outbox::Action::Ban {
+            target: id(&w.ann).to_string(),
+        }
+    ));
+    assert!(
+        ob.next_update(&room, std::time::Instant::now(), &mut changed)
+            .is_some()
+    );
+    assert!(!ob.owner_key_refused(&room.stored.owner_vk));
+}
