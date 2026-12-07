@@ -172,7 +172,7 @@ after the switch, so that is the version current at the switch) and no key
 wrap yet. Without it a quiet member would be pruned, and a pruned member of
 a private room cannot rejoin by posting, because posting needs the current
 secret (an earlier note, and Ian's 2026-12-03 acceptance, assumed they
-could; Ian's decision on the exemption is recorded in the PR). Once the
+could; Ian chose the exemption on 2026-12-06). Once the
 member's app publishes its key, the owner's back-fill gives a wrap and every
 version, and the ordinary current-version rule applies. A member who was
 already stale before the switch (blobs only below that newest version) is
@@ -362,6 +362,16 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   after the re-key. Records sealed before it stay as exposed as they were;
   dropping a v1 blob once a v2 blob covers it stops carrying the bytes and
   does not undo that.
+- An existing room's current secret was distributed X25519-only, so its
+  new messages are protected only from its first rotation after the
+  re-key. That rotation happens on its own for an owner on the web UI or
+  the desktop app: both register the room with the chat delegate, the
+  delegate's member-set cache (`room_members:`) is not carried across the
+  delegate re-key, and with no cached set the first notification once the
+  owner's record carries its key rotates (the owner's key publish is itself
+  such a notification). Keep it that way: carrying that cache forward would
+  remove the rotation. A room whose owner uses only riverctl, or never
+  updates, rotates only on a ban or a manual rotation.
 - Signatures are still Ed25519 only (hybrid signatures are a separate, later
   piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
   Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the
