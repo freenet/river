@@ -466,12 +466,14 @@ treating one as an identity. Do not substitute the event's
 These come from comparing room states, so a change made and undone between two
 reads is not seen, and only bans carry a time of their own (`banned_at`).
 
-A read can return an older state than one already seen: a GET that times out
-falls back to the room's previous contract generation, and a lagging replica
-can answer with an older state. riverctl ignores states from an older
-generation, and compares each new state merged with everything already seen,
-so an older state produces no events (no false `member_removed` followed by a
-`member_added` for the same member).
+A read can return an older state than one already seen, for example from a
+lagging replica. riverctl merges each new state into everything already seen
+and compares the result, so an older state produces no events (no false
+`member_removed` followed by a `member_added` for the same member). The merge
+uses the room-state rules bundled with this riverctl, the same code the room
+contract is built from; a riverctl older than the room's contract can differ
+from it. If a state cannot be merged at all, riverctl logs a warning and
+continues from that state, and the changes between the two are not reported.
 
 Nothing is reported for changes made while the stream was not running,
 including the gap while it restarts after River re-keys the room (it exits
@@ -503,7 +505,9 @@ these events should reload it with `riverctl member list` each time it
   means the member has no nickname riverctl can read: no record yet, or, in a
   private room, one riverctl cannot decrypt. An unreadable nickname is never
   reported as a change, and a nickname re-encrypted under a new room secret
-  is compared decrypted, so it is not a change either.
+  is compared decrypted, so it is not a change either. A nickname that was
+  unreadable and becomes readable is not reported, so a nickname changed at
+  the same moment riverctl first gets the secret to read it is missed.
 - A member's nickname record can arrive in a later update than the member
   (freenet/river#304). The member is then reported by `member_added` with
   `nickname: null`, followed by `nickname_changed` with

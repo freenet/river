@@ -2662,10 +2662,9 @@ mod tests {
     /// Source-grep pin (freenet/river#1178): both stream loops feed the room
     /// event tracker. Each place a loop seeds its message state also seeds
     /// the tracker (on the polling path that is twice: at startup, and on the
-    /// first successful poll when the startup fetch failed), each update
-    /// emits once after the message emitters, and every read says which
-    /// contract generation it came from. Dropping any of these is silent: no
-    /// events, or every member reported as new.
+    /// first successful poll when the startup fetch failed), and each update
+    /// emits once after the message emitters. Dropping any of these is
+    /// silent: no events, or every member reported as new.
     #[test]
     fn both_stream_loops_feed_the_room_event_tracker() {
         let api_src = include_str!("api.rs");
@@ -2676,7 +2675,7 @@ mod tests {
                 .map(|(body, _)| body)
                 .unwrap_or_else(|| panic!("could not isolate the body after `{start}`"))
         };
-        const SEED: &str = "room_events.seed(&room_state, generation_current);";
+        const SEED: &str = "room_events.seed(&room_state);";
         const EMIT: &str = "room_events.emit(";
         for (name, body, seeds) in [
             (
@@ -2697,11 +2696,6 @@ mod tests {
                 body.contains("RoomEventTracker::new(events)"),
                 "{name} must build the tracker from the selection"
             );
-            assert!(
-                !body.contains("self.get_room(room_owner_key"),
-                "{name} must read through get_room_with_generation, so a state from an \
-                 older generation is never diffed"
-            );
             assert_eq!(body.matches(SEED).count(), seeds, "{name}: seed points");
             assert_eq!(body.matches(EMIT).count(), 1, "{name}: one emit per update");
             let emit = body.find(EMIT).unwrap();
@@ -2713,10 +2707,10 @@ mod tests {
                 "{name}: room events follow the message events"
             );
             assert!(
-                body[emit..].starts_with("room_events.emit(\n")
-                    && body[emit..body[emit..].find(')').map_or(body.len(), |i| emit + i)]
-                        .contains("generation_current"),
-                "{name}: emit must pass the read's generation"
+                body[emit..].starts_with(
+                    "room_events.emit(&room_state, room_owner_key, &format, &secrets)"
+                ),
+                "{name}: emit must be fed the state just read"
             );
         }
         // On the polling path each seed follows a message seed.

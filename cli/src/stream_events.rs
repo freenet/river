@@ -17,14 +17,15 @@
 //!
 //! # Which states are compared
 //!
-//! A stream's reads are not monotonic: a GET that times out falls back to an
-//! older contract generation, and a lagging replica can answer with an older
-//! state of the current one. Diffing such a state against a newer baseline
-//! reports everyone who joined since as removed, then re-adds them on the next
-//! read. So the tracker ignores states from an older generation, and compares
-//! the baseline with the MERGE of the baseline and each new state. Room state
-//! is a CRDT: merging an older state changes nothing, so it produces no
-//! events, and a newer one merges to itself.
+//! A stream's reads are not monotonic: a lagging replica can answer with an
+//! older state, and when the current contract has no state the read recovers
+//! it from an older contract generation. Diffing such a state against a newer
+//! baseline reports everyone who joined since as removed, then re-adds them on
+//! the next read. So the tracker compares the baseline with the MERGE of the
+//! baseline and each new state. Room state is a CRDT: merging an older state
+//! into a newer one changes nothing, so it produces no events, and merging a
+//! newer one gives the newer one. The merge runs this riverctl's bundled
+//! room-state rules (the same crate the contract is built from).
 //!
 //! # Adding a room event kind
 //!
@@ -353,35 +354,23 @@ impl RoomEventTracker {
 
     /// Record `state` as the baseline without emitting anything, the same way
     /// a stream seeds its seen-message set: the room as it is at start is not
-    /// reported. `current` is whether the state came from the room's current
-    /// contract generation; an older one is never used.
-    pub fn seed(&mut self, state: &ChatRoomStateV1, current: bool) {
-        if !self.is_enabled() {
-            return;
-        }
-        if current {
+    /// reported.
+    pub fn seed(&mut self, state: &ChatRoomStateV1) {
+        if self.is_enabled() {
             tracing::debug!("room events: baseline seeded");
             self.baseline = Some(state.clone());
-        } else {
-            tracing::debug!("room events: not seeding from an older contract generation");
         }
     }
 
-    /// The events between what the stream has seen and `state`. Returns
-    /// nothing, and keeps the baseline, for a state from an older generation
-    /// or one that does not merge. With no baseline yet this seeds.
+    /// The events between what the stream has seen and `state`. With no
+    /// baseline yet this seeds.
     pub fn observe(
         &mut self,
         state: &ChatRoomStateV1,
-        current: bool,
         room_owner_key: &VerifyingKey,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Vec<RoomEvent> {
         if !self.is_enabled() {
-            return Vec::new();
-        }
-        if !current {
-            tracing::debug!("room events: ignoring a state from an older contract generation");
             return Vec::new();
         }
         let Some(prev) = self.baseline.as_ref() else {
@@ -389,14 +378,29 @@ impl RoomEventTracker {
             self.baseline = Some(state.clone());
             return Vec::new();
         };
-        // The merge, not `state`: an older state (a lagging replica) merges
-        // to the baseline and reports nothing. See the module docs.
-        let mut seen = state.clone();
+        // The usual case for a quiet room: nothing to merge or compare.
+        if prev == state {
+            return Vec::new();
+        }
+        // Merge the NEW state into what has been seen, never the other way:
+        // the new state's configuration may lower a cap (`max_members`,
+        // `max_user_bans`) below what the baseline holds, and a merge refuses
+        // a state beyond the receiver's caps unless its configuration
+        // outranks the receiver's. An older state merges to the baseline and
+        // reports nothing. See the module docs.
+        let mut seen = prev.clone();
         let params = ChatRoomParametersV1 {
             owner: *room_owner_key,
         };
-        if let Err(e) = seen.merge_from(&params, prev) {
-            tracing::debug!("room events: skipping a state that does not merge: {e}");
+        if let Err(e) = seen.merge_from(&params, state) {
+            // Keeping a baseline nothing merges into would silence the
+            // stream for the rest of the run. Start again from this state:
+            // what changed between the two is not reported.
+            tracing::warn!(
+                "room events: a room state did not merge with the one already seen ({e}); \
+                 continuing from the new state, changes between the two are not reported"
+            );
+            self.baseline = Some(state.clone());
             return Vec::new();
         }
         let events = room_events(prev, &seen, room_owner_key, secrets, &self.selection);
@@ -409,12 +413,11 @@ impl RoomEventTracker {
     pub fn emit(
         &mut self,
         state: &ChatRoomStateV1,
-        current: bool,
         room_owner_key: &VerifyingKey,
         format: &OutputFormat,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
-        let events = self.observe(state, current, room_owner_key, secrets);
+        let events = self.observe(state, room_owner_key, secrets);
         if events.is_empty() {
             return Ok(());
         }
@@ -799,11 +802,10 @@ fn member_events(d: &Diff<'_>) -> Vec<RoomEvent> {
             Some((vk, _)) => (*vk, false),
             None => (prev.provisional[&id], true),
         };
-        let banned = if provisional {
-            cur.provisionally_banned.contains(&id)
-        } else {
-            d.cur_bans.removed.contains(&id)
-        };
+        // A provisional entry goes when a provisional ban names it, and also
+        // when a member ban does (cleanup step P2).
+        let banned = d.cur_bans.removed.contains(&id)
+            || (provisional && cur.provisionally_banned.contains(&id));
         events.push(RoomEvent::MemberRemoved {
             room: d.room.clone(),
             member: id.to_string(),
@@ -1022,15 +1024,37 @@ mod tests {
         }
 
         fn ban(&mut self, target: &SigningKey, by: &SigningKey) {
+            self.ban_at(id(target), by, 1_000);
+        }
+
+        fn ban_at(&mut self, target: MemberId, by: &SigningKey, secs: u64) {
             self.state.bans.0.push(AuthorizedUserBan::new(
                 UserBan {
                     owner_member_id: id(&self.owner),
-                    banned_at: at(1_000),
-                    banned_user: id(target),
+                    banned_at: at(secs),
+                    banned_user: target,
                 },
                 id(by),
                 by,
             ));
+        }
+
+        /// Open the room to proof-of-work admission at difficulty 0, holding
+        /// at most `pool` provisional authors.
+        fn open(&mut self, pool: u32) {
+            self.configure(|c| {
+                c.max_recent_messages = 20;
+                c.public_admission = Some(river_core::room_state::provisional::PublicRoomPolicy {
+                    listed: false,
+                    max_provisional: pool,
+                    max_provisional_messages: 10,
+                    max_provisional_bans: 4,
+                    pow: Some(river_core::room_state::provisional::PowPolicy {
+                        difficulty_bits: 0,
+                        epoch: 0,
+                    }),
+                })
+            });
         }
 
         /// A message from `member`, so cleanup keeps them as active.
@@ -1847,13 +1871,11 @@ mod tests {
         assert_eq!(room.events(&before, &ALL).len(), 5);
 
         let mut off = RoomEventTracker::new(&EventSelection::new(&[]));
-        off.seed(&before, true);
+        off.seed(&before);
         assert!(off.baseline.is_none(), "an unused tracker keeps no state");
         let vk = room.owner_vk();
-        assert!(off
-            .observe(&room.state, true, &vk, &no_secrets())
-            .is_empty());
-        assert!(off.observe(&before, true, &vk, &no_secrets()).is_empty());
+        assert!(off.observe(&room.state, &vk, &no_secrets()).is_empty());
+        assert!(off.observe(&before, &vk, &no_secrets()).is_empty());
     }
 
     /// The first state is the baseline: no burst of `member_added` for the
@@ -1876,22 +1898,20 @@ mod tests {
         let all = EventSelection::new(&ALL);
 
         let mut seeded = RoomEventTracker::new(&all);
-        seeded.seed(&start, true);
-        assert!(seeded.observe(&start, true, &vk, &no_secrets()).is_empty());
+        seeded.seed(&start);
+        assert!(seeded.observe(&start, &vk, &no_secrets()).is_empty());
 
         let mut unseeded = RoomEventTracker::new(&all);
-        assert!(unseeded
-            .observe(&start, true, &vk, &no_secrets())
-            .is_empty());
+        assert!(unseeded.observe(&start, &vk, &no_secrets()).is_empty());
 
         room.invite(&sk(5), &owner);
         room.say(&sk(5), 12);
         let next = room.normalized();
         assert_eq!(
-            types(&json_of(unseeded.observe(&next, true, &vk, &no_secrets()))),
+            types(&json_of(unseeded.observe(&next, &vk, &no_secrets()))),
             ["member_added"]
         );
-        assert!(unseeded.observe(&next, true, &vk, &no_secrets()).is_empty());
+        assert!(unseeded.observe(&next, &vk, &no_secrets()).is_empty());
     }
 
     /// Review finding 1 on #1179: an older state (a lagging replica) must
@@ -1922,19 +1942,19 @@ mod tests {
 
         let vk = room.owner_vk();
         let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
-        tracker.seed(&newer, true);
+        tracker.seed(&newer);
         assert!(
-            tracker.observe(&older, true, &vk, &no_secrets()).is_empty(),
+            tracker.observe(&older, &vk, &no_secrets()).is_empty(),
             "an older state must not read as removals"
         );
         assert!(
-            tracker.observe(&newer, true, &vk, &no_secrets()).is_empty(),
+            tracker.observe(&newer, &vk, &no_secrets()).is_empty(),
             "and the next current state must not read as re-adds"
         );
 
         room.invite(&carol, &owner);
         room.say(&carol, 13);
-        let events = json_of(tracker.observe(&room.normalized(), true, &vk, &no_secrets()));
+        let events = json_of(tracker.observe(&room.normalized(), &vk, &no_secrets()));
         assert_eq!(types(&events), ["member_added"]);
         assert_eq!(events[0]["member_verifying_key"], vk58(&carol));
 
@@ -1950,28 +1970,362 @@ mod tests {
         assert!(!raw.is_empty());
     }
 
-    /// A state from an older contract generation (the GET fallback) is never
-    /// compared or used as a baseline.
+    // --- genuine changes through the tracker (review of #1179) ----------------------
+
+    /// A tracker seeded with the room as the network holds it, fed each
+    /// following state the same way.
+    struct Live {
+        room: Room,
+        tracker: RoomEventTracker,
+    }
+
+    impl Live {
+        fn start(room: Room) -> Self {
+            let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
+            tracker.seed(&room.normalized());
+            Live { room, tracker }
+        }
+
+        /// Observe the room's current state: the events, after checking that
+        /// observing the same state again reports nothing.
+        fn step(&mut self) -> Vec<Value> {
+            let state = self.room.normalized();
+            let vk = self.room.owner_vk();
+            let events = json_of(self.tracker.observe(&state, &vk, &no_secrets()));
+            assert!(
+                self.tracker.observe(&state, &vk, &no_secrets()).is_empty(),
+                "a repeated state must report nothing"
+            );
+            events
+        }
+    }
+
+    fn member_event<'a>(events: &'a [Value], ty: &str, k: &SigningKey) -> &'a Value {
+        events
+            .iter()
+            .find(|e| e["type"] == ty && e["member_verifying_key"] == vk58(k))
+            .unwrap_or_else(|| panic!("no {ty} for {}: {events:#?}", id(k)))
+    }
+
     #[test]
-    fn an_older_generation_is_ignored() {
+    fn tracker_reports_an_inactivity_prune() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        let alice = sk(2);
+        room.configure(|c| c.max_recent_messages = 4);
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.say(&owner, 11);
+        let mut live = Live::start(room);
+        for t in 12..16 {
+            live.room.say(&owner, t);
+        }
+        let events = live.step();
+        assert_eq!(types(&events), ["member_removed"], "{events:#?}");
+        assert_eq!(
+            member_event(&events, "member_removed", &alice)["reason"],
+            "pruned"
+        );
+    }
+
+    #[test]
+    fn tracker_reports_a_member_cap_prune() {
         let mut room = Room::new();
         let owner = room.owner.clone();
         room.invite(&sk(2), &owner);
-        let vk = room.owner_vk();
-        let mut tracker = RoomEventTracker::new(&EventSelection::new(&ALL));
-        tracker.seed(&room.state, false);
-        assert!(tracker.baseline.is_none());
-        assert!(tracker
-            .observe(&room.state, false, &vk, &no_secrets())
-            .is_empty());
-        assert!(tracker.baseline.is_none());
-
-        tracker.seed(&room.state, true);
-        let current = room.state.clone();
+        room.say(&sk(2), 10);
         room.invite(&sk(3), &owner);
-        assert!(tracker
-            .observe(&room.state, false, &vk, &no_secrets())
-            .is_empty());
-        assert_eq!(tracker.baseline.as_ref(), Some(&current));
+        room.say(&sk(3), 11);
+        let mut live = Live::start(room);
+        live.room.configure(|c| c.max_members = 1);
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["config_changed", "member_removed"],
+            "{events:#?}"
+        );
+        assert_eq!(events[1]["reason"], "pruned");
+    }
+
+    #[test]
+    fn tracker_reports_a_provisional_push_out() {
+        let mut room = Room::new();
+        room.open(1);
+        let (p1, p2) = (sk(6), sk(7));
+        room.admit_pow(&p1);
+        room.say(&p1, 10);
+        let mut live = Live::start(room);
+        assert_eq!(live.room.normalized().provisional.entries.len(), 1);
+        live.room.admit_pow(&p2);
+        live.room.say(&p2, 11);
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["member_removed", "member_added"],
+            "{events:#?}"
+        );
+        let gone = member_event(&events, "member_removed", &p1);
+        assert_eq!(gone["provisional"], true);
+        assert_eq!(gone["reason"], "pruned");
+        assert_eq!(
+            member_event(&events, "member_added", &p2)["how"],
+            "proof_of_work"
+        );
+    }
+
+    #[test]
+    fn tracker_reports_a_ban_removing_a_subtree() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        let (alice, bob) = (sk(2), sk(3));
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.invite(&bob, &alice);
+        room.say(&bob, 11);
+        let mut live = Live::start(room);
+        live.room.ban(&alice, &owner);
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["ban_added", "member_removed", "member_removed"],
+            "{events:#?}"
+        );
+        assert_eq!(events[0]["effective"], true);
+        for k in [&alice, &bob] {
+            assert_eq!(
+                member_event(&events, "member_removed", k)["reason"],
+                "banned"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_reports_a_mutual_ban() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        let (alice, bob) = (sk(2), sk(3));
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.invite(&bob, &owner);
+        room.say(&bob, 11);
+        let mut grant = MemberInfo::new_public(id(&owner), 1, "Owner".into());
+        grant.deputies = vec![id(&alice), id(&bob)];
+        room.info(&owner, grant);
+        let mut live = Live::start(room);
+        live.room.ban(&bob, &alice);
+        live.room.ban(&alice, &bob);
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["ban_added", "ban_added", "member_removed", "member_removed"],
+            "{events:#?}"
+        );
+        assert!(events[..2].iter().all(|b| b["effective"] == true));
+        for k in [&alice, &bob] {
+            assert_eq!(
+                member_event(&events, "member_removed", k)["reason"],
+                "banned"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_reports_a_ban_cap_eviction() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.configure(|c| c.max_user_bans = 1);
+        let (alice, bob) = (sk(2), sk(3));
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.invite(&bob, &owner);
+        room.say(&bob, 11);
+        room.ban_at(id(&alice), &owner, 100);
+        let mut live = Live::start(room);
+        assert_eq!(live.room.normalized().bans.0.len(), 1);
+        live.room.ban_at(id(&bob), &owner, 200);
+        let events = live.step();
+        let bans: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "ban_added" || e["type"] == "ban_removed")
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap(),
+                    e["banned_member"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let (a, b) = (id(&alice).to_string(), id(&bob).to_string());
+        assert_eq!(
+            bans,
+            [("ban_added", b.as_str()), ("ban_removed", a.as_str())],
+            "{events:#?}"
+        );
+        assert_eq!(
+            member_event(&events, "member_removed", &bob)["reason"],
+            "banned"
+        );
+    }
+
+    #[test]
+    fn tracker_reports_a_nickname_change() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        let alice = sk(2);
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.nick(&alice, 1, "Alice");
+        let mut live = Live::start(room);
+        live.room.nick(&alice, 2, "Alicia");
+        let events = live.step();
+        assert_eq!(types(&events), ["nickname_changed"], "{events:#?}");
+        assert_eq!(events[0]["previous_nickname"], "Alice");
+        assert_eq!(events[0]["nickname"], "Alicia");
+    }
+
+    #[test]
+    fn tracker_reports_a_config_change() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.invite(&sk(2), &owner);
+        room.say(&sk(2), 10);
+        let mut live = Live::start(room);
+        live.room.configure(|c| c.max_message_size += 1);
+        let events = live.step();
+        assert_eq!(types(&events), ["config_changed"], "{events:#?}");
+        assert_eq!(events[0]["changed"], json!(["max_message_size"]));
+    }
+
+    #[test]
+    fn tracker_reports_a_sponsorship() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.open(4);
+        let (alice, carol) = (sk(2), sk(4));
+        room.invite(&alice, &owner);
+        room.say(&alice, 10);
+        room.admit_pow(&carol);
+        room.say(&carol, 11);
+        let mut live = Live::start(room);
+        assert_eq!(live.room.normalized().provisional.entries.len(), 1);
+        live.room.invite(&carol, &alice);
+        let normalized = live.room.normalized();
+        assert!(
+            normalized.provisional.entries.is_empty(),
+            "cleanup drops the entry"
+        );
+        let events = live.step();
+        assert_eq!(types(&events), ["member_added"], "{events:#?}");
+        assert_eq!(events[0]["how"], "sponsored");
+        assert_eq!(events[0]["invited_by"], id(&alice).to_string());
+    }
+
+    /// Review of #1179, Must Fix 1: the owner lowering a cap below what the
+    /// room held made the merge refuse the old baseline, and the tracker went
+    /// silent for the rest of the run.
+    #[test]
+    fn tracker_survives_a_lowered_ban_cap() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.configure(|c| c.max_user_bans = 200);
+        for n in 0..150u64 {
+            let k = SigningKey::from_bytes(&{
+                let mut b = [9u8; 32];
+                b[..8].copy_from_slice(&n.to_le_bytes());
+                b
+            });
+            room.ban_at(id(&k), &owner, 100 + n);
+        }
+        room.invite(&sk(2), &owner);
+        room.say(&sk(2), 10);
+        let mut live = Live::start(room);
+        let held = live.room.normalized().bans.0.len();
+        assert!(
+            held > 100,
+            "the fixture must hold more than 100 bans: {held}"
+        );
+
+        live.room.configure(|c| c.max_user_bans = 5);
+        let events = live.step();
+        assert_eq!(types(&events)[0], "config_changed");
+        let removed = events.iter().filter(|e| e["type"] == "ban_removed").count();
+        assert_eq!(removed, held - 5, "{:?}", types(&events));
+
+        // And the stream keeps reporting afterwards.
+        live.room.invite(&sk(3), &owner);
+        live.room.say(&sk(3), 11);
+        assert_eq!(types(&live.step()), ["member_added"]);
+    }
+
+    /// The same with `max_members` lowered in a room of more than 1000
+    /// members (the merge's work bound for members is 1000).
+    #[test]
+    fn tracker_survives_a_lowered_member_cap() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        room.configure(|c| {
+            c.max_members = 2000;
+            c.max_recent_messages = 2000;
+        });
+        let key = |n: u64| {
+            let mut b = [7u8; 32];
+            b[..8].copy_from_slice(&n.to_le_bytes());
+            SigningKey::from_bytes(&b)
+        };
+        for n in 0..1100u64 {
+            room.invite(&key(n), &owner);
+            room.say(&key(n), 10 + n);
+        }
+        let mut live = Live::start(room);
+        let held = live.room.normalized().members.members.len();
+        assert!(
+            held > 1000,
+            "the fixture must hold more than 1000 members: {held}"
+        );
+
+        live.room.configure(|c| c.max_members = 10);
+        let events = live.step();
+        assert_eq!(types(&events)[0], "config_changed");
+        let removed = events
+            .iter()
+            .filter(|e| e["type"] == "member_removed")
+            .inspect(|e| assert_eq!(e["reason"], "pruned"))
+            .count();
+        assert_eq!(removed, held - 10);
+
+        let kept = live.room.normalized().members.members[0].member.member_vk;
+        let target = (0..1100u64)
+            .map(key)
+            .find(|k| k.verifying_key() == kept)
+            .unwrap();
+        live.room.ban(&target, &owner);
+        // The stream keeps reporting afterwards: the ban, and the member who
+        // moves into the slot it frees under the cap of 10.
+        let events = live.step();
+        assert_eq!(
+            types(&events),
+            ["ban_added", "member_removed", "member_added"],
+            "{events:#?}"
+        );
+        assert_eq!(
+            member_event(&events, "member_removed", &target)["reason"],
+            "banned"
+        );
+    }
+
+    /// A provisional entry named by a MEMBER ban (cleanup P2) is reported as
+    /// banned, not pruned.
+    #[test]
+    fn a_provisional_member_removed_by_a_member_ban_is_banned() {
+        let mut room = Room::new();
+        let owner = room.owner.clone();
+        let carol = sk(4);
+        room.admit_pow(&carol);
+        let prev = room.state.clone();
+        room.ban(&carol, &owner);
+        room.state.provisional.entries.clear();
+        let events = room.events(&prev, &[StreamEventKind::Members]);
+        assert_eq!(types(&events), ["member_removed"]);
+        assert_eq!(events[0]["provisional"], true);
+        assert_eq!(events[0]["reason"], "banned");
     }
 }
