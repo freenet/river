@@ -596,6 +596,28 @@ pub(crate) fn select_display_name(
     decrypted.unwrap_or_else(raw)
 }
 
+
+/// `info` (the user's own record) publishing `sk`'s post-quantum key: unchanged when it already
+/// does, else the same record one version up with the key added and re-signed. Unchanged at
+/// `u32::MAX`.
+fn with_published_kem_key(info: &AuthorizedMemberInfo, sk: &SigningKey) -> AuthorizedMemberInfo {
+    let wanted = river_core::pq_kem::published_kem_public_key(sk);
+    if info.member_info.kem_public_key == wanted {
+        return info.clone();
+    }
+    let Some(version) = info.member_info.version.checked_add(1) else {
+        return info.clone();
+    };
+    AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            version,
+            kem_public_key: wanted,
+            ..info.member_info.clone()
+        },
+        sk,
+    )
+}
+
 impl RoomData {
     /// Apply this member's purge `envelope` (signed on this device, purging
     /// `tokens`) to the room, and record the tokens as this device's own, so
@@ -1666,7 +1688,11 @@ impl RoomData {
         });
         let authorized_info: Option<AuthorizedMemberInfo> =
             if let Some(stored_info) = reusable_stored {
-                Some(stored_info.clone())
+                // A record cached before freenet/river#43 carries no post-quantum key:
+                // republished as it is, the member would get no room secrets and no DMs, and
+                // the update heal that adds the key runs only for the owner. Re-sign it one
+                // version up with the key, as the desktop app's rejoin does.
+                Some(with_published_kem_key(stored_info, self_sk))
             } else {
                 let member_id = MemberId::from(&self_vk);
                 let existing_version = self
@@ -6174,7 +6200,7 @@ mod tests {
             version: 6,
             preferred_nickname: seal_bytes(b"SealedName", &v0_secret, 0),
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&member_sk),
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
             private_entry,
@@ -6194,6 +6220,62 @@ mod tests {
             member_info[0].member_info.version, 6,
             "a Private-sealed stored entry is reused verbatim"
         );
+    }
+
+
+    #[test]
+    fn build_rejoin_delta_adds_the_post_quantum_key_to_a_keyless_stored_entry() {
+        // A stored record cached before freenet/river#43 has no post-quantum
+        // key. Republished as it is, the member would get no secrets and no
+        // DMs, so the rejoin re-signs it one version up with the key,
+        // nickname bytes unchanged.
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let member_sk = SigningKey::generate(&mut rng);
+        let owner_id: MemberId = owner_sk.verifying_key().into();
+
+        let mut room = make_private_owner_room(&owner_sk, &member_sk);
+        room.self_sk = Some(member_sk.clone());
+        let v0_secret = *room.secrets.get(&0).expect("v0 secret seeded");
+        let private_entry = MemberInfo {
+            member_id: MemberId::from(&member_sk.verifying_key()),
+            version: 6,
+            preferred_nickname: seal_bytes(b"SealedName", &v0_secret, 0),
+            deputies: Vec::new(),
+            kem_public_key: None,
+        };
+        room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(
+            private_entry,
+            &member_sk,
+        ));
+        room.room_state.members.members.clear();
+        let member = Member {
+            owner_member_id: owner_id,
+            invited_by: owner_id,
+            member_vk: member_sk.verifying_key(),
+        };
+        room.self_authorized_member = Some(AuthorizedMember::new(member, &owner_sk));
+
+        let (_, member_info) = room.build_rejoin_delta();
+        let member_info = member_info.expect("should reuse the stored member_info");
+        let info = &member_info[0];
+        assert_eq!(info.member_info.version, 7, "one version up");
+        assert_eq!(
+            info.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&member_sk)
+        );
+        assert_eq!(
+            info.member_info.preferred_nickname,
+            room.self_member_info
+                .as_ref()
+                .unwrap()
+                .member_info
+                .preferred_nickname,
+            "the sealed nickname is kept as it is"
+        );
+        assert!(info
+            .verify_signature_with_key(&member_sk.verifying_key())
+            .is_ok());
     }
 
     #[test]
@@ -6271,7 +6353,7 @@ mod tests {
             version: 5,
             preferred_nickname: SealedBytes::public("Alice".to_string().into_bytes()),
             deputies: Vec::new(),
-            kem_public_key: None,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&invitee_sk),
         };
         room.self_member_info = Some(AuthorizedMemberInfo::new_with_member_key(info, &invitee_sk));
 
