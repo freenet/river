@@ -162,7 +162,8 @@ async fn main() -> Result<()> {
         version: 0,
         preferred_nickname: SealedBytes::public("GitHub Bot".to_string().into_bytes()),
         deputies: Vec::new(),
-        kem_public_key: None,
+        // Without its post-quantum key the bot is sent no room secrets and no DMs.
+        kem_public_key: river_core::pq_kem::published_kem_public_key(&github_bot_sk),
     };
     let authorized_member_info = AuthorizedMemberInfo::new(member_info, &github_bot_sk);
 
