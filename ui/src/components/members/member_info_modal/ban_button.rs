@@ -139,11 +139,12 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
                                 // next message to the just-banned member
                                 // before rotation lands. Rotating here
                                 // closes that window. The delegate path
-                                // still runs in parallel; both produce
-                                // byte-identical secrets via
-                                // `derive_room_secret`, so concurrent
-                                // rotation converges via duplicate-version
-                                // dedup in the contract.
+                                // still runs in parallel; both derive the
+                                // same secret (`derive_room_secret`) and
+                                // seal byte-identical wraps and blobs
+                                // (`pq_secrets::owner_distribution`), and
+                                // the contract keeps one version record by
+                                // its tie-break (private-rooms.md).
                                 if is_private {
                                     // Rotating may first publish the
                                     // owner's post-quantum key, so the

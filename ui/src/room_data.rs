@@ -1999,6 +1999,12 @@ impl RoomData {
     /// `RoomSecretsV1::apply_delta`: the blobs are byte-identical, and of the
     /// two version records (the UI's and the delegate's `created_at` differ)
     /// every replica keeps the one with the greater signature digest.
+    ///
+    /// When the owner's own record lacks its post-quantum key, this first
+    /// applies a re-signed owner record to `self.room_state` and returns only
+    /// the secrets delta. Callers must therefore send the room's state after
+    /// the call (both do, through `mark_needs_sync`), never this delta alone:
+    /// without that record every owner wrap in it is dropped on arrival.
     pub fn rotate_secret(
         &mut self,
     ) -> Result<river_core::room_state::secret::SecretsDelta, String> {

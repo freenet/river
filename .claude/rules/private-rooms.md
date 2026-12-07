@@ -118,6 +118,10 @@ the contract keeps one by its tie-break rule instead of seeing a no-op.
   and undo it. The delegate sends nothing and waits (the member-set cache is
   not updated, so an owed rotation still happens); the desktop app refuses
   the ban with `OWNER_KEY_PENDING` until its record fix publishes the key.
+  So a rotation owed for a ban waits for the owner's key, as it always waited
+  for an owner's client to run: until the owner's updated client has
+  published its key, a member banned meanwhile can still read new messages
+  (not only the owner's nickname, below).
 - Accepted residual (Ian, 2026-12-04): an owner the room holds no record
   for, whose first record the heal publishes while a ban's rotation is still
   owed (a deputy's ban, or riverctl's, which never rotates; the delegate
@@ -347,7 +351,9 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   invitation link carries the invitee's signing key, so whoever can read
   the link can derive the KEM key: protect links as before. An invitation
   sent as a DM in the old X25519-only format exposes that seed to the same
-  later attacker.
+  later attacker, and with it every room secret later sealed to that member,
+  so the room's later messages as well, for as long as the member keeps that
+  identity. Changing it means a new identity (a new invitation).
 - A `MemberId` is a non-cryptographic hash. The contract checks each
   `member_info` against the key it holds for the id, so the published KEM
   key belongs to that key; which key an id maps to across peers is
