@@ -374,13 +374,14 @@ impl Chat {
     }
 
     /// Whether the "Anyone can join" question can be confirmed now: the owner can sign here,
-    /// and no change to the details is on its way.
+    /// and no change to the details is on its way, waiting to be retried, or being saved. A
+    /// failed Save is retried or discarded first: a new change would replace it unseen, and the
+    /// dialog would keep waiting for it.
     fn can_send_admission(&self) -> bool {
         self.can_save_details()
-            && self
-                .room()
-                .and_then(|r| r.details.pending.as_ref())
-                .is_none_or(|p| p.failed.is_some())
+            && !self.details_busy()
+            && self.details.as_ref().is_none_or(|f| !f.saving)
+            && self.room().is_some_and(|r| r.details.pending.is_none())
     }
 
     /// The owner confirmed opening or closing the room: that one change goes at once, apart
@@ -1152,7 +1153,7 @@ fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k:
         .key("details-anyone-can-join-field")
         .w_full()
         .gap(8.0)
-        .child(check.build(k).key("details-anyone-can-join"));
+        .child(check.build(k).key("details-anyone-can-join-checkbox"));
     if d.open_no_pow {
         field = field.child(
             label(NO_POW, st::SMALL, p.text_muted)

@@ -8267,10 +8267,10 @@ fn the_owner_of_a_public_room_can_open_it_to_anyone_and_close_it_again() {
     let mut rt = render(from_node(OWNED), WINDOW_SIZE);
     press(&mut rt, "room-title");
     assert!(
-        rt.find("details-anyone-can-join").is_some(),
+        rt.find("details-anyone-can-join-checkbox").is_some(),
         "the owner of a public room has the control"
     );
-    press(&mut rt, "details-anyone-can-join");
+    press(&mut rt, "details-anyone-can-join-checkbox");
     assert!(rt.find("details-anyone-can-join-confirm").is_some());
     assert!(shows(&rt, "fill the newcomer slots with spam"));
     assert!(rt.state.chat.outgoing.is_empty(), "nothing is signed yet");
@@ -8278,7 +8278,7 @@ fn the_owner_of_a_public_room_can_open_it_to_anyone_and_close_it_again() {
     press(&mut rt, "details-anyone-can-join-cancel");
     assert!(rt.find("details-anyone-can-join-confirm").is_none());
     assert!(rt.state.chat.outgoing.is_empty());
-    press(&mut rt, "details-anyone-can-join");
+    press(&mut rt, "details-anyone-can-join-checkbox");
     press(&mut rt, "details-anyone-can-join-confirm-button");
     let sent = std::mem::take(&mut rt.state.chat.outgoing);
     assert_eq!(sent.len(), 1);
@@ -8310,7 +8310,7 @@ fn the_owner_of_a_public_room_can_open_it_to_anyone_and_close_it_again() {
         &rt,
         "Anyone can join by solving a small proof-of-work puzzle"
     ));
-    press(&mut rt, "details-anyone-can-join");
+    press(&mut rt, "details-anyone-can-join-checkbox");
     assert!(shows(&rt, "Turning this off removes the newcomers"));
     press(&mut rt, "details-anyone-can-join-confirm-button");
     let sent = std::mem::take(&mut rt.state.chat.outgoing);
@@ -8328,7 +8328,7 @@ fn anyone_can_join_is_for_the_owner_of_a_public_room_or_to_close_one() {
     press(&mut rt, "room-title");
     assert!(rt.find("room-details-dialog").is_some());
     assert!(
-        rt.find("details-anyone-can-join").is_none(),
+        rt.find("details-anyone-can-join-checkbox").is_none(),
         "not to a member"
     );
 
@@ -8346,7 +8346,7 @@ fn anyone_can_join_is_for_the_owner_of_a_public_room_or_to_close_one() {
         press(&mut rt, "room-title");
         assert!(rt.find("room-details-dialog").is_some());
         assert_eq!(
-            rt.find("details-anyone-can-join").is_some(),
+            rt.find("details-anyone-can-join-checkbox").is_some(),
             offered,
             "a private room the owner holds open: {open}"
         );
@@ -8360,9 +8360,36 @@ fn opening_an_example_room_shows_it_open() {
     rt.state.chat.select(OWNED);
     redraw_now(&mut rt);
     press(&mut rt, "room-title");
-    press(&mut rt, "details-anyone-can-join");
+    press(&mut rt, "details-anyone-can-join-checkbox");
     press(&mut rt, "details-anyone-can-join-confirm-button");
     let d = &rt.state.chat.room().unwrap().details;
     assert!(d.open);
     assert!(d.limits.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+}
+
+/// While a change to the details is on its way or failed, the question cannot be confirmed: a
+/// new change would replace a failed Save unseen and the dialog would keep waiting for it.
+#[test]
+fn anyone_can_join_waits_for_a_pending_change() {
+    let mut state = connected();
+    let mut rooms = super::example::data().rooms;
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.details.pending = Some(Pending {
+        entry: 7,
+        failed: Some("refused".into()),
+        retry: true,
+    });
+    state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    state.chat.select(OWNED);
+    let mut rt = render(state, WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(rt.find("details-anyone-can-join-confirm").is_some());
+    press(&mut rt, "details-anyone-can-join-confirm-button");
+    assert!(
+        rt.state.chat.outgoing.is_empty(),
+        "nothing sent over a failed change"
+    );
 }

@@ -3,7 +3,7 @@
 # Fail unless the desktop binary given has the open-room ("Anyone can join") controls: the
 # create dialog's checkbox and the room details toggle. The desktop counterpart of
 # scripts/check-release-bundle-open-admission.sh, which checks the web UI's published bundle.
-# The markers are the controls' element keys, which only those controls use (the visible label
+# The markers are the two checkboxes' element keys, which no other key contains (the visible label
 # text is not used: other strings could carry the same words).
 #
 # Usage: apps/scripts/check-open-admission.sh <path to the river binary>
@@ -17,7 +17,7 @@ if [ ! -s "$BIN" ]; then
 fi
 
 status=0
-for marker in room-anyone-can-join details-anyone-can-join; do
+for marker in room-anyone-can-join-checkbox details-anyone-can-join-checkbox; do
   if grep -qaF "$marker" "$BIN"; then
     echo "ok: $BIN contains \"$marker\""
   else

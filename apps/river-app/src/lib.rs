@@ -5023,19 +5023,19 @@ mod tests {
         let mut rt = node_rooms(&board);
         press(&mut rt, "create-room");
         assert!(
-            rt.find("room-anyone-can-join").is_some(),
+            rt.find("room-anyone-can-join-checkbox").is_some(),
             "offered by default"
         );
         assert!(!rt.state.chat.form.anyone_can_join, "unticked by default");
         // Private hides it and clears it.
-        press(&mut rt, "room-anyone-can-join");
+        press(&mut rt, "room-anyone-can-join-checkbox");
         assert!(rt.state.chat.form.anyone_can_join);
         press(&mut rt, "room-private");
-        assert!(rt.find("room-anyone-can-join").is_none());
+        assert!(rt.find("room-anyone-can-join-checkbox").is_none());
         assert!(!rt.state.chat.form.anyone_can_join);
         press(&mut rt, "room-private");
-        press(&mut rt, "room-anyone-can-join");
-        assert!(rt.find("room-anyone-can-join").is_some());
+        press(&mut rt, "room-anyone-can-join-checkbox");
+        assert!(rt.find("room-anyone-can-join-checkbox").is_some());
         rt.update(|s, _| {
             s.chat.form.name.replace_text("Open club");
             s.chat.form.nickname.replace_text("Ada");
@@ -5046,6 +5046,13 @@ mod tests {
             "asked first"
         );
         assert!(rt.state.chat.outgoing.is_empty());
+        // Enter in a field (the dialog's submit) does not answer the question.
+        rt.update(|s, _| s.chat.submit_create());
+        assert!(
+            rt.state.chat.outgoing.is_empty(),
+            "only the button creates it"
+        );
+        assert!(rt.find("room-anyone-can-join-confirm").is_some());
         press(&mut rt, "room-anyone-can-join-back");
         assert!(rt.find("room-anyone-can-join-confirm").is_none());
         assert!(rt.state.chat.outgoing.is_empty());

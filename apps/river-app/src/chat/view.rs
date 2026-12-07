@@ -297,7 +297,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 if chat.form.anyone_can_join {
                     open = open.description(crate::rooms::open_admission::ANYONE_CAN_JOIN_WARNING);
                 }
-                body = body.child(open.build(k).key("room-anyone-can-join"));
+                body = body.child(open.build(k).key("room-anyone-can-join-checkbox"));
             }
         }
         DialogKind::Join => {
@@ -474,7 +474,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     k,
                     "Create room anyone can join",
                     "room-anyone-can-join-create",
-                    |s: &mut RiverApp| s.chat.submit_create(),
+                    |s: &mut RiverApp| s.chat.confirm_create_open(),
                 ),
             ],
         );

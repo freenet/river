@@ -2128,11 +2128,31 @@ impl Chat {
         }
         let private = self.form.private;
         let anyone_can_join = self.form.anyone_can_join && !private;
-        // An open room is asked about first, with what an unwatched one risks.
-        if anyone_can_join && !self.form.confirming_open {
+        // An open room is asked about first, with what an unwatched one risks. While the question
+        // shows, only its own button creates the room: Enter in a field does nothing more.
+        if anyone_can_join {
             self.form.confirming_open = true;
             return;
         }
+        self.create_now(name, nickname, private, false);
+    }
+
+    /// The owner confirmed creating a room anyone can join ("Create room anyone can join").
+    pub fn confirm_create_open(&mut self) {
+        if !(self.form.confirming_open && self.form.anyone_can_join && !self.form.private) {
+            return;
+        }
+        let name = self.form.name.text.trim().to_owned();
+        let nickname = self.form.nickname.text.trim().to_owned();
+        if let Some(why) = crate::rooms::create::create_refusal(&name, &nickname) {
+            self.form.confirming_open = false;
+            self.form.error = Some(why);
+            return;
+        }
+        self.create_now(name, nickname, false, true);
+    }
+
+    fn create_now(&mut self, name: String, nickname: String, private: bool, anyone_can_join: bool) {
         self.close_dialog();
         self.emit(
             String::new(),

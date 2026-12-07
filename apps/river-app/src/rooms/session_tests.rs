@@ -4011,6 +4011,36 @@ fn stored_besides(w: &World, known: &[VerifyingKey]) -> Vec<StoredRoom> {
         .collect()
 }
 
+/// "Anyone can join" in the create dialog reaches the room that is stored and published: its
+/// first configuration has the web UI's default policy.
+#[test]
+fn a_room_created_open_to_anyone_is_stored_with_the_policy() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let (session, _dir) = following(&node, &[&a], "create-open", quick());
+    session.list(Action::CreateRoom {
+        name: "Open club".into(),
+        nickname: "Ada".into(),
+        private: false,
+        anyone_can_join: true,
+    });
+    session.wait_rooms("the new room is in the list", |r, _, _| {
+        r.iter().any(|r| r.name == "Open club")
+    });
+    node.with(|w| {
+        let created = stored_besides(w, &[a.vk()]);
+        assert_eq!(created.len(), 1);
+        let config = &created[0].room_state.configuration.configuration;
+        let policy = config.public_admission.as_ref().expect("open to anyone");
+        assert_eq!(
+            policy.max_provisional,
+            crate::rooms::open_admission::DEFAULT_MAX_PROVISIONAL
+        );
+        assert!(config.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+        assert_eq!(w.puts.len(), 1);
+    });
+}
+
 #[test]
 fn a_room_created_here_is_stored_published_and_opened() {
     let node = fake_node(vec![]);
