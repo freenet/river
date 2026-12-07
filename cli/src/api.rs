@@ -5856,6 +5856,7 @@ impl ApiClient {
     }
 
     /// Stream messages from a room by polling for updates
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_messages(
         &self,
         room_owner_key: &VerifyingKey,
@@ -5864,6 +5865,7 @@ impl ApiClient {
         max_messages: usize,
         initial_messages: usize,
         format: OutputFormat,
+        events: &crate::stream_events::EventSelection,
     ) -> Result<()> {
         // Get the contract key for the room
         let room = self.storage.get_room(room_owner_key)?.ok_or_else(|| {
@@ -5896,6 +5898,9 @@ impl ApiClient {
         // emit_reaction_changes only acts on messages already in this map, so a
         // brand-new message's initial reactions are not re-emitted as a change.
         let mut seen_reactions: HashMap<String, String> = HashMap::new();
+        // Opt-in membership / ban / nickname / config events (`--events`,
+        // freenet/river#1178). Inert without the flag: no baseline, no output.
+        let mut room_events = crate::stream_events::RoomEventTracker::new(events);
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
@@ -5916,8 +5921,10 @@ impl ApiClient {
                     &mut seen_reactions,
                     room_owner_key,
                     &format,
+                    events,
                 )?;
                 seeded = true;
+                room_events.seed(&room_state, room_owner_key);
             }
             // Once, on stderr: this used to exit with `-i N`, and it is now a
             // silent retry unless said. Later poll failures stay at `debug!`, as
@@ -5980,8 +5987,10 @@ impl ApiClient {
                         &mut seen_reactions,
                         room_owner_key,
                         &format,
+                        events,
                     )?;
                     seeded = true;
+                    room_events.seed(&room_state, room_owner_key);
                 }
                 Ok(mut room_state) => {
                     // Decrypt private-room content for display (no-op for public rooms).
@@ -5993,6 +6002,7 @@ impl ApiClient {
                         &mut seen_reactions,
                         room_owner_key,
                         &format,
+                        events,
                         max_messages,
                         &mut new_message_count,
                         &secrets,
@@ -6003,6 +6013,7 @@ impl ApiClient {
                         &mut deleted_emitted,
                         room_owner_key,
                         &format,
+                        events,
                         &secrets,
                     )?;
                     // Surface reactions added/removed since a message was already
@@ -6013,8 +6024,10 @@ impl ApiClient {
                         &mut seen_reactions,
                         room_owner_key,
                         &format,
+                        events,
                         &secrets,
                     )?;
+                    room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
                     if max_messages > 0 && new_message_count >= max_messages {
                         return Ok(());
                     }
@@ -6066,6 +6079,7 @@ impl ApiClient {
         seen_reactions: &mut HashMap<String, String>,
         room_owner_key: &VerifyingKey,
         format: &OutputFormat,
+        events: &crate::stream_events::EventSelection,
     ) -> Result<()> {
         let all_msgs: Vec<_> = room_state.recent_messages.display_messages().collect();
         for msg in &all_msgs {
@@ -6093,7 +6107,9 @@ impl ApiClient {
                 monitor_seen_key(msg),
                 reactions_fingerprint(room_state.recent_messages.reactions(&msg.id())),
             );
-            Self::output_message(room_state, msg, room_owner_key, format, false, secrets)?;
+            if events.contains(crate::stream_events::StreamEventKind::Messages) {
+                Self::output_message(room_state, msg, room_owner_key, format, false, secrets)?;
+            }
         }
         Ok(())
     }
@@ -6121,6 +6137,7 @@ impl ApiClient {
         seen_reactions: &mut HashMap<String, String>,
         room_owner_key: &VerifyingKey,
         format: &OutputFormat,
+        events: &crate::stream_events::EventSelection,
         max_new: usize,
         new_count: &mut usize,
         secrets: &HashMap<u32, [u8; 32]>,
@@ -6133,7 +6150,9 @@ impl ApiClient {
                 EmitKind::Edited => true,
                 EmitKind::New => false,
             };
-            Self::output_message(room_state, msg, room_owner_key, format, is_edit, secrets)?;
+            if events.contains(crate::stream_events::StreamEventKind::Messages) {
+                Self::output_message(room_state, msg, room_owner_key, format, is_edit, secrets)?;
+            }
             // Surfacing a message (showing it new OR as an edit) lifts any
             // start-time delete-suppression: a now-surfaced message's later
             // deletion MUST be reportable. Without this, an unshown pre-existing
@@ -6178,6 +6197,7 @@ impl ApiClient {
         deleted_emitted: &mut HashSet<String>,
         room_owner_key: &VerifyingKey,
         format: &OutputFormat,
+        events: &crate::stream_events::EventSelection,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
         // We can only report a deletion while the original message is still in
@@ -6190,7 +6210,9 @@ impl ApiClient {
             }
             let key = monitor_seen_key(msg);
             if should_emit_deletion(seen, deleted_emitted, &key) {
-                Self::output_deletion(room_state, msg, room_owner_key, format, secrets)?;
+                if events.contains(crate::stream_events::StreamEventKind::Deletes) {
+                    Self::output_deletion(room_state, msg, room_owner_key, format, secrets)?;
+                }
                 deleted_emitted.insert(key);
             }
         }
@@ -6217,6 +6239,7 @@ impl ApiClient {
         seen_reactions: &mut HashMap<String, String>,
         room_owner_key: &VerifyingKey,
         format: &OutputFormat,
+        events: &crate::stream_events::EventSelection,
         secrets: &HashMap<u32, [u8; 32]>,
     ) -> Result<()> {
         for msg in room_state.recent_messages.display_messages() {
@@ -6228,7 +6251,15 @@ impl ApiClient {
                 ReactionEmit::NotSurfaced => continue,
                 ReactionEmit::Unchanged => continue,
                 ReactionEmit::Changed => {
-                    Self::output_reaction_change(room_state, msg, room_owner_key, format, secrets)?;
+                    if events.contains(crate::stream_events::StreamEventKind::Reactions) {
+                        Self::output_reaction_change(
+                            room_state,
+                            msg,
+                            room_owner_key,
+                            format,
+                            secrets,
+                        )?;
+                    }
                 }
             }
             seen_reactions.insert(key, fingerprint);
@@ -7007,6 +7038,7 @@ impl ApiClient {
         max_messages: usize,
         initial_messages: usize,
         format: OutputFormat,
+        events: &crate::stream_events::EventSelection,
     ) -> Result<()> {
         // Verify room exists in local storage before attempting to subscribe
         self.storage.get_room(room_owner_key)?.ok_or_else(|| {
@@ -7036,6 +7068,9 @@ impl ApiClient {
         // never showed is therefore NOT surfaced — the same "only for messages
         // the stream displayed" rule the deletion path follows (#324 review).
         let mut seen_reactions: HashMap<String, String> = HashMap::new();
+        // Opt-in membership / ban / nickname / config events (`--events`,
+        // freenet/river#1178). Inert without the flag: no baseline, no output.
+        let mut room_events = crate::stream_events::RoomEventTracker::new(events);
         let mut new_message_count = 0;
         let start_time = std::time::Instant::now();
 
@@ -7050,6 +7085,9 @@ impl ApiClient {
             // Decrypt private-room content for display (no-op for public rooms).
             // Must run before the immutable `display_msgs` borrow below.
             let secrets = self.room_display_secrets(room_owner_key, &mut room_state);
+            // The starting roster, bans and configuration are the baseline,
+            // recorded silently like the seen-message set below.
+            room_events.seed(&room_state, room_owner_key);
 
             // Determine which messages will be displayed initially (the last N
             // non-deleted). Only these count as "shown" for deletion purposes.
@@ -7097,14 +7135,16 @@ impl ApiClient {
                         monitor_seen_key(msg),
                         reactions_fingerprint(room_state.recent_messages.reactions(&msg.id())),
                     );
-                    Self::output_message(
-                        &room_state,
-                        msg,
-                        room_owner_key,
-                        &format,
-                        false,
-                        &secrets,
-                    )?;
+                    if events.contains(crate::stream_events::StreamEventKind::Messages) {
+                        Self::output_message(
+                            &room_state,
+                            msg,
+                            room_owner_key,
+                            &format,
+                            false,
+                            &secrets,
+                        )?;
+                    }
                 }
             }
         }
@@ -7282,6 +7322,7 @@ impl ApiClient {
                                 &mut seen_reactions,
                                 room_owner_key,
                                 &format,
+                                events,
                                 max_messages,
                                 &mut new_message_count,
                                 &secrets,
@@ -7292,6 +7333,7 @@ impl ApiClient {
                                 &mut deleted_emitted,
                                 room_owner_key,
                                 &format,
+                                events,
                                 &secrets,
                             )?;
                             // Surface reactions added/removed since a message was
@@ -7302,8 +7344,10 @@ impl ApiClient {
                                 &mut seen_reactions,
                                 room_owner_key,
                                 &format,
+                                events,
                                 &secrets,
                             )?;
+                            room_events.emit(&room_state, room_owner_key, &format, &secrets)?;
                         }
                         Err(e) => {
                             debug!("Failed to fetch room state after notification: {}", e);
@@ -11605,6 +11649,7 @@ mod monitor_tests {
                 &mut reactions,
                 &owner_vk,
                 &OutputFormat::Json,
+                &crate::stream_events::EventSelection::default(),
             )
             .unwrap();
             assert_eq!(
@@ -11626,6 +11671,7 @@ mod monitor_tests {
                 &mut reactions,
                 &owner_vk,
                 &OutputFormat::Json,
+                &crate::stream_events::EventSelection::default(),
                 0,
                 &mut new_count,
                 &secrets,
@@ -12138,6 +12184,7 @@ mod monitor_tests {
             &mut seen_reactions,
             &owner_vk,
             &OutputFormat::Json,
+            &crate::stream_events::EventSelection::default(),
             &HashMap::new(),
         )
         .unwrap();
@@ -12179,6 +12226,7 @@ mod monitor_tests {
             &mut seen,
             &owner_vk,
             &OutputFormat::Json,
+            &crate::stream_events::EventSelection::default(),
             &HashMap::new(),
         )
         .unwrap();
@@ -12220,6 +12268,7 @@ mod monitor_tests {
             &mut seen,
             &owner_vk,
             &OutputFormat::Json,
+            &crate::stream_events::EventSelection::default(),
             &HashMap::new(),
         )
         .unwrap();
@@ -12289,6 +12338,7 @@ mod monitor_tests {
             &mut seen_reactions,
             &owner_vk,
             &OutputFormat::Json,
+            &crate::stream_events::EventSelection::default(),
             0,
             &mut new_count,
             &HashMap::new(),
@@ -12311,6 +12361,43 @@ mod monitor_tests {
             classify_reaction(&seen_reactions, &key, &expected_fp),
             ReactionEmit::Unchanged
         );
+    }
+
+    /// Leaving `messages` out of `--events` only stops the message lines
+    /// being printed: the stream still tracks each message, so a later
+    /// reaction or deletion of it is reported when those kinds are selected,
+    /// and `-n` still counts it (freenet/river#1178).
+    #[test]
+    fn unselected_messages_are_still_tracked() {
+        use crate::stream_events::{EventSelection, StreamEventKind};
+        let original = authored(RoomMessageBody::public("not printed".to_string()));
+        let state = state_with_reactions(&original, vec![]);
+        let key = monitor_seen_key(&original);
+        let owner_vk = SigningKey::from_bytes(&[6u8; 32]).verifying_key();
+
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut deleted_emitted: HashSet<String> = HashSet::from([key.clone()]);
+        let mut seen_reactions: HashMap<String, String> = HashMap::new();
+        let mut new_count = 0usize;
+
+        ApiClient::emit_new_and_edited(
+            &state,
+            &mut seen,
+            &mut deleted_emitted,
+            &mut seen_reactions,
+            &owner_vk,
+            &OutputFormat::Json,
+            &EventSelection::new(&[StreamEventKind::Reactions, StreamEventKind::Deletes]),
+            0,
+            &mut new_count,
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(new_count, 1);
+        assert!(seen.contains_key(&key));
+        assert!(seen_reactions.contains_key(&key));
+        assert!(!deleted_emitted.contains(&key));
     }
 }
 

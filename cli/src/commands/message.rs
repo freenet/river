@@ -41,26 +41,10 @@ pub enum MessageCommands {
         #[arg(long)]
         since_minutes: Option<u64>,
     },
-    /// Stream messages from a room in real-time
-    Stream {
-        /// Room ID
-        room_id: String,
-        /// Polling interval in milliseconds (only used without --subscribe)
-        #[arg(short, long, default_value = "1000")]
-        poll_interval: u64,
-        /// Auto-exit after N seconds (0 = no timeout)
-        #[arg(short, long, default_value = "0")]
-        timeout: u64,
-        /// Exit after receiving N new messages (0 = no limit)
-        #[arg(short = 'n', long, default_value = "0")]
-        max_messages: usize,
-        /// Show last N messages when starting
-        #[arg(short = 'i', long, default_value = "0")]
-        initial_messages: usize,
-        /// Use Freenet subscription for real-time updates instead of polling
-        #[arg(short = 's', long, default_value = "false")]
-        subscribe: bool,
-    },
+    /// Stream messages, and optionally other room events, in real-time.
+    ///
+    /// `riverctl room events` is the same command.
+    Stream(StreamArgs),
     /// Edit a message you sent
     Edit {
         /// Room ID
@@ -111,6 +95,92 @@ pub enum MessageCommands {
         /// Reply text. Write `@nickname` to mention a member.
         message: String,
     },
+}
+
+/// Arguments of `message stream` and its alias `room events`.
+#[derive(clap::Args, Debug)]
+pub struct StreamArgs {
+    /// Room ID
+    pub room_id: String,
+    /// Polling interval in milliseconds (only used without --subscribe)
+    #[arg(short, long, default_value = "1000")]
+    pub poll_interval: u64,
+    /// Auto-exit after N seconds (0 = no timeout)
+    #[arg(short, long, default_value = "0")]
+    pub timeout: u64,
+    /// Exit after receiving N new messages (0 = no limit). Counts new
+    /// messages even when `messages` is not among --events.
+    #[arg(short = 'n', long, default_value = "0")]
+    pub max_messages: usize,
+    /// Show last N messages when starting (only if `messages` is selected)
+    #[arg(short = 'i', long, default_value = "0")]
+    pub initial_messages: usize,
+    /// Use Freenet subscription for real-time updates instead of polling
+    #[arg(short = 's', long, default_value = "false")]
+    pub subscribe: bool,
+    /// The event kinds to print, comma-separated. Without this flag:
+    /// messages,reactions,deletes, the same output as before the flag
+    /// existed. A list replaces that default; `all` selects every kind,
+    /// including kinds added in later releases.
+    ///
+    /// The room as it is when the stream starts is not reported. Every event
+    /// type and its JSON fields: the riverctl README, section "Stream events".
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "KINDS")]
+    pub events: Vec<crate::stream_events::StreamEventKind>,
+}
+
+/// Run `message stream` / `room events`.
+pub async fn run_stream(args: StreamArgs, api: ApiClient, format: OutputFormat) -> Result<()> {
+    let StreamArgs {
+        room_id,
+        poll_interval,
+        timeout,
+        max_messages,
+        initial_messages,
+        subscribe,
+        events,
+    } = args;
+    let events = crate::stream_events::EventSelection::new(&events);
+
+    // Parse room ID
+    let room_owner_key_bytes = bs58::decode(&room_id)
+        .into_vec()
+        .map_err(|e| anyhow::anyhow!("Invalid room ID: {}", e))?;
+
+    if room_owner_key_bytes.len() != 32 {
+        return Err(anyhow::anyhow!(
+            "Invalid room ID: expected 32 bytes, got {}",
+            room_owner_key_bytes.len()
+        ));
+    }
+
+    let room_owner_key = VerifyingKey::from_bytes(&room_owner_key_bytes.try_into().unwrap())
+        .map_err(|e| anyhow::anyhow!("Invalid room ID: {}", e))?;
+
+    if subscribe {
+        // Use real Freenet subscriptions for updates
+        api.subscribe_and_stream(
+            &room_owner_key,
+            timeout,
+            max_messages,
+            initial_messages,
+            format,
+            &events,
+        )
+        .await
+    } else {
+        // Use polling for updates
+        api.stream_messages(
+            &room_owner_key,
+            poll_interval,
+            timeout,
+            max_messages,
+            initial_messages,
+            format,
+            &events,
+        )
+        .await
+    }
 }
 
 pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFormat) -> Result<()> {
@@ -444,55 +514,7 @@ pub async fn execute(command: MessageCommands, api: ApiClient, format: OutputFor
             }
             Ok(())
         }
-        MessageCommands::Stream {
-            room_id,
-            poll_interval,
-            timeout,
-            max_messages,
-            initial_messages,
-            subscribe,
-        } => {
-            // Parse room ID
-            let room_owner_key_bytes = bs58::decode(&room_id)
-                .into_vec()
-                .map_err(|e| anyhow::anyhow!("Invalid room ID: {}", e))?;
-
-            if room_owner_key_bytes.len() != 32 {
-                return Err(anyhow::anyhow!(
-                    "Invalid room ID: expected 32 bytes, got {}",
-                    room_owner_key_bytes.len()
-                ));
-            }
-
-            let room_owner_key =
-                VerifyingKey::from_bytes(&room_owner_key_bytes.try_into().unwrap())
-                    .map_err(|e| anyhow::anyhow!("Invalid room ID: {}", e))?;
-
-            if subscribe {
-                // Use real Freenet subscriptions for updates
-                api.subscribe_and_stream(
-                    &room_owner_key,
-                    timeout,
-                    max_messages,
-                    initial_messages,
-                    format,
-                )
-                .await?;
-            } else {
-                // Use polling for updates
-                api.stream_messages(
-                    &room_owner_key,
-                    poll_interval,
-                    timeout,
-                    max_messages,
-                    initial_messages,
-                    format,
-                )
-                .await?;
-            }
-
-            Ok(())
-        }
+        MessageCommands::Stream(args) => run_stream(args, api, format).await,
         MessageCommands::Edit {
             room_id,
             message_id,
@@ -820,5 +842,55 @@ mod tests {
             squashed.contains("reply_message_id.0.0"),
             "reply must emit the inner i64, matching what `message delete` accepts"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_flag_tests {
+    use super::MessageCommands;
+    use crate::stream_events::{EventSelection, StreamEventKind};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(subcommand)]
+        cmd: MessageCommands,
+    }
+
+    fn events_of(args: &[&str]) -> Vec<StreamEventKind> {
+        let argv = ["riverctl", "stream", "ROOM"].iter().chain(args);
+        match Wrap::try_parse_from(argv).expect("parses").cmd {
+            MessageCommands::Stream(args) => args.events,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Without `--events`, `message stream` selects exactly the event kinds
+    /// it printed before freenet/river#1178, so its output is unchanged.
+    #[test]
+    fn events_default_to_the_original_kinds() {
+        for args in [&[][..], &["--subscribe"][..]] {
+            let parsed = events_of(args);
+            assert!(parsed.is_empty());
+            assert_eq!(EventSelection::new(&parsed), EventSelection::default());
+        }
+    }
+
+    #[test]
+    fn events_take_a_comma_separated_list() {
+        assert_eq!(
+            events_of(&["--events", "members,bans"]),
+            [StreamEventKind::Members, StreamEventKind::Bans]
+        );
+        assert_eq!(
+            events_of(&["--events", "nicknames", "--events", "config"]),
+            [StreamEventKind::Nicknames, StreamEventKind::Config]
+        );
+        assert_eq!(
+            events_of(&["--events", "messages,reactions,deletes,all"]).len(),
+            4
+        );
+        let argv = ["riverctl", "stream", "ROOM", "--events", "everything"];
+        assert!(Wrap::try_parse_from(argv).is_err());
     }
 }
