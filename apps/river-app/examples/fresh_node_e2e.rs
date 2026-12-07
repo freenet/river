@@ -1668,6 +1668,14 @@ impl Carol {
                 known.insert(b.secret.secret_version, s);
             }
         }
+        // The post-quantum records (freenet/river#43): her key wrap and the v2 blobs sealed under
+        // it, opened by the one reader every client uses. Her join record carries her key, so
+        // every rotation after it reaches her this way and never as a v1 blob.
+        known.extend(river_core::pq_secrets::secrets_for_member(
+            &self.sk,
+            &self.owner,
+            &state.secrets,
+        ));
         // Every key she holds is tried on every private message, whatever version it names: a
         // message that opens under any of them is read.
         state
