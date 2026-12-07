@@ -101,6 +101,18 @@ pub fn parse_member_kem_public(bytes: &[u8]) -> Result<KemPublicKey, CryptoError
     Ok(pk)
 }
 
+/// Decode a published KEM public key and check its suite, without the full
+/// key checks. For a caller that passes the key straight to `encapsulate`,
+/// which runs those checks itself: running them twice was a third of the
+/// per-member cost of a delegate rotation.
+pub fn decode_member_kem_public(bytes: &[u8]) -> Result<KemPublicKey, CryptoError> {
+    let pk = KemPublicKey::from_bytes(bytes)?;
+    if pk.alg() != RIVER_KEM_ALG {
+        return Err(CryptoError::UnsupportedAlg(pk.alg()));
+    }
+    Ok(pk)
+}
+
 /// Fresh encapsulation coins from the OS RNG. Client builds only.
 #[cfg(feature = "pq-kem-randomized")]
 pub fn random_coins() -> zeroize::Zeroizing<[u8; ENCAPS_COINS_LEN]> {

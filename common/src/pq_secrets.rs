@@ -18,8 +18,8 @@
 //! makes every existing wrap or blob unreadable.
 
 use crate::pq_kem::{
-    encapsulate, member_kem_public, member_kem_secret, parse_member_kem_public, KemCiphertext,
-    SharedKey, ENCAPS_COINS_LEN,
+    decode_member_kem_public, encapsulate, member_kem_public, member_kem_secret,
+    parse_member_kem_public, KemCiphertext, SharedKey, ENCAPS_COINS_LEN,
 };
 use crate::pq_wire::{self, KemKeyDigest};
 use crate::room_state::member::MemberId;
@@ -80,13 +80,15 @@ pub fn build_member_key_wrap(
     member_id: MemberId,
     member_kem_public_key: &[u8],
 ) -> Result<(AuthorizedMemberKeyWrap, SharedKey), String> {
-    let pk = parse_member_kem_public(member_kem_public_key)
+    // `encapsulate` runs the full key checks (FIPS 203 modulus and encoding,
+    // non-low-order X25519), so only the decode and suite are checked here.
+    let pk = decode_member_kem_public(member_kem_public_key)
         .map_err(|e| format!("member {member_id} has an invalid KEM key: {e}"))?;
     let digest = pq_wire::kem_public_key_digest(member_kem_public_key);
     let owner_vk = owner_sk.verifying_key();
     let coins = wrap_coins(owner_sk, member_id, digest);
     let (ct, shared) = encapsulate(&pk, &coins, &wrap_context(&owner_vk, member_id, digest))
-        .map_err(|e| format!("encapsulation to member {member_id} failed: {e}"))?;
+        .map_err(|e| format!("member {member_id} has an invalid KEM key: {e}"))?;
     let wrap = MemberKeyWrapV1 {
         member_id,
         recipient_key_digest: digest,
@@ -491,18 +493,19 @@ fn everyone_holds_every_version(
         .collect();
     recipients.iter().all(|&(id, key)| {
         let Some(key) = key else { return true };
-        // An invalid key never receives a wrap; counting it as unsatisfied
-        // would make every notification pay a decapsulation for nothing.
-        if parse_member_kem_public(key).is_err() {
-            return true;
-        }
         let digest = pq_wire::kem_public_key_digest(key);
-        wraps.contains(&(id, digest))
+        let holds = wraps.contains(&(id, digest))
             && state
                 .secrets
                 .versions
                 .iter()
-                .all(|v| blobs.contains(&(v.record.version, id, digest)))
+                .all(|v| blobs.contains(&(v.record.version, id, digest)));
+        // An invalid key never receives a wrap; counting it as unsatisfied
+        // would make every notification pay a decapsulation for nothing. The
+        // key is parsed only when something is missing: the delegate runs this
+        // on every notification, and parsing every key cost ~160 ms of WASM
+        // time at 200 members.
+        holds || parse_member_kem_public(key).is_err()
     })
 }
 
