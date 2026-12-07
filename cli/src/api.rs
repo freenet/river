@@ -2466,6 +2466,7 @@ fn classify_reaction(
 ///   rejoin still carries a nickname (regression guard, PR #321).
 fn rejoin_preferred_nickname(
     room_state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     signing_key: &SigningKey,
     invitation_secrets: &HashMap<u32, [u8; 32]>,
     self_nickname: Option<&str>,
@@ -2476,6 +2477,7 @@ fn rejoin_preferred_nickname(
         .and_then(|nick| {
             crate::private_room::seal_invitee_nickname(
                 room_state,
+                owner_vk,
                 signing_key,
                 invitation_secrets,
                 nick,
@@ -2685,8 +2687,8 @@ fn prepare_config_edit(
 /// Pure (no network / no `self`) so the private-room creation crypto is
 /// unit-testable. Mirrors the UI's `create_new_room_with_name`
 /// (`ui/src/room_data.rs`) field-for-field: `generate_room_secret` (a RANDOM
-/// v0, never derived) → `encrypt_secret_for_member` for the owner →
-/// `AuthorizedSecretVersionRecord` + `AuthorizedEncryptedSecretForMember`, then
+/// v0, never derived) → `owner_distribution` for the owner →
+/// `AuthorizedSecretVersionRecord` + the owner's key wrap and v2 blob, then
 /// name + nickname sealed with `encrypt_with_symmetric_key` under that secret.
 fn build_new_room_state(
     signing_key: &SigningKey,
@@ -2698,15 +2700,13 @@ fn build_new_room_state(
     let mut room_state = ChatRoomStateV1::default();
 
     let room_secret: Option<[u8; 32]> = if private {
-        use river_core::ecies::{encrypt_secret_for_member, generate_room_secret};
+        use river_core::ecies::generate_room_secret;
         use river_core::room_state::privacy::RoomCipherSpec;
         use river_core::room_state::secret::{
-            AuthorizedEncryptedSecretForMember, AuthorizedSecretVersionRecord,
-            EncryptedSecretForMemberV1, SecretVersionRecordV1,
+            AuthorizedSecretVersionRecord, SecretVersionRecordV1,
         };
 
         let secret = generate_room_secret();
-        let (ciphertext, nonce, ephemeral) = encrypt_secret_for_member(&secret, &owner_vk);
 
         let version_record = SecretVersionRecordV1 {
             version: 0,
@@ -2721,21 +2721,6 @@ fn build_new_room_state(
                 signing_key,
             ));
 
-        let owner_secret = EncryptedSecretForMemberV1 {
-            member_id: owner_vk.into(),
-            secret_version: 0,
-            ciphertext,
-            nonce,
-            sender_ephemeral_public_key: ephemeral.to_bytes(),
-            provider: owner_vk.into(),
-        };
-        room_state
-            .secrets
-            .encrypted_secrets
-            .push(AuthorizedEncryptedSecretForMember::new(
-                owner_secret,
-                signing_key,
-            ));
         room_state.secrets.current_version = 0;
 
         Some(secret)
@@ -2781,11 +2766,26 @@ fn build_new_room_state(
         version: 0,
         preferred_nickname: seal(nickname.as_bytes()),
         deputies: Vec::new(),
+        kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
     };
     room_state
         .member_info
         .member_info
         .push(AuthorizedMemberInfo::new(owner_info, signing_key));
+
+    // The owner's v0 secret is sealed to the owner's published KEM key (hybrid
+    // X25519 + ML-KEM); no X25519-only blob is produced. This needs the
+    // owner's member_info, so it runs after that is in the state.
+    if let Some(secret) = &room_secret {
+        let d = river_core::pq_secrets::owner_distribution(
+            signing_key,
+            &room_state,
+            Some((0, secret)),
+            &std::collections::BTreeSet::new(),
+        );
+        room_state.secrets.member_key_wraps.extend(d.wraps);
+        room_state.secrets.encrypted_secrets_v2.extend(d.blobs);
+    }
 
     (room_state, room_secret)
 }
@@ -3487,6 +3487,7 @@ impl ApiClient {
             .unwrap_or_default();
         let secrets = crate::private_room::collect_secrets_for_room(
             room_state,
+            room_owner_key,
             &self_sk,
             &invitation_secrets,
         );
@@ -4193,6 +4194,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let secrets = crate::private_room::collect_secrets_for_room(
             state,
+            room_owner_key,
             inviter_signing_key,
             &invitation_secrets,
         );
@@ -4382,6 +4384,7 @@ impl ApiClient {
             .map_err(|e| anyhow!("{e} Accept the invitation again with a shorter --nickname."))?;
         let sealed_nickname = crate::private_room::seal_invitee_nickname(
             &room_state,
+            &room_owner_vk,
             signing_key,
             &invitation_secrets_map,
             nickname,
@@ -4392,6 +4395,7 @@ impl ApiClient {
                 version: 0,
                 preferred_nickname: sealed,
                 deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
             };
             let authorized_info =
                 river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
@@ -5053,6 +5057,7 @@ impl ApiClient {
         // without a node connection.
         let preferred_nickname = rejoin_preferred_nickname(
             room_state,
+            room_owner_key,
             signing_key,
             &invitation_secrets,
             self_nickname.as_deref(),
@@ -5066,6 +5071,7 @@ impl ApiClient {
             // member_info (and any deputy grants) was already cleaned up; they
             // re-appoint deputies after rejoining if desired. (#410)
             deputies: Vec::new(),
+            kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
         };
         let authorized_info = AuthorizedMemberInfo::new_with_member_key(member_info, signing_key);
 
@@ -5117,6 +5123,7 @@ impl ApiClient {
             .unwrap_or_default();
         let content = crate::private_room::build_message_body(
             &room_state,
+            room_owner_key,
             signing_key,
             &invitation_secrets,
             message_content,
@@ -5261,6 +5268,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_message_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             message_content,
@@ -5410,6 +5418,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_action_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             river_core::room_state::content::ActionContentV1::edit(target_message_id, new_content),
@@ -5483,6 +5492,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_action_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             river_core::room_state::content::ActionContentV1::delete(target_message_id),
@@ -5558,6 +5568,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_action_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             river_core::room_state::content::ActionContentV1::reaction(target_message_id, emoji),
@@ -5633,6 +5644,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_action_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             river_core::room_state::content::ActionContentV1::remove_reaction(
@@ -5758,6 +5770,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let content = crate::private_room::build_reply_body(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
             reply_text,
@@ -6569,6 +6582,7 @@ impl ApiClient {
         let invitation_secrets = self.storage.get_invitation_secrets(room_owner_key)?;
         let secrets = crate::private_room::collect_secrets_for_room(
             &room_state,
+            room_owner_key,
             &signing_key,
             &invitation_secrets,
         );
@@ -6600,6 +6614,7 @@ impl ApiClient {
             version: current_version + 1,
             preferred_nickname: sealed_nickname,
             deputies: existing_deputies,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&signing_key),
         };
 
         // Sign with our member key
@@ -6943,6 +6958,7 @@ impl ApiClient {
             version: current_version + 1,
             preferred_nickname,
             deputies,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&signing_key),
         };
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
@@ -8198,7 +8214,55 @@ mod invitation_tests {
     /// deterministically, from the seeds in
     /// [`fixed_fixture_expected_invitation`] (ed25519 signing is
     /// deterministic per RFC 8032, so the bytes are reproducible).
-    const INVITATION_FIXED_FIXTURE_V302: &str = "6DdkgteQ42ZdqjP42dauXJKUPV7Pb4YG5wxPzvBDezf3pwCkWX5ENtvTM8Eb9bVzDTG986W4SEY6MVx653EuNkBYhfTx7FM7uFHy3bJng5xoq8S6gfwuau9AgvWEixELwY7Pn9hErx6rymdPeBrpBouZgKkSLCbSqteJL3r1x8adRXkJVfDd8N9P1L9Uorah6J6sxisDuBcT3TZ71zmWaHkWwEptej7DUNUxCruLXjLGcJdWUaYP2YRAP5siqbNUz1rL9Jh5ZK7t8sq2p7WBSJasSyLuSJhDDw2qmRs5nGexupvbcimptn1xQBdzNa6q3bgzt8Qka3Ror5AD7iN6UNpGQPqwgrmvX6g8q2zVMDKh1JeEP9tezNtpmige3WvwRMg2wKk7pFnLNaeGyutEVQrsrd73D9TsB1Mkz86WwxMU8pKvonLgr2TB9yJdiX1BBkDPRZ6yE2bEzxyeo3PZ6t9Nw4WVszSBnFDkAKzAnCoHdo9qpm6n4iY5R6rsANPn75WDiUM16UyqzVsYdWH2JhoVuvpz7D8HUgbGcjTDsMxi33aERdtd7vG24oDMMsKYYNP6VGdXfyRWKm7LUk9M1hFyD1Sf9FZksUxpp924mRNyaJUCniR9pY984jDUrNE3gCuK1PoF9ShtCvEd";
+    ///
+    /// **Regenerated once, for freenet/river#575** (`Signature` moved from a
+    /// CBOR array of 64 integers to a CBOR byte string). The pre-#575 value is
+    /// preserved verbatim as [`INVITATION_LEGACY_SIG_ARRAY_FIXTURE`], which is
+    /// the legacy-decode fixture for outstanding invite links.
+    const INVITATION_FIXED_FIXTURE_V302: &str = "FfR3LgsXaE6H9TFG18oBbvhAjDdaVa55etBYsykwf3wGT8ZnsVrrpG7nyf9uNYUF6AQWsUqsiCENtX8HLRph8hs824sdjpndgpA9Z1YsRpZzJGDcom4dQixzHuQsjpvTJMnD5eiwFhvfTP9gLvf8WZx4YzQ3uf5DjLVvxVeDwmAwQSJfchcbGmhc5ssYq2p2E7Hpacsr1qGWLYHCaKvZ9nfe6TKjB5szzfHXesGRXDEygrN791TMgUBkVYcCFCtwsKxARL8xXxHfxqiXtp42sx4NX978hpTAGzYVQJccB4BgXCNnXPfP9miCXXM2hgmwhUER89Jw2yPH8Zy95ki5PdqvjUyysFj4hTCyPM8WefTdGxFvDPVyYCqENXbosvKbsdHJbGA9k6d6JTLUkrFoc2dUFTuz1XTe2vjDbiFJAdrTLUZtnYjwi4zhVmxNVfPnuz8em4NhTQmMJuAHvJK6MdSeEJSzmCMzjxqy9yBF5fHXqux9BNY4EqSqHv98rg4EoMfHz1YMND9FxbNtG29UJNQm8uUWpct3235BjW8mNrR6qT8TWkA7NZQ81MidR2WgsakNoB";
+
+    /// The pre-freenet/river#575 value of [`INVITATION_FIXED_FIXTURE_V302`]:
+    /// the SAME invitation for the SAME seeds, encoded while
+    /// `AuthorizedMember::signature` still went out as a CBOR array of 64
+    /// integers. It is genuinely old-encoding because the pre-#575 code
+    /// produced it — nothing in this test could mint it today, which is what
+    /// makes the legacy assertions below non-vacuous.
+    ///
+    /// **Do NOT regenerate this string, ever.** Invitation links are
+    /// long-lived bearer artifacts that live in chat logs and bookmarks. If
+    /// this stops decoding, `river_core::util::sig_serde`'s legacy arm has
+    /// been broken and every invite link minted before #575 is dead.
+    const INVITATION_LEGACY_SIG_ARRAY_FIXTURE: &str = "6DdkgteQ42ZdqjP42dauXJKUPV7Pb4YG5wxPzvBDezf3pwCkWX5ENtvTM8Eb9bVzDTG986W4SEY6MVx653EuNkBYhfTx7FM7uFHy3bJng5xoq8S6gfwuau9AgvWEixELwY7Pn9hErx6rymdPeBrpBouZgKkSLCbSqteJL3r1x8adRXkJVfDd8N9P1L9Uorah6J6sxisDuBcT3TZ71zmWaHkWwEptej7DUNUxCruLXjLGcJdWUaYP2YRAP5siqbNUz1rL9Jh5ZK7t8sq2p7WBSJasSyLuSJhDDw2qmRs5nGexupvbcimptn1xQBdzNa6q3bgzt8Qka3Ror5AD7iN6UNpGQPqwgrmvX6g8q2zVMDKh1JeEP9tezNtpmige3WvwRMg2wKk7pFnLNaeGyutEVQrsrd73D9TsB1Mkz86WwxMU8pKvonLgr2TB9yJdiX1BBkDPRZ6yE2bEzxyeo3PZ6t9Nw4WVszSBnFDkAKzAnCoHdo9qpm6n4iY5R6rsANPn75WDiUM16UyqzVsYdWH2JhoVuvpz7D8HUgbGcjTDsMxi33aERdtd7vG24oDMMsKYYNP6VGdXfyRWKm7LUk9M1hFyD1Sf9FZksUxpp924mRNyaJUCniR9pY984jDUrNE3gCuK1PoF9ShtCvEd";
+
+    /// Pre-#575 invitation links must still decode on the CLI side too, and
+    /// must canonicalize to the current encoding on re-encode.
+    #[test]
+    fn legacy_signature_array_invitation_still_decodes_and_canonicalizes() {
+        assert_ne!(
+            INVITATION_LEGACY_SIG_ARRAY_FIXTURE, INVITATION_FIXED_FIXTURE_V302,
+            "the legacy fixture must differ from the current one, or it is not \
+             testing the legacy encoding at all"
+        );
+
+        let raw = bs58::decode(INVITATION_LEGACY_SIG_ARRAY_FIXTURE)
+            .into_vec()
+            .expect("legacy fixture must base58-decode");
+        let decoded: Invitation = ciborium::de::from_reader(&raw[..])
+            .expect("a pre-#575 invitation link must still CBOR-decode");
+        assert_eq!(
+            decoded,
+            fixed_fixture_expected_invitation(),
+            "the legacy link must decode to exactly the same invitation"
+        );
+
+        let mut reencoded_bytes = Vec::new();
+        ciborium::ser::into_writer(&decoded, &mut reencoded_bytes).expect("re-encode");
+        assert_eq!(
+            bs58::encode(reencoded_bytes).into_string(),
+            INVITATION_FIXED_FIXTURE_V302,
+            "re-encoding a legacy link must produce the current canonical form"
+        );
+    }
 
     /// The exact `Invitation` the frozen [`INVITATION_FIXED_FIXTURE_V302`]
     /// string decodes to. Reconstructs it from the same fixed seeds used to
@@ -9997,7 +10061,8 @@ mod create_room_tests {
         );
         assert_eq!(state.secrets.current_version, 0);
         assert_eq!(state.secrets.versions.len(), 1);
-        assert_eq!(state.secrets.encrypted_secrets.len(), 1);
+        assert_eq!(state.secrets.encrypted_secrets_v2.len(), 1);
+        assert!(state.secrets.encrypted_secrets.is_empty());
 
         let name_field = &state.configuration.configuration.display.name;
         let nick_field = &state.member_info.member_info[0]
@@ -10007,8 +10072,12 @@ mod create_room_tests {
         assert!(nick_field.is_private(), "owner nickname must be sealed");
 
         // The owner recovers v0 from its own contract blob — no local secret.
-        let recovered =
-            crate::private_room::collect_secrets_for_room(&state, &owner, &HashMap::new());
+        let recovered = crate::private_room::collect_secrets_for_room(
+            &state,
+            &owner.verifying_key(),
+            &owner,
+            &HashMap::new(),
+        );
         assert_eq!(
             recovered.get(&0),
             Some(&secret),
@@ -10792,6 +10861,7 @@ mod display_text_tests {
                     version: 0,
                     preferred_nickname: SealedBytes::public(b"Alice".to_vec()),
                     deputies: Vec::new(),
+                    kem_public_key: None,
                 },
                 &alice_sk,
             ));
@@ -10978,7 +11048,13 @@ mod rejoin_nickname_tests {
     #[test]
     fn public_room_restores_real_nickname() {
         let state = state_with(PrivacyMode::Public, 50, 0);
-        let out = rejoin_preferred_nickname(&state, &member_key(), &HashMap::new(), Some("Alice"));
+        let out = rejoin_preferred_nickname(
+            &state,
+            &SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
+            &member_key(),
+            &HashMap::new(),
+            Some("Alice"),
+        );
         assert!(out.is_public());
         assert_eq!(out.to_string_lossy(), "Alice");
     }
@@ -10987,7 +11063,13 @@ mod rejoin_nickname_tests {
     #[test]
     fn no_stored_nickname_falls_back_to_member() {
         let state = state_with(PrivacyMode::Public, 50, 0);
-        let out = rejoin_preferred_nickname(&state, &member_key(), &HashMap::new(), None);
+        let out = rejoin_preferred_nickname(
+            &state,
+            &SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
+            &member_key(),
+            &HashMap::new(),
+            None,
+        );
         assert!(out.is_public());
         assert_eq!(out.to_string_lossy(), "Member");
     }
@@ -11001,6 +11083,7 @@ mod rejoin_nickname_tests {
         let state = state_with(PrivacyMode::Public, 8, 0);
         let out = rejoin_preferred_nickname(
             &state,
+            &SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
             &member_key(),
             &HashMap::new(),
             Some("this_is_way_too_long"),
@@ -11015,7 +11098,13 @@ mod rejoin_nickname_tests {
         let state = state_with(PrivacyMode::Private, 50, 1);
         let mut secrets = HashMap::new();
         secrets.insert(1u32, [7u8; 32]);
-        let out = rejoin_preferred_nickname(&state, &member_key(), &secrets, Some("Alice"));
+        let out = rejoin_preferred_nickname(
+            &state,
+            &SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
+            &member_key(),
+            &secrets,
+            Some("Alice"),
+        );
         assert!(out.is_private(), "private-room nickname must be sealed");
         // Declared plaintext length is preserved even though the bytes are sealed.
         assert_eq!(out.declared_len(), "Alice".len());
@@ -11026,7 +11115,13 @@ mod rejoin_nickname_tests {
     #[test]
     fn private_room_without_secret_does_not_leak_real_nickname() {
         let state = state_with(PrivacyMode::Private, 50, 1);
-        let out = rejoin_preferred_nickname(&state, &member_key(), &HashMap::new(), Some("Alice"));
+        let out = rejoin_preferred_nickname(
+            &state,
+            &SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
+            &member_key(),
+            &HashMap::new(),
+            Some("Alice"),
+        );
         assert!(out.is_public());
         assert_eq!(out.to_string_lossy(), "Member");
         assert_ne!(
@@ -12435,6 +12530,7 @@ mod mention_cli_tests {
                 version: i as u32,
                 preferred_nickname: nickname.clone(),
                 deputies: Vec::new(),
+                kem_public_key: None,
             };
             state
                 .member_info
@@ -13491,6 +13587,7 @@ mod authorize_send_tests {
 
         let content = crate::private_room::build_message_body(
             &state,
+            &owner.verifying_key(),
             &owner,
             &std::collections::HashMap::new(),
             "hello from the owner".to_string(),

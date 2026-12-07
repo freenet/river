@@ -38,6 +38,12 @@ e.g. `migration`, `mentions`, `own-purges`, `stored-rooms`, `invitation`,
 `ecies-client`) does **not** enter the delegate/contract WASM, so
 it needs no migration entry. This holds only because those WASMs are built with
 `-p <crate>` scoping (never `--workspace`, which would unify the feature in).
+`pq-kem` is NOT one of these: the chat delegate enables it, so a change
+to `pq_kem.rs` or `pq_secrets.rs` re-keys the delegate, a change to
+`pq_dm.rs` may (the delegate does not call it; `check-delegate-migration`
+decides), and
+`pq_wire.rs` is ungated and compiled into the room contract.
+`pq-kem-randomized` only adds the client's randomness on top.
 Don't add a migration entry for such a change — CI's `check-delegate-migration`
 and `check-room-contract-migration` confirm the WASM is byte-identical and will
 fail loudly if it isn't.

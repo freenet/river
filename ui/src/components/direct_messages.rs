@@ -257,6 +257,11 @@ pub fn open_invite_via_dm_picker(current_room: VerifyingKey, peer: MemberId) {
 /// P2 on #244 review pass 3).
 static DM_LAST_SEEN_SEEDED: GlobalSignal<bool> = Global::new(|| false);
 
+/// What the UI says when a DM's recipient has published no post-quantum key
+/// ([`SendDmOutcome::RecipientNoPqKey`]).
+pub(crate) const RECIPIENT_NO_PQ_KEY_TEXT: &str =
+    "They can't receive direct messages yet: their River needs updating first.";
+
 /// Result of [`send_structured_dm`] — surfaced to the caller so the
 /// picker / DM modal can either close + toast on success or render an
 /// inline error string. Mirrors the `ApplyOutcome` shape used inside
@@ -283,6 +288,10 @@ pub enum SendDmOutcome {
     /// envelope exceeds `MAX_DM_CIPHERTEXT_BYTES`. Carries the error
     /// string from the underlying helper.
     BodyTooLargeOrEncodeFailed(String),
+    /// The recipient has not published a post-quantum key, so nothing can be
+    /// sealed to them (freenet/river#43: no X25519-only fallback). Nothing is
+    /// sent; the recipient's client publishes the key once it is updated.
+    RecipientNoPqKey,
     /// `apply_delta` returned Err (signature / membership / tombstone /
     /// cap inside the contract layer). Deterministic — retrying byte-
     /// identical input gives the same result. Carries the diagnostic.
@@ -351,6 +360,7 @@ pub async fn send_structured_dm(
         self_sk: ed25519_dalek::SigningKey,
         self_id: MemberId,
         peer_vk: VerifyingKey,
+        peer_kem_key: Vec<u8>,
         rejoin_members: Option<river_core::room_state::member::MembersDelta>,
         rejoin_member_info: Option<Vec<river_core::room_state::member_info::AuthorizedMemberInfo>>,
     }
@@ -416,10 +426,21 @@ pub async fn send_structured_dm(
             if !self_in_members && rejoin_members.is_none() {
                 return PreflightOutcome::Reject(SendDmOutcome::SenderMissingRejoin);
             }
+            // Sealed to the peer's post-quantum key; with none published the
+            // send is refused here, never sent X25519-only (Ian, 2026-12-03).
+            let Some(peer_kem_key) = room_data
+                .room_state
+                .member_info
+                .kem_public_key_of(peer)
+                .map(<[u8]>::to_vec)
+            else {
+                return PreflightOutcome::Reject(SendDmOutcome::RecipientNoPqKey);
+            };
             PreflightOutcome::Ready(Box::new(PreflightSnapshot {
                 self_sk,
                 self_id,
                 peer_vk,
+                peer_kem_key,
                 rejoin_members,
                 rejoin_member_info,
             }))
@@ -440,6 +461,7 @@ pub async fn send_structured_dm(
         self_sk,
         self_id,
         peer_vk,
+        peer_kem_key,
         rejoin_members,
         rejoin_member_info,
     } = snapshot;
@@ -452,7 +474,15 @@ pub async fn send_structured_dm(
     let plaintext_summary = summarise_body_for_outbound_cache(&body);
 
     let now = unix_now();
-    let auth = match compose_direct_message(&self_sk, &peer_vk, &room, now, now, &body_bytes) {
+    let auth = match compose_direct_message(
+        &self_sk,
+        &peer_vk,
+        Some(peer_kem_key.as_slice()),
+        &room,
+        now,
+        now,
+        &body_bytes,
+    ) {
         Ok(a) => a,
         Err(e) => return SendDmOutcome::BodyTooLargeOrEncodeFailed(e),
     };
@@ -1148,6 +1178,62 @@ mod tests {
                  client-side per-pair DM cap guard has been re-added. The contract \
                  evicts the pair's oldest DM to admit a newer one now, so blocking \
                  the send here makes that fix invisible to UI users."
+            );
+        }
+    }
+
+    /// A DM to a recipient who has published no post-quantum key is refused in
+    /// the preflight, before anything is composed, and every surface shows the
+    /// one `RECIPIENT_NO_PQ_KEY_TEXT`. Source-scrape (the send needs a Dioxus
+    /// runtime and a node): whitespace-stripped, test modules cut off.
+    #[test]
+    fn a_recipient_without_a_pq_key_is_refused_before_compose_with_one_text() {
+        let src = crate::util::source_scan::production_only(include_str!("direct_messages.rs"));
+        let s: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        let lookup = s
+            .find(".kem_public_key_of(peer)")
+            .expect("the preflight looks up the peer's post-quantum key");
+        let refuse = s
+            .find("returnPreflightOutcome::Reject(SendDmOutcome::RecipientNoPqKey);")
+            .expect("a missing key rejects with RecipientNoPqKey");
+        let compose = s
+            .find("compose_direct_message(")
+            .expect("the send composes the message");
+        assert!(
+            lookup < refuse && refuse < compose,
+            "the refusal must follow the key lookup and precede compose"
+        );
+        assert!(
+            s.contains("letSome(peer_kem_key)=")
+                && s.contains("else{returnPreflightOutcome::Reject"),
+            "the key lookup must be a let-else that rejects when no key is published"
+        );
+
+        let text = "They can't receive direct messages yet";
+        assert!(s.contains("pub(crate)constRECIPIENT_NO_PQ_KEY_TEXT:&str="));
+        assert_eq!(
+            src.matches(text).count(),
+            1,
+            "the refusal text lives in exactly one place"
+        );
+        for (name, surface) in [
+            (
+                "dm_thread_modal.rs",
+                include_str!("direct_messages/dm_thread_modal.rs"),
+            ),
+            (
+                "invite_via_dm_picker_modal.rs",
+                include_str!("direct_messages/invite_via_dm_picker_modal.rs"),
+            ),
+        ] {
+            let body = crate::util::source_scan::production_only(surface);
+            assert!(
+                body.contains("RECIPIENT_NO_PQ_KEY_TEXT"),
+                "{name} must show RECIPIENT_NO_PQ_KEY_TEXT"
+            );
+            assert!(
+                !body.contains(text),
+                "{name} must not carry its own copy of the refusal text"
             );
         }
     }

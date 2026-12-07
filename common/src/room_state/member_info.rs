@@ -13,12 +13,153 @@ use std::collections::{BTreeMap, HashMap};
 /// whose `deputies` list exceeds this is rejected by `MemberInfoV1::verify`.
 pub const MAX_DEPUTIES: usize = 64;
 
+/// The nickname a private-room member's record carries while the member
+/// holds only a room secret older than the room's current version
+/// (freenet/river#43). It says nothing about the member, since members banned
+/// at a later rotation still hold that secret. Every client seals this one
+/// string, so whichever client the member uses next can replace it with the
+/// chosen nickname ([`MemberInfoV1::placeholder_nickname_reseal`]). It is also
+/// the name of a first record when no chosen name fits
+/// ([`MemberInfoV1::own_record_if_missing`]), and riverctl's other generic
+/// fallbacks.
+pub const PLACEHOLDER_NICKNAME: &str = "Member";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct MemberInfoV1 {
     pub member_info: Vec<AuthorizedMemberInfo>,
 }
 
 impl MemberInfoV1 {
+    /// The record that publishes `self_sk`'s post-quantum key, when this
+    /// member's canonical record exists but carries no key or a different
+    /// one: the same record (nickname, sealed or not, and deputies copied
+    /// as they are) at the next version, re-signed. `None` when the record
+    /// is absent (the stranded-member heal builds one, with the key) or
+    /// already right, and at `u32::MAX`. Members who joined before
+    /// freenet/river#43 publish their key through this; until they do they
+    /// get no new room secrets and no DMs (Ian, 2026-12-03).
+    #[cfg(feature = "pq-kem")]
+    pub fn kem_key_upgrade(&self, self_sk: &SigningKey) -> Option<AuthorizedMemberInfo> {
+        let held = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
+        let wanted = crate::pq_kem::published_kem_public_key(self_sk);
+        if held.member_info.kem_public_key == wanted {
+            return None;
+        }
+        let mut info = held.member_info.clone();
+        info.version = info.version.checked_add(1)?;
+        info.kem_public_key = wanted;
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
+    /// A first record for `self_sk` with its post-quantum key, when the room
+    /// holds none for it; `None` when it holds one (see
+    /// [`Self::kem_key_upgrade`]). The room owner needs it: the owner seals
+    /// no secret version until its own record carries its key
+    /// (`pq_secrets::owner_holds_key`), and only the owner's own client may
+    /// sign that record. Every client calls this, so they agree on the
+    /// record: `chosen` when it fits the room's `max_nickname_size` (a
+    /// client rule), else [`PLACEHOLDER_NICKNAME`]. In a private room it is
+    /// sealed under `seal`, a secret and its version, which must be at least
+    /// `room_version` (the room's current version; a rotation passes the
+    /// version it is about to publish), and `None` without one, so the name
+    /// is never readable under an older secret or in the clear.
+    #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
+    pub fn own_record_if_missing(
+        &self,
+        self_sk: &SigningKey,
+        configuration: &crate::room_state::configuration::Configuration,
+        chosen: Option<&str>,
+        seal: Option<([u8; 32], u32)>,
+        room_version: u32,
+    ) -> Option<AuthorizedMemberInfo> {
+        let member_id = MemberId::from(&self_sk.verifying_key());
+        if self.canonical(member_id).is_some() {
+            return None;
+        }
+        let max = configuration.max_nickname_size;
+        let name = chosen
+            .filter(|n| n.len() <= max)
+            .or(Some(PLACEHOLDER_NICKNAME).filter(|n| n.len() <= max))?;
+        let preferred_nickname =
+            if configuration.privacy_mode == crate::room_state::privacy::PrivacyMode::Private {
+                let (secret, version) = seal.filter(|(_, v)| *v >= room_version)?;
+                crate::ecies::seal_bytes(name.as_bytes(), &secret, version)
+            } else {
+                SealedBytes::public(name.as_bytes().to_vec())
+            };
+        let info = MemberInfo {
+            member_id,
+            version: 0,
+            preferred_nickname,
+            deputies: Vec::new(),
+            kem_public_key: crate::pq_kem::published_kem_public_key(self_sk),
+        };
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
+    /// The record that replaces this member's PLACEHOLDER nickname with the
+    /// one they chose, once the room's current secret is held.
+    ///
+    /// A private-room invitee whose invitation predates the room's latest
+    /// rotation holds only older secrets, yet must publish a record at once,
+    /// because that record carries the post-quantum key the owner seals the
+    /// current secret to (freenet/river#43). Members banned at that rotation
+    /// still hold the older secrets, so the record carries
+    /// [`PLACEHOLDER_NICKNAME`], never the chosen nickname. This is the
+    /// follow-up: when the canonical record is the first one (version 0, as
+    /// a join writes it), its nickname is sealed under a version older than
+    /// `current_version`, and it opens (with `held`) to exactly the
+    /// placeholder, the record is re-signed one version up with `chosen`
+    /// sealed under the current secret, deputies kept. A record holding any
+    /// other name, or one the member has edited since (version 1 or more, so
+    /// a name deliberately set to the placeholder's text), is never touched.
+    /// A `chosen` name longer than the room's `max_nickname_size` (a client
+    /// rule) is never signed.
+    #[cfg(all(feature = "pq-kem", feature = "ecies-randomized"))]
+    pub fn placeholder_nickname_reseal(
+        &self,
+        self_sk: &SigningKey,
+        held: &HashMap<u32, [u8; 32]>,
+        current_version: u32,
+        max_nickname_size: usize,
+        chosen: &str,
+    ) -> Option<AuthorizedMemberInfo> {
+        if chosen == PLACEHOLDER_NICKNAME || chosen.len() > max_nickname_size {
+            return None;
+        }
+        let record = self.canonical(MemberId::from(&self_sk.verifying_key()))?;
+        if record.member_info.version != 0 {
+            return None;
+        }
+        let SealedBytes::Private { secret_version, .. } = &record.member_info.preferred_nickname
+        else {
+            return None;
+        };
+        if *secret_version >= current_version {
+            return None;
+        }
+        let current = held.get(&current_version)?;
+        let plain =
+            crate::ecies::unseal_bytes_with_secrets(&record.member_info.preferred_nickname, held)
+                .ok()?;
+        if plain != PLACEHOLDER_NICKNAME.as_bytes() {
+            return None;
+        }
+        let mut info = record.member_info.clone();
+        info.version = info.version.checked_add(1)?;
+        info.preferred_nickname =
+            crate::ecies::seal_bytes(chosen.as_bytes(), current, current_version);
+        info.kem_public_key = crate::pq_kem::published_kem_public_key(self_sk);
+        Some(AuthorizedMemberInfo::new_with_member_key(info, self_sk))
+    }
+
+    /// The post-quantum KEM public key in `member_id`'s canonical record, if
+    /// it published one: the key DMs and room secrets are sealed to.
+    pub fn kem_public_key_of(&self, member_id: MemberId) -> Option<&[u8]> {
+        self.canonical(member_id)
+            .and_then(|i| i.member_info.kem_public_key.as_deref())
+    }
+
     /// The CANONICAL `member_info` record for `member_id`: the highest-
     /// `member_info_rank` (higher `version`, else greater signature DIGEST)
     /// among ALL records present for that member, or `None` if there
@@ -56,7 +197,7 @@ impl MemberInfoV1 {
             .member_info
             .iter()
             .filter(|info| info.member_info.member_id == member_id)
-            .filter(|info| within_nickname_ceiling(info))
+            .filter(|info| admissible(info))
         {
             let rank = member_info_rank(info.member_info.version, &info.signature);
             let better = match &best {
@@ -139,6 +280,24 @@ pub const NICKNAME_CEILING: usize = 1_000;
 /// Whether `info`'s nickname is within [`NICKNAME_CEILING`].
 pub fn within_nickname_ceiling(info: &AuthorizedMemberInfo) -> bool {
     info.member_info.preferred_nickname.declared_len() <= NICKNAME_CEILING
+}
+
+/// Whether the room keeps `info` at all: its nickname is within
+/// [`NICKNAME_CEILING`] and its KEM public key, if any, has River's algorithm
+/// tag and exact length ([`crate::pq_wire::is_kem_public_key_shape`]). A
+/// record that fails is treated like an over-ceiling nickname: skipped on
+/// arrival, dropped where held, left out of the summary and of
+/// [`MemberInfoV1::canonical`], never an error (merge-laws.md: a validly
+/// signed record never fails a merge). The shape check bounds what a member
+/// can add to the state; whether the key is a valid ML-KEM key is checked by
+/// clients before they encapsulate to it.
+pub fn admissible(info: &AuthorizedMemberInfo) -> bool {
+    within_nickname_ceiling(info)
+        && info
+            .member_info
+            .kem_public_key
+            .as_deref()
+            .is_none_or(crate::pq_wire::is_kem_public_key_shape)
 }
 
 /// Why a client must not sign a nickname declaring `declared_len` bytes in a
@@ -439,11 +598,7 @@ impl ComposableState for MemberInfoV1 {
         // would advertise a different summary and anti-entropy would never
         // reconcile. Migration-safe: `verify` still accepts duplicates.
         let mut summary: Self::Summary = BTreeMap::new();
-        for info in self
-            .member_info
-            .iter()
-            .filter(|info| within_nickname_ceiling(info))
-        {
+        for info in self.member_info.iter().filter(|info| admissible(info)) {
             // The summary value IS the rank, so the fold compares tuples
             // directly rather than re-deriving a rank from a stored signature.
             let candidate = member_info_rank(info.member_info.version, &info.signature);
@@ -505,7 +660,7 @@ impl ComposableState for MemberInfoV1 {
         // neither outranks an arrival within it nor stays: whether a record is
         // kept is the same whichever side of a merge held it (the arrival
         // check below applies the same rule).
-        self.member_info.retain(within_nickname_ceiling);
+        self.member_info.retain(admissible);
 
         if let Some(delta) = delta {
             // Members plus ban evidence, built once for the whole delta, and
@@ -525,7 +680,7 @@ impl ComposableState for MemberInfoV1 {
                 // error, and one already held is dropped above: `verify` does
                 // not check the length, and an error here would fail every
                 // merge with a peer holding it.
-                if !within_nickname_ceiling(member_info) {
+                if !admissible(member_info) {
                     continue;
                 }
 
@@ -640,6 +795,9 @@ impl ComposableState for MemberInfoV1 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizedMemberInfo {
     pub member_info: MemberInfo,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub signature: Signature,
 }
 
@@ -695,7 +853,9 @@ pub struct MemberInfo {
     /// subtree (deputy ban authority, #410). Empty for the vast majority of
     /// members.
     ///
-    /// LOAD-BEARING: this MUST be the LAST field and MUST keep BOTH
+    /// LOAD-BEARING: this MUST stay after the first three fields (only
+    /// `kem_public_key`, which follows the same rule, may come after it) and
+    /// MUST keep BOTH
     /// `#[serde(default)]` (so pre-#410 records — which have no `deputies`
     /// key — still deserialize) AND `skip_serializing_if = "Vec::is_empty"`
     /// (so an EMPTY list serializes byte-identically to the old 3-field
@@ -707,6 +867,26 @@ pub struct MemberInfo {
     /// `empty_deputies_serializes_identically_to_legacy_member_info`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deputies: Vec<MemberId>,
+    /// The member's post-quantum KEM public key (`freenet-crypto` tagged
+    /// X25519 + ML-KEM-1024, [`crate::pq_wire::KEM_PUBLIC_KEY_LEN`] bytes),
+    /// derived from their signing seed (`pq_kem::member_kem_public`). The
+    /// owner wraps room secrets to it and other members encrypt DMs to it. A
+    /// member without one receives no new secret versions and no DMs.
+    ///
+    /// LOAD-BEARING, same rule as `deputies`: it comes after every older
+    /// field and keeps BOTH `default` and `skip_serializing_if`, so a record
+    /// without a key serializes byte-identically to the pre-PQ record and its
+    /// signature still verifies after migration. Written as a CBOR byte
+    /// string. The contract checks only its shape
+    /// ([`crate::pq_wire::is_kem_public_key_shape`]); clients run the full key
+    /// checks before encapsulating. Self-signed with the rest of the record,
+    /// which binds the key to the member.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::chat_delegate::cbor_bytes::option"
+    )]
+    pub kem_public_key: Option<Vec<u8>>,
 }
 
 impl MemberInfo {
@@ -717,6 +897,7 @@ impl MemberInfo {
             version,
             preferred_nickname: SealedBytes::public(nickname.into_bytes()),
             deputies: Vec::new(),
+            kem_public_key: None,
         }
     }
 
@@ -739,6 +920,7 @@ impl MemberInfo {
                 declared_len,
             ),
             deputies: Vec::new(),
+            kem_public_key: None,
         }
     }
 }
@@ -1073,6 +1255,7 @@ mod tests {
             version: 7,
             preferred_nickname: nickname.clone(),
             deputies: Vec::new(),
+            kem_public_key: None,
         };
 
         // (a) direct byte-identity of the ciborium serialization.
@@ -1102,6 +1285,7 @@ mod tests {
             version: 7,
             preferred_nickname: nickname,
             deputies: vec![member_id],
+            kem_public_key: None,
         };
         let mut with_deputy_bytes = Vec::new();
         ciborium::ser::into_writer(&with_deputy, &mut with_deputy_bytes).unwrap();

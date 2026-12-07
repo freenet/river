@@ -118,7 +118,7 @@ The delegate refuses it until `StoreSigningKey` has stored that key.
 The node then sends the delegate a `ContractNotification` whenever that room contract's state changes.
 `handle_contract_notification` rotates the room secret when the room is private and its member set differs from `room_members:<room>`.
 It derives the next secret with `derive_room_secret` at `current_version + 1`, and signs a `SecretVersionRecordV1` with the owner's key.
-With the shared `build_rotation_encrypted_secrets`, it encrypts each secret version a current member or the owner is missing.
+With the shared `river_core::pq_secrets::owner_distribution`, it seals each secret version a current member with a published post-quantum key, or the owner, is missing (a key wrap per member and a v2 blob per version); a member with no published key gets nothing until their client publishes one.
 It emits one `UpdateContractRequest` whose delta carries only the secrets.
 It always returns the update. A refused write of the local secret copy or of the member-set cache is logged as a warning (room and version only) and does not stop the rotation. The copy is never read back; the owner recovers every version from the room blob. If the cache write is refused, the next notification can rotate again, once per notification while writes stay refused. This is left as is, the same as before; the warning makes it visible. No check on room state alone can bound it, because room state erases a removed member's blobs.
 

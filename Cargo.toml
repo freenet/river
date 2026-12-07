@@ -31,6 +31,13 @@ sha2 = "0.10.8"
 # helpers in aes-gcm aren't needed.
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "std"] }
 bs58 = "0.5.1"
+# Post-quantum hybrid KEM (river-core `pq-kem` feature). Never enable its
+# `getrandom` feature: it pulls getrandom 0.3, which has no backend in the
+# delegate runtime (freenet/river#241) and needs extra configuration in the
+# browser. Clients draw encapsulation coins from `rand` 0.8 instead.
+# Pinned exactly: every byte it outputs is River wire format, and it pins
+# ml-kem/ml-dsa exactly itself. A version change is a re-key.
+freenet-crypto = { version = "=0.1.0", default-features = false }
 
 # Utilities
 byteorder = "1.5.0"
@@ -64,7 +71,7 @@ freenet-scaffold-macro = "0.2.2"
 freenet-stdlib = { version = "0.12.2", features = ["contract"] }
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 
 [profile.release]
@@ -89,6 +96,53 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.blake3]
 opt-level = 3
+# The post-quantum crates too (freenet/river#43): built for size, ML-KEM and
+# Keccak made a chat-delegate rotation cost ~5 ms per member in wasmtime, with
+# a 200-member room near a second of the delegate's 5 s budget. Several of
+# these (digest, block-buffer, subtle, cmov) are shared with the signature
+# crates, so editing this list re-keys the room contract as well as the
+# delegate, and the web UI (wasm-release inherits these) changes too.
+# `crypto_crates_build_optimised` (contracts/room-contract) pins the list.
+[profile.release.package.ml-kem]
+opt-level = 3
+[profile.release.package.module-lattice]
+opt-level = 3
+[profile.release.package.hybrid-array]
+opt-level = 3
+[profile.release.package.sha3]
+opt-level = 3
+[profile.release.package.shake]
+opt-level = 3
+[profile.release.package.keccak]
+opt-level = 3
+[profile.release.package.sponge-cursor]
+opt-level = 3
+[profile.release.package.ctutils]
+opt-level = 3
+[profile.release.package.cmov]
+opt-level = 3
+[profile.release.package.subtle]
+opt-level = 3
+[profile.release.package.kem]
+opt-level = 3
+[profile.release.package.digest]
+opt-level = 3
+[profile.release.package.block-buffer]
+opt-level = 3
+[profile.release.package.freenet-crypto]
+opt-level = 3
+[profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.aes-gcm]
+opt-level = 3
+[profile.release.package.ghash]
+opt-level = 3
+[profile.release.package.polyval]
+opt-level = 3
+[profile.release.package.ctr]
+opt-level = 3
 
 # Debug and test builds compile the signature and hash crates optimized.
 # Unoptimized ed25519/curve25519 made the randomized fork-merge test
@@ -112,7 +166,8 @@ opt-level = 3
 # `release` but overrides `opt-level` to "s". By defining it ourselves, dx
 # uses THIS profile verbatim (it only force-disables `strip`, applying strip
 # later via wasm-opt), so we get `opt-level = "z"` (size) for the UI crate and
-# all its wasm deps instead of dx's "s".
+# its wasm deps instead of dx's "s", except the crates `[profile.release.package.*]`
+# lifts to 3 above: a package override is inherited too.
 #
 # This profile is UI-only: the room-contract and chat-delegate WASMs are built
 # with `--profile release` (see Makefile.toml), so their bytes (and therefore

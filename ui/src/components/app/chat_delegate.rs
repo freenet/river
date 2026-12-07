@@ -6817,12 +6817,17 @@ mod tests {
     ///
     /// Updated for V41 (the signature crates built optimised, which the
     /// delegate links): V41 (`110b4dff…`) is the outgoing generation.
+    ///
+    /// Updated for V42 (post-quantum room secrets, freenet/river#43, and
+    /// byte-string signatures, #575): the delegate now builds hybrid-KEM
+    /// secret records and links ML-KEM. V42 (`3c8b153c…`) is the outgoing
+    /// generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "3c8b153cfa419e6096620fb5316a6c99eb0229d6290cc8b76fbeedc7e25fdb31",
+            "d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (add-migration BEFORE rebuilding) and update this pin in the same commit"

@@ -251,10 +251,11 @@ pub fn build_submission_many(
         .map(|i| i.member_info.version)
         .max()
         .map_or(1, |v| v + 1);
-    let info = AuthorizedMemberInfo::new_with_member_key(
-        MemberInfo::new_public(id, next_version, nickname.to_string()),
-        signing_key,
-    );
+    // The record publishes the member's post-quantum key, as every self-signed record does:
+    // without it the member is sent no DMs and, once admitted, no room secrets.
+    let mut record = MemberInfo::new_public(id, next_version, nickname.to_string());
+    record.kem_public_key = river_core::pq_kem::published_kem_public_key(signing_key);
+    let info = AuthorizedMemberInfo::new_with_member_key(record, signing_key);
     let messages: Vec<AuthorizedMessageV1> = texts
         .iter()
         .enumerate()
@@ -1938,6 +1939,12 @@ mod tests {
         // The delta carries the entry, the member_info and the one message.
         assert_eq!(sub.delta.recent_messages.as_ref().map(|m| m.len()), Some(1));
         assert!(sub.delta.member_info.is_some());
+        // The record publishes the newcomer's post-quantum key (freenet/river#43), or they
+        // could be sent no DMs and, once admitted, no room secrets.
+        assert_eq!(
+            sub.info.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&sk)
+        );
         // Applying it to the room as it was gives the same room, with the
         // message held once.
         let mut again = state.clone();

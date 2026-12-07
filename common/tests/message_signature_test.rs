@@ -223,6 +223,8 @@ fn unsigned_messages_do_not_fail_a_private_room_delta() {
             &room.owner.sk,
         )],
         encrypted_secrets: vec![],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
     // No messages held, so only the delta's messages are in the result.
     base.recent_messages = MessagesV1::default();

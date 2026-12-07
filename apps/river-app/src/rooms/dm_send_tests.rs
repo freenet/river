@@ -73,6 +73,12 @@ fn state(f: &Fixture) -> ChatRoomStateV1 {
     };
     state.members.members.push(member(f, &f.me));
     state.members.members.push(member(f, &them()));
+    // Each publishes the key DMs are sealed to, as a real client does.
+    state.member_info.member_info.push(f.nickname(&f.me, "Me"));
+    state
+        .member_info
+        .member_info
+        .push(f.nickname(&them(), "Them"));
     state.recent_messages.messages = vec![
         f.message(
             &f.me,
@@ -218,6 +224,7 @@ fn the_message_carries_the_text_as_written_in_the_web_uis_format() {
     let reference = compose_direct_message(
         &f.me,
         &them().verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&them()).to_bytes()),
         &f.owner.verifying_key(),
         sent.message.timestamp,
         sent.message.timestamp,
@@ -235,13 +242,15 @@ fn the_message_carries_the_text_as_written_in_the_web_uis_format() {
         sent.message.ciphertext.len(),
         reference.message.ciphertext.len()
     );
-    // Independently of the helper: ephemeral key (32) + nonce (12) + the text + the AES-GCM tag
-    // (16). (The comment above `seal_dm_for_recipient` says 44 bytes of overhead: that leaves out
-    // the tag, and the constant is 60.)
-    assert_eq!(sent.message.ciphertext.len(), 32 + 12 + text.len() + 16);
+    // Independently of the helper: the v2 envelope is the magic (8) + the hybrid KEM ciphertext +
+    // nonce (12) + the text + the AES-GCM tag (16).
     assert_eq!(
         sent.message.ciphertext.len(),
-        text.len() + river_core::ecies::DM_ENVELOPE_OVERHEAD_BYTES
+        8 + river_core::pq_wire::KEM_CIPHERTEXT_LEN + 12 + text.len() + 16
+    );
+    assert_eq!(
+        sent.message.ciphertext.len(),
+        text.len() + river_core::pq_dm::DM_V2_OVERHEAD_BYTES
     );
     assert_ne!(sent.message.ciphertext, reference.message.ciphertext);
 
@@ -251,7 +260,7 @@ fn the_message_carries_the_text_as_written_in_the_web_uis_format() {
 
     // The recipient opens it, and finds the text as written, as plain UTF-8: no structured-body
     // prefix, which only an invitation carries.
-    let opened = open_direct_message(&them(), &sent).unwrap();
+    let opened = open_direct_message(&them(), &f.me.verifying_key(), &sent).unwrap();
     assert_eq!(opened, text.as_bytes());
     assert_ne!(opened[0], river_core::room_state::dm_body::DM_BODY_MAGIC);
     assert_eq!(
@@ -261,7 +270,7 @@ fn the_message_carries_the_text_as_written_in_the_web_uis_format() {
         }
     );
     // The sender cannot open their own: it is sealed to the recipient.
-    assert!(open_direct_message(&f.me, &sent).is_err());
+    assert!(open_direct_message(&f.me, &f.me.verifying_key(), &sent).is_err());
 
     // What names it in its thread.
     assert_eq!(queued.recipient, them_id());
@@ -347,6 +356,7 @@ fn a_pruned_sender_is_re_added_with_the_message_and_one_with_no_way_back_is_refu
     let message = compose_direct_message(
         &f.me,
         &them().verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&them()).to_bytes()),
         &f.owner.verifying_key(),
         BASE,
         BASE,
@@ -381,6 +391,7 @@ fn a_message_the_room_does_not_keep_is_not_queued() {
     let message = compose_direct_message(
         &f.me,
         &them().verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&them()).to_bytes()),
         &f.owner.verifying_key(),
         BASE,
         BASE,
@@ -710,7 +721,7 @@ fn the_recipient_is_found_by_the_full_id_and_never_by_its_label() {
     assert_eq!(queued.recipient, them_id());
     let message = the_message(&next(&mut outbox, &room).unwrap());
     assert_eq!(message.message.recipient, them_id());
-    assert!(open_direct_message(&them(), &message).is_ok());
+    assert!(open_direct_message(&them(), &f.me.verifying_key(), &message).is_ok());
     // The command and the update name the full id.
     let action = Action::SendDm {
         peer: them_id(),
@@ -746,10 +757,10 @@ fn a_body_at_the_cap_is_composed_applied_and_kept_ascii_or_with_a_multibyte_tail
         assert!(message.message.ciphertext.len() <= MAX_DM_CIPHERTEXT_BYTES);
         assert_eq!(
             message.message.ciphertext.len(),
-            text.len() + river_core::ecies::DM_ENVELOPE_OVERHEAD_BYTES
+            text.len() + river_core::pq_dm::DM_V2_OVERHEAD_BYTES
         );
         assert_eq!(
-            open_direct_message(&them(), &message).unwrap(),
+            open_direct_message(&them(), &f.me.verifying_key(), &message).unwrap(),
             text.as_bytes()
         );
         // Through the app's room, and through the contract's own apply and cleanup.
@@ -880,13 +891,21 @@ fn dm_row(
     pending: Pending,
 ) -> crate::rooms::outbox::DmRow {
     let sk = room.stored.self_sk.as_ref().unwrap();
-    let vk = if to == them_id() {
-        them().verifying_key()
+    let to_sk = if to == them_id() {
+        them()
     } else {
-        room.stored.owner_vk
+        Fixture::new().owner
     };
-    let m =
-        compose_direct_message(sk, &vk, &room.stored.owner_vk, ts, ts, text.as_bytes()).unwrap();
+    let m = compose_direct_message(
+        sk,
+        &to_sk.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&to_sk).to_bytes()),
+        &room.stored.owner_vk,
+        ts,
+        ts,
+        text.as_bytes(),
+    )
+    .unwrap();
     crate::rooms::outbox::DmRow {
         recipient: to,
         sender: m.message.sender,

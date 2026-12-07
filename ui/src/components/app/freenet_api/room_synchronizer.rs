@@ -447,6 +447,17 @@ impl RoomSynchronizer {
                             room_data.rebuild_private_actions_state();
                         }
 
+                        // The owner's own record must carry its post-quantum
+                        // key, public room or private: new secret versions
+                        // wait for it (`pq_secrets::owner_holds_key`) and DMs
+                        // to the owner are sealed to it. The GET-path heal
+                        // runs only on load, so a lost owner key UPDATE is
+                        // sent again here. `None` once the record carries it.
+                        if pending_member_info_heal.is_none() && room_data.is_owned_here() {
+                            pending_member_info_heal =
+                                room_data.build_member_info_heal(&room_data.room_state);
+                        }
+
                         // Log versions after applying delta
                         debug!("Updated member_info state after delta ({} items):",
                               room_data.room_state.member_info.member_info.len());
@@ -1575,6 +1586,17 @@ impl RoomSynchronizer {
                             // Re-derive actions_state with decrypted payloads
                             // (merge only processes public actions). See #310.
                             room_data.rebuild_private_actions_state();
+                        }
+
+                        // The owner's own record must carry its post-quantum
+                        // key, public room or private: new secret versions
+                        // wait for it (`pq_secrets::owner_holds_key`) and DMs
+                        // to the owner are sealed to it. The GET-path heal
+                        // runs only on load, so a lost owner key UPDATE is
+                        // sent again here. `None` once the record carries it.
+                        if pending_member_info_heal.is_none() && room_data.is_owned_here() {
+                            pending_member_info_heal =
+                                room_data.build_member_info_heal(&room_data.room_state);
                         }
 
                         // Log member info versions after merge

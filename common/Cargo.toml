@@ -32,6 +32,8 @@ aes-gcm = { workspace = true, optional = true }
 curve25519-dalek = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
+freenet-crypto = { workspace = true, optional = true }
+zeroize = { version = "1.7", optional = true }
 
 # Utilities
 # `rand` is ONLY pulled into the dep graph when the `ecies-randomized` feature
@@ -70,6 +72,16 @@ ecies-randomized = ["ecies", "dep:rand"]
 # the chat delegate keeps its own functions and does not enable this, so its
 # WASM and key are unchanged. Adds no dependencies.
 ecies-client = ["ecies"]
+# Hybrid X25519 + ML-KEM-1024 key encapsulation (`pq_kem`, over
+# freenet-crypto). Deterministic API only, no `rand`, so the chat delegate can
+# enable it to write post-quantum room-secret wraps. The room contract does NOT
+# enable it: it checks the new fields' algorithm tag, length and signatures
+# without running ML-KEM. NOTE: adding any dependency to river-core changes
+# room_contract.wasm even when unused (.claude/rules/delegate-migration.md), so
+# this lands only together with the re-key that uses it.
+pq-kem = ["ecies", "dep:freenet-crypto", "dep:zeroize"]
+# Adds encapsulation with OS randomness (via `rand`). Client builds only.
+pq-kem-randomized = ["pq-kem", "ecies-randomized"]
 # Legacy room-contract migration registry + helpers (freenet/river#292).
 # Enabled ONLY by the client crates (river-ui, riverctl). Deliberately OFF for
 # the room-contract and chat-delegate WASM builds so the `migration` module is

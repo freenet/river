@@ -2389,6 +2389,9 @@ fn admit_with_nickname(
                     version: 0,
                     preferred_nickname: SealedBytes::public(nickname.as_bytes().to_vec()),
                     deputies: Vec::new(),
+                    // Published, as a real client does, so a DM to the
+                    // test member can be sealed.
+                    kem_public_key: Some(river_core::pq_kem::member_kem_public(sk).to_bytes()),
                 },
                 sk,
             ));
@@ -2716,10 +2719,12 @@ fn two_day_stamp(i: u64, count: u64, now: u64) -> u64 {
 fn deliver_dms(peer: &DmPeer, texts: Vec<String>, stamp: DmStamp) {
     with_current_room_mut(|room, room_key| {
         let room_key = *room_key;
-        let Some(self_vk) = room.signing_key().map(|sk| sk.verifying_key()) else {
+        let Some(self_sk) = room.signing_key().cloned() else {
             web_sys::console::error_1(&"__riverTest DM hooks: self holds no key here".into());
             return;
         };
+        let self_vk = self_sk.verifying_key();
+        let self_kem_key = river_core::pq_kem::member_kem_public(&self_sk).to_bytes();
         let peer_sk = SigningKey::from_bytes(&peer.seed);
         admit_with_nickname(room, &room_key, &peer_sk, peer.nickname);
 
@@ -2754,11 +2759,19 @@ fn deliver_dms(peer: &DmPeer, texts: Vec<String>, stamp: DmStamp) {
                     DmStamp::TwoDays => two_day_stamp(i, count, now),
                     _ => first + i * step,
                 };
-                compose_direct_message(&peer_sk, &self_vk, &room_key, ts, now, text.as_bytes())
-                    .inspect_err(|e| {
-                        web_sys::console::error_1(&format!("__riverTest DM compose: {e}").into())
-                    })
-                    .ok()
+                compose_direct_message(
+                    &peer_sk,
+                    &self_vk,
+                    Some(&self_kem_key),
+                    &room_key,
+                    ts,
+                    now,
+                    text.as_bytes(),
+                )
+                .inspect_err(|e| {
+                    web_sys::console::error_1(&format!("__riverTest DM compose: {e}").into())
+                })
+                .ok()
             })
             .collect();
         let expected = new_messages.len();

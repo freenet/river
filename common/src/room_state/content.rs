@@ -108,7 +108,11 @@ fn decode_cbor<T: serde::de::DeserializeOwned>(data: &[u8], type_name: &str) -> 
 /// whereas the derived `deserialize_seq` path transparently unwrapped them. So
 /// this helper is marginally STRICTER than what it replaced. Nothing in River
 /// emits CBOR tags, so no stored payload is affected.
-mod payload_bytes {
+///
+/// Also used for `DirectMessage::ciphertext` (freenet/river#43), whose
+/// signature covers hand-built bytes rather than the CBOR, so re-encoding it
+/// invalidates nothing.
+pub(crate) mod payload_bytes {
     use serde::de::{Error as _, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
     use std::fmt;

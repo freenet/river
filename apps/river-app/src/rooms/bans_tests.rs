@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
-use river_core::ecies::{encrypt_secret_for_member, try_decrypt_secret_from_member_blob_raw};
+use river_core::ecies::encrypt_secret_for_member;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
@@ -89,6 +89,7 @@ impl World {
                     SealedBytes::public(name.as_bytes().to_vec())
                 },
                 deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(who),
             },
             who,
         )
@@ -240,26 +241,16 @@ pub(super) fn member_ids(state: &ChatRoomStateV1) -> Vec<MemberId> {
         .collect()
 }
 
-/// Whether `who` can read secret `version` from `state` with their own key.
+/// Whether `who` can read secret `version` from `state` with their own key (the owner is key 1),
+/// through the hybrid records and the older blobs, as the app reads them.
 pub(super) fn secret_for(
     state: &ChatRoomStateV1,
     who: &SigningKey,
     version: u32,
 ) -> Option<[u8; 32]> {
-    state
-        .secrets
-        .encrypted_secrets
-        .iter()
-        .filter(|b| b.secret.member_id == id(who) && b.secret.secret_version == version)
-        .find_map(|b| {
-            try_decrypt_secret_from_member_blob_raw(
-                &b.secret.ciphertext,
-                &b.secret.nonce,
-                &b.secret.sender_ephemeral_public_key,
-                who,
-            )
-            .ok()
-        })
+    river_core::pq_secrets::secrets_for_member(who, &k(1).verifying_key(), &state.secrets)
+        .get(&version)
+        .copied()
 }
 
 #[test]
@@ -354,6 +345,13 @@ fn a_ban_in_a_private_room_rotates_the_secret_in_the_same_update() {
                 .encrypted_secrets
                 .iter()
                 .all(|b| b.secret.member_id != id(who))
+        );
+        assert!(
+            next.secrets
+                .encrypted_secrets_v2
+                .iter()
+                .all(|b| b.secret.member_id != id(who)),
+            "no version 2 record for a removed member"
         );
     }
     // What the banned member held before cannot give them version 1.
@@ -1561,4 +1559,105 @@ fn a_ban_waiting_for_the_secret_stays_a_retryable_ban() {
     assert!(notices[0].retry, "{notices:?}");
     let entry = notices[0].entry;
     assert!(ob.command(&room, crate::rooms::outbox::Action::Retry { entry }));
+}
+
+/// A rotation (and so a ban in a private room) needs the owner's own record to carry its
+/// post-quantum key: without it the owner would hold nothing at the new version, and the app
+/// never signs the owner's record itself.
+#[test]
+fn a_ban_and_a_rotation_wait_for_the_owners_key() {
+    let w = World::new();
+    let oid = id(w.owner());
+    for keyless in [false, true] {
+        let mut state = w.state(true);
+        state
+            .member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != oid);
+        if keyless {
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo {
+                        member_id: oid,
+                        version: 0,
+                        preferred_nickname: SealedBytes::public(b"Olive".to_vec()),
+                        deputies: Vec::new(),
+                        kem_public_key: None,
+                    },
+                    w.owner(),
+                ));
+        }
+        let room = w.room(state, w.owner());
+        assert_eq!(
+            build_rotation(&room, at(TIME)).err().as_deref(),
+            Some(OWNER_KEY_PENDING),
+            "keyless={keyless}"
+        );
+        assert_eq!(
+            build(&room, id(&w.ann), at(TIME)).err().as_deref(),
+            Some(OWNER_KEY_PENDING),
+            "keyless={keyless}"
+        );
+    }
+    // Control: with the keyed record both go through.
+    let room = w.room(w.state(true), w.owner());
+    assert!(build_rotation(&room, at(TIME)).is_ok());
+    assert!(build(&room, id(&w.ann), at(TIME)).is_ok());
+}
+
+/// A ban the outbox could not sign because the owner's record lacks the key is marked so
+/// (`Outbox::owner_key_refused`), which makes the background key publish retry sooner.
+#[test]
+fn a_ban_refused_for_the_owners_key_is_marked_so() {
+    let w = World::new();
+    let oid = id(w.owner());
+    let mut state = w.state(true);
+    state
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != oid);
+    state
+        .member_info
+        .member_info
+        .push(AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: oid,
+                version: 0,
+                preferred_nickname: SealedBytes::public(b"Olive".to_vec()),
+                deputies: Vec::new(),
+                kem_public_key: None,
+            },
+            w.owner(),
+        ));
+    let room = w.room(state, w.owner());
+    let mut ob = crate::rooms::outbox::Outbox::default();
+    assert!(!ob.owner_key_refused(&room.stored.owner_vk));
+    assert!(ob.command(
+        &room,
+        crate::rooms::outbox::Action::Ban {
+            target: id(&w.ann).to_string(),
+        }
+    ));
+    let mut changed = false;
+    assert!(
+        ob.next_update(&room, std::time::Instant::now(), &mut changed)
+            .is_none()
+    );
+    assert!(ob.owner_key_refused(&room.stored.owner_vk));
+    // Control: with the keyed record the ban goes out and nothing is marked.
+    let room = w.room(w.state(true), w.owner());
+    let mut ob = crate::rooms::outbox::Outbox::default();
+    assert!(ob.command(
+        &room,
+        crate::rooms::outbox::Action::Ban {
+            target: id(&w.ann).to_string(),
+        }
+    ));
+    assert!(
+        ob.next_update(&room, std::time::Instant::now(), &mut changed)
+            .is_some()
+    );
+    assert!(!ob.owner_key_refused(&room.stored.owner_vk));
 }

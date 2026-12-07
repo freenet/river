@@ -47,7 +47,9 @@ use river_core::chat_delegate::ChatDelegateRequestMsg;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::privacy::PrivacyMode;
-use river_core::room_state::secret::EncryptedSecretForMemberV1;
+use river_core::room_state::secret::{
+    AuthorizedEncryptedSecretForMember, EncryptedSecretForMemberV1,
+};
 use river_core::ChatRoomStateV1;
 
 fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
@@ -81,6 +83,22 @@ fn private_room_state(owner_sk: &SigningKey, member_sks: &[&SigningKey]) -> Chat
         configuration,
         ..Default::default()
     };
+    // Every client writes the owner's record, with its post-quantum key, at
+    // creation; the delegate distributes nothing until the owner holds it.
+    state.member_info.member_info.push(
+        river_core::room_state::member_info::AuthorizedMemberInfo::new_with_member_key(
+            river_core::room_state::member_info::MemberInfo {
+                member_id: owner_id,
+                version: 0,
+                preferred_nickname: river_core::room_state::privacy::SealedBytes::public(
+                    b"Owner".to_vec(),
+                ),
+                deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(owner_sk),
+            },
+            owner_sk,
+        ),
+    );
 
     for member_sk in member_sks {
         let member_vk = member_sk.verifying_key();
@@ -292,6 +310,8 @@ fn rotates_on_member_set_change_after_state_apply() {
         current_version: Some(new_version),
         new_versions: vec![authorized_record],
         new_encrypted_secrets,
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     // Apply the rotation delta to the state and check it lands cleanly.
@@ -508,23 +528,23 @@ fn rotation_emits_one_encrypted_secret_per_member_plus_owner() {
 }
 
 // =============================================================================
-// PR #245 v2: back-fill correctness tests.
+// Back-fill / rotation correctness through `river_core::pq_secrets`.
 //
-// The originals tested the back-fill helper against itself, which is
-// circular — the v0 secret was derived in BOTH the test setup and the
-// helper, so they trivially matched. In production River, the UI creates
-// v0 with `generate_room_secret()` (random bytes), so a derived v0 in
-// the back-fill would not match the actual room state. These tests pin
-// the corrected behaviour: the helper must RECOVER prior secrets from
-// the owner's existing encrypted_secrets in the state, and must dedup
-// by (member, version) directly against state to avoid emitting
-// duplicates the room already holds. See PR #245 reviews (Ivvor's
-// report 2026-05-14).
+// The v0 secret of a room is RANDOM (the UI's `generate_room_secret()`), so a
+// distribution must RECOVER prior secrets from what the owner can open in the
+// state, never re-derive them, and must emit only what the state does not
+// already hold. Each test opens the emitted records with `secrets_for_member`
+// instead of comparing the code against itself.
 // =============================================================================
 
-/// Helper: build a synthetic `AuthorizedEncryptedSecretForMember` from
-/// the perspective of `owner_sk` for a specific (member, version,
-/// secret_bytes) — mirrors what the room state would contain.
+use river_core::pq_secrets::{owner_distribution, secrets_for_member, PqDistribution};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::secret::{AuthorizedSecretVersionRecord, SecretVersionRecordV1};
+use river_core::SignedTime;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A synthetic v1 (X25519) blob from the owner for `(member, version)`:
+/// the legacy-room records the owner can still open.
 fn make_owner_secret_blob_for(
     owner_sk: &SigningKey,
     member_id: MemberId,
@@ -548,363 +568,415 @@ fn make_owner_secret_blob_for(
     AuthorizedEncryptedSecretForMember::with_signature(s, sig)
 }
 
-/// End-to-end correctness for the bug Ivvor reported: when v0 was
-/// generated RANDOMLY (the production UI path), the back-fill must use
-/// that random v0 — not a deterministic re-derivation. This test sets
-/// up a state matching the production path and asserts that bob can
-/// recover the actual v0 used to seal the room name.
-#[test]
-fn backfill_uses_real_v0_recovered_from_owners_encrypted_secret() {
-    use std::collections::BTreeSet;
-
-    let owner_sk = SigningKey::generate(&mut OsRng);
-    let owner_vk = owner_sk.verifying_key();
-    let owner_id = MemberId::from(&owner_vk);
-    let bob_sk = SigningKey::generate(&mut OsRng);
-    let bob_vk = bob_sk.verifying_key();
-    let bob_id = MemberId::from(&bob_vk);
-
-    // RANDOM v0 — what `generate_room_secret()` produces in the UI's
-    // create_new_room_with_name path. Deliberately not the value
-    // `derive_room_secret(seed, owner_vk, 0)` would give.
-    let random_v0: [u8; 32] = rand::random();
-    let derived_v0 = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 0);
-    assert_ne!(
-        random_v0, derived_v0,
-        "test premise: random v0 must not collide with derived v0"
+fn member_info_record(
+    owner_sk: &SigningKey,
+    member_sk: &SigningKey,
+    keyed: bool,
+) -> AuthorizedMemberInfo {
+    let mut info = MemberInfo::new_public(
+        MemberId::from(&member_sk.verifying_key()),
+        0,
+        "n".to_string(),
     );
-
-    // Room state already has owner's encrypted_secret at v0 (from room
-    // creation). This is what we EXPECT bob to be able to decrypt the
-    // room name with.
-    let existing_encrypted_secrets = vec![make_owner_secret_blob_for(
-        &owner_sk, owner_id, owner_vk, 0, &random_v0,
-    )];
-
-    let new_version = 1u32;
-    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, new_version);
-
-    let current_members = vec![(bob_id, bob_vk)];
-
-    let secrets = super::build_rotation_encrypted_secrets(
-        &owner_sk,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &new_secret,
-        &current_members,
-        &existing_encrypted_secrets,
-    )
-    .expect("rotation must succeed");
-
-    let emitted: BTreeSet<(MemberId, u32)> = secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-    let expected: BTreeSet<(MemberId, u32)> = [
-        (owner_id, 1), // owner: new version (state lacks it)
-        (bob_id, 0),   // bob: back-fill v0
-        (bob_id, 1),   // bob: new version
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(emitted, expected, "expected (member, version) pairs");
-
-    // The crucial assertion: bob's back-filled v0 must decrypt — using
-    // bob's signing key — to the RANDOM v0, not the derived v0. This is
-    // what proves bob can decrypt the room name in production.
-    let bob_v0 = secrets
-        .iter()
-        .find(|s| s.secret.member_id == bob_id && s.secret.secret_version == 0)
-        .expect("bob must have v0 back-fill");
-    let recovered = river_core::ecies::decrypt_secret_from_member_blob_raw(
-        &bob_v0.secret.ciphertext,
-        &bob_v0.secret.nonce,
-        &bob_v0.secret.sender_ephemeral_public_key,
-        &bob_sk,
-    )
-    .expect("bob must be able to decrypt his v0 blob");
-    assert_eq!(
-        recovered, random_v0,
-        "bob's v0 must match the RANDOM v0 the room was created with, not the derived one"
-    );
+    if keyed {
+        info.kem_public_key = river_core::pq_kem::published_kem_public_key(member_sk);
+        assert!(info.kem_public_key.is_some(), "test premise: key derivable");
+    }
+    AuthorizedMemberInfo::new(info, owner_sk)
 }
 
-/// Multiple newly-joining members at once: both bob and carol arrive in
-/// the same rotation. Both must be back-filled at v0 and given v1.
-/// (Testing-reviewer flagged this gap.)
-#[test]
-fn backfill_handles_multiple_simultaneous_new_members() {
-    use std::collections::BTreeSet;
+fn version_record(owner_sk: &SigningKey, version: u32) -> AuthorizedSecretVersionRecord {
+    AuthorizedSecretVersionRecord::new(
+        SecretVersionRecordV1 {
+            version,
+            cipher_spec: RoomCipherSpec::Aes256Gcm,
+            created_at: SignedTime::UNIX_EPOCH,
+        },
+        owner_sk,
+    )
+}
 
-    let owner_sk = SigningKey::generate(&mut OsRng);
+/// A private room whose owner publishes a key and which holds, for each
+/// `(version, secret)`, a version record and the owner's own v1 blob.
+fn legacy_room(owner_sk: &SigningKey, versions: &[(u32, [u8; 32])]) -> ChatRoomStateV1 {
+    let mut state = private_room_state(owner_sk, &[]);
+    state
+        .member_info
+        .member_info
+        .push(member_info_record(owner_sk, owner_sk, true));
     let owner_vk = owner_sk.verifying_key();
     let owner_id = MemberId::from(&owner_vk);
+    for (v, secret) in versions {
+        state.secrets.versions.push(version_record(owner_sk, *v));
+        state
+            .secrets
+            .encrypted_secrets
+            .push(make_owner_secret_blob_for(
+                owner_sk, owner_id, owner_vk, *v, secret,
+            ));
+        state.secrets.current_version = state.secrets.current_version.max(*v);
+    }
+    state
+}
+
+fn add_member(
+    state: &mut ChatRoomStateV1,
+    owner_sk: &SigningKey,
+    member_sk: &SigningKey,
+    keyed: bool,
+) {
+    let owner_id = MemberId::from(&owner_sk.verifying_key());
+    state.members.members.push(AuthorizedMember::new(
+        Member {
+            owner_member_id: owner_id,
+            invited_by: owner_id,
+            member_vk: member_sk.verifying_key(),
+        },
+        owner_sk,
+    ));
+    state
+        .member_info
+        .member_info
+        .push(member_info_record(owner_sk, member_sk, keyed));
+}
+
+/// What the contract does with a distribution: store the records, and the
+/// version record for a rotation's new version.
+fn apply(state: &mut ChatRoomStateV1, owner_sk: &SigningKey, d: &PqDistribution, new: Option<u32>) {
+    state
+        .secrets
+        .member_key_wraps
+        .extend(d.wraps.iter().cloned());
+    state
+        .secrets
+        .encrypted_secrets_v2
+        .extend(d.blobs.iter().cloned());
+    if let Some(v) = new {
+        state.secrets.versions.push(version_record(owner_sk, v));
+        state.secrets.current_version = v;
+    }
+}
+
+fn blob_pairs(d: &PqDistribution) -> BTreeSet<(MemberId, u32)> {
+    d.blobs
+        .iter()
+        .map(|b| (b.secret.member_id, b.secret.secret_version))
+        .collect()
+}
+
+fn wrap_members(d: &PqDistribution) -> BTreeSet<MemberId> {
+    d.wraps.iter().map(|w| w.wrap.member_id).collect()
+}
+
+fn id_of(sk: &SigningKey) -> MemberId {
+    MemberId::from(&sk.verifying_key())
+}
+
+/// When v0 was generated RANDOMLY (the production UI path) and the owner only
+/// holds it as a v1 blob (a legacy room), a rotation must carry that random v0
+/// to a member, not a deterministic re-derivation.
+#[test]
+fn backfill_uses_real_v0_recovered_from_owners_encrypted_secret() {
+    let owner_sk = SigningKey::generate(&mut OsRng);
+    let owner_vk = owner_sk.verifying_key();
     let bob_sk = SigningKey::generate(&mut OsRng);
-    let bob_vk = bob_sk.verifying_key();
-    let bob_id = MemberId::from(&bob_vk);
-    let carol_sk = SigningKey::generate(&mut OsRng);
-    let carol_vk = carol_sk.verifying_key();
-    let carol_id = MemberId::from(&carol_vk);
 
     let random_v0: [u8; 32] = rand::random();
-    let existing_encrypted_secrets = vec![make_owner_secret_blob_for(
-        &owner_sk, owner_id, owner_vk, 0, &random_v0,
-    )];
+    let derived_v0 = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 0);
+    assert_ne!(random_v0, derived_v0, "test premise");
 
-    let new_version = 1u32;
-    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, new_version);
+    let mut state = legacy_room(&owner_sk, &[(0, random_v0)]);
+    add_member(&mut state, &owner_sk, &bob_sk, true);
 
-    let current_members = vec![(bob_id, bob_vk), (carol_id, carol_vk)];
+    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 1);
+    let d = owner_distribution(&owner_sk, &state, Some((1, &new_secret)), &BTreeSet::new());
 
-    let secrets = super::build_rotation_encrypted_secrets(
-        &owner_sk,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &new_secret,
-        &current_members,
-        &existing_encrypted_secrets,
-    )
-    .expect("rotation must succeed");
+    let (owner_id, bob_id) = (id_of(&owner_sk), id_of(&bob_sk));
+    let expected: BTreeSet<_> = [(owner_id, 0), (owner_id, 1), (bob_id, 0), (bob_id, 1)].into();
+    assert_eq!(blob_pairs(&d), expected);
+    assert_eq!(wrap_members(&d), [owner_id, bob_id].into());
+    assert!(d.missing_key.is_empty() && d.invalid_key.is_empty());
 
-    let emitted: BTreeSet<(MemberId, u32)> = secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-    let expected: BTreeSet<(MemberId, u32)> = [
+    apply(&mut state, &owner_sk, &d, Some(1));
+    let bob = secrets_for_member(&bob_sk, &owner_vk, &state.secrets);
+    assert_eq!(
+        bob.get(&0),
+        Some(&random_v0),
+        "bob's v0 must be the RANDOM v0 the room was created with"
+    );
+    assert_eq!(bob.get(&1), Some(&new_secret));
+}
+
+/// Several members arriving in one rotation: each is back-filled at v0 and
+/// given v1.
+#[test]
+fn backfill_handles_multiple_simultaneous_new_members() {
+    let owner_sk = SigningKey::generate(&mut OsRng);
+    let owner_vk = owner_sk.verifying_key();
+    let bob_sk = SigningKey::generate(&mut OsRng);
+    let carol_sk = SigningKey::generate(&mut OsRng);
+
+    let random_v0: [u8; 32] = rand::random();
+    let mut state = legacy_room(&owner_sk, &[(0, random_v0)]);
+    add_member(&mut state, &owner_sk, &bob_sk, true);
+    add_member(&mut state, &owner_sk, &carol_sk, true);
+
+    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 1);
+    let d = owner_distribution(&owner_sk, &state, Some((1, &new_secret)), &BTreeSet::new());
+
+    let (owner_id, bob_id, carol_id) = (id_of(&owner_sk), id_of(&bob_sk), id_of(&carol_sk));
+    let expected: BTreeSet<_> = [
+        (owner_id, 0),
         (owner_id, 1),
         (bob_id, 0),
         (bob_id, 1),
         (carol_id, 0),
         (carol_id, 1),
     ]
-    .into_iter()
-    .collect();
-    assert_eq!(emitted, expected);
+    .into();
+    assert_eq!(blob_pairs(&d), expected);
+    assert_eq!(wrap_members(&d), [owner_id, bob_id, carol_id].into());
 
-    // Both can decrypt v0.
-    for (sk, vk_id) in [(&bob_sk, bob_id), (&carol_sk, carol_id)] {
-        let v0 = secrets
-            .iter()
-            .find(|s| s.secret.member_id == vk_id && s.secret.secret_version == 0)
-            .unwrap();
-        let recovered = river_core::ecies::decrypt_secret_from_member_blob_raw(
-            &v0.secret.ciphertext,
-            &v0.secret.nonce,
-            &v0.secret.sender_ephemeral_public_key,
-            sk,
-        )
-        .unwrap();
-        assert_eq!(recovered, random_v0);
+    apply(&mut state, &owner_sk, &d, Some(1));
+    for sk in [&bob_sk, &carol_sk] {
+        let got = secrets_for_member(sk, &owner_vk, &state.secrets);
+        assert_eq!(got.get(&0), Some(&random_v0));
+        assert_eq!(got.get(&1), Some(&new_secret));
     }
 }
 
-/// Dedup against state: when an existing member already has entries at
-/// some versions, the helper must NOT re-emit those. Otherwise the
-/// contract's `(member, version)` dedup check rejects the whole delta.
-/// (Codex finding on PR #245.)
+/// Dedup against state: a member already holding a wrap and blobs through v1
+/// gets only the new version, and no wrap again. Re-emitting a held
+/// `(member, version)` would make the contract reject the whole delta.
 #[test]
 fn backfill_dedups_against_state_for_continuing_members() {
-    use std::collections::BTreeSet;
-
     let owner_sk = SigningKey::generate(&mut OsRng);
     let owner_vk = owner_sk.verifying_key();
-    let owner_id = MemberId::from(&owner_vk);
     let alice_sk = SigningKey::generate(&mut OsRng);
-    let alice_vk = alice_sk.verifying_key();
-    let alice_id = MemberId::from(&alice_vk);
 
     let random_v0: [u8; 32] = rand::random();
     let derived_v1 = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 1);
+    let mut state = legacy_room(&owner_sk, &[(0, random_v0), (1, derived_v1)]);
+    add_member(&mut state, &owner_sk, &alice_sk, true);
 
-    // State has owner@v0, owner@v1, alice@v0, alice@v1 — alice is fully
-    // up-to-date through v1.
-    let existing_encrypted_secrets = vec![
-        make_owner_secret_blob_for(&owner_sk, owner_id, owner_vk, 0, &random_v0),
-        make_owner_secret_blob_for(&owner_sk, owner_id, owner_vk, 1, &derived_v1),
-        make_owner_secret_blob_for(&owner_sk, alice_id, alice_vk, 0, &random_v0),
-        make_owner_secret_blob_for(&owner_sk, alice_id, alice_vk, 1, &derived_v1),
-    ];
+    // Bring everyone up to date through v1.
+    let first = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    assert!(!first.is_empty());
+    apply(&mut state, &owner_sk, &first, None);
 
-    let new_version = 2u32;
-    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, new_version);
-
-    let current_members = vec![(alice_id, alice_vk)];
-
-    let secrets = super::build_rotation_encrypted_secrets(
-        &owner_sk,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &new_secret,
-        &current_members,
-        &existing_encrypted_secrets,
-    )
-    .expect("rotation must succeed");
-
-    let emitted: BTreeSet<(MemberId, u32)> = secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-    // Only v2 for owner and alice — no duplicates of v0/v1.
-    let expected: BTreeSet<(MemberId, u32)> = [(owner_id, 2), (alice_id, 2)].into_iter().collect();
+    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 2);
+    let d = owner_distribution(&owner_sk, &state, Some((2, &new_secret)), &BTreeSet::new());
+    let expected: BTreeSet<_> = [(id_of(&owner_sk), 2), (id_of(&alice_sk), 2)].into();
     assert_eq!(
-        emitted, expected,
+        blob_pairs(&d),
+        expected,
         "must not re-emit (member, version) pairs already in state"
     );
+    assert!(d.wraps.is_empty(), "no member needs a second wrap");
+
+    // Nothing to do at all without a rotation.
+    let again = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    assert!(again.is_empty());
 }
 
-/// Banned-then-readmitted: alice was in the room at v0, got removed
-/// (and her encrypted_secrets gone via post_apply_cleanup), then
-/// re-invited at v2. State no longer has alice@v0. Helper must
-/// back-fill alice from v0.
-/// (Code-first reviewer flagged this edge case.)
+/// A member removed earlier and readmitted later holds nothing in state; she
+/// must be back-filled from v0 through the new version.
 #[test]
 fn backfill_handles_readmitted_member() {
-    use std::collections::BTreeSet;
-
     let owner_sk = SigningKey::generate(&mut OsRng);
     let owner_vk = owner_sk.verifying_key();
-    let owner_id = MemberId::from(&owner_vk);
     let alice_sk = SigningKey::generate(&mut OsRng);
-    let alice_vk = alice_sk.verifying_key();
-    let alice_id = MemberId::from(&alice_vk);
 
     let random_v0: [u8; 32] = rand::random();
     let derived_v1 = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 1);
-
-    // State has owner@v0, owner@v1, owner@v2, but NO alice entries —
-    // she was previously removed.
-    let derived_v2_for_state = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 2);
-    let existing_encrypted_secrets = vec![
-        make_owner_secret_blob_for(&owner_sk, owner_id, owner_vk, 0, &random_v0),
-        make_owner_secret_blob_for(&owner_sk, owner_id, owner_vk, 1, &derived_v1),
-        make_owner_secret_blob_for(&owner_sk, owner_id, owner_vk, 2, &derived_v2_for_state),
-    ];
-
-    let new_version = 3u32;
-    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, new_version);
-
-    let current_members = vec![(alice_id, alice_vk)];
-
-    let secrets = super::build_rotation_encrypted_secrets(
+    let derived_v2 = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 2);
+    // The owner holds v0..v2; alice is absent (removed, her records cleaned up).
+    let mut state = legacy_room(
         &owner_sk,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &new_secret,
-        &current_members,
-        &existing_encrypted_secrets,
-    )
-    .expect("rotation must succeed");
+        &[(0, random_v0), (1, derived_v1), (2, derived_v2)],
+    );
+    let owner_only = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    apply(&mut state, &owner_sk, &owner_only, None);
 
-    let emitted: BTreeSet<(MemberId, u32)> = secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-    let expected: BTreeSet<(MemberId, u32)> = [
-        (owner_id, 3), // owner: just the new version
-        (alice_id, 0), // alice: full back-fill on readmission
+    add_member(&mut state, &owner_sk, &alice_sk, true);
+    let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 3);
+    let d = owner_distribution(&owner_sk, &state, Some((3, &new_secret)), &BTreeSet::new());
+
+    let (owner_id, alice_id) = (id_of(&owner_sk), id_of(&alice_sk));
+    let expected: BTreeSet<_> = [
+        (owner_id, 3),
+        (alice_id, 0),
         (alice_id, 1),
         (alice_id, 2),
         (alice_id, 3),
     ]
-    .into_iter()
-    .collect();
-    assert_eq!(emitted, expected);
+    .into();
+    assert_eq!(blob_pairs(&d), expected);
+    assert_eq!(wrap_members(&d), [alice_id].into());
 
-    // Alice can decrypt v0 with her sk → matches the room's random v0.
-    let alice_v0 = secrets
-        .iter()
-        .find(|s| s.secret.member_id == alice_id && s.secret.secret_version == 0)
-        .unwrap();
-    let recovered = river_core::ecies::decrypt_secret_from_member_blob_raw(
-        &alice_v0.secret.ciphertext,
-        &alice_v0.secret.nonce,
-        &alice_v0.secret.sender_ephemeral_public_key,
-        &alice_sk,
-    )
-    .unwrap();
-    assert_eq!(recovered, random_v0);
+    apply(&mut state, &owner_sk, &d, Some(3));
+    let got = secrets_for_member(&alice_sk, &owner_vk, &state.secrets);
+    assert_eq!(got.get(&0), Some(&random_v0));
+    assert_eq!(got.get(&3), Some(&new_secret));
+    assert_eq!(got.len(), 4);
 }
 
-/// Regression test for PR #272 Codex pass-3 finding: the back-fill
-/// loop must iterate the secret versions present in state, NOT the
-/// numeric range `0..=new_version`. A valid owner-signed state can
-/// have a sparse, high `current_version` (e.g. v=1_000_000) because
-/// `RoomSecretsV1::apply_delta` does not require contiguous versions.
-/// The pre-fix code would loop a million times per member checking
-/// versions with no recoverable secret, freezing the rotation
-/// pipeline.
-///
-/// Pin the new behaviour: only versions actually present in
-/// `existing_encrypted_secrets` (plus the `new_version` the caller
-/// just derived) are emitted. The completion time is bounded by
-/// `O(members * recovered_versions)`, not by the numeric value of
-/// `new_version`.
+/// A valid owner-signed state can have a sparse, high version (e.g.
+/// 1_000_000): `RoomSecretsV1::apply_delta` does not require contiguous
+/// versions. The output must cover only versions that exist, so the work is
+/// `O(members * versions)`, not `O(new_version)`.
 #[test]
 fn backfill_handles_sparse_high_version_state() {
-    use std::collections::BTreeSet;
-
     let owner_sk = SigningKey::generate(&mut OsRng);
     let owner_vk = owner_sk.verifying_key();
-    let owner_id = MemberId::from(&owner_vk);
     let bob_sk = SigningKey::generate(&mut OsRng);
-    let bob_vk = bob_sk.verifying_key();
-    let bob_id = MemberId::from(&bob_vk);
 
     let random_v0: [u8; 32] = rand::random();
-    // State has owner@v0 only — current_version on the wire jumped to a
-    // very large number.
-    let existing_encrypted_secrets = vec![make_owner_secret_blob_for(
-        &owner_sk, owner_id, owner_vk, 0, &random_v0,
-    )];
+    let mut state = legacy_room(&owner_sk, &[(0, random_v0)]);
+    let owner_only = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    apply(&mut state, &owner_sk, &owner_only, None);
+    add_member(&mut state, &owner_sk, &bob_sk, true);
 
-    // Rotate to v=1_000_000. Pre-fix this would loop 1M times per
-    // member; post-fix it iterates only the 2 versions we actually have
-    // secrets for (v=0 and v=1_000_000).
+    // No wall-clock assertion (flaky on loaded CI): a regression to iterating
+    // `0..=new_version` shows as a visible hang, and as a wrong output set.
     let new_version = 1_000_000u32;
     let new_secret = derive_room_secret(&owner_sk.to_bytes(), &owner_vk, new_version);
-
-    let current_members = vec![(bob_id, bob_vk)];
-
-    // No wall-clock assertion here: the real signal is the BEHAVIOURAL
-    // assertion below — the emitted set is exactly `{(owner@v_new),
-    // (bob@v0), (bob@v_new)}`, which is `O(members *
-    // recovered_versions)`, not `O(new_version)`. A wall-clock bound
-    // is flake-prone on loaded CI / VMs (see
-    // ~/.claude/rules/flaky-tests.md). If the inner loop ever
-    // regressed to iterating `0..=new_version`, the assertion below
-    // would still pass (it doesn't check WHAT was iterated, only the
-    // OUTPUT), but the test would visibly hang for minutes —
-    // exactly the regression signal we want.
-    let secrets = super::build_rotation_encrypted_secrets(
+    let d = owner_distribution(
         &owner_sk,
-        &owner_vk,
-        owner_id,
-        new_version,
-        &new_secret,
-        &current_members,
-        &existing_encrypted_secrets,
-    )
-    .expect("rotation must succeed at sparse-high version");
-
-    let emitted: BTreeSet<(MemberId, u32)> = secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-    let expected: BTreeSet<(MemberId, u32)> = [
-        (owner_id, new_version),
-        (bob_id, 0),           // back-fill from owner's v0
-        (bob_id, new_version), // new version
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(
-        emitted, expected,
-        "must emit only the versions we actually have secrets for"
+        &state,
+        Some((new_version, &new_secret)),
+        &BTreeSet::new(),
     );
+
+    let (owner_id, bob_id) = (id_of(&owner_sk), id_of(&bob_sk));
+    let expected: BTreeSet<_> =
+        [(owner_id, new_version), (bob_id, 0), (bob_id, new_version)].into();
+    assert_eq!(
+        blob_pairs(&d),
+        expected,
+        "must emit only the versions that exist"
+    );
+
+    apply(&mut state, &owner_sk, &d, Some(new_version));
+    let got = secrets_for_member(&bob_sk, &owner_vk, &state.secrets);
+    assert_eq!(
+        got,
+        BTreeMap::from([(0, random_v0), (new_version, new_secret)])
+    );
+}
+
+/// A member that published no KEM key is reported in `missing_key` and gets
+/// neither a wrap nor a blob; a keyed member alongside still does.
+#[test]
+fn member_without_published_key_gets_nothing() {
+    let owner_sk = SigningKey::generate(&mut OsRng);
+    let bob_sk = SigningKey::generate(&mut OsRng);
+    let carol_sk = SigningKey::generate(&mut OsRng);
+
+    let mut state = legacy_room(&owner_sk, &[(0, rand::random())]);
+    add_member(&mut state, &owner_sk, &bob_sk, false);
+    add_member(&mut state, &owner_sk, &carol_sk, true);
+
+    let d = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    let bob_id = id_of(&bob_sk);
+    assert_eq!(d.missing_key, vec![bob_id]);
+    assert!(!wrap_members(&d).contains(&bob_id));
+    assert!(blob_pairs(&d).iter().all(|(m, _)| *m != bob_id));
+    assert!(wrap_members(&d).contains(&id_of(&carol_sk)));
+    assert!(blob_pairs(&d).contains(&(id_of(&carol_sk), 0)));
+}
+
+fn notification_for(state: &ChatRoomStateV1) -> ContractNotification {
+    ContractNotification {
+        contract_id: ContractInstanceId::new([9u8; 32]),
+        new_state: freenet_stdlib::prelude::WrappedState::new(cbor(state)),
+        context: Default::default(),
+    }
+}
+
+/// The delegate's `backfill` sends nothing when every member already holds
+/// everything, and after a member publishes a key it lacked, sends exactly
+/// that member's wrap and blobs with no version change.
+#[test]
+fn delegate_backfill_sends_only_what_a_newly_keyed_member_lacks() {
+    let owner_sk = SigningKey::generate(&mut OsRng);
+    let alice_sk = SigningKey::generate(&mut OsRng);
+    let bob_sk = SigningKey::generate(&mut OsRng);
+
+    let mut state = legacy_room(&owner_sk, &[(0, rand::random()), (1, rand::random())]);
+    add_member(&mut state, &owner_sk, &alice_sk, true);
+    add_member(&mut state, &owner_sk, &bob_sk, false);
+    let d = owner_distribution(&owner_sk, &state, None, &BTreeSet::new());
+    assert_eq!(d.missing_key, vec![id_of(&bob_sk)]);
+    apply(&mut state, &owner_sk, &d, None);
+
+    // Everyone with a key holds everything; bob has none to receive.
+    let n = notification_for(&state);
+    assert!(super::backfill(&owner_sk, &state, "room", &n).is_none());
+
+    // Bob publishes a key.
+    let bob_id = id_of(&bob_sk);
+    state
+        .member_info
+        .member_info
+        .retain(|i| i.member_info.member_id != bob_id);
+    state
+        .member_info
+        .member_info
+        .push(member_info_record(&owner_sk, &bob_sk, true));
+    let n = notification_for(&state);
+    let out = super::backfill(&owner_sk, &state, "room", &n).expect("bob now needs records");
+    let OutboundDelegateMsg::UpdateContractRequest(req) = out else {
+        panic!("expected an UpdateContractRequest");
+    };
+    let UpdateData::Delta(bytes) = &req.update else {
+        panic!("expected a delta");
+    };
+    let delta: river_core::room_state::ChatRoomStateV1Delta =
+        ciborium::de::from_reader(bytes.as_ref()).unwrap();
+    let secrets = delta.secrets.expect("secrets delta");
+    assert_eq!(secrets.current_version, None);
+    assert!(secrets.new_versions.is_empty());
+    let wraps: BTreeSet<_> = secrets
+        .new_member_key_wraps
+        .iter()
+        .map(|w| w.wrap.member_id)
+        .collect();
+    assert_eq!(wraps, [bob_id].into());
+    let blobs: BTreeSet<_> = secrets
+        .new_encrypted_secrets_v2
+        .iter()
+        .map(|b| (b.secret.member_id, b.secret.secret_version))
+        .collect();
+    assert_eq!(blobs, [(bob_id, 0), (bob_id, 1)].into());
+
+    // Applied the way every peer applies it (the room's own `apply_delta`,
+    // which runs `normalize_pq`), the back-fill is kept, and the next
+    // notification sends nothing: no back-fill repeated on every
+    // notification.
+    use freenet_scaffold::ComposableState;
+    use river_core::room_state::ChatRoomParametersV1;
+    let params = ChatRoomParametersV1 {
+        owner: owner_sk.verifying_key(),
+    };
+    let mut after = state.clone();
+    after
+        .apply_delta(&state, &params, &Some(delta_with(bytes)))
+        .expect("the back-fill applies");
+    assert!(after
+        .secrets
+        .member_key_wraps
+        .iter()
+        .any(|w| w.wrap.member_id == bob_id));
+    let n = notification_for(&after);
+    assert!(
+        super::backfill(&owner_sk, &after, "room", &n).is_none(),
+        "a kept back-fill is not sent again"
+    );
+}
+
+fn delta_with(bytes: &[u8]) -> river_core::room_state::ChatRoomStateV1Delta {
+    ciborium::de::from_reader(bytes).unwrap()
 }
 
 /// The subscription record is shared by every caller, so
@@ -1119,6 +1191,31 @@ const ORIGIN_B58: &str = "origin";
 /// private room, and a notification of that room with one member in it (a
 /// member set no cache has seen, so it triggers a rotation to v1).
 fn rotation_fixture() -> (RefusingStore, ContractNotification, String) {
+    let (store, n, room, _, _) = rotation_fixture_with_keys();
+    (store, n, room)
+}
+
+/// `n` with its room state changed by `edit`.
+fn renotify(
+    n: &ContractNotification,
+    edit: impl FnOnce(&mut ChatRoomStateV1),
+) -> ContractNotification {
+    let mut state: ChatRoomStateV1 = ciborium::from_reader(n.new_state.as_ref()).unwrap();
+    edit(&mut state);
+    ContractNotification {
+        new_state: freenet_stdlib::prelude::WrappedState::new(cbor(&state)),
+        ..n.clone()
+    }
+}
+
+/// [`rotation_fixture`], also returning the owner's and the member's keys.
+fn rotation_fixture_with_keys() -> (
+    RefusingStore,
+    ContractNotification,
+    String,
+    SigningKey,
+    SigningKey,
+) {
     let owner_sk = SigningKey::generate(&mut OsRng);
     let alice_sk = SigningKey::generate(&mut OsRng);
     let owner_vk = owner_sk.verifying_key().to_bytes();
@@ -1140,7 +1237,7 @@ fn rotation_fixture() -> (RefusingStore, ContractNotification, String) {
         new_state: freenet_stdlib::prelude::WrappedState::new(cbor(&state)),
         context: Default::default(),
     };
-    (store, notification, room_b58)
+    (store, notification, room_b58, owner_sk, alice_sk)
 }
 
 fn has_update(out: &[OutboundDelegateMsg]) -> bool {
@@ -1217,6 +1314,14 @@ fn apply_rotation(n: &ContractNotification, out: &[OutboundDelegateMsg]) -> Cont
                     .secrets
                     .encrypted_secrets
                     .extend(sd.new_encrypted_secrets);
+                state
+                    .secrets
+                    .member_key_wraps
+                    .extend(sd.new_member_key_wraps);
+                state
+                    .secrets
+                    .encrypted_secrets_v2
+                    .extend(sd.new_encrypted_secrets_v2);
             }
         }
     }
@@ -1264,6 +1369,13 @@ fn rotated_room_ab() -> (
         },
         &a_sk,
     ));
+    // Only members that published a key receive the secret.
+    for sk in [&owner_sk, &a_sk, &b_sk] {
+        state
+            .member_info
+            .member_info
+            .push(member_info_record(&owner_sk, sk, true));
+    }
     let owner_vk = owner_sk.verifying_key().to_bytes();
     let cid = [9u8; 32];
     let room_b58 = room_owner_b58(&owner_vk);
@@ -1330,12 +1442,12 @@ fn assert_removal_rotates(ban_by: usize, banned: usize, expect_members: usize) {
     let banned_id = MemberId::from(&keys[banned].verifying_key());
     assert!(!after
         .secrets
-        .encrypted_secrets
+        .encrypted_secrets_v2
         .iter()
         .any(|s| s.secret.member_id == banned_id));
     let holders: std::collections::BTreeSet<MemberId> = after
         .secrets
-        .encrypted_secrets
+        .encrypted_secrets_v2
         .iter()
         .filter(|s| s.secret.secret_version == after.secrets.current_version)
         .map(|s| s.secret.member_id)
@@ -1408,4 +1520,110 @@ fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let out = handle_contract_notification(&mut store, n).unwrap();
     assert!(out.is_empty());
     assert!(!store.map.contains_key(&secret_keys::member_set(&room)));
+}
+
+/// Until the owner's own record carries its post-quantum key (or exists at
+/// all), the delegate sends nothing and does not record the member set, so
+/// the rotation owed is still made once the key is there.
+#[test]
+fn a_rotation_waits_for_the_owners_key_and_is_not_forgotten() {
+    let (mut store, n, room, owner_sk, _) = rotation_fixture_with_keys();
+    let owner_id = MemberId::from(&owner_sk.verifying_key());
+    let without_record = renotify(&n, |s| {
+        s.member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id)
+    });
+    let keyless = renotify(&n, |s| {
+        s.member_info
+            .member_info
+            .retain(|i| i.member_info.member_id != owner_id);
+        s.member_info
+            .member_info
+            .push(member_info_record(&owner_sk, &owner_sk, false));
+    });
+    for waiting in [without_record, keyless] {
+        let out = handle_contract_notification(&mut store, waiting).unwrap();
+        assert!(!has_update(&out), "no rotation without the owner's key");
+        assert!(
+            !store.map.contains_key(&secret_keys::member_set(&room)),
+            "the member set is not recorded, or the rotation would be forgotten"
+        );
+        assert!(!store.map.contains_key(&secret_keys::secret(&room, 1)));
+    }
+
+    // The keyed record arrives: the owed rotation happens.
+    let out = handle_contract_notification(&mut store, n).unwrap();
+    assert!(has_update(&out));
+    assert!(store.map.contains_key(&secret_keys::member_set(&room)));
+    assert!(store.map.contains_key(&secret_keys::secret(&room, 1)));
+    // The rotation carries secrets only: the delegate never signs a copy of
+    // the owner's record (it could tie with an edit the owner's UI has in flight).
+    let mut deltas = 0;
+    for m in &out {
+        if let OutboundDelegateMsg::UpdateContractRequest(req) = m {
+            if let UpdateData::Delta(d) = &req.update {
+                let delta: river_core::room_state::ChatRoomStateV1Delta =
+                    ciborium::from_reader(d.as_ref()).unwrap();
+                assert!(delta.secrets.is_some(), "the rotation's secrets");
+                assert!(
+                    delta.member_info.is_none(),
+                    "the rotation never carries the owner's record"
+                );
+                deltas += 1;
+            }
+        }
+    }
+    assert_eq!(deltas, 1, "exactly one rotation delta was emitted");
+}
+
+/// The back-fill (member set unchanged) waits for the owner's key too, and
+/// never carries a copy of the owner's record.
+#[test]
+fn a_backfill_waits_for_the_owners_key() {
+    let (mut store, n, _room, owner_sk, alice_sk) = rotation_fixture_with_keys();
+    let owner_id = MemberId::from(&owner_sk.verifying_key());
+    let alice_id = MemberId::from(&alice_sk.verifying_key());
+    // Rotation first: alice has no key, so gets nothing, and the member set
+    // is recorded.
+    let out = handle_contract_notification(&mut store, n.clone()).unwrap();
+    assert!(has_update(&out));
+    let rotated = apply_rotation(&n, &out);
+
+    // Alice then publishes her key, with or without the owner's key.
+    let variant = |keyed_owner: bool| {
+        renotify(&rotated, |s| {
+            s.member_info
+                .member_info
+                .retain(|i| i.member_info.member_id != alice_id);
+            s.member_info
+                .member_info
+                .push(member_info_record(&owner_sk, &alice_sk, true));
+            if !keyed_owner {
+                s.member_info
+                    .member_info
+                    .retain(|i| i.member_info.member_id != owner_id);
+                s.member_info
+                    .member_info
+                    .push(member_info_record(&owner_sk, &owner_sk, false));
+            }
+        })
+    };
+    let out = handle_contract_notification(&mut store, variant(false)).unwrap();
+    assert!(!has_update(&out), "nothing until the owner is keyed");
+
+    let out = handle_contract_notification(&mut store, variant(true)).unwrap();
+    assert!(has_update(&out), "the back-fill for alice goes out");
+    for m in &out {
+        if let OutboundDelegateMsg::UpdateContractRequest(req) = m {
+            if let UpdateData::Delta(d) = &req.update {
+                let delta: river_core::room_state::ChatRoomStateV1Delta =
+                    ciborium::from_reader(d.as_ref()).unwrap();
+                assert!(
+                    delta.member_info.is_none(),
+                    "the delegate never signs the owner's record"
+                );
+            }
+        }
+    }
 }

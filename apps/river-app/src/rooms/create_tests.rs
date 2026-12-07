@@ -106,7 +106,10 @@ fn a_new_private_room_seals_its_name_and_nickname_and_gives_the_owner_the_secret
     ));
     assert_eq!(state.secrets.current_version, 0);
     assert_eq!(state.secrets.versions.len(), 1);
-    assert_eq!(state.secrets.encrypted_secrets.len(), 1);
+    // The owner's version 0 is a hybrid record (a key wrap and one version 2 blob), never a v1 blob.
+    assert!(state.secrets.encrypted_secrets.is_empty());
+    assert_eq!(state.secrets.member_key_wraps.len(), 1);
+    assert_eq!(state.secrets.encrypted_secrets_v2.len(), 1);
     // The owner reads it back from the room alone, as the web UI does after a reload.
     let view = LiveRoom::new(stored(&plan.room)).view(&minutes);
     assert_eq!(view.name, "Secret club");
@@ -464,7 +467,7 @@ fn a_blob_that_does_not_decrypt_falls_back_to_the_invitations_secret() {
     state.secrets.encrypted_secrets.push(
         river_core::room_state::secret::AuthorizedEncryptedSecretForMember::new(bad, &f.owner),
     );
-    assert!(current_secret_from_state(&state, &inv.invitee_signing_key).is_none());
+    assert!(current_secret_from_state(&state, &inv.room, &inv.invitee_signing_key).is_none());
     let plan = join(
         &inv,
         "Bea",
@@ -709,5 +712,112 @@ fn a_room_link_opens_river_on_the_users_own_node() {
             "http://192.168.1.20:7600/v1/contract/web/{}/?room={ROOM_KEY}",
             crate::rooms::grant::RIVER_WEB_APP
         )
+    );
+}
+
+/// An invitation minted before the room's latest rotation carries only v0. The join still
+/// publishes the record (it holds the key the owner seals the current secret to), but it carries
+/// the shared placeholder under v0, never the chosen nickname.
+#[test]
+fn joining_with_only_an_older_secret_seals_the_shared_placeholder_not_the_nickname() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let room = LiveRoom::new(f.stored(state.clone()));
+    let (inv, _) = invitation(&room, WEB_APP).unwrap();
+    // The room rotated to v1 after the invitation was made.
+    let record = river_core::room_state::secret::SecretVersionRecordV1 {
+        version: 1,
+        cipher_spec: river_core::room_state::privacy::RoomCipherSpec::Aes256Gcm,
+        created_at: (SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2)).into(),
+    };
+    state
+        .secrets
+        .versions
+        .push(river_core::room_state::secret::AuthorizedSecretVersionRecord::new(record, &f.owner));
+    state.secrets.current_version = 1;
+    assert_eq!(
+        inv.room_secrets.len(),
+        1,
+        "premise: the invitation holds v0 only"
+    );
+    let plan = join(
+        &inv,
+        "Bea",
+        &state,
+        contract_key(&f.owner.verifying_key()),
+        now(),
+    )
+    .unwrap();
+    let info = &plan
+        .delta
+        .as_ref()
+        .unwrap()
+        .member_info
+        .as_ref()
+        .expect("a record goes out")[0];
+    assert_eq!(
+        info.member_info.preferred_nickname.secret_version(),
+        Some(0),
+        "sealed under the older version"
+    );
+    let opened = river_core::ecies::unseal_bytes_with_secrets(
+        &info.member_info.preferred_nickname,
+        &std::collections::HashMap::from([(0, SECRET)]),
+    )
+    .unwrap();
+    assert_eq!(
+        opened,
+        river_core::room_state::member_info::PLACEHOLDER_NICKNAME.as_bytes(),
+        "the one placeholder every client seals, so any client can replace it"
+    );
+    assert_ne!(opened, b"Bea");
+    assert_eq!(
+        info.member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&inv.invitee_signing_key)
+    );
+    // The chosen name is kept locally for the later re-seal.
+    assert_eq!(plan.room.self_nickname.as_deref(), Some("Bea"));
+}
+
+/// An invitation holding versions 0, 1 and 2 of a room already at 3: the placeholder is sealed
+/// under 2, the newest held, never an older one. Twin of the web UI's
+/// `newest_held_secret_and_the_heal_use_the_newest_of_several_older_versions`.
+#[test]
+fn joining_with_several_older_secrets_seals_the_placeholder_under_the_newest() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let room = LiveRoom::new(f.stored(state.clone()));
+    let (mut inv, _) = invitation(&room, WEB_APP).unwrap();
+    let (s0, s1, s2) = (SECRET, [0x21u8; 32], [0x22u8; 32]);
+    inv.room_secrets = vec![(0, s0), (1, s1), (2, s2)];
+    state.secrets.current_version = 3;
+    let plan = join(
+        &inv,
+        "Bea",
+        &state,
+        contract_key(&f.owner.verifying_key()),
+        now(),
+    )
+    .unwrap();
+    let info = &plan
+        .delta
+        .as_ref()
+        .unwrap()
+        .member_info
+        .as_ref()
+        .expect("a record goes out")[0];
+    assert_eq!(
+        info.member_info.preferred_nickname.secret_version(),
+        Some(2),
+        "sealed under the newest held version, not 0 or 1"
+    );
+    let opened = river_core::ecies::unseal_bytes_with_secrets(
+        &info.member_info.preferred_nickname,
+        &std::collections::HashMap::from([(2, s2)]),
+    )
+    .unwrap();
+    assert_eq!(
+        opened,
+        river_core::room_state::member_info::PLACEHOLDER_NICKNAME.as_bytes()
     );
 }

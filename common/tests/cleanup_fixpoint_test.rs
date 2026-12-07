@@ -123,6 +123,8 @@ fn a_member_removed_in_cleanup_loses_their_secret_blob_in_the_same_apply() {
             current_version: 1,
             versions: vec![vrec(&o, 1, 1)],
             encrypted_secrets: vec![blob(&o, id(&x), 1, 7), blob(&o, id(&y), 1, 9)],
+            encrypted_secrets_v2: Default::default(),
+            member_key_wraps: Default::default(),
         },
         ..Default::default()
     };
@@ -207,6 +209,8 @@ fn a_member_pruned_for_inactivity_loses_their_stale_secret_blob_in_the_same_appl
                 blob(&o, id(&y), 1, 9),
                 blob(&o, owner, 2, 5),
             ],
+            encrypted_secrets_v2: Default::default(),
+            member_key_wraps: Default::default(),
         },
     );
     s0.verify(&s0, &p).expect("premise");
@@ -252,6 +256,8 @@ fn the_owners_secret_blob_survives_cleanup_and_merges() {
             current_version: 1,
             versions: vec![vrec(&o, 1, 1)],
             encrypted_secrets: vec![blob(&o, id(&x), 1, 7), blob(&o, owner, 1, 5)],
+            encrypted_secrets_v2: Default::default(),
+            member_key_wraps: Default::default(),
         },
     );
     s0.verify(&s0, &p).expect("premise");

@@ -421,6 +421,7 @@ pub async fn handle_get_response(
                 let sealed_nickname = crate::room_data::seal_invitee_nickname(
                     &retrieved_state,
                     &self_sk,
+                    &owner_vk,
                     &invitation_secrets,
                     &preferred_nickname,
                 );
@@ -437,6 +438,7 @@ pub async fn handle_get_response(
                             version: 0,
                             preferred_nickname,
                             deputies: Vec::new(),
+                            kem_public_key: river_core::pq_kem::published_kem_public_key(&self_sk),
                         },
                         &self_sk,
                     )
@@ -2151,6 +2153,7 @@ mod tests {
                 version: 0,
                 preferred_nickname: SealedBytes::public(b"Tester".to_vec()),
                 deputies: Vec::new(),
+                kem_public_key: None,
             },
             sk,
         )

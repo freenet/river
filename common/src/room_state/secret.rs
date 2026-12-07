@@ -1,5 +1,6 @@
+use crate::pq_wire::{self, KemKeyDigest};
 use crate::room_state::member::MemberId;
-use crate::room_state::member_info::{outranks, sig_digest, SigDigest};
+use crate::room_state::member_info::{outranks, sig_digest, MemberInfoV1, SigDigest};
 use crate::room_state::privacy::{RoomCipherSpec, SecretVersion};
 use crate::room_state::ChatRoomParametersV1;
 use crate::signed_time::SignedTime;
@@ -15,7 +16,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct RoomSecretsV1 {
     pub current_version: SecretVersion,
     pub versions: Vec<AuthorizedSecretVersionRecord>,
+    /// Version-1 blobs: X25519 ECIES per (member, version). No longer
+    /// written (Ian, 2026-12-03: no X25519-only fallback); kept so history
+    /// stays readable, and dropped once a v2 blob exists for the same
+    /// (member, version).
     pub encrypted_secrets: Vec<AuthorizedEncryptedSecretForMember>,
+    /// One owner-signed hybrid KEM wrap per member, to the key in the
+    /// member's own `MemberInfo::kem_public_key` (freenet/river#43). Unsigned
+    /// container: `default` + `skip_serializing_if` keep a state without any
+    /// unchanged in bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_key_wraps: Vec<AuthorizedMemberKeyWrap>,
+    /// Version-2 blobs: the room secret per (member, version), sealed under a
+    /// key derived from that member's wrap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encrypted_secrets_v2: Vec<AuthorizedEncryptedSecretForMemberV2>,
 }
 
 impl ComposableState for RoomSecretsV1 {
@@ -41,6 +56,14 @@ impl ComposableState for RoomSecretsV1 {
             encrypted_secret
                 .verify_signature(&parameters.owner)
                 .map_err(|e| format!("Invalid encrypted secret signature: {}", e))?;
+        }
+        for wrap in &self.member_key_wraps {
+            wrap.verify_signature(&parameters.owner)
+                .map_err(|e| format!("Invalid member key wrap signature: {}", e))?;
+        }
+        for blob in &self.encrypted_secrets_v2 {
+            blob.verify_signature(&parameters.owner)
+                .map_err(|e| format!("Invalid v2 encrypted secret signature: {}", e))?;
         }
 
         // Verify current_version matches the maximum version in versions
@@ -94,10 +117,40 @@ impl ComposableState for RoomSecretsV1 {
                 .or_insert(digest);
         }
 
+        // A held state is normalized (one wrap per member, one v2 blob per
+        // pair) on every apply; the fold keeps the best anyway, as above,
+        // for a state stored by a PUT that no apply has normalized.
+        let mut member_wraps: BTreeMap<MemberId, SigDigest> = BTreeMap::new();
+        for w in &self.member_key_wraps {
+            let digest = w.digest();
+            member_wraps
+                .entry(w.wrap.member_id)
+                .and_modify(|held| {
+                    if outranks(digest, *held) {
+                        *held = digest;
+                    }
+                })
+                .or_insert(digest);
+        }
+        let mut member_secrets_v2: BTreeMap<(SecretVersion, MemberId), SigDigest> = BTreeMap::new();
+        for b in &self.encrypted_secrets_v2 {
+            let digest = b.digest();
+            member_secrets_v2
+                .entry((b.secret.secret_version, b.secret.member_id))
+                .and_modify(|held| {
+                    if outranks(digest, *held) {
+                        *held = digest;
+                    }
+                })
+                .or_insert(digest);
+        }
+
         SecretsSummary {
             current_version: self.current_version,
             version_ids,
             member_secrets,
+            member_wraps,
+            member_secrets_v2,
         }
     }
 
@@ -131,8 +184,34 @@ impl ComposableState for RoomSecretsV1 {
             .cloned()
             .collect();
 
+        let new_member_key_wraps: Vec<AuthorizedMemberKeyWrap> = self
+            .member_key_wraps
+            .iter()
+            .filter(|w| {
+                old_state_summary
+                    .member_wraps
+                    .get(&w.wrap.member_id)
+                    .is_none_or(|held| *held != w.digest())
+            })
+            .cloned()
+            .collect();
+
+        let new_encrypted_secrets_v2: Vec<AuthorizedEncryptedSecretForMemberV2> = self
+            .encrypted_secrets_v2
+            .iter()
+            .filter(|s| {
+                old_state_summary
+                    .member_secrets_v2
+                    .get(&(s.secret.secret_version, s.secret.member_id))
+                    .is_none_or(|held| *held != s.digest())
+            })
+            .cloned()
+            .collect();
+
         if new_versions.is_empty()
             && new_encrypted_secrets.is_empty()
+            && new_member_key_wraps.is_empty()
+            && new_encrypted_secrets_v2.is_empty()
             && self.current_version == old_state_summary.current_version
         {
             None
@@ -145,6 +224,8 @@ impl ComposableState for RoomSecretsV1 {
                 },
                 new_versions,
                 new_encrypted_secrets,
+                new_member_key_wraps,
+                new_encrypted_secrets_v2,
             })
         }
     }
@@ -243,6 +324,58 @@ impl ComposableState for RoomSecretsV1 {
                 }
             }
 
+            // Wraps and v2 blobs: staged under (member, key digest) and
+            // (version, member, key digest), the greater signature digest
+            // winning within each, and only then reduced by `normalize_pq`
+            // to the one matching the member's current key. Keying by the
+            // digest is what keeps a wrap for a stale key from replacing a
+            // held wrap for the current one: arrival only adds, and which
+            // record survives is decided once, from the final state.
+            for wrap in &delta.new_member_key_wraps {
+                let key = (wrap.wrap.member_id, wrap.wrap.recipient_key_digest);
+                let held = working
+                    .member_key_wraps
+                    .iter()
+                    .position(|w| (w.wrap.member_id, w.wrap.recipient_key_digest) == key);
+                if let Some(idx) = held {
+                    if !outranks(wrap.digest(), working.member_key_wraps[idx].digest()) {
+                        continue;
+                    }
+                }
+                wrap.verify_signature(&parameters.owner)
+                    .map_err(|e| format!("Invalid member key wrap signature in delta: {}", e))?;
+                match held {
+                    Some(idx) => working.member_key_wraps[idx] = wrap.clone(),
+                    None => working.member_key_wraps.push(wrap.clone()),
+                }
+            }
+            for blob in &delta.new_encrypted_secrets_v2 {
+                let key = (
+                    blob.secret.secret_version,
+                    blob.secret.member_id,
+                    blob.secret.recipient_key_digest,
+                );
+                let held = working.encrypted_secrets_v2.iter().position(|s| {
+                    (
+                        s.secret.secret_version,
+                        s.secret.member_id,
+                        s.secret.recipient_key_digest,
+                    ) == key
+                });
+                if let Some(idx) = held {
+                    if !outranks(blob.digest(), working.encrypted_secrets_v2[idx].digest()) {
+                        continue;
+                    }
+                }
+                blob.verify_signature(&parameters.owner).map_err(|e| {
+                    format!("Invalid v2 encrypted secret signature in delta: {}", e)
+                })?;
+                match held {
+                    Some(idx) => working.encrypted_secrets_v2[idx] = blob.clone(),
+                    None => working.encrypted_secrets_v2.push(blob.clone()),
+                }
+            }
+
             // Update current version if provided. One at or below the held
             // version is a no-op: `current_version` only moves up, and a delta
             // computed against a stale summary of this peer carries an older
@@ -290,6 +423,12 @@ impl ComposableState for RoomSecretsV1 {
                 && (s.secret.member_id == owner_id
                     || members_by_id.contains_key(&s.secret.member_id))
         });
+        // `member_info` precedes `secrets` in field order, so each member's
+        // key is final here.
+        working.normalize_pq(
+            |id| *id == owner_id || members_by_id.contains_key(id),
+            &parent_state.member_info,
+        );
 
         // Sort for deterministic ordering (CRDT convergence requirement)
         working.versions.sort_by_key(|v| v.record.version);
@@ -300,6 +439,99 @@ impl ComposableState for RoomSecretsV1 {
         // Commit: every check passed, so move the working copy into self.
         *self = working;
         Ok(())
+    }
+}
+
+impl RoomSecretsV1 {
+    /// The post-quantum half of normalization, run by `apply_delta` and by
+    /// `post_apply_cleanup` (step 5c) with the same rule, so every state an
+    /// apply produces is a fixpoint of `merge(S, S)` (merge-laws.md):
+    ///
+    /// - a wrap is kept only for the owner or a current member, only if its
+    ///   ciphertext has River's KEM shape, and only if it was made for the key
+    ///   in that member's canonical `member_info` record; then one per member,
+    ///   the greater signature digest;
+    /// - a v2 blob likewise (its ciphertext exactly
+    ///   [`pq_wire::SECRET_V2_CIPHERTEXT_LEN`] bytes, at a version the room
+    ///   holds a record for); then one per (version, member);
+    /// - a v1 blob is dropped once a kept v2 blob exists for its
+    ///   (version, member). This does not undo exposure of a v1 blob already
+    ///   published; it stops carrying the bytes.
+    ///
+    /// A record failing these checks is never an error: only the owner can
+    /// sign one, and a validly signed record never fails a merge. The v1 rule
+    /// for members and versions is applied by the callers, as before.
+    pub(crate) fn normalize_pq(
+        &mut self,
+        is_current: impl Fn(&MemberId) -> bool,
+        member_info: &MemberInfoV1,
+    ) {
+        if self.member_key_wraps.is_empty() && self.encrypted_secrets_v2.is_empty() {
+            return;
+        }
+        // Each key is hashed once, and only for members that hold a wrap or a
+        // v2 blob.
+        let mut digests: BTreeMap<MemberId, Option<KemKeyDigest>> = BTreeMap::new();
+        let mut digest_of = |id: MemberId| -> Option<KemKeyDigest> {
+            *digests.entry(id).or_insert_with(|| {
+                member_info
+                    .canonical(id)
+                    .and_then(|i| i.member_info.kem_public_key.as_deref())
+                    .map(pq_wire::kem_public_key_digest)
+            })
+        };
+
+        let wraps = std::mem::take(&mut self.member_key_wraps);
+        let wraps: Vec<_> = wraps
+            .into_iter()
+            .filter(|w| {
+                is_current(&w.wrap.member_id)
+                    && pq_wire::is_kem_ciphertext_shape(&w.wrap.kem_ciphertext)
+                    && digest_of(w.wrap.member_id) == Some(w.wrap.recipient_key_digest)
+            })
+            .collect();
+        self.member_key_wraps = keep_best(wraps, |w| (w.wrap.member_id, w.digest()));
+
+        let versions: HashSet<SecretVersion> =
+            self.versions.iter().map(|v| v.record.version).collect();
+        let blobs = std::mem::take(&mut self.encrypted_secrets_v2);
+        let blobs: Vec<_> = blobs
+            .into_iter()
+            .filter(|b| {
+                is_current(&b.secret.member_id)
+                    && versions.contains(&b.secret.secret_version)
+                    && b.secret.ciphertext.len() == pq_wire::SECRET_V2_CIPHERTEXT_LEN
+                    && digest_of(b.secret.member_id) == Some(b.secret.recipient_key_digest)
+            })
+            .collect();
+        self.encrypted_secrets_v2 = keep_best(blobs, |b| {
+            ((b.secret.secret_version, b.secret.member_id), b.digest())
+        });
+
+        let v2_pairs: HashSet<(SecretVersion, MemberId)> = self
+            .encrypted_secrets_v2
+            .iter()
+            .map(|b| (b.secret.secret_version, b.secret.member_id))
+            .collect();
+        self.encrypted_secrets
+            .retain(|s| !v2_pairs.contains(&(s.secret.secret_version, s.secret.member_id)));
+    }
+
+    /// The members holding a secret blob of either version at the current
+    /// secret version: `post_apply_cleanup` does not prune them for
+    /// inactivity (private-rooms.md, issue #110).
+    pub fn current_version_recipients(&self) -> impl Iterator<Item = MemberId> + '_ {
+        let v = self.current_version;
+        self.encrypted_secrets
+            .iter()
+            .filter(move |s| s.secret.secret_version == v)
+            .map(|s| s.secret.member_id)
+            .chain(
+                self.encrypted_secrets_v2
+                    .iter()
+                    .filter(move |s| s.secret.secret_version == v)
+                    .map(|s| s.secret.member_id),
+            )
     }
 }
 
@@ -340,6 +572,13 @@ pub struct SecretsSummary {
     /// converge (freenet/river#703). Changing this type re-keys the
     /// contract.
     pub member_secrets: BTreeMap<(SecretVersion, MemberId), SigDigest>,
+    /// Each member's held wrap, by signature digest. Left out when empty, so
+    /// a room without post-quantum records summarizes as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_wraps: BTreeMap<MemberId, SigDigest>,
+    /// Each held v2 (version, member) blob, by signature digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_secrets_v2: BTreeMap<(SecretVersion, MemberId), SigDigest>,
 }
 
 /// Delta for room secrets state
@@ -348,6 +587,111 @@ pub struct SecretsDelta {
     pub current_version: Option<SecretVersion>,
     pub new_versions: Vec<AuthorizedSecretVersionRecord>,
     pub new_encrypted_secrets: Vec<AuthorizedEncryptedSecretForMember>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_member_key_wraps: Vec<AuthorizedMemberKeyWrap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_encrypted_secrets_v2: Vec<AuthorizedEncryptedSecretForMemberV2>,
+}
+
+/// The owner's hybrid KEM encapsulation to one member's
+/// `MemberInfo::kem_public_key` (freenet/river#43). The shared key it carries
+/// seals that member's v2 blobs, one per secret version, so the 1.6 KB KEM
+/// ciphertext is paid once per member rather than once per version. Built and
+/// opened in `pq_secrets`; the contract checks only signature and shape.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct MemberKeyWrapV1 {
+    pub member_id: MemberId,
+    /// The [`KemKeyDigest`] of the public key this wrap was made for.
+    pub recipient_key_digest: KemKeyDigest,
+    /// A `freenet-crypto` tagged X25519 + ML-KEM-1024 ciphertext.
+    #[serde(with = "crate::chat_delegate::cbor_bytes")]
+    pub kem_ciphertext: Vec<u8>,
+}
+
+/// A [`MemberKeyWrapV1`] signed by the room owner.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct AuthorizedMemberKeyWrap {
+    pub wrap: MemberKeyWrapV1,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
+    pub owner_signature: Signature,
+}
+
+impl AuthorizedMemberKeyWrap {
+    pub fn digest(&self) -> SigDigest {
+        sig_digest(&self.owner_signature)
+    }
+
+    pub fn new(wrap: MemberKeyWrapV1, owner_signing_key: &SigningKey) -> Self {
+        let owner_signature = sign_struct(&wrap, owner_signing_key);
+        Self {
+            wrap,
+            owner_signature,
+        }
+    }
+
+    pub fn with_signature(wrap: MemberKeyWrapV1, owner_signature: Signature) -> Self {
+        Self {
+            wrap,
+            owner_signature,
+        }
+    }
+
+    pub fn verify_signature(&self, owner_verifying_key: &VerifyingKey) -> Result<(), String> {
+        verify_struct(&self.wrap, &self.owner_signature, owner_verifying_key)
+            .map_err(|e| format!("Invalid signature: {}", e))
+    }
+}
+
+/// A room secret for one (member, version), AES-256-GCM under a key derived
+/// from the member's wrap (see `pq_secrets`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct EncryptedSecretForMemberV2 {
+    pub member_id: MemberId,
+    pub secret_version: SecretVersion,
+    /// The key the wrap it is sealed under was made for, so the blob is
+    /// dropped with that wrap when the member's key changes.
+    pub recipient_key_digest: KemKeyDigest,
+    /// `nonce (12) || AES-256-GCM(secret) (48)`.
+    #[serde(with = "crate::chat_delegate::cbor_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+/// An [`EncryptedSecretForMemberV2`] signed by the room owner.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct AuthorizedEncryptedSecretForMemberV2 {
+    pub secret: EncryptedSecretForMemberV2,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
+    pub owner_signature: Signature,
+}
+
+impl AuthorizedEncryptedSecretForMemberV2 {
+    pub fn digest(&self) -> SigDigest {
+        sig_digest(&self.owner_signature)
+    }
+
+    pub fn new(secret: EncryptedSecretForMemberV2, owner_signing_key: &SigningKey) -> Self {
+        let owner_signature = sign_struct(&secret, owner_signing_key);
+        Self {
+            secret,
+            owner_signature,
+        }
+    }
+
+    pub fn with_signature(secret: EncryptedSecretForMemberV2, owner_signature: Signature) -> Self {
+        Self {
+            secret,
+            owner_signature,
+        }
+    }
+
+    pub fn verify_signature(&self, owner_verifying_key: &VerifyingKey) -> Result<(), String> {
+        verify_struct(&self.secret, &self.owner_signature, owner_verifying_key)
+            .map_err(|e| format!("Invalid signature: {}", e))
+    }
 }
 
 /// Metadata about a secret version
@@ -362,6 +706,9 @@ pub struct SecretVersionRecordV1 {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct AuthorizedSecretVersionRecord {
     pub record: SecretVersionRecordV1,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub owner_signature: Signature,
 }
 
@@ -410,6 +757,9 @@ pub struct EncryptedSecretForMemberV1 {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct AuthorizedEncryptedSecretForMember {
     pub secret: EncryptedSecretForMemberV1,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub owner_signature: Signature,
 }
 
@@ -443,146 +793,6 @@ impl AuthorizedEncryptedSecretForMember {
     }
 }
 
-/// Build the list of `AuthorizedEncryptedSecretForMember` records to emit
-/// in a rotation update.
-///
-/// For each current member (owner + each in `current_members_with_vks`),
-/// for each version `v` in `[0..=new_version]`:
-/// * If `(member, v)` is already in `existing_encrypted_secrets`, skip —
-///   the room state already has that pair, and a second blob for it would
-///   replace the held one whenever its signature digest is greater
-///   (`RoomSecretsV1::apply_delta` keeps one blob per pair).
-/// * Otherwise, emit a fresh `AuthorizedEncryptedSecretForMember` that
-///   encrypts the per-version secret for the member's VK.
-///
-/// Per-version secrets are sourced as follows:
-/// * `new_version` → `new_secret` (the value the caller just derived).
-/// * Any prior `v < new_version` → RECOVERED by ECIES-decrypting the
-///   owner's existing `encrypted_secret`-at-v using the owner's signing
-///   key. The owner has the signing key, so they can decrypt the blob
-///   they originally produced for themselves and recover the actual
-///   secret bytes the room is really using. We do NOT re-derive via
-///   `derive_room_secret`: River's UI generates v0 randomly at room
-///   creation (`ui/src/room_data.rs:create_new_room_with_name`), so a
-///   derived v0 would not match what was sealed under the actual v0.
-///
-/// If a prior version's secret can't be recovered (no owner blob at
-/// that version, or decrypt fails), entries at that version are
-/// skipped. The newly-joined member won't decrypt content sealed at
-/// that version, but nobody else can either — the data is irrecoverable.
-///
-/// Determining continuing-vs-newly-joined per `(member, version)`
-/// directly from `existing_encrypted_secrets` (rather than from a
-/// caller-local cache) is deliberate: the local cache can be missing
-/// (fresh delegate, restart, webapp reinstall), and using it as the
-/// dedup source would produce second blobs for `(member, version)` pairs
-/// the room already holds, which could replace blobs members already have.
-///
-/// Pure function, no I/O — extracted so the UI's synchronous
-/// `rotate_secret` fast-path and the chat-delegate's asynchronous
-/// rotation pipeline produce byte-identical blob sets for the same
-/// inputs. See issue #271 and Bug #3 PR B (Ivvor 2026-05-17).
-#[cfg(feature = "ecies")]
-#[allow(clippy::too_many_arguments)]
-pub fn build_rotation_encrypted_secrets(
-    signing_key: &SigningKey,
-    owner_vk: &VerifyingKey,
-    owner_id: MemberId,
-    new_version: SecretVersion,
-    new_secret: &[u8; 32],
-    current_members_with_vks: &[(MemberId, VerifyingKey)],
-    existing_encrypted_secrets: &[AuthorizedEncryptedSecretForMember],
-) -> Result<Vec<AuthorizedEncryptedSecretForMember>, String> {
-    use crate::ecies::{decrypt_secret_from_member_blob_raw, encrypt_secret_for_member};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    // What's already on the wire — never re-emit any of these.
-    let existing: BTreeSet<(MemberId, SecretVersion)> = existing_encrypted_secrets
-        .iter()
-        .map(|s| (s.secret.member_id, s.secret.secret_version))
-        .collect();
-
-    // Recover prior-version secrets by decrypting the owner's existing
-    // blobs. If decrypt fails (malformed blob, unexpected sender) we just
-    // skip — defensive, shouldn't happen on well-formed state.
-    let mut prior_secrets: BTreeMap<SecretVersion, [u8; 32]> = BTreeMap::new();
-    for blob in existing_encrypted_secrets {
-        if blob.secret.member_id != owner_id {
-            continue;
-        }
-        if blob.secret.secret_version >= new_version {
-            continue;
-        }
-        if prior_secrets.contains_key(&blob.secret.secret_version) {
-            // First-wins. Should not happen — contract dedups
-            // (member, version) — but be defensive.
-            //
-            // Surface a warning when this actually fires in practice
-            // so we can investigate. Using `eprintln!` because
-            // river-core has no logging dependency (intentionally,
-            // to keep the room-contract WASM small); this is a
-            // defensive log so a no-op in WASM is acceptable, and
-            // native tests / native delegate builds will still show
-            // it. See IMPORTANT #7 on PR #272 review round 2.
-            eprintln!(
-                "warn(build_rotation_encrypted_secrets): duplicate owner blob \
-                 at version {} (first-wins applied); contract should have \
-                 dedup'd (member, version) — investigate",
-                blob.secret.secret_version
-            );
-            continue;
-        }
-        if let Ok(s) = decrypt_secret_from_member_blob_raw(
-            &blob.secret.ciphertext,
-            &blob.secret.nonce,
-            &blob.secret.sender_ephemeral_public_key,
-            signing_key,
-        ) {
-            prior_secrets.insert(blob.secret.secret_version, s);
-        }
-    }
-    // The new version's secret is whatever the caller just derived.
-    prior_secrets.insert(new_version, *new_secret);
-
-    let mut out: Vec<AuthorizedEncryptedSecretForMember> = Vec::new();
-
-    // Owner + every current member.
-    let all_members =
-        std::iter::once((owner_id, *owner_vk)).chain(current_members_with_vks.iter().copied());
-
-    // Iterate the versions we actually have secrets for (not the full
-    // numeric range `0..=new_version`). Secret versions are NOT required
-    // to be contiguous — `RoomSecretsV1::apply_delta` only enforces
-    // monotonicity of `current_version`, so a valid owner-signed state
-    // could legitimately jump from v0 to v1_000_000_000, and the next
-    // rotation would otherwise loop a billion times per member checking
-    // versions that have no recoverable secret. See Codex review of
-    // PR #272 (third pass).
-    for (member_id, member_vk) in all_members {
-        for (&v, secret_for_version) in &prior_secrets {
-            if existing.contains(&(member_id, v)) {
-                continue;
-            }
-            let (ciphertext, nonce, ephemeral_key) =
-                encrypt_secret_for_member(secret_for_version, &member_vk);
-            let secret_struct = EncryptedSecretForMemberV1 {
-                member_id,
-                secret_version: v,
-                ciphertext,
-                nonce,
-                sender_ephemeral_public_key: ephemeral_key.to_bytes(),
-                provider: owner_id,
-            };
-            out.push(AuthorizedEncryptedSecretForMember::new(
-                secret_struct,
-                signing_key,
-            ));
-        }
-    }
-
-    Ok(out)
-}
-
 impl RoomSecretsV1 {
     /// Check if all current members have encrypted blobs for the current version
     pub fn has_complete_distribution(
@@ -593,12 +803,9 @@ impl RoomSecretsV1 {
             return true; // No secrets yet
         }
 
-        let member_ids_with_current: HashSet<MemberId> = self
-            .encrypted_secrets
-            .iter()
-            .filter(|s| s.secret.secret_version == self.current_version)
-            .map(|s| s.secret.member_id)
-            .collect();
+        // A v1 or a v2 blob at the current version (freenet/river#43).
+        let member_ids_with_current: HashSet<MemberId> =
+            self.current_version_recipients().collect();
 
         members
             .keys()
@@ -882,6 +1089,8 @@ mod tests {
             current_version: 0,
             version_ids: BTreeMap::new(),
             member_secrets: BTreeMap::new(),
+            member_secrets_v2: Default::default(),
+            member_wraps: Default::default(),
         };
 
         let delta = secrets.delta(&state, &params, &old_summary).unwrap();
@@ -912,6 +1121,8 @@ mod tests {
             current_version: 1,
             version_ids: BTreeMap::new(),
             member_secrets: BTreeMap::new(),
+            member_secrets_v2: Default::default(),
+            member_wraps: Default::default(),
         };
         old_summary
             .version_ids
@@ -939,6 +1150,8 @@ mod tests {
             current_version: Some(1),
             new_versions: vec![create_version_record(1, &owner_sk)],
             new_encrypted_secrets: vec![create_encrypted_secret(owner_id, 1, &owner_sk)],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         let result = secrets.apply_delta(&state, &params, &Some(delta));
@@ -969,6 +1182,8 @@ mod tests {
             current_version: None,
             new_versions: vec![other.clone()],
             new_encrypted_secrets: vec![],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         secrets
@@ -997,6 +1212,8 @@ mod tests {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets: vec![create_encrypted_secret(fake_member_id, 1, &owner_sk)],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         // Should succeed — secret for removed member is silently skipped
@@ -1029,6 +1246,8 @@ mod tests {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets: vec![create_encrypted_secret(owner_id, 99, &owner_sk)], // Version 99 doesn't exist!
+            new_member_key_wraps: Default::default(),
+            new_encrypted_secrets_v2: Default::default(),
         };
 
         secrets
@@ -1058,6 +1277,8 @@ mod tests {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets: vec![create_encrypted_secret(owner_id, 1, &owner_sk)],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
         secrets
             .apply_delta(&state, &params, &Some(delta))
@@ -1076,6 +1297,8 @@ mod tests {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets: vec![other.clone()],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
         secrets
             .apply_delta(&state, &params, &Some(delta))
@@ -1105,6 +1328,8 @@ mod tests {
             current_version: Some(1),
             new_versions: vec![record.clone()],
             new_encrypted_secrets: vec![],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
         secrets
             .apply_delta(&state, &params, &Some(delta))
@@ -1145,6 +1370,8 @@ mod tests {
                         current_version: None,
                         new_versions: vec![incoming],
                         new_encrypted_secrets: vec![],
+                        new_encrypted_secrets_v2: Default::default(),
+                        new_member_key_wraps: Default::default(),
                     }),
                 )
                 .expect("an equal-version record must not fail the delta");
@@ -1170,6 +1397,8 @@ mod tests {
             current_version: Some(1),
             new_versions: vec![],
             new_encrypted_secrets: vec![],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         secrets
@@ -1188,6 +1417,8 @@ mod tests {
             current_version: Some(99), // Version 99 doesn't exist!
             new_versions: vec![],
             new_encrypted_secrets: vec![],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         let result = secrets.apply_delta(&state, &params, &Some(delta));
@@ -1236,6 +1467,8 @@ mod tests {
             current_version: None,
             new_versions: vec![],
             new_encrypted_secrets: vec![],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         let result = secrets.apply_delta(&state, &params, &Some(delta));
@@ -1358,6 +1591,8 @@ mod tests {
                 create_encrypted_secret(owner_id, 2, &owner_sk),
                 create_encrypted_secret(member_id, 2, &owner_sk), // member was removed
             ],
+            new_encrypted_secrets_v2: Default::default(),
+            new_member_key_wraps: Default::default(),
         };
 
         // Previously this would error; now it should succeed

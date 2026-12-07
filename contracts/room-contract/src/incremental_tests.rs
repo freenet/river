@@ -711,7 +711,24 @@ fn seeding_is_called_only_from_update_state() {
 #[test]
 fn crypto_crates_build_optimised() {
     let toml = include_str!("../../../Cargo.toml");
-    for krate in ["curve25519-dalek", "ed25519-dalek", "sha2", "blake3"] {
+    // The post-quantum crates as well: built for size they made a chat-delegate rotation cost
+    // ~5 ms per member in wasmtime (freenet/river#43).
+    for krate in [
+        "curve25519-dalek",
+        "ed25519-dalek",
+        "sha2",
+        "blake3",
+        "ml-kem",
+        "module-lattice",
+        "hybrid-array",
+        "sha3",
+        "keccak",
+        "x25519-dalek",
+        "freenet-crypto",
+        "aes",
+        "aes-gcm",
+        "ghash",
+    ] {
         let header = format!("[profile.release.package.{krate}]");
         let at = toml
             .find(&header)

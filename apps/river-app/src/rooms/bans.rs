@@ -31,7 +31,6 @@ use river_core::room_state::member::{MemberId, MembersV1};
 use river_core::room_state::privacy::{RoomCipherSpec, SecretVersion};
 use river_core::room_state::secret::{
     AuthorizedSecretVersionRecord, SecretVersionRecordV1, SecretsDelta,
-    build_rotation_encrypted_secrets,
 };
 
 use super::outbox::{Blocked, participation};
@@ -419,7 +418,6 @@ fn rotation(
     sk: &ed25519_dalek::SigningKey,
     time: SystemTime,
 ) -> Result<(SecretsDelta, SecretVersion), String> {
-    let owner = MemberId::from(&room.stored.owner_vk);
     let state = &after.stored.room_state;
     let banned = state.members.banned_member_ids(
         &state.ban_evidence,
@@ -427,13 +425,6 @@ fn rotation(
         &state.member_info,
         &after.params(),
     );
-    let remaining: Vec<(MemberId, ed25519_dalek::VerifyingKey)> = state
-        .members
-        .members
-        .iter()
-        .map(|m| (m.member.id(), m.member.member_vk))
-        .filter(|(id, _)| !banned.contains(id) && *id != owner)
-        .collect();
     let current = room.stored.room_state.secrets.current_version;
     let new_version = current
         .checked_add(1)
@@ -451,24 +442,36 @@ fn rotation(
         },
         sk,
     );
-    let blobs = build_rotation_encrypted_secrets(
+    let banned: std::collections::BTreeSet<MemberId> = banned.into_iter().collect();
+    // The owner's own record lacks the post-quantum key, so the owner could not hold the new
+    // version. The background record fix publishes it (`Rooms::kem_key_tick`), and a record
+    // edit of the owner's carries it. This never signs the owner's record itself: a copy made
+    // here, at the version above the room's, could tie with a record edit of the user's still
+    // on its way and undo it (a nickname, or a deputy removed).
+    if !river_core::pq_secrets::owner_holds_key(sk, state) {
+        return Err(OWNER_KEY_PENDING.into());
+    }
+    // Members with no published KEM key (`missing_key`) get nothing: no X25519-only blob is made.
+    let dist = river_core::pq_secrets::owner_distribution(
         sk,
-        &room.stored.owner_vk,
-        owner,
-        new_version,
-        &new_secret,
-        &remaining,
-        &room.stored.room_state.secrets.encrypted_secrets,
-    )?;
+        state,
+        Some((new_version, &new_secret)),
+        &banned,
+    );
     Ok((
         SecretsDelta {
             current_version: Some(new_version),
             new_versions: vec![record],
-            new_encrypted_secrets: blobs,
+            new_encrypted_secrets: Default::default(),
+            new_encrypted_secrets_v2: dist.blobs,
+            new_member_key_wraps: dist.wraps,
         },
         new_version,
     ))
 }
+
+pub const OWNER_KEY_PENDING: &str =
+    "Your encryption key is still being published in this room. Try again in a moment.";
 
 pub const NOT_PRIVATE: &str = "Only a private room has a secret to rotate.";
 pub const NOT_OWNER: &str = "Only the room's owner can rotate its secret.";

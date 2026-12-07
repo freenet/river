@@ -98,6 +98,8 @@ fn test_private_room_creation_and_encryption() {
         current_version: 0,
         versions: vec![auth_secret_version],
         encrypted_secrets: vec![auth_encrypted_secret],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     // Create private room configuration
@@ -187,6 +189,8 @@ fn test_private_room_member_addition_with_secrets() {
             },
             &owner_sk,
         )],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     // Add a new member
@@ -322,6 +326,8 @@ fn test_secret_rotation() {
                 &owner_sk,
             ),
         ],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     // Rotate to version 1
@@ -363,6 +369,8 @@ fn test_secret_rotation() {
                 &owner_sk,
             ),
         ],
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     let parameters = ChatRoomParametersV1 { owner: owner_vk };
@@ -504,6 +512,8 @@ fn test_ban_member_excludes_from_new_secrets() {
                 &owner_sk,
             ),
         ],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     // Ban member1
@@ -558,6 +568,8 @@ fn test_ban_member_excludes_from_new_secrets() {
                 &owner_sk,
             ),
         ],
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     let parameters = ChatRoomParametersV1 { owner: owner_vk };
@@ -697,6 +709,8 @@ fn test_join_event_accepted_in_private_room() {
             encrypted_secret,
             &owner_sk,
         )],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     let mut room_state = ChatRoomStateV1 {
@@ -868,6 +882,8 @@ fn delegate_driven_rotation_round_trip() {
         current_version: Some(new_version),
         new_versions: vec![authorized_record],
         new_encrypted_secrets,
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     // Wrap in a ChatRoomStateV1Delta and apply via the secret state directly
@@ -977,6 +993,7 @@ fn issue_318_member_info_apply_delta_has_no_contract_privacy_guard() {
         version: 1,
         preferred_nickname: SealedBytes::public(b"PlaintextNick".to_vec()),
         deputies: Vec::new(),
+        kem_public_key: None,
     };
     let authorized = AuthorizedMemberInfo::new_with_member_key(public_nickname, &member_sk);
 
@@ -1154,6 +1171,8 @@ fn message_at_older_or_newer_known_secret_version_is_accepted() {
                 &owner_sk,
             ),
         ],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     let params = ChatRoomParametersV1 { owner: owner_vk };
@@ -1310,6 +1329,8 @@ fn single_member_missing_blob_does_not_freeze_room() {
                 &owner_sk,
             ),
         ],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     let params = ChatRoomParametersV1 { owner: owner_vk };
@@ -1397,6 +1418,8 @@ fn secrets_apply_delta_is_transactional_on_failure() {
         current_version: None,
         new_versions: vec![auth_v1],
         new_encrypted_secrets: vec![auth_bad_secret],
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     // Snapshot pre-call state.
@@ -1476,6 +1499,8 @@ fn delta_with_rotation_plus_message_at_new_version_applies_atomically() {
             },
             &owner_sk,
         )],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
 
     let params = ChatRoomParametersV1 { owner: owner_vk };
@@ -1506,6 +1531,8 @@ fn delta_with_rotation_plus_message_at_new_version_applies_atomically() {
         current_version: Some(1),
         new_versions: vec![v1_record],
         new_encrypted_secrets: vec![v1_secret_for_owner],
+        new_encrypted_secrets_v2: Default::default(),
+        new_member_key_wraps: Default::default(),
     };
 
     let msg_at_v1 = AuthorizedMessageV1::new(

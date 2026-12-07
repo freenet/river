@@ -1504,6 +1504,7 @@ mod tests {
                 secret_version,
             ),
             deputies: Vec::new(),
+            kem_public_key: None,
         }
     }
 

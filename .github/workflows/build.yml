@@ -192,7 +192,13 @@ jobs:
       # quote suppression depends on) shipped without ever running, alongside
       # eight other common/tests files. A catch-all cannot silently omit a
       # newly-added file. The named steps are kept for failure attribution.
-      run: cargo test -p river-core --tests
+      # `pq-kem-randomized` compiles in the post-quantum tests
+      # (`#![cfg(feature = "pq-kem")]` files); without it they are skipped.
+      # `ecies-client` adds the X25519-only DM envelope that
+      # `pq_state_size_test.rs` measures the post-quantum one against.
+      # RIVER_EXPECT_PQ_TESTS makes `pq_feature_sentinel_test.rs` fail if the
+      # feature is ever dropped from this line.
+      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --tests --features pq-kem-randomized,ecies-client
 
     - name: Test fork merges never hit the cleanup pass bound
       env:
@@ -203,8 +209,10 @@ jobs:
       # converging would be refused. `--cfg river_cleanup_counters` compiles
       # the pass counter this test asserts on; it is not in any published
       # build. Own target dir so the changed RUSTFLAGS do not invalidate the
-      # main one.
-      run: RUSTFLAGS="--cfg river_cleanup_counters" cargo test -p river-core --test fork_merge_closure_test
+      # main one. `pq-kem-randomized` so the post-quantum mode (`RichPq`)
+      # runs under the counters too; RIVER_EXPECT_PQ_TESTS fails the step
+      # if the `pq-kem` feature that mode needs is dropped.
+      run: RIVER_EXPECT_PQ_TESTS=1 RUSTFLAGS="--cfg river_cleanup_counters" cargo test -p river-core --test fork_merge_closure_test --features pq-kem-randomized
 
     - name: Test riverctl (CLI crate unit tests, incl. #292 recovery)
       env:
@@ -250,8 +258,10 @@ jobs:
       # `--features` takes ONE comma-separated value; passing space-separated
       # feature names makes cargo treat the extras as positional test-name
       # filters (and a second one is a hard "unexpected argument" error).
-      # `ecies-randomized` enables `ecies` transitively.
-      run: cargo test -p river-core --lib --features ecies-randomized,migration,mentions
+      # `ecies-randomized` enables `ecies` transitively; `pq-kem-randomized`
+      # gates the `pq_kem` and `pq_secrets` tests.
+      # RIVER_EXPECT_PQ_TESTS: see pq_wire.rs's sentinel test.
+      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
 
     - name: Test river-ui (UI crate unit tests)
       env:

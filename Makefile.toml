@@ -343,10 +343,15 @@ description = "Run tests for scaffold crate"
 command = "cargo"
 args = ["test", "--package", "freenet-scaffold", "--target-dir", "target/native", "--target", "x86_64-unknown-linux-gnu"]
 
+# The post-quantum tests are behind river-core's `pq-kem` feature, so a run
+# without features skips them; CI runs them the same way (build.yml), and
+# RIVER_EXPECT_PQ_TESTS makes the sentinel tests fail if the feature is lost.
+# RUST_MIN_STACK matches CI's test steps (build.yml).
 [tasks.test-common]
 description = "Run tests for common crate"
 command = "cargo"
-args = ["test", "--package", "river-core", "--target-dir", "target/native", "--target", "x86_64-unknown-linux-gnu"]
+env = { RIVER_EXPECT_PQ_TESTS = "1", RUST_MIN_STACK = "8388608" }
+args = ["test", "--package", "river-core", "--features", "pq-kem-randomized,ecies-client", "--target-dir", "target/native", "--target", "x86_64-unknown-linux-gnu"]
 
 [tasks.test-chat-delegate]
 description = "Run tests for chat-delegate"

@@ -324,10 +324,7 @@ pub fn build_join(
         .map(|i| i.member_info.version)
         .max()
         .map_or(1, |v| v + 1);
-    let info = AuthorizedMemberInfo::new_with_member_key(
-        MemberInfo::new_public(id, next_info_version, options.nickname.to_string()),
-        signing_key,
-    );
+    let info = join_record(id, next_info_version, options.nickname, signing_key);
     // Taken after the proof solve, which can run for minutes: a message
     // stamped before it would be older than the work that admits it.
     let message_time = crate::signed_time::now();
@@ -351,6 +348,20 @@ pub fn build_join(
             message_id,
         },
     ))
+}
+
+/// The newcomer's self-signed `member_info` for a join. It publishes the member's post-quantum
+/// key, as every self-signed record does (freenet/river#43): without it the member is sent no
+/// DMs and, once admitted, no room secrets.
+fn join_record(
+    id: MemberId,
+    version: u32,
+    nickname: &str,
+    signing_key: &SigningKey,
+) -> AuthorizedMemberInfo {
+    let mut record = MemberInfo::new_public(id, version, nickname.to_string());
+    record.kem_public_key = river_core::pq_kem::published_kem_public_key(signing_key);
+    AuthorizedMemberInfo::new_with_member_key(record, signing_key)
 }
 
 /// The entry to attach to a send by `signing_key` when the room holds none:
@@ -655,6 +666,20 @@ mod tests {
     }
 
     #[test]
+    fn a_join_record_publishes_the_post_quantum_key() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let id = MemberId::from(&sk.verifying_key());
+        let info = join_record(id, 3, "Visitor", &sk);
+        assert_eq!(
+            info.member_info.kem_public_key,
+            river_core::pq_kem::published_kem_public_key(&sk)
+        );
+        assert!(info.member_info.kem_public_key.is_some());
+        assert_eq!(info.member_info.version, 3);
+        assert!(info.verify_signature_with_key(&sk.verifying_key()).is_ok());
+    }
+
+    #[test]
     fn enabling_creates_a_policy_and_disabling_removes_it() {
         let mut c = Configuration::default();
         let mut e = edit();
@@ -814,6 +839,15 @@ mod tests {
             .iter()
             .any(|m| m.id() == outcome.message_id));
         assert_eq!(state.provisional.entries.len(), 1);
+        // The join's record carries the post-quantum key: without it the
+        // newcomer is sent no room secrets and no direct messages.
+        assert_eq!(
+            state
+                .member_info
+                .kem_public_key_of(MemberId::from(&k.verifying_key())),
+            river_core::pq_kem::published_kem_public_key(&k).as_deref(),
+            "the join publishes the post-quantum key"
+        );
         // The room holds the entry: a send attaches nothing.
         let now = SystemTime::now();
         assert!(

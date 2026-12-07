@@ -103,6 +103,7 @@ fn deliver(
     let m = compose_direct_message(
         from,
         &to.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(to).to_bytes()),
         &f.owner.verifying_key(),
         ts,
         ts,
@@ -1067,6 +1068,13 @@ fn unlisted(room: &LiveRoom, f: &Fixture) -> LiveRoom {
 fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
     let f = Fixture::new();
     let mut listed = open_listed(&f);
+    // The recipient has published their post-quantum key, so only the prune refuses the DM.
+    listed
+        .stored
+        .room_state
+        .member_info
+        .member_info
+        .push(f.nickname(&them(), "Theo"));
     let m = deliver(&f, &mut listed, &them(), &f.me, BASE - 20);
     let tokens = [m.purge_token()];
     let ban = Action::Ban {
@@ -1121,4 +1129,50 @@ fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
     let notices = ob.view(&pruned, &|_| 0).notices;
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].text.contains(why), "the ban: {notices:?}");
+}
+
+/// A background key upgrade queued while listed, with the user then pruned before it goes out,
+/// fails with the Pruned reason like any non-message entry (and is dropped quietly): the room
+/// would drop a record from a key it no longer lists. Only a message rejoins. Two checks in
+/// `Outbox::next_update` refuse it (the rebuild applying the record to the room, and the
+/// Pruned check before the key upgrade's relaxed one); this pins the outcome, and holds with
+/// either check alone.
+#[test]
+fn a_key_upgrade_queued_before_a_prune_does_not_go_out() {
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    let f = Fixture::new();
+    let mut listed = open_listed(&f);
+    // The user's record as a build before the key existed signed it.
+    listed.stored.room_state.member_info.member_info.push(
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: f.me_id(),
+                version: 3,
+                preferred_nickname: river_core::room_state::privacy::SealedBytes::public(
+                    b"Mia".to_vec(),
+                ),
+                deputies: Vec::new(),
+                kem_public_key: None,
+            },
+            &f.me,
+        ),
+    );
+    let listed = LiveRoom::new(listed.stored);
+    let mut ob = outbox();
+    assert!(ob.upgrade_kem_key(&listed), "queued while listed");
+    let pruned = unlisted(&listed, &f);
+    assert_eq!(
+        crate::rooms::outbox::participation(&pruned),
+        Err(Blocked::Pruned)
+    );
+    assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
+    assert_eq!(
+        ob.drop_failed_kem_upgrades(),
+        1,
+        "it failed, and goes quietly"
+    );
+    // Control: listed, the same upgrade goes out.
+    let mut ob = outbox();
+    assert!(ob.upgrade_kem_key(&listed));
+    assert!(next(&mut ob, &listed).is_some());
 }

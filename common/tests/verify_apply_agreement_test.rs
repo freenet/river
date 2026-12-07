@@ -98,6 +98,8 @@ fn private_room(r: &Room) -> ChatRoomStateV1 {
             &r.owner_sk,
         )],
         encrypted_secrets: vec![],
+        encrypted_secrets_v2: Default::default(),
+        member_key_wraps: Default::default(),
     };
     s
 }
@@ -804,6 +806,8 @@ fn a_lower_ranked_blob_never_replaces_a_held_one_in_either_order() {
                     current_version: None,
                     new_versions: vec![],
                     new_encrypted_secrets: vec![arriving.clone()],
+                    new_encrypted_secrets_v2: Default::default(),
+                    new_member_key_wraps: Default::default(),
                 }),
             )
             .unwrap();

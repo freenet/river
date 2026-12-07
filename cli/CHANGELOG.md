@@ -4,6 +4,23 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.35]
+
+### Changed
+- Private-room secrets and direct messages use hybrid X25519 + ML-KEM-1024 key
+  exchange (freenet/river#43). riverctl publishes the member's post-quantum key in
+  its `member_info` record (adding it to an existing record in the background),
+  reads and writes the new secret records, and sends DMs in the new envelope.
+  A member who has not published a key receives no new room secrets and no DMs
+  until their client does; older secrets and DMs still open.
+- The room contract changes (this also stores signatures as CBOR byte strings,
+  freenet/river#575), so rooms move to a new contract key. riverctl carries a room
+  over on first use. Once River's pointer records name the new contract, an older
+  riverctl that reads them still reads rooms (without the new records, so new
+  private-room messages and DMs do not open) and refuses every write until it is
+  updated; one older than pointer records keeps using the previous key, where
+  nobody else reads its writes. Update it, and update any bot that runs it.
+
 ## [0.2.34] - 2026-12-07
 
 ### Added

@@ -1049,6 +1049,7 @@ fn follow_on(
         rooms.archive_revival(unix_secs());
         rooms.dm_save_tick(writes, Instant::now());
         rooms.own_purges_tick();
+        rooms.kem_key_tick(Instant::now());
         if writes {
             match rooms.send_updates(socket) {
                 Ok(failed) => changed |= failed,
@@ -2034,6 +2035,11 @@ fn pending_digest(rows: &[super::outbox::DmRow], purges: &[super::outbox::PurgeR
     h.finish() | 1
 }
 
+/// What [`Rooms::kem_key_tick`] last looked at in a room: the signature of the user's record
+/// there (none for an owner with no record yet) and the current secret version the user
+/// holds.
+type KemLook = (Option<[u8; 64]>, Option<u32>);
+
 /// The rooms being shown, with what is needed to keep them current.
 #[derive(Default)]
 struct Rooms {
@@ -2099,6 +2105,8 @@ struct Rooms {
     purge_heal_blocked: HashSet<VerifyingKey>,
     /// Failed storage work on the record of deletions waits until then to be tried again.
     purge_retry_at: Option<Instant>,
+    /// For each room, what [`Rooms::kem_key_tick`] last looked at there ([`KemLook`]), and when.
+    kem_looked: HashMap<VerifyingKey, (KemLook, Instant)>,
     /// A message was sent into a thread this copy of the archive list does not hold: the stored
     /// rooms are read again once at the next tick, and at most once in [`REREAD_EVERY`].
     reread_after_send: bool,
@@ -3226,6 +3234,77 @@ impl Rooms {
         }
     }
 
+    /// Publish the user's post-quantum key in each room whose record of theirs predates it
+    /// ([`Outbox::upgrade_kem_key`]): without it they are sent no new room secrets and no
+    /// direct messages.
+    ///
+    /// Only for a room read from the network (a stored copy may lack a newer record of theirs,
+    /// and the upgrade is built on the room's canonical one), where the user can write, while
+    /// River has not moved on, and with no change of their own record queued or out (that one
+    /// carries the key already). At most one upgrade per room is in the outbox; one that fails
+    /// or is not kept is dropped without being shown. A room is looked at again only when its
+    /// canonical record of the user changed (another signature: a new version, another device,
+    /// another identity) or [`KEM_RETRY`] after the last look, so a refused upgrade is not
+    /// signed again in a loop.
+    fn kem_key_tick(&mut self, now: Instant) {
+        let dropped = self.outbox.drop_failed_kem_upgrades();
+        if dropped > 0 {
+            crate::diag!("River: {dropped} publication(s) of your encryption key were not kept");
+        }
+        if self.update_required {
+            return;
+        }
+        for i in 0..self.list.len() {
+            let room = &self.list[i];
+            let vk = room.stored.owner_vk;
+            if !self.network_seen.contains(&vk)
+                || self.outbox.kem_upgrade_held(&vk)
+                || self.outbox.record_edit_pending(&vk)
+                || super::outbox::can_fix_own_record(room).is_err()
+            {
+                continue;
+            }
+            let Some(me) = room.stored.self_verifying_key() else {
+                continue;
+            };
+            let held = room
+                .stored
+                .room_state
+                .member_info
+                .canonical(MemberId::from(&me));
+            // A member with no record is the join's or the rejoin's to fix. The owner with
+            // none gets a first one here (`outbox::own_record_fix`): nothing else writes it,
+            // and the owner seals no secret version until its record carries its key.
+            if held.is_none() && me != vk {
+                continue;
+            }
+            // Looked at again when the record changes or the current secret arrives (the
+            // placeholder re-seal waits for it), else after KEM_RETRY.
+            let look = (
+                held.map(|h| h.signature.to_bytes()),
+                room.current_secret().map(|(_, v)| v),
+            );
+            // A ban or rotation the user asked for that was refused only because the owner's
+            // record lacks the key waits on this, so it is retried sooner.
+            let wait = if self.outbox.owner_key_refused(&vk) {
+                KEM_RETRY_OWED
+            } else {
+                KEM_RETRY
+            };
+            if self
+                .kem_looked
+                .get(&vk)
+                .is_some_and(|(l, at)| *l == look && now < *at + wait)
+            {
+                continue;
+            }
+            self.kem_looked.insert(vk, (look, now));
+            if self.outbox.upgrade_kem_key(&self.list[i]) {
+                crate::diag!("River: publishing your encryption key in a room");
+            }
+        }
+    }
+
     /// What [`Rooms::own_purges_tick`] reads for one room: the envelope the room holds for the
     /// user (its signature says which, and covers its version), who the user is, the members, the room's
     /// configuration signature (what pruning checks) and the record's revision.
@@ -4248,6 +4327,15 @@ fn order(room_order: &[VerifyingKey], mut present: Vec<VerifyingKey>) -> Vec<Ver
 /// How long failed storage work on the record of deletions waits before it is tried again.
 const PURGE_STORAGE_RETRY: Duration = Duration::from_secs(5);
 
+/// How long [`Rooms::kem_key_tick`] waits before looking again at a room whose record of the
+/// user has not changed: an upgrade the node refused or the room did not keep is signed again
+/// no sooner than this.
+const KEM_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// [`KEM_RETRY`] while a ban or rotation of the user's was refused with
+/// [`super::bans::OWNER_KEY_PENDING`] (an owner whose record lacks the key cannot rotate).
+const KEM_RETRY_OWED: Duration = Duration::from_secs(30);
+
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
@@ -4255,6 +4343,10 @@ mod tests;
 #[cfg(test)]
 #[path = "own_purge_tests.rs"]
 mod own_purge_tests;
+
+#[cfg(test)]
+#[path = "kem_key_tests.rs"]
+mod kem_key_tests;
 
 #[cfg(test)]
 #[path = "dm_invite_session_tests.rs"]

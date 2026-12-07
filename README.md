@@ -192,9 +192,11 @@ Anyone with a public room's contract address can read it. Private rooms are end-
 Private rooms encrypt every message body, every member nickname, and the room's name and
 description with a member-only AES-256-GCM secret. Without that secret, none of that content is
 readable: not by the network, not by Freenet nodes, not by anyone who happens to be storing the
-contract. The owner distributes the secret to each member with ECIES (X25519 + AES-256-GCM). The
-owner's client rotates it when the member set changes, immediately when a member is banned, and
-on demand.
+contract. The owner distributes the secret to each member with a hybrid key exchange (X25519 plus
+the post-quantum ML-KEM-1024) and AES-256-GCM, so a secret sealed this way stays protected even if
+X25519 is later broken. Direct messages use the same hybrid exchange, fresh for each message. The
+owner's client rotates the room secret when the member set changes, immediately when a member is
+banned, and on demand. Signatures are still Ed25519 only.
 
 We use a shared room secret with rotation rather than a per-message ratcheting scheme like
 Signal's double ratchet or MLS. The shared-secret design fits Freenet's state-based contract

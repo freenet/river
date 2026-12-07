@@ -372,10 +372,11 @@ pub fn EditRoomModal() -> Element {
                                                     // delegate path runs asynchronously via
                                                     // ContractNotification — too slow for an explicit
                                                     // owner action. Both UI rotate (here) and delegate
-                                                    // rotate use `derive_room_secret`, so concurrent
-                                                    // rotation produces byte-identical secrets and
-                                                    // converges via the contract's duplicate-version
-                                                    // dedup.
+                                                    // rotate use `derive_room_secret` and seal with
+                                                    // `pq_secrets::owner_distribution`, so concurrent
+                                                    // rotation produces byte-identical wraps and blobs
+                                                    // and the contract keeps one version record by its
+                                                    // tie-break (private-rooms.md).
                                                     button {
                                                         class: "px-3 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                                                         title: "{rotate_title}",
@@ -385,8 +386,12 @@ pub fn EditRoomModal() -> Element {
                                                                 let mut applied = false;
                                                                 ROOMS.with_mut(|rooms| {
                                                                     if let Some(room_data_mut) = rooms.map.get_mut(&owner_vk) {
+                                                                        // Rotating may first publish the owner's
+                                                                        // post-quantum key, so the parent state is
+                                                                        // taken after it.
+                                                                        let rotation = room_data_mut.rotate_secret();
                                                                         let captured_state = room_data_mut.room_state.clone();
-                                                                        match room_data_mut.rotate_secret() {
+                                                                        match rotation {
                                                                             Ok(secrets_delta) => {
                                                                                 let delta = ChatRoomStateV1Delta {
                                                                                     secrets: Some(secrets_delta),

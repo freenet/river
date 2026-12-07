@@ -7,7 +7,7 @@
 //! [dependencies]
 //! ed25519-dalek = "2"
 //! bs58 = "0.5"
-//! river-core = { path = "../common" }
+//! river-core = { path = "../common", features = ["pq-kem"] }
 //! freenet-stdlib = { version = "0.1.30", features = ["net"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ciborium = "0.2"
@@ -124,6 +124,8 @@ async fn main() -> Result<()> {
         version: 0,
         preferred_nickname: SealedBytes::public("GitHub Bot".to_string().into_bytes()),
         deputies: Vec::new(),
+        // Without its post-quantum key the bot is sent no room secrets and no DMs.
+        kem_public_key: river_core::pq_kem::published_kem_public_key(&github_bot_sk),
     };
     let authorized_member_info = AuthorizedMemberInfo::new(member_info, &github_bot_sk);
 

@@ -225,7 +225,10 @@ pub fn open(room: &LiveRoom, peer: MemberId, token: &PurgeToken) -> Result<Invit
     if !verified {
         return Err(GONE.to_owned());
     }
-    let Ok(mut opened) = open_direct_message(sk, m) else {
+    let Some(sender_vk) = sender_vk else {
+        return Err(GONE.to_owned());
+    };
+    let Ok(mut opened) = open_direct_message(sk, &sender_vk, m) else {
         return Err(DAMAGED.to_owned());
     };
     let decoded = decode_body(&opened);

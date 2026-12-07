@@ -202,6 +202,7 @@ pub(crate) fn self_identity_from(
                 (true, None) => {
                     owned = crate::private_room::collect_secrets_for_room(
                         &room_info.state,
+                        room_owner_vk,
                         signing_key,
                         &room_info.invitation_secrets,
                     );
@@ -1364,6 +1365,7 @@ impl Storage {
                     let room_name = if sealed_name.is_private() {
                         let collected = crate::private_room::collect_secrets_for_room(
                             &room_info.state,
+                            &owner_vk,
                             &stored_sk,
                             &room_info.invitation_secrets,
                         );
@@ -1534,6 +1536,7 @@ mod tests {
             version: 0,
             preferred_nickname: nickname,
             deputies: Vec::new(),
+            kem_public_key: None,
         };
         state
             .member_info

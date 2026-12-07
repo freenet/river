@@ -121,6 +121,8 @@ impl Room {
                     &self.owner.sk,
                 )],
                 encrypted_secrets: vec![],
+                encrypted_secrets_v2: Default::default(),
+                member_key_wraps: Default::default(),
             },
         }
     }

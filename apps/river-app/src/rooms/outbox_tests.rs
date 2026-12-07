@@ -743,6 +743,7 @@ fn a_pruned_member_rejoins_a_public_room_with_ancestors_and_their_stored_nicknam
             version: 4,
             preferred_nickname: SealedBytes::public(b"Stored Me".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &f.me,
     );
@@ -756,7 +757,46 @@ fn a_pruned_member_rejoins_a_public_room_with_ancestors_and_their_stored_nicknam
         delta.members.as_ref().unwrap().added(),
         [mine, inviter_record]
     );
-    assert_eq!(delta.member_info.unwrap(), [stored_info]);
+    // The stored record predates the post-quantum key, so it goes out re-signed one version
+    // up with the key, its nickname and deputies kept: a record without the key would leave
+    // the member out of new room secrets and direct messages.
+    let sent = delta.member_info.unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].member_info,
+        MemberInfo {
+            version: 5,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+            ..stored_info.member_info.clone()
+        }
+    );
+    sent[0]
+        .verify_signature_with_key(&f.me.verifying_key())
+        .unwrap();
+
+    // A stored record that already carries the key is sent as it is.
+    let keyed = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+            ..stored_info.member_info.clone()
+        },
+        &f.me,
+    );
+    stored.self_member_info = Some(keyed.clone());
+    let delta = rejoin_delta(&LiveRoom::new(stored.clone()));
+    assert_eq!(delta.member_info.unwrap(), [keyed]);
+
+    // With no version left to sign at, the stored record goes out as it is.
+    let last = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            version: u32::MAX,
+            ..stored_info.member_info.clone()
+        },
+        &f.me,
+    );
+    stored.self_member_info = Some(last.clone());
+    let delta = rejoin_delta(&LiveRoom::new(stored.clone()));
+    assert_eq!(delta.member_info.unwrap(), [last]);
 
     // With no stored record, the chosen nickname goes out in plain text in a public room.
     stored.self_member_info = None;
@@ -1780,6 +1820,7 @@ fn only_a_member_can_set_a_nickname_and_is_told_why_if_not() {
             version: 9,
             preferred_nickname: SealedBytes::public(b"Forged".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &outsider,
     );
@@ -1869,6 +1910,7 @@ fn my_deputy_grants_survive_a_nickname_change() {
                 version: 3,
                 preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
                 deputies: vec![f.owner_id()],
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -2001,6 +2043,7 @@ fn a_newer_record_from_elsewhere_settles_mine_instead_of_being_overwritten() {
             version: 5,
             preferred_nickname: SealedBytes::public(b"Elsewhere".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &f.me,
     );
@@ -2033,6 +2076,7 @@ fn record(f: &Fixture, version: u32, name: &str) -> AuthorizedMemberInfo {
             version,
             preferred_nickname: SealedBytes::public(name.as_bytes().to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &f.me,
     )
@@ -2194,6 +2238,7 @@ fn deputy_grants_revoked_elsewhere_are_not_brought_back_by_a_waiting_nickname() 
                 version: 3,
                 preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
                 deputies: vec![f.owner_id()],
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -2528,6 +2573,7 @@ fn my_own_newer_nickname_is_not_reported_as_made_elsewhere() {
             version: older.member_info.version + 1,
             preferred_nickname: SealedBytes::public(b"Newer".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
         },
         &f.me,
     );
@@ -3755,6 +3801,7 @@ fn deputy_state(f: &Fixture, deputies: Vec<MemberId>) -> ChatRoomStateV1 {
                 version: 3,
                 preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
                 deputies,
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -4097,6 +4144,7 @@ fn a_waiting_change_does_not_bring_back_what_my_other_device_changed() {
                 version: 6,
                 preferred_nickname: SealedBytes::public(b"Renamed Elsewhere".to_vec()),
                 deputies: vec![],
+                kem_public_key: None,
             },
             &f.me,
         ),
@@ -4130,6 +4178,7 @@ fn a_deputy_change_queued_before_the_room_turned_private_is_sealed_not_sent_plai
                 version: 3,
                 preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
                 deputies: vec![],
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -4183,6 +4232,7 @@ fn an_equal_version_record_that_wins_settles_a_deputy_change_as_replaced_not_as_
                     version,
                     preferred_nickname: SealedBytes::public(format!("Rival {i}").into_bytes()),
                     deputies: vec![other_id()],
+                    kem_public_key: None,
                 },
                 &f.me,
             )
@@ -4237,6 +4287,7 @@ fn my_own_newer_deputy_change_is_not_reported_as_made_elsewhere() {
             version: older.member_info.version + 1,
             preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
             deputies: vec![pal_id(), other_id()],
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
         },
         &f.me,
     );
@@ -4351,6 +4402,7 @@ fn rotated_state(
                 version: 3,
                 preferred_nickname: nickname,
                 deputies,
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -4434,6 +4486,7 @@ fn a_revoke_carries_a_sealed_name_it_cannot_open_in_a_public_room_as_it_is() {
                 version: 3,
                 preferred_nickname: held_bytes.clone(),
                 deputies: vec![pal_id()],
+                kem_public_key: None,
             },
             &f.me,
         ));
@@ -4516,6 +4569,7 @@ fn no_record_here_but_a_cached_one_with_deputies_is_never_published_as_an_empty_
             version: 5,
             preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
             deputies: vec![other_id()],
+            kem_public_key: None,
         },
         &f.me,
     ));
@@ -4918,6 +4972,7 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
             version: 0,
             preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &f.me,
     ));

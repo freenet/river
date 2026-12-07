@@ -149,8 +149,12 @@ mod tests {
         //
         // V41 registers the last generation that re-verified the whole state
         // on every update, before deltas were validated incrementally.
-        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 41);
-        assert_eq!(&hasher.finalize().to_hex()[..16], "e41ceadd739b65e1");
+        //
+        // V42 registers the last generation before post-quantum room secrets,
+        // published member KEM keys and CBOR byte-string signatures
+        // (freenet/river#43, #575).
+        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 42);
+        assert_eq!(&hasher.finalize().to_hex()[..16], "77b28757bd5771a9");
     }
 
     #[test]

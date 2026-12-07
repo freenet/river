@@ -620,6 +620,7 @@ async fn drive_send(
              invitation before sending an invite DM."
                 .into(),
         ),
+        SendDmOutcome::RecipientNoPqKey => Err(super::RECIPIENT_NO_PQ_KEY_TEXT.into()),
         SendDmOutcome::BodyTooLargeOrEncodeFailed(e) => Err(format!(
             "Couldn't send invite — body too large or encode failed: {}",
             e

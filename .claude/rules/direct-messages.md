@@ -7,6 +7,8 @@ globs:
   - ui/src/components/direct_messages/**
   - cli/src/commands/dm.rs
   - cli/src/private_room.rs
+  - common/src/pq_dm.rs
+  - apps/river-app/src/rooms/dm_send.rs
 paths:
   - "common/src/room_state/direct_messages.rs"
   - "common/src/ecies.rs"
@@ -14,6 +16,8 @@ paths:
   - "ui/src/components/direct_messages/**"
   - "cli/src/commands/dm.rs"
   - "cli/src/private_room.rs"
+  - "common/src/pq_dm.rs"
+  - "apps/river-app/src/rooms/dm_send.rs"
 ---
 
 # In-Room Direct Messages
@@ -103,12 +107,25 @@ live in `common/src/room_state/direct_messages.rs`.
     `cleanup_is_a_fixpoint_after_the_trim_discards_a_members_only_dm` and
     `post_apply_cleanup_stays_idempotent_under_the_global_cap`.
 
-- `seal_dm_for_recipient` / `unseal_dm_from_sender` in
-  `common/src/ecies.rs` carry the per-message ECIES envelope. Distinct
-  from the deterministic `encrypt_secret_for_member` because DM
-  plaintext is attacker-controlled (random ephemeral + random nonce per
-  call). `open_direct_message` is feature-gated on `ecies` so the
-  room-contract WASM (which never decrypts) still builds.
+- **Envelope (freenet/river#43).** A new DM is a v2 envelope
+  (`common/src/pq_dm.rs`): one hybrid X25519 + ML-KEM-1024 encapsulation
+  per message to the key the recipient publishes in its own `MemberInfo`
+  (`kem_public_key`), with fresh coins and a fresh AES-GCM nonce, bound to
+  the sender and recipient keys. About 1.6 KB per message above the body.
+  `DirectMessage::ciphertext` is a CBOR byte string (the legacy array of
+  integers is still read; the sender's signature covers hand-built bytes, so
+  the encoding is not signed), which keeps a v2 DM near 2 KB in state rather
+  than 3.7 KB (`common/tests/pq_state_size_test.rs`).
+  `compose_direct_message` REFUSES (`NO_PQ_KEY_REFUSAL`) when the recipient
+  has published no key: there is no X25519-only fallback (Ian,
+  2026-12-03), and each client shows its own refusal (the UI's
+  `SendDmOutcome::RecipientNoPqKey`). The old X25519-only envelope
+  (`seal_dm_for_recipient` / `unseal_dm_from_sender` in
+  `common/src/ecies.rs`) is still OPENED, for history, and never written.
+  `open_direct_message` is feature-gated on `ecies` so the room-contract
+  WASM (which never decrypts) still builds. The recipient's KEM key is
+  derived from its signing key and cached per identity
+  (`pq_kem::member_kem_secret`), so a thread does not re-derive it per DM.
 - UI and CLI emit byte-identical wire bytes via shared `river-core`
   helpers: `compose_direct_message`, `open_direct_message`,
   `advance_recipient_purges`.
@@ -214,7 +231,7 @@ markdown — the markdown crate's autolinker otherwise mangled the
 
 ## Outbound-DM plaintext cache (issue #256)
 
-The room contract carries DM bodies as ECIES ciphertext only the
+The room contract carries DM bodies as ciphertext only the
 recipient can decrypt, so the sender's UI / `riverctl dm list` cache
 plaintext in the chat delegate.
 

@@ -12,6 +12,11 @@
 //! every exchange the peers never converge. That permanent fork is #423.
 //!
 //! The deterministic, minimised cases live in `mutual_rejection_test.rs`.
+//!
+//! Run it with `--features pq-kem-randomized`, as CI does. Without the
+//! feature the post-quantum mode (`RichPq`: KEM keys, key wraps, v2 blobs)
+//! is compiled out and a plain `cargo test -p river-core` runs a weaker
+//! suite that still passes.
 
 use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
@@ -115,6 +120,84 @@ fn check_idempotent(s: &ChatRoomStateV1, p: &ChatRoomParametersV1, what: &str) {
     if merged.merge(s, p, s).is_err() || ser(&merged) != ser(s) {
         NOT_IDEMPOTENT.with(|v| v.borrow_mut().push(format!("self-merge after {what}")));
     }
+    #[cfg(feature = "pq-kem")]
+    if let Some(e) = pq_rule_violation(s, p) {
+        PQ_VIOLATIONS.with(|v| v.borrow_mut().push(format!("after {what}: {e}")));
+    }
+}
+
+thread_local! {
+    /// `Mode::RichPq`: states an apply or merge produced that break a rule
+    /// of `RoomSecretsV1::normalize_pq` (see [`pq_rule_violation`]).
+    #[cfg(feature = "pq-kem")]
+    static PQ_VIOLATIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The fork CI step sets `RIVER_EXPECT_PQ_TESTS=1`: without `pq-kem` the
+/// post-quantum fork modes are compiled out and the step still passes.
+#[test]
+fn the_post_quantum_fork_modes_are_compiled_in_where_ci_expects_them() {
+    if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") && !cfg!(feature = "pq-kem") {
+        panic!("RIVER_EXPECT_PQ_TESTS=1 but river-core was built without pq-kem");
+    }
+}
+
+/// The rules `normalize_pq` promises of every state an apply or merge
+/// produces, checked on the state itself: the convergence laws cannot see a
+/// rule both peers break the same way (a stale-key wrap both keep, a v1 blob
+/// both keep beside its v2 blob). The first rule broken, if any.
+#[cfg(feature = "pq-kem")]
+fn pq_rule_violation(s: &ChatRoomStateV1, p: &ChatRoomParametersV1) -> Option<String> {
+    use river_core::pq_wire::kem_public_key_digest;
+    use std::collections::BTreeSet;
+    let sec = &s.secrets;
+    let owner_id: MemberId = p.owner.into();
+    let current =
+        |id: MemberId| id == owner_id || s.members.members.iter().any(|m| m.member.id() == id);
+    let digest = |id: MemberId| {
+        s.member_info
+            .kem_public_key_of(id)
+            .map(kem_public_key_digest)
+    };
+    let mut wrap_members = BTreeSet::new();
+    for w in &sec.member_key_wraps {
+        let id = w.wrap.member_id;
+        if !current(id) || digest(id) != Some(w.wrap.recipient_key_digest) {
+            return Some(format!("wrap for {id} not for its current key or member"));
+        }
+        if !wrap_members.insert(id) {
+            return Some(format!("two wraps for {id}"));
+        }
+    }
+    let versions: BTreeSet<u32> = sec.versions.iter().map(|v| v.record.version).collect();
+    let mut v2 = BTreeSet::new();
+    for b in &sec.encrypted_secrets_v2 {
+        let (v, id) = (b.secret.secret_version, b.secret.member_id);
+        if !current(id)
+            || !versions.contains(&v)
+            || digest(id) != Some(b.secret.recipient_key_digest)
+        {
+            return Some(format!(
+                "v2 blob ({v}, {id}) not for a held version, member or key"
+            ));
+        }
+        if !v2.insert((v, id)) {
+            return Some(format!("two v2 blobs for ({v}, {id})"));
+        }
+    }
+    sec.encrypted_secrets
+        .iter()
+        .map(|b| (b.secret.secret_version, b.secret.member_id))
+        .find(|k| v2.contains(k))
+        .map(|(v, id)| format!("v1 blob ({v}, {id}) kept beside its v2 blob"))
+}
+
+/// The [`pq_rule_violation`]s seen since the last drain.
+fn drain_pq_violations() -> Vec<String> {
+    #[cfg(feature = "pq-kem")]
+    return PQ_VIOLATIONS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    #[cfg(not(feature = "pq-kem"))]
+    Vec::new()
 }
 
 fn drain_not_idempotent() -> Vec<String> {
@@ -151,6 +234,41 @@ struct Stats {
     /// Runs whose forks end holding provisional entries, and provisional bans.
     runs_with_entries: usize,
     runs_with_provisional_bans: usize,
+    /// `Mode::RichPq`: what the post-quantum records exercised.
+    #[cfg(feature = "pq-kem")]
+    pq: PqStats,
+}
+
+/// `Mode::RichPq` counters. Each names a rule of `RoomSecretsV1::normalize_pq`
+/// (or a key shape) that the floors in `rich_pq_forks_converge` require the
+/// generator to have reached, so a green run cannot come from forks that never
+/// held the records the rule acts on.
+#[cfg(feature = "pq-kem")]
+#[derive(Default, Debug)]
+struct PqStats {
+    /// Applies after which a (version, member) held as a v1 blob before (or
+    /// delivered in the delta) is held only as a v2 blob.
+    v1_superseded_by_v2: usize,
+    /// Applies that dropped a wrap or v2 blob for a current member because
+    /// it was made for a key that member no longer publishes.
+    dropped_for_stale_key: usize,
+    /// Owner distributions that skipped a member whose published key is
+    /// shaped right but does not validate.
+    invalid_key_skipped: usize,
+    /// Owner distributions that sealed nothing because the owner's own record
+    /// held no key yet (`PqDistribution::owner_key_pending`): the owner's
+    /// client then publishes the key first, as the member_info heal does.
+    owner_key_pending: usize,
+    /// Member-info records generated with a wrong-length key (the room drops
+    /// the record as inadmissible).
+    misshaped_key_records: usize,
+    /// Distributions built against a snapshot of an older state.
+    stale_distributions: usize,
+    /// Runs whose forks end holding wraps and v2 blobs.
+    runs_with_pq_records: usize,
+    /// Runs whose forks hold different wraps for one member, or different v2
+    /// blobs for one (version, member).
+    runs_with_contested_pq_records: usize,
 }
 
 thread_local! {
@@ -364,7 +482,15 @@ impl World {
 struct ForkClock {
     info_version: HashMap<usize, u32>,
     config_offset: u32,
+    /// `Mode::RichPq`: a state this fork (or the common prefix) held earlier,
+    /// for owner distributions built against stale state.
+    #[cfg(feature = "pq-kem")]
+    pq_snapshot: Option<ChatRoomStateV1>,
 }
+
+/// `ForkClock::info_version` key for the owner's own `member_info`.
+#[cfg(feature = "pq-kem")]
+const OWNER_INFO: usize = usize::MAX;
 
 /// One rich-mode operation (`Mode::Rich`): what an honest owner or member
 /// client sends for the fields the other modes never touch. Fork B's owner
@@ -443,6 +569,8 @@ fn random_op_rich(
                     current_version: Some(v),
                     new_versions: vec![record],
                     new_encrypted_secrets: blobs,
+                    new_encrypted_secrets_v2: Default::default(),
+                    new_member_key_wraps: Default::default(),
                 }),
                 ..Default::default()
             }
@@ -589,6 +717,328 @@ fn random_op_rich(
     }
 }
 
+/// A member's published and alternate KEM public keys.
+#[cfg(feature = "pq-kem")]
+type KemKeys = std::rc::Rc<(Vec<u8>, Vec<u8>)>;
+
+/// A member's (or the owner's) two valid KEM public keys: the one its client
+/// publishes, and a second one, as a re-keyed device would publish. Cached:
+/// ML-KEM key generation is the slow part of `Mode::RichPq`. Derived from the
+/// signing key, so drawing nothing from the generator.
+#[cfg(feature = "pq-kem")]
+fn kem_keys(sk: &SigningKey) -> KemKeys {
+    use river_core::pq_kem::published_kem_public_key;
+    thread_local! {
+        static KEYS: RefCell<HashMap<[u8; 32], KemKeys>> =
+            RefCell::new(HashMap::new());
+    }
+    KEYS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 512 {
+            c.clear();
+        }
+        c.entry(sk.to_bytes())
+            .or_insert_with(|| {
+                let alt = SigningKey::from_bytes(&blake3::derive_key(
+                    "river fork-merge test alternate kem key",
+                    sk.as_bytes(),
+                ));
+                std::rc::Rc::new((
+                    published_kem_public_key(sk).expect("key"),
+                    published_kem_public_key(&alt).expect("key"),
+                ))
+            })
+            .clone()
+    })
+}
+
+/// Members whose client never publishes a KEM key (about one in five).
+#[cfg(feature = "pq-kem")]
+fn never_publishes(sk: &SigningKey) -> bool {
+    sk.as_bytes()[0].is_multiple_of(5)
+}
+
+/// The KEM key a `member_info` record publishes: usually the member's own,
+/// sometimes a replacement (a stale key for every wrap made to the old one),
+/// sometimes none, sometimes bytes shaped like a key that do not validate
+/// (owner distributions must skip the member), and sometimes a wrong-length
+/// value (the room drops the whole record as inadmissible).
+#[cfg(feature = "pq-kem")]
+fn choose_kem_key(rng: &mut StdRng, sk: &SigningKey) -> Option<Vec<u8>> {
+    let keys = kem_keys(sk);
+    match rng.gen_range(0..100) {
+        0..=66 => Some(keys.0.clone()),
+        67..=84 => Some(keys.1.clone()),
+        85..=91 => None,
+        92..=96 => {
+            let mut k = keys.0.clone();
+            rng.fill(&mut k[river_core::pq_wire::TAG_HEADER_LEN..]);
+            Some(k)
+        }
+        _ => {
+            STATS.with(|s| s.borrow_mut().pq.misshaped_key_records += 1);
+            let len = rng.gen_range(1..64);
+            Some(vec![rng.gen(); len])
+        }
+    }
+}
+
+/// `Mode::RichPq`: give the `member_info` records `random_op` built (joins,
+/// updates) a KEM key, re-signed by the member.
+#[cfg(feature = "pq-kem")]
+fn with_kem_keys(w: &World, rng: &mut StdRng, d: &mut ChatRoomStateV1Delta) {
+    let Some(infos) = d.member_info.as_mut() else {
+        return;
+    };
+    for info in infos.iter_mut() {
+        let Some(p) = w.pool.iter().find(|p| p.id == info.member_info.member_id) else {
+            continue;
+        };
+        if never_publishes(&p.sk) {
+            continue;
+        }
+        let mut m = info.member_info.clone();
+        m.kem_public_key = choose_kem_key(rng, &p.sk);
+        *info = AuthorizedMemberInfo::new_with_member_key(m, &p.sk);
+    }
+}
+
+/// A real ECIES v1 blob, so the owner can read the version back and back-fill
+/// it as v2 later.
+#[cfg(feature = "pq-kem")]
+fn v1_blob(
+    w: &World,
+    member_id: MemberId,
+    vk: &ed25519_dalek::VerifyingKey,
+    version: u32,
+    secret: &[u8; 32],
+) -> river_core::room_state::secret::AuthorizedEncryptedSecretForMember {
+    use river_core::room_state::secret::{
+        AuthorizedEncryptedSecretForMember, EncryptedSecretForMemberV1,
+    };
+    let (ciphertext, nonce, eph) = river_core::ecies::encrypt_secret_for_member(secret, vk);
+    AuthorizedEncryptedSecretForMember::new(
+        EncryptedSecretForMemberV1 {
+            member_id,
+            secret_version: version,
+            ciphertext,
+            nonce,
+            sender_ephemeral_public_key: eph.to_bytes(),
+            provider: w.owner_id,
+        },
+        &w.owner_sk,
+    )
+}
+
+/// One post-quantum operation (`Mode::RichPq`): the owner publishing its own
+/// KEM key, rotations carrying wraps and v2 blobs (with or without v1 blobs
+/// beside them), v1-only rotations, back-fills, distributions built against
+/// an older state, and members re-signing their record with another key.
+#[cfg(feature = "pq-kem")]
+fn random_op_pq(
+    w: &World,
+    rng: &mut StdRng,
+    state: &ChatRoomStateV1,
+    clock: &mut ForkClock,
+    t: u64,
+) -> ChatRoomStateV1Delta {
+    use river_core::pq_secrets::{owner_distribution, PqDistribution};
+    use river_core::room_state::privacy::RoomCipherSpec;
+    use river_core::room_state::secret::{
+        AuthorizedSecretVersionRecord, SecretVersionRecordV1, SecretsDelta,
+    };
+    use std::collections::BTreeSet;
+
+    if rng.gen_bool(0.15) {
+        clock.pq_snapshot = Some(state.clone());
+    }
+    let present: Vec<usize> = (0..w.pool.len())
+        .filter(|&i| {
+            state
+                .members
+                .members
+                .iter()
+                .any(|m| m.member.id() == w.pool[i].id)
+        })
+        .collect();
+    let secrets_delta = |current_version, new_versions, v1, dist: PqDistribution| {
+        if !dist.invalid_key.is_empty() {
+            STATS.with(|s| s.borrow_mut().pq.invalid_key_skipped += 1);
+        }
+        ChatRoomStateV1Delta {
+            secrets: Some(SecretsDelta {
+                current_version,
+                new_versions,
+                new_encrypted_secrets: v1,
+                new_member_key_wraps: dist.wraps,
+                new_encrypted_secrets_v2: dist.blobs,
+            }),
+            ..Default::default()
+        }
+    };
+    let record = |v: u32| {
+        AuthorizedSecretVersionRecord::new(
+            SecretVersionRecordV1 {
+                version: v,
+                cipher_spec: RoomCipherSpec::Aes256Gcm,
+                created_at: (w.base_time + Duration::from_secs(t)).into(),
+            },
+            &w.owner_sk,
+        )
+    };
+    // An owner whose record lacks its key seals nothing
+    // (`PqDistribution::owner_key_pending`); the owner's own client publishes
+    // the keyed record first (its member_info heal), so do that here.
+    let publish_owner_key = |clock: &mut ForkClock| {
+        let v = clock.info_version.entry(OWNER_INFO).or_insert(0);
+        *v += 1;
+        let mut info = MemberInfo::new_public(w.owner_id, *v, format!("owner{v}"));
+        info.kem_public_key = Some(kem_keys(&w.owner_sk).0.clone());
+        ChatRoomStateV1Delta {
+            member_info: Some(vec![AuthorizedMemberInfo::new_with_member_key(
+                info,
+                &w.owner_sk,
+            )]),
+            ..Default::default()
+        }
+    };
+    // The owner's client publishes its key promptly (its member_info heal
+    // runs on every load), so most runs spend their time with a keyed owner.
+    if !river_core::pq_secrets::owner_holds_key(&w.owner_sk, state) && rng.gen_bool(0.5) {
+        return publish_owner_key(clock);
+    }
+    match rng.gen_range(0..100) {
+        // The owner publishes (or re-publishes) its own record with a key.
+        0..=9 => {
+            let v = clock.info_version.entry(OWNER_INFO).or_insert(0);
+            *v += 1;
+            let mut info = MemberInfo::new_public(w.owner_id, *v, format!("owner{v}"));
+            info.kem_public_key = if rng.gen_bool(0.8) {
+                Some(kem_keys(&w.owner_sk).0.clone())
+            } else {
+                choose_kem_key(rng, &w.owner_sk)
+            };
+            ChatRoomStateV1Delta {
+                member_info: Some(vec![AuthorizedMemberInfo::new_with_member_key(
+                    info,
+                    &w.owner_sk,
+                )]),
+                ..Default::default()
+            }
+        }
+        // Rotation with wraps and v2 blobs; sometimes v1 blobs beside them
+        // (for the owner, or everyone), sometimes keeping one member out as
+        // a rotation for a ban not applied yet.
+        10..=39 => {
+            let v = state.secrets.current_version + 1;
+            let secret: [u8; 32] = rng.gen();
+            let mut excluded = BTreeSet::new();
+            if !present.is_empty() && rng.gen_bool(0.2) {
+                excluded.insert(w.pool[present[rng.gen_range(0..present.len())]].id);
+            }
+            let dist = owner_distribution(&w.owner_sk, state, Some((v, &secret)), &excluded);
+            if dist.owner_key_pending {
+                STATS.with(|s| s.borrow_mut().pq.owner_key_pending += 1);
+                return publish_owner_key(clock);
+            }
+            let mut v1 = Vec::new();
+            match rng.gen_range(0..10) {
+                0..=4 => v1.push(v1_blob(w, w.owner_id, &w.params.owner, v, &secret)),
+                5..=7 => {
+                    v1.push(v1_blob(w, w.owner_id, &w.params.owner, v, &secret));
+                    for &i in &present {
+                        if !excluded.contains(&w.pool[i].id) {
+                            let vk = w.pool[i].sk.verifying_key();
+                            v1.push(v1_blob(w, w.pool[i].id, &vk, v, &secret));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            secrets_delta(Some(v), vec![record(v)], v1, dist)
+        }
+        // A v1-only rotation (an old client), real ECIES blobs for the owner
+        // and every present member: history a later back-fill re-seals as v2.
+        40..=52 => {
+            let v = state.secrets.current_version + 1;
+            let secret: [u8; 32] = rng.gen();
+            let mut v1 = vec![v1_blob(w, w.owner_id, &w.params.owner, v, &secret)];
+            for &i in &present {
+                let vk = w.pool[i].sk.verifying_key();
+                v1.push(v1_blob(w, w.pool[i].id, &vk, v, &secret));
+            }
+            secrets_delta(Some(v), vec![record(v)], v1, PqDistribution::default())
+        }
+        // Back-fill: every keyed recipient gets what it is missing.
+        53..=74 => {
+            let dist = owner_distribution(&w.owner_sk, state, None, &BTreeSet::new());
+            if dist.owner_key_pending {
+                STATS.with(|s| s.borrow_mut().pq.owner_key_pending += 1);
+                return publish_owner_key(clock);
+            }
+            if dist.is_empty() {
+                return ChatRoomStateV1Delta::default();
+            }
+            secrets_delta(None, vec![], vec![], dist)
+        }
+        // A distribution built against an older state (a delegate that has
+        // not seen the latest member_info, or a slow device): wraps and
+        // blobs for keys since replaced, members since removed, or a version
+        // this fork's other device sealed differently.
+        75..=84 => {
+            let Some(old) = clock.pq_snapshot.clone() else {
+                return ChatRoomStateV1Delta::default();
+            };
+            let dist = if rng.gen_bool(0.5) || old.secrets.current_version == 0 {
+                owner_distribution(&w.owner_sk, &old, None, &BTreeSet::new())
+            } else {
+                // A second sealing of the snapshot's current version, with a
+                // different secret.
+                let v = old.secrets.current_version;
+                let secret: [u8; 32] = rng.gen();
+                owner_distribution(&w.owner_sk, &old, Some((v, &secret)), &BTreeSet::new())
+            };
+            if dist.is_empty() {
+                return ChatRoomStateV1Delta::default();
+            }
+            STATS.with(|s| s.borrow_mut().pq.stale_distributions += 1);
+            secrets_delta(None, vec![], vec![], dist)
+        }
+        // A present member re-signs its record: the client's key upgrade, or
+        // a new version publishing another (or a broken) key.
+        _ => {
+            if present.is_empty() {
+                return ChatRoomStateV1Delta::default();
+            }
+            let i = present[rng.gen_range(0..present.len())];
+            let sk = &w.pool[i].sk;
+            if never_publishes(sk) {
+                return ChatRoomStateV1Delta::default();
+            }
+            let info = if rng.gen_bool(0.5) {
+                match state.member_info.kem_key_upgrade(sk) {
+                    Some(info) => {
+                        let v = clock.info_version.entry(i).or_insert(0);
+                        *v = (*v).max(info.member_info.version);
+                        info
+                    }
+                    None => return ChatRoomStateV1Delta::default(),
+                }
+            } else {
+                let v = clock.info_version.entry(i).or_insert(0);
+                *v += 1;
+                let mut info = MemberInfo::new_public(w.pool[i].id, *v, format!("m{i}k{v}"));
+                info.kem_public_key = choose_kem_key(rng, sk);
+                AuthorizedMemberInfo::new_with_member_key(info, sk)
+            };
+            ChatRoomStateV1Delta {
+                member_info: Some(vec![info]),
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// Build one random, individually valid operation for `state` as a delta.
 ///
 /// The ORDER of RNG draws here is load-bearing for the seeds pinned in
@@ -705,7 +1155,10 @@ fn random_op(
         // to ban IN THIS FORK'S VIEW -- what an honest client would send.
         // ADVERSARIAL mode: any pool member may sign a ban on anyone.
         _ => {
-            let honest = matches!(mode, Mode::Honest | Mode::Collide | Mode::Rich);
+            let honest = matches!(
+                mode,
+                Mode::Honest | Mode::Collide | Mode::Rich | Mode::RichPq
+            );
             let by_id = state.members.members_by_member_id();
             let (banner, target) = if honest {
                 let mut cands: Vec<(Option<usize>, usize)> = Vec::new();
@@ -781,11 +1234,45 @@ fn op_for(
         random_op_ext(w, rng, state, clock, t)
     } else if mode == Mode::Rich && rng.gen_bool(0.5) {
         random_op_rich(w, rng, state, clock, t)
+    } else if mode == Mode::RichPq {
+        op_for_rich_pq(w, rng, state, clock, t)
     } else if mode == Mode::Provisional && rng.gen_bool(0.65) {
         random_op_prov(w, rng, state, clock, t)
     } else {
         random_op(w, rng, state, clock, t, mode)
     }
+}
+
+/// `Mode::RichPq`: post-quantum operations, the rich operations, and the
+/// honest ones with KEM keys in their `member_info` records.
+#[cfg(feature = "pq-kem")]
+fn op_for_rich_pq(
+    w: &World,
+    rng: &mut StdRng,
+    state: &ChatRoomStateV1,
+    clock: &mut ForkClock,
+    t: u64,
+) -> ChatRoomStateV1Delta {
+    match rng.gen_range(0..100) {
+        0..=39 => random_op_pq(w, rng, state, clock, t),
+        40..=59 => random_op_rich(w, rng, state, clock, t),
+        _ => {
+            let mut d = random_op(w, rng, state, clock, t, Mode::RichPq);
+            with_kem_keys(w, rng, &mut d);
+            d
+        }
+    }
+}
+
+#[cfg(not(feature = "pq-kem"))]
+fn op_for_rich_pq(
+    _: &World,
+    _: &mut StdRng,
+    _: &ChatRoomStateV1,
+    _: &mut ForkClock,
+    _: u64,
+) -> ChatRoomStateV1Delta {
+    unreachable!("Mode::RichPq runs only with the pq-kem feature")
 }
 
 fn sign_ban(w: &World, by: Option<usize>, target: usize, at: u64) -> AuthorizedUserBan {
@@ -1504,8 +1991,12 @@ fn apply(
     STATS.with(|s| *s.borrow_mut().produced.entry(shape.clone()).or_default() += 1);
     let parent = state.clone();
     let mut next = state.clone();
+    #[cfg(feature = "pq-kem")]
+    let pq_in = d.secrets.clone();
     match next.apply_delta(&parent, params, &Some(d)) {
         Ok(()) if next.verify(&next, params).is_ok() => {
+            #[cfg(feature = "pq-kem")]
+            count_pq_effects(&parent, pq_in.as_ref(), &next);
             check_idempotent(&next, params, "apply");
             *state = next;
             STATS.with(|s| *s.borrow_mut().accepted.entry(shape).or_default() += 1);
@@ -1513,6 +2004,96 @@ fn apply(
         }
         _ => false, // a real peer rejects it and keeps its state
     }
+}
+
+/// What an accepted apply did to post-quantum records (see [`PqStats`]).
+#[cfg(feature = "pq-kem")]
+fn count_pq_effects(
+    before: &ChatRoomStateV1,
+    delta: Option<&river_core::room_state::secret::SecretsDelta>,
+    after: &ChatRoomStateV1,
+) {
+    use river_core::pq_wire::kem_public_key_digest;
+    use std::collections::BTreeSet;
+    let v1_in: BTreeSet<(u32, MemberId)> = before
+        .secrets
+        .encrypted_secrets
+        .iter()
+        .chain(delta.iter().flat_map(|d| &d.new_encrypted_secrets))
+        .map(|b| (b.secret.secret_version, b.secret.member_id))
+        .collect();
+    let v1_out: BTreeSet<(u32, MemberId)> = after
+        .secrets
+        .encrypted_secrets
+        .iter()
+        .map(|b| (b.secret.secret_version, b.secret.member_id))
+        .collect();
+    let superseded = after.secrets.encrypted_secrets_v2.iter().any(|b| {
+        let k = (b.secret.secret_version, b.secret.member_id);
+        v1_in.contains(&k) && !v1_out.contains(&k)
+    });
+    // A wrap or blob held or delivered for a member whose canonical key, after
+    // the apply, has another digest, and gone afterwards.
+    let current_digest = |id: MemberId| {
+        after
+            .member_info
+            .kem_public_key_of(id)
+            .map(kem_public_key_digest)
+    };
+    let stale = |id: MemberId, digest| current_digest(id).is_some_and(|c| c != digest);
+    let dropped_wrap = before
+        .secrets
+        .member_key_wraps
+        .iter()
+        .chain(delta.iter().flat_map(|d| &d.new_member_key_wraps))
+        .any(|w| {
+            stale(w.wrap.member_id, w.wrap.recipient_key_digest)
+                && !after.secrets.member_key_wraps.contains(w)
+        });
+    let dropped_blob = before
+        .secrets
+        .encrypted_secrets_v2
+        .iter()
+        .chain(delta.iter().flat_map(|d| &d.new_encrypted_secrets_v2))
+        .any(|b| {
+            stale(b.secret.member_id, b.secret.recipient_key_digest)
+                && !after.secrets.encrypted_secrets_v2.contains(b)
+        });
+    STATS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.pq.v1_superseded_by_v2 += superseded as usize;
+        s.pq.dropped_for_stale_key += (dropped_wrap || dropped_blob) as usize;
+    });
+}
+
+/// Whether two states hold different wraps for one member, or different v2
+/// blobs for one (version, member).
+#[cfg(feature = "pq-kem")]
+fn contested_pq_records(a: &ChatRoomStateV1, b: &ChatRoomStateV1) -> bool {
+    let wraps = |s: &ChatRoomStateV1| -> HashMap<MemberId, Vec<u8>> {
+        s.secrets
+            .member_key_wraps
+            .iter()
+            .map(|w| (w.wrap.member_id, ser_any(w)))
+            .collect()
+    };
+    let blobs = |s: &ChatRoomStateV1| -> HashMap<(u32, MemberId), Vec<u8>> {
+        s.secrets
+            .encrypted_secrets_v2
+            .iter()
+            .map(|b| ((b.secret.secret_version, b.secret.member_id), ser_any(b)))
+            .collect()
+    };
+    let (wa, wb, ba, bb) = (wraps(a), wraps(b), blobs(a), blobs(b));
+    wa.iter().any(|(k, v)| wb.get(k).is_some_and(|o| o != v))
+        || ba.iter().any(|(k, v)| bb.get(k).is_some_and(|o| o != v))
+}
+
+#[cfg(feature = "pq-kem")]
+fn ser_any<T: serde::Serialize>(t: &T) -> Vec<u8> {
+    let mut v = vec![];
+    ciborium::ser::into_writer(t, &mut v).unwrap();
+    v
 }
 
 fn merge(
@@ -1590,6 +2171,14 @@ enum Mode {
     /// making the room private, private messages, direct messages and
     /// recipient purges, and upgrade pointers. See `random_op_rich`.
     Rich,
+    /// `Rich`, plus post-quantum secret distribution (freenet/river#43): KEM
+    /// keys in `member_info` (replaced, missing, invalid, misshaped), key
+    /// wraps and v2 blobs from `owner_distribution` at rotations and
+    /// back-fills, stale distributions, and v1 blobs beside them. A separate
+    /// mode so `Rich`'s draws, and its pinned seed, stay as they are. See
+    /// `random_op_pq`.
+    #[cfg_attr(not(feature = "pq-kem"), allow(dead_code))]
+    RichPq,
 }
 
 /// Shapes: (pool size, common-prefix ops, ops per fork, max_recent_messages,
@@ -2007,6 +2596,7 @@ fn endings(mode: Mode, seeds: &[(u64, usize)]) -> Failures {
     let mut out = Failures::default();
     for &(seed, shape) in seeds {
         drain_not_idempotent();
+        drain_pq_violations();
         let (w, a, b) = fork_pair(seed, SHAPES[shape], mode);
         let (end, not_commutative) = ending(&w, &a, &b);
         let own_records = hold_different_records_for_one_member(&a, &b);
@@ -2041,6 +2631,19 @@ fn endings(mode: Mode, seeds: &[(u64, usize)]) -> Failures {
             if !a.provisional.bans.is_empty() || !b.provisional.bans.is_empty() {
                 s.runs_with_provisional_bans += 1;
             }
+            #[cfg(feature = "pq-kem")]
+            {
+                let held = |s: &ChatRoomStateV1| {
+                    !s.secrets.member_key_wraps.is_empty()
+                        && !s.secrets.encrypted_secrets_v2.is_empty()
+                };
+                if held(&a) || held(&b) {
+                    s.pq.runs_with_pq_records += 1;
+                }
+                if contested_pq_records(&a, &b) {
+                    s.pq.runs_with_contested_pq_records += 1;
+                }
+            }
             let mut union: Vec<_> = a.bans.0.clone();
             union.extend(b.bans.0.iter().filter(|x| !a.bans.0.contains(x)).cloned());
             let cap = a
@@ -2053,6 +2656,16 @@ fn endings(mode: Mode, seeds: &[(u64, usize)]) -> Failures {
                 s.runs_over_ban_cap_with_both_pools += 1;
             }
         });
+        let pq = drain_pq_violations();
+        if !pq.is_empty() {
+            out.silent.push(format!(
+                "seed {seed} shape {shape}: PQ rule broken {} times, first {}",
+                pq.len(),
+                pq[0]
+            ));
+            drain_not_idempotent();
+            continue;
+        }
         let broken = drain_not_idempotent();
         if !broken.is_empty() {
             out.silent.push(format!(
@@ -2274,6 +2887,64 @@ fn rich_forks_converge() {
     );
 }
 
+/// `Mode::RichPq`: rich forks that also carry post-quantum secret records
+/// (freenet/river#43). The same laws as `rich_forks_converge`, with floors
+/// requiring that the runs reached each rule of `normalize_pq`: a v1 blob
+/// dropped once a v2 blob covers it, wraps or blobs dropped once their
+/// member's key changed, forks holding different PQ records for one member,
+/// an invalid published key skipped, and distributions built against an
+/// older state.
+#[cfg(feature = "pq-kem")]
+#[test]
+fn rich_pq_forks_converge() {
+    // 12 seeds: a distribution skips an invalid key only once the owner holds its own
+    // key (`owner_key_pending` otherwise), which takes more runs than 3 to reach.
+    let seeds = default_seeds(seeds_from_env(12));
+    let failures = endings(Mode::RichPq, &seeds);
+    let stats = take_stats();
+    println!("rich-pq stats: {:?}", stats.pq);
+    assert_floors(
+        Mode::RichPq,
+        &stats,
+        &["secrets", "info", "pmsgs", "dms", "members+info+msgs"],
+        false,
+    );
+    let pq = &stats.pq;
+    for (what, n) in [
+        ("a v1 blob superseded by a v2 blob", pq.v1_superseded_by_v2),
+        (
+            "a wrap or blob dropped for a stale key",
+            pq.dropped_for_stale_key,
+        ),
+        (
+            "an invalid key skipped by a distribution",
+            pq.invalid_key_skipped,
+        ),
+        (
+            "a distribution held back by an owner record with no key",
+            pq.owner_key_pending,
+        ),
+        ("a misshaped key record", pq.misshaped_key_records),
+        ("a stale distribution", pq.stale_distributions),
+        ("a run ending with PQ records", pq.runs_with_pq_records),
+        (
+            "forks holding different PQ records for one member",
+            pq.runs_with_contested_pq_records,
+        ),
+    ] {
+        assert!(n > 0, "rich-pq: no {what}: {pq:?}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.report("rich-pq", seeds.len())
+    );
+    assert_eq!(
+        stats.merge_rejections, 0,
+        "a rich-pq merge was rejected: {stats:?}"
+    );
+}
+
 /// freenet/river#703 defect 1: two owner devices sign DIFFERENT
 /// configurations at the SAME version. Every pair must converge, and the
 /// first exchange must already be commutative.
@@ -2342,16 +3013,21 @@ fn stale_summary_deltas_apply() {
     let mut examples: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut changed = 0usize;
-    for mode in [
+    #[allow(unused_mut)]
+    let mut modes = vec![
         Mode::Honest,
         Mode::Adversarial,
         Mode::Collide,
         Mode::Extended,
         Mode::Rich,
         Mode::Provisional,
-    ] {
+    ];
+    #[cfg(feature = "pq-kem")]
+    modes.push(Mode::RichPq);
+    for mode in modes {
         for &(seed, shape) in &seeds {
             drain_not_idempotent();
+            drain_pq_violations();
             let (w, base, a, b) = fork_pair_with_base(seed, SHAPES[shape], mode);
             let base_summary = base.summarize(&base, &w.params);
             for (sender, receiver, dir) in [(&a, &b, "a->b"), (&b, &a, "b->a")] {
@@ -2409,6 +3085,12 @@ fn stale_summary_deltas_apply() {
                 *rejected
                     .entry("cleanup not idempotent after a stale apply".to_string())
                     .or_default() += 1;
+            }
+            for e in drain_pq_violations() {
+                *rejected.entry("PQ rule broken".to_string()).or_default() += 1;
+                if examples.len() < 20 {
+                    examples.push(format!("{mode:?} seed {seed} shape {shape}: {e}"));
+                }
             }
         }
     }

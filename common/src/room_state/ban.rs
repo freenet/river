@@ -736,6 +736,9 @@ pub fn ban_digest(ban: &AuthorizedUserBan) -> EvidenceDigest {
 pub struct AuthorizedUserBan {
     pub ban: UserBan,
     pub banned_by: MemberId,
+    /// Encoded as a CBOR byte string, accepting the legacy array form on
+    /// read; see [`crate::util::sig_serde`] (freenet/river#575).
+    #[serde(with = "crate::util::sig_serde")]
     pub signature: Signature,
 }
 
@@ -858,8 +861,8 @@ mod ban_digest_golden {
     #[test]
     fn ban_digest_golden_vector() {
         const EXPECTED: [u8; 16] = [
-            0x98, 0x22, 0xae, 0x47, 0x04, 0x56, 0xd4, 0xc9, 0xb2, 0xd1, 0x39, 0x6e, 0xce, 0xf6,
-            0x64, 0xcc,
+            0xec, 0x6a, 0xc4, 0x4e, 0x3e, 0xcb, 0x6e, 0xf5, 0xb4, 0x9c, 0x89, 0x16, 0x11, 0xe1,
+            0x23, 0xb6,
         ];
         let digest = ban_digest(&fixture());
         assert_eq!(

@@ -262,7 +262,21 @@ fn received(src: &Source<'_>, m: &AuthorizedDirectMessage) -> DmBody {
     let Some(sk) = src.self_sk else {
         return DmBody::Placeholder(Placeholder::NoKey);
     };
-    let Ok(mut bytes) = open_direct_message(sk, m) else {
+    // A v2 envelope is bound to its sender's key, so the sender must be the owner or a member.
+    let sender = m.message.sender;
+    let sender_vk = if sender == MemberId::from(src.owner) {
+        Some(*src.owner)
+    } else {
+        src.members
+            .members
+            .iter()
+            .find(|x| x.member.id() == sender)
+            .map(|x| x.member.member_vk)
+    };
+    let Some(sender_vk) = sender_vk else {
+        return DmBody::Placeholder(Placeholder::CannotDecrypt);
+    };
+    let Ok(mut bytes) = open_direct_message(sk, &sender_vk, m) else {
         return DmBody::Placeholder(Placeholder::CannotDecrypt);
     };
     let decoded = decode_body(&bytes);

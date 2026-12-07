@@ -432,7 +432,7 @@ pub fn is_thread_hidden(
 /// `deserialize_byte_buf` is ciborium's entry point that accepts both a CBOR
 /// byte string and a CBOR array, so this is the decode-both path without
 /// `deserialize_any`. These messages are only ever encoded with ciborium.
-mod cbor_bytes {
+pub(crate) mod cbor_bytes {
     use serde::de::{SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
     use std::fmt;

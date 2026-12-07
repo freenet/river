@@ -130,6 +130,7 @@ fn receive_for(rooms: &mut Rooms, f: &Fixture, invited: &LiveRoom) -> PurgeToken
     let m = compose_direct_message(
         &f.owner,
         &f.me.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
         &carrier.stored.owner_vk,
         1_700_000_200,
         1_700_000_200,
@@ -174,6 +175,7 @@ fn receive(rooms: &mut Rooms, f: &Fixture) -> (PurgeToken, String) {
     let m = compose_direct_message(
         &f.owner,
         &f.me.verifying_key(),
+        Some(&river_core::pq_kem::member_kem_public(&f.me).to_bytes()),
         &carrier.stored.owner_vk,
         1_700_000_100,
         1_700_000_100,
@@ -478,8 +480,12 @@ fn the_invitation_is_in_nothing_the_session_keeps_prints_or_saves() {
         .next_update(&rooms.list[0], std::time::Instant::now(), &mut changed)
         .expect("the invitation goes out");
     let message = delta.direct_messages.unwrap().new_messages.remove(0);
-    let opened =
-        river_core::room_state::direct_messages::open_direct_message(&f.owner, &message).unwrap();
+    let opened = river_core::room_state::direct_messages::open_direct_message(
+        &f.owner,
+        &f.me.verifying_key(),
+        &message,
+    )
+    .unwrap();
     let Ok(DirectMessageBody::Invite(payload)) =
         river_core::room_state::dm_body::decode_body(&opened)
     else {
