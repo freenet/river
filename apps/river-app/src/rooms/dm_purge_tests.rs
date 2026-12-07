@@ -1143,12 +1143,8 @@ fn a_key_upgrade_queued_before_a_prune_does_not_go_out() {
     let f = Fixture::new();
     let mut listed = open_listed(&f);
     // The user's record as a build before the key existed signed it.
-    listed
-        .stored
-        .room_state
-        .member_info
-        .member_info
-        .push(AuthorizedMemberInfo::new_with_member_key(
+    listed.stored.room_state.member_info.member_info.push(
+        AuthorizedMemberInfo::new_with_member_key(
             MemberInfo {
                 member_id: f.me_id(),
                 version: 3,
@@ -1159,7 +1155,8 @@ fn a_key_upgrade_queued_before_a_prune_does_not_go_out() {
                 kem_public_key: None,
             },
             &f.me,
-        ));
+        ),
+    );
     let listed = LiveRoom::new(listed.stored);
     let mut ob = outbox();
     assert!(ob.upgrade_kem_key(&listed), "queued while listed");
@@ -1169,7 +1166,11 @@ fn a_key_upgrade_queued_before_a_prune_does_not_go_out() {
         Err(Blocked::Pruned)
     );
     assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
-    assert_eq!(ob.drop_failed_kem_upgrades(), 1, "it failed, and goes quietly");
+    assert_eq!(
+        ob.drop_failed_kem_upgrades(),
+        1,
+        "it failed, and goes quietly"
+    );
     // Control: listed, the same upgrade goes out.
     let mut ob = outbox();
     assert!(ob.upgrade_kem_key(&listed));
