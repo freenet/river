@@ -41,15 +41,16 @@ You only need these if you want to compile River yourself instead of downloading
 - **A GPU.** River draws with the GPU through wgpu. On Linux that means a driver with Vulkan
   support. Software rendering is only documented for headless screenshots (see Hacking on it).
 
-**Linux** also needs these system libraries to compile. On Debian and Ubuntu:
+**Linux** needs no `-dev` packages to compile; at run time River loads `libxkbcommon`,
+`libwayland-client`, and `libfontconfig` via `dlopen` (already present on most desktops). On
+Debian and Ubuntu:
 
 ```bash
-sudo apt-get install libxkbcommon-dev libwayland-dev libfontconfig1
+sudo apt-get install libxkbcommon0 libwayland-client0 libfontconfig1
 ```
 
-`libxkbcommon-dev` and `libwayland-dev` are needed to build, which is what CI installs.
-`libfontconfig1` is only needed at run time: River loads it to find your system fonts, and starts
-without it but with fewer fonts. On Fedora and Arch the font package is `fontconfig`.
+On X11 sessions, also install `libxkbcommon-x11-0`. `libfontconfig1` is optional: River starts
+without it, with fewer fallback fonts (on Fedora and Arch the font package is `fontconfig`).
 
 CI builds and tests macOS and Windows with a plain Rust setup and installs no extra system packages
 there.

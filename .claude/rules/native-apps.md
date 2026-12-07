@@ -26,7 +26,7 @@ cargo run -p river-desktop -- --snap out.png --scene chat-narrow --size 820x720
 
 The window opens at 1280x800 and shrinks to 640x480. Every screen, setup included, uses one dark palette (`apps/river-app/src/chat/style.rs`); there is no light theme yet. A scene cannot set the window size, so the `*narrow*` scenes need `--size 820x720` to render as CI renders them (`scene_size` in `apps/river-app/src/lib.rs`, checked against `apps.yml` by a test).
 
-Linux builds need `libxkbcommon-dev` and `libwayland-dev`. At run time Rune also `dlopen`s `libfontconfig.so.1` for system fonts (`libfontconfig1`; no build package needed): without it the app starts and draws (checked by hiding the library in a mount namespace), with fewer fallback fonts. The Linux tarball README names it. Headless renders without a GPU need a software Vulkan driver: install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at its `lvp_icd*.json`.
+On Linux, Rune `dlopen`s `libxkbcommon.so.0`, `libwayland-client.so.0`, and `libfontconfig.so.1` at run time (no `-dev` packages are required at link time since Rune `770553b5b` / `xkbcommon-dl`): desktop sessions need `libxkbcommon0` and `libwayland-client0` (or `libxkbcommon-x11-0` on X11) and benefit from `libfontconfig1` for system fallback fonts (without `libfontconfig.so.1` the app starts and draws with fewer fallback fonts; checked by hiding the library in a mount namespace). The Linux tarball README names them. Headless renders without a GPU need a software Vulkan driver: install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at its `lvp_icd*.json`.
 
 ## Settings
 

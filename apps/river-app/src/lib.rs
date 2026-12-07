@@ -4255,7 +4255,7 @@ mod tests {
             })
             .collect();
         let names: Vec<&str> = revs.iter().map(|(n, _)| *n).collect();
-        for want in [
+        let want = [
             "rune",
             "rune-kit",
             "winit",
@@ -4267,8 +4267,38 @@ mod tests {
             "accesskit_atspi_common",
             "accesskit_unix",
             "accesskit_macos",
-        ] {
-            assert!(names.contains(&want), "{want} has no Rune entry: {names:?}");
+        ];
+        for entry in want {
+            assert!(
+                names.contains(&entry),
+                "{entry} has no Rune entry: {names:?}"
+            );
+        }
+        assert_eq!(
+            names.len(),
+            want.len(),
+            "apps/Cargo.toml has extra or duplicate Rune entries: {names:?}"
+        );
+        // Every entry under [patch.crates-io] must be one of the pinned Rune patches.
+        let mut patch_lines = manifest
+            .lines()
+            .skip_while(|l| l.trim() != "[patch.crates-io]");
+        assert!(
+            patch_lines.next().is_some(),
+            "apps/Cargo.toml has [patch.crates-io]"
+        );
+        for line in patch_lines {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                break;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            assert!(
+                trimmed.contains("git = \"https://github.com/anomalyco/rune\""),
+                "non-Rune entry under [patch.crates-io]: {trimmed}"
+            );
         }
         let first = revs[0].1;
         assert!(
@@ -4277,6 +4307,29 @@ mod tests {
         );
         for (name, rev) in &revs {
             assert_eq!(*rev, first, "{name} names a different Rune rev");
+        }
+        // Confirm apps/Cargo.lock resolves every pinned crate exclusively to that exact Rune rev
+        // (catches an unused-patch warning silently falling back to crates.io).
+        const LOCK: &str = include_str!("../../Cargo.lock");
+        let want_source = format!("git+https://github.com/anomalyco/rune?rev={first}#{first}");
+        for entry in want {
+            let needle = format!("name = \"{entry}\"\n");
+            let sources: Vec<&str> = LOCK
+                .split("[[package]]")
+                .skip(1)
+                .filter(|block| block.contains(&needle))
+                .map(|block| {
+                    block
+                        .lines()
+                        .find_map(|l| l.strip_prefix("source = \"")?.strip_suffix('"'))
+                        .unwrap_or("<no source>")
+                })
+                .collect();
+            assert_eq!(
+                sources,
+                vec![want_source.as_str()],
+                "{entry} in apps/Cargo.lock did not resolve exclusively to {want_source}: {sources:?}"
+            );
         }
     }
 

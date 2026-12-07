@@ -190,7 +190,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Rune links libxkbcommon and libwayland-client at build time; the
+      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the
       # software Vulkan driver lets the headless renderer run with no GPU.
       - name: Install system libraries
         run: |
@@ -227,7 +227,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Rune links libxkbcommon and libwayland-client at build time; the
+      # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the
       # software Vulkan driver lets the headless renderer run with no GPU.
       - name: Install system libraries
         run: |
@@ -309,7 +309,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Rune links libxkbcommon and libwayland-client at build time. This job renders
+      # Rune loads libxkbcommon and libwayland-client via dlopen at run time. This job renders
       # nothing; it installs the same packages as the other two so the builds match.
       - name: Install system libraries
         run: |
