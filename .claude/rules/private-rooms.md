@@ -189,9 +189,13 @@ so in practice every quiet member not yet updated is pruned then. A pruned
 member cannot rejoin by posting in the room (posting needs the current
 secret, which they no longer receive). Once their client is updated they
 can rejoin by sending a direct message, which carries their member entry
-and their post-quantum key (`build_rejoin_delta`); the owner's next
-rotation then gives them every version. Otherwise they need a new
-invitation. Accepted (Ian, 2026-12-06): private rooms are barely used, and
+and, when they have a record of their own to re-sign or hold any secret of
+the room to seal their nickname under, their post-quantum key
+(`build_rejoin_delta`; without either it carries no `member_info`, and they
+are pruned again at the next rotation). The owner's next back-fill (the web
+UI or the desktop app on load, or the delegate; a riverctl-only owner seals
+only at a ban or a manual rotation) then gives them every version. Otherwise
+they need a new invitation. Accepted (Ian, 2026-12-06): private rooms are barely used, and
 an exemption that kept such members until their app published its key was
 built, weighed and dropped so the contract carries no transition rule.
 There is deliberately no grace exemption for keyless members. (The
@@ -409,7 +413,15 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   wraps and v2 blobs on every peer (`normalize_pq`), and the owner's next
   back-fill (UI or delegate) reseals them. A record that arrives before the
   `member_info` it was sealed for is dropped the same way and resent by the
-  next back-fill.
+  next back-fill. So a member's access to past secrets now depends on their
+  `member_info` being held: v1 blobs never did, and `normalize_pq` drops the
+  v1 blobs a v2 blob covers. If that record is missing on every peer, their
+  client republishes it (the own-record fix) and the owner reseals.
+- Nothing proves a member holds the private half of the KEM key they
+  publish. A member can publish another person's key (a banned member's,
+  say) so that person can open what is sealed to the publishing member. That
+  is the same as the member forwarding the secrets, which a member can always
+  do, so it grants nothing new.
 
 ## Key files
 

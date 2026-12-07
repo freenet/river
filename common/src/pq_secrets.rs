@@ -613,20 +613,33 @@ mod tests {
 
     #[test]
     fn members_without_a_valid_key_get_nothing() {
+        use crate::pq_kem::{AlgId, KemSecretKey};
         let owner = sk(1);
-        let (a, b) = (sk(2), sk(3));
-        let mut bad = pk(&b);
-        bad[100] ^= 0xff; // still the right shape; ML-KEM modulus check may pass, X25519 part changed
+        let (a, b, c) = (sk(2), sk(3), sk(4));
+        // A well-formed key of another suite. freenet-crypto encapsulates to
+        // it, so River's own suite check is the only thing refusing it.
+        let k768 = KemSecretKey::from_seed(AlgId::X25519_ML_KEM_768, &[9; 32])
+            .unwrap()
+            .public_key()
+            .to_bytes();
+        assert!(build_member_key_wrap(&owner, id(&c), &k768).is_err());
         let v: BTreeMap<_, _> = [(0, [7u8; 32])].into();
         let d = build_distribution(
             &owner,
             &v,
-            &[(id(&a), None), (id(&b), Some(&[1, 2, 3]))],
+            &[
+                (id(&a), None),
+                (id(&b), Some(&[1, 2, 3])),
+                (id(&c), Some(&k768)),
+            ],
             &RoomSecretsV1::default(),
         );
         assert!(d.wraps.is_empty() && d.blobs.is_empty());
         assert_eq!(d.missing_key, vec![id(&a)]);
-        assert_eq!(d.invalid_key, vec![id(&b)]);
+        assert_eq!(
+            d.invalid_key.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([id(&b), id(&c)])
+        );
     }
 
     #[test]

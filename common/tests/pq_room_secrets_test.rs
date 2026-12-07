@@ -9,7 +9,9 @@
 use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
 use river_core::pq_kem::member_kem_public;
-use river_core::pq_secrets::{build_distribution, secrets_for_member, PqDistribution};
+use river_core::pq_secrets::{
+    build_distribution, owner_distribution, secrets_for_member, PqDistribution,
+};
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersV1};
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, MemberInfoV1};
@@ -303,6 +305,62 @@ fn a_v2_blob_at_the_current_version_exempts_from_the_prune() {
 
 /// `has_complete_distribution` counts a v2 blob at the current version, as
 /// it counts a v1 blob, and a member with no blob there is incomplete.
+/// The owner's fast path (nothing to do when every keyed member holds a wrap
+/// and a v2 blob for EVERY version) must not fire for a member who holds the
+/// older version but not the newest.
+#[test]
+fn a_member_missing_only_the_newest_version_is_served() {
+    let r = room();
+    let mut s = r.base.clone();
+    s.secrets.versions.push(AuthorizedSecretVersionRecord::new(
+        SecretVersionRecordV1 {
+            version: 1,
+            cipher_spec: RoomCipherSpec::Aes256Gcm,
+            created_at: (SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_050)).into(),
+        },
+        &r.o,
+    ));
+    s.secrets.current_version = 1;
+    let keys: Vec<(MemberId, Vec<u8>)> = [&r.o, &r.x]
+        .iter()
+        .map(|k| (id(k), member_kem_public(k).to_bytes()))
+        .collect();
+    let recipients: Vec<(MemberId, Option<&[u8]>)> =
+        keys.iter().map(|(i, k)| (*i, Some(k.as_slice()))).collect();
+    let full = build_distribution(
+        &r.o,
+        &BTreeMap::from([(0, SECRET), (1, [0x6b; 32])]),
+        &recipients,
+        &s.secrets,
+    );
+    let none = BTreeSet::new();
+
+    // Control: everyone holds everything, so the fast path returns nothing.
+    let complete = with(s.clone(), &full);
+    let d = owner_distribution(&r.o, &complete, None, &none);
+    assert!(d.wraps.is_empty() && d.blobs.is_empty(), "control");
+
+    // X holds the wrap and the v0 blob, but not the v1 blob.
+    let mut partial = s.clone();
+    partial
+        .secrets
+        .member_key_wraps
+        .extend(full.wraps.iter().cloned());
+    partial.secrets.encrypted_secrets_v2.extend(
+        full.blobs
+            .iter()
+            .filter(|b| !(b.secret.member_id == id(&r.x) && b.secret.secret_version == 1))
+            .cloned(),
+    );
+    let d = owner_distribution(&r.o, &partial, None, &none);
+    assert!(
+        d.blobs
+            .iter()
+            .any(|b| b.secret.member_id == id(&r.x) && b.secret.secret_version == 1),
+        "X is owed the v1 blob"
+    );
+}
+
 #[test]
 fn a_complete_distribution_counts_v2_blobs() {
     let r = room();
@@ -331,6 +389,33 @@ fn a_complete_distribution_counts_v2_blobs() {
     assert!(
         !s.secrets.has_complete_distribution(&members),
         "no blob at the current version"
+    );
+    // v2 blobs at the OLD version only: still incomplete, so a check that
+    // counted v2 blobs at any version would fail here.
+    let v0 = build_distribution(
+        &r.o,
+        &BTreeMap::from([(0, SECRET)]),
+        &recipients,
+        &s.secrets,
+    );
+    let only_v0 = with(s.clone(), &v0);
+    assert!(
+        only_v0
+            .secrets
+            .encrypted_secrets_v2
+            .iter()
+            .any(|b| b.secret.secret_version == 0),
+        "premise: v2 blobs at version 0"
+    );
+    let members_v0: std::collections::HashMap<MemberId, &AuthorizedMember> = only_v0
+        .members
+        .members
+        .iter()
+        .map(|m| (m.member.id(), m))
+        .collect();
+    assert!(
+        !only_v0.secrets.has_complete_distribution(&members_v0),
+        "v2 blobs at an older version do not complete the current one"
     );
     let d = build_distribution(
         &r.o,

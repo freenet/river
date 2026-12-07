@@ -15,8 +15,11 @@ All notable changes to riverctl will be documented in this file.
   until their client does; older secrets and DMs still open.
 - The room contract changes (this also stores signatures as CBOR byte strings,
   freenet/river#575), so rooms move to a new contract key. riverctl carries a room
-  over on first use; riverctl 0.2.34 and earlier keep using the previous key, so
-  update it.
+  over on first use. Once River's pointer records name the new contract, an older
+  riverctl that reads them still reads rooms (without the new records, so new
+  private-room messages and DMs do not open) and refuses every write until it is
+  updated; one older than pointer records keeps using the previous key, where
+  nobody else reads its writes. Update it, and update any bot that runs it.
 
 ## [0.2.34] - 2026-12-07
 

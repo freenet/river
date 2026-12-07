@@ -235,6 +235,18 @@ Note the measurement must use the co-build: building `-p room-contract` alone
 resolves river-core with different features and gives a different hash even
 on an unmodified tree.
 
+## Build-profile changes re-key both
+
+The root `Cargo.toml`'s `[profile.release.package.*]` overrides (the crypto
+crates built at `opt-level = 3` for speed, the rest at `'z'`) are part of
+every contract and delegate build. Adding, removing or renaming an entry
+changes the WASM bytes, usually of BOTH the room contract and the delegate,
+since crates such as `digest` and `subtle` are shared. Treat it like a code
+change: migration entries, `sync-wasm`, `sign-pointer-records`.
+`crypto_crates_build_optimised` (`contracts/room-contract`) fails when a
+listed crate loses its override; a crate renamed upstream silently loses it
+until someone adds the new name to that test.
+
 ## Keys the migration carries that are not room data
 
 `river_avatar_colour_seed_v1` (the per-device avatar colour seed) is carried

@@ -346,6 +346,7 @@ args = ["test", "--package", "freenet-scaffold", "--target-dir", "target/native"
 # The post-quantum tests are behind river-core's `pq-kem` feature, so a run
 # without features skips them; CI runs them the same way (build.yml), and
 # RIVER_EXPECT_PQ_TESTS makes the sentinel tests fail if the feature is lost.
+# RUST_MIN_STACK matches CI's test steps (build.yml).
 [tasks.test-common]
 description = "Run tests for common crate"
 command = "cargo"

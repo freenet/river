@@ -98,7 +98,11 @@ opt-level = 3
 opt-level = 3
 # The post-quantum crates too (freenet/river#43): built for size, ML-KEM and
 # Keccak made a chat-delegate rotation cost ~5 ms per member in wasmtime, with
-# a 200-member room near a second of the delegate's 5 s budget.
+# a 200-member room near a second of the delegate's 5 s budget. Several of
+# these (digest, block-buffer, subtle, cmov) are shared with the signature
+# crates, so editing this list re-keys the room contract as well as the
+# delegate, and the web UI (wasm-release inherits these) changes too.
+# `crypto_crates_build_optimised` (contracts/room-contract) pins the list.
 [profile.release.package.ml-kem]
 opt-level = 3
 [profile.release.package.module-lattice]
@@ -162,7 +166,8 @@ opt-level = 3
 # `release` but overrides `opt-level` to "s". By defining it ourselves, dx
 # uses THIS profile verbatim (it only force-disables `strip`, applying strip
 # later via wasm-opt), so we get `opt-level = "z"` (size) for the UI crate and
-# all its wasm deps instead of dx's "s".
+# its wasm deps instead of dx's "s", except the crates `[profile.release.package.*]`
+# lifts to 3 above: a package override is inherited too.
 #
 # This profile is UI-only: the room-contract and chat-delegate WASMs are built
 # with `--profile release` (see Makefile.toml), so their bytes (and therefore

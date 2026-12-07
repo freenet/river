@@ -14,8 +14,8 @@
 //! - **What it protects.** Recorded traffic only (harvest now, decrypt
 //!   later). The published key is authenticated by an Ed25519 signature, so
 //!   whoever can forge Ed25519 when a record is sealed can substitute it.
-//! - **Coins.** Clients draw encapsulation coins from `rand`; the chat
-//!   delegate, which has no RNG, derives them (see `room_state::secret`).
+//! - **Coins.** Room-secret wraps ALWAYS use `pq_secrets::wrap_coins` (every builder must emit
+//!   identical wraps; a random one would hide the secret). Only DM seals draw from `rand`.
 
 pub use freenet_crypto::{
     encapsulate, AlgId, Error as CryptoError, KemCiphertext, KemPublicKey, KemSecretKey, SharedKey,
