@@ -12,6 +12,11 @@
 //! every exchange the peers never converge. That permanent fork is #423.
 //!
 //! The deterministic, minimised cases live in `mutual_rejection_test.rs`.
+//!
+//! Run it with `--features pq-kem-randomized`, as CI does. Without the
+//! feature the post-quantum mode (`RichPq`: KEM keys, key wraps, v2 blobs)
+//! is compiled out and a plain `cargo test -p river-core` runs a weaker
+//! suite that still passes.
 
 use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;

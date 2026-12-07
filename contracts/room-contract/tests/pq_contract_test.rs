@@ -85,6 +85,51 @@ fn update_state(
     })
 }
 
+/// The mirrors above are only as good as their match with `src/lib.rs`, so
+/// pin the sequence of river-core calls each entry point makes, in order. A
+/// change there fails here, and then the mirror is updated with it.
+#[test]
+fn the_mirrors_follow_the_contracts_entry_points() {
+    let src = include_str!("../src/lib.rs");
+    let body = |name: &str| {
+        let start = src.find(&format!("fn {name}(")).expect(name);
+        let end = src[start + 1..]
+            .find("\n    fn ")
+            .map_or(src.len(), |i| start + 1 + i);
+        &src[start..end]
+    };
+    let in_order = |text: &str, steps: &[&str]| {
+        let mut at = 0;
+        for step in steps {
+            let i = text[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` missing or out of order"));
+            at += i + step.len();
+        }
+    };
+    in_order(
+        body("validate_state"),
+        &[
+            "bytes.is_empty()",
+            "from_reader::<ChatRoomStateV1",
+            "sigcheck::scope(",
+            ".validate_whole_state(&parameters, bytes)",
+        ],
+    );
+    in_order(
+        body("update_state"),
+        &[
+            "sigcheck::scope(",
+            "from_reader::<ChatRoomStateV1",
+            "sigcheck::seed_from(",
+            "chat_state.verify(&chat_state, &parameters)",
+            ".merge_from(&parameters, &new_state)",
+            ".apply_delta(&chat_state.clone(), &parameters, &Some(delta))",
+            ".validate_whole_state(",
+        ],
+    );
+}
+
 fn sk(b: u8) -> SigningKey {
     SigningKey::from_bytes(&[b; 32])
 }
