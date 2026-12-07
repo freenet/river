@@ -803,12 +803,9 @@ impl RoomSecretsV1 {
             return true; // No secrets yet
         }
 
-        let member_ids_with_current: HashSet<MemberId> = self
-            .encrypted_secrets
-            .iter()
-            .filter(|s| s.secret.secret_version == self.current_version)
-            .map(|s| s.secret.member_id)
-            .collect();
+        // A v1 or a v2 blob at the current version (freenet/river#43).
+        let member_ids_with_current: HashSet<MemberId> =
+            self.current_version_recipients().collect();
 
         members
             .keys()
