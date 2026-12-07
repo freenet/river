@@ -402,11 +402,30 @@ fn cleanup_drops_the_records_of_a_member_it_removes() {
 
 #[test]
 fn a_room_without_pq_records_encodes_as_before() {
+    // The pre-#43 shape, field for field: a room without post-quantum
+    // records must encode byte-identically to it.
+    #[derive(serde::Serialize)]
+    struct Legacy<'a> {
+        current_version: u32,
+        versions: &'a Vec<AuthorizedSecretVersionRecord>,
+        encrypted_secrets: &'a Vec<AuthorizedEncryptedSecretForMember>,
+    }
     let r = room();
+    let mut secrets = r.base.secrets.clone();
+    secrets.encrypted_secrets = vec![v1_blob(&r, &r.x)];
     let mut enc = Vec::new();
-    ciborium::ser::into_writer(&r.base.secrets, &mut enc).unwrap();
-    // A three-field map: the two new fields are not written when empty.
-    assert_eq!(enc[0], 0xa3);
+    ciborium::ser::into_writer(&secrets, &mut enc).unwrap();
+    let mut legacy = Vec::new();
+    ciborium::ser::into_writer(
+        &Legacy {
+            current_version: secrets.current_version,
+            versions: &secrets.versions,
+            encrypted_secrets: &secrets.encrypted_secrets,
+        },
+        &mut legacy,
+    )
+    .unwrap();
+    assert_eq!(enc, legacy);
 }
 
 /// The owner's rotation from a room that holds only v1 blobs: every member
