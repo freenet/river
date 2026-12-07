@@ -94,18 +94,21 @@ const RECORDS_TOML: &str = include_str!("../../../../pointer-records.toml");
 /// Prefix of `author_verifying_key` in `pointer-records.toml` and FREENET.md.
 const AUTHOR_VK_PREFIX: &str = "river:v1:vk:";
 
-/// Where River's desktop releases are.
-pub const RELEASES_URL: &str = "https://github.com/freenet/river/releases";
+/// Where to download the desktop app. Not the GitHub releases list: riverctl releases
+/// hold that page's "Latest" badge and are listed first, so people sent there to update the
+/// desktop app take the notice to be about riverctl (#1186). This page lists only the current
+/// desktop build for each platform.
+pub const DOWNLOAD_URL: &str = "https://freenet.org/river/#desktop";
 
 /// What a message refused for this reason says. It keeps its Retry, which fails the same way
 /// until the app is updated, so the text does not promise more.
 pub const UPDATE_REQUIRED: &str = "Not sent: a newer version of River is out, and this version \
-     of the app can no longer send. Update this app from github.com/freenet/river/releases.";
+     of the app can no longer send. Update this app from freenet.org/river.";
 
 /// What a create or join refused for this reason says. It has no Try again.
 pub const UPDATE_REQUIRED_WORK: &str = "A newer version of River is out, and this version of \
      the app can no longer create or join rooms. Update this app from \
-     github.com/freenet/river/releases, then create or join the room there.";
+     freenet.org/river, then create or join the room there.";
 
 /// What the composer says once River has moved on.
 pub const UPDATE_REQUIRED_SEND: &str = "A newer version of River is out. Update this app to \

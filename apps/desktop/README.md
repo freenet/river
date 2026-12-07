@@ -23,11 +23,10 @@ Get the latest prebuilt release from **[freenet.org/river/#desktop](https://free
   tarball. Needs a Vulkan-capable GPU driver; `libfontconfig1` (`fontconfig` on Fedora/Arch) is
   recommended for system fallback fonts.
 
-All releases and `SHA256SUMS.txt` files are also listed on
-[GitHub Releases](https://github.com/freenet/river/releases) under `river-desktop-v*` tags (the
-repo's "Latest" badge points to `riverctl`, so use the tag list or
-[freenet.org/river/#desktop](https://freenet.org/river/#desktop)). Installed copies check for and
-install signed updates automatically.
+Each release, with its `SHA256SUMS.txt`, is a GitHub release under a `river-desktop-v<version>`
+tag; [freenet.org/river/#desktop](https://freenet.org/river/#desktop) links the current one. (The
+repository's releases list leads with `riverctl`, which holds the "Latest" badge, so do not send
+desktop users there.) Installed copies check for and install signed updates automatically.
 
 ## Requirements (building from source)
 

@@ -267,7 +267,7 @@ impl UpdateHost for DesktopUpdate {
         if super::is_placeholder(&self.key) {
             return UpdateSupport::Unavailable(
                 "This build of River has no update key, so it cannot check for updates. \
-                 Download new versions from github.com/freenet/river/releases."
+                 Download new versions from freenet.org/river."
                     .into(),
             );
         }

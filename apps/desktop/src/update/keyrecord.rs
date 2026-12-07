@@ -22,7 +22,7 @@ pub const DAMAGED: &str = "River's note of its update key is damaged, so River w
 
 /// What a withdrawn key says.
 pub const WITHDRAWN: &str = "River's update key was withdrawn, so River will not update itself. \
-     Download a new build from https://github.com/freenet/river/releases";
+     Download a new build from https://freenet.org/river/#desktop";
 
 /// Who signs the record, and which record it is.
 #[derive(Debug, Clone)]

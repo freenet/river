@@ -123,7 +123,7 @@ impl Installer for Unsupported {
     fn support(&self) -> Support {
         Support::Unsupported(format!(
             "River can't update itself on {} yet. Download the new version from \
-             github.com/freenet/river/releases.",
+             freenet.org/river.",
             self.os
         ))
     }

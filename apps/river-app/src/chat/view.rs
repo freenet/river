@@ -857,7 +857,7 @@ fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
             "update-required",
             "A newer version of River is out. Update this app to send messages and to create \
              or join rooms. Until then it only shows your rooms. Download the new version \
-             from github.com/freenet/river/releases."
+             from freenet.org/river."
                 .into(),
         ));
     }
@@ -903,7 +903,7 @@ fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
             Button::new("Get the new version")
                 .variant(ButtonVariant::Contrast)
                 .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
-                    let _ = tx.open_url(crate::rooms::generation::RELEASES_URL);
+                    let _ = tx.open_url(crate::rooms::generation::DOWNLOAD_URL);
                 })
                 .build(k)
                 .key("get-new-version"),
@@ -1012,7 +1012,7 @@ pub(super) fn no_rooms_hint(chat: &Chat) -> &'static str {
         // River has moved to a newer delegate or room contract: this build writes nothing.
         Source::Node(_) if chat.issues.update_required => {
             "A newer version of River is out. Update this app to create or join rooms: download \
-             it from github.com/freenet/river/releases."
+             it from freenet.org/river."
         }
         // Checking River's version before setting up its storage on a node River never ran on.
         Source::Node(_) if chat.issues.setting_up => "Setting up River's storage on this computer…",

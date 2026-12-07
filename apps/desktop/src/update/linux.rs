@@ -95,7 +95,7 @@ pub fn classify(env: &Environment<'_>) -> Support {
     if !dir_is_writable(dir) {
         return Support::Unsupported(format!(
             "River can't write to {}, so it can't update itself there. Download the new \
-             version from github.com/freenet/river/releases.",
+             version from freenet.org/river.",
             dir.display()
         ));
     }
