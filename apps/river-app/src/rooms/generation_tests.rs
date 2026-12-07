@@ -1021,3 +1021,63 @@ fn a_same_code_re_sign_settles_the_first_check() {
     assert_eq!(source.fetches.load(Ordering::SeqCst), 1);
     assert!(!watch.is_stale());
 }
+
+// ---- where "update this app" sends people ----------------------------------------------
+
+/// The desktop app sends people to the desktop download page, never to the repository's
+/// releases page: riverctl releases hold that page's "Latest" badge and are listed first, so a
+/// desktop user sent there to update takes the notice to be about riverctl (#1186).
+#[test]
+fn update_links_go_to_the_desktop_download_page() {
+    assert_eq!(DOWNLOAD_URL, "https://freenet.org/river/#desktop");
+    for text in [UPDATE_REQUIRED, UPDATE_REQUIRED_WORK] {
+        assert!(text.contains("freenet.org/river"), "{text}");
+    }
+}
+
+/// No text or link anywhere in `apps/` names the releases list. A release asset or a
+/// release's own tag page (`releases/download/...`, `releases/tag/...`) is fine: it is one
+/// build, not the list riverctl leads.
+#[test]
+fn no_app_text_points_at_the_releases_list() {
+    let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let needle = ["github.com/freenet/river", "/releases"].concat();
+    let mut found = Vec::new();
+    let mut dirs = vec![apps.join("river-app/src"), apps.join("desktop/src")];
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            seen += 1;
+            let src = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in src.lines().enumerate() {
+                let mut rest = line;
+                while let Some(at) = rest.find(&needle) {
+                    let after = &rest[at + needle.len()..];
+                    if !(after.starts_with("/download/") || after.starts_with("/tag/")) {
+                        found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    }
+                    rest = after;
+                }
+            }
+        }
+    }
+    // Fails closed if the walk stops finding the sources (a moved directory).
+    assert!(
+        seen > 50,
+        "only {seen} source files found under {}",
+        apps.display()
+    );
+    assert!(
+        found.is_empty(),
+        "point these at freenet.org/river (DOWNLOAD_URL) instead:\n{}",
+        found.join("\n")
+    );
+}

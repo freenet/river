@@ -502,11 +502,11 @@ fn require_signed(
         Ok(Some(s)) if s.organization == PUBLISHER && s.common_name == PUBLISHER => Ok(s),
         Ok(Some(s)) => Err(format!(
             "This copy of River is signed by {s}, not by {PUBLISHER}, so it can't be \
-             installed. Download it again from github.com/freenet/river/releases."
+             installed. Download it again from freenet.org/river."
         )),
         Ok(None) => Err(
             "This copy of River is not signed by its developer, so it can't be \
-             installed. Download it again from github.com/freenet/river/releases."
+             installed. Download it again from freenet.org/river."
                 .into(),
         ),
         Err(e) => Err(format!(

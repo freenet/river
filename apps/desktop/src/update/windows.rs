@@ -143,7 +143,7 @@ pub fn classify(env: &Environment<'_>) -> Support {
         return Support::Unsupported(format!(
             "River can't write to {}, so it can't update itself there. Move river.exe to a \
              folder of your own, or download the new version from \
-             github.com/freenet/river/releases.",
+             freenet.org/river.",
             dir.display()
         ));
     }
@@ -330,7 +330,7 @@ impl Installer for WindowsInstaller {
                     return Support::Unsupported(
                         "This copy of River is not signed by its developer, so River can't \
                          check that an update comes from the same place. Download the new \
-                         version from github.com/freenet/river/releases."
+                         version from freenet.org/river."
                             .into(),
                     );
                 }
@@ -339,7 +339,7 @@ impl Installer for WindowsInstaller {
                         "River couldn't check its own signature ({e}), so it can't update \
                          itself. It will try again at the next update check; if this keeps \
                          happening, download the new version from \
-                         github.com/freenet/river/releases."
+                         freenet.org/river."
                     ));
                 }
             }

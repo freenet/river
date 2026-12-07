@@ -99,7 +99,7 @@ pub fn classify(exe: &Path) -> Support {
     let Some(bundle) = bundle_of(exe) else {
         return Support::Unsupported(
             "This River is not running from River.app, so it can't update itself. Download \
-             the new version from github.com/freenet/river/releases."
+             the new version from freenet.org/river."
                 .into(),
         );
     };
@@ -115,7 +115,7 @@ pub fn classify(exe: &Path) -> Support {
             format!(
                 "River can't write to {}, so it can't update itself there. Move River to a \
                  folder you can change (your Applications folder, as an administrator), or \
-                 download the new version from github.com/freenet/river/releases.",
+                 download the new version from freenet.org/river.",
                 dir.display()
             )
         };
@@ -126,7 +126,7 @@ pub fn classify(exe: &Path) -> Support {
     if fs::metadata(&bundle).map(|m| m.uid()).ok() != Some(me) {
         return Support::Unsupported(
             "River was installed by another user of this Mac, so it can't update itself. \
-             Download the new version from github.com/freenet/river/releases."
+             Download the new version from freenet.org/river."
                 .into(),
         );
     }
@@ -626,7 +626,7 @@ impl Installer for MacInstaller {
                     return Support::Unsupported(
                         "This copy of River is not signed by its developer, so River can't \
                          check that an update comes from the same place. Download the new \
-                         version from github.com/freenet/river/releases."
+                         version from freenet.org/river."
                             .into(),
                     );
                 }
