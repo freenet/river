@@ -1035,7 +1035,8 @@ fn update_links_go_to_the_desktop_download_page() {
     }
 }
 
-/// No text or link anywhere in `apps/` names the releases list. A release asset or a
+/// No text file in `apps/` (sources, packaging, scripts, the README) and not the desktop
+/// release notes (`release-desktop.yml`) names the releases list. A release asset or a
 /// release's own tag page (`releases/download/...`, `releases/tag/...`) is fine: it is one
 /// build, not the list riverctl leads.
 #[test]
@@ -1043,25 +1044,39 @@ fn no_app_text_points_at_the_releases_list() {
     let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let needle = ["github.com/freenet/river", "/releases"].concat();
     let mut found = Vec::new();
-    let mut dirs = vec![apps.join("river-app/src"), apps.join("desktop/src")];
-    let mut seen = 0;
+    let mut files = vec![apps.join("../.github/workflows/release-desktop.yml")];
+    let mut dirs = vec![
+        apps.join("river-app"),
+        apps.join("desktop"),
+        apps.join("scripts"),
+    ];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                dirs.push(path);
+                if path.file_name().is_none_or(|n| n != "target") {
+                    dirs.push(path);
+                }
                 continue;
             }
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
+            files.push(path);
+        }
+    }
+    let mut seen = 0;
+    for path in files {
+        // Binary files (icons, signatures) are not text and are skipped.
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if path.extension().is_some_and(|e| e == "rs") {
             seen += 1;
-            let src = std::fs::read_to_string(&path).unwrap();
+        }
+        {
             for (n, line) in src.lines().enumerate() {
                 let mut rest = line;
                 while let Some(at) = rest.find(&needle) {
                     let after = &rest[at + needle.len()..];
-                    if !(after.starts_with("/download/") || after.starts_with("/tag/")) {
+                    if !(after.starts_with("/download") || after.starts_with("/tag/")) {
                         found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
                     }
                     rest = after;
@@ -1069,7 +1084,12 @@ fn no_app_text_points_at_the_releases_list() {
             }
         }
     }
-    // Fails closed if the walk stops finding the sources (a moved directory).
+    // Fails closed if the walk stops finding the sources (a moved directory). The workflow file
+    // is read by `read_to_string` above; a missing one would be skipped, so check it is there.
+    assert!(
+        apps.join("../.github/workflows/release-desktop.yml")
+            .is_file()
+    );
     assert!(
         seen > 50,
         "only {seen} source files found under {}",
