@@ -11723,6 +11723,7 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
             version: 0,
             preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
             deputies: Vec::new(),
+            kem_public_key: None,
         },
         &me,
     ));

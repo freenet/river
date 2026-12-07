@@ -1068,6 +1068,13 @@ fn unlisted(room: &LiveRoom, f: &Fixture) -> LiveRoom {
 fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
     let f = Fixture::new();
     let mut listed = open_listed(&f);
+    // The recipient has published their post-quantum key, so only the prune refuses the DM.
+    listed
+        .stored
+        .room_state
+        .member_info
+        .member_info
+        .push(f.nickname(&them(), "Theo"));
     let m = deliver(&f, &mut listed, &them(), &f.me, BASE - 20);
     let tokens = [m.purge_token()];
     let ban = Action::Ban {
