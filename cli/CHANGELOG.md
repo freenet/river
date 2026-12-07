@@ -4,7 +4,7 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
-## [0.2.35]
+## [0.2.35] - 2026-12-07
 
 ### Changed
 - Private-room secrets and direct messages use hybrid X25519 + ML-KEM-1024 key
