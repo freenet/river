@@ -4,6 +4,8 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.34] - 2026-12-07
+
 ### Added
 - `message stream --events <kinds>` chooses which event kinds are printed, from
   `messages`, `reactions`, `deletes`, `config`, `bans`, `members`, `nicknames` and `all`.
