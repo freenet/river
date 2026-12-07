@@ -6,9 +6,8 @@
 
 #[test]
 fn the_post_quantum_tests_are_compiled_in_where_ci_expects_them() {
-    if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") {
-        assert!(
-            cfg!(feature = "pq-kem"),
+    if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") && !cfg!(feature = "pq-kem") {
+        panic!(
             "RIVER_EXPECT_PQ_TESTS=1 but river-core was built without the pq-kem feature: \
              the post-quantum tests did not run"
         );

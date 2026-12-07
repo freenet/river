@@ -961,7 +961,7 @@ fn delegate_backfill_sends_only_what_a_newly_keyed_member_lacks() {
     };
     let mut after = state.clone();
     after
-        .apply_delta(&state, &params, &Some(delta_with(&bytes)))
+        .apply_delta(&state, &params, &Some(delta_with(bytes)))
         .expect("the back-fill applies");
     assert!(after
         .secrets

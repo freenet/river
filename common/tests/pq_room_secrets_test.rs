@@ -332,7 +332,11 @@ fn quiet_member_waiting_for_post_quantum_records_is_kept() {
         &[(id(&r.o), Some(&owner_key)), (id(&r.x), None)],
         &s.secrets,
     );
-    assert_eq!(rotation.missing_key, vec![id(&r.x)], "premise: X gets nothing");
+    assert_eq!(
+        rotation.missing_key,
+        vec![id(&r.x)],
+        "premise: X gets nothing"
+    );
     let mut s = with(s, &rotation);
     s.post_apply_cleanup(&r.p).unwrap();
     assert!(

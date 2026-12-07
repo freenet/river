@@ -596,7 +596,6 @@ pub(crate) fn select_display_name(
     decrypted.unwrap_or_else(raw)
 }
 
-
 /// `info` (the user's own record) publishing `sk`'s post-quantum key: unchanged when it already
 /// does, else the same record one version up with the key added and re-signed. Unchanged at
 /// `u32::MAX`.
@@ -6227,7 +6226,6 @@ mod tests {
             "a Private-sealed stored entry is reused verbatim"
         );
     }
-
 
     #[test]
     fn build_rejoin_delta_adds_the_post_quantum_key_to_a_keyless_stored_entry() {

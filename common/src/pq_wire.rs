@@ -148,11 +148,9 @@ mod tests {
     /// `pq_secrets` unit tests, which a lost `--features` compiles out silently.
     #[test]
     fn the_post_quantum_unit_tests_are_compiled_in_where_ci_expects_them() {
-        if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") {
-            assert!(
-                cfg!(feature = "pq-kem"),
-                "RIVER_EXPECT_PQ_TESTS=1 but river-core was built without pq-kem"
-            );
+        if std::env::var("RIVER_EXPECT_PQ_TESTS").as_deref() == Ok("1") && !cfg!(feature = "pq-kem")
+        {
+            panic!("RIVER_EXPECT_PQ_TESTS=1 but river-core was built without pq-kem");
         }
     }
 }
