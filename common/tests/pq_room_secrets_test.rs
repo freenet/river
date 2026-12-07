@@ -305,17 +305,27 @@ fn a_v2_blob_at_the_current_version_exempts_from_the_prune() {
 /// version 0 was sealed X25519-only to the owner and X, then the owner's
 /// updated client rotated to version 1, which reaches only members with a
 /// published key, so not X. X has authored nothing and holds no current
-/// secret, yet stays a member until X's app publishes its key
-/// (`awaiting_post_quantum_recipients`): a pruned member of a private room
-/// could not rejoin by posting. Once X holds a wrap the exemption ends, and a
-/// quiet X without the current version is pruned as before.
+/// secret, so cleanup removes X like any inactive member. A removed member of
+/// a private room cannot rejoin by posting (posting needs the current
+/// secret) and needs a new invitation. Decided by Ian, 2026-12-06, after an
+/// exemption was weighed and dropped (private-rooms.md): no contract rule
+/// for the transition.
 #[test]
-fn quiet_member_waiting_for_post_quantum_records_is_kept() {
+fn a_quiet_member_without_a_key_is_removed_at_the_first_rotation() {
     let r = room();
     let mut s = r.base.clone();
     // X's record predates the key.
     s.member_info.member_info[1] = info(&r.x, 1, None);
     s.secrets.encrypted_secrets = vec![v1_blob(&r, &r.o), v1_blob(&r, &r.x)];
+    // Before the rotation X holds the current version, so is kept.
+    let mut before = s.clone();
+    before.post_apply_cleanup(&r.p).unwrap();
+    assert!(before
+        .members
+        .members
+        .iter()
+        .any(|m| m.member.id() == id(&r.x)));
+
     s.secrets.versions.push(AuthorizedSecretVersionRecord::new(
         SecretVersionRecordV1 {
             version: 1,
@@ -340,35 +350,10 @@ fn quiet_member_waiting_for_post_quantum_records_is_kept() {
     let mut s = with(s, &rotation);
     s.post_apply_cleanup(&r.p).unwrap();
     assert!(
-        s.members.members.iter().any(|m| m.member.id() == id(&r.x)),
-        "a quiet member holding the switch version is kept"
-    );
-    assert!(
-        s.secrets
-            .encrypted_secrets
-            .iter()
-            .all(|b| b.secret.member_id == id(&r.x)),
-        "premise: the owner's v1 blob went once a v2 blob covered it"
+        s.members.members.is_empty(),
+        "a quiet member without a key is removed at the first rotation"
     );
     assert_eq!(merge(&r.p, &s, &s), s, "a fixpoint");
-
-    // X publishes a key and is wrapped, but (in this test only) holds no
-    // blob at the current version: no longer waiting, so pruned as before.
-    let x_key = member_kem_public(&r.x).to_bytes();
-    s.member_info.member_info[1] = info(&r.x, 2, Some(x_key.clone()));
-    let backfill = build_distribution(
-        &r.o,
-        &BTreeMap::from([(0, SECRET)]),
-        &[(id(&r.x), Some(&x_key))],
-        &s.secrets,
-    );
-    assert_eq!(backfill.wraps.len(), 1);
-    let mut s = with(s, &backfill);
-    s.post_apply_cleanup(&r.p).unwrap();
-    assert!(
-        s.members.members.is_empty(),
-        "a wrapped member without the current version is pruned"
-    );
 }
 
 /// A ban removes its target in `post_apply_cleanup`, after the secrets field

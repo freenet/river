@@ -164,28 +164,22 @@ the member-prune path first).
 
 A v2 blob at the current version counts as a v1 blob does. A member who
 has published no post-quantum key gets no blob at a new version
-(freenet/river#43), so the first rotation after the re-key leaves out every
-member whose app has not updated. Such a member is still kept while waiting
-(`RoomSecretsV1::awaiting_post_quantum_recipients`): one holding a v1 blob
-at the newest version any v1 blob is held for (no client seals a v1 blob
-after the switch, so that is the version current at the switch) and no key
-wrap yet. Without it a quiet member would be pruned, and a pruned member of
-a private room cannot rejoin by posting, because posting needs the current
-secret (an earlier note, and Ian's 2026-12-03 acceptance, assumed they
-could; Ian chose the exemption on 2026-12-06). Once the
-member's app publishes its key, the owner's back-fill gives a wrap and every
-version, and the ordinary current-version rule applies. A member who was
-already stale before the switch (blobs only below that newest version) is
-pruned as before. Residual: once every holder of the switch version has
-updated, the newest v1 version can fall to an older one held only by such a
-stale member, who is then kept until they update or are banned.
+(freenet/river#43), so at the first rotation after the re-key a member on an
+old client with no recent messages is pruned like any stale member. A
+pruned member of a private room cannot rejoin by posting (posting needs the
+current secret, which they no longer receive), so they need a new
+invitation. Accepted (Ian, 2026-12-06): private rooms are barely used, and
+an exemption that kept such members until their app published its key was
+built, weighed and dropped so the contract carries no transition rule.
+There is deliberately no grace exemption for keyless members. (The
+2026-12-03 note said they could rejoin by posting; that was wrong.)
 
 Pinned by `test_member_with_encrypted_secret_survives_cleanup`,
 `test_banned_member_with_encrypted_secret_is_still_pruned`,
 `test_stale_secret_recipient_is_pruned_after_rotation`, and
 `test_ban_race_with_encrypted_secret_converges_to_pruned` in
 `common/src/room_state.rs`, and the switch case by
-`quiet_member_waiting_for_post_quantum_records_is_kept` in
+`a_quiet_member_without_a_key_is_removed_at_the_first_rotation` in
 `common/tests/pq_room_secrets_test.rs`.
 
 ## `member_info` must accompany every membership change

@@ -1405,12 +1405,8 @@ impl ChatRoomStateV1 {
                 .configuration
                 .effective_max_direct_messages(),
         );
-        // v1 and v2 blobs alike (one definition, `current_version_recipients`),
-        // and the members still waiting for their first post-quantum records.
-        let secret_recipients = self
-            .secrets
-            .current_version_recipients()
-            .chain(self.secrets.awaiting_post_quantum_recipients());
+        // v1 and v2 blobs alike (one definition, `current_version_recipients`).
+        let secret_recipients = self.secrets.current_version_recipients();
         // A held id's record, as `members_by_member_id` of the held records
         // gives it: every record of a held id is held, so the last one.
         let record = |id: &MemberId| {
@@ -1602,12 +1598,8 @@ impl ChatRoomStateV1 {
             );
             dms.participants_of_surviving_dms(owner_id, &members_now, enforced_banned_ids)
         };
-        // v1 and v2 blobs alike (one definition, `current_version_recipients`),
-        // and the members still waiting for their first post-quantum records.
-        let secret_recipients = self
-            .secrets
-            .current_version_recipients()
-            .chain(self.secrets.awaiting_post_quantum_recipients());
+        // v1 and v2 blobs alike (one definition, `current_version_recipients`).
+        let secret_recipients = self.secrets.current_version_recipients();
 
         let members_by_id = self.members.members_by_member_id();
         let mut required_ids: HashSet<MemberId> = message_authors
@@ -4548,22 +4540,6 @@ mod tests {
             },
             &owner_sk,
         );
-        // The v1 rotation was sealed in the X25519-only form, which always
-        // includes the owner's own blob. (A member left out of a rotation
-        // sealed after the post-quantum switch, while holding the switch
-        // version, is the case `awaiting_post_quantum_recipients` keeps:
-        // `quiet_member_waiting_for_post_quantum_records_is_kept`.)
-        let owner_v1 = crate::room_state::secret::AuthorizedEncryptedSecretForMember::new(
-            crate::room_state::secret::EncryptedSecretForMemberV1 {
-                member_id: owner_id,
-                secret_version: 1,
-                ciphertext: vec![0u8; 16],
-                nonce: [0u8; 12],
-                sender_ephemeral_public_key: [0u8; 32],
-                provider: owner_id,
-            },
-            &owner_sk,
-        );
 
         let config = Configuration {
             max_members: 10,
@@ -4580,7 +4556,7 @@ mod tests {
             secrets: crate::room_state::secret::RoomSecretsV1 {
                 current_version: 1,
                 versions: vec![v1_record],
-                encrypted_secrets: vec![authorized_secret_v0, owner_v1],
+                encrypted_secrets: vec![authorized_secret_v0],
                 encrypted_secrets_v2: Default::default(),
                 member_key_wraps: Default::default(),
             },

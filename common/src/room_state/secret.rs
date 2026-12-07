@@ -517,39 +517,6 @@ impl RoomSecretsV1 {
             .retain(|s| !v2_pairs.contains(&(s.secret.secret_version, s.secret.member_id)));
     }
 
-    /// The members still waiting for their first post-quantum records: a v1
-    /// blob at the newest version any v1 blob is held for, and no key wrap.
-    /// `post_apply_cleanup` does not prune them for inactivity, as it does
-    /// not prune [`Self::current_version_recipients`] (freenet/river#43).
-    ///
-    /// No client seals a v1 blob after the post-quantum switch, so that
-    /// newest version is the one current at the switch, and these are the
-    /// members who held the room's secret then. A rotation after the switch
-    /// reaches only members with a published key, so without this a quiet
-    /// member whose app has not updated yet would be pruned, and a pruned
-    /// member of a private room cannot rejoin by posting (posting needs the
-    /// current secret). Once their app publishes its key, the owner's
-    /// back-fill gives them a wrap and every version, and this no longer
-    /// applies. Before the switch the newest v1 version is the current one,
-    /// so this adds no one beyond `current_version_recipients`.
-    pub fn awaiting_post_quantum_recipients(&self) -> impl Iterator<Item = MemberId> + '_ {
-        let newest_v1 = self
-            .encrypted_secrets
-            .iter()
-            .map(|s| s.secret.secret_version)
-            .max();
-        let wrapped: HashSet<MemberId> = self
-            .member_key_wraps
-            .iter()
-            .map(|w| w.wrap.member_id)
-            .collect();
-        self.encrypted_secrets
-            .iter()
-            .filter(move |s| Some(s.secret.secret_version) == newest_v1)
-            .map(|s| s.secret.member_id)
-            .filter(move |id| !wrapped.contains(id))
-    }
-
     /// The members holding a secret blob of either version at the current
     /// secret version: `post_apply_cleanup` does not prune them for
     /// inactivity (private-rooms.md, issue #110).
