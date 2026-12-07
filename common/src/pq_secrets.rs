@@ -235,19 +235,26 @@ pub fn secrets_for_member(
     let member_id = MemberId::from(&member_sk.verifying_key());
     let mut out = BTreeMap::new();
     // Normalized state holds one wrap per member, but a state not yet
-    // normalized can hold a stale one first: take the first that opens.
-    let shared = secrets
+    // normalized can hold a stale one beside it. Opening a wrap does not tell
+    // them apart (ML-KEM's implicit rejection yields a wrong key, not an
+    // error), so every wrap is tried and each blob's AEAD decides.
+    for w in secrets
         .member_key_wraps
         .iter()
         .filter(|w| w.wrap.member_id == member_id)
-        .find_map(|w| open_member_key_wrap(member_sk, owner_vk, &w.wrap).ok());
-    if let Some(shared) = &shared {
+    {
+        let Ok(shared) = open_member_key_wrap(member_sk, owner_vk, &w.wrap) else {
+            continue;
+        };
         for b in secrets
             .encrypted_secrets_v2
             .iter()
             .filter(|b| b.secret.member_id == member_id)
         {
-            if let Ok(s) = open_secret_v2(shared, owner_vk, &b.secret) {
+            if out.contains_key(&b.secret.secret_version) {
+                continue;
+            }
+            if let Ok(s) = open_secret_v2(&shared, owner_vk, &b.secret) {
                 out.insert(b.secret.secret_version, s);
             }
         }
@@ -541,6 +548,38 @@ mod tests {
         );
         // Another member's key opens nothing.
         assert!(secrets_for_member(&sk(3), &owner.verifying_key(), &state).is_empty());
+    }
+
+    /// A state not yet normalized can hold a second wrap for the member with
+    /// the same key digest ahead of the good one. Opening it "succeeds" with
+    /// a wrong key (ML-KEM implicit rejection), so the reader must not stop
+    /// at the first wrap that opens.
+    #[test]
+    fn a_damaged_wrap_ahead_of_the_good_one_does_not_hide_the_secrets() {
+        let (owner, m) = (sk(1), sk(2));
+        let secrets_by_version: BTreeMap<_, _> = [(0, [7u8; 32]), (3, [9u8; 32])].into();
+        let key = pk(&m);
+        let d = build_distribution(
+            &owner,
+            &secrets_by_version,
+            &[(id(&m), Some(&key))],
+            &RoomSecretsV1::default(),
+        );
+        let mut damaged = d.wraps[0].clone();
+        damaged.wrap.kem_ciphertext[40] ^= 0xff;
+        assert!(
+            open_member_key_wrap(&m, &owner.verifying_key(), &damaged.wrap).is_ok(),
+            "the premise: a damaged wrap still opens, to a wrong key"
+        );
+        let state = RoomSecretsV1 {
+            member_key_wraps: vec![damaged, d.wraps[0].clone()],
+            encrypted_secrets_v2: d.blobs,
+            ..Default::default()
+        };
+        assert_eq!(
+            secrets_for_member(&m, &owner.verifying_key(), &state),
+            secrets_by_version
+        );
     }
 
     #[test]
