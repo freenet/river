@@ -28,6 +28,8 @@ on:
       - 'ui/src/util/share-link-vectors.json'
       - 'ui/src/util/confusable.rs'
       - 'ui/src/util/display_name.rs'
+      # The desktop's open-admission policy is checked against the web UI's.
+      - 'ui/src/util/open_admission.rs'
       - 'ui/src/components/conversation/emoji_picker.rs'
       - 'ui/public/contracts/chat_delegate.wasm'
       - 'ui/public/contracts/room_contract.wasm'
@@ -56,6 +58,8 @@ on:
       - 'ui/src/util/share-link-vectors.json'
       - 'ui/src/util/confusable.rs'
       - 'ui/src/util/display_name.rs'
+      # The desktop's open-admission policy is checked against the web UI's.
+      - 'ui/src/util/open_admission.rs'
       - 'ui/src/components/conversation/emoji_picker.rs'
       - 'ui/public/contracts/chat_delegate.wasm'
       - 'ui/public/contracts/room_contract.wasm'
@@ -255,6 +259,8 @@ jobs:
           export VK_ICD_FILENAMES="$icd"
           echo "Using $icd"
           cargo build --locked -p river-desktop
+          # The app offers Anyone can join (create dialog and room details), as the web UI does.
+          scripts/check-open-admission.sh target/debug/river
           mkdir -p snapshots
           scenes=$(./target/debug/river --list-scenes)
           test -n "$scenes"

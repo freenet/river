@@ -862,3 +862,67 @@ fn invitation_link_routes_contract_urls_through_freenet_org_open() {
         format!("{local}?invitation={too_long}")
     );
 }
+
+/// "Anyone can join" at creation puts the web UI's default policy in the room's first signed
+/// configuration (and raises the ban list to what an open room needs); a private room is never
+/// opened, whatever is asked.
+#[test]
+fn a_new_room_anyone_can_join_has_the_web_uis_default_policy() {
+    use crate::rooms::open_admission::{
+        DEFAULT_DIFFICULTY_BITS, DEFAULT_MAX_PROVISIONAL, DEFAULT_MAX_PROVISIONAL_BANS,
+        MIN_USER_BANS_WHEN_OPEN,
+    };
+    let owner = SigningKey::from_bytes(&[46; 32]);
+    let plan = new_room_with(owner.clone(), "Open club", "Ada", false, true).unwrap();
+    let state = &plan.room.room_state;
+    let config = &state.configuration.configuration;
+    let policy = config.public_admission.as_ref().expect("an open room");
+    assert_eq!(policy.max_provisional, DEFAULT_MAX_PROVISIONAL);
+    assert_eq!(policy.max_provisional_bans, DEFAULT_MAX_PROVISIONAL_BANS);
+    assert_eq!(
+        policy.max_provisional_messages,
+        crate::rooms::open_admission::default_max_provisional_messages(config.max_recent_messages)
+    );
+    assert!(!policy.listed);
+    assert_eq!(
+        policy.pow.as_ref().map(|p| p.difficulty_bits),
+        Some(DEFAULT_DIFFICULTY_BITS)
+    );
+    assert!(config.max_user_bans >= MIN_USER_BANS_WHEN_OPEN);
+    // Signed by the owner and accepted by the room's own checks.
+    let params = river_core::room_state::ChatRoomParametersV1 {
+        owner: owner.verifying_key(),
+    };
+    state.verify(state, &params).unwrap();
+    // What was PUT is the same room.
+    let put: river_core::room_state::ChatRoomStateV1 =
+        ciborium::de::from_reader(&plan.state[..]).unwrap();
+    assert_eq!(
+        put.configuration.configuration.public_admission,
+        config.public_admission
+    );
+
+    // Not asked: no policy, as before.
+    let closed = new_room(SigningKey::from_bytes(&[47; 32]), "Club", "Ada", false).unwrap();
+    assert!(
+        closed
+            .room
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none()
+    );
+    // A private room is never opened.
+    let private =
+        new_room_with(SigningKey::from_bytes(&[48; 32]), "Club", "Ada", true, true).unwrap();
+    assert!(
+        private
+            .room
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none()
+    );
+}

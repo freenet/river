@@ -2522,7 +2522,8 @@ fn nothing_prints_a_nickname() {
             Action::CreateRoom {
                 name: "r".into(),
                 nickname: secret.into(),
-                private: false
+                private: false,
+                anyone_can_join: false,
             }
         ),
         format!(
@@ -6238,5 +6239,96 @@ fn a_refused_rejoin_retried_after_a_raise_waits_for_a_proof_and_cancel_stops_it(
     assert!(
         !ob.solving(&room.stored.owner_vk),
         "cancelled stays cancelled"
+    );
+}
+
+/// "Anyone can join" from the room details: opening signs the web UI's default policy into the
+/// owner's next configuration (the contract takes it), opening again keeps the policy and its
+/// epoch, and closing takes it out.
+#[test]
+fn the_owner_opens_a_public_room_to_anyone_and_closes_it() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let held = room.stored.room_state.configuration.configuration.clone();
+    assert!(held.public_admission.is_none());
+    let mut outbox = outbox();
+    let admission = |on| Action::SetRoomDetails {
+        edit: ConfigEdit {
+            admission: Some(on),
+            ..ConfigEdit::default()
+        },
+    };
+    assert!(outbox.command(&room, admission(true)));
+    let delta = next(&mut outbox, &room, Instant::now()).expect("an update goes out");
+    let config = the_config(&delta);
+    let c = &config.configuration;
+    assert_eq!(c.configuration_version, held.configuration_version + 1);
+    let policy = c.public_admission.as_ref().expect("a policy");
+    assert_eq!(
+        policy.max_provisional,
+        crate::rooms::open_admission::DEFAULT_MAX_PROVISIONAL
+    );
+    assert_eq!(
+        policy.pow.as_ref().map(|p| p.difficulty_bits),
+        Some(crate::rooms::open_admission::DEFAULT_DIFFICULTY_BITS)
+    );
+    assert!(c.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+    // Nothing else moved.
+    assert_eq!(c.display, held.display);
+    assert_eq!(c.max_members, held.max_members);
+    let state = through_the_contract(&room, &delta);
+    assert_eq!(state.configuration, config);
+    assert!(outbox.answered(&mut room, Ok(())));
+    assert!(outbox.view(&room, &minutes).details.open);
+
+    // Opening an open room again keeps its policy (the epoch of proofs in progress).
+    let before = room
+        .stored
+        .room_state
+        .configuration
+        .configuration
+        .public_admission
+        .clone();
+    assert!(outbox.command(&room, admission(true)));
+    if let Some(delta) = next(&mut outbox, &room, Instant::now()) {
+        assert_eq!(the_config(&delta).configuration.public_admission, before);
+        assert!(outbox.answered(&mut room, Ok(())));
+    }
+
+    // Closing.
+    assert!(outbox.command(&room, admission(false)));
+    let delta = next(&mut outbox, &room, Instant::now()).expect("an update goes out");
+    let config = the_config(&delta);
+    assert!(config.configuration.public_admission.is_none());
+    through_the_contract(&room, &delta);
+    assert!(outbox.answered(&mut room, Ok(())));
+    assert!(!outbox.view(&room, &minutes).details.open);
+}
+
+/// A private room is never opened from here, even by a queued change; it can always be closed.
+#[test]
+fn a_private_room_is_not_opened() {
+    let f = Fixture::new();
+    let room = owner_private(&f);
+    let mut outbox = outbox();
+    outbox.command(
+        &room,
+        Action::SetRoomDetails {
+            edit: ConfigEdit {
+                admission: Some(true),
+                ..ConfigEdit::default()
+            },
+        },
+    );
+    assert!(next(&mut outbox, &room, Instant::now()).is_none());
+    let view = outbox.view(&room, &minutes);
+    assert!(
+        view.details
+            .pending
+            .as_ref()
+            .and_then(|p| p.failed.as_deref())
+            .is_some_and(|w| w.ends_with(crate::rooms::open_admission::ONLY_PUBLIC)),
+        "{:?}",
+        view.details.pending
     );
 }

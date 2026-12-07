@@ -186,6 +186,10 @@ jobs:
             echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
             exit 1
           fi
+      # The release build offers Anyone can join (create dialog and room details), as the
+      # published web UI does (scripts/check-release-bundle-open-admission.sh).
+      - name: Check the build has Anyone can join
+        run: scripts/check-open-admission.sh target/release/river
       - name: Validate org.freenet.River.desktop
         run: desktop-file-validate desktop/packaging/linux/org.freenet.River.desktop
       - name: Package

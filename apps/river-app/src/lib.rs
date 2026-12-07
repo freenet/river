@@ -5009,6 +5009,58 @@ mod tests {
                     name: "Book club".into(),
                     nickname: "Ada".into(),
                     private: true,
+                    anyone_can_join: false,
+                },
+            }]
+        );
+    }
+
+    /// The create dialog offers "Anyone can join" by default (unticked, as in the web UI), hides
+    /// it for a private room, asks before creating an open room, and asks for the policy.
+    #[test]
+    fn the_create_dialog_offers_anyone_can_join_and_asks_first() {
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        press(&mut rt, "create-room");
+        assert!(
+            rt.find("room-anyone-can-join").is_some(),
+            "offered by default"
+        );
+        assert!(!rt.state.chat.form.anyone_can_join, "unticked by default");
+        // Private hides it and clears it.
+        press(&mut rt, "room-anyone-can-join");
+        assert!(rt.state.chat.form.anyone_can_join);
+        press(&mut rt, "room-private");
+        assert!(rt.find("room-anyone-can-join").is_none());
+        assert!(!rt.state.chat.form.anyone_can_join);
+        press(&mut rt, "room-private");
+        press(&mut rt, "room-anyone-can-join");
+        assert!(rt.find("room-anyone-can-join").is_some());
+        rt.update(|s, _| {
+            s.chat.form.name.replace_text("Open club");
+            s.chat.form.nickname.replace_text("Ada");
+        });
+        press(&mut rt, "form-submit");
+        assert!(
+            rt.find("room-anyone-can-join-confirm").is_some(),
+            "asked first"
+        );
+        assert!(rt.state.chat.outgoing.is_empty());
+        press(&mut rt, "room-anyone-can-join-back");
+        assert!(rt.find("room-anyone-can-join-confirm").is_none());
+        assert!(rt.state.chat.outgoing.is_empty());
+        press(&mut rt, "form-submit");
+        press(&mut rt, "room-anyone-can-join-create");
+        assert!(rt.find("create-room-dialog").is_none(), "the dialog closes");
+        assert_eq!(
+            rt.state.chat.outgoing,
+            [rooms::Command {
+                room: String::new(),
+                action: rooms::Action::CreateRoom {
+                    name: "Open club".into(),
+                    nickname: "Ada".into(),
+                    private: false,
+                    anyone_can_join: true,
                 },
             }]
         );

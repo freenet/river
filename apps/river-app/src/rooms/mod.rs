@@ -75,6 +75,7 @@ pub mod leave;
 #[cfg(test)]
 mod link_tests;
 pub mod modes;
+pub mod open_admission;
 pub mod order;
 pub mod outbox;
 pub mod purge_record;

@@ -284,10 +284,21 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     Checkbox::new(chat.form.private)
                         .label("Private room")
                         .description("Messages and names are encrypted for members only.")
-                        .on_toggle(|s: &mut RiverApp| s.chat.form.private = !s.chat.form.private)
+                        .on_toggle(|s: &mut RiverApp| s.chat.toggle_create_private())
                         .build(k)
                         .key("room-private"),
                 );
+            // The policy is inert in a private room, so the control is not offered there (the
+            // web UI's create dialog).
+            if !chat.form.private {
+                let mut open = Checkbox::new(chat.form.anyone_can_join)
+                    .label("Anyone can join (needs moderation)")
+                    .on_toggle(|s: &mut RiverApp| s.chat.toggle_create_anyone_can_join());
+                if chat.form.anyone_can_join {
+                    open = open.description(crate::rooms::open_admission::ANYONE_CAN_JOIN_WARNING);
+                }
+                body = body.child(open.build(k).key("room-anyone-can-join"));
+            }
         }
         DialogKind::Join => {
             body = body.child(join_code_field(chat, k));
@@ -434,6 +445,43 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             .build(k)
             .key("form-submit"),
     };
+    // Create with "Anyone can join" asks first, with what an unwatched open room risks.
+    if kind == DialogKind::Create && chat.form.confirming_open && chat.form.anyone_can_join {
+        let ask = dk::notice(
+            dk::NoticeKind::Warning,
+            "room-anyone-can-join-confirm",
+            vec![
+                label(
+                    crate::rooms::open_admission::TURN_ON_CONFIRMATION,
+                    st::SMALL,
+                    st::palette().text,
+                )
+                .wrap()
+                .w_full()
+                .key("room-anyone-can-join-confirm-text"),
+            ],
+        );
+        let buttons = dk::footer(
+            Vec::new(),
+            vec![
+                dk::quiet_button(
+                    k,
+                    "Back",
+                    "room-anyone-can-join-back",
+                    |s: &mut RiverApp| s.chat.back_from_open_confirm(),
+                ),
+                dk::danger_button(
+                    k,
+                    "Create room anyone can join",
+                    "room-anyone-can-join-create",
+                    |s: &mut RiverApp| s.chat.submit_create(),
+                ),
+            ],
+        );
+        return body
+            .footer(col().w_full().gap(8.0).child(ask).child(buttons))
+            .build(k, layer);
+    }
     body.footer(dk::footer(
         Vec::new(),
         vec![

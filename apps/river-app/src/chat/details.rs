@@ -23,6 +23,12 @@
 //! - The owner of a private room has "Rotate" beside the secret version, as in the web UI
 //!   ([`Action::RotateSecret`], [`crate::rooms::bans`]).
 //!
+//! - The owner of a public room has "Anyone can join (needs moderation)", as in the web UI's
+//!   `AnyoneCanJoinField`: ticking or unticking it asks first (the web UI's words), then sends
+//!   that one change at once, apart from Save, built on the configuration the room holds when it
+//!   is signed ([`crate::rooms::open_admission`]). Closing is always offered while the room is
+//!   open. The web UI's raid controls ("Make joining harder") are not here yet.
+//!
 //! Privacy is shown, never changed: the web UI cannot change it either.
 
 use rune::{El, TextEdit, col, el, icon, row};
@@ -75,6 +81,10 @@ pub struct DetailsForm {
     pub limits_open: bool,
     /// The "Technical details" fold-out is open. It starts closed.
     pub technical_open: bool,
+    /// "Anyone can join" was ticked (`Some(true)`) or unticked (`Some(false)`): the question is
+    /// showing. Nothing is signed until it is confirmed; a room that already is as asked (changed
+    /// elsewhere) withdraws it.
+    pub admission_ask: Option<bool>,
 }
 
 /// The limits as the form lists them.
@@ -121,6 +131,7 @@ impl DetailsForm {
             leaving: false,
             limits_open: false,
             technical_open: false,
+            admission_ask: None,
         }
     }
 }
@@ -345,6 +356,73 @@ impl Chat {
         }
     }
 
+    /// "Anyone can join" was ticked or unticked: ask before anything is signed.
+    pub fn ask_admission(&mut self, on: bool) {
+        let Some(open) = self.room().map(|r| r.details.open) else {
+            return;
+        };
+        if let Some(form) = &mut self.details {
+            form.admission_ask = (on != open).then_some(on);
+        }
+    }
+
+    /// Back from the "Anyone can join" question: nothing was changed.
+    pub fn cancel_admission(&mut self) {
+        if let Some(form) = &mut self.details {
+            form.admission_ask = None;
+        }
+    }
+
+    /// Whether the "Anyone can join" question can be confirmed now: the owner can sign here,
+    /// and no change to the details is on its way.
+    fn can_send_admission(&self) -> bool {
+        self.can_save_details()
+            && self
+                .room()
+                .and_then(|r| r.details.pending.as_ref())
+                .is_none_or(|p| p.failed.is_some())
+    }
+
+    /// The owner confirmed opening or closing the room: that one change goes at once, apart
+    /// from the fields Save sends, and the dialog stays open (the web UI's `AnyoneCanJoinField`).
+    /// A question the room has already answered (changed elsewhere) sends nothing.
+    pub fn confirm_admission(&mut self) {
+        let Some(on) = self.details.as_ref().and_then(|f| f.admission_ask) else {
+            return;
+        };
+        if !self.can_send_admission() || self.details.as_ref().is_some_and(|f| f.leaving) {
+            return;
+        }
+        if let Some(form) = &mut self.details {
+            form.admission_ask = None;
+        }
+        let Some(room) = self.room() else {
+            return;
+        };
+        let key = room.key.clone();
+        if room.details.open == on
+            || !crate::rooms::open_admission::show_edit_control(
+                room.private,
+                room.details.editable == Editable::Yes,
+                room.details.open,
+            )
+        {
+            return;
+        }
+        let edit = ConfigEdit {
+            admission: Some(on),
+            ..ConfigEdit::default()
+        };
+        match self.source {
+            Source::Example => {
+                if let Some(room) = self.room_mut() {
+                    apply_in_memory(room, &edit);
+                }
+            }
+            Source::Node(_) => self.emit(key, Action::SetRoomDetails { edit }),
+        }
+    }
+
     fn send_details(&mut self, edit: ConfigEdit) {
         let Some(key) = self.room().map(|r| r.key.clone()) else {
             return;
@@ -488,6 +566,7 @@ fn edit_is_shown(d: &Details, edit: &ConfigEdit) -> bool {
             .as_ref()
             .is_none_or(|n| n.trim() == d.description_source.trim())
         && sent.iter().zip(held).all(|(s, h)| s.is_none_or(|s| s == h))
+        && edit.admission.is_none_or(|on| on == d.open)
 }
 
 /// An example room's details changed in memory, as the node would show them.
@@ -513,6 +592,16 @@ fn apply_in_memory(room: &mut Room, edit: &ConfigEdit) {
     ] {
         if let Some(n) = new {
             *field = n;
+        }
+    }
+    if let Some(on) = edit.admission {
+        d.open = on;
+        d.open_no_pow = false;
+        if on {
+            d.limits.max_user_bans = d
+                .limits
+                .max_user_bans
+                .max(crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
         }
     }
 }
@@ -1040,6 +1129,83 @@ fn secret_version(d: &Details, form: &DetailsForm, p: &Palette, k: &Kit) -> El {
     label_value("details-secret", "Secret version", version, p)
 }
 
+/// Said when an open room's policy has no proof of work (the web UI's words).
+pub const NO_POW: &str =
+    "This room's policy has no proof-of-work set, so nobody can join by solving a puzzle.";
+
+/// The owner's "Anyone can join (needs moderation)" (the web UI's `AnyoneCanJoinField`): the
+/// checkbox, the warning while it is on, and the question that ticking or unticking it asks.
+fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k: &Kit) -> El {
+    use crate::rooms::open_admission::{
+        ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
+    };
+    let mut check = rune_kit::Checkbox::new(d.open)
+        .label("Anyone can join (needs moderation)")
+        .on_toggle(|s: &mut RiverApp| {
+            let open = s.chat.room().is_some_and(|r| r.details.open);
+            s.chat.ask_admission(!open)
+        });
+    if d.open {
+        check = check.description(ANYONE_CAN_JOIN_WARNING);
+    }
+    let mut field = col()
+        .key("details-anyone-can-join-field")
+        .w_full()
+        .gap(8.0)
+        .child(check.build(k).key("details-anyone-can-join"));
+    if d.open_no_pow {
+        field = field.child(
+            label(NO_POW, st::SMALL, p.text_muted)
+                .wrap()
+                .w_full()
+                .key("details-anyone-can-join-no-pow"),
+        );
+    }
+    // A question the room has already answered (changed elsewhere) is not shown.
+    if let Some(on) = form.admission_ask.filter(|on| *on != d.open) {
+        let mut confirm = dk::danger_button(
+            k,
+            if on { "Let anyone join" } else { "Turn off" },
+            "details-anyone-can-join-confirm-button",
+            |s: &mut RiverApp| s.chat.confirm_admission(),
+        );
+        if !chat.can_send_admission() || form.leaving {
+            confirm = confirm.disabled(true).opacity(0.45);
+        }
+        field = field.child(notice(
+            NoticeKind::Warning,
+            "details-anyone-can-join-confirm",
+            vec![
+                label(
+                    if on {
+                        TURN_ON_CONFIRMATION
+                    } else {
+                        TURN_OFF_CONFIRMATION
+                    },
+                    st::SMALL,
+                    p.text,
+                )
+                .wrap()
+                .w_full()
+                .key("details-anyone-can-join-confirm-text"),
+                dk::footer(
+                    Vec::new(),
+                    vec![
+                        dk::quiet_button(
+                            k,
+                            "Cancel",
+                            "details-anyone-can-join-cancel",
+                            |s: &mut RiverApp| s.chat.cancel_admission(),
+                        ),
+                        confirm,
+                    ],
+                ),
+            ],
+        ));
+    }
+    field
+}
+
 /// "Leave room": a danger action, set apart from the rest of the dialog.
 fn leave_button(k: &Kit) -> El {
     dk::danger_outline_button(k, "Leave room", "details-leave", |s: &mut RiverApp| {
@@ -1231,6 +1397,9 @@ pub(super) fn details_modal(
         facts = facts.child(secret_version(d, form, &p, k));
     }
     body = body.child(facts);
+    if crate::rooms::open_admission::show_edit_control(room.private, editable, d.open) {
+        body = body.child(admission_field(chat, d, form, &p, k));
+    }
 
     if editable {
         body = body

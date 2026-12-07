@@ -199,6 +199,8 @@ pub enum Action {
         name: String,
         nickname: String,
         private: bool,
+        /// Open to anyone who solves the proof of work ("Anyone can join"); public rooms only.
+        anyone_can_join: bool,
     },
     /// Join the room a pasted invite code or link invites to. `room` is empty.
     Join {
@@ -344,11 +346,17 @@ impl std::fmt::Debug for Action {
                 .field("edit", edit)
                 .finish(),
             Action::Invite => f.write_str("Invite"),
-            Action::CreateRoom { name, private, .. } => f
+            Action::CreateRoom {
+                name,
+                private,
+                anyone_can_join,
+                ..
+            } => f
                 .debug_struct("CreateRoom")
                 .field("name", name)
                 .field("nickname", &"<hidden>")
                 .field("private", private)
+                .field("anyone_can_join", anyone_can_join)
                 .finish(),
             Action::Join { code, .. } => f
                 .debug_struct("Join")
@@ -437,6 +445,11 @@ pub struct ConfigEdit {
     pub max_nickname_size: Option<usize>,
     pub max_room_name: Option<usize>,
     pub max_room_description: Option<usize>,
+    /// Open admission ("Anyone can join") switched on (`Some(true)`, with the web UI's default
+    /// policy, [`super::open_admission::apply_admission`]) or off (`Some(false)`). Applied to
+    /// the configuration the room holds when it is signed, as the web UI does: switching on a
+    /// room that is already open keeps its policy (and its proof-of-work epoch).
+    pub admission: Option<bool>,
 }
 
 impl ConfigEdit {
@@ -457,6 +470,7 @@ impl ConfigEdit {
             max_nickname_size: self.max_nickname_size.or(older.max_nickname_size),
             max_room_name: self.max_room_name.or(older.max_room_name),
             max_room_description: self.max_room_description.or(older.max_room_description),
+            admission: self.admission.or(older.admission),
         }
     }
 
@@ -643,6 +657,7 @@ impl std::fmt::Debug for ConfigEdit {
             .field("max_nickname_size", &self.max_nickname_size)
             .field("max_room_name", &self.max_room_name)
             .field("max_room_description", &self.max_room_description)
+            .field("admission", &self.admission)
             .finish()
     }
 }
@@ -1569,6 +1584,17 @@ fn build_config(
         next.display.description = (!description.is_empty()).then(|| seal(description));
     }
     edit.apply_limits(&mut next);
+    if let Some(on) = edit.admission {
+        // Opening is refused for a private room; closing is always allowed.
+        if !super::open_admission::open_allowed(
+            on,
+            next.public_admission.is_some(),
+            &next.privacy_mode,
+        ) {
+            return Err(super::open_admission::ONLY_PUBLIC.into());
+        }
+        super::open_admission::apply_admission(&mut next, on);
+    }
     let params = room.params();
     next.normalize_for_signing(held, &params);
     if let Some(why) = next.signing_refusal(&params) {

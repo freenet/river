@@ -435,6 +435,8 @@ fn with_details(mut room: Room) -> Room {
             RotateOffer::No
         },
         rotation: None,
+        open: false,
+        open_no_pow: false,
     };
     room
 }
