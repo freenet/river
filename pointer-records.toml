@@ -74,17 +74,17 @@ wasm_path = "ui/public/contracts/room_contract.wasm"
 # (author_verifying_key ‖ app_id); recorded here so a human can check it and
 # so the gate can catch a derivation that has drifted.
 pointer_key = "Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az"
-version = 20
-code_hash = "b323d689e085b76603423adbd64d8c42faf5d82557266727734d044d2963f7c8"
-state = "00000014b323d689e085b76603423adbd64d8c42faf5d82557266727734d044d2963f7c82b9e80f3f9d0dfcc967a7a4e6ae5fe9e7a9dd37aa69803209bc89d299d60e72781ab19ebd85e54a1750400e01a25ad78676475b4c5aa7a6ebc54247c14a2ae0c"
+version = 21
+code_hash = "8c0379f77b65ea796445da4df0ff628d226c86f962ff8a374582b7a7d5d09bf7"
+state = "000000158c0379f77b65ea796445da4df0ff628d226c86f962ff8a374582b7a7d5d09bf7a477f54657572eb3fc1e0e316ed9fa59e36eaaf66cf3a938d7e6c597296aa414884004f7252855506dbfa98d5d4969e36bb5b7480fd860adb211775307d35b05"
 
 [[record]]
 app_id = "river.chat-delegate"
 wasm_path = "ui/public/contracts/chat_delegate.wasm"
 pointer_key = "6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu"
-version = 18
-code_hash = "61350058eaa3c9f208399c5d842b05223ccfce54864a3f48bdca16b8577280c0"
-state = "0000001261350058eaa3c9f208399c5d842b05223ccfce54864a3f48bdca16b8577280c0d7b413428bda5d55de28cd136091b6a211ab99281e375a962f26d32b65466252b2657301f80644ee6eac24e8208786df0c1a7a2d5c22295e78fc03cc5d0d4005"
+version = 19
+code_hash = "d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b"
+state = "00000013d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b0ab4f937ca393f708cfedde45736dd871babec0cfe548176f0863c324bfa8acbeec3691672e145f48a3bef9c26788d7037a4929e2aeb9a5f6b623b0ee0a8bd06"
 # SCOPE, and it matters most here. Resolving this pointer correctly tells you
 # the delegate's current key. It does NOT tell you that the user's secrets came
 # with it: delegate secrets only move when River's own UI has run on that user's
