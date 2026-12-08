@@ -98,9 +98,11 @@ fn main() {
         std::process::exit(update::host::run_cli());
     }
     // A headless run (`--snap`, `--tree`, `--script`, ...) gets a window with nothing behind
-    // it, so rendering a screen never probes for a node or installs anything.
+    // it, so rendering a screen never probes for a node or installs anything. Use
+    // `river_app::headless_app` so `.on_popup_menu` and blur dismissal stay wired in scripts
+    // without triggering `focus_changed` read-marking during snapshot runs.
     if rune::is_headless() {
-        rune::run(river_app::spec());
+        river_app::headless_app().run();
         return;
     }
     // A Windows river.exe started from outside its install folder offers to install itself

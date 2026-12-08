@@ -492,6 +492,21 @@ pub struct Chat {
     pub dm: dm_view::DmUi,
 }
 
+/// Snapshot of which chat dialog, overlay, sub-view, or composer mode is active for stale pop-up
+/// menu detection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PopupChatContext {
+    form: Option<DialogKind>,
+    overlays: u64,
+    mode: std::mem::Discriminant<Mode>,
+    mode_key: Option<String>,
+    member_modal: Option<(String, Option<i64>)>,
+    settings_section: settings::Section,
+    export_state: Option<(String, std::mem::Discriminant<identity::ExportState>)>,
+    zoom_percent: u16,
+    zoom_drawn: u16,
+}
+
 /// Where the open history is scrolled to: which scroll view reported it, its offset from the top
 /// in points, and the offset the arrow keys asked for that the view has not reported yet.
 #[derive(Default)]
@@ -1529,6 +1544,78 @@ impl Chat {
             || self.shortcuts_open
             || self.link_menu.is_some()
             || self.picker.is_some()
+    }
+
+    /// Fine-grained overlay, dialog, sub-view, and composer-mode snapshot used to dismiss a stale
+    /// Linux fallback context menu whenever the underlying chat surface changes.
+    pub(crate) fn popup_context(&self) -> PopupChatContext {
+        let mut overlays = 0u64;
+        let flags = [
+            self.export.is_some(),
+            self.dm.purge.confirming(),
+            self.invite_picker_open(),
+            self.node.form.is_some(),
+            self.node.form.as_ref().is_some_and(|f| f.confirm.is_some()),
+            self.member_modal.is_some(),
+            self.details.is_some(),
+            self.notify_dialog.is_some(),
+            self.switcher.is_some(),
+            self.status.open,
+            self.settings.open,
+            self.settings.in_section,
+            self.dnd.settings.schedule.is_some(),
+            self.overview,
+            self.shortcuts_open,
+            self.link_menu.is_some(),
+            self.room_menu.is_some(),
+            self.picker.is_some(),
+            self.members_overlay,
+            self.members_open,
+            self.narrow,
+            self.member_search.open,
+            self.search.is_some(),
+            self.emoji_open,
+            self.form.replace.is_some(),
+            self.form.confirming_open,
+            self.details.as_ref().is_some_and(|d| d.editing_description),
+            self.details.as_ref().is_some_and(|d| d.leaving),
+            self.details
+                .as_ref()
+                .is_some_and(|d| d.confirming.is_some()),
+            self.details.as_ref().is_some_and(|d| d.technical_open),
+            self.details
+                .as_ref()
+                .is_some_and(|d| d.admission_ask.is_some()),
+            self.deputy_confirm.is_some(),
+            self.ban_confirm.is_some(),
+        ];
+        debug_assert!(flags.len() <= u64::BITS as usize);
+        for (i, &on) in flags.iter().enumerate() {
+            if on {
+                overlays |= 1u64 << i;
+            }
+        }
+        let mode_key = match &self.mode {
+            Mode::Write => None,
+            Mode::Reply(k) | Mode::Edit { key: k, .. } | Mode::Delete(k) => Some(k.clone()),
+        };
+        PopupChatContext {
+            form: self.form.open,
+            overlays,
+            mode: std::mem::discriminant(&self.mode),
+            mode_key,
+            member_modal: self
+                .member_modal
+                .as_ref()
+                .map(|uid| (uid.clone(), self.member_modal_full)),
+            settings_section: self.settings.section,
+            export_state: self
+                .export
+                .as_ref()
+                .map(|e| (e.room.clone(), std::mem::discriminant(&e.state))),
+            zoom_percent: self.zoom.percent(),
+            zoom_drawn: self.zoom.drawn(),
+        }
     }
 
     /// Up and Down scroll the open history by a line, as they scroll a web page, while nothing

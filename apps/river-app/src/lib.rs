@@ -109,6 +109,24 @@ pub struct RiverApp {
     /// Set in the window a Windows `river.exe` opens to offer installing itself, which shows
     /// that screen instead of any other ([`self_install`]).
     self_install: Option<self_install::SelfInstall>,
+    /// Active in-window pop-up menu requested by Rune on platforms without native pop-up menus
+    /// (Linux). Always `None` on macOS and Windows, which show native menus instead.
+    pub(crate) popup_menu: Option<rune::PopupMenuRequest>,
+    /// Screen/room/DM/dialog snapshot captured when `popup_menu` opened so any room or screen
+    /// transition automatically dismisses a stale menu before it can act on the new view.
+    popup_menu_context: Option<PopupMenuContext>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PopupMenuContext {
+    self_install: Option<std::mem::Discriminant<self_install::Stage>>,
+    node_problem: bool,
+    setup: std::mem::Discriminant<Setup>,
+    access: std::mem::Discriminant<Access>,
+    rooms_shown: bool,
+    selected_room: Option<String>,
+    open_dm: Option<(String, String)>,
+    chat: chat::PopupChatContext,
 }
 
 /// How often the running node's version is looked at, to notice that it updated itself.
@@ -236,6 +254,8 @@ impl RiverApp {
             node_generation: 0,
             pending_save: None,
             self_install: None,
+            popup_menu: None,
+            popup_menu_context: None,
         }
     }
 
@@ -324,6 +344,8 @@ impl RiverApp {
             node_generation: link_generation,
             pending_save: None,
             self_install: None,
+            popup_menu: None,
+            popup_menu_context: None,
         }
     }
 
@@ -442,6 +464,59 @@ impl RiverApp {
         self
     }
 
+    /// Show an in-window pop-up menu requested by Rune on platforms without native pop-up menus
+    /// (Linux). Closes River's own link/room menus so only one context menu is open.
+    pub(crate) fn open_popup_menu(&mut self, req: rune::PopupMenuRequest) {
+        self.chat.link_menu = None;
+        self.chat.room_menu = None;
+        self.popup_menu_context = Some(self.current_popup_context());
+        self.popup_menu = Some(req);
+    }
+
+    /// Dismiss any active in-window pop-up menu and resolve Rune's pending popup request.
+    pub(crate) fn dismiss_popup_menu(&mut self, tx: &mut rune::Tx) {
+        let had = self.popup_menu.take().is_some();
+        let had_ctx = self.popup_menu_context.take().is_some();
+        if had || had_ctx {
+            tx.resolve_popup_menu(None);
+        }
+    }
+
+    fn current_popup_context(&self) -> PopupMenuContext {
+        PopupMenuContext {
+            self_install: self
+                .self_install
+                .as_ref()
+                .map(|i| std::mem::discriminant(&i.stage)),
+            node_problem: self.chat.node.problem.is_some(),
+            setup: std::mem::discriminant(&self.setup),
+            access: std::mem::discriminant(&self.access),
+            rooms_shown: self.rooms_shown(),
+            selected_room: self.chat.room().map(|r| r.key.clone()),
+            open_dm: self
+                .chat
+                .dm
+                .open_key()
+                .map(|(r, p)| (r.to_owned(), p.to_owned())),
+            chat: self.chat.popup_context(),
+        }
+    }
+
+    fn dismiss_stale_popup_menu(&mut self, tx: &mut Tx) -> bool {
+        if self.popup_menu.is_none() {
+            if self.popup_menu_context.take().is_some() {
+                tx.resolve_popup_menu(None);
+                return true;
+            }
+            return false;
+        }
+        if self.popup_menu_context.as_ref() != Some(&self.current_popup_context()) {
+            self.dismiss_popup_menu(tx);
+            return true;
+        }
+        false
+    }
+
     /// The window gained or lost focus.
     pub fn focus_changed(&mut self, focused: bool) {
         // Back in front from away: read again the rooms the node has said nothing about lately
@@ -454,6 +529,12 @@ impl RiverApp {
         }
         if self.focused && !focused {
             self.blurred_at = Some(std::time::Instant::now());
+        }
+        if !focused {
+            // Clear `popup_menu` immediately while intentionally leaving `popup_menu_context`
+            // populated when `focus_changed` is called directly (without `App::on_focus`'s `Tx`),
+            // so `dismiss_stale_popup_menu` resolves Rune's pending popup queue on the next frame.
+            self.popup_menu = None;
         }
         self.focused = focused;
         self.focus_known = true;
@@ -744,14 +825,16 @@ impl RiverApp {
     }
 
     /// Keep the window title and the notifier's unread count in step with the rooms. Runs at
-    /// the start of every frame, so it sees every change however it came about.
-    fn sync_unread(&mut self, tx: &mut Tx) {
+    /// the start of every frame, so it sees every change however it came about. Returns `true`
+    /// when it changed state read by `view()` (currently, dismissing a stale fallback pop-up menu).
+    fn sync_unread(&mut self, tx: &mut Tx) -> bool {
         self.sync_node_status(tx);
         self.sync_dnd(tx);
         self.chat.dm_sync(self.window_in_front());
         // Both run every frame, so neither is short-circuited away.
         self.chat.close_search_under_dialog();
         self.chat.close_member_search_if_hidden();
+        let popup_dismissed = self.dismiss_stale_popup_menu(tx);
         let (revealing, flashing) = (
             self.chat.apply_reveal(tx),
             self.chat.tick_flash(std::time::Instant::now()),
@@ -769,7 +852,7 @@ impl RiverApp {
         }
         self.sync_tray_menu();
         if !matches!(self.chat.source, chat::Source::Node(_)) {
-            return;
+            return popup_dismissed;
         }
         let now = std::time::Instant::now();
         self.flush_held(now);
@@ -786,6 +869,7 @@ impl RiverApp {
             self.reported_unread = Some(unread);
             self.notifier.set_unread(unread);
         }
+        popup_dismissed
     }
 
     /// What the tray menu lists besides the connection and the total: rows that add up to the
@@ -3330,24 +3414,32 @@ pub fn spec() -> AppSpec<RiverApp> {
         min_size: Some((640.0, 480.0)),
         setup: Some(load_logo),
         poll: Some(|s, _, tx| {
-            s.sync_unread(tx);
+            let popup_changed = s.sync_unread(tx);
             // A send nobody answered says so, on the clock's time and not on a frame count.
-            s.chat.dm_tick(std::time::Instant::now())
+            s.chat.dm_tick(std::time::Instant::now()) || popup_changed
         }),
         // Keys no focused control took, or any key while nothing has focus: Escape abandons a
         // reply or an edit even when the composer is not focused.
         on_key: Some(|s, ev, tx| {
-            if chat::switcher::is_chord(ev) && s.chat.switcher_chord(std::time::Instant::now()) {
-                return true;
-            }
-            if chat::search::is_chord(ev) && s.chat.search_chord() {
-                return true;
-            }
             // Ctrl+Q (Cmd+Q on a Mac) quits where the window's close button only hides it to
             // the tray, so a hidden River is never the only way out. It quits whatever dialog
             // is open: a dialog is no reason to keep a River running that someone is quitting.
             if ev.is_command('q') && s.chat.background.is_some() {
                 tx.quit();
+                return true;
+            }
+            // While a Linux fallback context menu is open, do not let global chords (switcher,
+            // search, zoom, settings), message history arrows, or dialog Escape fire behind it.
+            // Returning `false` lets Rune's `focus_key` handle menu navigation and modal Escape
+            // (including when focus is `None` because all items are disabled, rejecting modified
+            // Escape and consuming held-Escape repeats so they cannot spill into `chat.escape()`).
+            if s.popup_menu.is_some() {
+                return false;
+            }
+            if chat::switcher::is_chord(ev) && s.chat.switcher_chord(std::time::Instant::now()) {
+                return true;
+            }
+            if chat::search::is_chord(ev) && s.chat.search_chord() {
                 return true;
             }
             if s.chat.app_key(ev, tx) {
@@ -3364,9 +3456,29 @@ pub fn spec() -> AppSpec<RiverApp> {
 
 /// Build the live app: `init` receives the app's own handle so background work can report back.
 pub fn app(make: impl FnOnce(AppHandle<RiverApp>) -> RiverApp + 'static) -> rune::App<RiverApp> {
-    let app = rune::App::new(spec()).on_focus(|s, focused, _| s.focus_changed(focused));
+    let app = rune::App::new(spec())
+        .on_focus(|s, focused, tx| {
+            if !focused {
+                s.dismiss_popup_menu(tx);
+            }
+            s.focus_changed(focused);
+        })
+        .on_popup_menu(|s, req, _| s.open_popup_menu(req));
     let handle = app.handle();
     app.init(move || make(handle))
+}
+
+/// Build the headless tooling app (`--snap`, `--tree`, `--script`): wires the Linux pop-up menu
+/// fallback and blur dismissal without calling `focus_changed` (which would mark unread scene
+/// snapshots as read on headless startup).
+pub fn headless_app() -> rune::App<RiverApp> {
+    rune::App::new(spec())
+        .on_focus(|s, focused, tx| {
+            if !focused {
+                s.dismiss_popup_menu(tx);
+            }
+        })
+        .on_popup_menu(|s, req, _| s.open_popup_menu(req))
 }
 
 /// The window a Windows `river.exe` opens to offer installing itself, before (and instead of)
@@ -3382,7 +3494,13 @@ pub fn self_install_app(
         min_size: Some(SELF_INSTALL_SIZE),
         ..spec()
     };
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec)
+        .on_focus(|s, focused, tx| {
+            if !focused {
+                s.dismiss_popup_menu(tx);
+            }
+        })
+        .on_popup_menu(|s, req, _| s.open_popup_menu(req));
     let handle = app.handle();
     app.init(move || {
         let mut s = RiverApp::detached();
@@ -3399,7 +3517,17 @@ pub const SELF_INSTALL_SIZE: (f32, f32) = (560.0, 520.0);
 pub fn view(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
     // The theme of this frame: the Appearance setting, or the system's when it says so.
     chat::style::set_dark(s.chat.theme().dark(cx.system_dark()));
-    chat::zoom::apply(&s.chat, cx, |cx| screen(s, cx))
+    let mut frame = chat::zoom::apply(&s.chat, cx, |cx| screen(s, cx));
+    // Mount Rune's in-window pop-up menu fallback on the unscaled `FRAME` container above the
+    // zoomed screen so `PopupMenuRequest::point()` / `anchor_rect()` stay in 1:1 window points at
+    // every zoom level and render above every screen, modal dialog, and custom menu.
+    if let Some(req) = s.popup_menu.as_ref() {
+        let k = Kit::neutral(chat::style::is_dark());
+        let mut layer = Vec::new();
+        mount_popup_menu(req, &k, &mut layer);
+        frame = frame.children(layer);
+    }
+    frame
 }
 
 fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
@@ -3561,6 +3689,29 @@ fn screen(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
         ),
         layer,
     )
+}
+
+/// Mounts the active in-window pop-up menu requested by Rune (`App::on_popup_menu`) on the
+/// unscaled root `FRAME` container above every screen, dialog, and custom menu.
+fn mount_popup_menu(req: &rune::PopupMenuRequest, k: &Kit, layer: &mut Vec<El>) {
+    let _ = rune_kit::Menu::from_popup_menu(
+        "popup-menu-fallback",
+        req,
+        |s: &mut RiverApp, picked, tx: &mut rune::Tx| {
+            // Guard against a same-frame race where `run_frame_poll` (`dismiss_stale_popup_menu`)
+            // or `focus_changed(false)` already cleared `s.popup_menu` and queued
+            // `tx.resolve_popup_menu(None)`, or where an earlier queued action changed context
+            // before this stale menu click ran in `run_action_queue`.
+            if s.popup_menu.is_none() {
+                return;
+            }
+            let stale = s.popup_menu_context.as_ref() != Some(&s.current_popup_context());
+            s.popup_menu = None;
+            s.popup_menu_context = None;
+            tx.resolve_popup_menu(if stale { None } else { picked });
+        },
+    )
+    .build(k, layer);
 }
 
 /// The offer to install this `river.exe` for the user ([`self_install`]).

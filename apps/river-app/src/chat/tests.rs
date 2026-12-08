@@ -7018,9 +7018,9 @@ mod rune_bump {
         );
     }
 
-    /// Native pop-up menus stay enabled on macOS and Windows (and unsupported on Linux, where a
-    /// follow-up wires the in-window fallback), and River's `app(...)` builder does not opt into
-    /// in-window pop-up menus by default.
+    /// Native pop-up menus stay enabled on macOS and Windows (while Linux routes pop-up menus
+    /// through the `App::on_popup_menu` in-window fallback), and River's `app(...)` builder does
+    /// not opt into in-window pop-up menus by default.
     #[test]
     fn native_popup_menus_stay_enabled_on_macos_and_windows_by_default() {
         assert_eq!(
@@ -8733,4 +8733,1251 @@ fn anyone_can_join_waits_for_a_pending_change() {
         rt.state.chat.outgoing.is_empty(),
         "nothing sent over a failed change"
     );
+}
+
+mod context_menu_fallback {
+    use super::*;
+
+    fn live_app(board: &rune::clipboard::MemoryClipboard) -> Runtime<RiverApp> {
+        let mut rt = crate::app(|_| connected()).headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.use_clipboard(board);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        rt
+    }
+
+    fn right_click(rt: &mut Runtime<RiverApp>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click_with_frames(rt: &mut Runtime<RiverApp>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key:?}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        // Three frames cover the closing modal commit, deferred field-menu action, and async
+        // clipboard read delivery for Paste.
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn cmd_key(rt: &mut Runtime<RiverApp>, c: char) {
+        rt.key(KeyEvent {
+            key: Key::Command(c),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..rune::Mods::default()
+            },
+        });
+        // Two frames so async clipboard reads (Ctrl/Cmd+V) complete and apply.
+        rt.frame(0.1);
+        rt.frame(0.1);
+    }
+
+    fn press_escape(rt: &mut Runtime<RiverApp>) {
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn board_text(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
+        board.text().map(|s| s.to_string())
+    }
+
+    fn open_owner_details(rt: &mut Runtime<RiverApp>) {
+        rt.update(|s, _| {
+            let owned = s
+                .chat
+                .rooms()
+                .iter()
+                .find(|r| {
+                    r.members
+                        .iter()
+                        .any(|m| m.id == r.me && m.role == crate::chat::Role::Owner)
+                })
+                .expect("example data includes a room owned by self")
+                .key
+                .clone();
+            s.chat.select(&owned);
+            s.chat.open_details();
+            if let Some(form) = s.chat.details.as_mut() {
+                form.editing_description = true;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Right-clicking the composer opens the in-window fallback menu on Linux (Cut/Copy/Paste/
+    /// Select All, each acting on the field and closing the menu; Escape dismisses without
+    /// altering the draft), while macOS and Windows keep using native pop-up menus.
+    #[test]
+    fn composer_right_click_menu_cut_copy_paste_select_all_and_escape() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        type_text(&mut rt, "hello world");
+        rt.update(|s, _| {
+            s.chat.composer.anchor = 6;
+            s.chat.composer.focus = 11;
+        });
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("composer-field").expect("composer-field");
+        right_click(&mut rt, cx, cy);
+
+        if rune::popup_menu_supported() {
+            assert!(
+                rt.state.popup_menu.is_none(),
+                "native platforms must not open the in-window fallback menu"
+            );
+            assert!(
+                rt.popup_menu().is_some(),
+                "native platforms still queue Rune's native field menu"
+            );
+            return;
+        }
+
+        // Linux: in-window fallback mounts with Cut, Copy, Paste, Select All.
+        assert!(
+            rt.state.popup_menu.is_some(),
+            "Linux must deliver the field menu to App::on_popup_menu"
+        );
+        for item in [
+            "popup-menu-fallback-item-cut",
+            "popup-menu-fallback-item-copy",
+            "popup-menu-fallback-item-paste",
+            "popup-menu-fallback-item-select-all",
+        ] {
+            assert!(
+                rt.find(item).is_some(),
+                "expected fallback menu item {item} to be mounted"
+            );
+        }
+
+        // Copy selected "world" via mouse click across frames.
+        click_with_frames(&mut rt, "popup-menu-fallback-item-copy");
+        assert!(rt.state.popup_menu.is_none(), "Copy closes the menu");
+        assert!(rt.popup_menu().is_none(), "Copy resolves Rune's popup");
+        assert_eq!(board_text(&board).as_deref(), Some("world"));
+        assert_eq!(rt.state.chat.composer.text, "hello world");
+
+        // Overwrite clipboard first so Cut's clipboard write is non-vacuous.
+        board.set_text("stale");
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        click_with_frames(&mut rt, "popup-menu-fallback-item-cut");
+        assert!(rt.state.popup_menu.is_none(), "Cut closes the menu");
+        assert!(rt.popup_menu().is_none(), "Cut resolves Rune's popup");
+        assert_eq!(board_text(&board).as_deref(), Some("world"));
+        assert_eq!(rt.state.chat.composer.text, "hello ");
+
+        // Paste inserts clipboard text at the caret.
+        board.set_text("river");
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        click_with_frames(&mut rt, "popup-menu-fallback-item-paste");
+        assert!(rt.state.popup_menu.is_none(), "Paste closes the menu");
+        assert!(rt.popup_menu().is_none(), "Paste resolves Rune's popup");
+        assert_eq!(rt.state.chat.composer.text, "hello river");
+
+        // Select All selects the whole composer draft.
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        click_with_frames(&mut rt, "popup-menu-fallback-item-select-all");
+        assert!(rt.state.popup_menu.is_none(), "Select All closes the menu");
+        assert!(
+            rt.popup_menu().is_none(),
+            "Select All resolves Rune's popup"
+        );
+        assert_eq!(rt.state.chat.composer.selected(), "hello river");
+
+        // Escape dismisses the open context menu without changing the draft.
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        press_escape(&mut rt);
+        assert!(rt.state.popup_menu.is_none(), "Escape closes the menu");
+        assert!(rt.popup_menu().is_none(), "Escape resolves Rune's popup");
+        assert_eq!(rt.state.chat.composer.text, "hello river");
+    }
+
+    /// Right-clicking a TextInput inside an open modal dialog (Room Details editing) mounts the
+    /// Linux fallback menu above the dialog, acts on that field, and Escape closes only the
+    /// context menu while keeping the dialog open.
+    #[test]
+    fn dialog_text_input_right_click_menu_and_escape_keeps_dialog_open() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        open_owner_details(&mut rt);
+        assert!(rt.state.chat.details.is_some());
+        let expected_name = rt.state.chat.details.as_ref().unwrap().name.text.clone();
+        let (ix, iy) = rt
+            .find("details-name-input")
+            .expect("details-name-input inside Room details");
+        // Focus the input first, then right-click it.
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, ix, iy);
+
+        if rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+            return;
+        }
+
+        assert!(rt.state.popup_menu.is_some());
+        click_with_frames(&mut rt, "popup-menu-fallback-item-select-all");
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert!(
+            rt.state.chat.details.is_some(),
+            "picking from the menu leaves Room details open"
+        );
+
+        right_click(&mut rt, ix, iy);
+        assert!(rt.state.popup_menu.is_some());
+        click_with_frames(&mut rt, "popup-menu-fallback-item-copy");
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert_eq!(board_text(&board).as_deref(), Some(expected_name.as_str()));
+
+        // Escape closes ONLY the context menu, leaving Room details open.
+        right_click(&mut rt, ix, iy);
+        assert!(rt.state.popup_menu.is_some());
+        press_escape(&mut rt);
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert!(
+            rt.state.chat.details.is_some(),
+            "Escape on an open context menu must not close the underlying dialog"
+        );
+    }
+
+    /// Right-clicking selected message text on Linux opens the fallback menu with Copy enabled,
+    /// preserves the selection while the menu is open, and copies it to the clipboard on click.
+    #[test]
+    fn selected_message_text_right_click_copy_preserves_selection_and_copies() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        let msg = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.text.as_deref().is_some_and(|t| t.contains("invitation"))
+                    && e.rect[2] > 20.0
+                    && e.rect[3] > 10.0
+            })
+            .expect("rendered message text containing 'invitation'");
+        let (mx, my) = (
+            msg.rect[0] + msg.rect[2] / 3.0,
+            msg.rect[1] + msg.rect[3] / 2.0,
+        );
+        // Double-click to select a word in the message.
+        rt.pointer_move(mx, my);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.1);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.1);
+        let selected = rt
+            .selected_text()
+            .expect("double-clicking a message selects a word");
+        assert!(!selected.trim().is_empty());
+
+        right_click(&mut rt, mx, my);
+
+        if rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+            return;
+        }
+
+        assert!(
+            rt.state.popup_menu.is_some(),
+            "Linux opens the fallback selection menu"
+        );
+        assert_eq!(
+            rt.selected_text().as_deref(),
+            Some(selected.as_str()),
+            "opening the fallback menu keeps the message selection intact"
+        );
+        click_with_frames(&mut rt, "popup-menu-fallback-item-copy");
+        assert!(rt.state.popup_menu.is_none(), "Copy closes the menu");
+        assert!(rt.popup_menu().is_none(), "Copy resolves Rune's popup");
+        assert_eq!(board_text(&board).as_deref(), Some(selected.as_str()));
+
+        // Right-clicking unselected message text opens an all-disabled menu (focus is None);
+        // Up/Down must not fire `history_arrow` behind it, and plain Escape must still dismiss
+        // the menu via Rune's active modal handler without cancelling an active Reply/Edit mode.
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.selected_text().is_none());
+        let first_msg = rt
+            .state
+            .chat
+            .room()
+            .and_then(|r| r.messages.first().map(|m| m.key.clone()))
+            .expect("example room has a message");
+        rt.update(move |s, _| {
+            s.chat.mode = crate::chat::Mode::Reply(first_msg);
+        });
+        rt.frame(1.0 / 60.0);
+        let before_pending = rt.state.chat.history_pos.borrow().pending;
+        right_click(&mut rt, mx, my);
+        assert!(
+            rt.state.popup_menu.is_some(),
+            "right-clicking unselected selectable text still opens the fallback menu"
+        );
+        rt.key(KeyEvent {
+            key: rune::Key::Up,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.chat.history_pos.borrow().pending,
+            before_pending,
+            "Up arrow must not trigger history_arrow while an all-disabled fallback menu is open"
+        );
+        press_escape(&mut rt);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "Escape closes an all-disabled fallback menu even when nothing has focus"
+        );
+        assert!(rt.popup_menu().is_none());
+        assert!(
+            matches!(rt.state.chat.mode, crate::chat::Mode::Reply(_)),
+            "Escape on an all-disabled fallback menu must not cancel Reply mode behind it"
+        );
+    }
+
+    /// Non-owner Room Details room name (`details-name`) and `copy_field` values
+    /// (`details-public-link-value`) are selectable on every OS and support Copy via the Linux
+    /// fallback menu (and native queue on macOS/Windows).
+    #[test]
+    fn room_details_info_fields_are_selectable_and_copyable() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        rt.update(|s, _| {
+            let non_owner = s
+                .chat
+                .rooms()
+                .iter()
+                .find(|r| r.details.editable != crate::chat::model::Editable::Yes)
+                .map(|r| r.key.clone())
+                .expect("at least one non-owner example room");
+            s.chat.open_room(&non_owner);
+            s.chat.open_details();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        for key in ["details-name", "details-public-link-value"] {
+            let field = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected selectable room-info field `{key}`"));
+            let (rx, ry) = (field.rect[0] + 16.0, field.rect[1] + field.rect[3] / 2.0);
+            rt.pointer_move(rx, ry);
+            rt.pointer_down(rx, ry);
+            rt.pointer_up(rx, ry);
+            rt.frame(0.1);
+            rt.pointer_down(rx, ry);
+            rt.pointer_up(rx, ry);
+            rt.frame(0.1);
+            let sel = rt
+                .selected_text()
+                .unwrap_or_else(|| panic!("double-clicking `{key}` selects text"));
+            assert!(!sel.trim().is_empty());
+            board.set_text("overwrite-before-room-info-copy");
+            right_click(&mut rt, rx, ry);
+            if rune::popup_menu_supported() {
+                assert!(rt.state.popup_menu.is_none());
+                assert!(rt.popup_menu().is_some());
+                rt.resolve_popup(Some("copy"))
+                    .expect("resolve native Copy popup");
+                rt.frame(1.0 / 60.0);
+                assert!(rt.popup_menu().is_none());
+                assert_eq!(board_text(&board).as_deref(), Some(sel.as_str()));
+            } else {
+                assert!(rt.state.popup_menu.is_some());
+                click_with_frames(&mut rt, "popup-menu-fallback-item-copy");
+                assert!(rt.state.popup_menu.is_none());
+                assert_eq!(board_text(&board).as_deref(), Some(sel.as_str()));
+            }
+        }
+    }
+
+    /// Real Rune window blur (`rt.window_focus(false)`) runs `App::on_focus`, clears any mounted
+    /// fallback pop-up menu, resolves Rune's popup queue, and allows reopening after refocus.
+    /// Direct `RiverApp::focus_changed(false)` calls also resolve Rune's queue on the next frame.
+    #[test]
+    fn window_blur_clears_open_popup_menu_fallback() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("composer-field").expect("composer-field");
+        right_click(&mut rt, cx, cy);
+        if rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+            return;
+        }
+        assert!(rt.state.popup_menu.is_some());
+        rt.window_focus(false);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "losing window focus clears the fallback menu"
+        );
+        assert!(
+            rt.popup_menu().is_none(),
+            "losing window focus resolves Rune's popup queue"
+        );
+        // Refocusing and right-clicking opens a fresh menu cleanly.
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        // Direct focus_changed(false) clears popup_menu immediately and leaves popup_menu_context
+        // for dismiss_stale_popup_menu to resolve Rune's queue on the next frame.
+        rt.update(|s, _| s.focus_changed(false));
+        assert!(rt.state.popup_menu.is_none());
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.popup_menu().is_none(),
+            "direct focus_changed(false) must still resolve Rune's popup queue on next frame"
+        );
+    }
+
+    /// At non-100% zoom (80%, 150%, 200%), the fallback menu mounts on the unscaled `FRAME`
+    /// container so its nearest edge stays within 32pt of the click point on both axes, its item
+    /// height stays unscaled (`1.0x`), and clicking Paste activates properly.
+    #[test]
+    fn zoomed_fallback_menu_anchors_near_click_point_without_double_scaling() {
+        let mut baseline_item_h: Option<f32> = None;
+        for zoom in [100i64, 80i64, 150i64, 200i64] {
+            let board = rune::clipboard::memory();
+            board.set_text(&format!("z{zoom}"));
+            let mut rt = live_app(&board);
+            rt.update(move |s, _| s.chat.zoom.load(zoom));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let (cx, cy) = rt.find("composer-field").expect("composer-field");
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(1.0 / 60.0);
+            right_click(&mut rt, cx, cy);
+            if rune::popup_menu_supported() {
+                assert!(rt.state.popup_menu.is_none());
+                assert!(rt.popup_menu().is_some());
+                return;
+            }
+            let menu = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("popup-menu-fallback-menu"))
+                .expect("mounted popup-menu-fallback-menu");
+            let item = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("popup-menu-fallback-item-paste"))
+                .expect("mounted Paste item at non-100% zoom");
+            // Nearest edge of the menu box to the click point stays tight on BOTH axes (would
+            // jump 120..400pt if double-scaled inside `El::scale`).
+            let dx = if cx < menu.rect[0] {
+                menu.rect[0] - cx
+            } else if cx > menu.rect[0] + menu.rect[2] {
+                cx - (menu.rect[0] + menu.rect[2])
+            } else {
+                0.0
+            };
+            let dy = if cy < menu.rect[1] {
+                menu.rect[1] - cy
+            } else if cy > menu.rect[1] + menu.rect[3] {
+                cy - (menu.rect[1] + menu.rect[3])
+            } else {
+                0.0
+            };
+            assert!(
+                dx <= 32.0 && dy <= 32.0,
+                "zoom {zoom}%: menu rect {:?} too far from click ({cx}, {cy}) (dx={dx}, dy={dy})",
+                menu.rect
+            );
+            match baseline_item_h {
+                None => baseline_item_h = Some(item.rect[3]),
+                Some(h) => assert!(
+                    (item.rect[3] - h).abs() < 1.0,
+                    "zoom {zoom}%: menu item height {} drifted from unscaled baseline {h}",
+                    item.rect[3]
+                ),
+            }
+            click_with_frames(&mut rt, "popup-menu-fallback-item-paste");
+            assert_eq!(
+                rt.state.chat.composer.text,
+                format!("z{zoom}"),
+                "Paste item must be clickable at {zoom}% zoom"
+            );
+        }
+    }
+
+    /// Surface transitions (room switch, same-frame room switch + stale menu click race,
+    /// `DialogKind::Create` -> `DialogKind::Join`, `details` -> `settings`, `Mode::Edit` target
+    /// swap, narrow -> wide `members-overlay` close on resize, and wide -> narrow `member-search`
+    /// hide on resize) dismiss any open fallback menu and never mutate the new surface.
+    #[test]
+    fn room_switch_dismisses_stale_popup_menu_before_it_can_mutate_other_room() {
+        let board = rune::clipboard::memory();
+        board.set_text("WRONG-ROOM-PASTE");
+        let mut rt = live_app(&board);
+        type_text(&mut rt, "room A draft");
+        let (cx, cy) = rt.find("composer-field").expect("composer-field");
+        right_click(&mut rt, cx, cy);
+        if rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+            return;
+        }
+        assert!(rt.state.popup_menu.is_some());
+
+        // Same-frame race: room switches AND a click on the previously mounted Paste button
+        // lands before the next frame paints. The stale click must be dropped, leaving Room B's
+        // composer untouched.
+        let (px, py) = rt
+            .find("popup-menu-fallback-item-paste")
+            .expect("Paste item before room switch");
+        let other_key = rt.state.chat.rooms()[1].key.clone();
+        rt.update(move |s, _| s.open_room(&other_key));
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "switching rooms must dismiss the previous room's fallback menu"
+        );
+        assert!(
+            rt.popup_menu().is_none(),
+            "switching rooms must resolve Rune's pending popup queue"
+        );
+        assert_eq!(
+            rt.state.chat.composer.text, "",
+            "a stale Paste click in the same frame as a room switch must not paste into Room B"
+        );
+
+        // `Mode::Edit` target swap (message A -> message B) must dismiss a stale menu so it
+        // cannot mutate message B's edit buffer.
+        rt.update(|s, _| {
+            s.chat.mode = crate::chat::Mode::Edit {
+                key: "msg-a".into(),
+                draft: Box::default(),
+            };
+        });
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("composer-field").expect("composer-field");
+        right_click(&mut rt, ex, ey);
+        assert!(rt.state.popup_menu.is_some());
+        rt.update(|s, _| {
+            s.chat.mode = crate::chat::Mode::Edit {
+                key: "msg-b".into(),
+                draft: Box::default(),
+            };
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "switching Mode::Edit from msg-a to msg-b must dismiss the fallback menu"
+        );
+        assert!(rt.popup_menu().is_none());
+        rt.update(|s, _| s.chat.mode = crate::chat::Mode::Write);
+        rt.frame(1.0 / 60.0);
+
+        // `DialogKind::Create` -> `DialogKind::Join` must dismiss the menu even though
+        // `form.open` stays `Some(...)` on both sides.
+        rt.update(|s, _| s.chat.form.open = Some(crate::chat::DialogKind::Create));
+        rt.frame(1.0 / 60.0);
+        let (create_x, create_y) = rt.find("room-name").expect("Create room-name input");
+        rt.pointer_down(create_x, create_y);
+        rt.pointer_up(create_x, create_y);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, create_x, create_y);
+        assert!(rt.state.popup_menu.is_some());
+        rt.update(|s, _| s.chat.form.open = Some(crate::chat::DialogKind::Join));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "switching DialogKind::Create -> Join must dismiss the previous dialog's menu"
+        );
+        assert!(rt.popup_menu().is_none());
+        rt.update(|s, _| s.chat.form.open = None);
+        rt.frame(1.0 / 60.0);
+
+        // Dialog-to-dialog transition (`details` -> `settings`) must dismiss the menu.
+        open_owner_details(&mut rt);
+        let (ix, iy) = rt
+            .find("details-name-input")
+            .expect("details-name-input inside Room Details");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, ix, iy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.update(|s, _| {
+            s.chat.details = None;
+            s.chat.settings.open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "replacing one dialog with another must dismiss the previous dialog's fallback menu"
+        );
+        assert!(rt.popup_menu().is_none());
+        rt.update(|s, _| s.chat.settings.open = false);
+        rt.frame(1.0 / 60.0);
+
+        // Real wide -> narrow resize hiding the members panel and `member-search` input must
+        // dismiss a fallback menu opened on `member-search-input`.
+        rt.update(|s, _| {
+            s.chat.members_open = true;
+            s.chat.member_search.open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        let (msx, msy) = rt
+            .find("member-search-input")
+            .expect("member-search-input in wide members panel");
+        rt.pointer_down(msx, msy);
+        rt.pointer_up(msx, msy);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, msx, msy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.set_viewport((820.0, 720.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "narrowing the window to hide member-search must dismiss the fallback menu"
+        );
+        assert!(rt.popup_menu().is_none());
+
+        // Real narrow -> wide resize closing `members-overlay` must dismiss a fallback menu
+        // opened inside the narrow members overlay.
+        rt.update(|s, _| {
+            s.chat.members_overlay = true;
+            s.chat.member_search.open = true;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("members-overlay").is_some(),
+            "narrow viewport mounts members-overlay"
+        );
+        let (ox, oy) = rt
+            .find("member-search-input")
+            .expect("member-search-input inside narrow members-overlay");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, ox, oy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.set_viewport(WINDOW_SIZE, 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_none(),
+            "widening the window to close members-overlay must dismiss the fallback menu"
+        );
+        assert!(rt.popup_menu().is_none());
+    }
+
+    /// While the Linux fallback menu is open, global chords (`Ctrl+K`, `Ctrl+F`, `Ctrl+,`) and
+    /// modified `Ctrl+Escape` do not fire behind it, disabled Cut/Copy items do nothing when
+    /// clicked, keyboard navigation (`Down` + `Enter`) activates items, outside-click dismisses
+    /// both River and Rune state, and `Ctrl+Q` with a tray still quits.
+    #[test]
+    fn open_popup_menu_guards_chords_handles_disabled_items_keyboard_nav_and_outside_click() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        type_text(&mut rt, "unchanged");
+        // Collapse selection so Cut and Copy are disabled.
+        rt.update(|s, _| {
+            let end = s.chat.composer.text.len();
+            s.chat.composer.anchor = end;
+            s.chat.composer.focus = end;
+        });
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("composer-field").expect("composer-field");
+        right_click(&mut rt, cx, cy);
+        if rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+            return;
+        }
+        assert!(rt.state.popup_menu.is_some());
+
+        // Global chords must not open switcher, search, or settings behind the menu.
+        cmd_key(&mut rt, 'k');
+        assert!(
+            rt.state.chat.switcher.is_none(),
+            "Ctrl+K blocked while menu open"
+        );
+        cmd_key(&mut rt, 'f');
+        assert!(
+            rt.state.chat.search.is_none(),
+            "Ctrl+F blocked while menu open"
+        );
+        cmd_key(&mut rt, ',');
+        assert!(
+            !rt.state.chat.settings.open,
+            "Ctrl+, blocked while menu open"
+        );
+        assert!(rt.state.popup_menu.is_some());
+
+        // Modified Escape (Ctrl+Escape) must NOT dismiss the menu.
+        rt.key(KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.popup_menu.is_some(),
+            "Ctrl+Escape must not dismiss the fallback menu"
+        );
+
+        // Clicking disabled Cut and Copy with no selection leaves text, clipboard, and menu intact.
+        board.set_text("keep-me");
+        for item in [
+            "popup-menu-fallback-item-cut",
+            "popup-menu-fallback-item-copy",
+        ] {
+            click_with_frames(&mut rt, item);
+            assert!(
+                rt.state.popup_menu.is_some(),
+                "disabled {item} click must not close the menu"
+            );
+            assert_eq!(rt.state.chat.composer.text, "unchanged");
+            assert_eq!(board_text(&board).as_deref(), Some("keep-me"));
+        }
+
+        // Outside-click dismisses both River state and Rune's popup queue.
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.popup_menu.is_none(), "outside click closes menu");
+        assert!(rt.popup_menu().is_none(), "outside click resolves popup");
+
+        // Keyboard navigation (Down + Enter) triggers Paste without firing history_arrow.
+        board.set_text("!");
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.key(KeyEvent {
+            key: rune::Key::Down,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert_eq!(rt.state.chat.composer.text, "unchanged!");
+
+        // Ctrl+Q / Cmd+Q with a tray (`background.is_some()`) is accepted by `spec().on_key`
+        // (calling `tx.quit()`) even while the fallback menu is open, whereas without a tray it
+        // returns `false`. (Verified on `spec().on_key` directly because Rune's `Runtime::quitted`
+        // only tracks `request_quit`, while `Tx::quit()` writes crate-internal `shell_request`.)
+        struct TrayStub;
+        impl crate::chat::BackgroundHost for TrayStub {
+            fn tray_available(&self) -> bool {
+                true
+            }
+            fn close_to_tray(&self) -> bool {
+                true
+            }
+            fn set_close_to_tray(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn start_at_login(&self) -> bool {
+                false
+            }
+            fn set_start_at_login(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        let ctrl_q = KeyEvent {
+            key: Key::Command('q'),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..rune::Mods::default()
+            },
+        };
+        let on_key = crate::spec().on_key.expect("spec().on_key");
+        let mut tx = rune::Tx::default();
+        assert!(
+            !on_key(&mut rt.state, &ctrl_q, &mut tx),
+            "Ctrl/Cmd+Q without a tray does not quit while fallback menu is open"
+        );
+        rt.state.chat.background = Some(crate::chat::BackgroundUi::new(std::sync::Arc::new(
+            TrayStub,
+        )));
+        assert!(
+            on_key(&mut rt.state, &ctrl_q, &mut tx),
+            "Ctrl/Cmd+Q with a tray still calls tx.quit() while fallback menu is open"
+        );
+    }
+
+    /// DM composer, empty-rooms dialog input, setup-screen node input, and `self_install_app`
+    /// all share the unscaled root fallback menu wiring (and Escape in DM keeps the DM open).
+    #[test]
+    fn dm_no_rooms_setup_node_input_and_self_install_support_fallback_menu() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        // 1. DM view: open a DM thread, right-click dm-composer-field, Escape keeps DM open.
+        rt.update(|s, _| {
+            assert!(s.chat.open_dm("town-square", crate::chat::example::DM_PEER));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.chat.dm.is_open());
+        let (dx, dy) = rt.find("dm-composer-field").expect("dm-composer-field");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        right_click(&mut rt, dx, dy);
+        if !rune::popup_menu_supported() {
+            assert!(rt.state.popup_menu.is_some());
+            press_escape(&mut rt);
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_none());
+            assert!(
+                rt.state.chat.dm.is_open(),
+                "Escape on DM context menu must keep the DM thread open"
+            );
+        } else {
+            assert!(rt.state.popup_menu.is_none());
+            assert!(rt.popup_menu().is_some());
+        }
+
+        // 2. Empty-rooms (`no_rooms`) path with Join dialog TextInput.
+        let mut rt_empty = crate::app(|_| {
+            let mut s = RiverApp::detached();
+            s.setup = Setup::Connected {
+                version: "0.2.173".into(),
+            };
+            s.access = crate::Access::Ready;
+            s.chat = crate::chat::Chat::new(
+                crate::chat::Source::Node(crate::chat::LinkStatus::Live),
+                Vec::new(),
+                0,
+                0,
+                0,
+            );
+            s.chat.form.open = Some(crate::chat::DialogKind::Join);
+            s
+        })
+        .headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt_empty.use_clipboard(&board);
+        rt_empty.frame(0.0);
+        let (jx, jy) = rt_empty.find("invite-code").expect("invite-code input");
+        rt_empty.pointer_down(jx, jy);
+        rt_empty.pointer_up(jx, jy);
+        rt_empty.frame(1.0 / 60.0);
+        right_click(&mut rt_empty, jx, jy);
+        if !rune::popup_menu_supported() {
+            assert!(rt_empty.state.popup_menu.is_some());
+            assert!(rt_empty.find("popup-menu-fallback-item-paste").is_some());
+        } else {
+            assert!(rt_empty.state.popup_menu.is_none());
+            assert!(rt_empty.popup_menu().is_some());
+        }
+
+        // 3. Setup screen (`node-input`) before rooms show.
+        let mut rt_setup = crate::app(|_| {
+            let mut s = RiverApp::detached();
+            s.setup = Setup::NotInstalled;
+            s.chat.node.open();
+            s
+        })
+        .headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt_setup.use_clipboard(&board);
+        rt_setup.frame(0.0);
+        let (nx, ny) = rt_setup.find("node-input").expect("setup node-input");
+        rt_setup.pointer_down(nx, ny);
+        rt_setup.pointer_up(nx, ny);
+        rt_setup.frame(1.0 / 60.0);
+        right_click(&mut rt_setup, nx, ny);
+        if !rune::popup_menu_supported() {
+            assert!(rt_setup.state.popup_menu.is_some());
+            assert!(rt_setup.find("popup-menu-fallback-item-paste").is_some());
+        } else {
+            assert!(rt_setup.state.popup_menu.is_none());
+            assert!(rt_setup.popup_menu().is_some());
+        }
+
+        // 4. `self_install_app` keeps native menus on macOS/Windows and wires `.on_focus` blur
+        //    dismissal + `.on_popup_menu` cleanly.
+        struct DummySelfInstall;
+        impl crate::self_install::SelfInstallHost for DummySelfInstall {
+            fn install(&self) -> Result<crate::self_install::Installed, String> {
+                Ok(crate::self_install::Installed::Started)
+            }
+            fn run_here(&self) {}
+        }
+        let mut rt_si = crate::self_install_app(
+            std::sync::Arc::new(DummySelfInstall),
+            crate::self_install::Kind::Fresh,
+            "0.1.9",
+        )
+        .headless_runtime(
+            crate::SELF_INSTALL_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        assert!(
+            !rt_si.in_window_popup_menus(),
+            "self_install_app must not opt into in-window menus on macOS/Windows"
+        );
+        rt_si.frame(0.0);
+        rt_si.window_focus(true);
+        rt_si.frame(1.0 / 60.0);
+        // Exercise `self_install_app`'s `.on_focus` blur dismissal by opening a menu request via
+        // `Tx::popup_menu` (same path as `.on_popup_menu`) and blurring the window.
+        rt_si.update(|_, tx| {
+            tx.popup_menu::<RiverApp>(
+                rune::PopupMenu::new().item(rune::PopupItem::new("copy", "Copy")),
+                (40.0, 40.0),
+                |_, _, _| {},
+            );
+        });
+        rt_si.frame(1.0 / 60.0);
+        if !rune::popup_menu_supported() {
+            assert!(
+                rt_si.state.popup_menu.is_some(),
+                "self_install_app wires .on_popup_menu on Linux"
+            );
+            rt_si.window_focus(false);
+            rt_si.frame(1.0 / 60.0);
+            assert!(
+                rt_si.state.popup_menu.is_none(),
+                "self_install_app blur clears popup_menu"
+            );
+            assert!(
+                rt_si.popup_menu().is_none(),
+                "self_install_app blur resolves Rune's popup queue"
+            );
+        } else {
+            assert!(rt_si.state.popup_menu.is_none());
+            assert!(rt_si.popup_menu().is_some());
+        }
+
+        // 5. `headless_app()` keeps native menus on macOS/Windows, wires `.on_popup_menu` and
+        //    blur dismissal, and does NOT call `focus_changed(true)` (preserving unread snapshots).
+        let mut rt_hl = crate::headless_app().headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        assert!(
+            !rt_hl.in_window_popup_menus(),
+            "headless_app must not opt into in-window menus on macOS/Windows"
+        );
+        rt_hl.frame(0.0);
+        rt_hl.window_focus(true);
+        rt_hl.frame(1.0 / 60.0);
+        assert!(
+            !rt_hl.state.focus_known && !rt_hl.state.focused,
+            "headless_app on_focus(true) must not call focus_changed (would mark unread scenes read)"
+        );
+        rt_hl.update(|_, tx| {
+            tx.popup_menu::<RiverApp>(
+                rune::PopupMenu::new().item(rune::PopupItem::new("copy", "Copy")),
+                (40.0, 40.0),
+                |_, _, _| {},
+            );
+        });
+        rt_hl.frame(1.0 / 60.0);
+        if !rune::popup_menu_supported() {
+            assert!(
+                rt_hl.state.popup_menu.is_some(),
+                "headless_app wires .on_popup_menu on Linux"
+            );
+            rt_hl.window_focus(false);
+            rt_hl.frame(1.0 / 60.0);
+            assert!(
+                rt_hl.state.popup_menu.is_none(),
+                "headless_app blur clears popup_menu"
+            );
+            assert!(
+                rt_hl.popup_menu().is_none(),
+                "headless_app blur resolves Rune's popup queue"
+            );
+        } else {
+            assert!(rt_hl.state.popup_menu.is_none());
+            assert!(rt_hl.popup_menu().is_some());
+        }
+    }
+
+    /// Right-clicking a link in Room Details opens `link_menu` ABOVE the modal dialog so clicking
+    /// "Copy link address" works, and opening `popup_menu` closes any open `link_menu`/`room_menu`.
+    #[test]
+    fn link_menu_opens_above_details_modal_and_is_mutually_exclusive_with_popup_menu() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+        rt.update(|s, _| {
+            let sel = s.chat.room().expect("selected room").key.clone();
+            s.chat.edit_rooms(|rooms| {
+                if let Some(r) = rooms.iter_mut().find(|r| r.key == sel) {
+                    r.description = "[Freenet docs](https://freenet.org/docs)".into();
+                }
+            });
+            s.chat.open_details();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let details_box = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("details-description-scroll"))
+            .expect("details-description-scroll inside Room Details modal")
+            .rect;
+        let link = rt
+            .elements()
+            .into_iter()
+            .rfind(|e| {
+                e.text.as_deref() == Some("Freenet docs")
+                    && e.rect[0] >= details_box[0] - 1.0
+                    && e.rect[1] >= details_box[1] - 1.0
+                    && e.rect[1] < details_box[1] + details_box[3]
+                    && e.rect[2] > 20.0
+                    && e.rect[3] > 8.0
+            })
+            .expect("rendered link inside Room Details description");
+        let (lx, ly) = (link.rect[0] + 24.0, link.rect[1] + link.rect[3] / 2.0);
+        right_click(&mut rt, lx, ly);
+        assert!(
+            rt.state.chat.link_menu.is_some(),
+            "right-clicking a Room Details link opens River's link_menu"
+        );
+        // Clicking Copy link address must hit link_menu ABOVE details_modal's scrim.
+        let copy_item = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Copy link address"))
+            .expect("Copy link address menu item");
+        let (ix, iy) = (
+            copy_item.rect[0] + copy_item.rect[2] / 2.0,
+            copy_item.rect[1] + copy_item.rect[3] / 2.0,
+        );
+        rt.pointer_move(ix, iy);
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.1);
+        assert_eq!(
+            board_text(&board).as_deref(),
+            Some("https://freenet.org/docs"),
+            "link_menu must be clickable above details_modal"
+        );
+
+        // Mutual exclusion (both directions): opening popup_menu clears link_menu/room_menu, and
+        // opening link_menu or interacting with a room row clears an open popup_menu cleanly.
+        if !rune::popup_menu_supported() {
+            let mut rt2 = live_app(&board);
+            let (cx2, cy2) = rt2.find("composer-field").expect("composer-field");
+            rt2.pointer_move(cx2, cy2);
+            rt2.frame(1.0 / 60.0);
+            rt2.update(|s, _| {
+                let press = rune::PointerPress { x: 10.0, y: 10.0 };
+                s.chat.link_menu = Some(("https://freenet.org".into(), press));
+                s.chat.room_menu = Some(("room-0".into(), press));
+            });
+            rt2.secondary_down(cx2, cy2);
+            rt2.secondary_up(cx2, cy2);
+            rt2.frame(1.0 / 60.0);
+            rt2.frame(1.0 / 60.0);
+            assert!(rt2.state.popup_menu.is_some());
+            assert!(rt2.state.chat.link_menu.is_none());
+            assert!(rt2.state.chat.room_menu.is_none());
+
+            // Reverse: dismissing popup_menu when opening room_menu or selecting another room
+            // clears popup_menu and resolves Rune's popup queue.
+            rt2.update(|s, tx| {
+                s.dismiss_popup_menu(tx);
+                s.chat
+                    .open_room_menu("town-square", rune::PointerPress { x: 20.0, y: 20.0 });
+            });
+            rt2.frame(1.0 / 60.0);
+            assert!(rt2.state.popup_menu.is_none());
+            assert!(rt2.popup_menu().is_none());
+            assert!(rt2.state.chat.room_menu.is_some());
+
+            // And opening link_menu via `open_link_menu` while `popup_menu` is open dismisses
+            // `popup_menu` via `PopupChatContext` even if invoked outside the click handler.
+            rt2.update(|s, _| s.chat.room_menu = None);
+            rt2.frame(1.0 / 60.0);
+            right_click(&mut rt2, cx2, cy2);
+            assert!(rt2.state.popup_menu.is_some());
+            rt2.update(|s, _| {
+                s.chat.open_link_menu(
+                    "https://freenet.org",
+                    rune::PointerPress { x: 30.0, y: 30.0 },
+                );
+            });
+            rt2.frame(1.0 / 60.0);
+            assert!(rt2.state.popup_menu.is_none());
+            assert!(rt2.popup_menu().is_none());
+            assert!(rt2.state.chat.link_menu.is_some());
+        }
+    }
+
+    /// Ctrl+C/V/X/A (Cmd+C/V/X/A on macOS) work in the composer, dialog TextInput, dialog
+    /// TextArea, and selected chat messages.
+    #[test]
+    fn clipboard_shortcuts_work_across_composer_dialog_fields_and_messages() {
+        let board = rune::clipboard::memory();
+        let mut rt = live_app(&board);
+
+        // 1. Composer: Select All, Copy, Cut, Paste.
+        type_text(&mut rt, "alpha beta");
+        cmd_key(&mut rt, 'a');
+        assert_eq!(rt.state.chat.composer.selected(), "alpha beta");
+        cmd_key(&mut rt, 'c');
+        assert_eq!(board_text(&board).as_deref(), Some("alpha beta"));
+        board.set_text("stale");
+        cmd_key(&mut rt, 'x');
+        assert_eq!(rt.state.chat.composer.text, "");
+        assert_eq!(board_text(&board).as_deref(), Some("alpha beta"));
+        board.set_text("gamma");
+        cmd_key(&mut rt, 'v');
+        assert_eq!(rt.state.chat.composer.text, "gamma");
+
+        // 2. Selectable chat message: Ctrl/Cmd+C copies selected text.
+        let msg = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.text.as_deref().is_some_and(|t| t.contains("invitation"))
+                    && e.rect[2] > 20.0
+                    && e.rect[3] > 10.0
+            })
+            .expect("rendered message");
+        let (mx, my) = (
+            msg.rect[0] + msg.rect[2] / 3.0,
+            msg.rect[1] + msg.rect[3] / 2.0,
+        );
+        rt.pointer_move(mx, my);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.1);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.1);
+        let picked = rt.selected_text().expect("selected message word");
+        cmd_key(&mut rt, 'c');
+        assert_eq!(board_text(&board).as_deref(), Some(picked.as_str()));
+
+        // 3. Dialog TextInput (details-name-input) and TextArea (details-description-input).
+        open_owner_details(&mut rt);
+
+        let (nx, ny) = rt.find("details-name-input").expect("details-name-input");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        cmd_key(&mut rt, 'a');
+        cmd_key(&mut rt, 'c');
+        let orig_name = rt.state.chat.details.as_ref().unwrap().name.text.clone();
+        assert_eq!(board_text(&board).as_deref(), Some(orig_name.as_str()));
+        board.set_text("stale");
+        cmd_key(&mut rt, 'x');
+        assert_eq!(rt.state.chat.details.as_ref().unwrap().name.text, "");
+        assert_eq!(board_text(&board).as_deref(), Some(orig_name.as_str()));
+        board.set_text("Renamed Room");
+        cmd_key(&mut rt, 'v');
+        assert_eq!(
+            rt.state.chat.details.as_ref().unwrap().name.text,
+            "Renamed Room"
+        );
+
+        let (dx, dy) = rt
+            .find("details-description-input")
+            .expect("details-description-input");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        let orig_desc = rt
+            .state
+            .chat
+            .details
+            .as_ref()
+            .unwrap()
+            .description
+            .text
+            .clone();
+        assert!(!orig_desc.is_empty());
+        board.set_text("stale-before-textarea-cut");
+        cmd_key(&mut rt, 'a');
+        cmd_key(&mut rt, 'x');
+        assert_eq!(rt.state.chat.details.as_ref().unwrap().description.text, "");
+        assert_eq!(board_text(&board).as_deref(), Some(orig_desc.as_str()));
+        board.set_text("Line one\nLine two");
+        cmd_key(&mut rt, 'v');
+        assert_eq!(
+            rt.state.chat.details.as_ref().unwrap().description.text,
+            "Line one\nLine two"
+        );
+        board.set_text("stale-before-textarea-copy");
+        cmd_key(&mut rt, 'a');
+        cmd_key(&mut rt, 'c');
+        assert_eq!(board_text(&board).as_deref(), Some("Line one\nLine two"));
+    }
 }

@@ -546,7 +546,8 @@ pub fn render(
             // Right-click a link for Open and Copy link, as in a browser. This takes the press from
             // every link, so a mention chip or a non-web link shows no menu at all.
             .on_link_secondary(
-                |s: &mut RiverApp, url: &str, press: rune::PointerPress, _: &mut rune::Tx| {
+                |s: &mut RiverApp, url: &str, press: rune::PointerPress, tx: &mut rune::Tx| {
+                    s.dismiss_popup_menu(tx);
                     s.chat.open_link_menu(url, press);
                 },
             )

@@ -144,3 +144,7 @@ When: when a feature we need lands, otherwise about monthly. Waiting a quarter m
 10. Open the PR as a draft, run the full review (UI plus dependency change), and merge it alone. Features that use the new rev come in later PRs.
 
 Releasing: `.claude/rules/desktop-release.md`.
+
+## Linux pop-up menu fallback
+
+Every `rune::App` builder in `apps/river-app` (`app`, `headless_app`, `self_install_app`) wires `.on_popup_menu` (without enabling `.in_window_popup_menus(true)`, so macOS and Windows keep native menus) and dismisses `popup_menu` on window blur. `view()` mounts `mount_popup_menu` once on the unscaled `FRAME` container returned by `chat::zoom::apply` so `PopupMenuRequest` window-point coordinates are not double-scaled at non-100% zoom and render above every screen, dialog, and custom menu. `sync_unread` and `mount_popup_menu`'s resolve callback both check `PopupMenuContext` (screen, room, DM, dialog/overlay/sub-view state, panels, search, zoom, and composer mode/target) so any surface transition dismisses a stale menu before it can act on the new view. Selectable-text menus render Rune's built-in `Copy` item (matching Rune's native macOS/Windows menus), and text-field menus match Rune's built-in `field_menu`.
