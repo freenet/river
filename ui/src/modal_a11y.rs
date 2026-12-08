@@ -470,6 +470,28 @@ pub(crate) fn use_dialog_a11y(
                         let Some(win) = web_sys::window() else {
                             return;
                         };
+                        let Some(doc) = win.document() else {
+                            return;
+                        };
+                        // Only restore focus to the opener if focus was dropped when the
+                        // dialog unmounted (None, detached, <body>, or <html>). If the
+                        // user or app already moved focus to another live control before
+                        // this deferred task ran, do not steal focus back to the opener.
+                        let focus_dropped = doc.active_element().is_none_or(|active| {
+                            let active_node: &web_sys::Node = active.as_ref();
+                            !active.is_connected()
+                                || doc.body().is_some_and(|b| {
+                                    let body_node: &web_sys::Node = b.as_ref();
+                                    body_node == active_node
+                                })
+                                || doc.document_element().is_some_and(|r| {
+                                    let root_node: &web_sys::Node = r.as_ref();
+                                    root_node == active_node
+                                })
+                        });
+                        if !focus_dropped {
+                            return;
+                        }
                         for el in restore.openers {
                             if el.is_connected() && is_element_rendered(&win, &el) {
                                 focus_no_scroll(&el);
