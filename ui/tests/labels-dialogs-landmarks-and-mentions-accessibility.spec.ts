@@ -625,4 +625,43 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
 
     expect(panics).toEqual([]);
   });
+
+  test("deferred modal focus restore does not steal focus if another live control took focus on unmount", async ({
+    page,
+  }) => {
+    const panics = panicsOf(page);
+    await openRoomWithComposer(page);
+
+    const infoButton = page.getByTestId("room-info-button");
+    await keyboardFocus(page, infoButton);
+    await expect(infoButton).toBeFocused();
+    await page.keyboard.press("Enter");
+    const editDialog = page.getByTestId("edit-room-modal");
+    await expect(editDialog).toBeVisible();
+
+    // Move focus to another live control synchronously in the microtask when
+    // the modal unmounts (before DialogA11yGuard's setTimeout(0) restore fires).
+    await page.evaluate(() => {
+      const target = document.querySelector<HTMLElement>(
+        '[data-testid="message-input"]',
+      );
+      if (!target) throw new Error("message-input not found");
+      const observer = new MutationObserver(() => {
+        if (!document.querySelector('[data-testid="edit-room-modal"]')) {
+          observer.disconnect();
+          target.focus();
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+
+    await page.keyboard.press("Escape");
+    await expect(editDialog).toHaveCount(0);
+    // Wait past setTimeout(0) so DialogA11yGuard's deferred callback has run.
+    await page.waitForTimeout(50);
+
+    await expect(page.getByTestId("message-input")).toBeFocused();
+    await expect(infoButton).not.toBeFocused();
+    expect(panics).toEqual([]);
+  });
 });

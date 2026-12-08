@@ -97,6 +97,7 @@ test.describe("Member search", { tag: "@chromium-only" }, () => {
     await rows.first().click();
     await expect(page.getByTestId("member-info-modal")).toBeVisible();
     await page.getByTestId("member-info-close-button").click();
+    await expect(page.getByTestId("member-info-modal")).toHaveCount(0);
 
     await input.press("Escape");
     await expect(page.getByTestId("member-search-input")).toHaveCount(0);

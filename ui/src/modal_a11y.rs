@@ -18,7 +18,9 @@
 //! - Restores focus to the triggering control (or inherited outer opener if
 //!   stacked modals closed simultaneously) after DOM flush via
 //!   `crate::util::defer`, with `preventScroll: true`, and ONLY when this
-//!   dialog was topmost and no newer dialog opened above it in the meantime.
+//!   dialog was topmost, no subsequent push/pop mutated the stack generation,
+//!   and focus was dropped (`None`, disconnected, `<body>`, or `<html>`) rather
+//!   than already moved to another live control.
 
 use dioxus::prelude::*;
 
@@ -38,8 +40,12 @@ mod stack {
     pub(super) struct PopRestore<T> {
         /// The token that sits on top of the stack immediately after this pop
         /// (`None` if the stack is now empty). Focus restoration only runs if
-        /// the stack top still equals `expected_top` after DOM flush.
+        /// both the stack top and stack generation still match after DOM flush.
         pub(super) expected_top: Option<u64>,
+        /// Monotonic stack generation captured immediately after this pop so an
+        /// ABA sequence (another dialog opening and closing before this defer
+        /// fires) invalidates this stale restoration.
+        pub(super) expected_generation: u64,
         /// Candidate openers in priority order (this dialog's opener first,
         /// followed by any fallback openers inherited from lower dialogs that
         /// closed while this dialog was above them).
@@ -48,6 +54,7 @@ mod stack {
 
     pub(super) struct DialogStack<T> {
         next_token: u64,
+        generation: u64,
         entries: Vec<StackEntry<T>>,
     }
 
@@ -55,6 +62,7 @@ mod stack {
         pub(super) const fn new() -> Self {
             Self {
                 next_token: 1,
+                generation: 0,
                 entries: Vec::new(),
             }
         }
@@ -62,6 +70,7 @@ mod stack {
         pub(super) fn push(&mut self, dialog_id: String, opener: Option<T>) -> u64 {
             let token = self.next_token;
             self.next_token += 1;
+            self.generation += 1;
             let mut openers = Vec::new();
             if let Some(op) = opener {
                 openers.push(op);
@@ -76,6 +85,10 @@ mod stack {
 
         pub(super) fn top(&self) -> Option<u64> {
             self.entries.last().map(|e| e.token)
+        }
+
+        pub(super) fn generation(&self) -> u64 {
+            self.generation
         }
 
         pub(super) fn top_dialog_id(&self) -> Option<&str> {
@@ -100,9 +113,11 @@ mod stack {
             let idx = self.entries.iter().position(|e| e.token == token)?;
             let was_topmost = idx + 1 == self.entries.len();
             let removed = self.entries.remove(idx);
+            self.generation += 1;
             if was_topmost {
                 Some(PopRestore {
                     expected_top: self.top(),
+                    expected_generation: self.generation,
                     openers: removed.openers,
                 })
             } else {
@@ -155,6 +170,11 @@ mod stack {
     #[cfg(target_arch = "wasm32")]
     pub(super) fn top() -> Option<u64> {
         DIALOG_STACK.with(|s| s.borrow().top())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn generation() -> u64 {
+        DIALOG_STACK.with(|s| s.borrow().generation())
     }
 }
 
@@ -464,12 +484,36 @@ pub(crate) fn use_dialog_a11y(
                     // the outer opener, and a newly opened dialog on top is
                     // never stolen from.
                     crate::util::defer(move || {
-                        if stack::top() != restore.expected_top {
+                        if stack::top() != restore.expected_top
+                            || stack::generation() != restore.expected_generation
+                        {
                             return;
                         }
                         let Some(win) = web_sys::window() else {
                             return;
                         };
+                        let Some(doc) = win.document() else {
+                            return;
+                        };
+                        // Only restore focus to the opener if focus was dropped when the
+                        // dialog unmounted (None, detached, <body>, or <html>). If the
+                        // user or app already moved focus to another live control before
+                        // this deferred task ran, do not steal focus back to the opener.
+                        let focus_dropped = doc.active_element().is_none_or(|active| {
+                            let active_node: &web_sys::Node = active.as_ref();
+                            !active.is_connected()
+                                || doc.body().is_some_and(|b| {
+                                    let body_node: &web_sys::Node = b.as_ref();
+                                    body_node == active_node
+                                })
+                                || doc.document_element().is_some_and(|r| {
+                                    let root_node: &web_sys::Node = r.as_ref();
+                                    root_node == active_node
+                                })
+                        });
+                        if !focus_dropped {
+                            return;
+                        }
                         for el in restore.openers {
                             if el.is_connected() && is_element_rendered(&win, &el) {
                                 focus_no_scroll(&el);
@@ -504,6 +548,7 @@ mod tests {
             restore_inner,
             Some(PopRestore {
                 expected_top: Some(outer),
+                expected_generation: 3,
                 openers: vec!["ban-button"],
             })
         );
@@ -515,10 +560,30 @@ mod tests {
             restore_outer,
             Some(PopRestore {
                 expected_top: None,
+                expected_generation: 4,
                 openers: vec!["member-row"],
             })
         );
         assert_eq!(s.top(), None);
+        assert_eq!(s.generation(), 4);
+    }
+
+    #[test]
+    fn aba_open_close_invalidates_earlier_pop_restore_generation() {
+        let mut s: DialogStack<&str> = DialogStack::new();
+        let a = s.push("modal-a".into(), Some("opener-a"));
+        let restore_a = s.pop(a).expect("a was topmost");
+        assert_eq!(restore_a.expected_top, None);
+
+        let b = s.push("modal-b".into(), Some("opener-b"));
+        let restore_b = s.pop(b).expect("b was topmost");
+        assert_eq!(restore_b.expected_top, None);
+        assert_ne!(
+            restore_a.expected_generation,
+            s.generation(),
+            "stale restore_a must not match current generation after modal-b opened and closed"
+        );
+        assert_eq!(restore_b.expected_generation, s.generation());
     }
 
     #[test]
@@ -548,6 +613,7 @@ mod tests {
             s.pop(upper),
             Some(PopRestore {
                 expected_top: None,
+                expected_generation: 4,
                 openers: vec!["button-inside-lower", "sidebar-button"],
             })
         );
