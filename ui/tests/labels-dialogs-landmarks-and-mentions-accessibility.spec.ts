@@ -629,14 +629,13 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
   test("deferred modal focus restore does not steal focus if another live control took focus on unmount", async ({
     page,
   }) => {
-    const panics = capturePanics(page);
-    await page.goto("/");
-    await waitForApp(page);
-    await selectRoom(page, "Public Discussion Room");
+    const panics = panicsOf(page);
+    await openRoomWithComposer(page);
 
     const infoButton = page.getByTestId("room-info-button");
-    await infoButton.focus();
-    await infoButton.click();
+    await keyboardFocus(page, infoButton);
+    await expect(infoButton).toBeFocused();
+    await page.keyboard.press("Enter");
     const editDialog = page.getByTestId("edit-room-modal");
     await expect(editDialog).toBeVisible();
 
