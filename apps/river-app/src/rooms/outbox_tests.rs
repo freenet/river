@@ -6592,7 +6592,7 @@ fn only_the_missing_secret_is_let_through_for_a_change_that_seals_nothing() {
         Blocked::Pruned,
         Blocked::Newcomer,
     ] {
-        assert_eq!(seal_free_gate(Err(b.clone())), Err(b));
+        assert_eq!(seal_free_gate(Err(b)), Err(b));
     }
     let src = include_str!("outbox.rs");
     let arm = src
