@@ -90,9 +90,11 @@ pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, S
 }
 
 /// Reduce markdown to its plain-text content (emphasis/headings/code-fences
-/// removed, links rendered as their visible text). Used for the single-line
-/// reply-preview snapshot, never for the message body (which renders full
-/// markdown). Falls back to the input unchanged if parsing fails.
+/// removed, links rendered as their visible text, except bare Freenet
+/// web-contract URLs, which collapse to a short `freenet:<id-prefix>` label).
+/// Used for the single-line reply-preview snapshot and accessible message
+/// snippets, never for the message body (which renders full markdown). Falls
+/// back to the input unchanged if parsing fails.
 fn strip_markdown(text: &str) -> String {
     // The preview is truncated anyway, so parse at most a bounded prefix.
     let text = truncate_to_char_boundary(text, MARKDOWN_MAX_SOURCE_BYTES);
@@ -116,8 +118,46 @@ fn strip_markdown(text: &str) -> String {
 /// text, and a recursive walk of a deep tree overflows the stack.
 fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
     use markdown::mdast::Node;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    enum Frame<'a> {
+        Visit(&'a Node),
+        FinishLink { start_len: usize, url: &'a str },
+        LeaveLink,
+    }
+    let mut stack = vec![Frame::Visit(root)];
+    let mut link_depth: usize = 0;
+    while let Some(frame) = stack.pop() {
+        let node = match frame {
+            Frame::Visit(node) => node,
+            Frame::LeaveLink => {
+                link_depth -= 1;
+                continue;
+            }
+            // A bare Freenet web-contract URL collapses to the short
+            // `freenet:<id-prefix>` label, so a quoted reply or screen-reader
+            // snippet does not show the sender's raw gateway address.
+            // `[label](url)` text is left alone, mirroring `finalize_anchors`'
+            // "visible text equals href" rule for the message body.
+            //
+            // Mirroring, not identical: `finalize_anchors` compares the scraped
+            // HTML anchor text against the href after markdown's `sanitize_uri`
+            // percent-encoding, while here both sides are raw mdast (so a URL
+            // with unencoded characters like `^` or `|`, or formatting inside
+            // an explicit link label, shortens here but not in the body, while
+            // a reference link or percent-encoded label over a raw href
+            // shortens in the body but not here). Nested links are flattened
+            // via `link_depth` so an autolink inside a link label never
+            // shortens over a different outer destination.
+            Frame::FinishLink { start_len, url } => {
+                link_depth -= 1;
+                if &out[start_len..] == url && !pasted_url_poses_before_its_path(url) {
+                    if let Some(label) = beautify_freenet_label(url) {
+                        out.truncate(start_len);
+                        out.push_str(&label);
+                    }
+                }
+                continue;
+            }
+        };
         match node {
             Node::Paragraph(_)
             | Node::Heading(_)
@@ -140,10 +180,29 @@ fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
             // A hard/soft break or thematic break becomes a space so words on
             // separate lines don't run together in the single-line preview.
             Node::Break(_) | Node::ThematicBreak(_) => out.push(' '),
+            Node::Link(l) => {
+                if link_depth == 0 {
+                    stack.push(Frame::FinishLink {
+                        start_len: out.len(),
+                        url: &l.url,
+                    });
+                } else {
+                    stack.push(Frame::LeaveLink);
+                }
+                link_depth += 1;
+                stack.extend(l.children.iter().rev().map(Frame::Visit));
+                continue;
+            }
+            Node::LinkReference(lr) => {
+                stack.push(Frame::LeaveLink);
+                link_depth += 1;
+                stack.extend(lr.children.iter().rev().map(Frame::Visit));
+                continue;
+            }
             _ => {}
         }
         if let Some(children) = node.children() {
-            stack.extend(children.iter().rev());
+            stack.extend(children.iter().rev().map(Frame::Visit));
         }
     }
 }
@@ -1785,7 +1844,18 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
         return None;
     }
     let after_scheme = &url[scheme_end + 3..];
-    let path_offset = after_scheme.find('/')?;
+    // Stop at the first authority delimiter so `?`, `#`, or `\` before `/`
+    // cannot smuggle a `/v1/contract/web/...` marker from a query, fragment,
+    // or backslash-delimited path into `path`. Reject empty authorities and
+    // ASCII control/whitespace bytes anywhere after the scheme (WHATWG strips
+    // raw tabs/newlines before dot-segment resolution).
+    let path_offset = after_scheme.find(['/', '?', '#', '\\'])?;
+    if path_offset == 0 || !after_scheme.as_bytes()[path_offset..].starts_with(b"/") {
+        return None;
+    }
+    if after_scheme.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let path = &after_scheme[path_offset..];
     let after_marker = path
         .strip_prefix("/v1/contract/web/")
@@ -1798,7 +1868,10 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
         return None;
     }
     let suffix = &after_marker[id_end..];
-    if suffix_has_dotdot_segment(suffix) {
+    if !suffix.is_empty() && !suffix.starts_with(['/', '?', '#']) {
+        return None;
+    }
+    if suffix_has_dotdot_segment(suffix) || suffix.contains('\\') {
         return None;
     }
     Some(FreenetWebUrl {
@@ -1812,14 +1885,15 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
 /// percent-encoded (`..`, `%2e%2e`, `.%2E`, `.`, ...), which a browser resolves
 /// the same way. Checking only a literal `..` let `…/<A>/%2e%2e/<B>/` open
 /// contract B, or climb out of `/v1/contract/web/` altogether. Path segments
-/// are the `/`-separated components before any `?` query or `#` fragment.
+/// are the `/` or `\` separated components before any `?` query or `#`
+/// fragment (browsers normalize `\` to `/` in http/https URLs).
 fn suffix_has_dotdot_segment(suffix: &str) -> bool {
     let path_only = suffix
         .split_once(['?', '#'])
         .map(|(p, _)| p)
         .unwrap_or(suffix);
     path_only
-        .split('/')
+        .split(['/', '\\'])
         .any(crate::util::share_link::is_dot_segment)
 }
 
@@ -2747,12 +2821,15 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
-                let deep = format!("{}`a` b", ">".repeat(5_000));
+                let deep = format!(
+                    "{}`a` http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/",
+                    ">".repeat(5_000)
+                );
                 assert!(!non_prose_ranges(&deep).is_empty());
                 let tree = markdown::to_mdast(&deep, &markdown::ParseOptions::gfm()).unwrap();
                 let mut text = String::new();
                 collect_mdast_text(&tree, &mut text);
-                assert!(text.starts_with('a'), "{text}");
+                assert_eq!(text, "a freenet:UDzGbcWr", "{text}");
                 drop_mdast(tree);
             })
             .expect("spawn")
@@ -4390,6 +4467,197 @@ mod tests {
             "markdown stripped: {cleaned}"
         );
         assert!(cleaned.contains("see"));
+    }
+
+    /// A quoted reply showing a bare Freenet URL renders the short
+    /// `freenet:<id-prefix>` label instead of the sender's raw gateway
+    /// host/port. User-written `[label](url)` text is untouched.
+    ///
+    /// Asserts this path's own behaviour, not byte-parity with the body
+    /// renderer (see the encoding caveat on `Frame::FinishLink`).
+    #[test]
+    fn clean_reply_preview_shortens_bare_freenet_urls() {
+        let names = HashMap::new();
+        let id = SAMPLE_ID;
+
+        let bare = clean_reply_preview(
+            &format!("look http://127.0.0.1:7509/v1/contract/web/{id}/index.html here"),
+            &names,
+        );
+        assert_eq!(bare, "look freenet:UDzGbcWr/index.html here", "{bare}");
+
+        // Any host, not just loopback.
+        let lan = clean_reply_preview(
+            &format!("https://10.0.0.4:7509/v1/contract/web/{id}/"),
+            &names,
+        );
+        assert_eq!(lan, "freenet:UDzGbcWr", "{lan}");
+
+        // River room links shorten both the contract id and the room key.
+        let room = clean_reply_preview(
+            &format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={SAMPLE_ID_2}"),
+            &names,
+        );
+        assert_eq!(room, "freenet:raAqMhMG/?room=EqJ5YpEEV3XL", "{room}");
+
+        // Non-Freenet links keep their visible text.
+        let other = clean_reply_preview("see http://example.com/a", &names);
+        assert_eq!(other, "see http://example.com/a", "{other}");
+
+        // A hostile URL that only mentions the marker in its query, fragment,
+        // or backslash-delimited path (with or without a preceding slash) must
+        // not be labelled. This matters more here than in the body: the preview
+        // is plain text with no href, so a false-positive label is a spoof the
+        // reader cannot hover to check.
+        for hostile in [
+            format!("https://evil.example/r?next=/v1/contract/web/{id}/"),
+            format!("https://evil.example?next=/v1/contract/web/{id}/"),
+            format!("https://evil.example#next=/v1/contract/web/{id}/"),
+            format!("http://evil.example\\foo/v1/contract/web/{id}/"),
+        ] {
+            let out = clean_reply_preview(&hostile, &names);
+            assert_eq!(out, hostile, "hostile URL must stay unshortened: {out}");
+        }
+        // Angle-bracket form parses as Node::Link even with empty authority.
+        let empty_authority = format!("https:///v1/contract/web/{id}/");
+        assert_eq!(
+            clean_reply_preview(&format!("<{empty_authority}>"), &names),
+            empty_authority
+        );
+
+        // Direct parser checks for authority/delimiter/control-byte/backslash
+        // guards, plus positive boundary shapes.
+        for hostile in [
+            format!("https://evil.example?next=/v1/contract/web/{id}/"),
+            format!("https://evil.example#next=/v1/contract/web/{id}/"),
+            format!("http://evil.example\\foo/v1/contract/web/{id}/"),
+            format!("https:///v1/contract/web/{id}/"),
+            format!("http://evil.example /v1/contract/web/{id}/"),
+            format!("http://evil\t.example/v1/contract/web/{id}/"),
+            format!("http://evil\x7f.example/v1/contract/web/{id}/"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}/.\t./foo"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}/ fake"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}O"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}/a\\b"),
+        ] {
+            assert!(
+                parse_freenet_web_url(&hostile).is_none(),
+                "hostile URL must not parse: {hostile:?}"
+            );
+        }
+        for valid in [
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}?a=1"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}#top"),
+        ] {
+            assert!(
+                parse_freenet_web_url(&valid).is_some(),
+                "valid URL must parse: {valid}"
+            );
+        }
+        assert!(suffix_has_dotdot_segment("/..\\foo"));
+        assert!(suffix_has_dotdot_segment("/a\\..\\x"));
+        assert!(suffix_has_dotdot_segment("/%2e%2e\\x"));
+        assert!(!suffix_has_dotdot_segment("/?q=..\\x"));
+
+        // Non-base58 trailing characters glued to a 43-char prefix or a
+        // backslash dot-segment must not parse as a valid contract URL.
+        let bad_id_url = format!("http://127.0.0.1:7509/v1/contract/web/{id}O");
+        assert_eq!(clean_reply_preview(&bad_id_url, &names), bad_id_url);
+        let backslash_dotdot = format!("<http://127.0.0.1:7509/v1/contract/web/{id}/..\\foo>");
+        assert_eq!(
+            clean_reply_preview(&backslash_dotdot, &names),
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}/..\\foo")
+        );
+
+        // A URL posing before its contract path (userinfo `@` or claimed id in
+        // the host) stays unshortened, matching the body renderer.
+        let posing_userinfo =
+            format!("http://freenet:{SAMPLE_ID_2}@evil.example/v1/contract/web/{id}/");
+        assert_eq!(
+            clean_reply_preview(&posing_userinfo, &names),
+            posing_userinfo
+        );
+        let posing_host = format!("http://{SAMPLE_ID_2}.evil.example/v1/contract/web/{id}/");
+        assert_eq!(clean_reply_preview(&posing_host, &names), posing_host);
+
+        // A URL whose suffix tries to look like another Freenet contract stays
+        // unshortened, matching `beautify_freenet_label`.
+        let suffix_spoof =
+            format!("http://127.0.0.1:7509/v1/contract/web/{id}/freenet:{SAMPLE_ID_2}");
+        assert_eq!(clean_reply_preview(&suffix_spoof, &names), suffix_spoof);
+
+        // Explicit link text wins over the label, and a Freenet URL used as
+        // explicit text over a different destination stays unshortened.
+        let labeled = clean_reply_preview(
+            &format!("[my site](http://127.0.0.1:7509/v1/contract/web/{id}/)"),
+            &names,
+        );
+        assert_eq!(labeled, "my site", "{labeled}");
+
+        let mismatched_dest = format!("http://127.0.0.1:7509/v1/contract/web/{id}/");
+        assert_eq!(
+            clean_reply_preview(
+                &format!("[{mismatched_dest}](https://evil.example/)"),
+                &names
+            ),
+            mismatched_dest
+        );
+
+        // A nested angle-bracket autolink inside a link label or reference link
+        // must not shorten over an outer link to another destination, and a
+        // subsequent top-level bare URL must still shorten (proving LeaveLink
+        // restores link_depth).
+        assert_eq!(
+            clean_reply_preview(
+                &format!("[<{mismatched_dest}>](https://evil.example/) {mismatched_dest}"),
+                &names,
+            ),
+            format!("{mismatched_dest} freenet:UDzGbcWr")
+        );
+        assert_eq!(
+            clean_reply_preview(
+                &format!(
+                    "[<{mismatched_dest}>][x] {mismatched_dest}\n\n[x]: https://evil.example/"
+                ),
+                &names,
+            ),
+            format!("{mismatched_dest} freenet:UDzGbcWr")
+        );
+
+        // Bare URLs inside inline code spans stay verbatim.
+        assert_eq!(
+            clean_reply_preview(&format!("`{mismatched_dest}`"), &names),
+            mismatched_dest
+        );
+
+        // Bare URL inside inline formatting still shortens.
+        let formatted = clean_reply_preview(
+            &format!("**http://127.0.0.1:7509/v1/contract/web/{id}/**"),
+            &names,
+        );
+        assert_eq!(formatted, "freenet:UDzGbcWr", "{formatted}");
+
+        // Multi-byte UTF-8 before a URL and multiple Freenet URLs in one
+        // preview slice cleanly on UTF-8 boundaries.
+        let multi = clean_reply_preview(
+            &format!(
+                "日本語 http://127.0.0.1:7509/v1/contract/web/{id}/ and http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID_2}/ 🎉"
+            ),
+            &names,
+        );
+        assert_eq!(
+            multi, "日本語 freenet:UDzGbcWr and freenet:EqJ5YpEE 🎉",
+            "{multi}"
+        );
+
+        // Screen-reader snippets also shorten before truncation so the label
+        // and surrounding text fit within ACCESSIBLE_SNIPPET_MAX_CHARS.
+        let snippet = accessible_message_snippet(
+            &format!("check http://127.0.0.1:7509/v1/contract/web/{id}/ please"),
+            &names,
+        );
+        assert_eq!(snippet, "check freenet:UDzGbcWr please", "{snippet}");
     }
 
     #[test]
