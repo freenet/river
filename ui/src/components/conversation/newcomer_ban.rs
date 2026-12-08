@@ -461,12 +461,18 @@ pub(crate) fn NewcomerBanDialog() -> Element {
     let cancel = move || crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
     rsx! {
         div {
+            id: "newcomer-ban-dialog",
             "data-testid": "newcomer-ban-dialog",
             role: "dialog",
             "aria-modal": "true",
             "aria-labelledby": "newcomer-ban-title",
+            tabindex: "-1",
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
             onclick: move |_| cancel(),
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "newcomer-ban-dialog".to_string(),
+                on_close: None,
+            }
             // Escape: `install_escape_listener`, on the document.
             div {
                 class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",

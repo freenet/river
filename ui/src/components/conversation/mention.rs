@@ -271,12 +271,24 @@ pub fn handle_mention_keydown(
     false
 }
 
+/// DOM id of the currently highlighted option inside `listbox_id` when the
+/// `@mention` dropdown is open, for wiring `aria-activedescendant`.
+pub fn active_option_id(listbox_id: &str, mention: &Option<MentionAutocomplete>) -> Option<String> {
+    let m = mention.as_ref()?;
+    if m.candidates.is_empty() {
+        return None;
+    }
+    let idx = m.selected.min(m.candidates.len() - 1);
+    Some(format!("{listbox_id}-opt-{idx}"))
+}
+
 /// The `@mention` autocomplete dropdown. Renders nothing when `mention` is
 /// `None`. Anchored `absolute bottom-full` so the caller must place it inside a
 /// `position: relative` container that also holds the textarea. `on_pick` is
 /// invoked with the chosen candidate index (use `apply_mention_selection`).
 #[component]
 pub fn MentionDropdown(
+    listbox_id: String,
     mention: Signal<Option<MentionAutocomplete>>,
     on_pick: EventHandler<usize>,
 ) -> Element {
@@ -292,11 +304,13 @@ pub fn MentionDropdown(
     };
     rsx! {
         div {
+            id: "{listbox_id}",
             class: "absolute bottom-full left-0 mb-1 w-64 max-h-56 overflow-y-auto bg-panel border border-border rounded-xl shadow-lg z-50",
             role: "listbox",
             "aria-label": "Mention a member",
             for (i, (id, name)) in candidates.into_iter().enumerate() {
                 button {
+                    id: "{listbox_id}-opt-{i}",
                     key: "{river_core::mention::member_id_to_hex(id)}",
                     r#type: "button",
                     role: "option",

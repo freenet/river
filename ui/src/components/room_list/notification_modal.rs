@@ -76,6 +76,12 @@ fn set_mode(room_vk: VerifyingKey, mode: NotificationMode) {
 /// Always-mounted modal; renders nothing unless `NOTIFICATION_MODAL.room` is set.
 #[component]
 pub fn NotificationModal() -> Element {
+    let on_close_notif = use_callback(move |_| {
+        crate::util::defer(move || {
+            NOTIFICATION_MODAL.write().room = None;
+        });
+    });
+
     let Some(room_vk) = NOTIFICATION_MODAL.read().room else {
         return rsx! {};
     };
@@ -85,6 +91,10 @@ pub fn NotificationModal() -> Element {
         // Backdrop (same pattern as EditRoomModal).
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "notification-modal".to_string(),
+                on_close: Some(on_close_notif),
+            }
             div {
                 class: "absolute inset-0 bg-black/50",
                 // Signal mutation from an event handler must be deferred
@@ -98,11 +108,20 @@ pub fn NotificationModal() -> Element {
             }
             // Content — compact (max-w-sm), just the mode picker.
             div {
+                id: "notification-modal",
                 "data-testid": "notification-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "notification-modal-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-sm mx-4 bg-panel rounded-xl shadow-xl border border-border",
                 div { class: "p-5",
                     div { class: "flex items-center justify-between mb-4",
-                        h1 { class: "text-[16px] font-semibold text-text", "Notifications" }
+                        h1 {
+                            id: "notification-modal-title",
+                            class: "text-[16px] font-semibold text-text",
+                            "Notifications"
+                        }
                         button {
                             r#type: "button",
                             "data-testid": "notification-modal-close",

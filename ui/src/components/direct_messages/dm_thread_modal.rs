@@ -913,39 +913,23 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
         }
     };
 
+    let on_close_dm = use_callback(move |_| {
+        crate::util::defer(move || {
+            *OPEN_DM_THREAD.write() = None;
+        });
+    });
+    let on_close_confirm_delete = use_callback(move |_| {
+        confirm_delete_open.set(false);
+    });
+
     rsx! {
         div {
             "data-testid": "dm-thread-modal",
             class: "fixed inset-0 z-50 flex items-center justify-center",
-            // Escape handler at the outer-modal scope so the confirm
-            // dialog can be dismissed via Escape regardless of which
-            // child element currently has focus (Codex round-2 review
-            // finding on #275). Without this, a Tab cycle that moved
-            // focus out of the dialog's two buttons stranded Escape
-            // — the dialog-scoped `onkeydown` only fires for events
-            // bubbling up through the dialog's subtree, not from the
-            // sibling composer textarea.
-            //
-            // Cheap because keydown events on the outer modal also
-            // bubble up the dialog's div (when it has focus) so the
-            // dialog-scoped handler still runs first — this is a
-            // backstop, not a replacement.
-            onkeydown: move |e: KeyboardEvent| {
-                // Use try_read per AGENTS.md "Dioxus WASM Signal Safety Rules":
-                // a plain .read() during a concurrent write Drop can hit a
-                // RefCell re-entrancy panic on Firefox/mobile. confirm_delete_open
-                // is a local use_signal (not a GlobalSignal) so practical risk is
-                // low, but consistency with the round-1 ARCHIVE_TOAST fix matters.
-                let open = confirm_delete_open
-                    .try_read()
-                    .map(|v| *v)
-                    .unwrap_or(false);
-                if e.key() == Key::Escape && open {
-                    e.prevent_default();
-                    e.stop_propagation();
-                    confirm_delete_open.set(false);
-                }
-            },
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "dm-thread-panel".to_string(),
+                on_close: Some(on_close_dm),
+            }
             // Backdrop
             div {
                 class: "absolute inset-0 bg-black/50",
@@ -954,7 +938,12 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             // Modal body. As wide as a room's rows need for their 76ch text
             // measure plus the avatar gutter, so a DM reads like the room.
             div {
+                id: "dm-thread-panel",
                 "data-testid": "dm-thread-panel",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "dm-thread-modal-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-3xl mx-4 bg-panel rounded-xl shadow-xl border border-border flex flex-col max-h-[85vh]",
                 // Header. After #266 the Hide/Archive affordance moved
                 // out of this header onto the per-row rollover ✕ in
@@ -962,7 +951,9 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 // the close ✕ — no visual collision with the per-row
                 // archive control.
                 div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
-                    h2 { class: "text-[16px] font-semibold text-text",
+                    h2 {
+                        id: "dm-thread-modal-title",
+                        class: "text-[16px] font-semibold text-text",
                         "Direct messages with "
                         span { class: "font-bold", "{peer_label}" }
                     }
@@ -1126,6 +1117,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         "data-testid": "dm-composer-box",
                         class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                         textarea {
+                            "aria-label": format!("Direct message to {peer_label}"),
                             class: "flex-1 px-2 py-2.5 leading-6 bg-transparent border border-transparent text-[15px] text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] max-h-32",
                             placeholder: "Type a direct message...",
                             value: "{draft.read()}",
@@ -1282,30 +1274,25 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             if *confirm_delete_open.read() {
                 div {
                     class: "absolute inset-0 z-20 flex items-center justify-center",
-                    role: "dialog",
-                    "aria-modal": "true",
-                    "aria-label": "Confirm delete their messages",
-                    tabindex: "0",
-                    onmounted: move |cx| {
-                        let element = cx.data();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let _ = element.set_focus(true).await;
-                        });
-                    },
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Escape {
-                            e.prevent_default();
-                            confirm_delete_open.set(false);
-                        }
-                    },
+                    crate::modal_a11y::DialogA11yGuard {
+                        dialog_id: "dm-confirm-delete-modal".to_string(),
+                        on_close: Some(on_close_confirm_delete),
+                    }
                     // Inner backdrop — clicking it cancels.
                     div {
                         class: "absolute inset-0 bg-black/60",
                         onclick: move |_| confirm_delete_open.set(false),
                     }
                     div {
+                        id: "dm-confirm-delete-modal",
+                        role: "dialog",
+                        "aria-modal": "true",
+                        "aria-labelledby": "dm-confirm-delete-title",
+                        tabindex: "-1",
                         class: "relative z-10 w-full max-w-sm mx-4 bg-panel rounded-xl shadow-xl border border-border p-5 space-y-4",
-                        h3 { class: "text-[16px] font-semibold text-text",
+                        h3 {
+                            id: "dm-confirm-delete-title",
+                            class: "text-[16px] font-semibold text-text",
                             "Delete messages from "
                             span { class: "font-bold", "{peer_label}" }
                             "?"

@@ -833,17 +833,30 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
         // Modal backdrop - no click dismiss to prevent accidental invitation loss
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "receive-invitation-modal".to_string(),
+                on_close: None,
+            }
             // Overlay (non-dismissable)
             div {
                 class: "absolute inset-0 bg-black/50",
             }
             // Modal content
             div {
+                id: "receive-invitation-modal",
                 "data-testid": "receive-invitation-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "receive-invitation-modal-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
                 div {
                     class: "p-6",
-                    h1 { class: "text-[16px] font-semibold text-text mb-4", "Invitation Received" }
+                    h1 {
+                        id: "receive-invitation-modal-title",
+                        class: "text-[16px] font-semibold text-text mb-4",
+                        "Invitation Received"
+                    }
                     {render_invitation_content(inv_data.unwrap(), invitation)}
                 }
             }
@@ -1212,8 +1225,13 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
         }
 
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text mb-1", "Your display name" }
+            label {
+                r#for: "receive-invitation-nickname-input",
+                class: "block text-sm font-medium text-text mb-1",
+                "Your display name"
+            }
             input {
+                id: "receive-invitation-nickname-input",
                 "data-testid": "receive-invitation-nickname-input",
                 class: if nickname_has_emoji {
                     "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"

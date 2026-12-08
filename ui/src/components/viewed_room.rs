@@ -422,6 +422,7 @@ pub fn ViewedMemberList() -> Element {
     rsx! {
         aside {
             "data-testid": "members-rail",
+            "aria-label": "Members",
             id: "members-rail",
             class: "w-full md:w-62 flex-shrink-0 bg-rail border-l border-border flex flex-col",
             div { class: "pl-4 pr-2.5 py-3 border-b border-border flex-shrink-0",

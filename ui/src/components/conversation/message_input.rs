@@ -327,6 +327,13 @@ pub fn MessageInput(
 
     let (reply_announcement, composer_aria_label) =
         composer_reply_status(replying_to.read().as_ref(), *reply_cancelled_notice.read());
+    let (mention_open, mention_active_desc) = {
+        let mention_state = mention.read();
+        (
+            mention_state.is_some(),
+            super::mention::active_option_id("message-input-mention-listbox", &mention_state),
+        )
+    };
 
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
@@ -511,6 +518,7 @@ pub fn MessageInput(
                     div { class: "flex-1 flex flex-col relative",
                         // @mention autocomplete dropdown (floats above the textarea)
                         MentionDropdown {
+                            listbox_id: "message-input-mention-listbox".to_string(),
                             mention,
                             on_pick: move |i| apply_mention_selection(
                                 "message-input".to_string(),
@@ -523,6 +531,13 @@ pub fn MessageInput(
                         textarea {
                             id: "message-input",
                             "data-testid": "message-input",
+                            role: "combobox",
+                            "aria-autocomplete": "list",
+                            "aria-haspopup": "listbox",
+                            "aria-multiline": "true",
+                            "aria-expanded": if mention_open { "true" } else { "false" },
+                            "aria-controls": if mention_open { Some("message-input-mention-listbox") } else { None },
+                            "aria-activedescendant": mention_active_desc,
                             // `field-sizing-content` grows the box natively;
                             // `max-h-[50dvh]` caps it, or a long draft scrolls the
                             // whole app shell, header and Send with it. Phones cap

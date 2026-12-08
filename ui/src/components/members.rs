@@ -1873,6 +1873,7 @@ pub fn MemberList() -> Element {
             // carries no indicator, anchoring on the testid instead of the
             // brittle visible text "Members".
             "data-testid": "members-rail",
+            "aria-label": "Members",
             // The header's members toggle controls this panel.
             id: "members-rail",
             class: "w-full md:w-62 flex-shrink-0 bg-rail border-l border-border flex flex-col",
@@ -2018,6 +2019,7 @@ pub fn MemberList() -> Element {
                                     // only thing that can check it renders at
                                     // all at narrow widths.
                                     "data-testid": "{tag.test_id}",
+                                    role: "img",
                                     class: "member-icon flex-shrink-0 inline-flex items-center",
                                     title: "{tag.tooltip}",
                                     // The glyph alone means nothing to a
@@ -2062,6 +2064,7 @@ pub fn MemberList() -> Element {
                             if let Some(warning) = row.warning.as_ref() {
                                 span {
                                     "data-testid": "newcomer-impersonation-warning",
+                                    role: "img",
                                     class: "member-icon flex-shrink-0 inline-flex items-center",
                                     title: "{warning.tooltip()}",
                                     "aria-label": "{warning.tooltip()}",
@@ -2070,6 +2073,7 @@ pub fn MemberList() -> Element {
                             }
                             span {
                                 "data-testid": "newcomer-badge",
+                                role: "img",
                                 class: "self-center inline-flex items-center px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
                                 title: "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
                                 "aria-label": "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
@@ -2297,6 +2301,10 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
         }
     });
 
+    let on_close_export = use_callback(move |_| {
+        is_active.set(false);
+    });
+
     if !*is_active.read() {
         return rsx! {};
     }
@@ -2311,10 +2319,21 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
         div {
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
             onclick: move |_| is_active.set(false),
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "export-identity-modal".to_string(),
+                on_close: Some(on_close_export),
+            }
             div {
+                id: "export-identity-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "export-identity-modal-title",
+                tabindex: "-1",
                 class: "bg-panel border border-border rounded-xl shadow-lg p-6 max-w-xl w-full mx-4",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-[16px] font-semibold text-text mb-4",
+                h3 {
+                    id: "export-identity-modal-title",
+                    class: "text-[16px] font-semibold text-text mb-4",
                     "Export Identity"
                 }
                 p { class: "text-[13px] text-text-muted mb-3",
@@ -2324,6 +2343,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                     "⚠ This token contains your private key. Treat it like a password — do not share it publicly."
                 }
                 textarea {
+                    "aria-label": "Exported identity token",
                     class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
                     readonly: true,
                     value: "{token_text}",
@@ -2888,6 +2908,15 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     // fresh read of the (still-editable) textarea, so editing the token after
     // the warning appears cannot redirect the overwrite to a different room.
     let mut pending_import = use_signal(|| None::<IdentityExport>);
+    let on_close_import = use_callback(move |_| {
+        crate::util::defer(move || {
+            is_active.set(false);
+            token_input.set(String::new());
+            error_msg.set(None);
+            success_msg.set(None);
+            pending_import.set(None);
+        });
+    });
 
     if !*is_active.read() {
         return rsx! {};
@@ -3050,16 +3079,28 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
             "data-testid": "import-identity-backdrop",
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-[60]",
             onclick: move |_| reset_and_close(),
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "import-identity-modal".to_string(),
+                on_close: Some(on_close_import),
+            }
             div {
+                id: "import-identity-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "import-identity-modal-title",
+                tabindex: "-1",
                 class: "bg-panel border border-border rounded-xl shadow-lg p-6 max-w-lg w-full mx-4",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-[16px] font-semibold text-text mb-4",
+                h3 {
+                    id: "import-identity-modal-title",
+                    class: "text-[16px] font-semibold text-text mb-4",
                     "Import Identity"
                 }
                 p { class: "text-[13px] text-text-muted mb-3",
                     "Paste a River identity token exported from another client."
                 }
                 textarea {
+                    "aria-label": "Identity token",
                     class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
                     placeholder: "-----BEGIN RIVER IDENTITY-----\n...\n-----END RIVER IDENTITY-----",
                     value: "{token_input}",

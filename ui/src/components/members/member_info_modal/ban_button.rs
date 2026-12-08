@@ -206,6 +206,8 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
         }
     };
 
+    let on_close_ban = use_callback(move |_| show_confirmation.set(false));
+
     if can_ban {
         rsx! {
             div {
@@ -219,6 +221,10 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
                     // Confirmation modal
                     div {
                         class: "fixed inset-0 z-50 flex items-center justify-center",
+                        crate::modal_a11y::DialogA11yGuard {
+                            dialog_id: "confirm-ban-modal".to_string(),
+                            on_close: Some(on_close_ban),
+                        }
                         // Overlay
                         div {
                             class: "absolute inset-0 bg-black/50",
@@ -226,11 +232,20 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
                         }
                         // Modal content
                         div {
+                            id: "confirm-ban-modal",
+                            role: "dialog",
+                            "aria-modal": "true",
+                            "aria-labelledby": "confirm-ban-modal-title",
+                            tabindex: "-1",
                             class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
                             // Header
                             div {
                                 class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                                h2 { class: "text-[16px] font-semibold text-text", "Confirm Ban" }
+                                h2 {
+                                    id: "confirm-ban-modal-title",
+                                    class: "text-[16px] font-semibold text-text",
+                                    "Confirm Ban"
+                                }
                                 button {
                                     r#type: "button",
                                     class: "p-1 text-text-muted hover:text-text transition-colors",

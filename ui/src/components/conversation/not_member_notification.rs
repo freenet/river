@@ -25,6 +25,7 @@ pub fn NotMemberNotification(user_verifying_key: VerifyingKey) -> Element {
             }
             div { class: "flex gap-2",
                 input {
+                    "aria-label": "Your public key",
                     class: "flex-1 px-3 py-2 bg-surface border border-border rounded-lg text-xs text-text font-mono",
                     r#type: "text",
                     value: "{encoded_key}",

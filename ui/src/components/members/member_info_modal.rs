@@ -160,6 +160,13 @@ pub fn MemberInfoModal() -> Element {
     // viewer-relative 🛡 — and each degrades to its "not me" / unavailable
     // answer below, the same way the member-list row does.
     let self_member_id = SelfMemberId(self_member_id());
+    let on_close_member_info = use_callback(move |_| {
+        crate::util::defer(move || {
+            MEMBER_INFO_MODAL.with_mut(|signal| {
+                signal.member = None;
+            });
+        });
+    });
 
     // Count rooms other than the current one — used to gate the
     // "Share invite" button so it doesn't lead to an empty picker
@@ -503,23 +510,18 @@ pub fn MemberInfoModal() -> Element {
             div {
                 id: "member-info-backdrop",
                 "data-testid": "member-info-backdrop",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "member-info-modal-title",
                 class: "fixed inset-0 z-50 flex items-center justify-center",
-                tabindex: "0",
+                tabindex: "-1",
                 // Also focus on mount/remount in case ROOMS was transiently
                 // contended when MEMBER_INFO_MODAL transitioned to Some(_).
                 onmounted: move |_| focus_member_info_backdrop(),
-                onkeydown: move |evt: KeyboardEvent| {
-                    // Only Escape dismisses the modal; Enter must reach focused
-                    // child buttons (DM, Share invite, InvitedByField, Ban, Deputize) and inputs.
-                    if evt.key() == Key::Escape {
-                        evt.prevent_default();
-                        crate::util::defer(move || {
-                            MEMBER_INFO_MODAL.with_mut(|signal| {
-                                signal.member = None;
-                            });
-                        });
-                    }
-                },
+                crate::modal_a11y::DialogA11yGuard {
+                    dialog_id: "member-info-backdrop".to_string(),
+                    on_close: Some(on_close_member_info),
+                }
                 // Overlay
                 div {
                     class: "absolute inset-0 bg-black/50",
@@ -545,7 +547,11 @@ pub fn MemberInfoModal() -> Element {
                                 style: crate::components::conversation::avatar::avatar_style(avatar_hue),
                                 {crate::components::conversation::avatar::initials(&target_nickname)}
                             }
-                            h1 { class: "text-[16px] font-semibold text-text", "Member Info" }
+                            h1 {
+                                id: "member-info-modal-title",
+                                class: "text-[16px] font-semibold text-text",
+                                "Member Info"
+                            }
                         }
 
                         // Show tags for owner, self, and relationships
@@ -595,6 +601,7 @@ pub fn MemberInfoModal() -> Element {
                             if deputy_badge.is_some() {
                                 span {
                                     "data-testid": "member-info-deputy-tag",
+                                    role: "img",
                                     class: "{TAG_CHIP_CLASS} text-text",
                                     title: "{deputy_tooltip}",
                                     "aria-label": "{deputy_tooltip}",
@@ -613,6 +620,7 @@ pub fn MemberInfoModal() -> Element {
                             if impersonation.is_some() {
                                 span {
                                     "data-testid": "member-info-impersonation-tag",
+                                    role: "img",
                                     // Amber, not `text-text`: the colour is the warning.
                                     class: "{TAG_CHIP_CLASS} border-[color-mix(in_srgb,var(--color-warning-text)_45%,transparent)] text-warning-text",
                                     title: "{impersonation_tooltip}",
@@ -697,8 +705,13 @@ pub fn MemberInfoModal() -> Element {
 
                         div {
                             class: "mb-4",
-                            label { class: "block text-sm font-medium text-text-muted mb-2", "Member ID" }
+                            label {
+                                r#for: "member-info-id-input",
+                                class: "block text-sm font-medium text-text-muted mb-2",
+                                "Member ID"
+                            }
                             input {
+                                id: "member-info-id-input",
                                 "data-testid": "member-info-id-input",
                                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
                                 value: "{member_id_str}",
@@ -714,10 +727,12 @@ pub fn MemberInfoModal() -> Element {
                             div {
                                 class: "mb-4",
                                 label {
+                                    r#for: "member-info-verifying-key-input",
                                     class: "block text-sm font-medium text-text-muted mb-2",
                                     "Verifying key"
                                 }
                                 input {
+                                    id: "member-info-verifying-key-input",
                                     "data-testid": "member-info-verifying-key-input",
                                     class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
                                     value: "{vk_str}",

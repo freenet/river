@@ -173,6 +173,8 @@ pub fn CreateRoomModal() -> Element {
         });
     };
 
+    let on_close_create_room = use_callback(move |_| close_modal());
+
     let is_open = CREATE_ROOM_MODAL.read().show;
 
     if !is_open {
@@ -194,21 +196,39 @@ pub fn CreateRoomModal() -> Element {
             // (dioxus-signal-safety: direct writes here are the Firefox
             // mobile RefCell re-entrancy crash path).
             onclick: move |_| close_modal(),
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "create-room-modal".to_string(),
+                on_close: Some(on_close_create_room),
+            }
             div {
+                id: "create-room-modal",
                 "data-testid": "create-room-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "create-room-modal-title",
+                tabindex: "-1",
                 class: "bg-panel rounded-xl shadow-xl max-w-md w-full",
                 onclick: move |e| e.stop_propagation(),
 
                 // Header
                 div { class: "px-6 py-4 border-b border-border",
-                    h2 { class: "text-[16px] font-semibold text-text", "Create New Room" }
+                    h2 {
+                        id: "create-room-modal-title",
+                        class: "text-[16px] font-semibold text-text",
+                        "Create New Room"
+                    }
                 }
 
                 // Body
                 div { class: "px-6 py-4 space-y-4",
                     div {
-                        label { class: "block text-sm font-medium text-text mb-1", "Room Name" }
+                        label {
+                            r#for: "create-room-name-input",
+                            class: "block text-sm font-medium text-text mb-1",
+                            "Room Name"
+                        }
                         input {
+                            id: "create-room-name-input",
                             "data-testid": "create-room-name-input",
                             class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted",
                             value: "{room_name}",
@@ -235,8 +255,13 @@ pub fn CreateRoomModal() -> Element {
                     }
 
                     div {
-                        label { class: "block text-sm font-medium text-text mb-1", "Your Nickname" }
+                        label {
+                            r#for: "create-room-nickname-input",
+                            class: "block text-sm font-medium text-text mb-1",
+                            "Your Nickname"
+                        }
                         input {
+                            id: "create-room-nickname-input",
                             "data-testid": "create-room-nickname-input",
                             class: if nickname_has_emoji {
                                 "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-danger"
