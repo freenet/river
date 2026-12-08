@@ -5429,10 +5429,15 @@ fn raise_difficulty(f: &Fixture, room: &mut LiveRoom, bits: u8) {
 /// to 2 authors and then two other newcomers posting at `others_at`: newer than `me`'s message,
 /// so the room prunes `me` (entry, message and record).
 fn pruned_after_holding(f: &Fixture, others_at: u64) -> LiveRoom {
+    prune_newcomer(f, open_room(f, true), others_at)
+}
+
+/// `room` (which holds `me`'s entry and message) with the pool cut to 2 authors and then two
+/// other newcomers posting at `others_at`: the room's own cleanup prunes `me`.
+fn prune_newcomer(f: &Fixture, mut room: LiveRoom, others_at: u64) -> LiveRoom {
     use river_core::room_state::provisional::{
         AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalDelta, ProvisionalMember,
     };
-    let mut room = open_room(f, true);
     room.stored.room_state = with_config(f, room.stored.room_state.clone(), |c| {
         c.public_admission.as_mut().unwrap().max_provisional = 2;
     });
@@ -6916,6 +6921,101 @@ fn a_link_join_whose_room_closed_says_so() {
         "You're not a member of this room. To join again, ask a member for an invitation, \
          leave this room, then use the invitation."
     );
+}
+
+/// The record is the device's, not the room's: a room that is gone from a complete read of the
+/// stored list (left from another device or the web UI) loses it, in memory and on disk.
+#[test]
+fn a_room_gone_from_the_stored_list_loses_its_link_record() {
+    let dir = std::env::temp_dir().join(format!("link-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    let owner = room.stored.owner_vk;
+    ob.keep_rooms(&HashSet::from([owner]));
+    assert!(ob.work.link_pending.contains(&owner), "still shown");
+    ob.keep_rooms(&HashSet::new());
+    assert!(!ob.work.link_pending.contains(&owner));
+    assert!(
+        !outbox_in(&dir).work.link_pending.contains(&owner),
+        "on disk"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An invitation makes the user a member: the record of a first-message join is cleared.
+#[test]
+fn an_invitation_clears_the_link_record() {
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox();
+    mark_link_joined(&mut ob, &mut room);
+    assert!(room.joined_by_link);
+    room.stored.self_authorized_member = Some(admitted(&f));
+    ob.reconcile(&mut room);
+    assert!(!ob.work.link_pending.contains(&room.stored.owner_vk));
+    assert!(!room.joined_by_link);
+}
+
+/// Leaving a room clears its record, so a later pruned state is not worded as a first join.
+#[test]
+fn leaving_a_room_clears_its_link_record() {
+    let dir = std::env::temp_dir().join(format!("link-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    ob.purge_room(&room.stored.owner_vk, room.contract_id());
+    assert!(!ob.work.link_pending.contains(&room.stored.owner_vk));
+    assert!(
+        !outbox_in(&dir)
+            .work
+            .link_pending
+            .contains(&room.stored.owner_vk),
+        "on disk too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sequence behind the marker: joined from the link, the first message accepted (the record
+/// cleared), then the room's own cleanup prunes the entry, record and message. In a new run the
+/// room is a newcomer it pushed out, with the rejoin wording, not a first join.
+#[test]
+fn a_link_joined_room_that_took_the_first_message_and_then_pruned_it_is_not_a_first_join() {
+    let dir = std::env::temp_dir().join(format!("link-pruned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    assert!(ob.command(&room, say("first")));
+    let d = next_solved(&mut ob, &room);
+    room.apply_delta(d).unwrap();
+    ob.reconcile(&mut room);
+    assert!(!room.joined_by_link, "the room holds the entry");
+    let room = prune_newcomer(&f, room, BASE + 1000);
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    // A new run, reading the record from the same directory.
+    let mut again = LiveRoom::new(room.stored.clone());
+    let mut ob2 = outbox_in(&dir);
+    ob2.reconcile(&mut again);
+    assert_eq!(
+        participation(&again),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    let (note, first) = first_note(&mut ob2, &again).unwrap();
+    assert!(!first && note.contains("pushed yours out"), "{note}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A newcomer the room really pruned (its own cleanup dropped their entry, record and message)

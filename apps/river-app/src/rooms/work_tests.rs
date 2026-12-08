@@ -2670,7 +2670,7 @@ fn a_link_join_recovers_a_failed_read_and_a_lost_store_and_fits_its_generated_ni
         "{why}"
     );
     // The store lands, its answer is lost: the slot is read back, holds these bytes, and the
-    // join goes on to name the room.
+    // join goes on to read the rooms' list, store it and end.
     w.on_delegate(&read_answer(&slot, None, 0));
     let bytes = expect_store(&mut w, &slot, 0);
     w.connection_lost();
@@ -2678,6 +2678,38 @@ fn a_link_join_recovers_a_failed_read_and_a_lost_store_and_fits_its_generated_ni
     w.on_delegate(&read_answer(&slot, Some(bytes), 1));
     expect_read(&mut w, ROOMS_META_KEY);
     assert!(!w.link_pending.contains(&owner), "not before the join ends");
+    w.on_delegate(&read_answer(ROOMS_META_KEY, None, 0));
+    expect_store(&mut w, ROOMS_META_KEY, 0);
+    w.on_delegate(&store_answer(
+        ROOMS_META_KEY,
+        CasStoreResult::Stored { generation: 1 },
+    ));
+    assert!(matches!(
+        w.views().last().unwrap().state,
+        WorkState::Done { .. }
+    ));
+    assert!(w.link_pending.contains(&owner), "recorded when it ends");
+}
+
+/// Only a join that ended well, and whose reload was not asked for yet, is recorded as a link
+/// join: a failed one, or one noted before, is not.
+#[test]
+fn a_link_join_that_failed_or_was_noted_already_is_not_recorded() {
+    let owner = SigningKey::from_bytes(&[63; 32]).verifying_key();
+    let at_done = |failed: bool, reload_asked: bool| {
+        let mut w = Work::default();
+        w.link_join(owner, None, &|_| false);
+        w.tasks[0].step = Step::Done;
+        w.tasks[0].reload_asked = reload_asked;
+        if failed {
+            w.tasks[0].failed = Some(("no".to_owned(), false));
+        }
+        w.note_done();
+        w.link_pending.contains(&owner)
+    };
+    assert!(at_done(false, false), "a join that ended is recorded");
+    assert!(!at_done(true, false), "a failed one is not");
+    assert!(!at_done(false, true), "one noted before is not again");
 }
 
 /// After a room-contract re-key the room's current key may have no state yet: a join reads the

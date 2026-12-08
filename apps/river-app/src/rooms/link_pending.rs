@@ -5,8 +5,10 @@
 //! the stored room, which the web UI also writes: it is this device's join, and a room the web UI
 //! rewrites would lose a field it does not know.
 //!
-//! One room key (base58) per line. A file that can't be read is an empty set: the rooms in it are
-//! then told the rejoin wording, which is what the web UI tells them.
+//! One room key (base58) per line. A missing file is an empty set, and so is a line that isn't a
+//! key: the room is then told the rejoin wording, which is what the web UI tells them. A file
+//! that exists but can't be read is left alone: nothing is written over it until it reads again,
+//! so a transient error can't wipe the other rooms' records.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,16 +21,25 @@ const FILE: &str = "link-joins-pending";
 pub struct LinkPending {
     path: Option<PathBuf>,
     rooms: HashSet<VerifyingKey>,
+    /// The file exists but could not be read: `rooms` holds only what this run added, and the
+    /// file is read again (and merged) before anything is written.
+    unreadable: bool,
+    /// Rooms removed while the file was unreadable, left out of the merge.
+    removed: HashSet<VerifyingKey>,
 }
 
 impl LinkPending {
-    /// The set kept in `dir`, read now. `None`: kept in memory only (tests, no config dir).
+    /// The set kept in `dir`, read now unless it is kept there already (the file is not read
+    /// again). `None`: kept in memory only (tests, no config dir).
     pub fn open(&mut self, dir: Option<&Path>) {
         let path = dir.map(|d| d.join(FILE));
         if path == self.path {
             return;
         }
-        self.rooms = path.as_deref().map(read).unwrap_or_default();
+        let read = path.as_deref().map(read);
+        self.unreadable = matches!(read, Some(None));
+        self.rooms = read.flatten().unwrap_or_default();
+        self.removed.clear();
         self.path = path;
     }
 
@@ -45,18 +56,25 @@ impl LinkPending {
     }
 
     pub fn insert(&mut self, room: VerifyingKey) {
+        self.removed.remove(&room);
         if self.rooms.insert(room) {
             self.write();
         }
     }
 
     pub fn remove(&mut self, room: &VerifyingKey) {
-        if self.rooms.remove(room) {
+        let had = self.rooms.remove(room);
+        if self.unreadable {
+            self.removed.insert(*room);
+        }
+        if had || self.unreadable {
             self.write();
         }
     }
 
-    /// Forget every room not in `shown`.
+    /// Forget every room not in `shown`: the rooms the stored list no longer holds (left or
+    /// removed from another device or the web UI), whose records nothing else would clear.
+    /// Only for a complete read of that list.
     pub fn retain(&mut self, shown: &HashSet<VerifyingKey>) {
         let before = self.rooms.len();
         self.rooms.retain(|r| shown.contains(r));
@@ -65,8 +83,22 @@ impl LinkPending {
         }
     }
 
-    fn write(&self) {
+    fn write(&mut self) {
         let Some(path) = &self.path else { return };
+        if self.unreadable {
+            // Merge what the file holds now, if it reads this time; otherwise leave it alone.
+            let Some(file) = read(path) else {
+                crate::diag!(
+                    "River: couldn't read the rooms joined from their link; not changing them"
+                );
+                return;
+            };
+            let removed = &self.removed;
+            self.rooms
+                .extend(file.into_iter().filter(|r| !removed.contains(r)));
+            self.removed.clear();
+            self.unreadable = false;
+        }
         let mut keys: Vec<String> = self
             .rooms
             .iter()
@@ -78,7 +110,13 @@ impl LinkPending {
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(text.as_bytes())?;
+                // On disk before the rename makes it the file, or a crash leaves it empty.
+                f.sync_all()
+            })
             .and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -90,15 +128,20 @@ impl LinkPending {
     }
 }
 
-fn read(path: &Path) -> HashSet<VerifyingKey> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashSet::new();
+/// The rooms in the file: empty when it is missing, `None` when it can't be read.
+fn read(path: &Path) -> Option<HashSet<VerifyingKey>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
     };
-    text.lines()
-        .filter_map(|l| bs58::decode(l.trim()).into_vec().ok())
-        .filter_map(|b| <[u8; 32]>::try_from(b).ok())
-        .filter_map(|b| VerifyingKey::from_bytes(&b).ok())
-        .collect()
+    Some(
+        text.lines()
+            .filter_map(|l| bs58::decode(l.trim()).into_vec().ok())
+            .filter_map(|b| <[u8; 32]>::try_from(b).ok())
+            .filter_map(|b| VerifyingKey::from_bytes(&b).ok())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -123,6 +166,33 @@ mod tests {
         let mut bad = LinkPending::default();
         bad.open(Some(&dir));
         assert!(!bad.contains(&a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that can't be read (not UTF-8 here) is not an empty set to write over: the other
+    /// rooms' records survive an insert, and are merged once it reads again.
+    #[test]
+    fn an_unreadable_file_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("link-pending-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b, c] =
+            [1u8, 2, 3].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key());
+        let line = |k: &VerifyingKey| format!("{}\n", bs58::encode(k.to_bytes()).into_string());
+        let mut bytes = line(&b).into_bytes();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        let mut p = LinkPending::default();
+        p.open(Some(&dir));
+        p.insert(a);
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), bytes, "left alone");
+        assert!(p.contains(&a), "kept in memory for this run");
+        // It reads again: what it held and what this run added are both kept.
+        std::fs::write(dir.join(FILE), line(&b)).unwrap();
+        p.insert(c);
+        let mut again = LinkPending::default();
+        again.open(Some(&dir));
+        assert!(again.contains(&a) && again.contains(&b) && again.contains(&c));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

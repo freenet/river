@@ -4527,6 +4527,7 @@ impl Outbox {
         self.entries.retain(|e| shown.contains(&e.room));
         self.owed.retain(|room, _| shown.contains(room));
         self.held.retain(|room, _| shown.contains(room));
+        self.work.link_pending.retain(shown);
         self.retain_solves();
     }
 
