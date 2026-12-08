@@ -2,13 +2,13 @@
 //!
 //! `winit` selects Wayland when `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set and non-empty, and
 //! falls back to X11 when `DISPLAY` is set and non-empty. On X11, `winit`'s `xkbcommon-dl`
-//! bindings load `libxkbcommon-x11.so.0` (or `libxkbcommon-x11.so`) via `dlopen` and panic if
-//! neither library can be loaded. Checking up front lets River report an actionable error via
-//! stderr and desktop notifications, release its single-instance lock, and exit cleanly without
-//! counting a failed self-update start.
+//! bindings load `libxkbcommon-x11.so.0` (or `libxkbcommon-x11.so`) via `dlopen` and panic (on
+//! older winit) or fail late after updater startup if neither library can be loaded. Checking up
+//! front lets River report an actionable error via stderr and desktop notifications, release its
+//! single-instance lock, and exit cleanly without counting a failed self-update start.
 
 use std::ffi::{CStr, c_void};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Library names probed by `xkbcommon-dl`'s `xkbcommon_x11_option()`, in the same order.
 const XKB_X11_LIBRARIES: &[&CStr] = &[c"libxkbcommon-x11.so.0", c"libxkbcommon-x11.so"];
@@ -24,6 +24,18 @@ const XKB_X11_SYMBOLS: &[&CStr] = &[
 /// Serialises `dlopen`/`dlsym`/`dlerror` calls (cheap: runs at most once at startup, and keeps
 /// parallel unit tests free of `dlerror` races on any libc where `dlerror` is not thread-local).
 static DL_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII wrapper around a non-null `dlopen` handle so it is always closed on exit.
+struct DlHandle(*mut c_void);
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned non-null by `libc::dlopen` and has not been closed yet.
+        unsafe {
+            let _ = libc::dlclose(self.0);
+        }
+    }
+}
 
 /// Verify that `libxkbcommon-x11` can be loaded when winit will use the X11 backend.
 ///
@@ -73,11 +85,11 @@ fn format_error(detail: &str) -> String {
 /// Try each candidate shared library in `libraries` until one loads and exposes every symbol in
 /// `symbols`. Returns the first candidate's error message if none succeed.
 fn probe_libraries(libraries: &[&CStr], symbols: &[&CStr]) -> Result<(), String> {
-    let _guard = DL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = DL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut first_error: Option<String> = None;
 
     for lib in libraries {
-        match probe_one(lib, symbols) {
+        match probe_one(lib, symbols, &lock) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if first_error.is_none() {
@@ -90,38 +102,38 @@ fn probe_libraries(libraries: &[&CStr], symbols: &[&CStr]) -> Result<(), String>
     Err(first_error.unwrap_or_else(|| "library not found".to_owned()))
 }
 
-fn probe_one(lib: &CStr, symbols: &[&CStr]) -> Result<(), String> {
-    // SAFETY: `lib` is a valid NUL-terminated C string; `DL_LOCK` serialises `dlerror` access.
-    unsafe {
+fn probe_one(lib: &CStr, symbols: &[&CStr], lock: &MutexGuard<'_, ()>) -> Result<(), String> {
+    // SAFETY: `lib` is a valid NUL-terminated C string; `lock` proves `DL_LOCK` is held across
+    // `dlerror`, `dlopen`, and `dlsym`.
+    let handle = unsafe {
         let _ = libc::dlerror();
-        let handle: *mut c_void = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        if handle.is_null() {
-            return Err(last_dlerror().unwrap_or_else(|| "library not found".to_owned()));
+        let raw = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if raw.is_null() {
+            return Err(last_dlerror(lock).unwrap_or_else(|| "library not found".to_owned()));
         }
+        DlHandle(raw)
+    };
 
-        let mut missing: Option<String> = None;
-        for sym in symbols {
+    for sym in symbols {
+        // SAFETY: `handle.0` is an open `dlopen` handle, `sym` is NUL-terminated, and `lock` is held.
+        let ptr = unsafe {
             let _ = libc::dlerror();
-            let ptr = libc::dlsym(handle, sym.as_ptr());
-            if ptr.is_null() {
-                missing = Some(
-                    last_dlerror()
-                        .unwrap_or_else(|| format!("missing symbol {}", sym.to_string_lossy())),
-                );
-                break;
-            }
-        }
-
-        let _ = libc::dlclose(handle);
-        match missing {
-            None => Ok(()),
-            Some(err) => Err(err),
+            libc::dlsym(handle.0, sym.as_ptr())
+        };
+        if ptr.is_null() {
+            // SAFETY: `lock` is held and `dlsym` just returned null.
+            let err = unsafe { last_dlerror(lock) }
+                .unwrap_or_else(|| format!("missing symbol {}", sym.to_string_lossy()));
+            return Err(err);
         }
     }
+
+    Ok(())
 }
 
-/// SAFETY: Caller must hold `DL_LOCK` and call immediately after a failing `dlopen`/`dlsym`.
-unsafe fn last_dlerror() -> Option<String> {
+/// SAFETY: Caller must call immediately after a failing `dlopen`/`dlsym` while holding `DL_LOCK`
+/// (enforced by `_lock`).
+unsafe fn last_dlerror(_lock: &MutexGuard<'_, ()>) -> Option<String> {
     let ptr = unsafe { libc::dlerror() };
     if ptr.is_null() {
         None
@@ -171,18 +183,37 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
-    fn probe_rejects_library_missing_required_symbols() {
-        // `libc.so.6` is always loadable on glibc Linux, and does not export XKB-X11 symbols.
-        // Skip only if `libc.so.6` itself cannot be dlopened (e.g. musl).
-        if probe_libraries(&[c"libc.so.6"], &[c"strlen"]).is_err() {
-            return;
-        }
-        let err = probe_libraries(&[c"libc.so.6"], XKB_X11_SYMBOLS)
+    fn probe_succeeds_on_valid_library_and_fallback_and_checks_all_symbols() {
+        // Non-vacuous positive path: libc.so.6 exports strlen on glibc Linux.
+        probe_libraries(&[c"libc.so.6"], &[c"strlen"])
+            .expect("valid library and symbol must pass probe");
+
+        // Candidate fallback: first candidate missing, second candidate succeeds.
+        probe_libraries(
+            &[c"libnonexistent_river_xkb_test_0.so.0", c"libc.so.6"],
+            &[c"strlen"],
+        )
+        .expect("probe must fall back to subsequent candidates when the first fails");
+
+        // First symbol missing.
+        let err_first = probe_libraries(&[c"libc.so.6"], XKB_X11_SYMBOLS)
             .expect_err("library without xkb_x11 symbols must fail probe");
         assert!(
-            err.contains("xkb_x11_setup_xkb_extension"),
-            "error should identify the missing symbol: {err}"
+            err_first.contains("xkb_x11_setup_xkb_extension"),
+            "error should identify the missing first symbol: {err_first}"
+        );
+
+        // Non-first symbol missing: proves the symbol loop checks past index 0.
+        let err_later = probe_libraries(
+            &[c"libc.so.6"],
+            &[c"strlen", c"xkb_x11_setup_xkb_extension"],
+        )
+        .expect_err("missing non-first symbol must fail probe");
+        assert!(
+            err_later.contains("xkb_x11_setup_xkb_extension"),
+            "error should identify the missing non-first symbol: {err_later}"
         );
     }
 

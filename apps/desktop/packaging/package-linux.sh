@@ -68,7 +68,8 @@ entry, which had another name and would show River twice:
 
   rm -f ~/.local/share/applications/river.desktop
 
-River needs libxkbcommon (plus libxkbcommon-x11 on X11) and libwayland-client (installed
+River needs libxkbcommon (plus libxkbcommon-x11 on X11: package libxkbcommon-x11-0 on
+Debian and Ubuntu, libxkbcommon-x11 on Fedora and Arch) and libwayland-client (installed
 on most desktops) and a GPU driver with Vulkan support. It also loads libfontconfig.so.1
 (package libfontconfig1 on Debian and Ubuntu, fontconfig on Fedora and Arch) to find your
 system fonts; without it River still starts, with fewer fonts to fall back on.

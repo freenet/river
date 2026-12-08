@@ -187,8 +187,8 @@ fn main() {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Err(problem) = x11_check::check() {
-        tell_user(&problem);
         drop(instance);
+        tell_user(&problem);
         std::process::exit(1);
     }
     let for_app = updater.clone();
@@ -349,15 +349,40 @@ fn node_check() -> ! {
 }
 
 /// Tell the person something when nobody may be reading stderr (a launcher, a Windows release
-/// build with no console): on stderr, and as a notification where there is one to show.
+/// build with no console): on stderr (or the active diagnostics log), and as a notification where
+/// there is one to show.
 fn tell_user(line: &str) {
-    say(line);
-    #[cfg(not(target_os = "macos"))]
+    if log::active().is_some() {
+        river_app::diag!("river: {line}");
+    } else {
+        say(line);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !std::io::stderr().is_terminal() {
+        // Fail closed for XDG servers that parse Pango markup (matches `notify::xdg`), and bound
+        // the D-Bus call so a missing or stalled notification daemon cannot hang process exit.
+        let body = line
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("river-tell-user".into())
+            .spawn(move || {
+                let mut note = notify_rust::Notification::new();
+                note.appname("River").summary("River").body(&body);
+                let _ = note.show();
+                let _ = tx.send(());
+            });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+    #[cfg(windows)]
     {
         let mut note = notify_rust::Notification::new();
-        note.appname("River").summary("River").body(line);
-        #[cfg(windows)]
-        note.app_id("org.freenet.River");
+        note.appname("River")
+            .summary("River")
+            .body(line)
+            .app_id("org.freenet.River");
         let _ = note.show();
     }
 }

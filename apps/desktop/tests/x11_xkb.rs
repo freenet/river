@@ -1,5 +1,3 @@
-// Test code stamps arbitrary times; the rule is for what production signs (freenet/river#971).
-#![allow(clippy::disallowed_methods)]
 //! Linux X11 startup check for `libxkbcommon-x11.so.0`.
 //!
 //! Shadowing `libxkbcommon-x11.so.0` and `libxkbcommon-x11.so` with empty files via
@@ -7,8 +5,9 @@
 //! package installed, without needing mount namespaces or root privileges.
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn prepare_shadow_lib_dir(root: &Path) -> std::path::PathBuf {
     let lib_dir = root.join("fake_lib");
@@ -20,6 +19,14 @@ fn prepare_shadow_lib_dir(root: &Path) -> std::path::PathBuf {
     lib_dir
 }
 
+fn prepended_ld_library_path(lib_dir: &Path) -> OsString {
+    let mut paths = vec![lib_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+        paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+    }
+    std::env::join_paths(paths).expect("join LD_LIBRARY_PATH")
+}
+
 fn base_command(root: &Path, lib_dir: &Path) -> Command {
     let runtime = root.join("runtime");
     std::fs::create_dir_all(&runtime).expect("create runtime dir");
@@ -28,7 +35,7 @@ fn base_command(root: &Path, lib_dir: &Path) -> Command {
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_RUNTIME_DIR", &runtime)
-        .env("LD_LIBRARY_PATH", lib_dir)
+        .env("LD_LIBRARY_PATH", prepended_ld_library_path(lib_dir))
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
@@ -93,6 +100,41 @@ fn missing_libxkbcommon_x11_exits_cleanly_without_panic_or_updater_strike() {
 }
 
 #[test]
+fn desktop_launcher_records_missing_libxkbcommon_x11_in_diagnostics_log() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib_dir = prepare_shadow_lib_dir(tmp.path());
+
+    // Simulate a .desktop launcher start where stderr points to /dev/null: log::start must
+    // redirect fd 2 to `<config_dir>/logs/river.log` before x11_check reports the error.
+    let status = base_command(tmp.path(), &lib_dir)
+        .env("DISPLAY", ":99")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn river with null stderr");
+
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "expected exit code 1 for launcher start without libxkbcommon-x11, got {status:?}"
+    );
+
+    let log_path = tmp
+        .path()
+        .join("config")
+        .join("river")
+        .join("logs")
+        .join("river.log");
+    let log = std::fs::read_to_string(&log_path)
+        .unwrap_or_else(|e| panic!("expected diagnostics log at {}: {e}", log_path.display()));
+    assert!(
+        log.contains("libxkbcommon-x11.so.0") && log.contains("libxkbcommon-x11-0"),
+        "expected timestamped X11 library error in river.log:\n{log}"
+    );
+}
+
+#[test]
 fn cli_flags_succeed_when_libxkbcommon_x11_is_missing() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let lib_dir = prepare_shadow_lib_dir(tmp.path());
@@ -117,16 +159,25 @@ fn wayland_and_no_display_skip_x11_xkb_check() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let lib_dir = prepare_shadow_lib_dir(tmp.path());
 
-    // Wayland present alongside DISPLAY: winit picks Wayland, so X11 xkb preflight must not fire.
+    // Wayland present alongside DISPLAY: winit picks Wayland, so X11 xkb preflight must not fire
+    // and execution must reach Rune/winit's event loop setup.
     let wayland_out = base_command(tmp.path(), &lib_dir)
         .env("WAYLAND_DISPLAY", "river-nonexistent-wayland-socket")
         .env("DISPLAY", ":99")
         .output()
         .expect("spawn river with WAYLAND_DISPLAY");
     let wayland_err = String::from_utf8_lossy(&wayland_out.stderr);
+    assert_eq!(
+        wayland_out.status.code(),
+        Some(1),
+        "expected clean Rune event-loop exit 1 on nonexistent Wayland socket, got {:?}; stderr:\n{wayland_err}",
+        wayland_out.status
+    );
     assert!(
-        !wayland_err.contains("libxkbcommon-x11") && !wayland_err.contains("panicked"),
-        "Wayland session should bypass libxkbcommon-x11 check and not panic; stderr:\n{wayland_err}"
+        wayland_err.contains("event loop:")
+            && !wayland_err.contains("libxkbcommon-x11")
+            && !wayland_err.contains("panicked"),
+        "Wayland session should bypass libxkbcommon-x11 check and reach Rune event loop; stderr:\n{wayland_err}"
     );
 
     // Neither Wayland nor X11 display set: winit reports missing display, not libxkbcommon-x11.
@@ -134,8 +185,16 @@ fn wayland_and_no_display_skip_x11_xkb_check() {
         .output()
         .expect("spawn river without display");
     let nodisp_err = String::from_utf8_lossy(&nodisp_out.stderr);
+    assert_eq!(
+        nodisp_out.status.code(),
+        Some(1),
+        "expected clean Rune event-loop exit 1 with no display, got {:?}; stderr:\n{nodisp_err}",
+        nodisp_out.status
+    );
     assert!(
-        !nodisp_err.contains("libxkbcommon-x11") && !nodisp_err.contains("panicked"),
-        "headless env should bypass libxkbcommon-x11 check and not panic; stderr:\n{nodisp_err}"
+        nodisp_err.contains("event loop:")
+            && !nodisp_err.contains("libxkbcommon-x11")
+            && !nodisp_err.contains("panicked"),
+        "headless env should bypass libxkbcommon-x11 check and reach Rune event loop; stderr:\n{nodisp_err}"
     );
 }
