@@ -6289,11 +6289,21 @@ fn the_owner_opens_a_public_room_to_anyone_and_closes_it() {
         .configuration
         .public_admission
         .clone();
+    // It is already open, so nothing is signed (the web UI's `held_after_edit`): a version bump
+    // with no change could win the tie against a real change from another device.
+    let version = room
+        .stored
+        .room_state
+        .configuration
+        .configuration
+        .configuration_version;
     assert!(outbox.command(&room, admission(true)));
-    if let Some(delta) = next(&mut outbox, &room, Instant::now()) {
-        assert_eq!(the_config(&delta).configuration.public_admission, before);
-        assert!(outbox.answered(&mut room, Ok(())));
-    }
+    assert!(next(&mut outbox, &room, Instant::now()).is_none());
+    assert!(outbox.view(&room, &minutes).details.pending.is_none());
+    assert!(outbox.is_empty());
+    let held = &room.stored.room_state.configuration.configuration;
+    assert_eq!(held.configuration_version, version);
+    assert_eq!(held.public_admission, before);
 
     // Closing.
     assert!(outbox.command(&room, admission(false)));
@@ -6331,4 +6341,129 @@ fn a_private_room_is_not_opened() {
         "{:?}",
         view.details.pending
     );
+}
+
+fn admission(on: bool) -> Action {
+    Action::SetRoomDetails {
+        edit: ConfigEdit {
+            admission: Some(on),
+            ..ConfigEdit::default()
+        },
+    }
+}
+
+/// A change to the details that changes nothing is not signed, whichever field it names.
+#[test]
+fn a_change_to_the_details_that_changes_nothing_is_not_signed() {
+    let f = Fixture::new();
+    let room = owner_public(&f);
+    let mut outbox = outbox();
+    assert_eq!(room.name(), "Town");
+    outbox.command(&room, rename("Town"));
+    outbox.command(&room, admission(false));
+    assert!(next(&mut outbox, &room, Instant::now()).is_none());
+    assert!(outbox.is_empty());
+    assert!(outbox.view(&room, &minutes).details.pending.is_none());
+}
+
+/// An open sent while the owner's other device opened the room too, and outranked by it: the
+/// room is open as asked, so it is done, not "replaced" (the web UI's
+/// `settle_admission_refusal`). A Retry would only sign a needless version over theirs.
+#[test]
+fn an_open_outranked_by_the_same_open_from_another_device_is_done() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    let mine = the_config(&next(&mut outbox, &room, Instant::now()).unwrap());
+    let version = mine.configuration.configuration_version;
+    let theirs = other_device(&f, &room, version + 1, |c| {
+        crate::rooms::open_admission::apply_admission(c, true)
+    });
+    room.apply_delta(theirs).unwrap();
+    assert!(outbox.reconcile(&mut room));
+    assert!(outbox.view(&room, &minutes).details.pending.is_none());
+    assert!(outbox.view(&room, &minutes).details.open);
+    // The node's answer finds nothing left to settle.
+    assert!(!outbox.answered(&mut room, Ok(())));
+    assert!(outbox.is_empty());
+
+    // Closed elsewhere while a close of ours is refused: done as well.
+    assert!(outbox.command(&room, admission(false)));
+    let mine = the_config(&next(&mut outbox, &room, Instant::now()).unwrap());
+    let version = mine.configuration.configuration_version;
+    let theirs = other_device(&f, &room, version + 1, |c| {
+        crate::rooms::open_admission::apply_admission(c, false)
+    });
+    room.apply_delta(theirs).unwrap();
+    assert!(outbox.answered(&mut room, Err("version changed".into())));
+    assert!(outbox.is_empty());
+    assert!(!outbox.view(&room, &minutes).details.open);
+}
+
+/// An open refused while the room is still closed fails as any refusal does: the room is not as
+/// asked, so it is not counted as done.
+#[test]
+fn an_open_refused_while_the_room_stays_closed_fails() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    next(&mut outbox, &room, Instant::now()).unwrap();
+    assert!(outbox.answered(&mut room, Err("no".into())));
+    let pending = outbox.view(&room, &minutes).details.pending.expect("kept");
+    assert!(pending.failed.is_some());
+}
+
+/// A private room with an open-admission policy (River ignores it there) shows it as unused,
+/// and the owner can remove it, with or without the room's secret: removing it seals nothing.
+#[test]
+fn a_private_rooms_unused_policy_is_removed() {
+    let f = Fixture::new();
+    for with_secret in [true, false] {
+        let mut room = if with_secret {
+            owner_private(&f)
+        } else {
+            let mut stored = f.stored(f.private_state());
+            stored.self_sk = Some(f.owner.clone());
+            LiveRoom::new(stored)
+        };
+        assert_eq!(room.current_secret().is_some(), with_secret);
+        let version = room
+            .stored
+            .room_state
+            .configuration
+            .configuration
+            .configuration_version;
+        let policy = other_device(&f, &room, version + 1, |c| {
+            c.public_admission = Some(crate::rooms::open_admission::default_policy(100, 7));
+        });
+        room.apply_delta(policy).unwrap();
+        let mut outbox = outbox();
+        let view = outbox.view(&room, &minutes);
+        assert!(
+            view.details.open && view.details.open_unused,
+            "{with_secret}"
+        );
+        assert!(outbox.command(&room, admission(false)));
+        let delta = next(&mut outbox, &room, Instant::now());
+        let delta = delta.unwrap_or_else(|| {
+            panic!(
+                "{with_secret}: {:?}",
+                outbox.view(&room, &minutes).details.pending
+            )
+        });
+        let config = the_config(&delta);
+        assert!(config.configuration.public_admission.is_none());
+        assert_eq!(
+            config.configuration.display,
+            room.stored.room_state.configuration.configuration.display,
+            "the sealed name is kept as it is"
+        );
+        through_the_contract(&room, &delta);
+        assert!(outbox.answered(&mut room, Ok(())));
+        let view = outbox.view(&room, &minutes);
+        assert!(!view.details.open && !view.details.open_unused);
+        assert!(view.details.pending.is_none());
+    }
 }

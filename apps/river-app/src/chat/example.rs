@@ -436,6 +436,7 @@ fn with_details(mut room: Room) -> Room {
         },
         rotation: None,
         open: false,
+        open_unused: false,
         open_no_pow: false,
     };
     room

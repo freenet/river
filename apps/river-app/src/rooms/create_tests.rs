@@ -902,6 +902,29 @@ fn a_new_room_anyone_can_join_has_the_web_uis_default_policy() {
         config.public_admission
     );
 
+    // The whole first configuration is the web UI's: the room as it would be created closed,
+    // with `with_admission` applied (the epoch is random, so it is taken from what was made).
+    let as_closed = new_room_with(owner.clone(), "Open club", "Ada", false, false).unwrap();
+    let mut expected = crate::rooms::open_admission::with_admission(
+        as_closed
+            .room
+            .room_state
+            .configuration
+            .configuration
+            .clone(),
+        true,
+    );
+    if let (Some(want), Some(got)) = (
+        expected
+            .public_admission
+            .as_mut()
+            .and_then(|p| p.pow.as_mut()),
+        policy.pow.as_ref(),
+    ) {
+        want.epoch = got.epoch;
+    }
+    assert_eq!(*config, expected);
+
     // Not asked: no policy, as before.
     let closed = new_room(SigningKey::from_bytes(&[47; 32]), "Club", "Ada", false).unwrap();
     assert!(

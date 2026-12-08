@@ -1541,7 +1541,7 @@ fn build_config(
     room: &LiveRoom,
     edit: &ConfigEdit,
     ctx: &BuildCtx,
-) -> Result<AuthorizedConfigurationV1, String> {
+) -> Result<Option<AuthorizedConfigurationV1>, String> {
     let sk = room
         .stored
         .self_sk
@@ -1560,7 +1560,10 @@ fn build_config(
     ) {
         return Err(why);
     }
-    let secret = if room.is_private() {
+    // Only a name or description is sealed: opening, closing or a limit needs no secret, so a
+    // private room's unused open-admission policy can be removed without one.
+    let seals = edit.name.is_some() || edit.description.is_some();
+    let secret = if seals && room.is_private() {
         Some(
             room.current_secret()
                 .ok_or_else(|| Blocked::NoSecret.reason().to_owned())?,
@@ -1595,12 +1598,59 @@ fn build_config(
         }
         super::open_admission::apply_admission(&mut next, on);
     }
+    // Already what the owner asked for (a repeated open, or the same change made elsewhere):
+    // nothing to sign, as the web UI's `held_after_edit`. A version bump with no change could
+    // win the signature-digest tie against a real change from another device.
+    let mut unchanged = next.clone();
+    unchanged.configuration_version = held.configuration_version;
+    if unchanged == *held {
+        return Ok(None);
+    }
     let params = room.params();
     next.normalize_for_signing(held, &params);
     if let Some(why) = next.signing_refusal(&params) {
         return Err(why);
     }
-    Ok(AuthorizedConfigurationV1::new(next, sk))
+    Ok(Some(AuthorizedConfigurationV1::new(next, sk)))
+}
+
+/// Why a change to the details is dropped without being signed: the room already is as asked
+/// ([`build_config`]). Never shown: the entry is removed ([`Outbox::drop_nothing_to_sign`]).
+const NOTHING_TO_SIGN: &str = "The room's details already are as asked.";
+
+/// Whether entry `e` asked only to open or close the room, and the room now is as asked: done,
+/// however its own signing ended (replaced by another device's change, refused because the room
+/// moved meanwhile), as the web UI's `settle_admission_refusal`. A Retry could otherwise undo
+/// what another device did.
+/// Whether entry `e` is a change to the details with nothing to seal (no name or description).
+fn seals_nothing(e: &Entry) -> bool {
+    matches!(&e.intent, Some(Intent::Config(edit)) if edit.name.is_none() && edit.description.is_none())
+}
+
+fn nothing_to_sign(e: &Entry) -> bool {
+    matches!(&e.status, Status::Failed(w) if w == NOTHING_TO_SIGN)
+}
+
+fn admission_settled(room: &LiveRoom, e: &Entry) -> bool {
+    let Some(Intent::Config(edit)) = &e.intent else {
+        return false;
+    };
+    let Some(on) = edit.admission else {
+        return false;
+    };
+    let rest = ConfigEdit {
+        admission: None,
+        ..edit.clone()
+    };
+    rest.is_empty()
+        && room
+            .stored
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_some()
+            == on
 }
 
 /// What a configuration is built on, and at which version.
@@ -2479,6 +2529,7 @@ impl Outbox {
                 rebuild(e, room, None, &ctx);
             }
         }
+        self.drop_nothing_to_sign();
     }
 
     /// Say, as a notice to discard, something about a change the node took.
@@ -2823,8 +2874,18 @@ impl Outbox {
             forced: 0,
         };
         rebuild(&mut entry, room, fresh, &ctx);
-        self.entries.push(entry);
+        if !nothing_to_sign(&entry) {
+            self.entries.push(entry);
+        }
         id
+    }
+
+    /// Drop every change to the details that turned out to need nothing signed: the room already
+    /// is as asked. True when any was dropped.
+    fn drop_nothing_to_sign(&mut self) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| !nothing_to_sign(e));
+        self.entries.len() != before
     }
 
     /// Check, compose, sign and queue a direct message of `text` to `peer` (River's full member
@@ -3606,6 +3667,9 @@ impl Outbox {
         }
         self.settle_deputy_changes(room, changed);
         self.settle_bans(room, changed);
+        if self.drop_nothing_to_sign() {
+            *changed = true;
+        }
         let send_time = self.stamp_for_send(room, changed);
         let current = room.current_secret().map(|(_, v)| v);
         let me = room.stored.self_verifying_key();
@@ -3616,6 +3680,7 @@ impl Outbox {
             .map(|e| self.config_ctx(room, e.id))
             .collect();
         let mut wait_for_proof = false;
+        let mut out = None;
         for (entry, ctx) in self.entries.iter_mut().zip(&ctxs) {
             if entry.room != vk || entry.status != Status::Queued {
                 continue;
@@ -3692,6 +3757,11 @@ impl Outbox {
                     Err(Blocked::Pruned)
                 } else if kem {
                     can_fix_own_record(room)
+                } else if entry.config.is_some() && seals_nothing(entry) {
+                    // Built only by the owner ([`build_config`]), and with no name or
+                    // description it needs no secret: a private room's owner whose secret has
+                    // not arrived can still remove an unused open-admission policy.
+                    Ok(())
                 } else {
                     can_post(room)
                 };
@@ -3824,7 +3894,15 @@ impl Outbox {
             };
             entry.sent = true;
             self.owed.entry(vk).or_default().push_back((entry.id, now));
-            return Some(entry.delta(room));
+            out = Some(entry.delta(room));
+            break;
+        }
+        // A change to the details found to need nothing while it was built again goes now.
+        if self.drop_nothing_to_sign() {
+            *changed = true;
+        }
+        if out.is_some() {
+            return out;
         }
         if wait_for_proof {
             // Every unsent message of the room waits for the same proof, whatever entry it was
@@ -3937,6 +4015,13 @@ impl Outbox {
                 let config_state_now = entry.config.as_ref().map(|c| config_state(room, c));
                 match applied {
                     // Taken, but another configuration outranks it (the owner's other device).
+                    // Replaced, but the room is open or closed as it asked: done.
+                    Ok(())
+                        if config_state_now == Some(ConfigState::Superseded)
+                            && admission_settled(room, &entry) =>
+                    {
+                        self.entries.remove(i);
+                    }
                     Ok(()) if config_state_now == Some(ConfigState::Superseded) => {
                         self.entries[i].status = Status::Unconfirmed(CONFIG_SUPERSEDED.into());
                     }
@@ -4039,7 +4124,11 @@ impl Outbox {
                                 e.label == label
                             }
                     });
-                if replaced {
+                if admission_settled(room, &self.entries[i]) {
+                    // Refused, but the room is open or closed as it asked (another device made
+                    // the same change meanwhile): done, as the web UI settles it.
+                    self.entries.remove(i);
+                } else if replaced {
                     let lost = matches!(&self.entries[i].intent,
                         Some(Intent::Record(r)) if !r.deputies.is_empty());
                     self.entries.remove(i);
@@ -4228,6 +4317,11 @@ impl Outbox {
             }
             match e.config.as_ref().map(|c| config_state(room, c)) {
                 Some(ConfigState::Superseded) if newest_config.is_some_and(|n| n > e.id) => {
+                    changed = true;
+                    continue;
+                }
+                // Replaced, but the room is open or closed as it asked: done.
+                Some(ConfigState::Superseded) if admission_settled(room, &e) => {
                     changed = true;
                     continue;
                 }
@@ -4716,7 +4810,11 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
     }
     if let Intent::Config(edit) = intent {
         match build_config(room, edit, ctx) {
-            Ok(config) => {
+            Ok(None) => {
+                entry.config = None;
+                entry.status = Status::Failed(NOTHING_TO_SIGN.into());
+            }
+            Ok(Some(config)) => {
                 // Written as the owner it is signed as.
                 let author = room.stored.self_verifying_key();
                 if entry.author.is_some() && entry.author != author {

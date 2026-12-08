@@ -26,10 +26,12 @@
 //! - The owner of a public room has "Anyone can join (needs moderation)", as in the web UI's
 //!   `AnyoneCanJoinField`: ticking or unticking it asks first (the web UI's words), then sends
 //!   that one change at once, apart from Save, built on the configuration the room holds when it
-//!   is signed ([`crate::rooms::open_admission`]). Closing is always offered while the room is
-//!   open, a private one included. Unlike the web UI, the confirm waits while another change to
-//!   the details is on its way or failed. The web UI's raid controls ("Make joining harder") are
-//!   not here yet.
+//!   is signed ([`crate::rooms::open_admission`]). A change that would change nothing is not
+//!   signed, and one another device already made counts as done. Unlike the web UI, the confirm
+//!   waits, saying why, while another change to the details is on its way or failed. A private
+//!   room with a policy (which lets nobody in there) says the policy is unused and offers to
+//!   remove it; the web UI shows nothing for a private room. The web UI's raid controls ("Make
+//!   joining harder") are not here yet.
 //!
 //! Privacy is shown, never changed: the web UI cannot change it either.
 
@@ -84,9 +86,13 @@ pub struct DetailsForm {
     /// The "Technical details" fold-out is open. It starts closed.
     pub technical_open: bool,
     /// "Anyone can join" was ticked (`Some(true)`) or unticked (`Some(false)`): the question is
-    /// showing. Nothing is signed until it is confirmed; a room that already is as asked (changed
-    /// elsewhere) withdraws it.
+    /// showing. Nothing is signed until it is confirmed. A room that comes to be as asked
+    /// (changed elsewhere) clears it ([`Chat::settle_details`]), so it cannot come back by
+    /// itself if the room is changed back.
     pub admission_ask: Option<bool>,
+    /// An open or close was confirmed and sent, and neither the room nor the change on its way
+    /// shows it yet: nothing else is confirmed meanwhile.
+    pub admission_sent: Option<bool>,
 }
 
 /// The limits as the form lists them.
@@ -134,6 +140,7 @@ impl DetailsForm {
             limits_open: false,
             technical_open: false,
             admission_ask: None,
+            admission_sent: None,
         }
     }
 }
@@ -368,6 +375,21 @@ impl Chat {
         }
     }
 
+    /// "Remove it": a private room's unused open-admission policy goes at once. It lets nobody
+    /// in, so removing it changes nothing about who can join and is not asked about.
+    pub fn remove_unused_admission(&mut self) {
+        if !self.room().is_some_and(|r| r.details.open_unused) {
+            return;
+        }
+        if let Some(form) = &mut self.details {
+            form.admission_ask = Some(false);
+        }
+        self.confirm_admission();
+        if let Some(form) = &mut self.details {
+            form.admission_ask = None;
+        }
+    }
+
     /// Back from the "Anyone can join" question: nothing was changed.
     pub fn cancel_admission(&mut self) {
         if let Some(form) = &mut self.details {
@@ -380,10 +402,24 @@ impl Chat {
     /// failed Save is retried or discarded first: a new change would replace it unseen, and the
     /// dialog would keep waiting for it.
     fn can_send_admission(&self) -> bool {
-        self.can_save_details()
-            && !self.details_busy()
-            && self.details.as_ref().is_none_or(|f| !f.saving)
-            && self.room().is_some_and(|r| r.details.pending.is_none())
+        self.admission_blocked().is_none()
+    }
+
+    /// Why the "Anyone can join" question cannot be confirmed now, said under its buttons.
+    pub(super) fn admission_blocked(&self) -> Option<&'static str> {
+        let form = self.details.as_ref()?;
+        if form.leaving {
+            return Some(ADMISSION_LEAVING);
+        }
+        if !self.can_save_details()
+            || self.details_busy()
+            || form.saving
+            || form.admission_sent.is_some()
+            || self.room().is_none_or(|r| r.details.pending.is_some())
+        {
+            return Some(ADMISSION_WAIT);
+        }
+        None
     }
 
     /// The owner confirmed opening or closing the room: that one change goes at once, apart
@@ -422,7 +458,12 @@ impl Chat {
                     apply_in_memory(room, &edit);
                 }
             }
-            Source::Node(_) => self.emit(key, Action::SetRoomDetails { edit }),
+            Source::Node(_) => {
+                if let Some(form) = &mut self.details {
+                    form.admission_sent = Some(on);
+                }
+                self.emit(key, Action::SetRoomDetails { edit })
+            }
         }
     }
 
@@ -536,13 +577,37 @@ impl Chat {
             self.details = None;
             return;
         }
+        let d = room.details.clone();
+        let Some(form) = self.details.as_mut() else {
+            return;
+        };
+        // A question the room has answered (changed elsewhere) is withdrawn for good, so a flip
+        // back cannot bring it back by itself, one click from undoing the other change.
+        if form.admission_ask == Some(d.open) {
+            form.admission_ask = None;
+        }
+        // A sent open or close is shown, by the room or by the change on its way.
+        if form.admission_sent.is_some_and(|on| on == d.open) || d.pending.is_some() {
+            form.admission_sent = None;
+        }
+        // A limit the owner has not typed over follows the room (opening raises the ban list), so
+        // a later Save cannot send back the value the dialog opened with.
+        let held = limit_values(&d.limits);
+        for (i, now) in held.into_iter().enumerate() {
+            if form.orig_limits[i] != now
+                && form.limits[i].text.trim() == form.orig_limits[i].to_string()
+            {
+                form.limits[i] = rune::TextEdit::new(now.to_string());
+                form.orig_limits[i] = now;
+            }
+        }
         // Sent, nothing is on its way any more, and the room shows what was sent: it was taken.
         if form.saving
-            && room.details.pending.is_none()
+            && d.pending.is_none()
             && form
                 .sent
                 .as_ref()
-                .is_some_and(|sent| edit_is_shown(&room.details, sent))
+                .is_some_and(|sent| edit_is_shown(&d, sent))
         {
             self.details = None;
         }
@@ -599,6 +664,7 @@ fn apply_in_memory(room: &mut Room, edit: &ConfigEdit) {
     }
     if let Some(on) = edit.admission {
         d.open = on;
+        d.open_unused = false;
         d.open_no_pow = false;
         if on {
             d.limits.max_user_bans = d
@@ -1132,6 +1198,17 @@ fn secret_version(d: &Details, form: &DetailsForm, p: &Palette, k: &Kit) -> El {
     label_value("details-secret", "Secret version", version, p)
 }
 
+/// Said under the "Anyone can join" buttons while a change to the details is on its way, waiting
+/// to be retried, or being saved.
+pub const ADMISSION_WAIT: &str = "Finish or discard the pending change first.";
+
+/// Said under the "Anyone can join" buttons while the owner is being asked about leaving.
+pub const ADMISSION_LEAVING: &str = "Answer the question about leaving the room first.";
+
+/// Said of a private room that has an open-admission policy anyway.
+pub const UNUSED_POLICY: &str = "This private room has an unused open-admission policy. It lets \
+     nobody in while the room is private.";
+
 /// Said when an open room's policy has no proof of work (the web UI's words).
 pub const NO_POW: &str =
     "This room's policy has no proof-of-work set, so nobody can join by solving a puzzle.";
@@ -1142,6 +1219,41 @@ fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k:
     use crate::rooms::open_admission::{
         ANYONE_CAN_JOIN_WARNING, TURN_OFF_CONFIRMATION, TURN_ON_CONFIRMATION,
     };
+    let blocked = chat.admission_blocked();
+    let why = |field: El| match blocked {
+        Some(why) => field.child(
+            label(why, st::SMALL, p.text_muted)
+                .wrap()
+                .w_full()
+                .key("details-anyone-can-join-blocked"),
+        ),
+        None => field,
+    };
+    // A private room's policy lets nobody in: it is not "Anyone can join", and removing it is
+    // not closing the room.
+    if d.open_unused {
+        let mut remove = dk::quiet_button(
+            k,
+            "Remove it",
+            "details-anyone-can-join-remove",
+            |s: &mut RiverApp| s.chat.remove_unused_admission(),
+        );
+        if blocked.is_some() {
+            remove = remove.disabled(true).opacity(0.45);
+        }
+        let field = col()
+            .key("details-anyone-can-join-field")
+            .w_full()
+            .gap(8.0)
+            .child(
+                label(UNUSED_POLICY, st::SMALL, p.text)
+                    .wrap()
+                    .w_full()
+                    .key("details-anyone-can-join-unused"),
+            )
+            .child(dk::footer(Vec::new(), vec![remove]));
+        return why(field);
+    }
     let mut check = rune_kit::Checkbox::new(d.open)
         .label("Anyone can join (needs moderation)")
         .on_toggle(|s: &mut RiverApp| {
@@ -1164,7 +1276,8 @@ fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k:
                 .key("details-anyone-can-join-no-pow"),
         );
     }
-    // A question the room has already answered (changed elsewhere) is not shown.
+    // A question the room has already answered (changed elsewhere) is not shown; settling the
+    // dialog clears it.
     if let Some(on) = form.admission_ask.filter(|on| *on != d.open) {
         let mut confirm = dk::danger_button(
             k,
@@ -1172,38 +1285,47 @@ fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k:
             "details-anyone-can-join-confirm-button",
             |s: &mut RiverApp| s.chat.confirm_admission(),
         );
-        if !chat.can_send_admission() || form.leaving {
+        if blocked.is_some() {
             confirm = confirm.disabled(true).opacity(0.45);
         }
+        let mut parts = vec![
+            label(
+                if on {
+                    TURN_ON_CONFIRMATION
+                } else {
+                    TURN_OFF_CONFIRMATION
+                },
+                st::SMALL,
+                p.text,
+            )
+            .wrap()
+            .w_full()
+            .key("details-anyone-can-join-confirm-text"),
+        ];
+        if let Some(why) = blocked {
+            parts.push(
+                label(why, st::SMALL, p.text_muted)
+                    .wrap()
+                    .w_full()
+                    .key("details-anyone-can-join-blocked"),
+            );
+        }
+        parts.push(dk::footer(
+            Vec::new(),
+            vec![
+                dk::quiet_button(
+                    k,
+                    "Cancel",
+                    "details-anyone-can-join-cancel",
+                    |s: &mut RiverApp| s.chat.cancel_admission(),
+                ),
+                confirm,
+            ],
+        ));
         field = field.child(notice(
             NoticeKind::Warning,
             "details-anyone-can-join-confirm",
-            vec![
-                label(
-                    if on {
-                        TURN_ON_CONFIRMATION
-                    } else {
-                        TURN_OFF_CONFIRMATION
-                    },
-                    st::SMALL,
-                    p.text,
-                )
-                .wrap()
-                .w_full()
-                .key("details-anyone-can-join-confirm-text"),
-                dk::footer(
-                    Vec::new(),
-                    vec![
-                        dk::quiet_button(
-                            k,
-                            "Cancel",
-                            "details-anyone-can-join-cancel",
-                            |s: &mut RiverApp| s.chat.cancel_admission(),
-                        ),
-                        confirm,
-                    ],
-                ),
-            ],
+            parts,
         ));
     }
     field
