@@ -130,8 +130,10 @@ mod tests {
     const OURS: &str = include_str!("open_admission.rs");
 
     /// The item starting at `head` in `src`, whitespace removed: a `const` up to its `;`, a
-    /// `fn` up to the closing brace at the start of a line.
-    fn item(src: &str, head: &str) -> String {
+    /// `fn` up to the closing brace at the start of a line. Line ends are made `\n` first: a
+    /// Windows checkout (`core.autocrlf`) gives `\r\n`.
+    pub(super) fn item(src: &str, head: &str) -> String {
+        let src = src.replace("\r\n", "\n");
         let start = src
             .find(head)
             .unwrap_or_else(|| panic!("`{head}` is not in the source"));
@@ -241,5 +243,18 @@ mod tests {
         assert!(!show_edit_control(true, true, false));
         assert!(show_edit_control(true, true, true), "so it can be closed");
         assert!(!show_edit_control(false, false, true), "not to a member");
+    }
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    /// The drift test reads both sources with whatever line ends the checkout gave them.
+    #[test]
+    fn items_are_found_with_windows_line_ends() {
+        let lf = "pub const A: u32 = 1;\npub fn f() -> u32 {\n    A\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for head in ["pub const A", "pub fn f"] {
+            assert_eq!(super::tests::item(&crlf, head), super::tests::item(lf, head));
+        }
     }
 }
