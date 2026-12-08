@@ -1321,7 +1321,18 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
         return None;
     }
     let after_scheme = &url[scheme_end + 3..];
-    let path_offset = after_scheme.find('/')?;
+    // Stop at the first authority delimiter so `?`, `#`, or `\` before `/`
+    // cannot smuggle a `/v1/contract/web/...` marker from a query, fragment,
+    // or backslash-delimited path into `path`. Reject empty authorities and
+    // ASCII control/whitespace bytes anywhere after the scheme (WHATWG strips
+    // raw tabs/newlines before dot-segment resolution).
+    let path_offset = after_scheme.find(['/', '?', '#', '\\'])?;
+    if path_offset == 0 || !after_scheme.as_bytes()[path_offset..].starts_with(b"/") {
+        return None;
+    }
+    if after_scheme.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let path = &after_scheme[path_offset..];
     let after_marker = path
         .strip_prefix("/v1/contract/web/")
@@ -1334,12 +1345,10 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
         return None;
     }
     let suffix = &after_marker[id_end..];
-    if suffix_has_dotdot_segment(suffix) {
+    if !suffix.is_empty() && !suffix.starts_with(['/', '?', '#']) {
         return None;
     }
-    // Native-only hardening (the web UI lacks it): a browser reads `\` as `/` in a special
-    // URL, so `…/<id>\..\..\x` would be a dot-segment path the check above cannot see.
-    if suffix.contains('\\') {
+    if suffix_has_dotdot_segment(suffix) || suffix.contains('\\') {
         return None;
     }
     Some(FreenetWebUrl {
@@ -1354,13 +1363,16 @@ fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
 /// percent-encoded (`..`, `%2e%2e`, `.%2E`, `.`, ...), which a browser resolves
 /// the same way. Checking only a literal `..` let `…/<A>/%2e%2e/<B>/` open
 /// contract B, or climb out of `/v1/contract/web/` altogether. Path segments
-/// are the `/`-separated components before any `?` query or `#` fragment.
+/// are the `/` or `\` separated components before any `?` query or `#`
+/// fragment (browsers normalize `\` to `/` in http/https URLs).
 fn suffix_has_dotdot_segment(suffix: &str) -> bool {
     let path_only = suffix
         .split_once(['?', '#'])
         .map(|(p, _)| p)
         .unwrap_or(suffix);
-    path_only.split('/').any(super::share_link::is_dot_segment)
+    path_only
+        .split(['/', '\\'])
+        .any(super::share_link::is_dot_segment)
 }
 
 // keep in sync with ui/src/components/conversation/markdown.rs::is_base58_char (parity rule: same inputs, same verdict; see module docs)
@@ -1789,6 +1801,38 @@ mod tests {
             ))
             .is_none()
         );
+        for hostile in [
+            format!("https://evil.example?next=/v1/contract/web/{SAMPLE_ID}/"),
+            format!("https://evil.example#next=/v1/contract/web/{SAMPLE_ID}/"),
+            format!("http://evil.example\\foo/v1/contract/web/{SAMPLE_ID}/"),
+            format!("https:///v1/contract/web/{SAMPLE_ID}/"),
+            format!("http://evil.example /v1/contract/web/{SAMPLE_ID}/"),
+            format!("http://evil\t.example/v1/contract/web/{SAMPLE_ID}/"),
+            format!("http://evil\x7f.example/v1/contract/web/{SAMPLE_ID}/"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/.\t./foo"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/ fake"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}O"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/a\\b"),
+        ] {
+            assert!(
+                parse_freenet_web_url(&hostile).is_none(),
+                "hostile URL must not parse: {hostile:?}"
+            );
+        }
+        for valid in [
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}?a=1"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}#top"),
+        ] {
+            assert!(
+                parse_freenet_web_url(&valid).is_some(),
+                "valid URL must parse: {valid}"
+            );
+        }
+        assert!(suffix_has_dotdot_segment("/..\\foo"));
+        assert!(suffix_has_dotdot_segment("/a\\..\\x"));
+        assert!(suffix_has_dotdot_segment("/%2e%2e\\x"));
+        assert!(!suffix_has_dotdot_segment("/?q=..\\x"));
     }
 
     #[test]
