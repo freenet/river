@@ -8488,17 +8488,17 @@ fn an_unused_policy_is_removed_without_the_rooms_secret() {
     };
     assert_eq!(edit.admission, Some(false));
 
-    // Any other block, or a policy in use, offers nothing.
-    for (unused, why) in [
+    // Any other block, or a private room with no policy to remove, offers nothing.
+    for (policy, why) in [
         (true, crate::rooms::room::NO_KEY_TO_EDIT),
         (false, crate::rooms::room::NO_SECRET_TO_EDIT),
     ] {
         let mut state = connected();
         let mut rooms = super::example::data().rooms;
         let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
-        r.private = unused;
-        r.details.open = true;
-        r.details.open_unused = unused;
+        r.private = true;
+        r.details.open = policy;
+        r.details.open_unused = policy;
         r.details.editable = super::model::Editable::Blocked(why.into());
         state
             .chat

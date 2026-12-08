@@ -786,6 +786,15 @@ pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
 /// [`can_post`] for the background record fix ([`own_record_fix`]): a private room whose
 /// current secret has not reached the user does not hold it back, because publishing the key
 /// is what brings that secret.
+/// [`can_post`]'s answer for a change to the details that seals nothing (no name or
+/// description): only the missing secret is let through.
+fn seal_free_gate(posting: Result<(), Blocked>) -> Result<(), Blocked> {
+    match posting {
+        Err(Blocked::NoSecret) => Ok(()),
+        other => other,
+    }
+}
+
 pub fn can_fix_own_record(room: &LiveRoom) -> Result<(), Blocked> {
     match can_post(room) {
         Err(Blocked::NoSecret) => Ok(()),
@@ -3766,10 +3775,7 @@ impl Outbox {
                     // the owner of a private room whose secret has not arrived here can still
                     // send it (a limit, or removing an unused open-admission policy). Only the
                     // missing secret is let through; every other refusal stands.
-                    match can_post(room) {
-                        Err(Blocked::NoSecret) => Ok(()),
-                        other => other,
-                    }
+                    seal_free_gate(can_post(room))
                 } else {
                     can_post(room)
                 };
@@ -4137,10 +4143,16 @@ impl Outbox {
                     .as_ref()
                     .is_some_and(|c| config_outdated(room, c));
                 if changed_elsewhere && admission_settled(room, &self.entries[i]) {
-                    // Refused because the room changed elsewhere (it holds a configuration at
-                    // this one's version or later), and it is now open or closed as asked:
-                    // done, as the web UI's `settle_admission_refusal` settles its
-                    // CHANGED_ELSEWHERE. Any other refusal stands, whatever the room shows.
+                    // The room holds a configuration at this one's version or later that is not
+                    // this one (another device's), and it is now open or closed as asked: done,
+                    // as the web UI's `settle_admission_refusal` settles its CHANGED_ELSEWHERE.
+                    // That does not explain the refusal: the contract does not refuse an
+                    // outranked configuration, it keeps its own without applying it. Dropping
+                    // the entry is safe ONLY because an admission-only entry carries nothing
+                    // else, so nothing the owner asked for is lost; never extend this to an
+                    // entry with more content. A refusal that arrives before the other device's
+                    // configuration reaches this room stays Failed; a Retry then builds it into
+                    // nothing to sign and it is dropped.
                     self.entries.remove(i);
                 } else if replaced {
                     let lost = matches!(&self.entries[i].intent,

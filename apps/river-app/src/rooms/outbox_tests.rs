@@ -6576,3 +6576,56 @@ fn a_private_rooms_unused_policy_is_removed() {
         assert!(view.details.pending.is_none());
     }
 }
+
+/// The gate for a change that seals nothing lets only the missing secret through. No other
+/// refusal is reachable for the owner's own details change through the outbox (an owner is
+/// never banned, pruned or a newcomer, and losing the key fails it as another identity first),
+/// so the mapping is pinned here, and the arm is pinned to use it.
+#[test]
+fn only_the_missing_secret_is_let_through_for_a_change_that_seals_nothing() {
+    assert_eq!(seal_free_gate(Ok(())), Ok(()));
+    assert_eq!(seal_free_gate(Err(Blocked::NoSecret)), Ok(()));
+    for b in [
+        Blocked::NoKey,
+        Blocked::Banned,
+        Blocked::NotMember,
+        Blocked::Pruned,
+        Blocked::Newcomer,
+    ] {
+        assert_eq!(seal_free_gate(Err(b.clone())), Err(b));
+    }
+    let src = include_str!("outbox.rs");
+    let arm = src
+        .split("else if entry.config.is_some() && seals_nothing(entry) {")
+        .nth(1)
+        .expect("the arm for a change that seals nothing");
+    let body = &arm[..arm.find("} else {").unwrap()];
+    assert!(
+        body.contains("seal_free_gate(can_post(room))"),
+        "the arm must go through seal_free_gate: {body}"
+    );
+}
+
+/// An entry found to need nothing signed is dropped at the top of `next_update`, even while the
+/// room owes an answer and nothing else of it can go out.
+#[test]
+fn nothing_to_sign_is_dropped_while_an_answer_is_owed() {
+    let f = Fixture::new();
+    let room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    next(&mut outbox, &room, Instant::now()).expect("in flight, its answer owed");
+    assert!(outbox.command(&room, rename("Later")));
+    let later = outbox.entries.last_mut().unwrap();
+    assert_eq!(later.status, Status::Queued);
+    later.status = Status::Failed(NOTHING_TO_SIGN.into());
+    let mut changed = false;
+    assert!(
+        outbox
+            .next_update(&room, Instant::now(), &mut changed)
+            .is_none()
+    );
+    assert!(changed);
+    assert_eq!(outbox.entries.len(), 1, "only the open in flight is left");
+    assert!(!nothing_to_sign(&outbox.entries[0]));
+}
