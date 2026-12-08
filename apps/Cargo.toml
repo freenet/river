@@ -34,8 +34,8 @@ authors = ["Freenet Project"]
 [workspace.dependencies]
 # Rune is pre-release and git-only. Pin a rev of its `dev` branch (which is
 # never rewritten) and bump it deliberately, re-rendering the snapshots.
-rune = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
 river-app = { path = "river-app" }
 
 # The signature and hash crates are slow unoptimized, and the room tests verify
@@ -56,18 +56,22 @@ opt-level = 3
 strip = "debuginfo"
 lto = "thin"
 
-# Rune vendors patched copies of six crates and says "apps that build Rune patch it too":
-# a dependency's [patch] does not apply to the workspace that depends on it. (A seventh,
-# tiny-skia-path, is a path dependency inside Rune and needs nothing here.) Cargo finds
+# Rune vendors patched copies of nine crates and says "apps that build Rune patch it too":
+# a dependency's [patch] does not apply to the workspace that depends on it. (A tenth,
+# `rune-tiny-skia-path` under `vendor/tiny-skia-path`, is a path dependency inside Rune
+# and needs nothing here.) Cargo finds
 # each package by name inside the Rune git repository, so these name the same rev as
-# `rune` above. EVERY BUMP OF `rune` MUST CHANGE ALL EIGHT REVS TOGETHER, and re-read the
+# `rune` above. EVERY BUMP OF `rune` MUST CHANGE ALL ELEVEN REVS TOGETHER, and re-read the
 # `[patch.crates-io]` table in Rune's own Cargo.toml at the new rev in case a crate was
 # added or dropped. The source-scrape test `rune_revs_agree_in_apps_cargo_toml`
 # (river-app/src/lib.rs) fails if the revs differ.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "0a135f72459c9f11648cf2bfc9f751ecdcdc416e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }

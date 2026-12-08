@@ -6955,6 +6955,8 @@ mod rune_bump {
                 mods,
                 pressed,
                 repeat: false,
+                text: None,
+                consumed_mods: rune::Mods::default(),
             });
             rt.frame(0.3);
         };
@@ -7013,6 +7015,112 @@ mod rune_bump {
             dir(&rt),
             "None",
             "the next draft keeps its natural direction"
+        );
+    }
+
+    /// Native pop-up menus stay enabled on macOS and Windows (and unsupported on Linux, where a
+    /// follow-up wires the in-window fallback), and River's `app(...)` builder does not opt into
+    /// in-window pop-up menus by default.
+    #[test]
+    fn native_popup_menus_stay_enabled_on_macos_and_windows_by_default() {
+        assert_eq!(
+            rune::popup_menu_supported(),
+            cfg!(any(target_os = "macos", target_os = "windows")),
+            "platform native pop-up menu support matches expectation"
+        );
+        let rt = crate::app(|_| connected()).headless_runtime(
+            WINDOW_SIZE,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        assert!(
+            !rt.in_window_popup_menus(),
+            "river_app::app must keep in_window_popup_menus false so macOS and Windows use native menus"
+        );
+    }
+
+    /// Rune `ad167ff67` (anomalyco/rune#2389): a plain click on a link in a selectable chat
+    /// message opens it, while dragging across the link or double-clicking it selects text
+    /// without opening the link.
+    #[test]
+    fn dragging_or_double_clicking_a_link_in_selectable_text_selects_without_opening() {
+        const URL: &str = "https://freenet.org/example";
+        let mut rt = node_rooms(|rooms| {
+            let r = &mut rooms[0];
+            let mut m = r.messages.last().unwrap().clone();
+            m.key = "link-drag-msg".into();
+            m.id += 1;
+            m.time += 1;
+            m.text = format!("visit [Freenet]({URL}) now");
+            m.md = m.text.clone();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        });
+        let link = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(URL) && e.rect[2] > 1.0 && e.rect[3] > 1.0)
+            .expect("rendered link element");
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + link.rect[3] / 2.0,
+        );
+
+        // 1. Plain single click opens the link without selecting text.
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert_eq!(rt.take_url_requests(), vec![URL.to_owned()]);
+        assert_eq!(
+            rt.selected_text(),
+            None,
+            "plain single click on a link should not create a selection"
+        );
+
+        // 2. Second click within the double-click window selects the word instead of opening again.
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert!(
+            rt.take_url_requests().is_empty(),
+            "double-click on a selectable link must not open it a second time"
+        );
+        assert!(
+            rt.selected_text().is_some_and(|s| s.contains("Freenet")),
+            "double-click on a selectable link selects its word: {:?}",
+            rt.selected_text()
+        );
+
+        // 3. Clear the prior selection, wait past the double-click window, then drag across the
+        // link: the drag itself must create a selection without opening the link.
+        rt.update(|_, tx| tx.clear_text_selection());
+        rt.frame(rt.double_click_interval + 0.1);
+        assert_eq!(
+            rt.selected_text(),
+            None,
+            "selection must be empty before testing link drag"
+        );
+        let x0 = link.rect[0] + 2.0;
+        let x1 = link.rect[0] + link.rect[2] - 2.0;
+        rt.pointer_move(x0, y);
+        rt.pointer_down(x0, y);
+        rt.pointer_move(x1, y);
+        rt.pointer_up(x1, y);
+        rt.frame(0.1);
+        assert!(
+            rt.take_url_requests().is_empty(),
+            "dragging across a selectable link must not open it"
+        );
+        let dragged = rt
+            .selected_text()
+            .expect("dragging across a selectable link selects text");
+        assert!(
+            !dragged.is_empty() && "Freenet".contains(dragged.trim()),
+            "dragged selection should come from the link text: {dragged:?}"
         );
     }
 }
@@ -7776,7 +7884,10 @@ fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() 
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
-        rt.frame(0.2);
+        // Advance past Rune's double-click window so a second click on the same link
+        // position (after switching authority) is a single click, not a double-click word
+        // selection (anomalyco/rune#2389).
+        rt.frame(rt.double_click_interval + 0.1);
         rt.take_url_requests()
     };
 
