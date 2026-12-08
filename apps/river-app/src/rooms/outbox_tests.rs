@@ -6396,9 +6396,118 @@ fn an_open_outranked_by_the_same_open_from_another_device_is_done() {
         crate::rooms::open_admission::apply_admission(c, false)
     });
     room.apply_delta(theirs).unwrap();
-    assert!(outbox.answered(&mut room, Err("version changed".into())));
+    // The node refuses ours because the room moved past it (its words are the contract's; what
+    // settles it is that the room holds a later configuration, the web UI's CHANGED_ELSEWHERE).
+    assert!(config_outdated(&room, &mine));
+    assert!(outbox.answered(&mut room, Err("a newer configuration is held".into())));
     assert!(outbox.is_empty());
     assert!(!outbox.view(&room, &minutes).details.open);
+}
+
+/// A refusal for any other reason stands even when the room happens to show what was asked:
+/// only a room that changed elsewhere settles an open or close.
+#[test]
+fn an_open_refused_for_another_reason_fails_even_if_the_room_matches() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    let mine = the_config(&next(&mut outbox, &room, Instant::now()).unwrap());
+    // The room shows a policy without having moved past ours (not another device's change).
+    room.stored
+        .room_state
+        .configuration
+        .configuration
+        .public_admission = Some(crate::rooms::open_admission::default_policy(100, 7));
+    assert!(!config_outdated(&room, &mine));
+    assert!(outbox.answered(&mut room, Err("too large".into())));
+    let pending = outbox.view(&room, &minutes).details.pending.expect("kept");
+    assert!(
+        pending
+            .failed
+            .as_deref()
+            .is_some_and(|w| w.contains("too large"))
+    );
+}
+
+/// A refused open, retried once the room is open (another device), is built into nothing to
+/// sign: it goes, rather than staying as a row with nothing to send.
+#[test]
+fn a_retry_that_finds_the_room_as_asked_is_done() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    next(&mut outbox, &room, Instant::now()).unwrap();
+    assert!(outbox.answered(&mut room, Err("no".into())));
+    let entry = outbox.view(&room, &minutes).details.pending.unwrap().entry;
+    let version = room
+        .stored
+        .room_state
+        .configuration
+        .configuration
+        .configuration_version;
+    let theirs = other_device(&f, &room, version + 5, |c| {
+        crate::rooms::open_admission::apply_admission(c, true)
+    });
+    room.apply_delta(theirs).unwrap();
+    // Retried while disconnected: nothing goes out to drop it later.
+    assert!(outbox.command(&room, Action::Retry { entry }));
+    assert!(outbox.is_empty());
+    assert!(outbox.view(&room, &minutes).details.pending.is_none());
+}
+
+/// Without the room's secret, a change that seals nothing (a limit, removing a policy) goes out;
+/// a name or description, which would be sealed, is still refused.
+#[test]
+fn without_the_secret_only_a_change_that_seals_nothing_goes() {
+    let f = Fixture::new();
+    let no_secret = || {
+        let mut stored = f.stored(f.private_state());
+        stored.self_sk = Some(f.owner.clone());
+        LiveRoom::new(stored)
+    };
+    for (edit, goes) in [
+        (
+            ConfigEdit {
+                max_members: Some(37),
+                ..ConfigEdit::default()
+            },
+            true,
+        ),
+        (
+            ConfigEdit {
+                name: Some("Hidden".into()),
+                ..ConfigEdit::default()
+            },
+            false,
+        ),
+        (
+            ConfigEdit {
+                description: Some("About".into()),
+                ..ConfigEdit::default()
+            },
+            false,
+        ),
+    ] {
+        let room = no_secret();
+        assert!(room.current_secret().is_none());
+        let mut outbox = outbox();
+        outbox.command(&room, Action::SetRoomDetails { edit: edit.clone() });
+        let out = next(&mut outbox, &room, Instant::now());
+        assert_eq!(out.is_some(), goes, "{edit:?}");
+        if let Some(delta) = out {
+            assert_eq!(the_config(&delta).configuration.max_members, 37);
+            through_the_contract(&room, &delta);
+        } else {
+            let pending = outbox
+                .view(&room, &minutes)
+                .details
+                .pending
+                .expect("refused");
+            assert!(pending.failed.is_some(), "{edit:?}");
+        }
+    }
 }
 
 /// An open refused while the room is still closed fails as any refusal does: the room is not as

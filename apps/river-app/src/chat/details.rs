@@ -411,7 +411,7 @@ impl Chat {
         if form.leaving {
             return Some(ADMISSION_LEAVING);
         }
-        if !self.can_save_details()
+        if !self.room().is_some_and(|r| admission_editable(&r.details))
             || self.details_busy()
             || form.saving
             || form.admission_sent.is_some()
@@ -442,7 +442,7 @@ impl Chat {
         if room.details.open == on
             || !crate::rooms::open_admission::show_edit_control(
                 room.private,
-                room.details.editable == Editable::Yes,
+                admission_editable(&room.details),
                 room.details.open,
             )
         {
@@ -611,6 +611,18 @@ impl Chat {
         {
             self.details = None;
         }
+    }
+}
+
+/// Whether the owner can open or close the room from here: whenever the details can be edited,
+/// and also, for a private room's unused open-admission policy, when only the room's secret is
+/// missing. Removing that policy seals nothing, so it needs no secret (the outbox lets it
+/// through the same way).
+fn admission_editable(d: &Details) -> bool {
+    match &d.editable {
+        Editable::Yes => true,
+        Editable::Blocked(why) => d.open_unused && why == crate::rooms::room::NO_SECRET_TO_EDIT,
+        Editable::No => false,
     }
 }
 
@@ -1522,7 +1534,8 @@ pub(super) fn details_modal(
         facts = facts.child(secret_version(d, form, &p, k));
     }
     body = body.child(facts);
-    if crate::rooms::open_admission::show_edit_control(room.private, editable, d.open) {
+    if crate::rooms::open_admission::show_edit_control(room.private, admission_editable(d), d.open)
+    {
         body = body.child(admission_field(chat, d, form, &p, k));
     }
 

@@ -8422,17 +8422,96 @@ fn a_question_the_room_answers_is_withdrawn() {
 fn the_limits_follow_an_open_the_owner_did_not_type_over() {
     let mut rt = render(from_node(OWNED), WINDOW_SIZE);
     press(&mut rt, "room-title");
+    const BANS: usize = 3;
     let bans = rt.state.chat.room().unwrap().details.limits.max_user_bans;
+    let members = rt.state.chat.room().unwrap().details.limits.max_members;
+    assert_eq!(
+        super::details::limit_values(&rt.state.chat.room().unwrap().details.limits)[BANS],
+        bans
+    );
+    // The owner typed over the member cap; the ban list is untouched.
+    let typed = (members + 7).to_string();
+    rt.state.chat.details.as_mut().unwrap().limits[0] = rune::TextEdit::new(typed.clone());
     let raised = bans.max(crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN) + 1;
     show_owned(&mut rt, |r| {
         r.details.open = true;
         r.details.limits.max_user_bans = raised;
+        r.details.limits.max_members = members + 1;
     });
     let form = rt.state.chat.details.as_ref().unwrap();
-    assert!(
-        form.limits.iter().any(|l| l.text == raised.to_string()),
-        "the ban list shows {raised}"
+    assert_eq!(
+        form.limits[BANS].text,
+        raised.to_string(),
+        "the ban list follows"
     );
+    assert_eq!(form.limits[0].text, typed, "what the owner typed is kept");
+}
+
+/// Save with nothing changed closes the dialog and sends nothing.
+#[test]
+fn save_with_nothing_changed_closes_the_dialog() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(rt.find("room-details-dialog").is_some());
+    press(&mut rt, "details-save");
+    assert!(rt.find("room-details-dialog").is_none());
+    assert!(rt.state.chat.outgoing.is_empty());
+}
+
+/// The owner of a private room whose secret has not arrived here cannot edit its details, but
+/// can still remove an unused open-admission policy: that seals nothing.
+#[test]
+fn an_unused_policy_is_removed_without_the_rooms_secret() {
+    let mut state = connected();
+    let mut rooms = super::example::data().rooms;
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.private = true;
+    r.details.open = true;
+    r.details.open_unused = true;
+    r.details.editable =
+        super::model::Editable::Blocked(crate::rooms::room::NO_SECRET_TO_EDIT.into());
+    state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    state.chat.select(OWNED);
+    let mut rt = render(state, WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(
+        rt.find("details-save").is_none(),
+        "nothing else is editable"
+    );
+    assert!(rt.find("details-anyone-can-join-blocked").is_none());
+    press(&mut rt, "details-anyone-can-join-remove");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    let Some(Action::SetRoomDetails { edit }) = sent.last().map(|c| &c.action) else {
+        panic!("a details change");
+    };
+    assert_eq!(edit.admission, Some(false));
+
+    // Any other block, or a policy in use, offers nothing.
+    for (unused, why) in [
+        (true, crate::rooms::room::NO_KEY_TO_EDIT),
+        (false, crate::rooms::room::NO_SECRET_TO_EDIT),
+    ] {
+        let mut state = connected();
+        let mut rooms = super::example::data().rooms;
+        let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+        r.private = unused;
+        r.details.open = true;
+        r.details.open_unused = unused;
+        r.details.editable = super::model::Editable::Blocked(why.into());
+        state
+            .chat
+            .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+        state.chat.select(OWNED);
+        let mut rt = render(state, WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        assert!(rt.find("details-anyone-can-join-remove").is_none(), "{why}");
+        assert!(
+            rt.find("details-anyone-can-join-checkbox").is_none(),
+            "{why}"
+        );
+    }
 }
 
 /// The question says why it cannot be confirmed: a change on its way, waiting to be retried,

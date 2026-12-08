@@ -115,7 +115,8 @@ pub fn open_allowed(on: bool, has_policy: bool, privacy: &PrivacyMode) -> bool {
 
 /// Whether the "Anyone can join" control is offered in the room details dialog: the web UI's
 /// `show_edit_control` with its build switch on. Only for a public room, only to an owner whose
-/// device can sign. A private room that somehow has a policy gets it too, so it can be closed.
+/// device can sign. A private room that somehow has a policy (unused there) gets it too, as the
+/// statement that the policy is unused and a "Remove it" button rather than the checkbox.
 pub fn show_edit_control(private: bool, can_edit: bool, has_policy: bool) -> bool {
     can_edit && (!private || has_policy)
 }

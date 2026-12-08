@@ -1618,10 +1618,6 @@ fn build_config(
 /// ([`build_config`]). Never shown: the entry is removed ([`Outbox::drop_nothing_to_sign`]).
 const NOTHING_TO_SIGN: &str = "The room's details already are as asked.";
 
-/// Whether entry `e` asked only to open or close the room, and the room now is as asked: done,
-/// however its own signing ended (replaced by another device's change, refused because the room
-/// moved meanwhile), as the web UI's `settle_admission_refusal`. A Retry could otherwise undo
-/// what another device did.
 /// Whether entry `e` is a change to the details with nothing to seal (no name or description).
 fn seals_nothing(e: &Entry) -> bool {
     matches!(&e.intent, Some(Intent::Config(edit)) if edit.name.is_none() && edit.description.is_none())
@@ -1631,6 +1627,10 @@ fn nothing_to_sign(e: &Entry) -> bool {
     matches!(&e.status, Status::Failed(w) if w == NOTHING_TO_SIGN)
 }
 
+/// Whether entry `e` asked only to open or close the room, and the room now is as asked: done,
+/// however its own signing ended (replaced by another device's change, refused because the room
+/// moved meanwhile), as the web UI's `settle_admission_refusal`. A Retry could otherwise undo
+/// what another device did.
 fn admission_settled(room: &LiveRoom, e: &Entry) -> bool {
     let Some(Intent::Config(edit)) = &e.intent else {
         return false;
@@ -3648,6 +3648,8 @@ impl Outbox {
                 rebuild(entry, room, fresh, &ctx);
             }
         }
+        // Built again into nothing to sign (the room already is as asked): done, not a row.
+        self.drop_nothing_to_sign();
         true
     }
 
@@ -3660,6 +3662,11 @@ impl Outbox {
         changed: &mut bool,
     ) -> Option<ChatRoomStateV1Delta> {
         let vk = room.stored.owner_vk;
+        // Before anything can return: a change to the details found to need nothing is never a
+        // row to show, even while the room waits for an answer.
+        if self.drop_nothing_to_sign() {
+            *changed = true;
+        }
         self.retain_solves();
         self.take_found_proof(room, changed);
         if self.owed.get(&vk).is_some_and(|o| !o.is_empty()) {
@@ -3667,9 +3674,6 @@ impl Outbox {
         }
         self.settle_deputy_changes(room, changed);
         self.settle_bans(room, changed);
-        if self.drop_nothing_to_sign() {
-            *changed = true;
-        }
         let send_time = self.stamp_for_send(room, changed);
         let current = room.current_secret().map(|(_, v)| v);
         let me = room.stored.self_verifying_key();
@@ -3758,10 +3762,14 @@ impl Outbox {
                 } else if kem {
                     can_fix_own_record(room)
                 } else if entry.config.is_some() && seals_nothing(entry) {
-                    // Built only by the owner ([`build_config`]), and with no name or
-                    // description it needs no secret: a private room's owner whose secret has
-                    // not arrived can still remove an unused open-admission policy.
-                    Ok(())
+                    // A change to the details with no name or description seals nothing, so
+                    // the owner of a private room whose secret has not arrived here can still
+                    // send it (a limit, or removing an unused open-admission policy). Only the
+                    // missing secret is let through; every other refusal stands.
+                    match can_post(room) {
+                        Err(Blocked::NoSecret) => Ok(()),
+                        other => other,
+                    }
                 } else {
                     can_post(room)
                 };
@@ -4124,9 +4132,15 @@ impl Outbox {
                                 e.label == label
                             }
                     });
-                if admission_settled(room, &self.entries[i]) {
-                    // Refused, but the room is open or closed as it asked (another device made
-                    // the same change meanwhile): done, as the web UI settles it.
+                let changed_elsewhere = self.entries[i]
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| config_outdated(room, c));
+                if changed_elsewhere && admission_settled(room, &self.entries[i]) {
+                    // Refused because the room changed elsewhere (it holds a configuration at
+                    // this one's version or later), and it is now open or closed as asked:
+                    // done, as the web UI's `settle_admission_refusal` settles its
+                    // CHANGED_ELSEWHERE. Any other refusal stands, whatever the room shows.
                     self.entries.remove(i);
                 } else if replaced {
                     let lost = matches!(&self.entries[i].intent,
