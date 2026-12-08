@@ -68,11 +68,31 @@ pub(crate) fn invitation_text_from_scan(raw: &str) -> String {
 }
 
 fn invitation_query_param(text: &str) -> Option<String> {
-    let query = text.split_once('?')?.1.split('#').next().unwrap_or("");
-    for pair in query.split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "invitation" && !value.is_empty() {
-            return Some(percent_decode(value));
+    fn from_query(query: &str) -> Option<String> {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "invitation" && !value.is_empty() {
+                return Some(percent_decode(value));
+            }
+        }
+        None
+    }
+
+    let (before_hash, after_hash) = match text.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (text, None),
+    };
+    if let Some((_, query)) = before_hash.split_once('?') {
+        if let Some(found) = from_query(query) {
+            return Some(found);
+        }
+    }
+    if let Some(fragment) = after_hash {
+        if let Some((_, query)) = fragment.split_once('?') {
+            let query = query.split('#').next().unwrap_or("");
+            if let Some(found) = from_query(query) {
+                return Some(found);
+            }
         }
     }
     None

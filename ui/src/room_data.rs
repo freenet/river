@@ -12018,6 +12018,8 @@ mod stored_rooms_drift {
             "abc",
             "  abc \n",
             "http://127.0.0.1:7509/v1/contract/web/x/?invitation=abc",
+            "https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=abc",
+            "https://freenet.org/open?via=browser#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=a%42c#frag",
             "http://h/?a=1&invitation=a%42c#frag",
             "http://h/?invitation=",
             "http://h/?x=1",

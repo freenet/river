@@ -635,6 +635,7 @@ mod tests {
     struct FakeIo {
         legacy: RefCell<HashMap<[u8; 32], KvStore>>,
         silent: HashSet<[u8; 32]>,
+        listed: RefCell<Vec<[u8; 32]>>,
         stores: RefCell<Vec<[u8; 32]>>,
         /// Overwrite this generation's keys with other bytes once the pass has
         /// read them (an old-build tab writing meanwhile).
@@ -677,6 +678,7 @@ mod tests {
     impl CleanupIo for FakeIo {
         async fn list(&self, delegate: &DelegateKey) -> Option<Vec<Vec<u8>>> {
             let dk = key_of(delegate);
+            self.listed.borrow_mut().push(dk);
             if self.silent.contains(&dk) {
                 return None;
             }
@@ -834,6 +836,23 @@ mod tests {
             report,
             PassReport::default(),
             "single retained legacy generation is kept full as the rollback copy"
+        );
+        assert_eq!(
+            io.listed.borrow().as_slice(),
+            &[dk],
+            "run_pass must actually list the real registry generation 0 delegate"
+        );
+        assert!(
+            io.stores.borrow().is_empty(),
+            "single rollback copy is not rewritten"
+        );
+        let slot: RoomSlot = from_reader(
+            io.legacy.borrow()[&dk][&chat_delegate::room_storage_key(&owner)].as_slice(),
+        )
+        .unwrap();
+        assert!(
+            matches!(slot, RoomSlot::Present(r) if has_full_state(&r)),
+            "generation 0 room slot remains full"
         );
     }
 }

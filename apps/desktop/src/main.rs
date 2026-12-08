@@ -49,11 +49,7 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if std::env::args()
-        .skip(1)
-        .take_while(|a| a != "--")
-        .any(|a| a == "--help" || a == "-h")
-    {
+    if wants_help(std::env::args_os()) {
         use std::io::Write;
         let _ = write!(
             std::io::stdout(),
@@ -362,4 +358,62 @@ fn tell_user(line: &str) {
 fn say(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "river: {line}");
+}
+
+/// Whether the CLI arguments ask for `--help` / `-h` before `--`, ignoring values
+/// passed to value-taking options (such as `--node --help`) and handling non-UTF-8
+/// arguments without panicking.
+fn wants_help(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if arg == "--node" || arg == "--snap" || arg == "--scene" || arg == "--script" {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_help;
+    use std::ffi::OsString;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn wants_help_handles_flags_values_separator_and_non_utf8() {
+        assert!(wants_help(os(&["river", "--help"])));
+        assert!(wants_help(os(&["river", "-h"])));
+        assert!(wants_help(os(&[
+            "river",
+            "--node",
+            "127.0.0.1:7509",
+            "--help"
+        ])));
+        assert!(!wants_help(os(&["river", "--", "--help"])));
+        assert!(!wants_help(os(&["river", "--node", "--help"])));
+        assert!(!wants_help(os(&["river", "--snap", "-h"])));
+        assert!(!wants_help(os(&["river", "--scene", "--help"])));
+        assert!(!wants_help(os(&["river", "--script", "-h"])));
+        assert!(!wants_help(os(&["river", "--version"])));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(wants_help(vec![
+                OsString::from("river"),
+                non_utf8,
+                OsString::from("--help"),
+            ]));
+        }
+    }
 }
