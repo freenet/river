@@ -197,6 +197,11 @@ pub(super) struct Pace {
     pub grant: GrantPacing,
     /// Checking River's pointer records for a newer River ([`super::generation`]).
     pub pointers: CheckPace,
+    /// Test-only override for the predecessor list walked by carry (defaults to
+    /// `carry::predecessors()`, so multi-generation carry tests stay independent
+    /// of how many entries remain in `legacy_delegates.toml`).
+    #[cfg(test)]
+    pub carry_predecessors: Option<Vec<super::carry::Predecessor>>,
 }
 
 impl Pace {
@@ -244,6 +249,8 @@ impl Default for Pace {
             key_owed_cap: Duration::from_secs(30),
             grant: GrantPacing::default(),
             pointers: CheckPace::default(),
+            #[cfg(test)]
+            carry_predecessors: None,
         }
     }
 }
@@ -926,11 +933,17 @@ fn follow_on(
     if !loaded.store_missing && !std::mem::replace(&mut rooms.carry_started, true) {
         let current = loaded.listed_rooms.iter().map(room_storage_key);
         let empty = loaded.slots.is_empty();
-        rooms.outbox.work.carry(super::carry::Carry::new(
-            super::carry::predecessors().to_vec(),
-            current,
-            empty,
-        ));
+        #[cfg(test)]
+        let preds = pace
+            .carry_predecessors
+            .clone()
+            .unwrap_or_else(|| super::carry::predecessors().to_vec());
+        #[cfg(not(test))]
+        let preds = super::carry::predecessors().to_vec();
+        rooms
+            .outbox
+            .work
+            .carry(super::carry::Carry::new(preds, current, empty));
     }
     rooms.replace(loaded);
     rooms.update_required = watching.watch.is_stale();

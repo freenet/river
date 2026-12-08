@@ -170,6 +170,38 @@ pub fn EditRoomModal() -> Element {
                             }
                         }
 
+                        // Public link (freenet/river#513): shown at the top of Room Details
+                        // so owners and members can copy and share a public room without
+                        // scrolling past numeric room configuration limits.
+                        if let Some(room_data) = editing_room.read().as_ref() {
+                            if room_data.room_state.configuration.configuration.privacy_mode == PrivacyMode::Public {
+                                div {
+                                    class: "mb-4",
+                                    div {
+                                        class: "block text-sm font-medium text-text-muted mb-1",
+                                        "Public link"
+                                    }
+                                    div {
+                                        class: "flex items-center gap-2",
+                                        span {
+                                            "data-testid": "room-public-link-text",
+                                            class: "flex-1 min-w-0 px-3 py-2 bg-surface border border-border rounded-xl text-text-muted text-[13px] font-mono break-all select-text",
+                                            "{crate::public_room::public_room_link(&room_data.owner_vk)}"
+                                        }
+                                        CopyButton {
+                                            value: crate::public_room::public_room_link(&room_data.owner_vk),
+                                            testid: "room-public-link-copy-button",
+                                            label: "Copy public link",
+                                        }
+                                    }
+                                    p { class: "mt-1 text-[13px] text-text-muted",
+                                        "Anyone with this link can read the room. They cannot post until they join."
+                                    }
+                                    ShortLinkCopy { owner_vk: room_data.owner_vk }
+                                }
+                            }
+                        }
+
                         RoomNameField {
                             config: config.clone(),
                             is_owner: *user_can_edit.read()
@@ -289,34 +321,6 @@ pub fn EditRoomModal() -> Element {
                                         testid: "room-public-key-copy-button",
                                         label: "Copy room public key",
                                     }
-                                }
-                            }
-                            // Public link (freenet/river#513): only a public room can be opened
-                            // by anyone holding its address.
-                            if room_data.room_state.configuration.configuration.privacy_mode == PrivacyMode::Public {
-                                div {
-                                    class: "mt-4",
-                                    div {
-                                        class: "block text-sm font-medium text-text-muted mb-1",
-                                        "Public link"
-                                    }
-                                    div {
-                                        class: "flex items-center gap-2",
-                                        span {
-                                            "data-testid": "room-public-link-text",
-                                            class: "flex-1 min-w-0 px-3 py-2 bg-surface border border-border rounded-xl text-text-muted text-[13px] font-mono break-all select-text",
-                                            "{crate::public_room::public_room_link(&room_data.owner_vk)}"
-                                        }
-                                        CopyButton {
-                                            value: crate::public_room::public_room_link(&room_data.owner_vk),
-                                            testid: "room-public-link-copy-button",
-                                            label: "Copy public link",
-                                        }
-                                    }
-                                    p { class: "mt-1 text-[13px] text-text-muted",
-                                        "Anyone with this link can read the room. They cannot post until they join."
-                                    }
-                                    ShortLinkCopy { owner_vk: room_data.owner_vk }
                                 }
                             }
                             // Contract ID

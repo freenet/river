@@ -821,3 +821,22 @@ fn joining_with_several_older_secrets_seals_the_placeholder_under_the_newest() {
         river_core::room_state::member_info::PLACEHOLDER_NICKNAME.as_bytes()
     );
 }
+
+#[test]
+fn invitation_link_routes_contract_urls_through_freenet_org_open() {
+    let id = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
+    let local = format!("http://127.0.0.1:7509/v1/contract/web/{id}/");
+    assert_eq!(
+        super::format_invitation_link(&local, "abc123"),
+        format!("https://freenet.org/open#{id}/?invitation=abc123")
+    );
+    assert_eq!(
+        super::format_invitation_link("http://x/", "abc123"),
+        "http://x/?invitation=abc123"
+    );
+    let oversized = "a".repeat(2100);
+    assert_eq!(
+        super::format_invitation_link(&local, &oversized),
+        format!("{local}?invitation={oversized}")
+    );
+}

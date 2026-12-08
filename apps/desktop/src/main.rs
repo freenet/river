@@ -48,6 +48,25 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if matches!(std::env::args().nth(1).as_deref(), Some("--help" | "-h")) {
+        use std::io::Write;
+        let _ = write!(
+            std::io::stdout(),
+            "River desktop client ({})\n\n\
+             Usage: river [OPTIONS]\n\n\
+             Options:\n  \
+               -h, --help           Print this help message and exit\n  \
+               -V, --version        Print version information and exit\n  \
+               --node <host:port>   Connect to a specific Freenet node (or set FREENET_NODE)\n  \
+               --background         Start minimized in the background\n  \
+               --cpu-render         Force software rendering\n  \
+               --node-check         Check connectivity to the configured Freenet node\n  \
+               --update-status      Print auto-update status and exit\n  \
+               --self-update        Check for and apply an update, then exit\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
     // The OS build and graphics adapters, printed by a child process the app starts for its
     // diagnostics (system_info.rs), so a driver crash while probing never takes the app down.
     if matches!(std::env::args().nth(1).as_deref(), Some(system_info::FLAG)) {

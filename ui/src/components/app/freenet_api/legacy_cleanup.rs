@@ -232,7 +232,14 @@ impl PassReport {
 /// One pass over `generations` (registry indexes), newest first. The live
 /// caller holds the legacy slot-fetch lock.
 pub(crate) async fn run_pass<IO: CleanupIo>(io: &IO, generations: &BTreeSet<usize>) -> PassReport {
-    let pairs = legacy_delegate_pairs();
+    run_pass_with_pairs(io, generations, legacy_delegate_pairs()).await
+}
+
+async fn run_pass_with_pairs<IO: CleanupIo>(
+    io: &IO,
+    generations: &BTreeSet<usize>,
+    pairs: &[([u8; 32], [u8; 32])],
+) -> PassReport {
     let mut report = PassReport::default();
     // Rooms a legacy copy NEWER than the generation being visited is kept of,
     // in full.
@@ -636,9 +643,15 @@ mod tests {
         supersede_after_stores: Option<usize>,
     }
 
+    fn test_pairs() -> Vec<([u8; 32], [u8; 32])> {
+        (0u8..20)
+            .map(|i| ([i.wrapping_add(1); 32], [i.wrapping_add(101); 32]))
+            .collect()
+    }
+
     impl FakeIo {
         fn put(&self, generation: usize, owner: &VerifyingKey, value: Vec<u8>) {
-            let dk = legacy_delegate_pairs()[generation].0;
+            let dk = test_pairs()[generation].0;
             self.legacy
                 .borrow_mut()
                 .entry(dk)
@@ -647,7 +660,7 @@ mod tests {
         }
 
         fn slot(&self, generation: usize, owner: &VerifyingKey) -> RoomSlot {
-            let dk = legacy_delegate_pairs()[generation].0;
+            let dk = test_pairs()[generation].0;
             let bytes = self.legacy.borrow()[&dk][&chat_delegate::room_storage_key(owner)].clone();
             from_reader(&bytes[..]).unwrap()
         }
@@ -678,7 +691,7 @@ mod tests {
         async fn get(&self, delegate: &DelegateKey, key: &[u8]) -> Option<Vec<u8>> {
             let dk = key_of(delegate);
             let value = self.legacy.borrow().get(&dk)?.get(key).cloned();
-            if self.racing_write.map(|g| legacy_delegate_pairs()[g].0) == Some(dk) {
+            if self.racing_write.map(|g| test_pairs()[g].0) == Some(dk) {
                 if let Some(store) = self.legacy.borrow_mut().get_mut(&dk) {
                     store.insert(key.to_vec(), b"written by an old tab".to_vec());
                 }
@@ -707,6 +720,7 @@ mod tests {
     /// ones are compacted, nothing unrecoverable changes.
     #[test]
     fn quota_full_pass_compacts_older_duplicates_and_keeps_the_rollback_copy() {
+        let pairs = test_pairs();
         let sk = owner_sk();
         let owner = sk.verifying_key();
         let room = full_room(&sk, 3);
@@ -715,7 +729,7 @@ mod tests {
         for &g in &generations {
             io.put(g, &owner, slot_bytes(room.clone()));
         }
-        let report = futures::executor::block_on(run_pass(&io, &generations));
+        let report = futures::executor::block_on(run_pass_with_pairs(&io, &generations, &pairs));
         assert_eq!((report.compacted, report.failed), (7, 0));
         assert!(report.bytes_freed > 0);
         assert!(io.is_full(17, &owner), "the newest legacy copy stays full");
@@ -730,14 +744,11 @@ mod tests {
             );
         }
         // The stores went to the older generations, newest first.
-        let expected: Vec<[u8; 32]> = (10..17)
-            .rev()
-            .map(|g| legacy_delegate_pairs()[g].0)
-            .collect();
+        let expected: Vec<[u8; 32]> = (10..17).rev().map(|g| pairs[g].0).collect();
         assert_eq!(*io.stores.borrow(), expected);
 
         // A second pass changes nothing more.
-        let again = futures::executor::block_on(run_pass(&io, &generations));
+        let again = futures::executor::block_on(run_pass_with_pairs(&io, &generations, &pairs));
         assert_eq!(again, PassReport::default());
     }
 
@@ -745,6 +756,7 @@ mod tests {
     /// tombstones stay.
     #[test]
     fn every_room_keeps_its_newest_copy_and_silence_is_skipped() {
+        let pairs = test_pairs();
         let a_sk = owner_sk();
         let b_sk = SigningKey::from_bytes(&[2u8; 32]);
         let (a, b) = (a_sk.verifying_key(), b_sk.verifying_key());
@@ -755,9 +767,9 @@ mod tests {
         io.put(10, &b, slot_bytes(full_room(&b_sk, 1)));
         io.put(9, &b, slot_bytes(full_room(&b_sk, 1)));
         io.put(9, &a, encode(&RoomSlot::Tombstone));
-        io.silent.insert(legacy_delegate_pairs()[10].0);
+        io.silent.insert(pairs[10].0);
         let generations: BTreeSet<usize> = [9, 10, 11, 12].into_iter().collect();
-        let report = futures::executor::block_on(run_pass(&io, &generations));
+        let report = futures::executor::block_on(run_pass_with_pairs(&io, &generations, &pairs));
         assert!(io.is_full(12, &a), "a's newest copy");
         assert!(!io.is_full(11, &a));
         assert!(io.is_full(11, &b), "b's newest copy");
@@ -774,6 +786,7 @@ mod tests {
     /// a pass stops when a new load attempt begins.
     #[test]
     fn a_racing_write_is_kept_and_a_new_load_stops_the_pass() {
+        let pairs = test_pairs();
         let sk = owner_sk();
         let owner = sk.verifying_key();
         let room = full_room(&sk, 3);
@@ -782,7 +795,7 @@ mod tests {
         io.put(11, &owner, slot_bytes(room.clone()));
         io.racing_write = Some(11);
         let generations: BTreeSet<usize> = [11, 12].into_iter().collect();
-        let report = futures::executor::block_on(run_pass(&io, &generations));
+        let report = futures::executor::block_on(run_pass_with_pairs(&io, &generations, &pairs));
         assert_eq!((report.compacted, report.failed), (0, 1));
         assert!(io.stores.borrow().is_empty(), "nothing overwritten");
 
@@ -792,7 +805,7 @@ mod tests {
         }
         io.supersede_after_stores = Some(1);
         let generations: BTreeSet<usize> = [10, 11, 12].into_iter().collect();
-        let report = futures::executor::block_on(run_pass(&io, &generations));
+        let report = futures::executor::block_on(run_pass_with_pairs(&io, &generations, &pairs));
         assert_eq!(report.compacted, 1, "it stops after the first store");
         assert!(io.is_full(10, &owner), "generation 10 is not visited");
     }
@@ -801,7 +814,7 @@ mod tests {
     fn only_registered_generations_are_noted() {
         note_legacy_data_seen(&[0xEE; 32]);
         assert!(GENERATIONS_WITH_DATA.with(|g| g.borrow().is_empty()));
-        note_legacy_data_seen(&legacy_delegate_pairs()[3].0);
-        assert!(GENERATIONS_WITH_DATA.with(|g| g.borrow().contains(&3)));
+        note_legacy_data_seen(&legacy_delegate_pairs()[0].0);
+        assert!(GENERATIONS_WITH_DATA.with(|g| g.borrow().contains(&0)));
     }
 }

@@ -386,6 +386,8 @@ mod tests {
         for a in [
             &["--version"][..],
             &["-V"],
+            &["--help"],
+            &["-h"],
             &["--snap", "out.png"],
             &["--scene", "chat"],
             &["--list-scenes"],

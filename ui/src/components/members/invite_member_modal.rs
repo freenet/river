@@ -47,6 +47,40 @@ pub(crate) fn get_invitation_base_url() -> String {
     }
 }
 
+/// Build the shareable invitation URL from the current app base URL and an
+/// encoded invitation code.
+///
+/// When running from a Freenet contract path (`/v1/contract/web/<id>/` or
+/// `/v2/contract/web/<id>/`), wraps the invite in `https://freenet.org/open#<id>/?invitation=<code>`
+/// so recipients who have not installed Freenet yet land on a working page
+/// instead of a dead `127.0.0.1` connection-refused error (and the `#...`
+/// fragment stays client-side in the browser). Falls back to
+/// `<base_url>?invitation=<code>` when running off a non-contract dev URL or if
+/// the link would exceed `freenet.org/open`'s validated length/syntax bounds.
+pub(crate) fn build_invitation_url(base_url: &str, invite_code: &str) -> String {
+    if let Some(contract_id) = extract_contract_id_from_base_url(base_url) {
+        let candidate = format!("https://freenet.org/open#{contract_id}/?invitation={invite_code}");
+        if crate::util::share_link::parse_share_link(&candidate).is_some() {
+            return candidate;
+        }
+    }
+    format!("{base_url}?invitation={invite_code}")
+}
+
+fn extract_contract_id_from_base_url(base_url: &str) -> Option<&str> {
+    let without_query = base_url.split(['?', '#']).next()?;
+    for marker in ["/v1/contract/web/", "/v2/contract/web/"] {
+        if let Some(pos) = without_query.find(marker) {
+            let after = &without_query[pos + marker.len()..];
+            let id = after.split('/').next()?;
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 async fn create_invitation(room_data: Option<RoomData>) -> Result<Invitation, String> {
     let Some(room_data) = room_data else {
         return Err("No room selected".to_string());
@@ -177,7 +211,7 @@ fn InviteMemberBody(is_active: Signal<bool>, room: Memo<Option<RoomData>>) -> El
 
             let invite_code = invitation.to_encoded_string();
             let base_url = get_invitation_base_url();
-            let invite_url = format!("{}?invitation={}", base_url, invite_code);
+            let invite_url = build_invitation_url(&base_url, &invite_code);
 
             let default_msg = format!(
                 "You've been invited to join the chat room \"{}\"!\n\n\
@@ -466,7 +500,7 @@ fn InvitationContent(
 
 #[cfg(test)]
 mod tests {
-    use super::create_invitation;
+    use super::{build_invitation_url, create_invitation};
     use futures::executor::block_on;
 
     // Refused before signing (which reads the `WEB_API` global), so no Dioxus runtime is needed.
@@ -481,6 +515,44 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("local signing key for this room is unavailable")),
             "got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn contract_url_produces_freenet_org_open_invite_link() {
+        let contract_id = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
+        let base = format!("http://127.0.0.1:7509/v1/contract/web/{contract_id}/");
+        assert_eq!(
+            build_invitation_url(&base, "abc123"),
+            format!("https://freenet.org/open#{contract_id}/?invitation=abc123")
+        );
+
+        let v2_base = format!("https://try.freenet.org/v2/contract/web/{contract_id}/");
+        assert_eq!(
+            build_invitation_url(&v2_base, "abc123"),
+            format!("https://freenet.org/open#{contract_id}/?invitation=abc123")
+        );
+    }
+
+    #[test]
+    fn non_contract_or_oversized_invite_falls_back_to_direct_base_url() {
+        assert_eq!(
+            build_invitation_url("http://127.0.0.1:8080/", "abc123"),
+            "http://127.0.0.1:8080/?invitation=abc123"
+        );
+        assert_eq!(
+            build_invitation_url(
+                "http://127.0.0.1:7509/v1/contract/web/CONTRACT_ID/",
+                "abc123"
+            ),
+            "http://127.0.0.1:7509/v1/contract/web/CONTRACT_ID/?invitation=abc123"
+        );
+        let contract_id = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
+        let base = format!("http://127.0.0.1:7509/v1/contract/web/{contract_id}/");
+        let huge_code = "a".repeat(2100);
+        assert_eq!(
+            build_invitation_url(&base, &huge_code),
+            format!("{base}?invitation={huge_code}")
         );
     }
 }

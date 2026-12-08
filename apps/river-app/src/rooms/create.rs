@@ -259,12 +259,47 @@ pub fn new_room(
 pub const NEWCOMER_CANNOT_INVITE: &str =
     "Newcomers can't invite people yet. Once a member sponsors you, you can.";
 
+/// Longest `<rest>` accepted by `https://freenet.org/open#...` (matches
+/// `ui/src/util/share_link.rs` and `freenet/web` `open-link.html`).
+const OPEN_LINK_MAX_REST_LEN: usize = 2000;
+
+/// Format a shareable invitation link matching the web UI's
+/// `invite_member_modal::build_invitation_url`. When `web_app` points at a
+/// Freenet contract path (`/v1/contract/web/<id>/` or `/v2/contract/web/<id>/`)
+/// with a valid 32-byte base58 contract id and the query fits within
+/// `freenet.org/open`'s limit, routes through `https://freenet.org/open#<id>/?invitation=<code>`.
+pub fn format_invitation_link(web_app: &str, code: &str) -> String {
+    if let Some(contract_id) = extract_valid_contract_id(web_app) {
+        let rest = format!("/?invitation={code}");
+        if rest.len() <= OPEN_LINK_MAX_REST_LEN && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return format!("https://freenet.org/open#{contract_id}{rest}");
+        }
+    }
+    format!("{web_app}?invitation={code}")
+}
+
+fn extract_valid_contract_id(web_app: &str) -> Option<&str> {
+    let without_query = web_app.split(['?', '#']).next()?;
+    for marker in ["/v1/contract/web/", "/v2/contract/web/"] {
+        if let Some(pos) = without_query.find(marker) {
+            let id = without_query[pos + marker.len()..].split('/').next()?;
+            if let Ok(decoded) = bs58::decode(id).into_vec()
+                && decoded.len() == 32
+                && bs58::encode(&decoded).into_string() == id
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// An invitation to `room` from the user, and the link that carries it. `web_app` is the web
 /// app's address on the user's node (`http://<authority>/v1/contract/web/<id>/`).
 pub fn invitation(room: &LiveRoom, web_app: &str) -> Result<(Invitation, String), String> {
     let invitation = mint_invitation(room)?;
     let code = invitation.to_encoded_string()?;
-    let link = format!("{web_app}?invitation={code}");
+    let link = format_invitation_link(web_app, &code);
     Ok((invitation, link))
 }
 
