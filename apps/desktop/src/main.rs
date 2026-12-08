@@ -35,6 +35,8 @@ mod tray;
 mod update;
 mod window_place;
 mod winstall;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_check;
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -182,6 +184,12 @@ fn main() {
     let log_state = log::start(host.config_dir().as_deref());
     for line in &early {
         river_app::diag!("river: {line}");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Err(problem) = x11_check::check() {
+        tell_user(&problem);
+        drop(instance);
+        std::process::exit(1);
     }
     let for_app = updater.clone();
     let for_settings = settings.clone();
