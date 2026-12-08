@@ -10,7 +10,35 @@ use river_core::room_state::privacy::PrivacyMode;
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
 
 #[component]
-pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> Element {
+pub fn BanButton(
+    member_to_ban: MemberId,
+    can_ban: bool,
+    mut confirm_ban_member: Signal<Option<MemberId>>,
+) -> Element {
+    if can_ban {
+        rsx! {
+            div {
+                button {
+                    class: "px-4 py-2 bg-danger hover:bg-danger-hover text-white font-medium rounded-lg transition-colors whitespace-nowrap",
+                    onclick: move |_| confirm_ban_member.set(Some(member_to_ban)),
+                    "Ban User"
+                }
+            }
+        }
+    } else {
+        rsx! { "" }
+    }
+}
+
+/// Sibling confirmation dialog for [`BanButton`], rendered outside
+/// `#member-info-backdrop` so `role="dialog" aria-modal="true"` is never nested
+/// inside another `role="dialog"`.
+#[component]
+pub fn BanConfirmationModal(
+    member_to_ban: MemberId,
+    nickname: String,
+    mut confirm_ban_member: Signal<Option<MemberId>>,
+) -> Element {
     // Memos
     let current_room_data_signal: Memo<Option<RoomData>> = use_memo(move || {
         // freenet/river#555: anchor before the fallible ROOMS read below.
@@ -28,7 +56,7 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
             })
     });
 
-    let mut show_confirmation = use_signal(|| false);
+    let on_close_ban = use_callback(move |_| confirm_ban_member.set(None));
 
     let execute_ban = move |_| {
         if let (Some(current_room), Some(room_data)) = (
@@ -206,73 +234,72 @@ pub fn BanButton(member_to_ban: MemberId, can_ban: bool, nickname: String) -> El
         }
     };
 
-    if can_ban {
-        rsx! {
+    rsx! {
+        // Confirmation modal (sibling of MemberInfoModal, not nested inside its dialog)
+        div {
+            class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "confirm-ban-modal".to_string(),
+                on_close: Some(on_close_ban),
+            }
+            // Overlay
             div {
-                button {
-                    class: "px-4 py-2 bg-danger hover:bg-danger-hover text-white font-medium rounded-lg transition-colors whitespace-nowrap",
-                    onclick: move |_| show_confirmation.set(true),
-                    "Ban User"
+                class: "absolute inset-0 bg-black/50",
+                onclick: move |_| confirm_ban_member.set(None)
+            }
+            // Modal content
+            div {
+                id: "confirm-ban-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "confirm-ban-modal-title",
+                tabindex: "-1",
+                class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
+                // Header
+                div {
+                    class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                    h2 {
+                        id: "confirm-ban-modal-title",
+                        class: "text-[16px] font-semibold text-text",
+                        "Confirm Ban"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-1 text-text-muted hover:text-text transition-colors",
+                        title: "Close dialog",
+                        "aria-label": "Close dialog",
+                        onclick: move |_| confirm_ban_member.set(None),
+                        span { "aria-hidden": "true", "✕" }
+                    }
                 }
 
-                if *show_confirmation.read() {
-                    // Confirmation modal
-                    div {
-                        class: "fixed inset-0 z-50 flex items-center justify-center",
-                        // Overlay
-                        div {
-                            class: "absolute inset-0 bg-black/50",
-                            onclick: move |_| show_confirmation.set(false)
-                        }
-                        // Modal content
-                        div {
-                            class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
-                            // Header
-                            div {
-                                class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                                h2 { class: "text-[16px] font-semibold text-text", "Confirm Ban" }
-                                button {
-                                    r#type: "button",
-                                    class: "p-1 text-text-muted hover:text-text transition-colors",
-                                    title: "Close dialog",
-                                    "aria-label": "Close dialog",
-                                    onclick: move |_| show_confirmation.set(false),
-                                    span { "aria-hidden": "true", "✕" }
-                                }
-                            }
+                // Body
+                div {
+                    class: "px-6 py-4",
+                    p { class: "text-[15px] text-text",
+                        "Are you sure you want to ban "
+                        span { class: "font-semibold", "{nickname}" }
+                        " (ID: "
+                        code { class: "text-sm bg-surface px-1 rounded", "{member_to_ban}" }
+                        ")? This action cannot be undone."
+                    }
+                }
 
-                            // Body
-                            div {
-                                class: "px-6 py-4",
-                                p { class: "text-[15px] text-text",
-                                    "Are you sure you want to ban "
-                                    span { class: "font-semibold", "{nickname}" }
-                                    " (ID: "
-                                    code { class: "text-sm bg-surface px-1 rounded", "{member_to_ban}" }
-                                    ")? This action cannot be undone."
-                                }
-                            }
-
-                            // Footer
-                            div {
-                                class: "px-6 py-4 border-t border-border flex justify-end gap-3",
-                                button {
-                                    class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
-                                    onclick: move |_| show_confirmation.set(false),
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "px-4 py-2 bg-danger hover:bg-danger-hover text-white font-medium rounded-lg transition-colors",
-                                    onclick: execute_ban,
-                                    "Yes, Ban User"
-                                }
-                            }
-                        }
+                // Footer
+                div {
+                    class: "px-6 py-4 border-t border-border flex justify-end gap-3",
+                    button {
+                        class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
+                        onclick: move |_| confirm_ban_member.set(None),
+                        "Cancel"
+                    }
+                    button {
+                        class: "px-4 py-2 bg-danger hover:bg-danger-hover text-white font-medium rounded-lg transition-colors",
+                        onclick: execute_ban,
+                        "Yes, Ban User"
                     }
                 }
             }
         }
-    } else {
-        rsx! { "" }
     }
 }

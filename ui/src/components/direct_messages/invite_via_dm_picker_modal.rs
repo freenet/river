@@ -136,6 +136,16 @@ pub fn InviteViaDmPickerModal() -> Element {
         send_error.set(None);
     });
 
+    let closing_send_for_escape = active_send.clone();
+    let on_close_picker = use_callback(move |_| {
+        if closing_send_for_escape.get().is_some() {
+            return;
+        }
+        crate::util::defer(move || {
+            *INVITE_VIA_DM_PICKER.write() = None;
+        });
+    });
+
     // --- Early return: render nothing while the picker is closed ------
     let active = *INVITE_VIA_DM_PICKER.read();
     let Some((current_room, target_peer)) = active else {
@@ -395,11 +405,20 @@ pub fn InviteViaDmPickerModal() -> Element {
     rsx! {
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "invite-via-dm-picker-modal".to_string(),
+                on_close: Some(on_close_picker),
+            }
             div {
                 class: "absolute inset-0 bg-black/50",
                 onclick: close.clone(),
             }
             div {
+                id: "invite-via-dm-picker-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "invite-via-dm-picker-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border flex flex-col max-h-[80vh]",
                 // Header — peer name inline so the user remembers who
                 // they're inviting.
@@ -411,7 +430,9 @@ pub fn InviteViaDmPickerModal() -> Element {
                         style: crate::components::conversation::avatar::avatar_style(peer_hue),
                         {crate::components::conversation::avatar::initials(&peer_label_value)}
                     }
-                    h2 { class: "flex-1 min-w-0 text-[16px] font-semibold text-text",
+                    h2 {
+                        id: "invite-via-dm-picker-title",
+                        class: "flex-1 min-w-0 text-[16px] font-semibold text-text",
                         "Invite "
                         span { class: "font-bold", "{peer_label_value}" }
                         " to another room"
@@ -443,8 +464,13 @@ pub fn InviteViaDmPickerModal() -> Element {
                         // Room selection — clicking a candidate row selects
                         // it (radio-style). Sorted alphabetical; private
                         // rooms get a lock icon.
-                        div { class: "space-y-1",
-                            label { class: "text-[13px] text-text-muted block",
+                        div {
+                            class: "space-y-1",
+                            role: "group",
+                            "aria-labelledby": "invite-via-dm-room-label",
+                            div {
+                                id: "invite-via-dm-room-label",
+                                class: "text-[13px] text-text-muted block",
                                 "Which room?"
                             }
                             for room in candidates_value.iter() {
@@ -464,10 +490,13 @@ pub fn InviteViaDmPickerModal() -> Element {
                         }
                         // Optional personal message.
                         div { class: "space-y-1",
-                            label { class: "text-[13px] text-text-muted block",
+                            label {
+                                r#for: "invite-via-dm-message-input",
+                                class: "text-[13px] text-text-muted block",
                                 "Add a personal message (optional)"
                             }
                             textarea {
+                                id: "invite-via-dm-message-input",
                                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-[15px] text-text resize-none min-h-[3rem] max-h-32",
                                 placeholder: "e.g. \"Thought you'd enjoy this room\"",
                                 value: "{personal_message_value}",
@@ -543,6 +572,7 @@ fn CandidateRow(
             onclick: move |_| on_select.call(()),
             if candidate_is_private {
                 span {
+                    role: "img",
                     class: "flex-shrink-0 text-text-muted",
                     title: "Private room (members-only, end-to-end encrypted)",
                     "aria-label": "Private room",
@@ -565,7 +595,7 @@ fn CandidateRow(
             if is_selected {
                 span {
                     class: "text-accent text-xs flex-shrink-0",
-                    "aria-label": "Selected",
+                    "aria-hidden": "true",
                     "✓"
                 }
             }

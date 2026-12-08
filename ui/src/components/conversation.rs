@@ -2532,6 +2532,10 @@ pub fn Conversation() -> Element {
         },
     );
 
+    let on_close_delete_modal = use_callback(move |_| {
+        pending_delete.set(None);
+    });
+
     rsx! {
         div { class: "flex-1 flex flex-col min-w-0 bg-panel",
             // Room header
@@ -3628,10 +3632,21 @@ pub fn Conversation() -> Element {
                 div {
                     class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
                     onclick: move |_| crate::util::defer(move || pending_delete.set(None)),
+                    crate::modal_a11y::DialogA11yGuard {
+                        dialog_id: "delete-message-modal".to_string(),
+                        on_close: Some(on_close_delete_modal),
+                    }
                     div {
+                        id: "delete-message-modal",
+                        role: "dialog",
+                        "aria-modal": "true",
+                        "aria-labelledby": "delete-message-modal-title",
+                        tabindex: "-1",
                         class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",
                         onclick: move |e| e.stop_propagation(),
-                        h3 { class: "text-[16px] font-semibold text-text mb-2",
+                        h3 {
+                            id: "delete-message-modal-title",
+                            class: "text-[16px] font-semibold text-text mb-2",
                             "Delete Message?"
                         }
                         p { class: "text-text-muted text-[13px] mb-4",
@@ -3994,7 +4009,7 @@ fn name_mark(
     glyph: &'static str,
 ) -> Element {
     rsx! {
-        span { "data-testid": testid, class, title: "{tooltip}", "aria-label": "{tooltip}", {glyph} }
+        span { "data-testid": testid, role: "img", class, title: "{tooltip}", "aria-label": "{tooltip}", {glyph} }
     }
 }
 
@@ -4004,6 +4019,7 @@ fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str
     rsx! {
         span {
             "data-testid": testid,
+            role: "img",
             class: "inline-flex self-center text-text-muted cursor-default",
             title: "{tooltip}",
             "aria-label": "{tooltip}",
@@ -4027,6 +4043,7 @@ fn name_tag(
     rsx! {
         span {
             "data-testid": testid,
+            role: "img",
             class: "self-center inline-flex items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
             title: "{tooltip}",
             "aria-label": "{tooltip}",
@@ -4328,7 +4345,7 @@ fn MessageGroupComponent(
     // @mention autocomplete state for the inline edit form (mirrors the
     // composer in message_input.rs). One signal suffices: at most one message
     // in this group is edited at a time.
-    let mut edit_mention = use_signal(|| None as Option<mention::MentionAutocomplete>);
+    let edit_mention = use_signal(|| None as Option<mention::MentionAutocomplete>);
 
     // Mentionable members for the edit form's @ autocomplete: every member with
     // a (decrypted) nickname except self, sorted by name — the same shape the
@@ -4639,69 +4656,110 @@ fn MessageGroupComponent(
                                                         }
                                                     },
                                                     // `relative` anchors the @mention autocomplete
-                                                    // dropdown to the textarea.
-                                                    div { class: "relative",
-                                                        // @mention autocomplete dropdown (floats above the textarea)
-                                                        mention::MentionDropdown {
-                                                            mention: edit_mention,
-                                                            on_pick: move |i| mention::apply_mention_selection(
-                                                                pick_id.clone(),
-                                                                edit_text,
-                                                                edit_mention,
-                                                                i,
-                                                                || {},
-                                                            ),
-                                                        }
-                                                        textarea {
-                                                            id: "{edit_id}",
-                                                            "aria-label": "Edit message",
-                                                            class: "w-full min-h-[240px] p-2 rounded-lg text-sm resize-y focus:outline-none bg-bg text-text border border-border",
-                                                            value: "{edit_text}",
-                                                            // Focus without scrolling: a plain focus scrolls
-                                                            // every ancestor to the textarea (overflow-hidden
-                                                            // ones too); the form's reveal moves only the
-                                                            // history (`reveal_once_in_history`).
-                                                            onmounted: {
-                                                                let focus_id = edit_id.clone();
-                                                                move |_| {
-                                                                    #[cfg(target_arch = "wasm32")]
-                                                                    if let Some(el) = web_sys::window()
-                                                                        .and_then(|w| w.document())
-                                                                        .and_then(|d| d.get_element_by_id(&focus_id))
+                                                    // dropdown to the textarea; `onfocusout` sits on
+                                                    // the wrapper so leaving either the textarea or a
+                                                    // focused listbox option dismisses cleanly.
+                                                    {
+                                                        let edit_listbox_id = format!(
+                                                            "{}-mention-listbox",
+                                                            edit_id
+                                                                .chars()
+                                                                .map(|c| {
+                                                                    if c.is_ascii_alphanumeric()
+                                                                        || c == '-'
+                                                                        || c == '_'
                                                                     {
-                                                                        focus_without_scrolling(&el);
+                                                                        c
+                                                                    } else {
+                                                                        '-'
                                                                     }
-                                                                    #[cfg(not(target_arch = "wasm32"))]
-                                                                    let _ = &focus_id;
+                                                                })
+                                                                .collect::<String>()
+                                                        );
+                                                        let edit_mention_state = edit_mention.read();
+                                                        let edit_mention_open = edit_mention_state.is_some();
+                                                        let edit_active_desc = mention::active_option_id(
+                                                            &edit_listbox_id,
+                                                            &edit_mention_state,
+                                                        );
+                                                        drop(edit_mention_state);
+                                                        let focusout_input_id = edit_id.clone();
+                                                        let focusout_listbox_id = edit_listbox_id.clone();
+                                                        rsx! {
+                                                            div {
+                                                                class: "relative",
+                                                                onfocusout: move |_| {
+                                                                    mention::dismiss_mention_if_unfocused(
+                                                                        focusout_input_id.clone(),
+                                                                        focusout_listbox_id.clone(),
+                                                                        edit_mention,
+                                                                    );
+                                                                },
+                                                                // @mention autocomplete dropdown (floats above the textarea)
+                                                                mention::MentionDropdown {
+                                                                    input_id: edit_id.clone(),
+                                                                    listbox_id: edit_listbox_id.clone(),
+                                                                    mention: edit_mention,
+                                                                    on_pick: move |i| mention::apply_mention_selection(
+                                                                        pick_id.clone(),
+                                                                        edit_text,
+                                                                        edit_mention,
+                                                                        i,
+                                                                        || {},
+                                                                    ),
                                                                 }
-                                                            },
-                                                            oninput: move |e| {
-                                                                let value = e.value().to_string();
-                                                                edit_text.set(value.clone());
-                                                                // Detect / update the @mention autocomplete.
-                                                                mention::update_mention_from_input(
-                                                                    &input_id, &value, &input_members, edit_mention,
-                                                                );
-                                                            },
-                                                            // @mention navigation (Arrow/Enter/Tab/Esc) takes
-                                                            // precedence while the dropdown is open. When it
-                                                            // consumes the key, stop_propagation keeps the
-                                                            // container's Esc-cancel / Enter-save (above) from
-                                                            // also firing for that same key. Non-mention keys
-                                                            // bubble up to the container handler unchanged.
-                                                            onkeydown: move |e: KeyboardEvent| {
-                                                                if mention::handle_mention_keydown(
-                                                                    &kd_id, &e, edit_text, edit_mention, || {},
-                                                                ) {
-                                                                    e.stop_propagation();
+                                                                textarea {
+                                                                    id: "{edit_id}",
+                                                                    role: "combobox",
+                                                                    "aria-autocomplete": "list",
+                                                                    "aria-haspopup": "listbox",
+                                                                    "aria-expanded": if edit_mention_open { "true" } else { "false" },
+                                                                    "aria-controls": if edit_mention_open { Some(edit_listbox_id) } else { None },
+                                                                    "aria-activedescendant": edit_active_desc,
+                                                                    "aria-label": "Edit message",
+                                                                    class: "w-full min-h-[240px] p-2 rounded-lg text-sm resize-y focus:outline-none bg-bg text-text border border-border",
+                                                                    value: "{edit_text}",
+                                                                    // Focus without scrolling: a plain focus scrolls
+                                                                    // every ancestor to the textarea (overflow-hidden
+                                                                    // ones too); the form's reveal moves only the
+                                                                    // history (`reveal_once_in_history`).
+                                                                    onmounted: {
+                                                                        let focus_id = edit_id.clone();
+                                                                        move |_| {
+                                                                            #[cfg(target_arch = "wasm32")]
+                                                                            if let Some(el) = web_sys::window()
+                                                                                .and_then(|w| w.document())
+                                                                                .and_then(|d| d.get_element_by_id(&focus_id))
+                                                                            {
+                                                                                focus_without_scrolling(&el);
+                                                                            }
+                                                                            #[cfg(not(target_arch = "wasm32"))]
+                                                                            let _ = &focus_id;
+                                                                        }
+                                                                    },
+                                                                    oninput: move |e| {
+                                                                        let value = e.value().to_string();
+                                                                        edit_text.set(value.clone());
+                                                                        // Detect / update the @mention autocomplete.
+                                                                        mention::update_mention_from_input(
+                                                                            &input_id, &value, &input_members, edit_mention,
+                                                                        );
+                                                                    },
+                                                                    // @mention navigation (Arrow/Enter/Tab/Esc) takes
+                                                                    // precedence while the dropdown is open. When it
+                                                                    // consumes the key, stop_propagation keeps the
+                                                                    // container's Esc-cancel / Enter-save (above) from
+                                                                    // also firing for that same key. Non-mention keys
+                                                                    // bubble up to the container handler unchanged.
+                                                                    onkeydown: move |e: KeyboardEvent| {
+                                                                        if mention::handle_mention_keydown(
+                                                                            &kd_id, &e, edit_text, edit_mention, || {},
+                                                                        ) {
+                                                                            e.stop_propagation();
+                                                                        }
+                                                                    },
                                                                 }
-                                                            },
-                                                            // Dismiss the dropdown when focus leaves the textarea
-                                                            // (click elsewhere). Dropdown rows use mousedown +
-                                                            // preventDefault, so picking one does not blur first.
-                                                            onfocusout: move |_| {
-                                                                crate::util::defer(move || edit_mention.set(None));
-                                                            },
+                                                            }
                                                         }
                                                     }
                                                     // Encoded-size gate for the edit action: same

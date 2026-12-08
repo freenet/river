@@ -355,95 +355,15 @@ fn execute(pending: PendingNewcomerBan) {
     });
 }
 
-/// Whether the dialog is on screen, for the document-level Escape listener.
-/// Set as the dialog renders, so Escape closes it from its first frame, before
-/// focus has moved into it.
-static DIALOG_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Escape closes the dialog wherever focus is: it is caught on the document in
-/// the capture phase, so neither the element behind the dialog that still has
-/// focus nor a key pressed before focus arrives can miss it.
-#[cfg(target_arch = "wasm32")]
-fn install_escape_listener() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use wasm_bindgen::{closure::Closure, JsCast};
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let cb = Closure::wrap(Box::new(move |evt: web_sys::Event| {
-        if !DIALOG_SHOWN.load(Ordering::SeqCst) {
-            return;
-        }
-        let key = js_sys::Reflect::get(&evt, &"key".into())
-            .ok()
-            .and_then(|k| k.as_string());
-        if key.as_deref() != Some("Escape") || !dialog_on_top() {
-            return;
-        }
-        evt.prevent_default();
-        evt.stop_propagation();
-        crate::util::defer(|| *PENDING_NEWCOMER_BAN.write() = None);
-    }) as Box<dyn FnMut(web_sys::Event)>);
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        INSTALLED.store(false, Ordering::SeqCst);
-        return;
-    };
-    let options = web_sys::AddEventListenerOptions::new();
-    options.set_capture(true);
-    if let Err(e) = doc.add_event_listener_with_callback_and_add_event_listener_options(
-        "keydown",
-        cb.as_ref().unchecked_ref(),
-        &options,
-    ) {
-        warn!("newcomer ban dialog: addEventListener failed: {:?}", e);
-        INSTALLED.store(false, Ordering::SeqCst);
-        return;
-    }
-    // The dialog is mounted once, at the app root, for the life of the page.
-    cb.forget();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn install_escape_listener() {}
-
-/// Whether the ban dialog is the topmost thing on screen: what is at the
-/// middle of the viewport is inside it (its panel sits there). A modal opened
-/// over it covers that point, and its Escape is left to it.
-#[cfg(target_arch = "wasm32")]
-fn dialog_on_top() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let (Some(doc), Ok(w), Ok(h)) = (
-        window.document(),
-        window.inner_width(),
-        window.inner_height(),
-    ) else {
-        return false;
-    };
-    let (x, y) = (
-        (w.as_f64().unwrap_or(0.0) / 2.0) as f32,
-        (h.as_f64().unwrap_or(0.0) / 2.0) as f32,
-    );
-    doc.element_from_point(x, y)
-        .and_then(|el| {
-            el.closest("[data-testid=\"newcomer-ban-dialog\"]")
-                .ok()
-                .flatten()
-        })
-        .is_some()
-}
-
 /// The confirmation dialog for [`request_ban`], rendered once, by the app root
 /// (the message menu and the members panel both open it; a pin keeps it to one
 /// mount).
 #[component]
 pub(crate) fn NewcomerBanDialog() -> Element {
-    use std::sync::atomic::Ordering;
-    use_hook(install_escape_listener);
+    let on_close_ban = use_callback(move |_| {
+        crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
+    });
     let pending = PENDING_NEWCOMER_BAN.read().clone();
-    DIALOG_SHOWN.store(false, Ordering::SeqCst);
     let Some(p) = pending else {
         return rsx! {};
     };
@@ -456,18 +376,22 @@ pub(crate) fn NewcomerBanDialog() -> Element {
         crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
         return rsx! {};
     }
-    DIALOG_SHOWN.store(true, Ordering::SeqCst);
     let name = p.name.clone();
     let cancel = move || crate::util::defer(move || *PENDING_NEWCOMER_BAN.write() = None);
     rsx! {
         div {
+            id: "newcomer-ban-dialog",
             "data-testid": "newcomer-ban-dialog",
             role: "dialog",
             "aria-modal": "true",
             "aria-labelledby": "newcomer-ban-title",
+            tabindex: "-1",
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
             onclick: move |_| cancel(),
-            // Escape: `install_escape_listener`, on the document.
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "newcomer-ban-dialog".to_string(),
+                on_close: Some(on_close_ban),
+            }
             div {
                 class: "bg-panel rounded-xl shadow-xl border border-border p-6 max-w-sm mx-4",
                 onclick: move |e| e.stop_propagation(),

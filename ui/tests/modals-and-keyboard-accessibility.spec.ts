@@ -237,7 +237,8 @@ test.describe("Modal labels, ARIA state, and keyboard operability (freenet/river
 
     await keyboardFocus(page, row.getByTestId("message-edit-button"));
     await page.keyboard.press("Enter");
-    const editTextarea = page.getByRole("textbox", { name: "Edit message" });
+    // Inline edit textarea exposes role="combobox" for @mention autocomplete (#1166).
+    const editTextarea = page.getByRole("combobox", { name: "Edit message" });
     await expect(editTextarea).toBeVisible();
     await editTextarea.fill("changed text that must not save");
 

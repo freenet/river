@@ -738,7 +738,8 @@ pub fn App() -> Element {
                 },
                 RoomList {}
             }
-            div {
+            main {
+                "aria-label": "Conversation",
                 class: {
                     let is_chat = *MOBILE_VIEW.read() == MobileView::Chat;
                     if is_chat { "flex-1 flex min-w-0" } else { "hidden md:flex md:flex-1 md:min-w-0" }

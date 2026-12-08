@@ -727,7 +727,14 @@ pub(crate) fn classify_invitation_code(code: &str) -> InvitationCode {
 #[component]
 pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
     // Before the early return, so the hook order never changes.
-    let mut dismiss_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let on_close_damaged = use_callback(move |_| {
+        if let Some(current) = code.peek().clone() {
+            crate::util::defer(move || {
+                mark_invitation_processed(&current);
+                code.set(None);
+            });
+        }
+    });
     let Some(current) = code.read().clone() else {
         return rsx! {};
     };
@@ -743,12 +750,15 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
             code.set(None);
         });
     };
-    let dismiss_on_key = dismiss.clone();
     let dismiss_on_backdrop = dismiss.clone();
 
     rsx! {
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "damaged-invitation-modal".to_string(),
+                on_close: Some(on_close_damaged),
+            }
             // Nothing is lost by closing this one, so the backdrop dismisses.
             div {
                 "data-testid": "damaged-invitation-backdrop",
@@ -756,6 +766,7 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
                 onclick: move |_| dismiss_on_backdrop(),
             }
             div {
+                id: "damaged-invitation-modal",
                 "data-testid": "damaged-invitation-modal",
                 role: "alertdialog",
                 "aria-modal": "true",
@@ -763,24 +774,8 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
                 "aria-describedby": "damaged-invitation-text",
                 class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border outline-none",
                 // Focusable, so a click on the text keeps focus in the dialog
-                // and Escape keeps working.
+                // and DialogA11yGuard handles Escape/Tab trapping and stack order.
                 tabindex: "-1",
-                onkeydown: move |evt: KeyboardEvent| match evt.key() {
-                    Key::Escape => {
-                        evt.prevent_default();
-                        dismiss_on_key();
-                    }
-                    // Dismiss is the only control, so Tab keeps focus on it.
-                    Key::Tab => {
-                        evt.prevent_default();
-                        if let Some(el) = dismiss_el.peek().clone() {
-                            crate::util::safe_spawn_local(async move {
-                                let _ = el.set_focus(true).await;
-                            });
-                        }
-                    }
-                    _ => {}
-                },
                 div {
                     class: "p-6",
                     h1 {
@@ -801,7 +796,6 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
                             // Focus starts here so Escape and Enter work at once.
                             onmounted: move |cx| {
                                 let element = cx.data();
-                                dismiss_el.set(Some(element.clone()));
                                 crate::util::safe_spawn_local(async move {
                                     let _ = element.set_focus(true).await;
                                 });
@@ -833,17 +827,30 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
         // Modal backdrop - no click dismiss to prevent accidental invitation loss
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "receive-invitation-modal".to_string(),
+                on_close: None,
+            }
             // Overlay (non-dismissable)
             div {
                 class: "absolute inset-0 bg-black/50",
             }
             // Modal content
             div {
+                id: "receive-invitation-modal",
                 "data-testid": "receive-invitation-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "receive-invitation-modal-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
                 div {
                     class: "p-6",
-                    h1 { class: "text-[16px] font-semibold text-text mb-4", "Invitation Received" }
+                    h1 {
+                        id: "receive-invitation-modal-title",
+                        class: "text-[16px] font-semibold text-text mb-4",
+                        "Invitation Received"
+                    }
                     {render_invitation_content(inv_data.unwrap(), invitation)}
                 }
             }
@@ -1212,8 +1219,13 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
         }
 
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text mb-1", "Your display name" }
+            label {
+                r#for: "receive-invitation-nickname-input",
+                class: "block text-sm font-medium text-text mb-1",
+                "Your display name"
+            }
             input {
+                id: "receive-invitation-nickname-input",
                 "data-testid": "receive-invitation-nickname-input",
                 class: if nickname_has_emoji {
                     "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"

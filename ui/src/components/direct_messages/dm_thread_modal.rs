@@ -503,6 +503,14 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
     // (#266). The confirmation gate forces a deliberate second click; the
     // primary Cancel/Esc path closes it without mutating anything.
     let mut confirm_delete_open: Signal<bool> = use_signal(|| false);
+    let on_close_dm = use_callback(move |_| {
+        crate::util::defer(move || {
+            *OPEN_DM_THREAD.write() = None;
+        });
+    });
+    let on_close_confirm_delete = use_callback(move |_| {
+        confirm_delete_open.set(false);
+    });
 
     // Every hook is above this, so each render calls the same hooks.
     let view_value = view.read();
@@ -917,35 +925,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
         div {
             "data-testid": "dm-thread-modal",
             class: "fixed inset-0 z-50 flex items-center justify-center",
-            // Escape handler at the outer-modal scope so the confirm
-            // dialog can be dismissed via Escape regardless of which
-            // child element currently has focus (Codex round-2 review
-            // finding on #275). Without this, a Tab cycle that moved
-            // focus out of the dialog's two buttons stranded Escape
-            // — the dialog-scoped `onkeydown` only fires for events
-            // bubbling up through the dialog's subtree, not from the
-            // sibling composer textarea.
-            //
-            // Cheap because keydown events on the outer modal also
-            // bubble up the dialog's div (when it has focus) so the
-            // dialog-scoped handler still runs first — this is a
-            // backstop, not a replacement.
-            onkeydown: move |e: KeyboardEvent| {
-                // Use try_read per AGENTS.md "Dioxus WASM Signal Safety Rules":
-                // a plain .read() during a concurrent write Drop can hit a
-                // RefCell re-entrancy panic on Firefox/mobile. confirm_delete_open
-                // is a local use_signal (not a GlobalSignal) so practical risk is
-                // low, but consistency with the round-1 ARCHIVE_TOAST fix matters.
-                let open = confirm_delete_open
-                    .try_read()
-                    .map(|v| *v)
-                    .unwrap_or(false);
-                if e.key() == Key::Escape && open {
-                    e.prevent_default();
-                    e.stop_propagation();
-                    confirm_delete_open.set(false);
-                }
-            },
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "dm-thread-panel".to_string(),
+                on_close: Some(on_close_dm),
+            }
             // Backdrop
             div {
                 class: "absolute inset-0 bg-black/50",
@@ -954,7 +937,12 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             // Modal body. As wide as a room's rows need for their 76ch text
             // measure plus the avatar gutter, so a DM reads like the room.
             div {
+                id: "dm-thread-panel",
                 "data-testid": "dm-thread-panel",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "dm-thread-modal-title",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-3xl mx-4 bg-panel rounded-xl shadow-xl border border-border flex flex-col max-h-[85vh]",
                 // Header. After #266 the Hide/Archive affordance moved
                 // out of this header onto the per-row rollover ✕ in
@@ -962,7 +950,9 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 // the close ✕ — no visual collision with the per-row
                 // archive control.
                 div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
-                    h2 { class: "text-[16px] font-semibold text-text",
+                    h2 {
+                        id: "dm-thread-modal-title",
+                        class: "text-[16px] font-semibold text-text",
                         "Direct messages with "
                         span { class: "font-bold", "{peer_label}" }
                     }
@@ -1126,6 +1116,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         "data-testid": "dm-composer-box",
                         class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                         textarea {
+                            "aria-label": format!("Direct message to {peer_label}"),
                             class: "flex-1 px-2 py-2.5 leading-6 bg-transparent border border-transparent text-[15px] text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] max-h-32",
                             placeholder: "Type a direct message...",
                             value: "{draft.read()}",
@@ -1265,47 +1256,36 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             // `purge_thread`, which also closes this modal as its first
             // step so a failure surfaces on the underlying composer.
             //
-            // Focus + Escape handling (Codex P2 review finding on #275):
+            // Focus + stacked Escape handling (Codex P2 review finding on #275):
             //
-            // * The wrapping div has `tabindex: "0"` and grabs focus on
-            //   mount, so `onkeydown` fires regardless of which child
-            //   element (if any) currently has focus — including after
-            //   the user clicks the backdrop and unfocuses every button.
-            //   Without this, Escape only worked while Cancel/Delete
-            //   were focused, which broke after the very first backdrop
-            //   click.
-            // * `prevent_default()` on Escape stops the browser from
-            //   also closing the outer DM modal (which is what `Escape`
-            //   would do if the underlying modal had an Escape handler;
-            //   it currently doesn't, but defensive).
-            // * Mirrors `member_info_modal.rs`'s established pattern.
+            // * `DialogA11yGuard` pushes `dm-confirm-delete-modal` onto
+            //   `DIALOG_STACK` above `dm-thread-panel`, moves initial focus to
+            //   the dialog container (`tabindex="-1"`), traps Tab/Shift+Tab
+            //   within Cancel/Delete, and routes topmost-only Escape to close
+            //   this confirmation dialog without closing the outer DM thread
+            //   modal.
             if *confirm_delete_open.read() {
                 div {
                     class: "absolute inset-0 z-20 flex items-center justify-center",
-                    role: "dialog",
-                    "aria-modal": "true",
-                    "aria-label": "Confirm delete their messages",
-                    tabindex: "0",
-                    onmounted: move |cx| {
-                        let element = cx.data();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let _ = element.set_focus(true).await;
-                        });
-                    },
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Escape {
-                            e.prevent_default();
-                            confirm_delete_open.set(false);
-                        }
-                    },
+                    crate::modal_a11y::DialogA11yGuard {
+                        dialog_id: "dm-confirm-delete-modal".to_string(),
+                        on_close: Some(on_close_confirm_delete),
+                    }
                     // Inner backdrop — clicking it cancels.
                     div {
                         class: "absolute inset-0 bg-black/60",
                         onclick: move |_| confirm_delete_open.set(false),
                     }
                     div {
+                        id: "dm-confirm-delete-modal",
+                        role: "dialog",
+                        "aria-modal": "true",
+                        "aria-labelledby": "dm-confirm-delete-title",
+                        tabindex: "-1",
                         class: "relative z-10 w-full max-w-sm mx-4 bg-panel rounded-xl shadow-xl border border-border p-5 space-y-4",
-                        h3 { class: "text-[16px] font-semibold text-text",
+                        h3 {
+                            id: "dm-confirm-delete-title",
+                            class: "text-[16px] font-semibold text-text",
                             "Delete messages from "
                             span { class: "font-bold", "{peer_label}" }
                             "?"
@@ -1315,16 +1295,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         }
                         div { class: "flex justify-end gap-2 pt-2",
                             button {
-                                // `autofocus` doesn't actually fire inside a
-                                // dynamically-mounted Dioxus subtree (the
-                                // browser only honours it on initial page
-                                // load), so the wrapping div's
-                                // `onmounted -> set_focus` is what gets
-                                // keyboard users a safe initial focus —
-                                // Escape closes, Enter on the focused div
-                                // does nothing destructive. The Tab order
-                                // then runs div → Cancel → Delete, so a
-                                // first Tab lands on Cancel.
+                                // `DialogA11yGuard` places initial focus on the
+                                // dialog container (`tabindex="-1"`), so Escape
+                                // closes safely, Enter does nothing destructive,
+                                // and the first Tab lands on Cancel.
                                 class: "px-3 py-1.5 text-sm rounded-lg bg-surface hover:bg-surface/80 text-text transition-colors",
                                 onclick: move |_| confirm_delete_open.set(false),
                                 "Cancel"

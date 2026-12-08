@@ -422,6 +422,7 @@ pub fn ViewedMemberList() -> Element {
     rsx! {
         aside {
             "data-testid": "members-rail",
+            "aria-label": "Members",
             id: "members-rail",
             class: "w-full md:w-62 flex-shrink-0 bg-rail border-l border-border flex flex-col",
             div { class: "pl-4 pr-2.5 py-3 border-b border-border flex-shrink-0",
@@ -823,6 +824,7 @@ fn PublicRoomView(
                 textarea {
                     class: "w-full px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-muted opacity-60 cursor-not-allowed",
                     "data-testid": "viewed-room-composer",
+                    "aria-label": "Message",
                     disabled: true,
                     rows: "1",
                     placeholder: "Joining is required to post",
@@ -900,6 +902,7 @@ fn NicknamePrompt(default: String, on_done: EventHandler<NameAnswer>) -> Element
     let mut input_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
     let mut button_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
     let mut cancel_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let on_cancel_nick = use_callback(move |_| on_done.call(NameAnswer::Cancel));
     let has_emoji = contains_hidden_chars(&nickname.read());
     let too_long = nickname.read().len() > river_core::room_state::member_info::NICKNAME_CEILING;
     let disabled = invitation_accept_disabled(&nickname.read(), None);
@@ -910,23 +913,28 @@ fn NicknamePrompt(default: String, on_done: EventHandler<NameAnswer>) -> Element
             // short screen (a phone with the keyboard up) every control can
             // be scrolled to and tapped instead of being clipped.
             class: "fixed inset-0 z-50 flex overflow-y-auto overscroll-contain p-4",
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "viewed-room-nickname-modal".to_string(),
+                on_close: Some(on_cancel_nick),
+                // `on_nickname` explicitly returns focus to `viewed-room-composer`
+                // rather than the Send button that triggered the prompt.
+                restore_focus: false,
+            }
             div { class: "fixed inset-0 bg-black/50" }
             div {
+                id: "viewed-room-nickname-modal",
                 "data-testid": "viewed-room-nickname-modal",
                 role: "dialog",
                 "aria-modal": "true",
                 "aria-labelledby": "viewed-room-nickname-title",
                 "aria-describedby": "viewed-room-nickname-text",
+                tabindex: "-1",
                 class: "relative z-10 w-full max-w-md m-auto bg-panel rounded-xl shadow-xl border border-border",
-                // Escape cancels (nothing is sent), wherever focus is; Tab stays
-                // inside the dialog.
+                // Enter submits when not on Cancel/Continue; Tab stays inside
+                // the dialog; DialogA11yGuard handles Escape and out-of-dialog Tab.
                 onkeydown: {
                     let default = default.clone();
                     move |evt: KeyboardEvent| match evt.key() {
-                        Key::Escape => {
-                            evt.prevent_default();
-                            on_done.call(NameAnswer::Cancel);
-                        }
                         Key::Enter
                             if !disabled
                                 && focused_id() != NICKNAME_CONTINUE_ID
@@ -1312,6 +1320,7 @@ pub(crate) fn JoinComposer(
                 textarea {
                     class: "flex-1 px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text",
                     "data-testid": "viewed-room-composer",
+                    "aria-label": "Message",
                     rows: "1",
                     placeholder: "Write a message",
                     value: "{draft}",

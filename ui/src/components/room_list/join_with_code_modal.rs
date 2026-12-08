@@ -65,6 +65,18 @@ pub fn JoinWithCodeModal(is_active: Signal<bool>) -> Element {
     let session_for_drop = scan_session.clone();
     use_drop(move || session_for_drop.stop());
 
+    let session_for_escape = scan_session.clone();
+    let on_close_join = use_callback(move |_| {
+        session_for_escape.stop();
+        crate::util::defer(move || {
+            is_active.set(false);
+            error_msg.set(None);
+            scan_error.set(None);
+            scanning.set(false);
+            code_input.set(String::new());
+        });
+    });
+
     if !*is_active.read() {
         return rsx! {};
     }
@@ -211,11 +223,22 @@ pub fn JoinWithCodeModal(is_active: Signal<bool>) -> Element {
                 let reset_and_close = reset_and_close.clone();
                 move |_| reset_and_close()
             },
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "join-with-code-modal".to_string(),
+                on_close: Some(on_close_join),
+            }
             div {
+                id: "join-with-code-modal",
                 "data-testid": "join-with-code-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "join-with-code-modal-title",
+                tabindex: "-1",
                 class: "bg-panel border border-border rounded-xl shadow-lg p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto",
                 onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-[16px] font-semibold text-text mb-4",
+                h3 {
+                    id: "join-with-code-modal-title",
+                    class: "text-[16px] font-semibold text-text mb-4",
                     "Enter Invite Code"
                 }
                 p { class: "text-[13px] text-text-muted mb-3",
@@ -333,6 +356,7 @@ pub fn JoinWithCodeModal(is_active: Signal<bool>) -> Element {
                 }
                 textarea {
                     "data-testid": "join-with-code-input",
+                    "aria-label": "Invite code",
                     class: "w-full h-32 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
                     placeholder: "Paste invite code here",
                     value: "{code_input}",

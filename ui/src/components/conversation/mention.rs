@@ -271,12 +271,63 @@ pub fn handle_mention_keydown(
     false
 }
 
+/// DOM id of the currently highlighted option inside `listbox_id` when the
+/// `@mention` dropdown is open, for wiring `aria-activedescendant`.
+pub fn active_option_id(listbox_id: &str, mention: &Option<MentionAutocomplete>) -> Option<String> {
+    let m = mention.as_ref()?;
+    if m.candidates.is_empty() {
+        return None;
+    }
+    let idx = m.selected.min(m.candidates.len() - 1);
+    Some(format!("{listbox_id}-opt-{idx}"))
+}
+
+/// Dismiss the `@mention` autocomplete popup on textarea `focusout`, unless
+/// focus moved into the associated listbox (e.g. NVDA browse mode or touch
+/// screen-reader focus-then-click on an option) or back into the textarea.
+/// Uses `crate::util::try_set` so unmounting the composer before the deferred
+/// tick runs never panics on a dropped signal.
+pub fn dismiss_mention_if_unfocused(
+    input_id: String,
+    listbox_id: String,
+    mention: Signal<Option<MentionAutocomplete>>,
+) {
+    if mention.peek().is_none() {
+        return;
+    }
+    crate::util::defer(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                if let Some(active) = doc.active_element() {
+                    let stays_in_combobox = doc
+                        .get_element_by_id(&input_id)
+                        .is_some_and(|el| el.contains(Some(active.as_ref())))
+                        || doc
+                            .get_element_by_id(&listbox_id)
+                            .is_some_and(|el| el.contains(Some(active.as_ref())));
+                    if stays_in_combobox {
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (&input_id, &listbox_id);
+        }
+        crate::util::try_set(mention, None);
+    });
+}
+
 /// The `@mention` autocomplete dropdown. Renders nothing when `mention` is
 /// `None`. Anchored `absolute bottom-full` so the caller must place it inside a
 /// `position: relative` container that also holds the textarea. `on_pick` is
 /// invoked with the chosen candidate index (use `apply_mention_selection`).
 #[component]
 pub fn MentionDropdown(
+    input_id: String,
+    listbox_id: String,
     mention: Signal<Option<MentionAutocomplete>>,
     on_pick: EventHandler<usize>,
 ) -> Element {
@@ -290,26 +341,66 @@ pub fn MentionDropdown(
     let Some((candidates, selected, dups)) = view else {
         return rsx! {};
     };
+    let esc_input_id = input_id.clone();
     rsx! {
         div {
+            id: "{listbox_id}",
             class: "absolute bottom-full left-0 mb-1 w-64 max-h-56 overflow-y-auto bg-panel border border-border rounded-xl shadow-lg z-50",
             role: "listbox",
             "aria-label": "Mention a member",
+            onkeydown: move |evt| {
+                if evt.key() == Key::Escape {
+                    evt.prevent_default();
+                    evt.stop_propagation();
+                    crate::util::try_set(mention, None);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        use wasm_bindgen::JsCast;
+                        if let Some(el) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id(&esc_input_id))
+                            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+                        {
+                            let opts = web_sys::FocusOptions::new();
+                            opts.set_prevent_scroll(true);
+                            let _ = el.focus_with_options(&opts);
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = &esc_input_id;
+                    }
+                } else if evt.key() == Key::Enter {
+                    // Stop propagation so an enclosing inline-edit form does not
+                    // intercept Enter and save unexpanded `@` text instead of
+                    // activating the focused option button.
+                    evt.stop_propagation();
+                }
+            },
             for (i, (id, name)) in candidates.into_iter().enumerate() {
                 button {
+                    id: "{listbox_id}-opt-{i}",
                     key: "{river_core::mention::member_id_to_hex(id)}",
                     r#type: "button",
                     role: "option",
+                    tabindex: "-1",
                     "aria-selected": if i == selected { "true" } else { "false" },
                     class: format!(
                         "w-full text-left px-3 py-2 text-sm flex items-baseline justify-between gap-2 {}",
                         if i == selected { "bg-accent/15 text-accent" } else { "text-text hover:bg-surface" }
                     ),
-                    // Use mousedown + preventDefault so the textarea
-                    // doesn't blur before the selection is applied.
+                    // Use mousedown + preventDefault so mouse clicks don't blur
+                    // the textarea before selection, plus an onclick fallback
+                    // for screen-reader browse-mode / synthetic click activation.
                     onmousedown: move |evt| {
                         evt.prevent_default();
                         on_pick.call(i);
+                    },
+                    onclick: move |evt| {
+                        evt.prevent_default();
+                        if mention.peek().is_some() {
+                            on_pick.call(i);
+                        }
                     },
                     span { class: "font-medium truncate min-w-0 flex-1", "@{name}" }
                     // Show the member id only when another shown candidate shares
@@ -425,5 +516,36 @@ mod tests {
         let (at, q) = detect_mention_query(s, caret).unwrap();
         assert_eq!(&s[at..at + 1], "@");
         assert_eq!(q, "bo");
+    }
+
+    #[test]
+    fn active_option_id_handles_empty_in_bounds_and_clamped_selection() {
+        assert_eq!(active_option_id("lb", &None), None);
+        let empty = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![],
+            selected: 0,
+        });
+        assert_eq!(active_option_id("lb", &empty), None);
+
+        let two = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![(mid(1), "Alice".into()), (mid(2), "Bob".into())],
+            selected: 1,
+        });
+        assert_eq!(active_option_id("lb", &two), Some("lb-opt-1".to_string()));
+
+        let clamped = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![(mid(1), "Alice".into()), (mid(2), "Bob".into())],
+            selected: 99,
+        });
+        assert_eq!(
+            active_option_id("lb", &clamped),
+            Some("lb-opt-1".to_string())
+        );
     }
 }

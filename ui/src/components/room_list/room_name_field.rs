@@ -105,8 +105,13 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
 
     rsx! {
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text-muted mb-2", "Room Name" }
+            label {
+                r#for: "room-name-input",
+                class: "block text-sm font-medium text-text-muted mb-2",
+                "Room Name"
+            }
             input {
+                id: "room-name-input",
                 "data-testid": "room-name-input",
                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted disabled:opacity-50 disabled:cursor-not-allowed",
                 value: "{room_name}",

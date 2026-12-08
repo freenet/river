@@ -72,6 +72,10 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
             })
     });
 
+    let on_close_invite = use_callback(move |_| {
+        is_active.set(false);
+    });
+
     if !*is_active.read() {
         return rsx! {};
     }
@@ -83,14 +87,27 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
             "data-testid": "invite-member-backdrop",
             class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
             onclick: move |_| is_active.set(false),
+            crate::modal_a11y::DialogA11yGuard {
+                dialog_id: "invite-member-modal".to_string(),
+                on_close: Some(on_close_invite),
+            }
             div {
+                id: "invite-member-modal",
                 "data-testid": "invite-member-modal",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "invite-member-modal-title",
+                tabindex: "-1",
                 class: "bg-panel rounded-xl shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto",
                 onclick: move |e| e.stop_propagation(),
 
                 // Header
                 div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h2 { class: "text-[16px] font-semibold text-text", "Invite Member" }
+                    h2 {
+                        id: "invite-member-modal-title",
+                        class: "text-[16px] font-semibold text-text",
+                        "Invite Member"
+                    }
                     button {
                         r#type: "button",
                         "data-testid": "invite-member-close-button",
@@ -313,9 +330,14 @@ fn InvitationContent(
     rsx! {
         // Link section
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text mb-1", "Invitation link:" }
+            label {
+                r#for: "invite-link-input",
+                class: "block text-sm font-medium text-text mb-1",
+                "Invitation link:"
+            }
             div { class: "flex gap-2",
                 input {
+                    id: "invite-link-input",
                     "data-testid": "invite-link-input",
                     class: "flex-1 px-3 py-2 bg-surface border border-border rounded-xl text-[15px] text-text font-mono truncate",
                     r#type: "text",
@@ -343,12 +365,17 @@ fn InvitationContent(
         // the link, and the same "share privately with one person" warning
         // above applies.
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text mb-1", "Portable invite code:" }
+            label {
+                r#for: "invite-code-input",
+                class: "block text-sm font-medium text-text mb-1",
+                "Portable invite code:"
+            }
             p { class: "text-[13px] text-text-muted mb-1",
                 "Works on any host or peer. The recipient pastes this into River's \u{201c}Enter Invite Code\u{201d} box."
             }
             div { class: "flex gap-2",
                 input {
+                    id: "invite-code-input",
                     "data-testid": "invite-code-input",
                     class: "flex-1 px-3 py-2 bg-surface border border-border rounded-xl text-[15px] text-text font-mono truncate",
                     r#type: "text",
@@ -398,7 +425,7 @@ fn InvitationContent(
 
         // Full message section
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text mb-1", "Full invitation message:" }
+            div { class: "block text-sm font-medium text-text mb-1", "Full invitation message:" }
             div {
                 "data-testid": "invite-message-text",
                 class: "p-3 bg-surface rounded-lg text-xs text-text font-mono whitespace-pre-wrap max-h-40 overflow-y-auto",

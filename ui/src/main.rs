@@ -16,6 +16,7 @@ mod example_data;
 mod fonts;
 mod invite_qr;
 mod invites;
+mod modal_a11y;
 mod nickname;
 #[allow(dead_code)]
 mod pending_invites;

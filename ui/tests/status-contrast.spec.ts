@@ -118,7 +118,7 @@ for (const scheme of ["light", "dark"] as const) {
       await callRiverTest(page, "appendDmsForPeer", DM_PEER.index, 2);
       await page.locator(".dm-rail-row-btn", { hasText: DM_PEER.name }).click();
       await page.getByRole("button", { name: /delete their messages/i }).click();
-      const dialog = page.getByRole("dialog", { name: /confirm delete their messages/i });
+      const dialog = page.getByRole("dialog", { name: /delete messages from/i });
       await expect(dialog).toBeVisible();
       await page.mouse.move(0, 0);
       const confirm = dialog.getByRole("button", { name: /delete/i }).last();

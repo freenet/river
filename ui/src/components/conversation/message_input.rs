@@ -327,6 +327,13 @@ pub fn MessageInput(
 
     let (reply_announcement, composer_aria_label) =
         composer_reply_status(replying_to.read().as_ref(), *reply_cancelled_notice.read());
+    let (mention_open, mention_active_desc) = {
+        let mention_state = mention.read();
+        (
+            mention_state.is_some(),
+            super::mention::active_option_id("message-input-mention-listbox", &mention_state),
+        )
+    };
 
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
@@ -508,9 +515,19 @@ pub fn MessageInput(
                     }
                     // Textarea with optional byte counter. `relative` anchors the
                     // @mention autocomplete dropdown.
-                    div { class: "flex-1 flex flex-col relative",
+                    div {
+                        class: "flex-1 flex flex-col relative",
+                        onfocusout: move |_| {
+                            super::mention::dismiss_mention_if_unfocused(
+                                "message-input".to_string(),
+                                "message-input-mention-listbox".to_string(),
+                                mention,
+                            );
+                        },
                         // @mention autocomplete dropdown (floats above the textarea)
                         MentionDropdown {
+                            input_id: "message-input".to_string(),
+                            listbox_id: "message-input-mention-listbox".to_string(),
                             mention,
                             on_pick: move |i| apply_mention_selection(
                                 "message-input".to_string(),
@@ -523,6 +540,12 @@ pub fn MessageInput(
                         textarea {
                             id: "message-input",
                             "data-testid": "message-input",
+                            role: "combobox",
+                            "aria-autocomplete": "list",
+                            "aria-haspopup": "listbox",
+                            "aria-expanded": if mention_open { "true" } else { "false" },
+                            "aria-controls": if mention_open { Some("message-input-mention-listbox") } else { None },
+                            "aria-activedescendant": mention_active_desc,
                             // `field-sizing-content` grows the box natively;
                             // `max-h-[50dvh]` caps it, or a long draft scrolls the
                             // whole app shell, header and Send with it. Phones cap
@@ -582,7 +605,7 @@ pub fn MessageInput(
                                     evt.prevent_default();
                                     on_request_edit_last.call(());
                                 }
-                            }
+                            },
                         }
                         // Byte counter — shown when approaching the limit (>80%).
                         // Counts ENCODED bytes (what the contract enforces), so

@@ -113,12 +113,22 @@ pub fn EditRoomModal() -> Element {
     // only a log line (review finding R4).
     let user_can_edit = use_memo(move || edit_gate.read().can_edit);
 
+    let on_close_edit_room = use_callback(move |_| {
+        crate::util::defer(move || {
+            EDIT_ROOM_MODAL.write().room = None;
+        });
+    });
+
     // Render the modal if room configuration is available
     if let Some(config) = room_config.clone().read().deref() {
         rsx! {
             // Modal backdrop
             div {
                 class: "fixed inset-0 z-50 flex items-center justify-center",
+                crate::modal_a11y::DialogA11yGuard {
+                    dialog_id: "edit-room-modal".to_string(),
+                    on_close: Some(on_close_edit_room),
+                }
                 // Overlay
                 div {
                     class: "absolute inset-0 bg-black/50",
@@ -133,11 +143,20 @@ pub fn EditRoomModal() -> Element {
                 }
                 // Modal content
                 div {
+                    id: "edit-room-modal",
                     "data-testid": "edit-room-modal",
+                    role: "dialog",
+                    "aria-modal": "true",
+                    "aria-labelledby": "edit-room-modal-title",
+                    tabindex: "-1",
                     class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border max-h-[90vh] overflow-y-auto",
                     div {
                         class: "p-6",
-                        h1 { class: "text-[16px] font-semibold text-text mb-4", "Room Details" }
+                        h1 {
+                            id: "edit-room-modal-title",
+                            class: "text-[16px] font-semibold text-text mb-4",
+                            "Room Details"
+                        }
 
                         // A key-less owner gets the read-only modal. Say why,
                         // rather than leaving every control unexplainedly
@@ -246,6 +265,7 @@ pub fn EditRoomModal() -> Element {
                             div {
                                 class: "mt-4",
                                 label {
+                                    r#for: "room-public-key-input",
                                     class: "block text-sm font-medium text-text-muted mb-1",
                                     title: "Ed25519 public key (Curve25519 elliptic curve)",
                                     "Room Public Key"
@@ -253,6 +273,7 @@ pub fn EditRoomModal() -> Element {
                                 div {
                                     class: "flex items-center gap-2",
                                     input {
+                                        id: "room-public-key-input",
                                         r#type: "text",
                                         readonly: true,
                                         "data-testid": "room-public-key-input",
@@ -275,7 +296,7 @@ pub fn EditRoomModal() -> Element {
                             if room_data.room_state.configuration.configuration.privacy_mode == PrivacyMode::Public {
                                 div {
                                     class: "mt-4",
-                                    label {
+                                    div {
                                         class: "block text-sm font-medium text-text-muted mb-1",
                                         "Public link"
                                     }
@@ -302,12 +323,14 @@ pub fn EditRoomModal() -> Element {
                             div {
                                 class: "mt-4",
                                 label {
+                                    r#for: "contract-id-input",
                                     class: "block text-sm font-medium text-text-muted mb-1",
                                     "Contract ID"
                                 }
                                 div {
                                     class: "flex items-center gap-2",
                                     input {
+                                        id: "contract-id-input",
                                         r#type: "text",
                                         readonly: true,
                                         "data-testid": "contract-id-input",
@@ -352,12 +375,14 @@ pub fn EditRoomModal() -> Element {
                                         div {
                                             class: "mt-4",
                                             label {
+                                                r#for: "secret-version-input",
                                                 class: "block text-sm font-medium text-text-muted mb-1",
                                                 "Secret Version"
                                             }
                                             div {
                                                 class: "flex items-center gap-2",
                                                 input {
+                                                    id: "secret-version-input",
                                                     r#type: "text",
                                                     readonly: true,
                                                     "data-testid": "secret-version-input",
@@ -671,8 +696,13 @@ fn RoomDescriptionField(config: Configuration, is_owner: bool) -> Element {
 
     rsx! {
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text-muted mb-2", "Room Description" }
+            label {
+                r#for: "room-description-input",
+                class: "block text-sm font-medium text-text-muted mb-2",
+                "Room Description"
+            }
             textarea {
+                id: "room-description-input",
                 "data-testid": "room-description-input",
                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted disabled:opacity-50 disabled:cursor-not-allowed resize-y",
                 rows: "3",
@@ -731,6 +761,17 @@ enum ConfigField {
 }
 
 impl ConfigField {
+    fn input_id(self) -> &'static str {
+        match self {
+            Self::MaxRecentMessages => "room-config-max-recent-messages",
+            Self::MaxMessageSize => "room-config-max-message-size",
+            Self::MaxUserBans => "room-config-max-user-bans",
+            Self::MaxNicknameSize => "room-config-max-nickname-size",
+            Self::MaxRoomName => "room-config-max-room-name",
+            Self::MaxRoomDescription => "room-config-max-room-description",
+        }
+    }
+
     fn set(self, cfg: &mut Configuration, val: usize) {
         match self {
             Self::MaxRecentMessages => cfg.max_recent_messages = val,
@@ -804,11 +845,17 @@ fn NumericConfigField(
     };
 
     let shown = typed().unwrap_or_else(|| value.to_string());
+    let input_id = field.input_id();
 
     rsx! {
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text-muted mb-2", "{label}" }
+            label {
+                r#for: "{input_id}",
+                class: "block text-sm font-medium text-text-muted mb-2",
+                "{label}"
+            }
             input {
+                id: "{input_id}",
                 r#type: "number",
                 min: "1",
                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text focus:outline-none focus:border-text-muted",
@@ -1324,8 +1371,16 @@ fn MaxMembersField(
 
     rsx! {
         div { class: "mb-4",
-            label { class: "block text-sm font-medium text-text-muted mb-2",
-                "Members ({member_count}/{max_members})"
+            if is_owner {
+                label {
+                    r#for: "max-members-input",
+                    class: "block text-sm font-medium text-text-muted mb-2",
+                    "Members ({member_count}/{max_members})"
+                }
+            } else {
+                div { class: "block text-sm font-medium text-text-muted mb-2",
+                    "Members ({member_count}/{max_members})"
+                }
             }
             if is_full {
                 p { class: "text-xs text-danger mb-1",
@@ -1334,6 +1389,7 @@ fn MaxMembersField(
             }
             if is_owner {
                 input {
+                    id: "max-members-input",
                     "data-testid": "max-members-input",
                     r#type: "number",
                     min: "1",

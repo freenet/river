@@ -641,16 +641,16 @@ fn render_mention_chip_html(id: Option<MemberId>, name: &str, is_self: bool) -> 
     } else {
         "river-mention"
     };
-    let data_member_id = match id {
+    let interactive_attrs = match id {
         Some(id) => format!(
-            " data-member-id=\"{}\"",
+            " data-member-id=\"{}\" role=\"button\" tabindex=\"0\"",
             river_core::mention::member_id_to_hex(id)
         ),
         None => String::new(),
     };
     format!(
-        "<span class=\"{class}\" data-river-mention=\"1\"{data_member_id} \
-         role=\"button\" tabindex=\"0\" title=\"@{title}\">@{label}</span>",
+        "<span class=\"{class}\" data-river-mention=\"1\"{interactive_attrs} \
+         title=\"@{title}\">@{label}</span>",
         title = escape_html_attr(name),
         label = escape_html(name),
     )
@@ -4562,6 +4562,14 @@ mod tests {
             !html.contains("data-member-id"),
             "unknown short ref must not fabricate a member id: {html}"
         );
+        assert!(
+            !html.contains("role=\"button\""),
+            "unknown short ref must not expose interactive button role: {html}"
+        );
+        assert!(
+            !html.contains("tabindex=\"0\""),
+            "unknown short ref must not be keyboard-tabbable: {html}"
+        );
     }
 
     #[test]
@@ -4694,6 +4702,31 @@ mod description_header_tests {
             accessible_message_snippet("---", &names),
             "",
             "markdown with no visible text produces an empty snippet"
+        );
+    }
+
+    #[test]
+    fn mention_chip_exposes_button_role_only_when_resolved() {
+        let resolved = render_mention_chip_html(
+            Some(MemberId(freenet_scaffold::util::FastHash(42))),
+            "Alice",
+            false,
+        );
+        assert!(resolved.contains("data-river-mention=\"1\""));
+        assert!(resolved.contains("data-member-id="));
+        assert!(resolved.contains("role=\"button\""));
+        assert!(resolved.contains("tabindex=\"0\""));
+
+        let unresolved = render_mention_chip_html(None, "Ghost", false);
+        assert!(unresolved.contains("data-river-mention=\"1\""));
+        assert!(!unresolved.contains("data-member-id="));
+        assert!(
+            !unresolved.contains("role=\"button\""),
+            "unresolved mention must not expose role=\"button\""
+        );
+        assert!(
+            !unresolved.contains("tabindex=\"0\""),
+            "unresolved mention must not be keyboard-focusable"
         );
     }
 }

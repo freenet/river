@@ -8,7 +8,7 @@ use crate::components::direct_messages::{open_dm_thread, open_invite_via_dm_pick
 use crate::components::icons::{
     line_icon, CROWN_ICON_PATH, JOIN_ICON_PATH, KEY_ICON_PATH, SHIELD_ICON_PATH,
 };
-use crate::components::members::member_info_modal::ban_button::BanButton;
+use crate::components::members::member_info_modal::ban_button::{BanButton, BanConfirmationModal};
 use crate::components::members::member_info_modal::deputy_button::DeputyButton;
 use crate::components::members::member_info_modal::invited_by_field::InvitedByField;
 use crate::components::members::member_info_modal::nickname_field::NicknameField;
@@ -26,12 +26,19 @@ use wasm_bindgen::JsCast;
 /// `NicknameField` on Enter.
 pub(super) fn focus_member_info_backdrop() {
     #[cfg(target_arch = "wasm32")]
-    if let Some(el) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("member-info-backdrop"))
-        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        let _ = el.focus();
+        if !crate::modal_a11y::is_dialog_id_topmost("member-info-backdrop") {
+            return;
+        }
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("member-info-backdrop"))
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let opts = web_sys::FocusOptions::new();
+            opts.set_prevent_scroll(true);
+            let _ = el.focus_with_options(&opts);
+        }
     }
 }
 
@@ -111,11 +118,30 @@ pub fn MemberInfoModal() -> Element {
     // Memoized values
     let owner_key_signal = use_memo(move || CURRENT_ROOM.read().owner_key);
 
+    // Track which member (if any) has Confirm Ban open so the confirmation
+    // dialog renders as a sibling outside `#member-info-backdrop` instead of
+    // nesting `role="dialog" aria-modal="true"`.
+    let mut confirm_ban_member: Signal<Option<MemberId>> = use_signal(|| None);
+
+    // Every hook stays above the early `current_room_data` return below so
+    // hook count and order never change between renders.
+    let on_close_member_info = use_callback(move |_| {
+        crate::util::defer(move || {
+            MEMBER_INFO_MODAL.with_mut(|signal| {
+                signal.member = None;
+            });
+        });
+    });
+
     // Move focus to the modal backdrop after DOM flush whenever the displayed
     // member opens or switches (e.g. via `InvitedByField`), so Escape always
     // dismisses the modal instead of stranding focus on `document.body`.
     use_effect(move || {
-        if MEMBER_INFO_MODAL.read().member.is_some() {
+        let current = MEMBER_INFO_MODAL.read().member;
+        if *confirm_ban_member.peek() != current {
+            confirm_ban_member.set(None);
+        }
+        if current.is_some() {
             focus_member_info_backdrop();
         }
     });
@@ -503,23 +529,18 @@ pub fn MemberInfoModal() -> Element {
             div {
                 id: "member-info-backdrop",
                 "data-testid": "member-info-backdrop",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-labelledby": "member-info-modal-title",
                 class: "fixed inset-0 z-50 flex items-center justify-center",
-                tabindex: "0",
+                tabindex: "-1",
                 // Also focus on mount/remount in case ROOMS was transiently
                 // contended when MEMBER_INFO_MODAL transitioned to Some(_).
                 onmounted: move |_| focus_member_info_backdrop(),
-                onkeydown: move |evt: KeyboardEvent| {
-                    // Only Escape dismisses the modal; Enter must reach focused
-                    // child buttons (DM, Share invite, InvitedByField, Ban, Deputize) and inputs.
-                    if evt.key() == Key::Escape {
-                        evt.prevent_default();
-                        crate::util::defer(move || {
-                            MEMBER_INFO_MODAL.with_mut(|signal| {
-                                signal.member = None;
-                            });
-                        });
-                    }
-                },
+                crate::modal_a11y::DialogA11yGuard {
+                    dialog_id: "member-info-backdrop".to_string(),
+                    on_close: Some(on_close_member_info),
+                }
                 // Overlay
                 div {
                     class: "absolute inset-0 bg-black/50",
@@ -545,7 +566,11 @@ pub fn MemberInfoModal() -> Element {
                                 style: crate::components::conversation::avatar::avatar_style(avatar_hue),
                                 {crate::components::conversation::avatar::initials(&target_nickname)}
                             }
-                            h1 { class: "text-[16px] font-semibold text-text", "Member Info" }
+                            h1 {
+                                id: "member-info-modal-title",
+                                class: "text-[16px] font-semibold text-text",
+                                "Member Info"
+                            }
                         }
 
                         // Show tags for owner, self, and relationships
@@ -595,6 +620,7 @@ pub fn MemberInfoModal() -> Element {
                             if deputy_badge.is_some() {
                                 span {
                                     "data-testid": "member-info-deputy-tag",
+                                    role: "img",
                                     class: "{TAG_CHIP_CLASS} text-text",
                                     title: "{deputy_tooltip}",
                                     "aria-label": "{deputy_tooltip}",
@@ -613,6 +639,7 @@ pub fn MemberInfoModal() -> Element {
                             if impersonation.is_some() {
                                 span {
                                     "data-testid": "member-info-impersonation-tag",
+                                    role: "img",
                                     // Amber, not `text-text`: the colour is the warning.
                                     class: "{TAG_CHIP_CLASS} border-[color-mix(in_srgb,var(--color-warning-text)_45%,transparent)] text-warning-text",
                                     title: "{impersonation_tooltip}",
@@ -697,8 +724,13 @@ pub fn MemberInfoModal() -> Element {
 
                         div {
                             class: "mb-4",
-                            label { class: "block text-sm font-medium text-text-muted mb-2", "Member ID" }
+                            label {
+                                r#for: "member-info-id-input",
+                                class: "block text-sm font-medium text-text-muted mb-2",
+                                "Member ID"
+                            }
                             input {
+                                id: "member-info-id-input",
                                 "data-testid": "member-info-id-input",
                                 class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
                                 value: "{member_id_str}",
@@ -714,10 +746,12 @@ pub fn MemberInfoModal() -> Element {
                             div {
                                 class: "mb-4",
                                 label {
+                                    r#for: "member-info-verifying-key-input",
                                     class: "block text-sm font-medium text-text-muted mb-2",
                                     "Verifying key"
                                 }
                                 input {
+                                    id: "member-info-verifying-key-input",
                                     "data-testid": "member-info-verifying-key-input",
                                     class: "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text font-mono text-sm",
                                     value: "{vk_str}",
@@ -754,12 +788,15 @@ pub fn MemberInfoModal() -> Element {
                                             class: "flex-1 px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-[15px] font-medium rounded-lg transition-colors border border-border",
                                             "aria-label": "Send direct message",
                                             onclick: move |_| {
+                                                // Open DM thread BEFORE closing MemberInfoModal so
+                                                // DialogA11yGuard transfers the member-row opener onto
+                                                // DmThreadModal instead of dropping focus to body.
+                                                open_dm_thread(dm_room, member_id);
                                                 crate::util::defer(move || {
                                                     MEMBER_INFO_MODAL.with_mut(|signal| {
                                                         signal.member = None;
                                                     });
                                                 });
-                                                open_dm_thread(dm_room, member_id);
                                             },
                                             "DM"
                                         }
@@ -843,16 +880,7 @@ pub fn MemberInfoModal() -> Element {
                                                 key: "{member_key}",
                                                 member_to_ban: member_id,
                                                 can_ban: can_ban,
-                                                // The DECRYPTED, sanitised name — the same
-                                                // value `DeputyButton` gets. This used to
-                                                // pass the raw `SealedBytes`, which Dioxus
-                                                // silently coerced through `Display` (i.e.
-                                                // `to_string_lossy`): the ban dialog showed
-                                                // an unsanitised nickname in the one place
-                                                // a moderator is judging authority, and
-                                                // showed "[Encrypted: N bytes, vN]" instead
-                                                // of a name in private rooms.
-                                                nickname: target_nickname.clone(),
+                                                confirm_ban_member,
                                             }
                                         }
                                     }
@@ -883,6 +911,18 @@ pub fn MemberInfoModal() -> Element {
                         onclick: handle_close_modal,
                         span { "aria-hidden": "true", "✕" }
                     }
+                }
+            }
+            if member_id != self_member_id
+                && ban_refusal.is_none()
+                && can_ban
+                && confirm_ban_member.read().as_ref() == Some(&member_id)
+            {
+                BanConfirmationModal {
+                    member_to_ban: member_id,
+                    // The DECRYPTED, sanitised name — same value `DeputyButton` gets.
+                    nickname: target_nickname.clone(),
+                    confirm_ban_member,
                 }
             }
         }

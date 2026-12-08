@@ -414,6 +414,7 @@ pub fn RoomList() -> Element {
             // tests anchor on this testid instead of the brittle visible
             // text "Rooms".
             "data-testid": "rooms-rail",
+            "aria-label": "Rooms",
             class: "w-full md:w-64 flex-shrink-0 bg-rail border-r border-border flex flex-col overflow-y-auto",
             // Mobile back button (hidden on desktop)
             div { class: "md:hidden flex items-center px-3 py-2 border-b border-border flex-shrink-0",
@@ -738,6 +739,7 @@ pub fn RoomList() -> Element {
                                     // room name (after it in the flex row).
                                     if is_private {
                                         span {
+                                            role: "img",
                                             class: "flex-shrink-0 text-text-muted",
                                             title: "Private room (members-only, end-to-end encrypted)",
                                             "aria-label": "Private room",
@@ -757,6 +759,7 @@ pub fn RoomList() -> Element {
                                     // name can't squash it.
                                     if unread > 0 {
                                         span {
+                                            role: "img",
                                             class: if is_current {
                                                 "ml-2 flex-shrink-0 inline-flex md:hidden items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
                                             } else {

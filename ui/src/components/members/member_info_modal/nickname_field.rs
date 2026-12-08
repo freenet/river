@@ -328,10 +328,15 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     rsx! {
         div {
             class: "mb-4",
-            label { class: "block text-sm font-medium text-text-muted mb-2", "Nickname" }
+            label {
+                r#for: "member-info-nickname-input",
+                class: "block text-sm font-medium text-text-muted mb-2",
+                "Nickname"
+            }
             div {
                 class: "relative",
                 input {
+                    id: "member-info-nickname-input",
                     class: if invalid {
                         "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"
                     } else {
