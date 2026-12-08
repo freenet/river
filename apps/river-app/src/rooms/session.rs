@@ -3612,8 +3612,11 @@ impl Rooms {
                 name,
                 nickname,
                 private,
+                anyone_can_join,
             } => {
-                self.outbox.work.create(&name, &nickname, private);
+                self.outbox
+                    .work
+                    .create_with(&name, &nickname, private, anyone_can_join);
                 true
             }
             Action::Join { code, nickname } => {

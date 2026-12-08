@@ -155,6 +155,19 @@ pub fn new_room(
     nickname: &str,
     private: bool,
 ) -> Result<NewRoomPlan, String> {
+    new_room_with(owner, name, nickname, private, false)
+}
+
+/// [`new_room`], and when `anyone_can_join` (a public room only, as the web UI's create dialog
+/// asks it) with the web UI's default open-admission policy in the first configuration
+/// ([`super::open_admission::with_admission`], as `create_new_room_with_options` does).
+pub fn new_room_with(
+    owner: SigningKey,
+    name: &str,
+    nickname: &str,
+    private: bool,
+    anyone_can_join: bool,
+) -> Result<NewRoomPlan, String> {
     let (name, nickname) = (name.trim(), nickname.trim());
     if let Some(reason) = create_refusal(name, nickname) {
         return Err(reason);
@@ -203,6 +216,7 @@ pub fn new_room(
         },
         ..Configuration::default()
     };
+    let config = super::open_admission::with_admission(config, anyone_can_join && !private);
     state.configuration = AuthorizedConfigurationV1::new(config, &owner);
     state
         .member_info

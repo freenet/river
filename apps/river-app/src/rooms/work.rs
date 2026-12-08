@@ -966,8 +966,19 @@ impl Work {
     /// Create a room. Refused at once (and shown as failed) if its name or nickname can't be
     /// used.
     pub fn create(&mut self, name: &str, nickname: &str, private: bool) {
+        self.create_with(name, nickname, private, false);
+    }
+
+    /// [`Work::create`], open to anyone when `anyone_can_join` ([`create::new_room_with`]).
+    pub fn create_with(
+        &mut self,
+        name: &str,
+        nickname: &str,
+        private: bool,
+        anyone_can_join: bool,
+    ) {
         let owner = ed25519_dalek::SigningKey::from_bytes(&rand::random::<[u8; 32]>());
-        match create::new_room(owner, name, nickname, private) {
+        match create::new_room_with(owner, name, nickname, private, anyone_can_join) {
             Ok(plan) => self.push(Kind::Create(Box::new(plan)), Step::Slot),
             Err(why) => self.refuse(&format!("Creating “{}”", name.trim()), why),
         }

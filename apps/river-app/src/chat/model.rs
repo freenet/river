@@ -325,6 +325,14 @@ pub struct Details {
     pub rotate: RotateOffer,
     /// A rotation of the secret that is on its way or failed.
     pub rotation: Option<Pending>,
+    /// The room has an open-admission policy. In a public room anyone can join ("Anyone can
+    /// join"); in a private one it is unused (`open_unused`).
+    pub open: bool,
+    /// The room is private and has an open-admission policy anyway: it lets nobody in (River
+    /// ignores it in a private room), and the owner can remove it.
+    pub open_unused: bool,
+    /// The room's open-admission policy has no proof of work, so nobody can join by solving one.
+    pub open_no_pow: bool,
 }
 
 /// Whether the viewer is offered the secret's Rotate button.

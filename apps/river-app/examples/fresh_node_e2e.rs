@@ -659,6 +659,7 @@ fn invitations_in_direct_messages(alice: &mut App, bob: &mut App, room: &str, ke
                 name: name.into(),
                 nickname: "Alice".into(),
                 private,
+                anyone_can_join: false,
             },
         );
         alice.until(&format!("{name} is created and shown"), |app| {
@@ -1345,6 +1346,7 @@ fn newer_river(
             name: "Outdated room".into(),
             nickname: "Carol".into(),
             private: false,
+            anyone_can_join: false,
         },
     );
     carol.until("both are refused, saying why", |app| {
@@ -2003,6 +2005,7 @@ fn moving_an_identity(
             name: MOVED.into(),
             nickname: "Alice".into(),
             private: false,
+            anyone_can_join: false,
         },
     );
     alice.until("node A creates the room to move", |app| {
@@ -2226,6 +2229,7 @@ fn invitation_from_a_banned_inviter(alice: &mut App, bob: &mut App, b: &str, dir
             name: ROOM.into(),
             nickname: "Alice".into(),
             private: false,
+            anyone_can_join: false,
         },
     );
     alice.until("the pruned-inviter room is created", |app| {
@@ -2387,6 +2391,7 @@ fn rotation_keeps_a_member_and_drops_another(
             name: ROOM.into(),
             nickname: "Alice".into(),
             private: true,
+            anyone_can_join: false,
         },
     );
     alice.until("the rotation room is created", |app| {
@@ -2564,6 +2569,7 @@ fn main() {
             name: ROOM.into(),
             nickname: "Alice".into(),
             private: false,
+            anyone_can_join: false,
         },
     );
     alice.until("the room is created and shown", |app| {
@@ -2669,6 +2675,7 @@ fn main() {
             name: PRIVATE.into(),
             nickname: "Alice".into(),
             private: true,
+            anyone_can_join: false,
         },
     );
     alice.until("the private room is created and shown", |app| {
@@ -2749,6 +2756,7 @@ fn main() {
             name: BAN_ROOM.into(),
             nickname: "Alice".into(),
             private: false,
+            anyone_can_join: false,
         },
     );
     alice.until("the ban room is created", |app| {

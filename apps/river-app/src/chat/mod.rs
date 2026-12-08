@@ -144,6 +144,12 @@ pub struct Form {
     pub nickname: TextEdit,
     pub code: TextEdit,
     pub private: bool,
+    /// "Anyone can join" is ticked in the create dialog (a public room only; ticking Private
+    /// clears it), as in the web UI's create dialog. Off by default.
+    pub anyone_can_join: bool,
+    /// Create was pressed with "Anyone can join" ticked: the confirmation is showing. Nothing
+    /// is created until it is confirmed.
+    pub confirming_open: bool,
     /// What is pasted in the import dialog: an identity token, which is a private key.
     pub token: TextEdit,
     /// The import waiting for the user to confirm replacing an identity.
@@ -213,6 +219,8 @@ impl Default for Form {
             nickname: TextEdit::new(""),
             code: TextEdit::new(""),
             private: false,
+            anyone_can_join: false,
+            confirming_open: false,
             token: TextEdit::new(""),
             replace: None,
             error: None,
@@ -2119,6 +2127,32 @@ impl Chat {
             return;
         }
         let private = self.form.private;
+        let anyone_can_join = self.form.anyone_can_join && !private;
+        // An open room is asked about first, with what an unwatched one risks. While the question
+        // shows, only its own button creates the room: Enter in a field does nothing more.
+        if anyone_can_join {
+            self.form.confirming_open = true;
+            return;
+        }
+        self.create_now(name, nickname, private, false);
+    }
+
+    /// The owner confirmed creating a room anyone can join ("Create room anyone can join").
+    pub fn confirm_create_open(&mut self) {
+        if !(self.form.confirming_open && self.form.anyone_can_join && !self.form.private) {
+            return;
+        }
+        let name = self.form.name.text.trim().to_owned();
+        let nickname = self.form.nickname.text.trim().to_owned();
+        if let Some(why) = crate::rooms::create::create_refusal(&name, &nickname) {
+            self.form.confirming_open = false;
+            self.form.error = Some(why);
+            return;
+        }
+        self.create_now(name, nickname, false, true);
+    }
+
+    fn create_now(&mut self, name: String, nickname: String, private: bool, anyone_can_join: bool) {
         self.close_dialog();
         self.emit(
             String::new(),
@@ -2126,8 +2160,35 @@ impl Chat {
                 name,
                 nickname,
                 private,
+                anyone_can_join,
             },
         );
+    }
+
+    /// Tick or untick "Private room" in the create dialog. A private room cannot be opened to
+    /// anyone, so ticking it clears "Anyone can join", as in the web UI.
+    pub fn toggle_create_private(&mut self) {
+        self.form.private = !self.form.private;
+        if self.form.private {
+            self.form.anyone_can_join = false;
+            self.form.confirming_open = false;
+        }
+    }
+
+    /// Tick or untick "Anyone can join" in the create dialog. Unticking withdraws the question.
+    pub fn toggle_create_anyone_can_join(&mut self) {
+        if self.form.private {
+            return;
+        }
+        self.form.anyone_can_join = !self.form.anyone_can_join;
+        if !self.form.anyone_can_join {
+            self.form.confirming_open = false;
+        }
+    }
+
+    /// Back from the open-room confirmation: nothing is created.
+    pub fn back_from_open_confirm(&mut self) {
+        self.form.confirming_open = false;
     }
 
     /// What the join dialog says of an invitation to the room keyed `room`, given the room list:

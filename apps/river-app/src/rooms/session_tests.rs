@@ -2745,6 +2745,7 @@ fn a_create_waits_while_a_room_read_is_out() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     std::thread::sleep(Duration::from_secs(1));
     let after: Vec<&'static str> =
@@ -3093,6 +3094,7 @@ fn no_room_read_starts_beside_a_creates_request() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_on_one_connection(&node, "the create's store is out", || {
         node.with(|w| !w.silence_first_room_store)
@@ -4009,6 +4011,36 @@ fn stored_besides(w: &World, known: &[VerifyingKey]) -> Vec<StoredRoom> {
         .collect()
 }
 
+/// "Anyone can join" in the create dialog reaches the room that is stored and published: its
+/// first configuration has the web UI's default policy.
+#[test]
+fn a_room_created_open_to_anyone_is_stored_with_the_policy() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let (session, _dir) = following(&node, &[&a], "create-open", quick());
+    session.list(Action::CreateRoom {
+        name: "Open club".into(),
+        nickname: "Ada".into(),
+        private: false,
+        anyone_can_join: true,
+    });
+    session.wait_rooms("the new room is in the list", |r, _, _| {
+        r.iter().any(|r| r.name == "Open club")
+    });
+    node.with(|w| {
+        let created = stored_besides(w, &[a.vk()]);
+        assert_eq!(created.len(), 1);
+        let config = &created[0].room_state.configuration.configuration;
+        let policy = config.public_admission.as_ref().expect("open to anyone");
+        assert_eq!(
+            policy.max_provisional,
+            crate::rooms::open_admission::DEFAULT_MAX_PROVISIONAL
+        );
+        assert!(config.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+        assert_eq!(w.puts.len(), 1);
+    });
+}
+
 #[test]
 fn a_room_created_here_is_stored_published_and_opened() {
     let node = fake_node(vec![]);
@@ -4022,6 +4054,7 @@ fn a_room_created_here_is_stored_published_and_opened() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: true,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4196,6 +4229,7 @@ fn a_meta_the_web_ui_changed_meanwhile_is_read_again_not_overwritten() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4330,6 +4364,7 @@ fn create_and_wait(node: &FakeNode, label: &str) -> (Running, PathBuf) {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4398,6 +4433,7 @@ fn create_and_wait_confirmed(node: &FakeNode, label: &str) -> (Running, PathBuf)
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4550,6 +4586,7 @@ fn a_silent_delegate_does_not_delay_a_create() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4594,6 +4631,7 @@ fn a_create_beside_a_key_request_waits_for_it_and_never_overlaps_it() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -4845,6 +4883,7 @@ fn the_read_after_a_create_comes_before_a_key_request() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the new room is in the list", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -5056,6 +5095,7 @@ fn a_failed_create_is_said_and_try_again_finishes_it() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_until("the failure is shown", || {
         session
@@ -5093,6 +5133,7 @@ fn an_unanswered_store_reconnects_and_the_create_goes_on() {
         name: "Quiet".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     // The room can show from the store before the create has finished (a new connection
     // reads the stored rooms first), so wait for the create itself.
@@ -5155,6 +5196,7 @@ fn creating_while_the_stored_rooms_are_read_often_never_overlaps_a_read() {
             name: name.into(),
             nickname: "Ada".into(),
             private: false,
+            anyone_can_join: false,
         });
     }
     session.wait_rooms("both rooms are created", |r, _, _| r.len() == 3);
@@ -5862,6 +5904,7 @@ fn a_room_created_on_a_fresh_node_is_stored_and_shown() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_rooms("the room is created", |r, _, _| {
         r.iter().any(|r| r.name == "Book club")
@@ -6059,6 +6102,7 @@ fn a_create_while_the_store_is_missing_tries_to_set_it_up_again() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.wait_until("the create failed and the store was set up", || {
         node.with(|w| registrations(w) == 2 && !w.unregistered)
@@ -6274,6 +6318,7 @@ fn a_newer_river_stops_every_write_and_keeps_the_rooms_showing() {
         name: "New".into(),
         nickname: "Me".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.list(Action::Join {
         code: InviteCode(link),
@@ -6917,6 +6962,7 @@ fn a_message_queued_before_leaving_behind_another_task_is_not_sent() {
         name: "Book club".into(),
         nickname: "Ada".into(),
         private: false,
+        anyone_can_join: false,
     });
     session.act(&a, Action::LeaveRoom);
     node.with(|w| w.plays.clear());

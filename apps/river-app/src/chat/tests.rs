@@ -8259,3 +8259,367 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
         rt.state.chat.outgoing
     );
 }
+
+/// The owner of a public room has "Anyone can join" in the room details, as in the web UI;
+/// ticking it asks first, and confirming sends the change on its own, with the dialog open.
+#[test]
+fn the_owner_of_a_public_room_can_open_it_to_anyone_and_close_it_again() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(
+        rt.find("details-anyone-can-join-checkbox").is_some(),
+        "the owner of a public room has the control"
+    );
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(rt.find("details-anyone-can-join-confirm").is_some());
+    assert!(shows(&rt, "fill the newcomer slots with spam"));
+    assert!(rt.state.chat.outgoing.is_empty(), "nothing is signed yet");
+    // Cancel withdraws the question.
+    press(&mut rt, "details-anyone-can-join-cancel");
+    assert!(rt.find("details-anyone-can-join-confirm").is_none());
+    assert!(rt.state.chat.outgoing.is_empty());
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    press(&mut rt, "details-anyone-can-join-confirm-button");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    assert_eq!(sent.len(), 1);
+    let Action::SetRoomDetails { edit } = &sent[0].action else {
+        panic!("a details change, not {:?}", sent[0].action);
+    };
+    assert_eq!(
+        *edit,
+        crate::rooms::outbox::ConfigEdit {
+            admission: Some(true),
+            ..Default::default()
+        },
+        "only the admission goes, not the fields Save sends"
+    );
+    assert!(rt.find("room-details-dialog").is_some(), "the dialog stays");
+
+    // The room shows it open: closing is offered, with the web UI's words.
+    rt.state.chat.details = None;
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.details.open = true;
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    rt.state.chat.select(OWNED);
+    redraw_now(&mut rt);
+    press(&mut rt, "room-title");
+    assert!(shows(
+        &rt,
+        "Anyone can join by solving a small proof-of-work puzzle"
+    ));
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(shows(&rt, "Turning this off removes the newcomers"));
+    press(&mut rt, "details-anyone-can-join-confirm-button");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    let Some(Action::SetRoomDetails { edit }) = sent.last().map(|c| &c.action) else {
+        panic!("a details change");
+    };
+    assert_eq!(edit.admission, Some(false));
+}
+
+/// Members never see the control, and the owner of a private room sees it only while the room
+/// has a policy, so it can be closed.
+#[test]
+fn anyone_can_join_is_for_the_owner_of_a_public_room_or_to_close_one() {
+    let mut rt = render(from_node("town-square"), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(rt.find("room-details-dialog").is_some());
+    assert!(
+        rt.find("details-anyone-can-join-checkbox").is_none(),
+        "not to a member"
+    );
+
+    for (open, offered) in [(false, false), (true, true)] {
+        let mut state = connected();
+        let mut rooms = super::example::data().rooms;
+        let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+        r.private = true;
+        r.details.open = open;
+        r.details.open_unused = open;
+        state
+            .chat
+            .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+        state.chat.select(OWNED);
+        let mut rt = render(state, WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        assert!(rt.find("room-details-dialog").is_some());
+        assert!(rt.find("details-anyone-can-join-checkbox").is_none());
+        assert_eq!(
+            rt.find("details-anyone-can-join-remove").is_some(),
+            offered,
+            "a private room with a policy: {open}"
+        );
+    }
+}
+
+/// A private room's policy lets nobody in, so it is not described as "Anyone can join": it is
+/// said to be unused, and removing it is one click, asked nothing (it changes nobody's access).
+#[test]
+fn a_private_rooms_unused_policy_is_said_to_be_unused_and_removed() {
+    let mut state = connected();
+    let mut rooms = super::example::data().rooms;
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.private = true;
+    r.details.open = true;
+    r.details.open_unused = true;
+    state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    state.chat.select(OWNED);
+    let mut rt = render(state, WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(shows(&rt, super::details::UNUSED_POLICY));
+    assert!(!shows(&rt, "Anyone can join by solving"));
+    assert!(!shows(&rt, "Turning this off"));
+    press(&mut rt, "details-anyone-can-join-remove");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    assert_eq!(sent.len(), 1);
+    let Action::SetRoomDetails { edit } = &sent[0].action else {
+        panic!("a details change, not {:?}", sent[0].action);
+    };
+    assert_eq!(edit.admission, Some(false));
+    assert!(rt.find("details-anyone-can-join-confirm").is_none());
+    // Sent: not again until the room shows it.
+    press(&mut rt, "details-anyone-can-join-remove");
+    assert!(rt.state.chat.outgoing.is_empty());
+    assert!(shows(&rt, super::details::ADMISSION_WAIT));
+}
+
+/// The rooms after `edit` to the owned room, shown to the open dialog as the node would.
+fn show_owned(rt: &mut Runtime<RiverApp>, edit: impl FnOnce(&mut super::model::Room)) {
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    edit(rooms.iter_mut().find(|r| r.key == OWNED).unwrap());
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    redraw_now(rt);
+}
+
+/// A question the room comes to answer (another device opened it) is withdrawn for good: when
+/// the room is closed again the question does not come back by itself, one click from undoing
+/// what the other device did.
+#[test]
+fn a_question_the_room_answers_is_withdrawn() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(rt.find("details-anyone-can-join-confirm").is_some());
+    show_owned(&mut rt, |r| r.details.open = true);
+    assert_eq!(rt.state.chat.details.as_ref().unwrap().admission_ask, None);
+    assert!(rt.find("details-anyone-can-join-confirm").is_none());
+    show_owned(&mut rt, |r| r.details.open = false);
+    assert_eq!(rt.state.chat.details.as_ref().unwrap().admission_ask, None);
+    assert!(rt.find("details-anyone-can-join-confirm").is_none());
+    assert!(rt.state.chat.outgoing.is_empty());
+}
+
+/// Opening the room raises its ban list: a limit field the owner has not typed in follows the
+/// room, so a later Save cannot send the old value back.
+#[test]
+fn the_limits_follow_an_open_the_owner_did_not_type_over() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    const BANS: usize = 3;
+    let bans = rt.state.chat.room().unwrap().details.limits.max_user_bans;
+    let members = rt.state.chat.room().unwrap().details.limits.max_members;
+    assert_eq!(
+        super::details::limit_values(&rt.state.chat.room().unwrap().details.limits)[BANS],
+        bans
+    );
+    // The owner typed over the member cap; the ban list is untouched.
+    let typed = (members + 7).to_string();
+    rt.state.chat.details.as_mut().unwrap().limits[0] = rune::TextEdit::new(typed.clone());
+    let raised = bans.max(crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN) + 1;
+    show_owned(&mut rt, |r| {
+        r.details.open = true;
+        r.details.limits.max_user_bans = raised;
+        r.details.limits.max_members = members + 1;
+    });
+    let form = rt.state.chat.details.as_ref().unwrap();
+    assert_eq!(
+        form.limits[BANS].text,
+        raised.to_string(),
+        "the ban list follows"
+    );
+    assert_eq!(form.limits[0].text, typed, "what the owner typed is kept");
+}
+
+/// Save with nothing changed closes the dialog and sends nothing.
+#[test]
+fn save_with_nothing_changed_closes_the_dialog() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(rt.find("room-details-dialog").is_some());
+    press(&mut rt, "details-save");
+    assert!(rt.find("room-details-dialog").is_none());
+    assert!(rt.state.chat.outgoing.is_empty());
+}
+
+/// The owner of a private room whose secret has not arrived here cannot edit its details, but
+/// can still remove an unused open-admission policy: that seals nothing.
+#[test]
+fn an_unused_policy_is_removed_without_the_rooms_secret() {
+    let mut state = connected();
+    let mut rooms = super::example::data().rooms;
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.private = true;
+    r.details.open = true;
+    r.details.open_unused = true;
+    r.details.editable =
+        super::model::Editable::Blocked(crate::rooms::room::NO_SECRET_TO_EDIT.into());
+    state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    state.chat.select(OWNED);
+    let mut rt = render(state, WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(
+        rt.find("details-save").is_none(),
+        "nothing else is editable"
+    );
+    assert!(rt.find("details-anyone-can-join-blocked").is_none());
+    press(&mut rt, "details-anyone-can-join-remove");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    let Some(Action::SetRoomDetails { edit }) = sent.last().map(|c| &c.action) else {
+        panic!("a details change");
+    };
+    assert_eq!(edit.admission, Some(false));
+
+    // Any other block, or a private room with no policy to remove, offers nothing.
+    for (policy, why) in [
+        (true, crate::rooms::room::NO_KEY_TO_EDIT),
+        (false, crate::rooms::room::NO_SECRET_TO_EDIT),
+    ] {
+        let mut state = connected();
+        let mut rooms = super::example::data().rooms;
+        let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+        r.private = true;
+        r.details.open = policy;
+        r.details.open_unused = policy;
+        r.details.editable = super::model::Editable::Blocked(why.into());
+        state
+            .chat
+            .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+        state.chat.select(OWNED);
+        let mut rt = render(state, WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        assert!(rt.find("details-anyone-can-join-remove").is_none(), "{why}");
+        assert!(
+            rt.find("details-anyone-can-join-checkbox").is_none(),
+            "{why}"
+        );
+    }
+}
+
+/// The question says why it cannot be confirmed: a change on its way, waiting to be retried,
+/// being saved, or an open already sent; or the question about leaving.
+#[test]
+fn anyone_can_join_says_why_it_waits() {
+    type Prep = fn(&mut Runtime<RiverApp>);
+    let cases: [(&str, Prep, &str); 5] = [
+        (
+            "failed",
+            |rt| {
+                show_owned(rt, |r| {
+                    r.details.pending = Some(Pending {
+                        entry: 7,
+                        failed: Some("refused".into()),
+                        retry: true,
+                    })
+                })
+            },
+            super::details::ADMISSION_WAIT,
+        ),
+        (
+            "on its way",
+            |rt| {
+                show_owned(rt, |r| {
+                    r.details.pending = Some(Pending {
+                        entry: 7,
+                        failed: None,
+                        retry: false,
+                    })
+                })
+            },
+            super::details::ADMISSION_WAIT,
+        ),
+        (
+            "saving",
+            |rt| rt.state.chat.details.as_mut().unwrap().saving = true,
+            super::details::ADMISSION_WAIT,
+        ),
+        (
+            "sent",
+            |rt| rt.state.chat.details.as_mut().unwrap().admission_sent = Some(false),
+            super::details::ADMISSION_WAIT,
+        ),
+        (
+            "leaving",
+            |rt| rt.state.chat.details.as_mut().unwrap().leaving = true,
+            super::details::ADMISSION_LEAVING,
+        ),
+    ];
+    for (what, setup, why) in cases {
+        let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+        press(&mut rt, "room-title");
+        press(&mut rt, "details-anyone-can-join-checkbox");
+        setup(&mut rt);
+        redraw_now(&mut rt);
+        assert!(shows(&rt, why), "{what}");
+        assert!(
+            rt.find("details-anyone-can-join-confirm").is_some(),
+            "{what}"
+        );
+        press(&mut rt, "details-anyone-can-join-confirm-button");
+        assert!(rt.state.chat.outgoing.is_empty(), "{what}: nothing sent");
+    }
+    // With nothing in the way, no reason is shown.
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(rt.find("details-anyone-can-join-blocked").is_none());
+}
+
+/// Example rooms change in memory, as the node would show them.
+#[test]
+fn opening_an_example_room_shows_it_open() {
+    let mut rt = render(connected(), WINDOW_SIZE);
+    rt.state.chat.select(OWNED);
+    redraw_now(&mut rt);
+    press(&mut rt, "room-title");
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    press(&mut rt, "details-anyone-can-join-confirm-button");
+    let d = &rt.state.chat.room().unwrap().details;
+    assert!(d.open);
+    assert!(d.limits.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+}
+
+/// While a change to the details is on its way or failed, the question cannot be confirmed: a
+/// new change would replace a failed Save unseen and the dialog would keep waiting for it.
+#[test]
+fn anyone_can_join_waits_for_a_pending_change() {
+    let mut state = connected();
+    let mut rooms = super::example::data().rooms;
+    let r = rooms.iter_mut().find(|r| r.key == OWNED).unwrap();
+    r.details.pending = Some(Pending {
+        entry: 7,
+        failed: Some("refused".into()),
+        retry: true,
+    });
+    state
+        .chat
+        .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_000);
+    state.chat.select(OWNED);
+    let mut rt = render(state, WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    press(&mut rt, "details-anyone-can-join-checkbox");
+    assert!(rt.find("details-anyone-can-join-confirm").is_some());
+    press(&mut rt, "details-anyone-can-join-confirm-button");
+    assert!(
+        rt.state.chat.outgoing.is_empty(),
+        "nothing sent over a failed change"
+    );
+}

@@ -910,6 +910,12 @@ impl LiveRoom {
             editable,
             pending: None,
             rotation: None,
+            open: config.public_admission.is_some(),
+            open_unused: config.public_admission.is_some() && self.is_private(),
+            open_no_pow: config
+                .public_admission
+                .as_ref()
+                .is_some_and(|p| p.pow.is_none()),
         }
     }
 

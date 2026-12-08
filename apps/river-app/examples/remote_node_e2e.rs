@@ -318,6 +318,7 @@ fn main() {
                                 name: "Remote node room".into(),
                                 nickname: "Remote".into(),
                                 private: false,
+                                anyone_can_join: false,
                             },
                         });
                     }
