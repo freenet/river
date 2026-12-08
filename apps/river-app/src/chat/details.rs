@@ -765,10 +765,16 @@ fn description_section(
     } else if markdown::is_cheap(desc) {
         match markdown::render(desc, false, st::BODY, p.text, key, p, k, true) {
             Some(md) => md,
-            None => label(desc.to_owned(), st::BODY, p.text).wrap().w_full(),
+            None => label(desc.to_owned(), st::BODY, p.text)
+                .wrap()
+                .w_full()
+                .selectable(true),
         }
     } else {
-        label(desc.to_owned(), st::BODY, p.text).wrap().w_full()
+        label(desc.to_owned(), st::BODY, p.text)
+            .wrap()
+            .w_full()
+            .selectable(true)
     };
     section = section.child(
         col()
@@ -1438,6 +1444,7 @@ pub(super) fn details_modal(
                     .wrap_anywhere()
                     .shrink()
                     .min_w(0.0)
+                    .selectable(true)
                     .key("details-name"),
             );
         if room.private {

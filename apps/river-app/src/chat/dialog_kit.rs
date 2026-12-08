@@ -428,6 +428,7 @@ pub fn copy_field(
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
+                    .selectable(true)
                     .key(format!("{key}-value")),
             )
             .child(copy_button(format!("{key}-copy"), copy_what, value, p)),

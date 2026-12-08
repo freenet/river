@@ -420,7 +420,9 @@ fn the_chord_is_not_typed_and_search_closes_under_the_page() {
     chord(&mut rt, 'f');
     assert!(rt.state.chat.search.is_some());
     chord(&mut rt, '/');
-    rt.update(|s, tx| s.sync_unread(tx));
+    rt.update(|s, tx| {
+        s.sync_unread(tx);
+    });
     assert!(rt.state.chat.shortcuts_open);
     assert!(
         rt.state.chat.search.is_none(),

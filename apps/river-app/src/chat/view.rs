@@ -36,6 +36,13 @@ pub(super) const NOT_YET: &str = "Not available yet";
 pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let p = st::palette();
     let k = Kit::neutral(st::is_dark());
+    let finish = |mut screen: El, mut layer: Vec<El>| {
+        // Mount link and room context menus last in `layer` so right-clicking a link inside
+        // a modal dialog (such as Room Details) paints the menu above the dialog scrim.
+        screen = screen.child(link_menu(chat, &k, &mut layer));
+        screen = screen.child(room_menu(chat, &k, &mut layer));
+        rune_kit::root(screen, layer)
+    };
     let narrow = cx
         .layout_with("chat", |r| r[2] < NARROW_WIDTH)
         .unwrap_or(false);
@@ -47,10 +54,17 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
         // The narrow layout's members overlay is modal. A frame laid out wide shows no
         // overlay, so close it then: otherwise it would come back, and take focus from the
         // composer, the next time the window narrows.
-        .on_layout(|s: &mut RiverApp, r: [f32; 4]| {
+        .on_layout_tx(|s: &mut RiverApp, r: [f32; 4], tx: &mut rune::Tx| {
+            let was_narrow = s.chat.narrow;
+            let had_overlay = s.chat.members_overlay;
             s.chat.narrow = r[2] < NARROW_WIDTH;
             if r[2] >= NARROW_WIDTH {
                 s.chat.members_overlay = false;
+            }
+            if s.chat.narrow != was_narrow || s.chat.members_overlay != had_overlay {
+                // Dismiss and resolve Rune's popup queue immediately on this layout frame so
+                // idle windows never leave Rune's popup fallback open after a resize.
+                s.dismiss_popup_menu(tx);
             }
         })
         .child(rooms(chat, logo, narrow, &p, &k));
@@ -71,15 +85,13 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
         let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
         super::shortcuts::shortcuts_dialog(chat, win_h, &k, &mut layer);
     }
-    screen = screen.child(link_menu(chat, &k, &mut layer));
-    screen = screen.child(room_menu(chat, &k, &mut layer));
     let Some(room) = chat.room() else {
-        return rune_kit::root(screen.child(no_rooms(chat, &p)), layer);
+        return finish(screen.child(no_rooms(chat, &p)), layer);
     };
     // A direct-message thread takes the conversation's place and the members panel's.
     if chat.dm.is_open() {
         screen = screen.child(super::dm_view::thread_pane(chat, narrow, &p, &k));
-        return rune_kit::root(screen, layer);
+        return finish(screen, layer);
     }
     let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
     // The composer's field grows with the draft, and the search panel gives way to it.
@@ -121,7 +133,7 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
             panel
         });
     }
-    rune_kit::root(screen, layer)
+    finish(screen, layer)
 }
 
 /// The menu a right-click on a link opens: Open it, or copy its address. The returned element
@@ -1016,13 +1028,15 @@ fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Pa
         // keeps the row focused.
         .keeps_text_selection()
         .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            s.dismiss_popup_menu(tx);
             s.chat.select(&key);
             if !tx.focus_visible() {
                 tx.blur();
             }
         })
         .on_secondary_press(
-            move |s: &mut RiverApp, press: rune::PointerPress, _: &mut rune::Tx| {
+            move |s: &mut RiverApp, press: rune::PointerPress, tx: &mut rune::Tx| {
+                s.dismiss_popup_menu(tx);
                 s.chat.open_room_menu(&menu_key, press)
             },
         )
