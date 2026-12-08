@@ -253,9 +253,8 @@ fn main() {
     // Listening starts before anything slow, so a second launch is answered at once.
     if let Some(guard) = &instance {
         let show = handle.clone();
-        let served = guard.serve(move |activation| match activation {
-            Some(token) => show.activate(token),
-            None => show.open(),
+        let served = guard.serve(move |activation| {
+            tray::open_serialized(&show, activation);
         });
         if let Err(e) = served {
             say(&format!("couldn't listen for a second River: {e}"));

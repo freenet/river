@@ -53,7 +53,7 @@ libc = "0.2"
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }
 # The tray icon on Linux: the StatusNotifierItem protocol over D-Bus, in pure Rust (no GTK, no
 # libappindicator), on the same zbus and async-io the notifications use. Unlicense.
-ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
 
 # The tray icon on Windows and macOS (MIT OR Apache-2.0); its Linux backend needs GTK, so Linux
 # uses ksni above instead.
