@@ -130,8 +130,10 @@ impl LinkPending {
 
 /// The rooms in the file: empty when it is missing, `None` when it can't be read.
 fn read(path: &Path) -> Option<HashSet<VerifyingKey>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    // Bytes, read lossily: a corrupt (non-UTF-8) file is bad lines, skipped and rewritten, not
+    // an unreadable file that would never be written again.
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
         Err(_) => return None,
     };
@@ -169,30 +171,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A file that can't be read (not UTF-8 here) is not an empty set to write over: the other
-    /// rooms' records survive an insert, and are merged once it reads again.
+    /// A file that can't be read (here a directory where the file belongs) is not an empty set to
+    /// write over: it is left alone, and once it reads again what it holds and what this run
+    /// added are both kept.
     #[test]
     fn an_unreadable_file_is_not_written_over() {
         let dir = std::env::temp_dir().join(format!("link-pending-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
         let [a, b, c] =
             [1u8, 2, 3].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key());
         let line = |k: &VerifyingKey| format!("{}\n", bs58::encode(k.to_bytes()).into_string());
-        let mut bytes = line(&b).into_bytes();
-        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
-        std::fs::write(dir.join(FILE), &bytes).unwrap();
         let mut p = LinkPending::default();
         p.open(Some(&dir));
         p.insert(a);
-        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), bytes, "left alone");
+        assert!(dir.join(FILE).is_dir(), "left alone");
         assert!(p.contains(&a), "kept in memory for this run");
         // It reads again: what it held and what this run added are both kept.
+        std::fs::remove_dir(dir.join(FILE)).unwrap();
         std::fs::write(dir.join(FILE), line(&b)).unwrap();
         p.insert(c);
         let mut again = LinkPending::default();
         again.open(Some(&dir));
         assert!(again.contains(&a) && again.contains(&b) && again.contains(&c));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A corrupt file (not UTF-8) is not unreadable: its good lines are kept and it is rewritten.
+    #[test]
+    fn a_corrupt_file_is_read_around_and_rewritten() {
+        let dir = std::env::temp_dir().join(format!("link-pending-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let [a, b] =
+            [4u8, 5].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key());
+        let mut bytes = format!("{}\n", bs58::encode(b.to_bytes()).into_string()).into_bytes();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        let mut p = LinkPending::default();
+        p.open(Some(&dir));
+        assert!(p.contains(&b), "the good line is read");
+        p.insert(a);
+        let mut again = LinkPending::default();
+        again.open(Some(&dir));
+        assert!(
+            again.contains(&a) && again.contains(&b),
+            "rewritten with both"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
