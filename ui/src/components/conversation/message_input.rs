@@ -515,9 +515,18 @@ pub fn MessageInput(
                     }
                     // Textarea with optional byte counter. `relative` anchors the
                     // @mention autocomplete dropdown.
-                    div { class: "flex-1 flex flex-col relative",
+                    div {
+                        class: "flex-1 flex flex-col relative",
+                        onfocusout: move |_| {
+                            super::mention::dismiss_mention_if_unfocused(
+                                "message-input".to_string(),
+                                "message-input-mention-listbox".to_string(),
+                                mention,
+                            );
+                        },
                         // @mention autocomplete dropdown (floats above the textarea)
                         MentionDropdown {
+                            input_id: "message-input".to_string(),
                             listbox_id: "message-input-mention-listbox".to_string(),
                             mention,
                             on_pick: move |i| apply_mention_selection(
@@ -596,13 +605,6 @@ pub fn MessageInput(
                                     evt.prevent_default();
                                     on_request_edit_last.call(());
                                 }
-                            },
-                            onfocusout: move |_| {
-                                super::mention::dismiss_mention_if_unfocused(
-                                    "message-input".to_string(),
-                                    "message-input-mention-listbox".to_string(),
-                                    mention,
-                                );
                             },
                         }
                         // Byte counter — shown when approaching the limit (>80%).

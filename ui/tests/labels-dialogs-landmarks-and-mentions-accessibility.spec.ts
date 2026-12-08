@@ -197,7 +197,7 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     expect(panics).toEqual([]);
   });
 
-  test("modal form labels, dialog ARIA, wrap focus traps, stacked Escape, and opener focus restore", async ({
+  test("modal form labels, dialog ARIA, wrap focus traps, Escape, and opener focus restore", async ({
     page,
   }) => {
     const panics = panicsOf(page);
@@ -521,7 +521,26 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     expect(shiftTabResult.activeId).not.toBe("message-input");
 
     // Screen-reader browse-mode / focus-then-click on an option must keep the listbox open
-    // while the option holds focus and insert the mention once on onclick.
+    // while the option holds focus, dismiss if focus leaves the option without picking, and
+    // insert the mention once on onclick.
+    await input.click();
+    await input.fill("");
+    await input.type("Click @");
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    const focusedOption = await page.evaluate((id) => {
+      const opt = document.querySelector<HTMLElement>(`#${id} [role="option"]`);
+      opt?.focus();
+      return !!opt && document.activeElement === opt;
+    }, controlsId);
+    expect(focusedOption, "precondition: mention option must accept programmatic focus").toBe(true);
+    // Wait past a macrotask to confirm onfocusout did NOT unmount the listbox while an option holds focus.
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 30)));
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    // Moving focus out of the focused option to an external control must dismiss the listbox.
+    await page.getByTestId("create-room-button").focus();
+    await expect(input).toHaveAttribute("aria-expanded", "false");
+
+    // Re-open, focus an option, and verify onclick selects the mention cleanly.
     await input.click();
     await input.fill("");
     await input.type("Click @");
@@ -530,7 +549,6 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
       const opt = document.querySelector<HTMLElement>(`#${id} [role="option"]`);
       opt?.focus();
     }, controlsId);
-    // Wait past a macrotask to confirm onfocusout did NOT unmount the listbox while an option holds focus.
     await page.evaluate(() => new Promise((r) => setTimeout(r, 30)));
     await expect(input).toHaveAttribute("aria-expanded", "true");
     await page.evaluate((id) => {

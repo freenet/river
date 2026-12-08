@@ -326,6 +326,7 @@ pub fn dismiss_mention_if_unfocused(
 /// invoked with the chosen candidate index (use `apply_mention_selection`).
 #[component]
 pub fn MentionDropdown(
+    input_id: String,
     listbox_id: String,
     mention: Signal<Option<MentionAutocomplete>>,
     on_pick: EventHandler<usize>,
@@ -340,12 +341,42 @@ pub fn MentionDropdown(
     let Some((candidates, selected, dups)) = view else {
         return rsx! {};
     };
+    let esc_input_id = input_id.clone();
     rsx! {
         div {
             id: "{listbox_id}",
             class: "absolute bottom-full left-0 mb-1 w-64 max-h-56 overflow-y-auto bg-panel border border-border rounded-xl shadow-lg z-50",
             role: "listbox",
             "aria-label": "Mention a member",
+            onkeydown: move |evt| {
+                if evt.key() == Key::Escape {
+                    evt.prevent_default();
+                    evt.stop_propagation();
+                    crate::util::try_set(mention, None);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        use wasm_bindgen::JsCast;
+                        if let Some(el) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id(&esc_input_id))
+                            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+                        {
+                            let opts = web_sys::FocusOptions::new();
+                            opts.set_prevent_scroll(true);
+                            let _ = el.focus_with_options(&opts);
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = &esc_input_id;
+                    }
+                } else if evt.key() == Key::Enter {
+                    // Stop propagation so an enclosing inline-edit form does not
+                    // intercept Enter and save unexpanded `@` text instead of
+                    // activating the focused option button.
+                    evt.stop_propagation();
+                }
+            },
             for (i, (id, name)) in candidates.into_iter().enumerate() {
                 button {
                     id: "{listbox_id}-opt-{i}",

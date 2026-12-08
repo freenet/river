@@ -4656,37 +4656,48 @@ fn MessageGroupComponent(
                                                         }
                                                     },
                                                     // `relative` anchors the @mention autocomplete
-                                                    // dropdown to the textarea.
-                                                    div { class: "relative",
-                                                        {
-                                                            let edit_listbox_id = format!(
-                                                                "{}-mention-listbox",
-                                                                edit_id
-                                                                    .chars()
-                                                                    .map(|c| {
-                                                                        if c.is_ascii_alphanumeric()
-                                                                            || c == '-'
-                                                                            || c == '_'
-                                                                        {
-                                                                            c
-                                                                        } else {
-                                                                            '-'
-                                                                        }
-                                                                    })
-                                                                    .collect::<String>()
-                                                            );
-                                                            let edit_mention_state = edit_mention.read();
-                                                            let edit_mention_open = edit_mention_state.is_some();
-                                                            let edit_active_desc = mention::active_option_id(
-                                                                &edit_listbox_id,
-                                                                &edit_mention_state,
-                                                            );
-                                                            drop(edit_mention_state);
-                                                            let focusout_input_id = edit_id.clone();
-                                                            let focusout_listbox_id = edit_listbox_id.clone();
-                                                            rsx! {
+                                                    // dropdown to the textarea; `onfocusout` sits on
+                                                    // the wrapper so leaving either the textarea or a
+                                                    // focused listbox option dismisses cleanly.
+                                                    {
+                                                        let edit_listbox_id = format!(
+                                                            "{}-mention-listbox",
+                                                            edit_id
+                                                                .chars()
+                                                                .map(|c| {
+                                                                    if c.is_ascii_alphanumeric()
+                                                                        || c == '-'
+                                                                        || c == '_'
+                                                                    {
+                                                                        c
+                                                                    } else {
+                                                                        '-'
+                                                                    }
+                                                                })
+                                                                .collect::<String>()
+                                                        );
+                                                        let edit_mention_state = edit_mention.read();
+                                                        let edit_mention_open = edit_mention_state.is_some();
+                                                        let edit_active_desc = mention::active_option_id(
+                                                            &edit_listbox_id,
+                                                            &edit_mention_state,
+                                                        );
+                                                        drop(edit_mention_state);
+                                                        let focusout_input_id = edit_id.clone();
+                                                        let focusout_listbox_id = edit_listbox_id.clone();
+                                                        rsx! {
+                                                            div {
+                                                                class: "relative",
+                                                                onfocusout: move |_| {
+                                                                    mention::dismiss_mention_if_unfocused(
+                                                                        focusout_input_id.clone(),
+                                                                        focusout_listbox_id.clone(),
+                                                                        edit_mention,
+                                                                    );
+                                                                },
                                                                 // @mention autocomplete dropdown (floats above the textarea)
                                                                 mention::MentionDropdown {
+                                                                    input_id: edit_id.clone(),
                                                                     listbox_id: edit_listbox_id.clone(),
                                                                     mention: edit_mention,
                                                                     on_pick: move |i| mention::apply_mention_selection(
@@ -4746,16 +4757,6 @@ fn MessageGroupComponent(
                                                                         ) {
                                                                             e.stop_propagation();
                                                                         }
-                                                                    },
-                                                                    // Dismiss the dropdown when focus leaves the textarea
-                                                                    // (click elsewhere). Dropdown rows use mousedown +
-                                                                    // preventDefault, so picking one does not blur first.
-                                                                    onfocusout: move |_| {
-                                                                        mention::dismiss_mention_if_unfocused(
-                                                                            focusout_input_id.clone(),
-                                                                            focusout_listbox_id.clone(),
-                                                                            edit_mention,
-                                                                        );
                                                                     },
                                                                 }
                                                             }
