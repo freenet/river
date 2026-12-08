@@ -72,6 +72,7 @@ pub mod grant;
 pub mod identity;
 pub mod keys;
 pub mod leave;
+pub mod link_pending;
 #[cfg(test)]
 mod link_tests;
 pub mod modes;
@@ -415,6 +416,8 @@ impl Link {
                     // directory, whatever node River follows: a record kept per node would split
                     // when the node changes.
                     outbox.keep_purge_record_in(inner.config_dir.as_deref());
+                    // The rooms joined from their link and not admitted yet, likewise.
+                    outbox.work.link_pending.open(inner.config_dir.as_deref());
                     session::run(
                         &authority,
                         token_dir.as_deref(),

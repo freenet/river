@@ -190,9 +190,9 @@ pub enum JoinPreview {
         /// Its name.
         name: String,
     },
-    /// A link to a room (`?room=<key>`), not an invitation. The app does not join a room by
-    /// its link: a room anyone can join is joined in River in the browser, which shares this
-    /// node's rooms, so the dialog opens the link there.
+    /// A link to a room (`?room=<key>`), not an invitation. A room not in the list is joined
+    /// from it ([`Chat::submit_join`]) when it names the room's key and the room lets anyone
+    /// join; one that names a short handle is opened in River in the browser.
     RoomLink {
         /// The `room=` value: the owner's key, or a short handle.
         target: String,
@@ -2296,7 +2296,13 @@ impl Chat {
         }
     }
 
-    fn room_link_preview(&self, target: String) -> JoinPreview {
+    fn room_link_preview(&mut self, target: String) -> JoinPreview {
+        // A nickname generated for an invitation pasted before is not this join's: the link's
+        // is generated from the key the join makes, unless one is typed (the web UI's default).
+        if self.form.nickname.text == self.form.generated_nickname {
+            self.form.nickname.replace_text("");
+            self.form.generated_nickname.clear();
+        }
         JoinPreview::RoomLink {
             name: self
                 .rooms
@@ -2364,12 +2370,26 @@ impl Chat {
         let invitation = match crate::rooms::create::decode_invitation(&self.form.code.text) {
             Ok(i) => i,
             Err(why) => {
-                // A room link: a room in the list opens; another is opened in the browser by
-                // the dialog's button (this has no way to open a URL), as its note says.
+                // A room link: a room in the list opens; another named by its key is joined (the
+                // web UI's join from the room viewer: a fresh key, and the first message joins);
+                // one named by a short handle is opened in the browser by the dialog's button
+                // (this has no way to open a URL), as its note says.
                 if let Some(target) = crate::rooms::create::room_link_target(&self.form.code.text) {
                     if self.rooms.iter().any(|r| r.key == target) {
                         self.close_dialog();
                         self.select(&target);
+                    } else if let Some(room) = crate::rooms::create::room_link_key(&target) {
+                        let typed = self.form.nickname.text.trim().to_owned();
+                        let nickname = (!typed.is_empty()).then_some(typed);
+                        if let Some(why) = nickname
+                            .as_deref()
+                            .and_then(crate::rooms::create::join_refusal)
+                        {
+                            self.form.error = Some(why);
+                            return;
+                        }
+                        self.close_dialog();
+                        self.emit(String::new(), Action::JoinByLink { room, nickname });
                     } else {
                         self.form.join = self.room_link_preview(target);
                     }

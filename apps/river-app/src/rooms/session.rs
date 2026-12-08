@@ -487,6 +487,8 @@ pub(super) fn run(
     outbox: &mut Outbox,
     watch: &Watch,
 ) -> Access {
+    // Kept in the app's config directory, opened by the caller; otherwise in `config_dir`.
+    outbox.work.link_pending.open_if_unset(config_dir);
     let mut kept = KeepOutbox {
         rooms: Rooms {
             outbox: std::mem::take(outbox),
@@ -3625,6 +3627,14 @@ impl Rooms {
                 self.outbox
                     .work
                     .join(&code.0, &nickname, &|vk| shown.contains(vk));
+                true
+            }
+            Action::JoinByLink { room, nickname } => {
+                let shown: HashSet<VerifyingKey> =
+                    self.list.iter().map(|r| r.stored.owner_vk).collect();
+                self.outbox
+                    .work
+                    .link_join(room, nickname.as_deref(), &|vk| shown.contains(vk));
                 true
             }
             Action::ImportId { token, replace } => {

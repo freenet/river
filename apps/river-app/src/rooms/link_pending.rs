@@ -1,0 +1,128 @@
+//! The rooms this device joined from their link whose first message the room has not taken yet
+//! ([`super::create::link_join`]). Kept in a file of this app's own, beside the node's token:
+//! nothing in the room tells such a room from a newcomer the room pruned (its cleanup drops a
+//! newcomer's entry and record with their last message), so the fact is remembered here. Not in
+//! the stored room, which the web UI also writes: it is this device's join, and a room the web UI
+//! rewrites would lose a field it does not know.
+//!
+//! One room key (base58) per line. A file that can't be read is an empty set: the rooms in it are
+//! then told the rejoin wording, which is what the web UI tells them.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::VerifyingKey;
+
+const FILE: &str = "link-joins-pending";
+
+#[derive(Default)]
+pub struct LinkPending {
+    path: Option<PathBuf>,
+    rooms: HashSet<VerifyingKey>,
+}
+
+impl LinkPending {
+    /// The set kept in `dir`, read now. `None`: kept in memory only (tests, no config dir).
+    pub fn open(&mut self, dir: Option<&Path>) {
+        let path = dir.map(|d| d.join(FILE));
+        if path == self.path {
+            return;
+        }
+        self.rooms = path.as_deref().map(read).unwrap_or_default();
+        self.path = path;
+    }
+
+    /// [`Self::open`] in `dir` unless it is kept somewhere already (the app's config directory,
+    /// opened before the session starts).
+    pub fn open_if_unset(&mut self, dir: Option<&Path>) {
+        if self.path.is_none() {
+            self.open(dir);
+        }
+    }
+
+    pub fn contains(&self, room: &VerifyingKey) -> bool {
+        self.rooms.contains(room)
+    }
+
+    pub fn insert(&mut self, room: VerifyingKey) {
+        if self.rooms.insert(room) {
+            self.write();
+        }
+    }
+
+    pub fn remove(&mut self, room: &VerifyingKey) {
+        if self.rooms.remove(room) {
+            self.write();
+        }
+    }
+
+    /// Forget every room not in `shown`.
+    pub fn retain(&mut self, shown: &HashSet<VerifyingKey>) {
+        let before = self.rooms.len();
+        self.rooms.retain(|r| shown.contains(r));
+        if self.rooms.len() != before {
+            self.write();
+        }
+    }
+
+    fn write(&self) {
+        let Some(path) = &self.path else { return };
+        let mut keys: Vec<String> = self
+            .rooms
+            .iter()
+            .map(|r| bs58::encode(r.to_bytes()).into_string())
+            .collect();
+        keys.sort();
+        let text: String = keys.iter().map(|k| format!("{k}\n")).collect();
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            crate::diag!(
+                "River: couldn't keep the rooms joined from their link: {}",
+                crate::diag::scrub(&e)
+            );
+        }
+    }
+}
+
+fn read(path: &Path) -> HashSet<VerifyingKey> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    text.lines()
+        .filter_map(|l| bs58::decode(l.trim()).into_vec().ok())
+        .filter_map(|b| <[u8; 32]>::try_from(b).ok())
+        .filter_map(|b| VerifyingKey::from_bytes(&b).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_set_is_kept_across_runs_and_a_bad_line_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("link-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let b = ed25519_dalek::SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let mut p = LinkPending::default();
+        p.open(Some(&dir));
+        p.insert(a);
+        p.insert(b);
+        p.remove(&b);
+        let mut again = LinkPending::default();
+        again.open(Some(&dir));
+        assert!(again.contains(&a) && !again.contains(&b));
+        std::fs::write(dir.join(FILE), "junk\n").unwrap();
+        let mut bad = LinkPending::default();
+        bad.open(Some(&dir));
+        assert!(!bad.contains(&a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

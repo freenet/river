@@ -369,6 +369,9 @@ pub struct Rejoin {
     /// What waits for the proof, oldest first: a message's text, else what it is ("Your
     /// reaction").
     pub waiting: Vec<String>,
+    /// The room was joined from its link and holds nothing of the user's yet: the proof joins
+    /// them for the first time, so it is said as joining, not rejoining.
+    pub first: bool,
 }
 
 /// Where a rejoin's proof of work stands.

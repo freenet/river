@@ -119,7 +119,7 @@ pub(super) fn decide(
     stored: Option<&AuthorizedProvisionalMember>,
     send_time: SystemTime,
 ) -> Readmit {
-    if participation(room) != Err(Blocked::Pruned) {
+    if !matches!(participation(room), Err(Blocked::Pruned { .. })) {
         return Readmit::NotNeeded;
     }
     let Some(vk) = room.stored.self_verifying_key() else {
@@ -178,15 +178,32 @@ pub(super) fn policy_bits_of(state: &ChatRoomStateV1) -> Option<u8> {
         .map(|p| p.difficulty_bits)
 }
 
+/// What the composer says before the first message of a room joined from its link: the web UI's
+/// `composer_note` for a room that admits by proof of work (pinned by
+/// `the_first_message_wording_is_the_web_uis`). The web UI's `readmit_note` says the rejoin
+/// wording for such a room stored here: nothing in the room tells it from a pruned newcomer.
+pub(crate) const FIRST_MESSAGE_JOINS: &str = "Your first message joins you.";
+
+/// Whether the user's next message in `room` is their first, which joins them, rather than a
+/// rejoin: nothing shows they were ever in the room ([`Blocked::Pruned`]'s `never_joined`), and
+/// the room has not refused them. Read from the room alone, so it holds through a proof solved
+/// and waiting for the room to take it, a cancelled send, and a restart.
+pub(super) fn first_join(room: &LiveRoom, decided: &Readmit) -> bool {
+    !matches!(decided, Readmit::NotNeeded | Readmit::Refused(_))
+        && participation(room) == Err(Blocked::Pruned { never_joined: true })
+}
+
 const PUSHED_OUT: &str = "The room keeps a limited number of newcomers and their recent messages, \
      and newer activity pushed yours out.";
 
 /// What to tell a pruned newcomer, and what their next message does: the web UI's
 /// `readmit_note`. `None` when the user is not a pruned open member.
-/// `decided` is what [`decide`] said for them.
+/// `decided` is what [`decide`] said for them. For a first message ([`first_join`]), the web
+/// UI's `composer_note` for a room that admits by proof of work.
 pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, decided: &Readmit) -> Option<String> {
     Some(match decided {
         Readmit::NotNeeded => return None,
+        _ if first_join(room, decided) => FIRST_MESSAGE_JOINS.to_owned(),
         Readmit::Attach(_) => format!("{PUSHED_OUT} Your next message rejoins."),
         Readmit::Solve {
             policy_changed: true,
@@ -205,6 +222,12 @@ pub(super) fn note(room: &LiveRoom, stored: Option<&Held>, decided: &Readmit) ->
         Readmit::Refused(r) => (*r).text().to_owned(),
     })
 }
+
+/// The proof of work could not start: for a rejoin, and for a first message ([`first_join`]).
+pub(super) const NOT_STARTED: &str =
+    "This computer could not start the proof of work that rejoins the room. Try again.";
+pub(super) const NOT_STARTED_FIRST: &str =
+    "This computer could not start the proof of work that joins the room. Try again.";
 
 /// Nonces each solver thread tries between two looks at whether it was cancelled.
 const SLICE: u64 = 4_096;
@@ -289,10 +312,7 @@ impl Solve {
             }
         }
         if started == 0 {
-            return Err(
-                "This computer could not start the proof of work that rejoins the room. Try again."
-                    .into(),
-            );
+            return Err(NOT_STARTED.into());
         }
         Ok(Solve {
             owner_vk,
@@ -409,6 +429,13 @@ mod wording_tests {
         }
         out.push_str(rest);
         out
+    }
+
+    /// The composer's words before a first message are the web UI's for a visitor.
+    #[test]
+    fn the_first_message_wording_is_the_web_uis() {
+        let web = include_str!("../../../../ui/src/public_room.rs");
+        assert!(web.contains(&format!("\"{FIRST_MESSAGE_JOINS}\"")));
     }
 
     /// The same source with Windows line ends reads the same.

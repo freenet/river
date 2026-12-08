@@ -323,6 +323,8 @@ fn a_room_you_have_is_already_a_member_and_one_that_dropped_you_is_not_used() {
     rt.frame(0.2);
     assert!(matches!(state_of(&rt, &uid), CardState::Have { .. }));
     assert!(shows(&rt, "so this invitation is not used"));
+    // Leaving the room is what lets it be used (a join may write over a left room).
+    assert!(shows(&rt, "To use it, leave the room first."));
     assert!(rt.find(&accept_key()).is_none());
 }
 

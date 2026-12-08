@@ -328,7 +328,7 @@ pub fn mint_invitation(room: &LiveRoom) -> Result<Invitation, String> {
     // their invitation would never be accepted (the web UI's `RoomData::is_self_newcomer`).
     if matches!(
         super::outbox::participation(room),
-        Err(super::outbox::Blocked::Newcomer | super::outbox::Blocked::Pruned)
+        Err(super::outbox::Blocked::Newcomer | super::outbox::Blocked::Pruned { .. })
     ) {
         return Err(NEWCOMER_CANNOT_INVITE.into());
     }
@@ -458,7 +458,8 @@ pub fn invitation_message(room_name: &str, link: &str) -> String {
 /// `https://freenet.org/open#<River>/?room=<key>` (what room details and the web UI share for
 /// a public room), the same link on a node, or a bare `?room=<key>`. The value is an owner key
 /// (32 bytes in base58) or a short handle (16 bytes). `None` for anything else, an invitation
-/// included: a room link is not a credential, and joining by one is done in the browser.
+/// included: a room link is not a credential. One naming the room's key is joined here
+/// ([`link_join`]); a short handle is opened in the browser.
 pub fn room_link_target(pasted: &str) -> Option<String> {
     let text = pasted.trim();
     if text.len() > MAX_ROOM_LINK_LEN || text.contains("invitation=") {
@@ -478,6 +479,13 @@ pub fn room_link_target(pasted: &str) -> Option<String> {
     }
     let bytes = bs58::decode(&value).into_vec().ok()?;
     matches!(bytes.len(), 32 | 16).then_some(value)
+}
+
+/// The room key a room link's `target` ([`room_link_target`]) names, when it is one: a short
+/// handle (16 bytes) names no key, so it cannot be joined here.
+pub fn room_link_key(target: &str) -> Option<VerifyingKey> {
+    let bytes: [u8; 32] = bs58::decode(target).into_vec().ok()?.try_into().ok()?;
+    VerifyingKey::from_bytes(&bytes).ok()
 }
 
 /// The longest pasted text read as a room link: a share link with a room key is under 150
@@ -742,6 +750,134 @@ pub fn join(
             invitation_secrets,
         },
         delta,
+    })
+}
+
+/// Whether `state` offers to join from its link: a public room that admits by proof of work (the
+/// web UI's `offers_join`). A private room, or a public one with no such policy, does not.
+pub fn offers_join(state: &ChatRoomStateV1) -> bool {
+    let config = &state.configuration.configuration;
+    config.privacy_mode == PrivacyMode::Public
+        && river_core::room_state::admission::admits_by_pow(config)
+}
+
+/// Why a room's link joins nothing: the room does not admit anyone this way, whether it never
+/// did or stopped. The web UI's `composer_note` for a visitor to such a room.
+pub const LINK_NOT_OPEN: &str =
+    "Only invited people can write here. Ask a member for an invitation.";
+
+/// Join the open room `owner_vk` (read from the network under `contract_key` as `state`) from
+/// its link, as `nickname`, with the fresh member key `sk`: the web UI's join from the room
+/// viewer (`ui/src/public_join.rs`). The stored fields are the ones its `build_room_data`
+/// stores: the fresh key, a public record at version 1 carrying the post-quantum key, no
+/// authorized member and no invite chain. The timing differs: the web UI stores the room only after
+/// the first message is posted, with the entry, record and message applied to its state; this
+/// stores the state as read now, at the join, so the room is in the list before a message.
+/// Nothing is sent now (`delta: None`): an entry is kept only while the room holds a message of
+/// its author, so the first message carries the proof of work, the record and itself in one
+/// delta, as a newcomer the room pruned rejoins ([`super::readmit`]). Until then the room holds
+/// nothing of the user's, which is how the app knows the first message joins
+/// ([`super::outbox::never_joined`]).
+pub fn link_join(
+    owner_vk: VerifyingKey,
+    sk: SigningKey,
+    nickname: &str,
+    state: &ChatRoomStateV1,
+    contract_key: ContractKey,
+    now: SystemTime,
+) -> Result<JoinPlan, JoinRefusal> {
+    use super::readmit::Refusal;
+    use river_core::room_state::admission::{
+        AdmissionRequirements, AdmissionStatus, NeedsAdmissionReason, admission_status,
+    };
+    if let Some(reason) = join_refusal(nickname) {
+        return Err(JoinRefusal::final_(reason));
+    }
+    let nickname = nickname.trim();
+    let params = ChatRoomParametersV1 { owner: owner_vk };
+    let config = &state.configuration.configuration;
+    if config.owner_member_id != params.owner_id() {
+        return Err(JoinRefusal::final_(
+            "Freenet gave back a room that isn't the one this link is for.",
+        ));
+    }
+    if !offers_join(state) {
+        return Err(JoinRefusal::final_(LINK_NOT_OPEN));
+    }
+    if let Some(reason) = nickname_refusal(nickname.len(), config) {
+        return Err(JoinRefusal::final_(format!(
+            "{reason} Join again with a shorter nickname."
+        )));
+    }
+    let vk = sk.verifying_key();
+    match admission_status(state, &params, &vk, None, now) {
+        AdmissionStatus::Banned => return Err(JoinRefusal::final_(Refusal::Banned.text())),
+        AdmissionStatus::NeedsAdmission {
+            reason,
+            requirements,
+        } => match reason {
+            // Another key holds this key's member id: only with a member-id collision.
+            NeedsAdmissionReason::Shadowed => {
+                return Err(JoinRefusal::final_(Refusal::Shadowed.text()));
+            }
+            // river-core gives these only for a stored entry, and a join has none yet: a full
+            // room is found when the first message is sent ([`super::readmit::decide`]).
+            NeedsAdmissionReason::RoomFull
+            | NeedsAdmissionReason::PolicyChanged(_)
+            | NeedsAdmissionReason::Pruned => {
+                debug_assert!(
+                    false,
+                    "admission_status gave {reason:?} with no stored entry"
+                );
+                return Err(JoinRefusal::final_(
+                    "Something went wrong while joining. Try again.",
+                ));
+            }
+            NeedsAdmissionReason::NeverAdmitted => {
+                if !matches!(
+                    requirements,
+                    AdmissionRequirements::Open { pow: Some(_), .. }
+                ) {
+                    return Err(JoinRefusal::final_(LINK_NOT_OPEN));
+                }
+            }
+        },
+        // A fresh key is never any of these.
+        AdmissionStatus::Owner | AdmissionStatus::Member | AdmissionStatus::Provisional => {
+            return Err(JoinRefusal::final_(
+                "Something went wrong while joining. Try again.",
+            ));
+        }
+    }
+    // The web UI's record: the next version for this id (1 for a new key), public, with the
+    // published post-quantum key.
+    let me = MemberId::from(&vk);
+    let version = state
+        .member_info
+        .member_info
+        .iter()
+        .filter(|i| i.member_info.member_id == me)
+        .map(|i| i.member_info.version)
+        .max()
+        .map_or(1, |v| v + 1);
+    let mut record = MemberInfo::new_public(me, version, nickname.to_owned());
+    record.kem_public_key = river_core::pq_kem::published_kem_public_key(&sk);
+    let info = AuthorizedMemberInfo::new_with_member_key(record, &sk);
+    Ok(JoinPlan {
+        room: NewRoom {
+            owner_vk,
+            room_state: state.clone(),
+            self_vk: Some(vk),
+            self_sk: Some(sk),
+            contract_key,
+            last_read_message_id: None,
+            self_authorized_member: None,
+            invite_chain: Vec::new(),
+            self_member_info: Some(info),
+            self_nickname: Some(nickname.to_owned()),
+            invitation_secrets: BTreeMap::new(),
+        },
+        delta: None,
     })
 }
 

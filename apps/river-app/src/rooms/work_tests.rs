@@ -2597,6 +2597,89 @@ fn a_generated_nickname_is_cut_to_the_rooms_limit_and_the_cut_is_what_is_joined_
     );
 }
 
+/// A join from a room's link: a refused read is tried again by reading the room again; a store
+/// that landed with its answer lost is read back and goes on; and the nickname generated for it
+/// is cut to the room's limit, as for a join from a message.
+#[test]
+fn a_link_join_recovers_a_failed_read_and_a_lost_store_and_fits_its_generated_nickname() {
+    use river_core::room_state::configuration::AuthorizedConfigurationV1;
+    let owner_sk = SigningKey::from_bytes(&[62; 32]);
+    let owner = owner_sk.verifying_key();
+    let plan = crate::rooms::create::new_room_with(owner_sk.clone(), "Open", "Olive", false, true)
+        .unwrap();
+    let mut state = plan.room.room_state;
+    let mut config = state.configuration.configuration.clone();
+    config.max_nickname_size = 7;
+    state.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+    let key = crate::rooms::create::contract_key(&owner);
+    let mut w = Work::default();
+    w.link_join(owner, None, &|_| false);
+    let ClientRequest::ContractOp(ContractRequest::Get { key: id, .. }) = next(&mut w) else {
+        panic!("a GET");
+    };
+    assert_eq!(id, *key.id());
+    let refused: ClientError =
+        ErrorKind::RequestError(RequestError::ContractError(ContractError::Get {
+            key,
+            cause: "no route".into(),
+        }))
+        .into();
+    assert!(w.on_error(&refused, false, &|_| false));
+    let view = &w.views()[0];
+    assert!(
+        matches!(view.state, WorkState::Failed { retry: true, .. }),
+        "{:?}",
+        view.state
+    );
+    assert!(w.retry(view.id));
+    assert!(matches!(
+        next(&mut w),
+        ClientRequest::ContractOp(ContractRequest::Get { .. })
+    ));
+    get_answer(&mut w, key, &state);
+    let slot = room_storage_key(&owner);
+    expect_read(&mut w, &slot);
+    let nick = match &w.tasks[0].kind {
+        Kind::LinkJoin {
+            key, plan: Some(p), ..
+        } => {
+            let generated =
+                crate::chat::visual_fold::generate_default_nickname(&key.verifying_key());
+            assert!(generated.len() > 7, "{generated}");
+            p.room.self_nickname.clone().unwrap()
+        }
+        _ => panic!("a link join with its plan"),
+    };
+    assert!(!nick.is_empty() && nick.len() <= 7, "{nick}");
+    // A limit no generated nickname fits: said, for good.
+    let mut tiny = state.clone();
+    let mut config = tiny.configuration.configuration.clone();
+    config.max_nickname_size = 0;
+    tiny.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+    let mut w2 = Work::default();
+    w2.link_join(owner, None, &|_| false);
+    next(&mut w2);
+    get_answer(&mut w2, key, &tiny);
+    let failed = w2.views().into_iter().find_map(|v| match v.state {
+        WorkState::Failed { why, retry } => Some((why, retry)),
+        _ => None,
+    });
+    let (why, retry) = failed.expect("refused");
+    assert!(
+        why.contains("nickname limit is too small") && !retry,
+        "{why}"
+    );
+    // The store lands, its answer is lost: the slot is read back, holds these bytes, and the
+    // join goes on to name the room.
+    w.on_delegate(&read_answer(&slot, None, 0));
+    let bytes = expect_store(&mut w, &slot, 0);
+    w.connection_lost();
+    expect_read(&mut w, &slot);
+    w.on_delegate(&read_answer(&slot, Some(bytes), 1));
+    expect_read(&mut w, ROOMS_META_KEY);
+    assert!(!w.link_pending.contains(&owner), "not before the join ends");
+}
+
 /// After a room-contract re-key the room's current key may have no state yet: a join reads the
 /// room's earlier keys, newest first, PUTs the newest that holds the room under the current key,
 /// then joins from it (freenet/river#889).

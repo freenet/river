@@ -415,8 +415,8 @@ pub(super) fn card(
             let name = clean_name(&name);
             c = c.child(say(
                 format!(
-                    "{name} is in your list, but it no longer has you as a member, so this \
-                     invitation is not used."
+                    "{name} is in your list, but you are not a current member of it, so this \
+                     invitation is not used. To use it, leave the room first."
                 ),
                 "have",
                 p.text_muted,

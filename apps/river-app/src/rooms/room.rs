@@ -55,6 +55,10 @@ pub struct LiveRoom {
     /// prunes it so their next message can re-attach it ([`super::readmit`]). Signed, public
     /// data, in memory only (as the web UI keeps its proofs).
     pub(super) own_entry: Option<super::readmit::Held>,
+    /// This device joined the room from its link and the room has not taken its first message
+    /// yet ([`super::link_pending`]). Set from the outbox's record by
+    /// [`super::outbox::Outbox::reconcile`].
+    pub(super) joined_by_link: bool,
 }
 
 fn next_state_rev() -> u64 {
@@ -84,6 +88,7 @@ impl LiveRoom {
             secrets: HashMap::new(),
             state_rev: 0,
             own_entry: None,
+            joined_by_link: false,
         };
         room.refresh();
         room

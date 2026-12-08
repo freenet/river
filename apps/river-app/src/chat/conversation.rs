@@ -1627,6 +1627,35 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
 
 /// What the composer says to a newcomer the room pruned: what their next message does, and
 /// while its proof of work is solved, how far along it is, what waits for it, and Cancel.
+/// Where the proof stands, in the web UI's plain words ("proving you are not a bot", not "proof
+/// of work"). `first`: a room joined from its link, which the proof joins for the first time.
+pub(super) fn proof_line(proof: crate::chat::model::Proof, first: bool) -> String {
+    use crate::chat::model::Proof;
+    let (doing, does) = if first {
+        ("Joining", "joining")
+    } else {
+        ("Rejoining", "rejoining")
+    };
+    match proof {
+        Proof::Starting => format!("{doing}: proving you are not a bot"),
+        // Written out in full: the web UI's test reads the rejoin line from this source
+        // (`viewed_room::rejoin_wording_tests`).
+        Proof::Working(percent) if first => {
+            format!("Joining: proving you are not a bot (about {percent}%)")
+        }
+        Proof::Working(percent) => {
+            format!("Rejoining: proving you are not a bot (about {percent}%)")
+        }
+        Proof::Paused(percent) => {
+            format!("{doing} is paused until River reconnects: about {percent}% done")
+        }
+        Proof::BehindAnotherRoom => {
+            format!("{doing} starts when another room finishes {does}")
+        }
+        Proof::WaitingForConnection => format!("{doing} starts once River reconnects"),
+    }
+}
+
 fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
     let mut note = col().key("rejoin-note").w_full().gap(4.0).px(4.0).child(
         label(rejoin.note.clone(), st::SMALL, p.text_secondary)
@@ -1635,7 +1664,6 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
             .w_full(),
     );
     if let Some(proof) = rejoin.proof {
-        use crate::chat::model::Proof;
         for text in &rejoin.waiting {
             note = note.child(
                 label(format!("Waiting to send: {text}"), st::SMALL, p.text_muted)
@@ -1651,29 +1679,9 @@ fn rejoin_note(rejoin: &crate::chat::model::Rejoin, p: &Palette) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    label(
-                        match proof {
-                            // In the web UI's plain words ("proving you are not a bot"),
-                            // not "proof of work".
-                            Proof::Starting => "Rejoining: proving you are not a bot".to_owned(),
-                            Proof::Working(percent) => {
-                                format!("Rejoining: proving you are not a bot (about {percent}%)")
-                            }
-                            Proof::Paused(percent) => format!(
-                                "Rejoining is paused until River reconnects: about {percent}% done"
-                            ),
-                            Proof::BehindAnotherRoom => {
-                                "Rejoining starts when another room finishes rejoining".to_owned()
-                            }
-                            Proof::WaitingForConnection => {
-                                "Rejoining starts once River reconnects".to_owned()
-                            }
-                        },
-                        st::SMALL,
-                        p.text_secondary,
-                    )
-                    .key("rejoin-progress-text")
-                    .grow(1.0),
+                    label(proof_line(proof, rejoin.first), st::SMALL, p.text_secondary)
+                        .key("rejoin-progress-text")
+                        .grow(1.0),
                 )
                 .child(text_button(
                     "rejoin-cancel".to_owned(),

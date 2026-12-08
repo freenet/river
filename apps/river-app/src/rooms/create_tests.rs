@@ -949,3 +949,131 @@ fn a_new_room_anyone_can_join_has_the_web_uis_default_policy() {
             .is_none()
     );
 }
+
+/// The web UI's join from a room's link, in the shape its `build_room_data` stores.
+#[test]
+fn a_room_link_joins_an_open_room_as_the_web_ui_does() {
+    use river_core::room_state::privacy::SealedBytes;
+    let owner = SigningKey::from_bytes(&[48; 32]);
+    let open = new_room_with(owner.clone(), "Open club", "Ada", false, true).unwrap();
+    let state = &open.room.room_state;
+    let me = SigningKey::from_bytes(&[49; 32]);
+    let owner_vk = owner.verifying_key();
+    let plan = link_join(
+        owner_vk,
+        me.clone(),
+        "  Bo ",
+        state,
+        contract_key(&owner_vk),
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert!(plan.delta.is_none());
+    let r = &plan.room;
+    assert_eq!(
+        r.self_sk.as_ref().map(|k| k.to_bytes()),
+        Some(me.to_bytes())
+    );
+    assert_eq!(r.self_vk, Some(me.verifying_key()));
+    assert!(r.self_authorized_member.is_none());
+    assert!(r.invite_chain.is_empty());
+    assert_eq!(r.self_nickname.as_deref(), Some("Bo"));
+    assert_eq!(r.room_state, *state);
+    let info = r.self_member_info.as_ref().unwrap();
+    assert_eq!(
+        info.member_info.member_id,
+        MemberId::from(&me.verifying_key())
+    );
+    assert_eq!(info.member_info.version, 1, "the web UI's first version");
+    assert_eq!(
+        info.member_info.preferred_nickname,
+        SealedBytes::public(b"Bo".to_vec())
+    );
+    assert_eq!(
+        info.member_info.kem_public_key,
+        river_core::pq_kem::published_kem_public_key(&me)
+    );
+    assert!(info.member_info.kem_public_key.is_some());
+    info.verify_signature_with_key(&me.verifying_key()).unwrap();
+}
+
+/// What the web UI does not offer to join is refused here, in its words.
+#[test]
+fn a_room_link_is_refused_where_the_web_ui_offers_no_join() {
+    let owner = SigningKey::from_bytes(&[48; 32]);
+    let owner_vk = owner.verifying_key();
+    let me = SigningKey::from_bytes(&[49; 32]);
+    let join = |state: &river_core::room_state::ChatRoomStateV1, nick: &str| {
+        link_join(
+            owner_vk,
+            me.clone(),
+            nick,
+            state,
+            contract_key(&owner_vk),
+            SystemTime::now(),
+        )
+    };
+    let not_open = crate::rooms::create::LINK_NOT_OPEN;
+    let closed = new_room_with(owner.clone(), "Club", "Ada", false, false).unwrap();
+    assert_eq!(
+        join(&closed.room.room_state, "Bo").err().unwrap().why,
+        not_open
+    );
+    let private = new_room_with(owner.clone(), "Club", "Ada", true, false).unwrap();
+    assert_eq!(
+        join(&private.room.room_state, "Bo").err().unwrap().why,
+        not_open
+    );
+    let open = new_room_with(owner.clone(), "Club", "Ada", false, true).unwrap();
+    let long = "x".repeat(
+        open.room
+            .room_state
+            .configuration
+            .configuration
+            .max_nickname_size
+            + 1,
+    );
+    assert!(
+        join(&open.room.room_state, &long)
+            .err()
+            .unwrap()
+            .why
+            .contains("shorter nickname")
+    );
+    assert!(join(&open.room.room_state, "  ").is_err());
+    // A key the room banned (a link join's key is new, so only by chance): the web UI's words.
+    let mut banned = open.room.room_state.clone();
+    let owner_id = MemberId::from(&owner_vk);
+    banned
+        .bans
+        .0
+        .push(river_core::room_state::ban::AuthorizedUserBan::new(
+            river_core::room_state::ban::UserBan {
+                owner_member_id: owner_id,
+                banned_at: SystemTime::now().into(),
+                banned_user: MemberId::from(&me.verifying_key()),
+            },
+            owner_id,
+            &owner,
+        ));
+    let refused = join(&banned, "Bo").err().unwrap();
+    assert_eq!(refused.why, crate::rooms::readmit::Refusal::Banned.text());
+    assert!(!refused.retry, "trying again does not help");
+    // Not tested here: a full room (river-core finds it full only for an entry, so the first
+    // message's send says it, `readmit::decide`) and another key holding this one's id (a
+    // member-id collision).
+    assert!(join(&open.room.room_state, "Bo").is_ok());
+    // Another room's state is not this one.
+    let other = new_room_with(SigningKey::from_bytes(&[50; 32]), "C", "A", false, true).unwrap();
+    assert!(join(&other.room.room_state, "Bo").is_err());
+    // The owner's own key is not a newcomer.
+    let mine = link_join(
+        owner_vk,
+        owner.clone(),
+        "Bo",
+        &open.room.room_state,
+        contract_key(&owner_vk),
+        SystemTime::now(),
+    );
+    assert!(mine.is_err());
+}
