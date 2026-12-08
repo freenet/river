@@ -786,17 +786,14 @@ pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
 /// [`can_post`] for the background record fix ([`own_record_fix`]): a private room whose
 /// current secret has not reached the user does not hold it back, because publishing the key
 /// is what brings that secret.
-/// [`can_post`]'s answer for a change to the details that seals nothing (no name or
-/// description): only the missing secret is let through.
-fn seal_free_gate(posting: Result<(), Blocked>) -> Result<(), Blocked> {
-    match posting {
-        Err(Blocked::NoSecret) => Ok(()),
-        other => other,
-    }
+pub fn can_fix_own_record(room: &LiveRoom) -> Result<(), Blocked> {
+    seal_free_gate(can_post(room))
 }
 
-pub fn can_fix_own_record(room: &LiveRoom) -> Result<(), Blocked> {
-    match can_post(room) {
+/// [`can_post`]'s answer with only the missing secret let through: for a change to the details
+/// that seals nothing (no name or description), and for [`can_fix_own_record`].
+fn seal_free_gate(posting: Result<(), Blocked>) -> Result<(), Blocked> {
+    match posting {
         Err(Blocked::NoSecret) => Ok(()),
         other => other,
     }
