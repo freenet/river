@@ -173,8 +173,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("link-pending-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(FILE)).unwrap();
-        let [a, b] =
-            [1u8, 2].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key());
+        let [a, b, c] =
+            [1u8, 2, 3].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key());
         let mut p = LinkPending::default();
         p.open(Some(&dir));
         p.insert(a);
@@ -185,6 +185,13 @@ mod tests {
             p.contains(&a) && !p.contains(&b),
             "kept in memory for this run"
         );
+        // Readable again later in the run: still not written over for the rest of it.
+        std::fs::remove_dir(dir.join(FILE)).unwrap();
+        let held = format!("{}\n", bs58::encode(b.to_bytes()).into_string());
+        std::fs::write(dir.join(FILE), &held).unwrap();
+        p.insert(c);
+        p.retain(&HashSet::new());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
