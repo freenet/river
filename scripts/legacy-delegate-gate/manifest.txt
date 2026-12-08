@@ -9,8 +9,7 @@
 # gate. Changing either list is a deliberate, reviewed act. Add each newly retired
 # generation here when `cargo make add-migration` adds it to legacy_delegates.toml.
 #
-# Wire encoding: V33 and earlier serialized byte fields as CBOR integer arrays;
-# V34 onward (freenet/river#757) use CBOR byte strings.
+# Wire encoding: V34 onward (freenet/river#757) use CBOR byte strings.
 # Pre-December 2026 generations (V1-V41) were pruned from legacy_delegates.toml on
 # 2026-12-07 ahead of 1.0.
 CURRENT works bytes  current committed build

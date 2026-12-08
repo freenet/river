@@ -144,6 +144,12 @@ mod tests {
             "abc"
         );
         assert_eq!(
+            invitation_text_from_paste(
+                "https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=abc"
+            ),
+            "abc"
+        );
+        assert_eq!(
             invitation_text_from_paste("http://h/?a=1&invitation=a%42c#frag"),
             "aBc"
         );

@@ -3599,6 +3599,21 @@ mod tests {
                 "lineage generation and sweep merge rank diverged for a registry row"
             );
         }
+        // Multi-row parity check so an order inversion is caught even when the
+        // live registry retains a single generation.
+        let synthetic = [
+            ([0x10; 32], [0x11; 32]),
+            ([0x20; 32], [0x21; 32]),
+            ([0x30; 32], [0x31; 32]),
+        ];
+        let synth_lineage = river_delegate_lineage(&synthetic);
+        for (entry, (dk, _)) in synth_lineage.iter().zip(synthetic.iter()) {
+            assert_eq!(
+                entry.generation,
+                chat_delegate::source_rank_in(&synthetic, dk.as_slice()),
+                "multi-generation lineage rank and source_rank_in must agree"
+            );
+        }
     }
 
     // ---------------- scenarios through the real driver ----------------

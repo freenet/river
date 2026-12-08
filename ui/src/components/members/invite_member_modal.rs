@@ -388,13 +388,10 @@ fn InvitationContent(
             }
         }
 
-        // Portable invite-code section. The link above bakes in the current
-        // host (e.g. a localhost node or the production gateway); a user on a
-        // different host (try.freenet.org, another peer) would otherwise have
-        // to hand-edit the host out of the link. This bare code is
-        // host-independent — the recipient pastes it into River's
-        // "Enter Invite Code" box on ANY host/peer (freenet/river#381). It is
-        // the exact same bearer credential the link carries in its
+        // Portable invite-code section. Useful when the recipient wants to
+        // paste directly into River's "Enter Invite Code" box on any host/peer
+        // (including self-hosted gateways or non-default ports, freenet/river#381).
+        // It is the exact same bearer credential the link carries in its
         // `?invitation=` parameter, so it is no more sensitive to share than
         // the link, and the same "share privately with one person" warning
         // above applies.
@@ -428,8 +425,8 @@ fn InvitationContent(
 
         // Same bearer credential as the code above, drawn so two people in
         // the same place can pass it without another app (freenet/river#741).
-        // The QR is the portable code, not the invite link: the link bakes in
-        // this host, and the other phone is often on a different one.
+        // The QR encodes the compact portable code directly so scanning works
+        // in-app without going through an external page.
         div {
             "data-testid": "invite-qr",
             class: "mb-4",
@@ -549,10 +546,26 @@ mod tests {
         );
         let contract_id = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
         let base = format!("http://127.0.0.1:7509/v1/contract/web/{contract_id}/");
-        let huge_code = "a".repeat(2100);
+        // Exact 2000-byte rest boundary (`/?invitation=` is 13 bytes).
+        let fits_code = "a".repeat(1987);
         assert_eq!(
-            build_invitation_url(&base, &huge_code),
-            format!("{base}?invitation={huge_code}")
+            build_invitation_url(&base, &fits_code),
+            format!("https://freenet.org/open#{contract_id}/?invitation={fits_code}")
+        );
+        let too_long_code = "a".repeat(1988);
+        assert_eq!(
+            build_invitation_url(&base, &too_long_code),
+            format!("{base}?invitation={too_long_code}")
+        );
+        let all_ones = format!("http://127.0.0.1:7509/v1/contract/web/{}/", "1".repeat(32));
+        assert_eq!(
+            build_invitation_url(&all_ones, "abc123"),
+            format!("{all_ones}?invitation=abc123")
+        );
+        let no_slash = format!("http://127.0.0.1:7509/v1/contract/web/{contract_id}");
+        assert_eq!(
+            build_invitation_url(&no_slash, "abc123"),
+            format!("https://freenet.org/open#{contract_id}/?invitation=abc123")
         );
     }
 }

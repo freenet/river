@@ -309,23 +309,31 @@ pub static LOAD_WORKERS_CHANGED: GlobalSignal<u64> = Global::new(|| 0);
 // identity from months earlier.
 //
 // The rank below is that missing order. `LEGACY_DELEGATES` is generated from
-// `legacy_delegates.toml` in age order (V1 oldest first), so an entry's INDEX
-// is its generation: higher index = newer delegate = more authoritative, and
-// the current delegate outranks every legacy generation.
+// `legacy_delegates.toml` in age order (oldest retained generation first), so
+// an entry's INDEX is its generation: higher index = newer delegate = more
+// authoritative, and the current delegate outranks every legacy generation.
 
 /// Rank of the CURRENT delegate — above every legacy generation.
 pub(crate) fn current_delegate_source_rank() -> u32 {
     LEGACY_DELEGATES.len() as u32
 }
 
-/// Rank of the delegate generation `key_bytes` identifies. An unrecognised key
-/// is the current delegate (the only non-legacy delegate River talks to).
-pub(crate) fn source_rank_for_delegate_key(key_bytes: &[u8]) -> u32 {
-    LEGACY_DELEGATES
+/// Rank of `key_bytes` within an oldest-first legacy table `table` (or
+/// `table.len()` if absent, representing the current delegate). Factored out
+/// so multi-generation ordering and lineage-parity tests stay non-vacuous even
+/// when `LEGACY_DELEGATES` holds a single retained generation.
+pub(crate) fn source_rank_in(table: &[([u8; 32], [u8; 32])], key_bytes: &[u8]) -> u32 {
+    table
         .iter()
         .position(|(dk, _)| dk.as_slice() == key_bytes)
         .map(|i| i as u32)
-        .unwrap_or_else(current_delegate_source_rank)
+        .unwrap_or(table.len() as u32)
+}
+
+/// Rank of the delegate generation `key_bytes` identifies. An unrecognised key
+/// is the current delegate (the only non-legacy delegate River talks to).
+pub(crate) fn source_rank_for_delegate_key(key_bytes: &[u8]) -> u32 {
+    source_rank_in(LEGACY_DELEGATES, key_bytes)
 }
 
 /// Which source supplied the identity each room in `ROOMS` currently carries,
@@ -2167,6 +2175,18 @@ mod tests {
             v42_rank < current_delegate_source_rank(),
             "the current delegate must outrank every legacy generation"
         );
+
+        // Multi-generation ordering check on a synthetic oldest-first table so
+        // rank monotonicity stays tested even when the live registry has 1 row.
+        let synthetic = [
+            ([1u8; 32], [11u8; 32]),
+            ([2u8; 32], [12u8; 32]),
+            ([3u8; 32], [13u8; 32]),
+        ];
+        assert_eq!(source_rank_in(&synthetic, &[1u8; 32]), 0);
+        assert_eq!(source_rank_in(&synthetic, &[2u8; 32]), 1);
+        assert_eq!(source_rank_in(&synthetic, &[3u8; 32]), 2);
+        assert_eq!(source_rank_in(&synthetic, &[99u8; 32]), 3);
     }
 
     /// An unrecognised key is the current delegate — the only non-legacy

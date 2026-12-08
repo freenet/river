@@ -55,8 +55,10 @@ while read -r ver expect enc rest; do
   if [ "$expect" = works ]; then min=$((min+1)); fi
 done < "$GATE/manifest.txt"
 # Fail-open guards. The floor is hard-coded here, NOT derived from the manifest, so
-# emptying the manifest cannot lower it.
-MIN_WORKING_FLOOR=10
+# emptying the manifest cannot lower it. Lowered from 10 to 2 on 2026-12-07 when
+# pre-December 2026 legacy delegates (V1-V41) were pruned ahead of 1.0, requiring
+# CURRENT plus at least one retained legacy generation (V42+).
+MIN_WORKING_FLOOR=2
 [ "$min" -ge "$MIN_WORKING_FLOOR" ] || die "manifest expects only $min working generations; floor is $MIN_WORKING_FLOOR"
 grep -q ' CURRENT works ' "$RESOLVED" || die "manifest must list CURRENT as works"
 # Coverage: every registry generation whose WASM exists in git history must be in the

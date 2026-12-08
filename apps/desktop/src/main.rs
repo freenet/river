@@ -2,9 +2,10 @@
 //!
 //! `cargo run -p river-desktop` opens the window. Headless, `-- --snap out.png --scene NAME`
 //! renders a screen without touching the network (`-- --list-scenes` names them).
-//! `-- --version` prints the app's version. `-- --node host:port` (or `FREENET_NODE=host:port`)
-//! uses a Freenet node somewhere else instead of the one on this computer. `-- --node-check`
-//! prints the node the arguments and environment name and exits (2 if the address is not valid).
+//! `-- --help` / `-h` prints usage and exits. `-- --version` / `-V` prints the app's version.
+//! `-- --node host:port` (or `FREENET_NODE=host:port`) uses a Freenet node somewhere else instead
+//! of the one on this computer. `-- --node-check` prints the node the arguments and environment
+//! name and exits (2 if the address is not valid).
 //! `-- --self-update` checks for, installs and starts a newer signed River once, without a
 //! window (see `update/`). On Windows, `-- --cpu-render` draws on the CPU for one run (see
 //! `cpu_render`). `-- --background` starts hidden in the tray (what start at login
@@ -48,7 +49,11 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if matches!(std::env::args().nth(1).as_deref(), Some("--help" | "-h")) {
+    if std::env::args()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
         use std::io::Write;
         let _ = write!(
             std::io::stdout(),
@@ -59,8 +64,8 @@ fn main() {
                -V, --version        Print version information and exit\n  \
                --node <host:port>   Connect to a specific Freenet node (or set FREENET_NODE)\n  \
                --background         Start minimized in the background\n  \
-               --cpu-render         Force software rendering\n  \
-               --node-check         Check connectivity to the configured Freenet node\n  \
+               --cpu-render         Force software rendering (Windows only)\n  \
+               --node-check         Print the resolved Freenet node address and exit\n  \
                --update-status      Print auto-update status and exit\n  \
                --self-update        Check for and apply an update, then exit\n",
             env!("CARGO_PKG_VERSION")

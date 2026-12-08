@@ -817,4 +817,23 @@ mod tests {
         note_legacy_data_seen(&legacy_delegate_pairs()[0].0);
         assert!(GENERATIONS_WITH_DATA.with(|g| g.borrow().contains(&0)));
     }
+
+    #[test]
+    fn run_pass_exercises_real_registry_generation_zero() {
+        let sk = owner_sk();
+        let owner = sk.verifying_key();
+        let io = FakeIo::default();
+        let dk = legacy_delegate_pairs()[0].0;
+        io.legacy.borrow_mut().entry(dk).or_default().insert(
+            chat_delegate::room_storage_key(&owner),
+            slot_bytes(full_room(&sk, 2)),
+        );
+        let generations: BTreeSet<usize> = [0].into_iter().collect();
+        let report = futures::executor::block_on(run_pass(&io, &generations));
+        assert_eq!(
+            report,
+            PassReport::default(),
+            "single retained legacy generation is kept full as the rollback copy"
+        );
+    }
 }

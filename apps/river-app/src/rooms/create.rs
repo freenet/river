@@ -17,7 +17,8 @@
 //!   key, its membership signed by the inviting member's own key (the web UI asks the chat
 //!   delegate to sign and falls back to the same key; Ed25519 is deterministic, so both give
 //!   the same signature), and for a private room every secret the inviter holds, by version
-//!   (`collect_invitation_secrets`). The link is the web app's URL with `?invitation=<code>`
+//!   (`collect_invitation_secrets`). The link routes through `https://freenet.org/open#<id>/?invitation=<code>`
+//!   when the web app URL carries a valid contract id and fits within `freenet.org/open`'s bounds.
 //!   (`invite_member_modal.rs`).
 //! - **Joining** (the pending-invite branch of `handle_get_response` in
 //!   `freenet_api/response_handler/get_response.rs`): after reading the room from the network,
@@ -259,34 +260,29 @@ pub fn new_room(
 pub const NEWCOMER_CANNOT_INVITE: &str =
     "Newcomers can't invite people yet. Once a member sponsors you, you can.";
 
-/// Longest `<rest>` accepted by `https://freenet.org/open#...` (matches
-/// `ui/src/util/share_link.rs` and `freenet/web` `open-link.html`).
-const OPEN_LINK_MAX_REST_LEN: usize = 2000;
-
 /// Format a shareable invitation link matching the web UI's
 /// `invite_member_modal::build_invitation_url`. When `web_app` points at a
 /// Freenet contract path (`/v1/contract/web/<id>/` or `/v2/contract/web/<id>/`)
-/// with a valid 32-byte base58 contract id and the query fits within
-/// `freenet.org/open`'s limit, routes through `https://freenet.org/open#<id>/?invitation=<code>`.
+/// and the resulting `https://freenet.org/open#<id>/?invitation=<code>` link
+/// passes the shared `share_link::parse_share_link` validator (matching
+/// `freenet.org/open` identically), returns that URL; otherwise falls back to
+/// `{web_app}?invitation={code}`.
 pub fn format_invitation_link(web_app: &str, code: &str) -> String {
-    if let Some(contract_id) = extract_valid_contract_id(web_app) {
-        let rest = format!("/?invitation={code}");
-        if rest.len() <= OPEN_LINK_MAX_REST_LEN && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return format!("https://freenet.org/open#{contract_id}{rest}");
+    if let Some(contract_id) = extract_contract_id(web_app) {
+        let candidate = format!("https://freenet.org/open#{contract_id}/?invitation={code}");
+        if crate::chat::share_link::parse_share_link(&candidate).is_some() {
+            return candidate;
         }
     }
     format!("{web_app}?invitation={code}")
 }
 
-fn extract_valid_contract_id(web_app: &str) -> Option<&str> {
+fn extract_contract_id(web_app: &str) -> Option<&str> {
     let without_query = web_app.split(['?', '#']).next()?;
     for marker in ["/v1/contract/web/", "/v2/contract/web/"] {
         if let Some(pos) = without_query.find(marker) {
             let id = without_query[pos + marker.len()..].split('/').next()?;
-            if let Ok(decoded) = bs58::decode(id).into_vec()
-                && decoded.len() == 32
-                && bs58::encode(&decoded).into_string() == id
-            {
+            if !id.is_empty() {
                 return Some(id);
             }
         }
