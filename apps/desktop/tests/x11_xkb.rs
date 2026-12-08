@@ -81,6 +81,12 @@ fn missing_libxkbcommon_x11_exits_cleanly_without_panic_or_updater_strike() {
         "expected a clean error rather than a panic; stderr:\n{stderr}"
     );
     assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("river: ") && line.contains("libxkbcommon-x11.so.0")),
+        "expected plain unstamped `river: ` line on piped stderr; stderr:\n{stderr}"
+    );
+    assert!(
         stderr.contains("libxkbcommon-x11.so.0")
             && stderr.contains("libxkbcommon-x11-0")
             && stderr.contains("libxkbcommon-x11 (Fedora, Arch)"),
@@ -128,9 +134,19 @@ fn desktop_launcher_records_missing_libxkbcommon_x11_in_diagnostics_log() {
         .join("river.log");
     let log = std::fs::read_to_string(&log_path)
         .unwrap_or_else(|e| panic!("expected diagnostics log at {}: {e}", log_path.display()));
+    // Matches `apps/desktop/tests/log_file.rs` (`2026-11-23T14:05:09.123Z river: ...`).
+    let has_stamped_error = log.lines().any(|line| {
+        line.len() > 32
+            && line.as_bytes()[4] == b'-'
+            && line.as_bytes()[10] == b'T'
+            && line.as_bytes()[23] == b'Z'
+            && line[25..].starts_with("river: ")
+            && line.contains("libxkbcommon-x11.so.0")
+            && line.contains("libxkbcommon-x11-0")
+    });
     assert!(
-        log.contains("libxkbcommon-x11.so.0") && log.contains("libxkbcommon-x11-0"),
-        "expected timestamped X11 library error in river.log:\n{log}"
+        has_stamped_error,
+        "expected timestamped X11 library error line in river.log:\n{log}"
     );
 }
 

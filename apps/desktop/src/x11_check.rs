@@ -21,9 +21,12 @@ const XKB_X11_SYMBOLS: &[&CStr] = &[
     c"xkb_x11_state_new_from_device",
 ];
 
+/// Dedicated token proving `DL_LOCK` (not an arbitrary `Mutex<()>`) is held.
+struct DlLock;
+
 /// Serialises `dlopen`/`dlsym`/`dlerror` calls (cheap: runs at most once at startup, and keeps
 /// parallel unit tests free of `dlerror` races on any libc where `dlerror` is not thread-local).
-static DL_LOCK: Mutex<()> = Mutex::new(());
+static DL_LOCK: Mutex<DlLock> = Mutex::new(DlLock);
 
 /// RAII wrapper around a non-null `dlopen` handle so it is always closed on exit.
 struct DlHandle(*mut c_void);
@@ -102,7 +105,7 @@ fn probe_libraries(libraries: &[&CStr], symbols: &[&CStr]) -> Result<(), String>
     Err(first_error.unwrap_or_else(|| "library not found".to_owned()))
 }
 
-fn probe_one(lib: &CStr, symbols: &[&CStr], lock: &MutexGuard<'_, ()>) -> Result<(), String> {
+fn probe_one(lib: &CStr, symbols: &[&CStr], lock: &MutexGuard<'_, DlLock>) -> Result<(), String> {
     // SAFETY: `lib` is a valid NUL-terminated C string; `lock` proves `DL_LOCK` is held across
     // `dlerror`, `dlopen`, and `dlsym`.
     let handle = unsafe {
@@ -133,7 +136,7 @@ fn probe_one(lib: &CStr, symbols: &[&CStr], lock: &MutexGuard<'_, ()>) -> Result
 
 /// SAFETY: Caller must call immediately after a failing `dlopen`/`dlsym` while holding `DL_LOCK`
 /// (enforced by `_lock`).
-unsafe fn last_dlerror(_lock: &MutexGuard<'_, ()>) -> Option<String> {
+unsafe fn last_dlerror(_lock: &MutexGuard<'_, DlLock>) -> Option<String> {
     let ptr = unsafe { libc::dlerror() };
     if ptr.is_null() {
         None
@@ -148,7 +151,7 @@ unsafe fn last_dlerror(_lock: &MutexGuard<'_, ()>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{XKB_X11_SYMBOLS, format_error, needs_x11_xkb, probe_libraries};
+    use super::{XKB_X11_LIBRARIES, XKB_X11_SYMBOLS, format_error, needs_x11_xkb, probe_libraries};
 
     #[test]
     fn backend_selection_matches_winit() {
@@ -181,6 +184,20 @@ mod tests {
             err.contains("libnonexistent_river_xkb_test_0.so.0"),
             "error should report the primary SONAME failure: {err}"
         );
+        assert_eq!(
+            probe_libraries(&[], XKB_X11_SYMBOLS).unwrap_err(),
+            "library not found"
+        );
+    }
+
+    #[test]
+    fn host_libxkbcommon_x11_exposes_all_required_symbols_when_installed() {
+        // When the host has libxkbcommon-x11 installed, verify all 4 symbol names in
+        // XKB_X11_SYMBOLS resolve cleanly (catching typos in symbols[1..]).
+        if probe_libraries(XKB_X11_LIBRARIES, &[]).is_ok() {
+            probe_libraries(XKB_X11_LIBRARIES, XKB_X11_SYMBOLS)
+                .expect("installed libxkbcommon-x11 must expose all XKB_X11_SYMBOLS");
+        }
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

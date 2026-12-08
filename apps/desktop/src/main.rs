@@ -361,20 +361,12 @@ fn tell_user(line: &str) {
     if !std::io::stderr().is_terminal() {
         // Fail closed for XDG servers that parse Pango markup (matches `notify::xdg`), and bound
         // the D-Bus call so a missing or stalled notification daemon cannot hang process exit.
-        let body = line
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("river-tell-user".into())
-            .spawn(move || {
-                let mut note = notify_rust::Notification::new();
-                note.appname("River").summary("River").body(&body);
-                let _ = note.show();
-                let _ = tx.send(());
-            });
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let body = escape_xdg_markup(line);
+        let _ = run_bounded(std::time::Duration::from_secs(2), move || {
+            let mut note = notify_rust::Notification::new();
+            note.appname("River").summary("River").body(&body);
+            let _ = note.show();
+        });
     }
     #[cfg(windows)]
     {
@@ -385,6 +377,33 @@ fn tell_user(line: &str) {
             .app_id("org.freenet.River");
         let _ = note.show();
     }
+}
+
+/// Escape characters that XDG notification daemons (such as dunst) interpret as Pango markup.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn escape_xdg_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Run `f` on a detached helper thread and wait up to `timeout` for it to finish.
+/// Returns `true` if `f` completed before the deadline, `false` if it timed out, panicked, or the
+/// thread could not be spawned.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn run_bounded(timeout: std::time::Duration, f: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("river-tell-user".into())
+        .spawn(move || {
+            f();
+            let _ = tx.send(());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(timeout).is_ok()
 }
 
 /// A line on stderr, which may not exist (a closed stream must not panic).
@@ -448,5 +467,36 @@ mod tests {
                 OsString::from("--help"),
             ]));
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn escape_xdg_markup_escapes_ampersands_before_angle_brackets() {
+        assert_eq!(
+            super::escape_xdg_markup("a & <b> <c>"),
+            "a &amp; &lt;b&gt; &lt;c&gt;"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn run_bounded_returns_true_when_fast_and_false_on_timeout() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        assert!(super::run_bounded(Duration::from_secs(1), || {}));
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let completed = super::run_bounded(Duration::from_millis(30), move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        assert!(!completed, "blocking work must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout must return promptly, took {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
     }
 }
