@@ -254,7 +254,10 @@ mod crlf_tests {
         let lf = "pub const A: u32 = 1;\npub fn f() -> u32 {\n    A\n}\n";
         let crlf = lf.replace('\n', "\r\n");
         for head in ["pub const A", "pub fn f"] {
-            assert_eq!(super::tests::item(&crlf, head), super::tests::item(lf, head));
+            assert_eq!(
+                super::tests::item(&crlf, head),
+                super::tests::item(lf, head)
+            );
         }
     }
 }
