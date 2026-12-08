@@ -314,16 +314,24 @@ pub fn MentionDropdown(
                     key: "{river_core::mention::member_id_to_hex(id)}",
                     r#type: "button",
                     role: "option",
+                    tabindex: "-1",
                     "aria-selected": if i == selected { "true" } else { "false" },
                     class: format!(
                         "w-full text-left px-3 py-2 text-sm flex items-baseline justify-between gap-2 {}",
                         if i == selected { "bg-accent/15 text-accent" } else { "text-text hover:bg-surface" }
                     ),
-                    // Use mousedown + preventDefault so the textarea
-                    // doesn't blur before the selection is applied.
+                    // Use mousedown + preventDefault so mouse clicks don't blur
+                    // the textarea before selection, plus an onclick fallback
+                    // for screen-reader browse-mode / synthetic click activation.
                     onmousedown: move |evt| {
                         evt.prevent_default();
                         on_pick.call(i);
+                    },
+                    onclick: move |evt| {
+                        evt.prevent_default();
+                        if mention.peek().is_some() {
+                            on_pick.call(i);
+                        }
                     },
                     span { class: "font-medium truncate min-w-0 flex-1", "@{name}" }
                     // Show the member id only when another shown candidate shares
@@ -439,5 +447,36 @@ mod tests {
         let (at, q) = detect_mention_query(s, caret).unwrap();
         assert_eq!(&s[at..at + 1], "@");
         assert_eq!(q, "bo");
+    }
+
+    #[test]
+    fn active_option_id_handles_empty_in_bounds_and_clamped_selection() {
+        assert_eq!(active_option_id("lb", &None), None);
+        let empty = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![],
+            selected: 0,
+        });
+        assert_eq!(active_option_id("lb", &empty), None);
+
+        let two = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![(mid(1), "Alice".into()), (mid(2), "Bob".into())],
+            selected: 1,
+        });
+        assert_eq!(active_option_id("lb", &two), Some("lb-opt-1".to_string()));
+
+        let clamped = Some(MentionAutocomplete {
+            anchor: 0,
+            query_end: 1,
+            candidates: vec![(mid(1), "Alice".into()), (mid(2), "Bob".into())],
+            selected: 99,
+        });
+        assert_eq!(
+            active_option_id("lb", &clamped),
+            Some("lb-opt-1".to_string())
+        );
     }
 }

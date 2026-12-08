@@ -534,7 +534,6 @@ pub fn MessageInput(
                             role: "combobox",
                             "aria-autocomplete": "list",
                             "aria-haspopup": "listbox",
-                            "aria-multiline": "true",
                             "aria-expanded": if mention_open { "true" } else { "false" },
                             "aria-controls": if mention_open { Some("message-input-mention-listbox") } else { None },
                             "aria-activedescendant": mention_active_desc,
@@ -597,7 +596,12 @@ pub fn MessageInput(
                                     evt.prevent_default();
                                     on_request_edit_last.call(());
                                 }
-                            }
+                            },
+                            onfocusout: move |_| {
+                                if mention.peek().is_some() {
+                                    crate::util::defer(move || mention.set(None));
+                                }
+                            },
                         }
                         // Byte counter — shown when approaching the limit (>80%).
                         // Counts ENCODED bytes (what the contract enforces), so

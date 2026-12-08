@@ -759,6 +759,7 @@ pub fn RoomList() -> Element {
                                     // name can't squash it.
                                     if unread > 0 {
                                         span {
+                                            role: "img",
                                             class: if is_current {
                                                 "ml-2 flex-shrink-0 inline-flex md:hidden items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
                                             } else {

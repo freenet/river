@@ -8,7 +8,7 @@ use crate::components::direct_messages::{open_dm_thread, open_invite_via_dm_pick
 use crate::components::icons::{
     line_icon, CROWN_ICON_PATH, JOIN_ICON_PATH, KEY_ICON_PATH, SHIELD_ICON_PATH,
 };
-use crate::components::members::member_info_modal::ban_button::BanButton;
+use crate::components::members::member_info_modal::ban_button::{BanButton, BanConfirmationModal};
 use crate::components::members::member_info_modal::deputy_button::DeputyButton;
 use crate::components::members::member_info_modal::invited_by_field::InvitedByField;
 use crate::components::members::member_info_modal::nickname_field::NicknameField;
@@ -111,11 +111,30 @@ pub fn MemberInfoModal() -> Element {
     // Memoized values
     let owner_key_signal = use_memo(move || CURRENT_ROOM.read().owner_key);
 
+    // Track which member (if any) has Confirm Ban open so the confirmation
+    // dialog renders as a sibling outside `#member-info-backdrop` instead of
+    // nesting `role="dialog" aria-modal="true"`.
+    let mut confirm_ban_member: Signal<Option<MemberId>> = use_signal(|| None);
+
+    // Every hook stays above the early `current_room_data` return below so
+    // hook count and order never change between renders.
+    let on_close_member_info = use_callback(move |_| {
+        crate::util::defer(move || {
+            MEMBER_INFO_MODAL.with_mut(|signal| {
+                signal.member = None;
+            });
+        });
+    });
+
     // Move focus to the modal backdrop after DOM flush whenever the displayed
     // member opens or switches (e.g. via `InvitedByField`), so Escape always
     // dismisses the modal instead of stranding focus on `document.body`.
     use_effect(move || {
-        if MEMBER_INFO_MODAL.read().member.is_some() {
+        let current = MEMBER_INFO_MODAL.read().member;
+        if *confirm_ban_member.peek() != current {
+            confirm_ban_member.set(None);
+        }
+        if current.is_some() {
             focus_member_info_backdrop();
         }
     });
@@ -160,13 +179,6 @@ pub fn MemberInfoModal() -> Element {
     // viewer-relative 🛡 — and each degrades to its "not me" / unavailable
     // answer below, the same way the member-list row does.
     let self_member_id = SelfMemberId(self_member_id());
-    let on_close_member_info = use_callback(move |_| {
-        crate::util::defer(move || {
-            MEMBER_INFO_MODAL.with_mut(|signal| {
-                signal.member = None;
-            });
-        });
-    });
 
     // Count rooms other than the current one — used to gate the
     // "Share invite" button so it doesn't lead to an empty picker
@@ -858,16 +870,7 @@ pub fn MemberInfoModal() -> Element {
                                                 key: "{member_key}",
                                                 member_to_ban: member_id,
                                                 can_ban: can_ban,
-                                                // The DECRYPTED, sanitised name — the same
-                                                // value `DeputyButton` gets. This used to
-                                                // pass the raw `SealedBytes`, which Dioxus
-                                                // silently coerced through `Display` (i.e.
-                                                // `to_string_lossy`): the ban dialog showed
-                                                // an unsanitised nickname in the one place
-                                                // a moderator is judging authority, and
-                                                // showed "[Encrypted: N bytes, vN]" instead
-                                                // of a name in private rooms.
-                                                nickname: target_nickname.clone(),
+                                                confirm_ban_member,
                                             }
                                         }
                                     }
@@ -898,6 +901,18 @@ pub fn MemberInfoModal() -> Element {
                         onclick: handle_close_modal,
                         span { "aria-hidden": "true", "✕" }
                     }
+                }
+            }
+            if member_id != self_member_id
+                && ban_refusal.is_none()
+                && can_ban
+                && confirm_ban_member.read().as_ref() == Some(&member_id)
+            {
+                BanConfirmationModal {
+                    member_to_ban: member_id,
+                    // The DECRYPTED, sanitised name — same value `DeputyButton` gets.
+                    nickname: target_nickname.clone(),
+                    confirm_ban_member,
                 }
             }
         }

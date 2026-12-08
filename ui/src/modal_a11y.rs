@@ -4,61 +4,163 @@
 //!   `Confirm Ban` or `InviteViaDmPickerModal` over `MemberInfoModal`, or
 //!   `Confirm delete` over `DmThreadModal`) route `Escape` and `Tab`/`Shift+Tab`
 //!   trapping strictly to the topmost open dialog.
-//! - Honors `ev.default_prevented()` and `!ev.repeat()` on `Escape`, and
-//!   dispatches `on_close` through `crate::util::defer` (respecting River's
-//!   Dioxus WASM signal-safety rules) while guarding against invoking a dropped
-//!   handler after unmount.
+//! - Honors `ev.default_prevented()`, `!ev.repeat()`, and unmodified keys on
+//!   `Escape`, and dispatches `on_close` through `crate::util::defer`
+//!   (respecting River's Dioxus WASM signal-safety rules) while guarding
+//!   against invoking a dropped handler after unmount.
 //! - Moves initial focus into the dialog container (`tabindex="-1"`) on mount
-//!   unless a descendant already holds focus.
+//!   using `preventScroll: true` unless a descendant already holds focus.
 //! - Traps `Tab`/`Shift+Tab` within rendered focusable descendants (including
-//!   `<summary>`, excluding `display: none` ancestors and collapsed `<details>`
-//!   bodies, and catching disabled/non-tabbable active elements).
-//! - Restores focus to the triggering control on unmount if it is still
-//!   connected, enabled, and rendered.
+//!   `<summary>`, excluding disabled controls, `[aria-hidden="true"]` /
+//!   `[inert]` / `fieldset[disabled]` subtrees, `display: none` ancestors, and
+//!   collapsed `<details>` bodies, and catching disabled/non-tabbable active
+//!   elements).
+//! - Restores focus to the triggering control (or inherited outer opener if
+//!   stacked modals closed simultaneously) after DOM flush via
+//!   `crate::util::defer`, with `preventScroll: true`, and ONLY when this
+//!   dialog was topmost and no newer dialog opened above it in the meantime.
 
 use dioxus::prelude::*;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod stack {
-    use std::cell::{Cell, RefCell};
+    #[cfg(target_arch = "wasm32")]
+    use std::cell::RefCell;
 
+    pub(super) struct StackEntry<T> {
+        pub(super) token: u64,
+        pub(super) openers: Vec<T>,
+    }
+
+    /// Outcome of popping `token` from a dialog stack.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct PopRestore<T> {
+        /// The token that sits on top of the stack immediately after this pop
+        /// (`None` if the stack is now empty). Focus restoration only runs if
+        /// the stack top still equals `expected_top` after DOM flush.
+        pub(super) expected_top: Option<u64>,
+        /// Candidate openers in priority order (this dialog's opener first,
+        /// followed by any fallback openers inherited from lower dialogs that
+        /// closed while this dialog was above them).
+        pub(super) openers: Vec<T>,
+    }
+
+    pub(super) struct DialogStack<T> {
+        next_token: u64,
+        entries: Vec<StackEntry<T>>,
+    }
+
+    impl<T> DialogStack<T> {
+        pub(super) const fn new() -> Self {
+            Self {
+                next_token: 1,
+                entries: Vec::new(),
+            }
+        }
+
+        pub(super) fn push(&mut self, opener: Option<T>) -> u64 {
+            let token = self.next_token;
+            self.next_token += 1;
+            let mut openers = Vec::new();
+            if let Some(op) = opener {
+                openers.push(op);
+            }
+            self.entries.push(StackEntry { token, openers });
+            token
+        }
+
+        pub(super) fn top(&self) -> Option<u64> {
+            self.entries.last().map(|e| e.token)
+        }
+
+        pub(super) fn is_topmost(&self, token: u64) -> bool {
+            self.top() == Some(token)
+        }
+
+        /// Pop `token` from the stack.
+        ///
+        /// - If `token` was topmost, returns `Some(PopRestore)` so the caller
+        ///   can restore focus after DOM flush.
+        /// - If `token` was NOT topmost (e.g. `JoinWithCodeModal` closing right
+        ///   after `ReceiveInvitationModal` mounted on top, or an outer modal
+        ///   dropping before its stacked child in the same render pass), this
+        ///   transfers `token`'s openers to the next dialog above it as
+        ///   fallbacks and returns `None` so focus is NOT stolen from the
+        ///   active top dialog.
+        pub(super) fn pop(&mut self, token: u64) -> Option<PopRestore<T>> {
+            let idx = self.entries.iter().position(|e| e.token == token)?;
+            let was_topmost = idx + 1 == self.entries.len();
+            let removed = self.entries.remove(idx);
+            if was_topmost {
+                Some(PopRestore {
+                    expected_top: self.top(),
+                    openers: removed.openers,
+                })
+            } else {
+                // Transfer removed dialog's openers to the dialog immediately
+                // above it (now at `idx`) so if that dialog's own opener was
+                // inside `removed` and gets detached, focus still falls back
+                // cleanly when the upper dialog closes.
+                if let Some(above) = self.entries.get_mut(idx) {
+                    above.openers.extend(removed.openers);
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn should_handle_escape(repeat: bool, ctrl: bool, alt: bool, meta: bool) -> bool {
+        !repeat && !ctrl && !alt && !meta
+    }
+
+    #[cfg(target_arch = "wasm32")]
     thread_local! {
-        static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
-        static DIALOG_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        static DIALOG_STACK: RefCell<DialogStack<web_sys::HtmlElement>> =
+            const { RefCell::new(DialogStack::new()) };
     }
 
-    pub(super) fn push_dialog() -> u64 {
-        let token = NEXT_TOKEN.with(|n| {
-            let cur = n.get();
-            n.set(cur + 1);
-            cur
-        });
-        DIALOG_STACK.with(|s| s.borrow_mut().push(token));
-        token
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn push_dialog(opener: Option<web_sys::HtmlElement>) -> u64 {
+        DIALOG_STACK.with(|s| s.borrow_mut().push(opener))
     }
 
-    pub(super) fn pop_dialog(token: u64) {
-        DIALOG_STACK.with(|s| s.borrow_mut().retain(|&t| t != token));
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn pop_dialog(token: u64) -> Option<PopRestore<web_sys::HtmlElement>> {
+        DIALOG_STACK.with(|s| s.borrow_mut().pop(token))
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub(super) fn is_topmost(token: u64) -> bool {
-        DIALOG_STACK.with(|s| s.borrow().last().copied() == Some(token))
+        DIALOG_STACK.with(|s| s.borrow().is_topmost(token))
     }
 
-    pub(super) fn should_handle_escape(repeat: bool, blocked: bool) -> bool {
-        !repeat && !blocked
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn top() -> Option<u64> {
+        DIALOG_STACK.with(|s| s.borrow().top())
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn focus_no_scroll(el: &web_sys::HtmlElement) {
+    let opts = web_sys::FocusOptions::new();
+    opts.set_prevent_scroll(true);
+    let _ = el.focus_with_options(&opts);
+}
+
 /// Check whether `el` is visually rendered and reachable for keyboard focus
-/// (neither `hidden`, `aria-hidden="true"`, `[inert]/[hidden]` ancestor,
-/// `display: none` on self or any ancestor, `visibility: hidden`/`collapse`,
-/// nor inside a collapsed `<details>` body).
+/// (neither `disabled`, `hidden`, inside `[inert]` / `[hidden]` /
+/// `[aria-hidden="true"]` / `fieldset[disabled]`, `display: none` on self or
+/// any ancestor, `visibility: hidden`/`collapse`, nor inside a collapsed
+/// `<details>` body).
 #[cfg(target_arch = "wasm32")]
 fn is_element_rendered(win: &web_sys::Window, el: &web_sys::HtmlElement) -> bool {
     if el.hidden()
-        || el.get_attribute("aria-hidden").as_deref() == Some("true")
-        || el.closest("[inert], [hidden]").ok().flatten().is_some()
+        || el.has_attribute("disabled")
+        || el
+            .closest("[inert], [hidden], [aria-hidden=\"true\"], fieldset[disabled]")
+            .ok()
+            .flatten()
+            .is_some()
     {
         return false;
     }
@@ -98,21 +200,21 @@ fn is_element_rendered(win: &web_sys::Window, el: &web_sys::HtmlElement) -> bool
 pub(crate) fn DialogA11yGuard(
     dialog_id: String,
     #[props(default)] on_close: Option<EventHandler<()>>,
-    #[props(default)] escape_blocked: Option<Signal<bool>>,
+    #[props(default = true)] restore_focus: bool,
 ) -> Element {
-    use_dialog_a11y(dialog_id, on_close, escape_blocked);
+    use_dialog_a11y(dialog_id, on_close, restore_focus);
     rsx! {}
 }
 
 pub(crate) fn use_dialog_a11y(
     dialog_id: impl Into<String>,
     on_close: Option<EventHandler<()>>,
-    escape_blocked: Option<Signal<bool>>,
+    restore_focus: bool,
 ) {
     let dialog_id = dialog_id.into();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (dialog_id, on_close, escape_blocked);
+        let _ = (dialog_id, on_close, restore_focus);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -122,14 +224,23 @@ pub(crate) fn use_dialog_a11y(
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
+        const FOCUSABLE_SELECTOR: &str = "button:not([disabled]), \
+             a[href], \
+             summary, \
+             input:not([disabled]):not([type=\"hidden\"]), \
+             textarea:not([disabled]), \
+             select:not([disabled]), \
+             [tabindex]:not([tabindex=\"-1\"])";
+
         type KeydownClosure = Closure<dyn FnMut(web_sys::KeyboardEvent)>;
         type KeydownListenerSlot = Rc<RefCell<Option<KeydownClosure>>>;
+        type LatestProps = Rc<RefCell<(String, Option<EventHandler<()>>, bool)>>;
 
-        let (token, opener, alive, escape_in_flight): (
+        let (token, alive, escape_in_flight, latest_props): (
             u64,
-            Option<web_sys::HtmlElement>,
             Rc<Cell<bool>>,
             Rc<Cell<bool>>,
+            LatestProps,
         ) = use_hook(|| {
             let active = web_sys::window().and_then(|w| w.document()).and_then(|d| {
                 let el = d.active_element()?;
@@ -143,32 +254,38 @@ pub(crate) fn use_dialog_a11y(
                     el.dyn_into::<web_sys::HtmlElement>().ok()
                 }
             });
-            let tok = stack::push_dialog();
+            let tok = stack::push_dialog(active);
             (
                 tok,
-                active,
                 Rc::new(Cell::new(true)),
                 Rc::new(Cell::new(false)),
+                Rc::new(RefCell::new((dialog_id.clone(), on_close, restore_focus))),
             )
         });
+
+        // Keep `dialog_id`, `on_close`, and `restore_focus` current on every
+        // render so the window keydown listener and drop hook never observe
+        // stale or dropped values.
+        *latest_props.borrow_mut() = (dialog_id.clone(), on_close, restore_focus);
 
         // Move initial focus into the dialog container on first mount if a
         // descendant did not already claim focus (e.g. via `onmounted`).
         let mut did_initial_focus = use_signal(|| false);
-        let effect_dialog_id = dialog_id.clone();
+        let effect_props = latest_props.clone();
         use_effect(move || {
             if *did_initial_focus.peek() {
                 return;
             }
+            let current_dialog_id = effect_props.borrow().0.clone();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                if let Some(dialog) = doc.get_element_by_id(&effect_dialog_id) {
+                if let Some(dialog) = doc.get_element_by_id(&current_dialog_id) {
                     did_initial_focus.set(true);
                     let active_in_dialog = doc
                         .active_element()
                         .is_some_and(|a| dialog.contains(Some(a.as_ref())));
                     if !active_in_dialog {
                         if let Ok(dlg_html) = dialog.dyn_into::<web_sys::HtmlElement>() {
-                            let _ = dlg_html.focus();
+                            focus_no_scroll(&dlg_html);
                         }
                     }
                 }
@@ -177,18 +294,9 @@ pub(crate) fn use_dialog_a11y(
 
         let alive_for_key = alive.clone();
         let escape_in_flight_for_key = escape_in_flight.clone();
+        let props_for_key = latest_props.clone();
         let listener_slot: KeydownListenerSlot = use_hook(|| {
             let slot: KeydownListenerSlot = Rc::new(RefCell::new(None));
-            let listener_dialog_id = dialog_id.clone();
-            let selector = format!(
-                "#{listener_dialog_id} button:not([disabled]), \
-                 #{listener_dialog_id} a[href], \
-                 #{listener_dialog_id} summary, \
-                 #{listener_dialog_id} input:not([disabled]):not([type=\"hidden\"]), \
-                 #{listener_dialog_id} textarea:not([disabled]), \
-                 #{listener_dialog_id} select:not([disabled]), \
-                 #{listener_dialog_id} [tabindex]:not([tabindex=\"-1\"])"
-            );
 
             let closure = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
                 if ev.is_composing() || ev.default_prevented() || !stack::is_topmost(token) {
@@ -196,18 +304,26 @@ pub(crate) fn use_dialog_a11y(
                 }
                 let key = ev.key();
                 if key == "Escape" {
-                    let blocked = escape_blocked
-                        .is_some_and(|sig| sig.try_peek().map(|v| *v).unwrap_or(false));
-                    if stack::should_handle_escape(ev.repeat(), blocked) {
-                        if let Some(handler) = on_close {
+                    if stack::should_handle_escape(
+                        ev.repeat(),
+                        ev.ctrl_key(),
+                        ev.alt_key(),
+                        ev.meta_key(),
+                    ) {
+                        let has_handler = props_for_key.borrow().1.is_some();
+                        if has_handler {
                             ev.prevent_default();
                             if !escape_in_flight_for_key.replace(true) {
                                 let alive_deferred = alive_for_key.clone();
                                 let inflight_deferred = escape_in_flight_for_key.clone();
+                                let props_deferred = props_for_key.clone();
                                 crate::util::defer(move || {
                                     inflight_deferred.set(false);
                                     if alive_deferred.get() {
-                                        handler.call(());
+                                        let handler = props_deferred.borrow().1;
+                                        if let Some(handler) = handler {
+                                            handler.call(());
+                                        }
                                     }
                                 });
                             }
@@ -224,10 +340,11 @@ pub(crate) fn use_dialog_a11y(
                 let Some(doc) = win.document() else {
                     return;
                 };
-                let Some(dialog) = doc.get_element_by_id(&listener_dialog_id) else {
+                let current_dialog_id = props_for_key.borrow().0.clone();
+                let Some(dialog) = doc.get_element_by_id(&current_dialog_id) else {
                     return;
                 };
-                let Ok(nodes) = doc.query_selector_all(&selector) else {
+                let Ok(nodes) = dialog.query_selector_all(FOCUSABLE_SELECTOR) else {
                     return;
                 };
                 let mut focusables: Vec<web_sys::HtmlElement> = Vec::new();
@@ -247,7 +364,7 @@ pub(crate) fn use_dialog_a11y(
                 if focusables.is_empty() {
                     ev.prevent_default();
                     if let Ok(dlg) = dialog.dyn_into::<web_sys::HtmlElement>() {
-                        let _ = dlg.focus();
+                        focus_no_scroll(&dlg);
                     }
                     return;
                 }
@@ -299,7 +416,6 @@ pub(crate) fn use_dialog_a11y(
 
         use_drop(move || {
             alive.set(false);
-            stack::pop_dialog(token);
             if let Some(closure) = listener_slot.borrow_mut().take() {
                 if let Some(win) = web_sys::window() {
                     let _ = win.remove_event_listener_with_callback(
@@ -308,13 +424,29 @@ pub(crate) fn use_dialog_a11y(
                     );
                 }
             }
-            if let Some(el) = opener {
-                if el.is_connected() {
-                    if let Some(win) = web_sys::window() {
-                        if !el.has_attribute("disabled") && is_element_rendered(&win, &el) {
-                            let _ = el.focus();
+            let should_restore = latest_props.borrow().2;
+            if let Some(restore) = stack::pop_dialog(token) {
+                if should_restore && !restore.openers.is_empty() {
+                    // Defer until after Dioxus flushes DOM removals so controls
+                    // detached in the same render pass (e.g. closing both
+                    // `MemberInfoModal` and `InviteViaDmPickerModal` at once)
+                    // report `is_connected() == false` and fall back cleanly to
+                    // the outer opener, and a newly opened dialog on top is
+                    // never stolen from.
+                    crate::util::defer(move || {
+                        if stack::top() != restore.expected_top {
+                            return;
                         }
-                    }
+                        let Some(win) = web_sys::window() else {
+                            return;
+                        };
+                        for el in restore.openers {
+                            if el.is_connected() && is_element_rendered(&win, &el) {
+                                focus_no_scroll(&el);
+                                break;
+                            }
+                        }
+                    });
                 }
             }
         });
@@ -323,44 +455,79 @@ pub(crate) fn use_dialog_a11y(
 
 #[cfg(test)]
 mod tests {
-    use super::stack;
+    use super::stack::{self, DialogStack, PopRestore};
 
     #[test]
     fn stacked_dialogs_route_only_to_topmost_and_pop_cleanly() {
-        let outer = stack::push_dialog();
-        assert!(stack::is_topmost(outer));
+        let mut s: DialogStack<&str> = DialogStack::new();
+        let outer = s.push(Some("member-row"));
+        assert!(s.is_topmost(outer));
 
-        let inner = stack::push_dialog();
-        assert!(!stack::is_topmost(outer));
-        assert!(stack::is_topmost(inner));
+        let inner = s.push(Some("ban-button"));
+        assert!(!s.is_topmost(outer));
+        assert!(s.is_topmost(inner));
 
-        stack::pop_dialog(inner);
-        assert!(stack::is_topmost(outer));
-        assert!(!stack::is_topmost(inner));
+        let restore_inner = s.pop(inner);
+        assert_eq!(
+            restore_inner,
+            Some(PopRestore {
+                expected_top: Some(outer),
+                openers: vec!["ban-button"],
+            })
+        );
+        assert!(s.is_topmost(outer));
+        assert!(!s.is_topmost(inner));
 
-        stack::pop_dialog(outer);
-        assert!(!stack::is_topmost(outer));
+        let restore_outer = s.pop(outer);
+        assert_eq!(
+            restore_outer,
+            Some(PopRestore {
+                expected_top: None,
+                openers: vec!["member-row"],
+            })
+        );
+        assert_eq!(s.top(), None);
     }
 
     #[test]
-    fn out_of_order_and_unknown_pops_preserve_topmost() {
-        let outer = stack::push_dialog();
-        let inner = stack::push_dialog();
-        stack::pop_dialog(u64::MAX);
-        assert!(stack::is_topmost(inner));
-        stack::pop_dialog(outer);
-        assert!(stack::is_topmost(inner));
-        stack::pop_dialog(outer);
-        assert!(stack::is_topmost(inner));
-        stack::pop_dialog(inner);
-        assert!(!stack::is_topmost(inner));
+    fn non_topmost_pop_does_not_steal_focus_and_transfers_fallback_opener() {
+        // Models JoinWithCodeModal -> ReceiveInvitationModal handoff AND
+        // simultaneous MemberInfoModal + InviteViaDmPickerModal close.
+        let mut s: DialogStack<&str> = DialogStack::new();
+        let lower = s.push(Some("sidebar-button"));
+        let upper = s.push(Some("button-inside-lower"));
+
+        // Unknown pop is a no-op.
+        assert_eq!(s.pop(u64::MAX), None);
+        assert!(s.is_topmost(upper));
+
+        // Lower unmounts while upper is still active on top: MUST return None
+        // (do not steal focus from upper) and transfer its opener as fallback.
+        assert_eq!(s.pop(lower), None);
+        assert!(s.is_topmost(upper));
+
+        // Duplicate pop of lower is a no-op.
+        assert_eq!(s.pop(lower), None);
+        assert!(s.is_topmost(upper));
+
+        // When upper later closes, its own opener is tried first, then lower's
+        // inherited opener if upper's opener was detached with lower.
+        assert_eq!(
+            s.pop(upper),
+            Some(PopRestore {
+                expected_top: None,
+                openers: vec!["button-inside-lower", "sidebar-button"],
+            })
+        );
+        assert_eq!(s.top(), None);
     }
 
     #[test]
-    fn escape_gating_blocks_repeat_and_inflight_work() {
-        assert!(stack::should_handle_escape(false, false));
-        assert!(!stack::should_handle_escape(true, false));
-        assert!(!stack::should_handle_escape(false, true));
-        assert!(!stack::should_handle_escape(true, true));
+    fn escape_gating_blocks_repeat_and_modified_keys() {
+        assert!(stack::should_handle_escape(false, false, false, false));
+        assert!(!stack::should_handle_escape(true, false, false, false));
+        assert!(!stack::should_handle_escape(false, true, false, false));
+        assert!(!stack::should_handle_escape(false, false, true, false));
+        assert!(!stack::should_handle_escape(false, false, false, true));
     }
 }

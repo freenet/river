@@ -1,6 +1,5 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import {
-  clickFooter,
   committedRow,
   keyboardFocus,
   memberRows,
@@ -8,7 +7,6 @@ import {
   panicsOf,
   selectListedRoom,
   selectRoom,
-  submitMessage,
   waitForApp,
 } from "./example-room";
 import { INVITATION_CODE } from "./dialog-cases";
@@ -36,6 +34,24 @@ async function expectDialogSemantics(dialog: Locator, expectedTitle: RegExp | st
   const titleEl = dialog.locator(`#${labelledBy}`);
   await expect(titleEl).toHaveCount(1);
   await expect(titleEl).toContainText(expectedTitle);
+
+  // Every <label> inside the dialog must either wrap a form control or reference
+  // an existing form control id via `for` (zero orphaned <label> elements).
+  const orphanedLabels = await dialog.evaluate((dlg) => {
+    const bad: string[] = [];
+    for (const lbl of Array.from(dlg.querySelectorAll("label"))) {
+      const forId = lbl.getAttribute("for");
+      if (forId) {
+        if (!document.getElementById(forId)) {
+          bad.push(`for="${forId}" missing target (${lbl.textContent?.trim()})`);
+        }
+      } else if (!lbl.querySelector("input, textarea, select")) {
+        bad.push(`unassociated label (${lbl.textContent?.trim()})`);
+      }
+    }
+    return bad;
+  });
+  expect(orphanedLabels, "dialog must not contain orphaned <label> elements").toEqual([]);
 }
 
 async function expectFocusTrappedInDialog(page: Page, dialog: Locator) {
@@ -113,12 +129,20 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await waitForApp(page);
     await selectRoom(page, "Your Private Room");
 
-    // 1. Landmarks: single <main> and two named <aside> regions (Rooms & Members).
-    await expect(page.locator("main")).toHaveCount(1);
+    // 1. Landmarks: single named <main> and two named <aside> regions (Rooms & Members).
+    const mainLandmark = page.locator("main");
+    await expect(mainLandmark).toHaveCount(1);
+    await expect(mainLandmark).toHaveAttribute("aria-label", "Conversation");
     const roomsAside = page.locator('aside[data-testid="rooms-rail"]');
     await expect(roomsAside).toHaveAttribute("aria-label", "Rooms");
     const membersAside = page.locator('aside[data-testid="members-rail"]');
     await expect(membersAside).toHaveAttribute("aria-label", "Members");
+
+    // Unread badge uses explicit role="img" so its aria-label is valid ARIA 1.2.
+    const unreadBadge = page.getByTestId("room-unread-badge").first();
+    await expect(unreadBadge).toBeVisible();
+    await expect(unreadBadge).toHaveAttribute("role", "img");
+    await expect(unreadBadge).toHaveAttribute("aria-label", /unread/i);
 
     // 2. Icon-only badges use explicit role="img" (not aria-label on role-less <span>).
     const ownerBadge = page.getByTestId("member-list-owner").first();
@@ -297,13 +321,15 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await expect(memberDialog.getByLabel("Verifying key", { exact: true })).toBeVisible();
     await expectFocusTrappedInDialog(page, memberDialog);
 
-    // Open stacked Confirm Ban over MemberInfoModal: first Escape closes ONLY Confirm Ban.
+    // Open stacked Confirm Ban over MemberInfoModal: Confirm Ban must be a sibling
+    // (never nested inside #member-info-backdrop) and first Escape closes ONLY Confirm Ban.
     const banBtn = memberDialog.getByRole("button", { name: "Ban User" });
     await banBtn.focus();
     await expect(banBtn).toBeFocused();
     await page.keyboard.press("Enter");
     const confirmBanDialog = page.getByRole("dialog", { name: "Confirm Ban" });
     await expectDialogSemantics(confirmBanDialog, "Confirm Ban");
+    await expect(memberDialog.locator("#confirm-ban-modal")).toHaveCount(0);
     await expectFocusTrappedInDialog(page, confirmBanDialog);
     await page.keyboard.press("Escape");
     await expect(confirmBanDialog).toHaveCount(0);
@@ -329,18 +355,33 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await expect(memberDialog).toHaveCount(0);
     await expect(otherMemberBtn).toBeFocused();
 
-    // 9. Delete Message confirmation modal: dialog ARIA, wrap trap, Escape + restore.
+    // 9. Delete Message confirmation modal: dialog ARIA, wrap trap, Escape + opener restore.
     const own = page.locator('[data-testid="message-row"][data-message-self="true"]').last();
     await own.scrollIntoViewIfNeeded();
-    await clickFooter(page, own, "message-delete-button");
+    const deleteBtn = own.getByTestId("message-delete-button");
+    await keyboardFocus(page, deleteBtn);
+    await page.keyboard.press("Enter");
     const deleteMsgDialog = page.getByRole("dialog", { name: "Delete Message?" });
     await expectDialogSemantics(deleteMsgDialog, "Delete Message?");
     await expectFocusTrappedInDialog(page, deleteMsgDialog);
     await page.keyboard.press("Escape");
     await expect(deleteMsgDialog).toHaveCount(0);
+    await expect(deleteBtn).toBeFocused();
 
-    // 10. DmThreadModal + nested Confirm Delete dialog.
+    // 10. Non-owner EditRoomModal (Team Chat Room): zero orphaned labels + disabled fields skipped.
     await selectListedRoom(page, "Team Chat Room");
+    const nonOwnerRoomInfoBtn = page.getByTestId("room-info-button");
+    await nonOwnerRoomInfoBtn.focus();
+    await expect(nonOwnerRoomInfoBtn).toBeFocused();
+    await page.keyboard.press("Enter");
+    const nonOwnerEditDialog = page.getByTestId("edit-room-modal");
+    await expectDialogSemantics(nonOwnerEditDialog, "Room Details");
+    await expectFocusTrappedInDialog(page, nonOwnerEditDialog);
+    await page.keyboard.press("Escape");
+    await expect(nonOwnerEditDialog).toHaveCount(0);
+    await expect(nonOwnerRoomInfoBtn).toBeFocused();
+
+    // 11. DmThreadModal + nested Confirm Delete dialog (stacked Escape + composer aria-label).
     await callRiverTest(page, "appendDmsForPeer", 0, 3);
     const dmRowBtn = page.locator(".dm-rail-row-btn", { hasText: "DM Test Peer" });
     await dmRowBtn.focus();
@@ -348,10 +389,49 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await page.keyboard.press("Enter");
     const dmDialog = page.getByTestId("dm-thread-panel");
     await expectDialogSemantics(dmDialog, /Direct messages with/);
+    await expect(dmDialog.getByRole("textbox", { name: /Direct message to/i })).toBeVisible();
     await expectFocusTrappedInDialog(page, dmDialog);
+
+    const dmDeleteTrigger = dmDialog.getByRole("button", { name: /delete their messages/i });
+    await dmDeleteTrigger.focus();
+    await expect(dmDeleteTrigger).toBeFocused();
+    await page.keyboard.press("Enter");
+    const dmConfirmDialog = page.getByRole("dialog", { name: /delete messages from/i });
+    await expectDialogSemantics(dmConfirmDialog, /Delete messages from/);
+    await expectFocusTrappedInDialog(page, dmConfirmDialog);
+    await page.keyboard.press("Escape");
+    await expect(dmConfirmDialog).toHaveCount(0);
+    await expect(dmDialog).toBeVisible();
+    await expect(dmDeleteTrigger).toBeFocused();
+
     await page.keyboard.press("Escape");
     await expect(dmDialog).toHaveCount(0);
     await expect(dmRowBtn).toBeFocused();
+
+    // 12. NotMemberNotification public key field is labeled in Public Discussion Room.
+    await selectListedRoom(page, "Public Discussion Room");
+    await expect(page.getByLabel("Your public key", { exact: true })).toBeVisible();
+
+    // 13. Modal-to-modal handoff: JoinWithCodeModal -> ReceiveInvitationModal must NOT
+    // steal focus back to the sidebar opener when JoinWithCodeModal unmounts.
+    const joinForHandoff = page.getByTestId("join-with-code-button");
+    await joinForHandoff.focus();
+    await page.keyboard.press("Enter");
+    const handoffJoinDialog = page.getByTestId("join-with-code-modal");
+    await expect(handoffJoinDialog).toBeVisible();
+    await handoffJoinDialog.getByRole("textbox", { name: /invite code/i }).fill(INVITATION_CODE);
+    await handoffJoinDialog.getByRole("button", { name: "Join", exact: true }).click();
+    const handoffRecvDialog = page.getByTestId("receive-invitation-modal");
+    await expectDialogSemantics(handoffRecvDialog, "Invitation Received");
+    await expect(handoffJoinDialog).toHaveCount(0);
+    await expect
+      .poll(() =>
+        handoffRecvDialog.evaluate((dlg) => {
+          const active = document.activeElement;
+          return !!active && dlg.contains(active);
+        }),
+      )
+      .toBe(true);
 
     expect(panics).toEqual([]);
   });
@@ -381,6 +461,7 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     const input = page.locator("#message-input");
     await expect(input).toHaveAttribute("role", "combobox");
     await expect(input).toHaveAttribute("aria-autocomplete", "list");
+    await expect(input).not.toHaveAttribute("aria-multiline", /.+/);
     await expect(input).toHaveAttribute("aria-expanded", "false");
     await expect(input).not.toHaveAttribute("aria-controls", /.+/);
     await expect(input).not.toHaveAttribute("aria-activedescendant", /.+/);
@@ -397,18 +478,31 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     const firstActive = await input.getAttribute("aria-activedescendant");
     expect(firstActive, "open mention combobox must expose aria-activedescendant").toBeTruthy();
     await expect(listbox.locator(`#${firstActive}[role="option"][aria-selected="true"]`)).toHaveCount(1);
+    await expect(listbox.locator(`#${firstActive}`)).toHaveAttribute("tabindex", "-1");
 
-    // ArrowDown updates aria-activedescendant to the next option.
+    // ArrowDown updates aria-activedescendant to the next option (unconditional premise).
     const optionCount = await listbox.locator('[role="option"]').count();
-    if (optionCount >= 2) {
-      await page.keyboard.press("ArrowDown");
-      const secondActive = await input.getAttribute("aria-activedescendant");
-      expect(secondActive).toBeTruthy();
-      expect(secondActive).not.toBe(firstActive);
-      await expect(listbox.locator(`#${secondActive}[role="option"][aria-selected="true"]`)).toHaveCount(1);
-    }
+    expect(optionCount, "example room must expose at least 2 mention candidates").toBeGreaterThanOrEqual(2);
+    await page.keyboard.press("ArrowDown");
+    const secondActive = await input.getAttribute("aria-activedescendant");
+    expect(secondActive).toBeTruthy();
+    expect(secondActive).not.toBe(firstActive);
+    await expect(listbox.locator(`#${secondActive}[role="option"][aria-selected="true"]`)).toHaveCount(1);
 
-    // Escape closes the dropdown and clears aria-controls / aria-activedescendant.
+    // Shift+Tab must NOT focus an option button inside the listbox and must dismiss the dropdown.
+    await page.keyboard.press("Shift+Tab");
+    await expect(input).toHaveAttribute("aria-expanded", "false");
+    const focusedInsideListbox = await page.evaluate(
+      (id) => !!document.getElementById(id)?.contains(document.activeElement),
+      controlsId,
+    );
+    expect(focusedInsideListbox).toBe(false);
+
+    // Re-open dropdown and verify Escape closes it and clears aria-controls / aria-activedescendant.
+    await input.click();
+    await input.fill("");
+    await input.type("Check @");
+    await expect(input).toHaveAttribute("aria-expanded", "true");
     await page.keyboard.press("Escape");
     await expect(input).toHaveAttribute("aria-expanded", "false");
     await expect(input).not.toHaveAttribute("aria-controls", /.+/);
@@ -452,6 +546,7 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await page.keyboard.press("Enter");
     const editBox = page.getByRole("combobox", { name: "Edit message" });
     await expect(editBox).toBeVisible();
+    await expect(editBox).not.toHaveAttribute("aria-multiline", /.+/);
     await expect(editBox).toHaveAttribute("aria-expanded", "false");
     await editBox.click();
     await editBox.type(" @");

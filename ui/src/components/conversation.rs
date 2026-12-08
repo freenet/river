@@ -2533,7 +2533,7 @@ pub fn Conversation() -> Element {
     );
 
     let on_close_delete_modal = use_callback(move |_| {
-        crate::util::defer(move || pending_delete.set(None));
+        pending_delete.set(None);
     });
 
     rsx! {
@@ -4700,7 +4700,6 @@ fn MessageGroupComponent(
                                                                     role: "combobox",
                                                                     "aria-autocomplete": "list",
                                                                     "aria-haspopup": "listbox",
-                                                                    "aria-multiline": "true",
                                                                     "aria-expanded": if edit_mention_open { "true" } else { "false" },
                                                                     "aria-controls": if edit_mention_open { Some(edit_listbox_id) } else { None },
                                                                     "aria-activedescendant": edit_active_desc,

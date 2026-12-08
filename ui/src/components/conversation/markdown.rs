@@ -4562,6 +4562,14 @@ mod tests {
             !html.contains("data-member-id"),
             "unknown short ref must not fabricate a member id: {html}"
         );
+        assert!(
+            !html.contains("role=\"button\""),
+            "unknown short ref must not expose interactive button role: {html}"
+        );
+        assert!(
+            !html.contains("tabindex=\"0\""),
+            "unknown short ref must not be keyboard-tabbable: {html}"
+        );
     }
 
     #[test]

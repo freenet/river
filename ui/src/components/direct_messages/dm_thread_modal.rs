@@ -503,6 +503,14 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
     // (#266). The confirmation gate forces a deliberate second click; the
     // primary Cancel/Esc path closes it without mutating anything.
     let mut confirm_delete_open: Signal<bool> = use_signal(|| false);
+    let on_close_dm = use_callback(move |_| {
+        crate::util::defer(move || {
+            *OPEN_DM_THREAD.write() = None;
+        });
+    });
+    let on_close_confirm_delete = use_callback(move |_| {
+        confirm_delete_open.set(false);
+    });
 
     // Every hook is above this, so each render calls the same hooks.
     let view_value = view.read();
@@ -913,15 +921,6 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
         }
     };
 
-    let on_close_dm = use_callback(move |_| {
-        crate::util::defer(move || {
-            *OPEN_DM_THREAD.write() = None;
-        });
-    });
-    let on_close_confirm_delete = use_callback(move |_| {
-        confirm_delete_open.set(false);
-    });
-
     rsx! {
         div {
             "data-testid": "dm-thread-modal",
@@ -1257,20 +1256,14 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             // `purge_thread`, which also closes this modal as its first
             // step so a failure surfaces on the underlying composer.
             //
-            // Focus + Escape handling (Codex P2 review finding on #275):
+            // Focus + stacked Escape handling (Codex P2 review finding on #275):
             //
-            // * The wrapping div has `tabindex: "0"` and grabs focus on
-            //   mount, so `onkeydown` fires regardless of which child
-            //   element (if any) currently has focus — including after
-            //   the user clicks the backdrop and unfocuses every button.
-            //   Without this, Escape only worked while Cancel/Delete
-            //   were focused, which broke after the very first backdrop
-            //   click.
-            // * `prevent_default()` on Escape stops the browser from
-            //   also closing the outer DM modal (which is what `Escape`
-            //   would do if the underlying modal had an Escape handler;
-            //   it currently doesn't, but defensive).
-            // * Mirrors `member_info_modal.rs`'s established pattern.
+            // * `DialogA11yGuard` pushes `dm-confirm-delete-modal` onto
+            //   `DIALOG_STACK` above `dm-thread-panel`, moves initial focus to
+            //   the dialog container (`tabindex="-1"`), traps Tab/Shift+Tab
+            //   within Cancel/Delete, and routes topmost-only Escape to close
+            //   this confirmation dialog without closing the outer DM thread
+            //   modal.
             if *confirm_delete_open.read() {
                 div {
                     class: "absolute inset-0 z-20 flex items-center justify-center",
@@ -1302,16 +1295,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         }
                         div { class: "flex justify-end gap-2 pt-2",
                             button {
-                                // `autofocus` doesn't actually fire inside a
-                                // dynamically-mounted Dioxus subtree (the
-                                // browser only honours it on initial page
-                                // load), so the wrapping div's
-                                // `onmounted -> set_focus` is what gets
-                                // keyboard users a safe initial focus —
-                                // Escape closes, Enter on the focused div
-                                // does nothing destructive. The Tab order
-                                // then runs div → Cancel → Delete, so a
-                                // first Tab lands on Cancel.
+                                // `DialogA11yGuard` places initial focus on the
+                                // dialog container (`tabindex="-1"`), so Escape
+                                // closes safely, Enter does nothing destructive,
+                                // and the first Tab lands on Cancel.
                                 class: "px-3 py-1.5 text-sm rounded-lg bg-surface hover:bg-surface/80 text-text transition-colors",
                                 onclick: move |_| confirm_delete_open.set(false),
                                 "Cancel"
