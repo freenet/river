@@ -136,8 +136,8 @@ export async function openRoomWithTarget(page: Page): Promise<Locator> {
   return row;
 }
 
-/// The signed message in the room history holding `text` (a pending send is
-/// a `pending-message`, not one of these).
+/// The signed message in the room history holding `text` (a send still being
+/// signed stays in the composer rather than creating a history row).
 export function committedRow(page: Page, text: string): Locator {
   return page.getByTestId("conversation-history").getByTestId("message-row").filter({ hasText: text });
 }
@@ -150,6 +150,17 @@ export async function submitMessage(page: Page, text: string): Promise<Locator> 
   await input.fill(text);
   await input.press("Enter");
   return committedRow(page, text);
+}
+
+/// `submitMessage`, then wait for the room to admit it: the message shows
+/// once in the history and the draft clears, so the next send starts from an
+/// empty composer. Returns the committed row. Tests that hold signing use
+/// `submitMessage` instead.
+export async function sendCommitted(page: Page, text: string): Promise<Locator> {
+  const row = await submitMessage(page, text);
+  await expect(row, "the room admits it once").toHaveCount(1);
+  await expect(page.getByTestId("message-input"), "the draft clears once the room admits it").toHaveValue("");
+  return row;
 }
 
 /// Focus `target` as a keyboard user would, so it is `:focus-visible`. A key

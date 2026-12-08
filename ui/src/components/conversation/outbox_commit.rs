@@ -3,7 +3,7 @@
 //! Every signal write here runs in a clean execution context (inside
 //! `crate::util::defer`), per `.claude/rules/dioxus-signal-safety.md`. The
 //! `*_now` functions write directly and must be called from a deferred
-//! closure; `retry` and `discard` defer themselves.
+//! closure; `discard` and `discard_failed_send` defer themselves.
 
 use super::outbox::{NewMessage, PendingEntry, PendingKind, SigningWork, OUTBOX};
 use crate::components::app::ROOMS;
@@ -27,22 +27,6 @@ pub(crate) fn submit_now(
     let (id, work) = OUTBOX.with_mut(|o| o.enqueue_sealed(room, kind, author_vk, messages));
     start_signing(room, id, author_vk, work, fallback_key);
     id
-}
-
-/// Sign a failed entry again. The fallback key is read afresh from `ROOMS`.
-pub(crate) fn retry(room: VerifyingKey, id: u64) {
-    crate::util::defer(move || {
-        let (fallback_key, current) = room_signing_context(&room);
-        // The fallback key is the current identity's; `sign_message_with_fallback`
-        // uses it only if it matches `author_vk`, so a row from a replaced
-        // identity cannot be signed with the new key. A private body is
-        // sealed again under the room's current secret if it has rotated.
-        if let Some((author_vk, work)) =
-            OUTBOX.with_mut(|o| o.retry(&room, id, crate::util::get_current_system_time(), current))
-        {
-            start_signing(room, id, author_vk, work, fallback_key);
-        }
-    });
 }
 
 /// The room's local fallback key and current secret (`(secret, version)`),
@@ -80,18 +64,36 @@ pub(crate) fn has_signing() -> bool {
     OUTBOX.try_read().map_or(true, |o| o.has_unsent(|_| None))
 }
 
-/// Drop everything waiting in `room`: the user left it. From a deferred
-/// closure only.
+/// Drop everything the outbox keeps for `room`: the user left it. From a
+/// deferred closure only.
+///
+/// Unconditional: a drained queue can still hold the room's sealed mark
+/// (`Outbox::may_seal_at`), so "nothing waits" is no reason to skip it. A
+/// leave is a single user action that already writes `ROOMS`, so the one
+/// extra write costs nothing worth guarding against.
 pub(crate) fn clear_room_now(room: VerifyingKey) {
-    if OUTBOX.peek().has_room(&room) {
-        OUTBOX.with_mut(|o| o.clear_room(&room));
-    }
+    OUTBOX.with_mut(|o| o.clear_room(&room));
+    super::message_input::clear_room_drafts(&room);
+    crate::components::app::user_waits::clear_room_now(&room);
 }
 
-/// Drop a failed entry at the user's request.
+/// Drop a failed entry: the composer has taken the send back as its draft.
 pub(crate) fn discard(room: VerifyingKey, id: u64) {
     crate::util::defer(move || {
         OUTBOX.with_mut(|o| o.discard(&room, id));
+    });
+}
+
+/// Drop `author`'s failed send `id` in `room`: the user discarded it from the
+/// notice the room shows instead of the composer (`failed_send_notice.rs`).
+/// Deferred, and checked again when it runs, so a second click, an id that is
+/// gone, or a send the composer has taken back since does nothing (and writes
+/// no signal).
+pub(crate) fn discard_failed_send(room: VerifyingKey, author: VerifyingKey, id: u64) {
+    crate::util::defer(move || {
+        if OUTBOX.peek().is_failed_send(&room, &author, id) {
+            OUTBOX.with_mut(|o| o.discard_failed_send(&room, &author, id));
+        }
     });
 }
 
@@ -163,16 +165,17 @@ fn start_signing(
 }
 
 /// Commit, in order, every entry of `room` that is ready, in the same tick
-/// that removes it from the outbox: the pending row and the committed message
-/// are swapped in one render, so neither a gap nor a duplicate shows.
+/// that removes it from the outbox: the composer clears (or pending action
+/// overlay drops) and the committed message shows in one render, so neither a
+/// gap nor a duplicate shows.
 pub(crate) fn commit_ready_now(room: VerifyingKey) {
     if !ROOMS.peek().map.contains_key(&room) {
         // Left (on any path) while these were signing: there is nowhere to
         // commit them or show them, so they go with the room.
         if OUTBOX.peek().has_room(&room) {
-            let dropped = OUTBOX.with_mut(|o| o.clear_room(&room));
-            warn!("Room left with {dropped} unsent message(s); dropped");
+            warn!("Room left with unsent message(s); clearing room state");
         }
+        clear_room_now(room);
         return;
     }
     // An identity import replaced the room's identity while these waited:
@@ -218,6 +221,7 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     // the composer; recorded below, outside the ROOMS write. Every action counts
     // toward the cap (a message, an edit, a delete, a reaction), so every one is
     // watched, not only sends.
+    let sealed_floor = OUTBOX.peek().sealed_high(&room);
     let mut cap_dropped: Vec<super::newcomer_limit::OwnMessage> = Vec::new();
     let outcomes: Option<Vec<Result<(), String>>> = ROOMS.with_mut(|rooms| {
         let room_data = rooms.map.get_mut(&room)?;
@@ -240,7 +244,7 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
                         let (deletes, edits) = entry_deletes_and_edits(e);
                         super::newcomer_limit::adjust_for_entry(live, &deletes, &edits)
                     });
-                    let outcome = apply_entry(room_data, e);
+                    let outcome = apply_entry_with_floor(room_data, e, sealed_floor);
                     if let (Some(before), Ok(()), Some(me)) =
                         (before, &outcome, room_data.self_member_id())
                     {
@@ -268,9 +272,18 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
         return;
     };
     let mut any_applied = false;
+    let mut lights_wait_dots = false;
     for (entry, outcome) in ready.into_iter().zip(outcomes) {
         match outcome {
-            Ok(()) => any_applied = true,
+            Ok(()) => {
+                any_applied = true;
+                lights_wait_dots |= entry.kind.lights_wait_dots();
+                // The composer's send is done: it clears as the entry leaves
+                // the outbox, and its conversation goes to the end.
+                if matches!(entry.kind, PendingKind::Send { .. }) {
+                    note_own_send_committed(room);
+                }
+            }
             Err(reason) => {
                 error!("Failed to apply message delta: {reason}");
                 crate::util::debug_log(&format!("[send] delta FAILED: {reason}"));
@@ -285,8 +298,42 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     }
     if any_applied {
         crate::util::debug_log("[send] delta applied OK, marking NEEDS_SYNC");
+        // Queued synchronously, here, so the reload protection it gives is
+        // not delayed by a task hop.
         crate::components::app::mark_needs_sync(room);
     }
+    if lights_wait_dots {
+        // Only an edit or a delete lights the room's wait dots, and restarts
+        // its cap; the feedback mark itself is deferred.
+        crate::components::app::user_waits::mark_user_change(room);
+    }
+}
+
+thread_local! {
+    /// Rooms whose own send was admitted since `Conversation` last checked
+    /// (`take_own_send_committed`). Keyed as a set so a background room's
+    /// commit in the same frame cannot clobber the open room's scroll-to-end.
+    static OWN_SEND_COMMITTED: std::cell::RefCell<std::collections::HashSet<VerifyingKey>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn note_own_send_committed(room: VerifyingKey) {
+    OWN_SEND_COMMITTED.with(|set| {
+        set.borrow_mut().insert(room);
+    });
+}
+
+/// Whether an own send to `room` was admitted since the last call: the
+/// conversation showing `room` then goes to the end, in the render that
+/// shows the message. Any other room's note is dropped: its conversation is
+/// not on screen, so nothing moves.
+pub(crate) fn take_own_send_committed(room: Option<VerifyingKey>) -> bool {
+    OWN_SEND_COMMITTED.with(|set| {
+        let mut s = set.borrow_mut();
+        let hit = room.is_some_and(|r| s.contains(&r));
+        s.clear();
+        hit
+    })
 }
 
 /// The messages an entry deletes, and the new text of those it edits.
@@ -322,14 +369,26 @@ fn action_failed_toast(label: &'static str) {
 
 /// Apply one entry's signed messages to the room, with a rejoin if this member
 /// was pruned for inactivity.
+#[cfg(test)]
 fn apply_entry(room_data: &mut RoomData, entry: &PendingEntry) -> Result<(), String> {
-    // Backstop: sealed under a secret the room has since rotated away from.
-    // `commit_ready_now` seals such an entry again before it gets here
-    // (`Outbox::take_committable`); publishing it as it is would reach a
-    // member the rotation excluded, and the room itself admits any version
-    // it has a record of, so the sender is the only check.
-    if entry.is_stale_sealed(room_data.get_secret().map(|(_, version)| version)) {
-        return Err("the room's key changed while this was sending; Retry to send it".to_string());
+    apply_entry_with_floor(room_data, entry, None)
+}
+
+fn apply_entry_with_floor(
+    room_data: &mut RoomData,
+    entry: &PendingEntry,
+    sealed_floor: Option<u32>,
+) -> Result<(), String> {
+    // Backstop: sealed under a secret the room has since rotated away from, or
+    // below the highest version this device has already sealed under for this
+    // room (`sealed_floor`). `commit_ready_now` seals such an entry again before
+    // it gets here (`Outbox::take_committable`); publishing it as it is would
+    // reach a member the rotation excluded, and the room itself admits any
+    // version it has a record of, so the sender is the only check.
+    if entry.is_stale_sealed(room_data.get_secret().map(|(_, version)| version))
+        || sealed_floor.is_some_and(|floor| entry.highest_sealed().is_some_and(|v| v < floor))
+    {
+        return Err("the room's key changed while this was sending".to_string());
     }
     // Written as an identity this room no longer uses (an identity import
     // replaced it while this was signing): never publish it under the old one.
@@ -414,7 +473,7 @@ mod tests {
             room,
             PendingKind::Send {
                 text: text.to_string(),
-                author_name: "Owner".to_string(),
+                reply: None,
             },
             owner_sk().verifying_key(),
             vec![(message, bytes)],
@@ -453,14 +512,13 @@ mod tests {
         let room = owner_sk().verifying_key();
         let mut room_data = crate::room_data::test_minimal_room_data(room);
         let mut outbox = Outbox::default();
-        let id = queue_send(&mut outbox, room, "forged", 1);
+        queue_send(&mut outbox, room, "forged", 1);
         // A signature by some other key: what a stale delegate key would give
         // if the fallback check were bypassed.
         let other = SigningKey::from_bytes(&[7u8; 32]);
-        outbox.record_failure(&room, id, String::new());
-        let (_, work) = outbox.retry(&room, id, SystemTime::now(), None).unwrap();
-        outbox.record_signature(&room, id, 0, other.sign(&work[0].1));
-        let entry = outbox.take_ready(&room).pop().unwrap();
+        let mut entry = outbox.take_ready(&room).pop().unwrap();
+        let bytes = entry.messages[0].bytes.clone();
+        entry.messages[0].signature = Some(other.sign(&bytes));
         assert!(apply_entry(&mut room_data, &entry).is_err());
         assert!(texts_in(&room_data).is_empty());
     }
@@ -713,7 +771,7 @@ mod tests {
         };
         let kind = || PendingKind::Send {
             text: "x".to_string(),
-            author_name: "Owner".to_string(),
+            reply: None,
         };
         let vk = owner_sk().verifying_key();
         outbox.enqueue(room, kind(), vk, vec![sealed(1)]);
@@ -765,7 +823,7 @@ mod tests {
                 room,
                 PendingKind::Send {
                     text: "secret".to_string(),
-                    author_name: "Owner".to_string(),
+                    reply: None,
                 },
                 owner_sk().verifying_key(),
                 vec![(message, bytes)],
@@ -795,6 +853,30 @@ mod tests {
             apply_entry(&mut room_data, &unknown).is_err(),
             "no current secret: refused"
         );
+
+        // `sealed_floor` backstop: even if `room_data.current_secret_version`
+        // moved back to v1 (so `is_stale_sealed(Some(1))` is false), an entry
+        // sealed at v1 must be refused when `sealed_floor` is Some(2).
+        room_data.secrets.insert(1, [6u8; 32]);
+        room_data.current_secret_version = Some(1);
+        let before_downgrade = room_data.room_state.clone();
+        let downgraded = sealed_send(&mut outbox, 1);
+        assert!(
+            apply_entry_with_floor(&mut room_data, &downgraded, Some(2)).is_err(),
+            "v1 entry below sealed_floor=2 must be refused even when room is at v1"
+        );
+        assert!(room_data.room_state == before_downgrade);
+
+        // At v2 with sealed_floor=2, commit succeeds; a public entry also
+        // commits regardless of sealed_floor.
+        room_data.current_secret_version = Some(2);
+        let at_floor = sealed_send(&mut outbox, 2);
+        apply_entry_with_floor(&mut room_data, &at_floor, Some(2))
+            .expect("v2 entry at sealed_floor=2 succeeds");
+        queue_send(&mut outbox, room, "public", 10);
+        let pub_entry = outbox.take_ready(&room).pop().unwrap();
+        apply_entry_with_floor(&mut room_data, &pub_entry, Some(2))
+            .expect("public message commits regardless of sealed_floor");
     }
 
     /// The commit path as `commit_ready_now` drives it: a private message
@@ -822,7 +904,7 @@ mod tests {
             room,
             PendingKind::Send {
                 text: "rotated".to_string(),
-                author_name: "Owner".to_string(),
+                reply: None,
             },
             owner_sk().verifying_key(),
             vec![(message, bytes, Some(seal))],
@@ -869,9 +951,10 @@ mod tests {
     }
 
     /// The commit takes the entry out of the outbox and writes it to `ROOMS`
-    /// in one synchronous function, so the pending row and the committed
-    /// message swap in one render: no gap and no duplicate. And messages are
-    /// signed through the delegate, never with a local key directly.
+    /// in one synchronous function, so the composer clears (or pending action
+    /// overlay drops) and the committed message appears in one render: no gap
+    /// and no duplicate. And messages are signed through the delegate, never
+    /// with a local key directly.
     #[test]
     fn a_commit_is_one_tick_and_signing_goes_through_the_delegate() {
         let source = include_str!("outbox_commit.rs");

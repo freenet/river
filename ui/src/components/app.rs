@@ -6,6 +6,7 @@ pub mod notifications;
 pub mod receive_times;
 pub mod sync_info;
 pub mod update_banner;
+pub(crate) mod user_waits;
 
 use super::{conversation::Conversation, members::MemberList, room_list::RoomList};
 use crate::components::app::document_title::DocumentTitleUpdater;
@@ -263,6 +264,19 @@ pub fn App() -> Element {
     let _ = crate::public_room::VIEWED_ROOM.peek();
 
     let mut receive_invitation = use_signal(|| None::<Invitation>);
+    // Holds an invitation link's code while it could not be decoded (typically
+    // a link cut short when copied), which opens `DamagedInvitationModal`.
+    let mut damaged_invitation = use_signal(|| None::<String>);
+    // The modals whose open state is a component's own signal, for the user
+    // wait dots' surface choice (`user_wait_dots.rs`).
+    use_context_provider(|| crate::components::user_wait_dots::LocalModals {
+        receive_invitation,
+        damaged_invitation,
+        invite_member: Signal::new(false),
+        export_identity: Signal::new(false),
+        join_with_code: Signal::new(false),
+        import_identity: Signal::new(false),
+    });
 
     // One-shot guard for the localStorage auto-resume path (#218). The
     // recovery block below runs in the `App` component BODY, which re-executes
@@ -276,10 +290,6 @@ pub fn App() -> Element {
     // the rest. Uses the same `use_hook(Rc<Cell>)` one-shot idiom as
     // `dm_thread_modal.rs`.
     let invitation_resume_fired = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
-
-    // Holds an invitation link's code while it could not be decoded (typically
-    // a link cut short when copied), which opens `DamagedInvitationModal`.
-    let mut damaged_invitation = use_signal(|| None::<String>);
 
     // Bridge the click interceptor's `INTERCEPTED_INVITATION_CODE` global
     // into the local `receive_invitation` signal that drives
@@ -795,6 +805,7 @@ pub fn App() -> Element {
         }
         DamagedInvitationModal { code: damaged_invitation }
         DocumentTitleUpdater {}
+        crate::components::user_wait_dots::UserWaitStatus {}
         update_banner::UpdateBanner {}
         // Last, so it paints above the ordinary modals and the banner.
         crate::components::toast::ToastHost {}

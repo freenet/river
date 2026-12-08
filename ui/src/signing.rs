@@ -1,12 +1,11 @@
 //! Signing API for room payloads.
 //!
 //! The chat delegate holds a copy of each room's signing key, and every
-//! signable type is signed by asking it over the WebSocket — see the
+//! signable type is signed by asking it over the WebSocket: see the
 //! `sign_*_with_fallback` functions. Chat messages go through it too
-//! (`sign_message_with_fallback`), but the conversation never waits for that
-//! answer to show the message: it renders a pending row from the outbox
-//! (`components/conversation/outbox.rs`) and commits when the signature
-//! arrives.
+//! (`sign_message_with_fallback`), while the composer keeps the message
+//! read-only from the outbox (`components/conversation/outbox.rs`) and commits
+//! when the signature arrives.
 //!
 //! While this build still holds `RoomData::self_sk`, it is the fallback: a
 //! delegate answer is used only when it verifies under the author's key, and
@@ -513,9 +512,9 @@ pub enum MessageSigner {
 /// delegate answers in ~1 ms at the median, but delegate requests queue behind
 /// contract WASM on the node, and about 1% stall for 0.3-2 s (6.2 s worst
 /// measured over 22k production requests, 2026-11-05), with a 10 s timeout
-/// before the fallback. The conversation shows the message from the outbox
-/// meanwhile (`components/conversation/outbox.rs`, freenet/river#512, which
-/// is what an awaited version of this cost before).
+/// before the fallback. The composer keeps the message read-only from the
+/// outbox meanwhile (`components/conversation/outbox.rs`, freenet/river#512,
+/// which is what an awaited version of this cost before).
 ///
 /// The answer is accepted only if it verifies under `author_vk`. With no
 /// fallback key (a blob written by a build that no longer stores `self_sk`),
