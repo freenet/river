@@ -188,7 +188,8 @@ jobs:
           fi
       # The release build offers Anyone can join (create dialog and room details), as the
       # published web UI does (the web check is the repository root's
-      # scripts/check-release-bundle-open-admission.sh). Each platform's build checks its own binary.
+      # scripts/check-release-bundle-open-admission.sh). Linux, macOS arm64 and Windows each check
+      # their own binary; macOS x86_64 cannot (see build-macos-x86_64).
       - name: Check the build has Anyone can join
         run: scripts/check-open-admission.sh target/release/river
       - name: Validate org.freenet.River.desktop
@@ -335,8 +336,11 @@ jobs:
               sys.exit("x86_64 binary does not contain the committed update-pubkey.hex bytes")
           print("verified 32-byte update key in x86_64 binary")
           PY
-      - name: Check the build has Anyone can join
-        run: scripts/check-open-admission.sh target/x86_64-apple-darwin/release/river
+      # No "Check the build has Anyone can join" here. This slice is built from the same commit
+      # and features as arm64 (no cfg split for those controls), which is checked. On x86_64 LLVM
+      # lowers the short key literals into immediate stores, so a byte grep cannot see them, and
+      # this arm64 runner cannot execute the binary to ask it. The view tests cover the controls
+      # on every OS.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-bin-x86_64
