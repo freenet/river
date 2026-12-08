@@ -685,7 +685,9 @@ pub fn is_invitation_processed(encoded: &str) -> bool {
 fn dismiss_invitation_persistently(inv: &Invitation, mut invitation: Signal<Option<Invitation>>) {
     mark_invitation_processed(&inv.to_encoded_string());
     clear_invitation_from_storage();
-    invitation.set(None);
+    if let Ok(mut slot) = invitation.try_write() {
+        *slot = None;
+    }
 }
 
 /// Shown when an `?invitation=` code does not decode, usually because the link
@@ -1116,7 +1118,10 @@ fn render_already_member(inv: Invitation, invitation: Signal<Option<Invitation>>
                 });
             },
             onclick: move |_| {
-                dismiss_invitation_persistently(&inv, invitation);
+                let inv = inv.clone();
+                crate::util::defer(move || {
+                    dismiss_invitation_persistently(&inv, invitation);
+                });
             },
             "Close"
         }
@@ -1151,6 +1156,7 @@ fn render_restore_access_option(
                         // Defer signal mutations to a clean execution context to
                         // prevent RefCell re-entrant borrow panics.
                         let inv_clone = inv_for_restore.invitee.clone();
+                        let inv_dismiss = inv_for_dismiss.clone();
                         crate::util::defer(move || {
                             ROOMS.with_mut(|rooms| {
                                 if let Some(room_data) = rooms.map.get_mut(&room) {
@@ -1161,8 +1167,8 @@ fn render_restore_access_option(
                                 }
                             });
                             crate::components::app::mark_needs_sync(room);
+                            dismiss_invitation_persistently(&inv_dismiss, invitation);
                         });
-                        dismiss_invitation_persistently(&inv_for_dismiss, invitation);
                     }
                 },
                 "Restore Access"
@@ -1172,7 +1178,10 @@ fn render_restore_access_option(
                 onclick: {
                     let inv_for_cancel = inv.clone();
                     move |_| {
-                        dismiss_invitation_persistently(&inv_for_cancel, invitation);
+                        let inv_cancel = inv_for_cancel.clone();
+                        crate::util::defer(move || {
+                            dismiss_invitation_persistently(&inv_cancel, invitation);
+                        });
                     }
                 },
                 "Cancel"
@@ -1294,7 +1303,10 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                 onclick: {
                     let inv_for_decline = inv.clone();
                     move |_| {
-                        dismiss_invitation_persistently(&inv_for_decline, invitation);
+                        let inv_decline = inv_for_decline.clone();
+                        crate::util::defer(move || {
+                            dismiss_invitation_persistently(&inv_decline, invitation);
+                        });
                     }
                 },
                 "Decline"

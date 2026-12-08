@@ -1322,16 +1322,9 @@ pub fn note_draft(owner_vk: VerifyingKey, text: &str) {
     machine().note_draft(owner_vk, text);
 }
 
-/// The draft the viewer's composer left for the room now selected, for the
-/// member room's composer to start with.
-pub fn take_carried_draft() -> String {
-    let Some(owner) = crate::components::app::CURRENT_ROOM
-        .try_peek()
-        .ok()
-        .and_then(|c| c.owner_key)
-    else {
-        return String::new();
-    };
+/// The draft the viewer's composer left for `owner`, for the member room's
+/// composer to start with.
+pub fn take_carried_draft_for(owner: VerifyingKey) -> String {
     let taken = machine().take_carried(&owner);
     if taken.is_some() {
         publish_ui();

@@ -107,7 +107,11 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
     });
 
     let on_close_invite = use_callback(move |_| {
-        is_active.set(false);
+        crate::util::defer(move || {
+            if let Ok(mut v) = is_active.try_write() {
+                *v = false;
+            }
+        });
     });
 
     if !*is_active.read() {
@@ -120,7 +124,7 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
         div {
             "data-testid": "invite-member-backdrop",
             class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| is_active.set(false),
+            onclick: move |_| on_close_invite.call(()),
             crate::modal_a11y::DialogA11yGuard {
                 dialog_id: "invite-member-modal".to_string(),
                 on_close: Some(on_close_invite),
@@ -148,7 +152,7 @@ pub fn InviteMemberModal(is_active: Signal<bool>) -> Element {
                         class: "p-1 text-text-muted hover:text-text transition-colors",
                         title: "Close dialog",
                         "aria-label": "Close dialog",
-                        onclick: move |_| is_active.set(false),
+                        onclick: move |_| on_close_invite.call(()),
                         span { "aria-hidden": "true", Icon { icon: FaXmark, width: 14, height: 14 } }
                     }
                 }
@@ -177,7 +181,11 @@ fn InviteMemberBody(is_active: Signal<bool>, room: Memo<Option<RoomData>>) -> El
             return;
         };
         if current.owner_key != opened_for {
-            crate::util::defer(move || is_active.set(false));
+            crate::util::defer(move || {
+                if let Ok(mut v) = is_active.try_write() {
+                    *v = false;
+                }
+            });
         }
     });
 
@@ -286,7 +294,13 @@ fn InviteMemberBody(is_active: Signal<bool>, room: Memo<Option<RoomData>>) -> El
                     }
                     button {
                         class: "px-4 py-2 bg-surface hover:bg-surface-hover text-text rounded-lg transition-colors",
-                        onclick: move |_| is_active.set(false),
+                        onclick: move |_| {
+                            crate::util::defer(move || {
+                                if let Ok(mut v) = is_active.try_write() {
+                                    *v = false;
+                                }
+                            });
+                        },
                         "Close"
                     }
                 }
@@ -488,7 +502,13 @@ fn InvitationContent(
             button {
                 "data-testid": "invite-member-close-footer-button",
                 class: "px-4 py-2 text-text-muted hover:text-text text-[15px] rounded-lg transition-colors",
-                onclick: move |_| is_active.set(false),
+                onclick: move |_| {
+                    crate::util::defer(move || {
+                        if let Ok(mut v) = is_active.try_write() {
+                            *v = false;
+                        }
+                    });
+                },
                 "Close"
             }
         }

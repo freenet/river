@@ -2,7 +2,8 @@ use crate::components::icons::{
     line_icon, REACT_ICON_PATH, REPLY_TARGET_ICON_PATH, SEND_ICON_PATH,
 };
 use dioxus::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
@@ -10,15 +11,18 @@ use super::emoji_picker::EmojiPicker;
 use super::markdown::{truncate_accessible_snippet, ACCESSIBLE_SNIPPET_MAX_CHARS};
 use super::mention::{
     apply_mention_selection, handle_mention_keydown, update_mention_from_input,
-    MentionAutocomplete, MentionDropdown,
+    MentionAutocomplete, MentionDropdown, MentionText,
 };
-use super::{message_action_label, ReplyContext};
+use super::outbox::{PendingRow, OUTBOX};
+use super::outbox_commit;
+use super::{message_action_label, queue_message, value_for_room, ReplyContext};
+use ed25519_dalek::VerifyingKey;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::message::RoomMessageBody;
 
 /// Encoded `content_len()` the draft will have when sent — the measure the
 /// contract enforces (`max_message_size` bounds encoded bytes, not typed
-/// text). Mirrors `handle_send_message`'s body construction: replies embed
+/// text). Mirrors `queue_message`'s body construction: replies embed
 /// the quoted author + preview, private rooms add the AES-GCM tag. Gating on
 /// `text.len()` instead silently lost messages in the encoding-overhead gap
 /// (the contract prunes them after the draft is already cleared).
@@ -222,13 +226,179 @@ fn composer_reply_status(reply: Option<&ReplyContext>, cancelled: bool) -> (Stri
     }
 }
 
+/// A room and the identity it is written as: whose draft it is.
+type DraftKey = (VerifyingKey, VerifyingKey);
+
+thread_local! {
+    /// The composer's drafts, one per room and identity. Held in a thread-local
+    /// map rather than in `MessageInput` (which unmounts while the open room
+    /// shows a notice instead: syncing, or a private room's key not here yet)
+    /// and rather than a `GlobalSignal` so synchronous `oninput` writes only
+    /// touch `MessageInput`'s local revision signal (`dioxus-signal-safety.md`,
+    /// "Bind `oninput`") and reload checks never contend on a signal borrow.
+    static DRAFTS: RefCell<HashMap<DraftKey, String>> = RefCell::new(HashMap::new());
+
+    /// `(room, author)` pairs with an accepted send queued for insertion into
+    /// `OUTBOX` (between `send_message` and its deferred `submit_now`). Keyed
+    /// by `(room, author)` in thread-local storage so switching rooms never
+    /// leaks the lock to another room, unmounting before `defer` never panics
+    /// on a dropped component handle, and unmount+remount before `submit_now`
+    /// cannot double-send.
+    static QUEUED_SENDS: RefCell<HashSet<DraftKey>> = RefCell::new(HashSet::new());
+}
+
+fn write_draft_slot(key: DraftKey, text: String) {
+    DRAFTS.with(|drafts| {
+        let mut map = drafts.borrow_mut();
+        if text.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key, text);
+        }
+    });
+}
+
+/// Drop all stored drafts for `room` (called when leaving the room).
+pub(crate) fn clear_room_drafts(room: &VerifyingKey) {
+    DRAFTS.with(|drafts| drafts.borrow_mut().retain(|(r, _), _| r != room));
+    QUEUED_SENDS.with(|queued| queued.borrow_mut().retain(|(r, _)| r != room));
+}
+
+/// Whether `(room, author)` currently has a send in flight (either queued for
+/// outbox insertion or being signed in `OUTBOX`).
+pub(crate) fn is_send_active(room: &VerifyingKey, author: &VerifyingKey) -> bool {
+    let key = (*room, *author);
+    QUEUED_SENDS.with(|queued| queued.borrow().contains(&key))
+        || OUTBOX.try_peek().map_or(true, |o| {
+            o.composer_send(room, author)
+                .is_some_and(|row| row.failed.is_none())
+        })
+}
+
+/// The open room's draft. Text typed (or a failed send taken back) in a
+/// room stays in that room.
+#[derive(Clone, Copy, PartialEq)]
+struct RoomDraft {
+    key: DraftKey,
+    rev: Signal<u64>,
+}
+
+impl RoomDraft {
+    /// The open room's draft. Subscribes the caller to the composer's local
+    /// revision signal (never a global signal).
+    fn text(&self) -> String {
+        let _ = *self.rev.read();
+        self.peek()
+    }
+
+    fn peek(&self) -> String {
+        DRAFTS.with(|drafts| drafts.borrow().get(&self.key).cloned().unwrap_or_default())
+    }
+
+    /// An emptied draft leaves the map, so it holds only real drafts.
+    ///
+    /// Written synchronously, from `oninput` too: deferring would lag the
+    /// textarea and drop keystrokes (`dioxus-signal-safety.md`, "Bind
+    /// `oninput`"). Only the composer's local `rev` signal is notified, and
+    /// `try_write` makes deferred clears safe if `MessageInput` unmounted.
+    fn set(&mut self, text: String) {
+        write_draft_slot(self.key, text);
+        if let Ok(mut rev) = self.rev.try_write() {
+            *rev = rev.wrapping_add(1);
+        }
+    }
+}
+
+/// Whether a draft waits that a reload would lose: one with text, in a room
+/// still held as the identity that wrote it and able to participate (so an
+/// unreachable draft in a left, banned, or non-member room does not hold a
+/// reload back for the life of the page).
+/// Unreadable `ROOMS` means "cannot tell": busy, as `user_is_busy` treats it.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn has_unsent_draft() -> bool {
+    let snapshot: HashMap<DraftKey, String> = DRAFTS.with(|drafts| drafts.borrow().clone());
+    if snapshot.is_empty() {
+        return false;
+    }
+    let Ok(rooms) = crate::components::app::ROOMS.try_peek() else {
+        return true;
+    };
+    any_held_draft(&snapshot, |(room, author)| {
+        rooms
+            .map
+            .get(room)
+            .is_some_and(|r| r.self_verifying_key() == Some(*author) && r.can_participate().is_ok())
+    })
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn any_held_draft(drafts: &HashMap<DraftKey, String>, held: impl Fn(&DraftKey) -> bool) -> bool {
+    drafts
+        .iter()
+        .any(|(key, text)| !text.trim().is_empty() && held(key))
+}
+
+impl MentionText for RoomDraft {
+    fn current(&self) -> String {
+        self.peek()
+    }
+
+    fn replace(&mut self, value: String) {
+        self.set(value);
+    }
+}
+
+/// What joining a failed send's text back into its room's draft gives: the
+/// failed text alone when the draft is empty, or both, the failed text
+/// first, so nothing typed there meanwhile is lost.
+fn draft_with_failed(draft: &str, failed: &str) -> String {
+    if draft.trim().is_empty() || draft == failed {
+        failed.to_string()
+    } else {
+        format!("{failed}\n\n{draft}")
+    }
+}
+
+/// Clear the send error if it belongs to `key` (`(room, author)`): typing or
+/// sending in another room or as another identity leaves a failed send's reason
+/// beside its draft.
+fn clear_error_of(mut send_error: Signal<Option<(DraftKey, String)>>, key: &DraftKey) {
+    if send_error
+        .try_peek()
+        .is_ok_and(|e| e.as_ref().is_some_and(|(k, _)| k == key))
+    {
+        if let Ok(mut e) = send_error.try_write() {
+            *e = None;
+        }
+    }
+}
+
 /// Message input component that owns its own state.
 /// This isolates keystroke handling from the parent component,
 /// preventing expensive re-renders of the message list on each keystroke.
+///
+/// # Sending
+///
+/// Enter and Send go through one guard (`send_message`), then `queue_message`.
+/// An accepted send enters the outbox (`outbox.rs`), and while it is signed
+/// and admitted the composer shows its text and reply target from there,
+/// read-only, with Send disabled; further Enters and clicks do nothing. Admitted, it leaves the
+/// outbox, the message shows once in the history, and the composer is empty
+/// and ready for the next. If it fails (signing, or the room refuses it), the
+/// composer takes the text and reply target back as its editable draft, with
+/// the reason, and Send sends it again as a new message through the same
+/// checks. A send belongs to the room and identity it was written in: another
+/// room's composer never shows it, and its outcome never clears another
+/// room's draft (`room`, `author`). So does a draft (`RoomDraft`) and a reply
+/// target (`value_for_room`): neither shows, or is sent, in another room.
 #[component]
 pub fn MessageInput(
-    handle_send_message: EventHandler<(String, Option<ReplyContext>)>,
-    replying_to: Signal<Option<ReplyContext>>,
+    /// The open room and the identity it sends as.
+    room: VerifyingKey,
+    author: VerifyingKey,
+    /// The reply target, with the `(room, author)` it was started in. Only
+    /// this room and identity's reply is shown or sent here.
+    replying_to: Signal<Option<((VerifyingKey, VerifyingKey), ReplyContext)>>,
     reply_focus_seq: Signal<u64>,
     on_request_edit_last: EventHandler<()>,
     /// Maximum message content size in bytes (from room configuration).
@@ -243,13 +413,66 @@ pub fn MessageInput(
     /// so it does not affect keystroke-level re-rendering.
     members: Vec<(MemberId, String)>,
 ) -> Element {
-    // Own the message state locally - keystrokes only re-render this component
-    let mut message_text = use_signal(crate::public_join::take_carried_draft);
+    let draft_key = (room, author);
+    let draft_rev = use_signal(|| 0u64);
+    let mut queueing_rev = use_signal(|| 0u64);
+    // Keystrokes only re-render this component via its local `draft_rev` signal.
+    let mut draft = RoomDraft {
+        key: draft_key,
+        rev: draft_rev,
+    };
     let mut show_emoji_picker = use_signal(|| false);
     let mut mention = use_signal(|| None as Option<MentionAutocomplete>);
     let mut reply_cancelled_notice = use_signal(|| false);
     let mut cancel_focus_seq = use_signal(|| 0u64);
     let mut emoji_btn_focus_seq = use_signal(|| 0u64);
+    // Why the last send for `(room, author)` did not go: a refusal, or a
+    // failure the draft was taken back from. Cleared by typing and by the next
+    // send for that `(room, author)`.
+    let mut send_error = use_signal(|| None as Option<(DraftKey, String)>);
+    // The failed send last taken back, so a render before its discard lands
+    // cannot take it twice.
+    let mut taken_back = use_hook(|| CopyValue::new(None::<u64>));
+    // The outbox as the last uncontended read saw it, for this room and
+    // identity only (freenet/river#555).
+    let mut last_good =
+        use_hook(|| CopyValue::new(None::<((VerifyingKey, VerifyingKey), Option<PendingRow>)>));
+
+    // When switching to a new `(room, author)` (including on first mount),
+    // pick up any draft carried from the public-room join composer (#1001) and
+    // drop transient composer UI state (`mention`, `reply_cancelled_notice`,
+    // `show_emoji_picker`) from the previous room/identity.
+    use_effect(use_reactive!(|(room, author)| {
+        if mention.try_peek().is_ok_and(|m| m.is_some()) {
+            if let Ok(mut m) = mention.try_write() {
+                *m = None;
+            }
+        }
+        if reply_cancelled_notice.try_peek().is_ok_and(|n| *n) {
+            if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                *n = false;
+            }
+        }
+        if show_emoji_picker.try_peek().is_ok_and(|open| *open) {
+            if let Ok(mut open) = show_emoji_picker.try_write() {
+                *open = false;
+            }
+        }
+        let carried = crate::public_join::take_carried_draft_for(room);
+        if !carried.is_empty() {
+            crate::util::defer(move || {
+                let mut d = RoomDraft {
+                    key: (room, author),
+                    rev: draft_rev,
+                };
+                let existing = d.peek();
+                d.set(draft_with_failed(&existing, &carried));
+                // Nested defer so Dioxus patches the textarea DOM before
+                // measuring height on engines without `field-sizing: content`.
+                crate::util::defer(auto_resize_message_input);
+            });
+        }
+    }));
 
     // Move focus AFTER Dioxus commits the updated DOM (both when starting or
     // switching a reply, when cancelling via the Cancel reply button or Escape,
@@ -291,42 +514,180 @@ pub fn MessageInput(
         });
     }
 
+    crate::util::signal_guard::anchor();
+    let composer_send: Option<PendingRow> = match OUTBOX.try_read() {
+        Ok(outbox) => {
+            let row = outbox.composer_send(&room, &author);
+            last_good.set(Some(((room, author), row.clone())));
+            row
+        }
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            value_for_room(&last_good.peek(), &(room, author)).flatten()
+        }
+    };
+    // Being signed or admitted: shown read-only until it settles.
+    let _ = *queueing_rev.read();
+    let sending: Option<PendingRow> = composer_send.filter(|row| row.failed.is_none());
+    let is_queueing = QUEUED_SENDS.with(|q| q.borrow().contains(&draft_key));
+    let locked = sending.is_some() || is_queueing;
+
+    // The box swaps between the draft and the send it shows: size it again
+    // once that render is in the DOM (engines without `field-sizing`).
+    use_effect(use_reactive!(|(locked, room, author)| {
+        let _ = (locked, room, author);
+        crate::util::defer(auto_resize_message_input);
+    }));
+
+    // A failed send comes back as the draft, with its reply target and why.
+    use_effect(use_reactive!(|(room, author)| {
+        crate::util::signal_guard::anchor();
+        let failed = match OUTBOX.try_read() {
+            Ok(outbox) => outbox
+                .composer_send(&room, &author)
+                .filter(|row| row.failed.is_some()),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+        };
+        let Some(row) = failed else {
+            return;
+        };
+        if *taken_back.peek() == Some(row.id) {
+            return;
+        }
+        taken_back.set(Some(row.id));
+        // `draft` is rebuilt here: this closure is the first render's, and
+        // the room is this run's.
+        let mut draft = RoomDraft {
+            key: (room, author),
+            rev: draft_rev,
+        };
+        draft.set(draft_with_failed(&draft.peek(), &row.text));
+        // Only restore a reply target when the failed send had one, so a
+        // non-reply failure does not clear a reply started in another room.
+        if let Some(reply) = row.reply.clone() {
+            if let Ok(mut r) = replying_to.try_write() {
+                *r = Some(((room, author), reply));
+            }
+            if reply_cancelled_notice.try_peek().is_ok_and(|n| *n) {
+                if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                    *n = false;
+                }
+            }
+        }
+        if let Ok(mut err) = send_error.try_write() {
+            *err = row.failed.clone().map(|reason| ((room, author), reason));
+        }
+        outbox_commit::discard(room, row.id);
+        crate::util::defer(auto_resize_message_input);
+    }));
+
     let mut send_message = move || {
-        let text = message_text.peek().to_string();
-        let within_limit =
-            measure_draft(&text, replying_to.peek().as_ref(), is_private) <= max_message_size;
-        if !text.is_empty() && within_limit {
-            let reply_ctx = replying_to.peek().clone();
-            message_text.set(String::new());
-            replying_to.set(None);
-            reply_cancelled_notice.set(false);
-            mention.set(None);
-            handle_send_message.call((text, reply_ctx));
-            // Defer resize so it runs after Dioxus flushes the cleared value to the DOM;
-            // measuring scrollHeight synchronously here still sees the pre-send content.
-            crate::util::defer(auto_resize_message_input);
+        // Read now, not as the last render saw it: two activations can land
+        // before the next render.
+        if is_send_active(&room, &author) {
+            return;
+        }
+        let text = draft.peek();
+        let reply_ctx = value_for_room(&replying_to.peek(), &draft_key);
+        let within_limit = measure_draft(&text, reply_ctx.as_ref(), is_private) <= max_message_size;
+        if text.is_empty() || !within_limit {
+            return;
+        }
+        let sent_reply = reply_ctx.clone();
+        let mut draft_for_defer = draft;
+        let mut replying_to_for_defer = replying_to;
+        let mut send_error_for_defer = send_error;
+        let mut queueing_rev_for_defer = queueing_rev;
+        match queue_message(room, author, text, reply_ctx, move |outcome| {
+            // Runs in the same `defer` right after `submit_now` (or on
+            // contention/identity mismatch): `DRAFTS` and `replying_to` are
+            // only cleared when the send actually entered `OUTBOX`.
+            QUEUED_SENDS.with(|q| q.borrow_mut().remove(&draft_key));
+            if let Ok(mut rev) = queueing_rev_for_defer.try_write() {
+                *rev = rev.wrapping_add(1);
+            }
+            match outcome {
+                Ok(()) => {
+                    draft_for_defer.set(String::new());
+                    // Only clear the reply that was actually sent, and only if
+                    // it still belongs to `(room, author)` and matches.
+                    if let Some(sent_reply) = sent_reply.as_ref() {
+                        if replying_to_for_defer.try_peek().is_ok_and(|r| {
+                            value_for_room(&r, &draft_key)
+                                .is_some_and(|cur| cur.message_id == sent_reply.message_id)
+                        }) {
+                            if let Ok(mut r) = replying_to_for_defer.try_write() {
+                                *r = None;
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    if let Ok(mut err) = send_error_for_defer.try_write() {
+                        *err = Some((draft_key, reason));
+                    }
+                }
+            }
+        }) {
+            Ok(()) => {
+                QUEUED_SENDS.with(|q| q.borrow_mut().insert(draft_key));
+                if let Ok(mut rev) = queueing_rev.try_write() {
+                    *rev = rev.wrapping_add(1);
+                }
+                clear_error_of(send_error, &draft_key);
+                reply_cancelled_notice.set(false);
+                mention.set(None);
+                show_emoji_picker.set(false);
+                // If activated from the Send button (which is about to become
+                // disabled), move focus back to the textarea rather than
+                // dropping it to `document.body`.
+                if !focus_is_element("message-input") {
+                    if let Ok(mut seq) = cancel_focus_seq.try_write() {
+                        *seq = seq.wrapping_add(1);
+                    }
+                }
+            }
+            Err(reason) => send_error.set(Some((draft_key, reason))),
         }
     };
 
     // Handle emoji selection - insert at end of message
     let handle_emoji_select = move |emoji: String| {
-        let current = message_text.peek().to_string();
-        message_text.set(format!("{}{}", current, emoji));
+        if is_send_active(&room, &author) {
+            return;
+        }
+        let current = draft.peek();
+        clear_error_of(send_error, &draft_key);
+        draft.set(format!("{}{}", current, emoji));
         if *reply_cancelled_notice.peek() {
             reply_cancelled_notice.set(false);
         }
     };
 
+    // What the box shows: the send being signed, or the draft.
+    let shown_text = match &sending {
+        Some(row) => row.text.clone(),
+        None => draft.text(),
+    };
+    let shown_reply = match &sending {
+        Some(row) => row.reply.clone(),
+        None => value_for_room(&replying_to.read(), &draft_key),
+    };
+    let shown_error = send_error
+        .read()
+        .as_ref()
+        .filter(|(k, _)| *k == draft_key && sending.is_none())
+        .map(|(_, reason)| reason.clone());
+
     // Once per render, for the counter and Send; `send_message` re-measures on click.
-    let encoded_bytes = measure_draft(
-        &message_text.read(),
-        replying_to.read().as_ref(),
-        is_private,
-    );
+    let encoded_bytes = measure_draft(&shown_text, shown_reply.as_ref(), is_private);
     let over_limit = encoded_bytes > max_message_size;
 
     let (reply_announcement, composer_aria_label) =
-        composer_reply_status(replying_to.read().as_ref(), *reply_cancelled_notice.read());
+        composer_reply_status(shown_reply.as_ref(), *reply_cancelled_notice.read());
     let (mention_open, mention_active_desc) = {
         let mention_state = mention.read();
         (
@@ -337,10 +698,16 @@ pub fn MessageInput(
 
     rsx! {
         // Backdrop for emoji picker - outside the message bar to avoid z-index issues
-        if show_emoji_picker() {
+        if show_emoji_picker() && !locked {
             div {
                 class: "fixed inset-0 z-40",
-                onclick: move |_| crate::util::defer(move || show_emoji_picker.set(false)),
+                onclick: move |_| {
+                    crate::util::defer(move || {
+                        if let Ok(mut open) = show_emoji_picker.try_write() {
+                            *open = false;
+                        }
+                    })
+                },
             }
         }
         // Backdrop for the @mention dropdown: a click anywhere outside the
@@ -351,7 +718,13 @@ pub fn MessageInput(
                 class: "fixed inset-0 z-40",
                 // Defer the signal mutation off the event tick per the Dioxus
                 // WASM signal-safety rule (.claude/rules/dioxus-signal-safety.md).
-                onclick: move |_| crate::util::defer(move || mention.set(None)),
+                onclick: move |_| {
+                    crate::util::defer(move || {
+                        if let Ok(mut m) = mention.try_write() {
+                            *m = None;
+                        }
+                    })
+                },
             }
         }
         div {
@@ -380,7 +753,7 @@ pub fn MessageInput(
                     });
                     return;
                 }
-                if show_emoji_picker.try_peek().is_ok_and(|open| *open) {
+                if !locked && show_emoji_picker.try_peek().is_ok_and(|open| *open) {
                     evt.prevent_default();
                     let return_to_emoji_btn = focus_is_inside_element("composer-emoji-picker");
                     crate::util::defer(move || {
@@ -395,11 +768,26 @@ pub fn MessageInput(
                     });
                     return;
                 }
-                if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
+                if !locked
+                    && !is_send_active(&room, &author)
+                    && replying_to
+                        .try_peek()
+                        .is_ok_and(|r| value_for_room(&r, &draft_key).is_some())
+                {
                     evt.prevent_default();
                     let focus_textarea = !focus_is_element("message-input");
                     crate::util::defer(move || {
-                        if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
+                        if !crate::components::app::CURRENT_ROOM
+                            .try_peek()
+                            .is_ok_and(|c| c.owner_key == Some(room))
+                        {
+                            return;
+                        }
+                        if !is_send_active(&room, &author)
+                            && replying_to
+                                .try_peek()
+                                .is_ok_and(|r| value_for_room(&r, &draft_key).is_some())
+                        {
                             if let Ok(mut r) = replying_to.try_write() {
                                 *r = None;
                             }
@@ -430,9 +818,8 @@ pub fn MessageInput(
                 }
                 // Reply preview strip
                 {
-                    let reply = replying_to.read();
-                    if let Some(ctx) = reply.as_ref() {
-                        let author = ctx.author_name.clone();
+                    if let Some(ctx) = shown_reply.as_ref() {
+                        let reply_author = ctx.author_name.clone();
                         let preview = ctx.content_preview.clone();
                         rsx! {
                             div {
@@ -440,31 +827,45 @@ pub fn MessageInput(
                                 class: "flex items-center gap-2 mb-1.5 px-1 text-[13px] text-text-quote",
                                 span { "aria-hidden": "true", class: "flex-shrink-0 inline-flex", {line_icon(REPLY_TARGET_ICON_PATH, 14)} }
                                 span { class: "flex-1 truncate",
-                                    span { class: "font-bold text-text-secondary", "Replying to {author} " }
+                                    span { class: "font-bold text-text-secondary", "Replying to {reply_author} " }
                                     "{preview}"
                                 }
-                                button {
-                                    r#type: "button",
-                                    "data-testid": "cancel-reply-button",
-                                    class: "text-text-muted hover:text-text transition-colors flex-shrink-0",
-                                    title: "Cancel reply",
-                                    "aria-label": "Cancel reply",
-                                    onclick: move |_| {
-                                        crate::util::defer(move || {
-                                            if replying_to.try_peek().is_ok_and(|r| r.is_some()) {
-                                                if let Ok(mut r) = replying_to.try_write() {
-                                                    *r = None;
+                                // The reply target goes with the send while it
+                                // is being signed.
+                                if !locked {
+                                    button {
+                                        r#type: "button",
+                                        "data-testid": "cancel-reply-button",
+                                        class: "text-text-muted hover:text-text transition-colors flex-shrink-0",
+                                        title: "Cancel reply",
+                                        "aria-label": "Cancel reply",
+                                        onclick: move |_| {
+                                            crate::util::defer(move || {
+                                                if !crate::components::app::CURRENT_ROOM
+                                                    .try_peek()
+                                                    .is_ok_and(|c| c.owner_key == Some(room))
+                                                {
+                                                    return;
                                                 }
-                                                if let Ok(mut n) = reply_cancelled_notice.try_write() {
-                                                    *n = true;
+                                                if !is_send_active(&room, &author)
+                                                    && replying_to
+                                                        .try_peek()
+                                                        .is_ok_and(|r| value_for_room(&r, &draft_key).is_some())
+                                                {
+                                                    if let Ok(mut r) = replying_to.try_write() {
+                                                        *r = None;
+                                                    }
+                                                    if let Ok(mut n) = reply_cancelled_notice.try_write() {
+                                                        *n = true;
+                                                    }
+                                                    if let Ok(mut seq) = cancel_focus_seq.try_write() {
+                                                        *seq = seq.wrapping_add(1);
+                                                    }
                                                 }
-                                                if let Ok(mut seq) = cancel_focus_seq.try_write() {
-                                                    *seq = seq.wrapping_add(1);
-                                                }
-                                            }
-                                        });
-                                    },
-                                    span { "aria-hidden": "true", "\u{00d7}" }
+                                            });
+                                        },
+                                        span { "aria-hidden": "true", "\u{00d7}" }
+                                    }
                                 }
                             }
                         }
@@ -476,6 +877,8 @@ pub fn MessageInput(
                 // focus ring, so the textarea inside needs none of its own.
                 form {
                     "data-testid": "message-composer-box",
+                    // A send being signed: the box shows it read-only.
+                    "data-sending": if locked { "true" } else { "false" },
                     class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                     onsubmit: move |evt| {
                         evt.prevent_default();
@@ -488,27 +891,42 @@ pub fn MessageInput(
                             r#type: "button",
                             id: "composer-emoji-button",
                             "data-testid": "composer-emoji-button",
-                            class: "inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted hover:text-text hover:bg-surface-hover transition-colors",
+                            class: "inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted hover:text-text hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-default",
+                            disabled: locked,
                             title: "Insert emoji",
                             "aria-label": "Insert emoji",
-                            "aria-expanded": if show_emoji_picker() { "true" } else { "false" },
+                            "aria-expanded": if show_emoji_picker() && !locked { "true" } else { "false" },
                             onclick: move |_| {
                                 crate::util::defer(move || {
-                                    let open = *show_emoji_picker.peek();
-                                    show_emoji_picker.set(!open);
+                                    if !crate::components::app::CURRENT_ROOM
+                                        .try_peek()
+                                        .is_ok_and(|c| c.owner_key == Some(room))
+                                        || is_send_active(&room, &author)
+                                    {
+                                        return;
+                                    }
+                                    if let Ok(open) = show_emoji_picker.try_peek().map(|v| *v) {
+                                        if let Ok(mut slot) = show_emoji_picker.try_write() {
+                                            *slot = !open;
+                                        }
+                                    }
                                 })
                             },
                             {line_icon(REACT_ICON_PATH, 20)}
                         }
                         // Emoji picker popup (appears above the button)
-                        if show_emoji_picker() {
+                        if show_emoji_picker() && !locked {
                             div {
                                 id: "composer-emoji-picker",
                                 "data-testid": "composer-emoji-picker",
                                 class: "absolute bottom-full left-0 mb-2",
                                 EmojiPicker {
                                     on_select: handle_emoji_select,
-                                    on_close: move |_| show_emoji_picker.set(false),
+                                    on_close: move |_| {
+                                        if let Ok(mut open) = show_emoji_picker.try_write() {
+                                            *open = false;
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -531,7 +949,7 @@ pub fn MessageInput(
                             mention,
                             on_pick: move |i| apply_mention_selection(
                                 "message-input".to_string(),
-                                message_text,
+                                draft,
                                 mention,
                                 i,
                                 auto_resize_message_input,
@@ -569,11 +987,18 @@ pub fn MessageInput(
                             class: "w-full px-2 py-2.5 leading-6 text-[15px] bg-transparent border border-transparent text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] field-sizing-content max-h-[30dvh] [@media(min-width:48rem)_and_(min-height:40rem)]:max-h-[50dvh] overflow-y-auto",
                             placeholder: "Type your message...",
                             "aria-label": "{composer_aria_label}",
-                            value: "{message_text}",
+                            value: "{shown_text}",
+                            // The send being signed is shown, not edited.
+                            readonly: locked,
+                            "aria-readonly": if locked { "true" } else { "false" },
                             rows: "1",
                             oninput: move |evt| {
+                                if is_send_active(&room, &author) {
+                                    return;
+                                }
                                 let value = evt.value().to_string();
-                                message_text.set(value.clone());
+                                clear_error_of(send_error, &draft_key);
+                                draft.set(value.clone());
                                 if *reply_cancelled_notice.peek() {
                                     reply_cancelled_notice.set(false);
                                 }
@@ -587,7 +1012,7 @@ pub fn MessageInput(
                                 if handle_mention_keydown(
                                     "message-input",
                                     &evt,
-                                    message_text,
+                                    draft,
                                     mention,
                                     auto_resize_message_input,
                                 ) {
@@ -601,7 +1026,11 @@ pub fn MessageInput(
                                     send_message();
                                 }
                                 // Up arrow in empty input: edit last sent message
-                                if key == Key::ArrowUp && message_text.peek().is_empty() {
+                                if key == Key::ArrowUp
+                                    && draft.peek().is_empty()
+                                    && !locked
+                                    && !is_send_active(&room, &author)
+                                {
                                     evt.prevent_default();
                                     on_request_edit_last.call(());
                                 }
@@ -637,13 +1066,15 @@ pub fn MessageInput(
                     }
                     {
                         // An accent-coloured icon, no solid fill.
-                        let btn_class = if over_limit {
+                        let btn_class = if over_limit || locked {
                             "flex-shrink-0 mb-1 inline-flex items-center justify-center w-9 h-9 rounded-lg text-text-muted opacity-50 cursor-not-allowed"
                         } else {
                             "flex-shrink-0 mb-1 inline-flex items-center justify-center w-9 h-9 rounded-lg text-link hover:bg-surface-hover transition-colors cursor-pointer"
                         };
                         let tooltip = if over_limit {
                             format!("Message exceeds the {} byte limit", max_message_size)
+                        } else if locked {
+                            "Sending".to_string()
                         } else {
                             "Send".to_string()
                         };
@@ -652,7 +1083,7 @@ pub fn MessageInput(
                                 r#type: "button",
                                 "data-testid": "send-message-button",
                                 class: "{btn_class}",
-                                disabled: over_limit,
+                                disabled: over_limit || locked,
                                 title: "{tooltip}",
                                 // Use explicit onclick instead of form submit — on iOS Safari,
                                 // tapping a submit button while the keyboard is visible causes
@@ -665,6 +1096,14 @@ pub fn MessageInput(
                         }
                     }
                 }
+                if let Some(reason) = shown_error {
+                    div {
+                        "data-testid": "composer-send-error",
+                        role: "alert",
+                        class: "mt-1 px-1 text-xs text-danger [overflow-wrap:anywhere]",
+                        "Not sent: {reason}. Press Send to try again."
+                    }
+                }
             }
         }
     }
@@ -675,6 +1114,41 @@ mod tests {
     use super::*;
     use freenet_scaffold::util::FastHash;
     use river_core::room_state::message::MessageId;
+
+    #[test]
+    fn a_reply_is_held_for_the_room_it_was_started_in_only() {
+        let key = |b: u8| ed25519_dalek::SigningKey::from_bytes(&[b; 32]).verifying_key();
+        let held = Some((key(1), reply_ctx()));
+        assert_eq!(value_for_room(&held, &key(1)), Some(reply_ctx()));
+        assert_eq!(value_for_room(&held, &key(2)), None);
+        assert_eq!(value_for_room::<_, ReplyContext>(&None, &key(1)), None);
+    }
+
+    #[test]
+    fn only_a_held_rooms_real_draft_counts_as_waiting() {
+        let key = |b: u8| ed25519_dalek::SigningKey::from_bytes(&[b; 32]).verifying_key();
+        let (room, gone) = ((key(1), key(9)), (key(3), key(9)));
+        let held = |k: &DraftKey| *k != gone;
+        let mut drafts = HashMap::new();
+        assert!(!any_held_draft(&drafts, held));
+        drafts.insert(room, "  \n".to_string());
+        assert!(!any_held_draft(&drafts, held), "blank is no draft");
+        drafts.insert(gone, "left behind".to_string());
+        assert!(!any_held_draft(&drafts, held), "its room is gone");
+        drafts.insert(room, "typed".to_string());
+        assert!(any_held_draft(&drafts, held));
+    }
+
+    #[test]
+    fn a_failed_send_joins_the_draft_without_losing_either() {
+        assert_eq!(draft_with_failed("", "sent"), "sent");
+        assert_eq!(draft_with_failed("  ", "sent"), "sent");
+        assert_eq!(draft_with_failed("sent", "sent"), "sent");
+        assert_eq!(
+            draft_with_failed("typed since", "sent"),
+            "sent\n\ntyped since"
+        );
+    }
 
     fn reply_ctx() -> ReplyContext {
         ReplyContext {

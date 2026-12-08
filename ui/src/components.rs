@@ -14,6 +14,7 @@ pub mod room_list;
 pub mod scroll_to_latest;
 pub mod toast;
 pub mod tooltip;
+pub(crate) mod user_wait_dots;
 pub(crate) mod viewed_room;
 
 /// Tree-wide audit for freenet/river#564: every EDITABLE form control that
@@ -105,7 +106,7 @@ mod volatile_value_binding_audit {
     /// you have confirmed the control handles `oninput`.
     const EXPECTED_EDITABLE: &[&str] = &[
         r#"components/conversation.rs <textarea> "{edit_text}""#,
-        r#"components/conversation/message_input.rs <textarea> "{message_text}""#,
+        r#"components/conversation/message_input.rs <textarea> "{shown_text}""#,
         // Discover search: `oninput` writes every keystroke into `query`.
         r#"components/discover.rs <input> "{query}""#,
         r#"components/direct_messages/dm_thread_modal.rs <textarea> "{draft.read()}""#,

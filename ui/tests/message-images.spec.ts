@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { openRoomWithComposer, settle, submitMessage } from "./example-room";
+import { committedRow, openRoomWithComposer, settle, submitMessage } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // Images are not displayed in messages: no syntax variant loads or shows one.
@@ -68,7 +68,13 @@ test.describe("Images in messages", () => {
 
   test("sent messages in every image syntax make no request and show no image", async ({ page }) => {
     await noImagesFor(page, async (text) => {
+      // Match the rendered `variant-N` prefix (markdown transforms raw image
+      // syntax like `![alt](url)` and reference definitions before rendering),
+      // and wait for the locked composer to clear before the next variant.
+      const tag = text.split(" ")[0];
       await submitMessage(page, text);
+      await expect(committedRow(page, tag)).toHaveCount(1);
+      await expect(page.getByTestId("message-input")).toHaveValue("");
     });
   });
 

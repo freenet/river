@@ -1615,8 +1615,11 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
 
 #[component]
 pub fn MemberList() -> Element {
-    let mut invite_modal_active = use_signal(|| false);
-    let mut export_modal_active = use_signal(|| false);
+    // Provided by `App`, so the user wait dots can tell these modals cover
+    // the conversation (`user_wait_dots::LocalModals`).
+    let local_modals = use_context::<crate::components::user_wait_dots::LocalModals>();
+    let mut invite_modal_active = local_modals.invite_member;
+    let mut export_modal_active = local_modals.export_identity;
     // Hidden until the Members heading is clicked, so a quiet room
     // does not spend a row on a box nobody is using (freenet/river#493).
     let mut member_search_open = use_signal(|| false);
@@ -1859,9 +1862,39 @@ pub fn MemberList() -> Element {
     let no_match =
         members_loaded && members.is_empty() && newcomer_list.is_empty() && !needle.is_empty();
 
+    // If `MemberList` unmounts (e.g. `viewing_room` flips true) while either
+    // `App`-scoped modal flag is open, clear both so `user_wait_dots` does not
+    // stay suppressed with no modal on screen.
+    use_drop(move || {
+        crate::util::defer(move || {
+            if invite_modal_active.try_peek().is_ok_and(|v| *v) {
+                if let Ok(mut v) = invite_modal_active.try_write() {
+                    *v = false;
+                }
+            }
+            if export_modal_active.try_peek().is_ok_and(|v| *v) {
+                if let Ok(mut v) = export_modal_active.try_write() {
+                    *v = false;
+                }
+            }
+        });
+    });
+
     // Don't show members panel if no room is selected
     let has_room = CURRENT_ROOM.read().owner_key.is_some();
     if !has_room {
+        if invite_modal_active.try_peek().is_ok_and(|v| *v)
+            || export_modal_active.try_peek().is_ok_and(|v| *v)
+        {
+            crate::util::defer(move || {
+                if let Ok(mut v) = invite_modal_active.try_write() {
+                    *v = false;
+                }
+                if let Ok(mut v) = export_modal_active.try_write() {
+                    *v = false;
+                }
+            });
+        }
         return rsx! {};
     }
 
@@ -2116,7 +2149,14 @@ pub fn MemberList() -> Element {
                 button {
                     "data-testid": "invite-member-button",
                     class: "w-full h-[38px] flex items-center justify-center gap-2 px-3 bg-transparent hover:bg-surface text-text text-[14px] font-medium rounded-xl border border-border-hover transition-colors",
-                    onclick: move |_| invite_modal_active.set(true),
+                    // Deferred: wait-dot hosts read this shared LocalModals signal too.
+                    onclick: move |_| {
+                        crate::util::defer(move || {
+                            if let Ok(mut v) = invite_modal_active.try_write() {
+                                *v = true;
+                            }
+                        })
+                    },
                     {line_icon(INVITE_ICON_PATH, 18)}
                     span { "Invite someone" }
                 }
@@ -2129,7 +2169,14 @@ pub fn MemberList() -> Element {
                 button {
                     "data-testid": "export-id-button",
                     class: "w-full flex items-center justify-center gap-1.5 px-2 py-1 text-text-muted hover:text-text text-xs font-medium rounded-lg transition-colors",
-                    onclick: move |_| export_modal_active.set(true),
+                    // Deferred: wait-dot hosts read this shared LocalModals signal too.
+                    onclick: move |_| {
+                        crate::util::defer(move || {
+                            if let Ok(mut v) = export_modal_active.try_write() {
+                                *v = true;
+                            }
+                        })
+                    },
                     {line_icon(EXPORT_ICON_PATH, 13)}
                     span { "Export ID" }
                 }
@@ -2302,7 +2349,11 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     });
 
     let on_close_export = use_callback(move |_| {
-        is_active.set(false);
+        crate::util::defer(move || {
+            if let Ok(mut v) = is_active.try_write() {
+                *v = false;
+            }
+        });
     });
 
     if !*is_active.read() {
@@ -2318,7 +2369,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     rsx! {
         div {
             class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
-            onclick: move |_| is_active.set(false),
+            onclick: move |_| on_close_export.call(()),
             crate::modal_a11y::DialogA11yGuard {
                 dialog_id: "export-identity-modal".to_string(),
                 on_close: Some(on_close_export),
@@ -2351,7 +2402,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                 div { class: "flex justify-end gap-3 mt-4",
                     button {
                         class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
-                        onclick: move |_| is_active.set(false),
+                        onclick: move |_| on_close_export.call(()),
                         "Close"
                     }
                     button {
