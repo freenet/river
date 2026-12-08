@@ -4,7 +4,8 @@
 # create dialog's checkbox and the room details toggle. The desktop counterpart of
 # scripts/check-release-bundle-open-admission.sh, which checks the web UI's published bundle.
 # The markers are the two checkboxes' element keys, which no other key contains (the visible label
-# text is not used: other strings could carry the same words).
+# text is not used: other strings could carry the same words). It shows the keys are compiled in,
+# not that the controls are reachable; the river-app view tests check that.
 #
 # Usage: apps/scripts/check-open-admission.sh <path to the river binary>
 

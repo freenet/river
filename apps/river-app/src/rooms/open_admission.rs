@@ -5,10 +5,13 @@
 //! opens a room with the same defaults (proof-of-work difficulty, newcomer slots, newcomer bans,
 //! message share, and `max_user_bans` raised to at least 100) and asks with the same words.
 //!
-//! Where it differs from the web UI: the web UI gates OPENING a room behind its
-//! `open-admission-ui` build feature (on in every published build since #1160). This app has no
-//! such switch: opening is always offered, as in the published web UI. Closing is never gated
-//! in either.
+//! Where it differs from the web UI:
+//! - The web UI gates OPENING a room behind its `open-admission-ui` build feature (on in every
+//!   published build since #1160). This app has no such switch: opening is always offered, as in
+//!   the published web UI. Closing is never gated in either.
+//! - The owner of a PRIVATE room that has a policy (set elsewhere, e.g. by riverctl) gets the
+//!   control too, so the room can be closed; the web UI shows it for public rooms only. Opening a
+//!   private room is never offered and is refused when signed ([`open_allowed`]).
 
 use river_core::room_state::configuration::Configuration;
 use river_core::room_state::privacy::PrivacyMode;
@@ -164,7 +167,9 @@ mod tests {
                 "`{head}` differs from ui/src/util/open_admission.rs; copy the web UI's"
             );
         }
-        // The web UI's control rule, which `show_edit_control` here is with the switch on.
+        // The web UI's control rule. `show_edit_control` here is it with the switch on, plus the
+        // owner of a private room with a policy (to close it; see the module doc): keep that
+        // difference when following a change here.
         assert!(
             item(WEB, "pub fn show_edit_control")
                 .contains("can_edit&&*privacy==PrivacyMode::Public&&(has_policy||enabled)"),

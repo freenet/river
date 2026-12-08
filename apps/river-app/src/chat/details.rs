@@ -27,7 +27,9 @@
 //!   `AnyoneCanJoinField`: ticking or unticking it asks first (the web UI's words), then sends
 //!   that one change at once, apart from Save, built on the configuration the room holds when it
 //!   is signed ([`crate::rooms::open_admission`]). Closing is always offered while the room is
-//!   open. The web UI's raid controls ("Make joining harder") are not here yet.
+//!   open, a private one included. Unlike the web UI, the confirm waits while another change to
+//!   the details is on its way or failed. The web UI's raid controls ("Make joining harder") are
+//!   not here yet.
 //!
 //! Privacy is shown, never changed: the web UI cannot change it either.
 
