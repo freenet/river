@@ -2,9 +2,10 @@
 //!
 //! `cargo run -p river-desktop` opens the window. Headless, `-- --snap out.png --scene NAME`
 //! renders a screen without touching the network (`-- --list-scenes` names them).
-//! `-- --version` prints the app's version. `-- --node host:port` (or `FREENET_NODE=host:port`)
-//! uses a Freenet node somewhere else instead of the one on this computer. `-- --node-check`
-//! prints the node the arguments and environment name and exits (2 if the address is not valid).
+//! `-- --help` / `-h` prints usage and exits. `-- --version` / `-V` prints the app's version.
+//! `-- --node host:port` (or `FREENET_NODE=host:port`) uses a Freenet node somewhere else instead
+//! of the one on this computer. `-- --node-check` prints the node the arguments and environment
+//! name and exits (2 if the address is not valid).
 //! `-- --self-update` checks for, installs and starts a newer signed River once, without a
 //! window (see `update/`). On Windows, `-- --cpu-render` draws on the CPU for one run (see
 //! `cpu_render`). `-- --background` starts hidden in the tray (what start at login
@@ -46,6 +47,25 @@ fn main() {
         // Not println!, which panics when stdout is a closed pipe.
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "river {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if wants_help(std::env::args_os()) {
+        use std::io::Write;
+        let _ = write!(
+            std::io::stdout(),
+            "River desktop client ({})\n\n\
+             Usage: river [OPTIONS]\n\n\
+             Options:\n  \
+               -h, --help           Print this help message and exit\n  \
+               -V, --version        Print version information and exit\n  \
+               --node <host:port>   Connect to a specific Freenet node (or set FREENET_NODE)\n  \
+               --background         Start minimized in the background\n  \
+               --cpu-render         Force software rendering (Windows only)\n  \
+               --node-check         Print the resolved Freenet node address and exit\n  \
+               --update-status      Print auto-update status and exit\n  \
+               --self-update        Check for and apply an update, then exit\n",
+            env!("CARGO_PKG_VERSION")
+        );
         return;
     }
     // The OS build and graphics adapters, printed by a child process the app starts for its
@@ -338,4 +358,62 @@ fn tell_user(line: &str) {
 fn say(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "river: {line}");
+}
+
+/// Whether the CLI arguments ask for `--help` / `-h` before `--`, ignoring values
+/// passed to value-taking options (such as `--node --help`) and handling non-UTF-8
+/// arguments without panicking.
+fn wants_help(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if arg == "--node" || arg == "--snap" || arg == "--scene" || arg == "--script" {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_help;
+    use std::ffi::OsString;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn wants_help_handles_flags_values_separator_and_non_utf8() {
+        assert!(wants_help(os(&["river", "--help"])));
+        assert!(wants_help(os(&["river", "-h"])));
+        assert!(wants_help(os(&[
+            "river",
+            "--node",
+            "127.0.0.1:7509",
+            "--help"
+        ])));
+        assert!(!wants_help(os(&["river", "--", "--help"])));
+        assert!(!wants_help(os(&["river", "--node", "--help"])));
+        assert!(!wants_help(os(&["river", "--snap", "-h"])));
+        assert!(!wants_help(os(&["river", "--scene", "--help"])));
+        assert!(!wants_help(os(&["river", "--script", "-h"])));
+        assert!(!wants_help(os(&["river", "--version"])));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(wants_help(vec![
+                OsString::from("river"),
+                non_utf8,
+                OsString::from("--help"),
+            ]));
+        }
+    }
 }

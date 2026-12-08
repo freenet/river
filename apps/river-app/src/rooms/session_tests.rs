@@ -667,6 +667,7 @@ struct World {
     /// Every request to an earlier chat delegate: the connection, the delegate and the key a
     /// `GetRequest` read (`None` for a listing).
     legacy_asks: Vec<(usize, DelegateKey, Option<Vec<u8>>)>,
+    extra_legacy_keys: Vec<DelegateKey>,
     /// Take requests to this earlier delegate but answer nothing.
     silence_legacy: Option<DelegateKey>,
     /// Answer every request to this earlier delegate with this typed error.
@@ -1101,7 +1102,8 @@ fn answer(world: &Mutex<World>, n: usize, bytes: &[u8]) -> Vec<Vec<u8>> {
             assert!(
                 super::super::carry::predecessors()
                     .iter()
-                    .any(|p| p.key == key),
+                    .any(|p| p.key == key)
+                    || w.extra_legacy_keys.contains(&key),
                 "the app asked a delegate that is neither River's nor an earlier River's: {key}"
             );
             for msg in inbound {
@@ -1555,6 +1557,7 @@ fn quick() -> Pace {
             retry_first: Duration::from_millis(20),
             first_retry: Duration::from_millis(10),
         },
+        carry_predecessors: None,
     }
 }
 
@@ -5125,8 +5128,7 @@ fn an_invitation_is_made_for_the_room_and_its_link_reported() {
     assert_eq!(room, bs58::encode(a.vk().to_bytes()).into_string());
     let link = link.unwrap();
     let prefix = format!(
-        "http://{}/v1/contract/web/{}/?invitation=",
-        node.authority,
+        "https://freenet.org/open#{}/?invitation=",
         super::super::grant::RIVER_WEB_APP
     );
     let code = link.strip_prefix(&prefix).expect("the web app's link");
@@ -5508,7 +5510,7 @@ fn a_stale_stored_state_does_not_make_the_heal_publish_over_the_networks_record(
                     b"Newer on the network".to_vec(),
                 ),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&member),
             },
             &member,
         ),
@@ -5644,7 +5646,7 @@ fn replacing_an_identity_heals_nobody_the_room_already_names() {
                     b"Already".to_vec(),
                 ),
                 deputies: Vec::new(),
-                kem_public_key: None,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&member),
             },
             &member,
         ),
@@ -10383,6 +10385,24 @@ mod rekey {
         out
     }
 
+    /// Three predecessors (newest first): the real newest registry entry plus
+    /// two synthetic older generations, so multi-generation walk tests keep
+    /// exercising skipping, silence, and error boundaries even when the live
+    /// registry has fewer than three rows.
+    fn three_predecessors() -> Vec<crate::rooms::carry::Predecessor> {
+        let real = predecessors()[0].clone();
+        let make = |version: &str, rank: u32, seed: u8| crate::rooms::carry::Predecessor {
+            version: version.to_owned(),
+            key: DelegateKey::new([seed; 32], CodeHash::new([seed.wrapping_add(1); 32])),
+            rank,
+        };
+        vec![
+            crate::rooms::carry::Predecessor { rank: 2, ..real },
+            make("V41", 1, 0xA1),
+            make("V40", 0, 0xA0),
+        ]
+    }
+
     /// The regression: a node whose current chat delegate is empty (the delegate was re-keyed
     /// and only the web UI's walk would carry the rooms) and whose earlier delegates hold the
     /// rooms. Before #889 the app showed an empty list.
@@ -10394,9 +10414,10 @@ mod rekey {
         let left = TestRoom::new(3, "Left", 1, &["l1"]);
         let older = TestRoom::new(4, "Older", 1, &["o1"]);
         let gone_here = TestRoom::new(5, "Left here", 1, &["g1"]);
-        let preds = predecessors();
+        let preds = three_predecessors();
         let (newest, next) = (preds[0].key.clone(), preds[2].key.clone());
         node.with(|w| {
+            w.extra_legacy_keys = preds.iter().map(|p| p.key.clone()).collect();
             on_network(w, &[&a, &b, &left, &older, &gone_here]);
             // The current store holds only the tombstone of a room left in this generation.
             w.slots
@@ -10421,7 +10442,11 @@ mod rekey {
                 ]),
             );
         });
-        let session = start(&node, "carry-delegate", quick());
+        let pace = Pace {
+            carry_predecessors: Some(preds.clone()),
+            ..quick()
+        };
+        let session = start(&node, "carry-delegate", pace);
         session.wait_rooms("the carried rooms are shown", |r, _, s| {
             names(r) == ["A", "B", "Older"] && s == LinkStatus::Live
         });
@@ -10654,13 +10679,14 @@ mod rekey {
         let a = TestRoom::new(1, "A", 1, &["a1"]);
         let b = TestRoom::new(2, "B", 1, &["b1"]);
         let c = TestRoom::new(3, "C", 1, &["c1"]);
-        let preds = predecessors();
+        let preds = three_predecessors();
         let (newest, silent, older) = (
             preds[0].key.clone(),
             preds[1].key.clone(),
             preds[2].key.clone(),
         );
         node.with(|w| {
+            w.extra_legacy_keys = preds.iter().map(|p| p.key.clone()).collect();
             on_network(w, &[&a, &b, &c]);
             w.legacy.insert(
                 newest,
@@ -10678,6 +10704,7 @@ mod rekey {
         });
         let pace = Pace {
             delegate_deadline: Duration::from_millis(300),
+            carry_predecessors: Some(preds.clone()),
             ..quick()
         };
         let session = start(&node, "carry-silent", pace);
@@ -10713,9 +10740,10 @@ mod rekey {
     fn an_earlier_store_that_answers_with_an_error_stops_the_walk() {
         let node = fake_node(vec![]);
         let a = TestRoom::new(1, "A", 1, &["a1"]);
-        let preds = predecessors();
+        let preds = three_predecessors();
         let (broken, older) = (preds[0].key.clone(), preds[1].key.clone());
         node.with(|w| {
+            w.extra_legacy_keys = preds.iter().map(|p| p.key.clone()).collect();
             on_network(w, &[&a]);
             w.legacy.insert(
                 older.clone(),
@@ -10723,7 +10751,11 @@ mod rekey {
             );
             w.error_legacy = Some((broken, DelegateError::ExecutionError("trap".into())));
         });
-        let session = start(&node, "carry-error", quick());
+        let pace = Pace {
+            carry_predecessors: Some(preds),
+            ..quick()
+        };
+        let session = start(&node, "carry-error", pace);
         session.wait_until("the failure is shown", || {
             session.last_work().iter().any(|w| {
                 matches!(&w.state, WorkState::Failed { why, retry: true } if why.contains("trap"))

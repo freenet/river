@@ -2383,7 +2383,12 @@ impl Work {
             // A leave that failed before the tombstone was stored: the room was taken off the
             // screen, so the stored rooms are read to show it again.
             let restored = t.is_leave() && t.failed.is_some() && t.step == Step::Slot;
-            if (t.step == Step::Done || restored) && !t.reload_asked && !t.is_seed() {
+            // A carry that wrote nothing did not change the current store; reloading would only
+            // add an unnecessary store read that can race with early user updates.
+            let noop_carry =
+                matches!(&t.kind, Kind::Carry(c) if c.carried == 0 && c.tombstones == 0);
+            if (t.step == Step::Done || restored) && !t.reload_asked && !t.is_seed() && !noop_carry
+            {
                 t.reload_asked = true;
                 self.reload = true;
             }

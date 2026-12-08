@@ -94,6 +94,10 @@ test("the copy link round-trips: copied from a public room, it opens that room",
   await selectRoom(page, "Public Discussion Room");
   await page.getByTestId("room-info-button").click();
   await expect(page.getByTestId("edit-room-modal")).toBeVisible();
+  // Public link appears at the top of Room Details above Room Name / config fields.
+  const linkBox = await page.getByTestId("room-public-link-text").boundingBox();
+  const nameBox = await page.getByTestId("room-name-input").boundingBox();
+  expect(linkBox && nameBox && linkBox.y < nameBox.y).toBe(true);
   await captureClipboardWrites(page);
   await page.getByTestId("room-public-link-copy-button").click();
   const [copied] = await clipboardWrites(page);

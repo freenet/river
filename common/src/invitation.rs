@@ -72,11 +72,31 @@ pub fn invitation_text_from_paste(raw: &str) -> String {
 }
 
 fn invitation_query_param(text: &str) -> Option<String> {
-    let query = text.split_once('?')?.1.split('#').next().unwrap_or("");
-    for pair in query.split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "invitation" && !value.is_empty() {
-            return Some(percent_decode(value));
+    fn from_query(query: &str) -> Option<String> {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "invitation" && !value.is_empty() {
+                return Some(percent_decode(value));
+            }
+        }
+        None
+    }
+
+    let (before_hash, after_hash) = match text.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (text, None),
+    };
+    if let Some((_, query)) = before_hash.split_once('?') {
+        if let Some(found) = from_query(query) {
+            return Some(found);
+        }
+    }
+    if let Some(fragment) = after_hash {
+        if let Some((_, query)) = fragment.split_once('?') {
+            let query = query.split('#').next().unwrap_or("");
+            if let Some(found) = from_query(query) {
+                return Some(found);
+            }
         }
     }
     None
@@ -142,6 +162,18 @@ mod tests {
         assert_eq!(
             invitation_text_from_paste("http://127.0.0.1:7509/v1/contract/web/x/?invitation=abc"),
             "abc"
+        );
+        assert_eq!(
+            invitation_text_from_paste(
+                "https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=abc"
+            ),
+            "abc"
+        );
+        assert_eq!(
+            invitation_text_from_paste(
+                "https://freenet.org/open?via=browser#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=a%42c#frag"
+            ),
+            "aBc"
         );
         assert_eq!(
             invitation_text_from_paste("http://h/?a=1&invitation=a%42c#frag"),

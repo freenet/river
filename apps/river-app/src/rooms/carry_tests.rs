@@ -224,17 +224,17 @@ fn the_registry_parses_newest_first_with_every_row() {
     let list = predecessors();
     let rows = REGISTRY_TOML.matches("[[entry]]").count();
     assert_eq!(list.len(), rows);
-    assert_eq!(list.last().unwrap().version, "V1");
+    assert_eq!(list.last().unwrap().version, "V42");
     // The newest row is first, and it is the newest version in the file.
     let newest: u32 = list[0].version.trim_start_matches('V').parse().unwrap();
     for p in list {
         let n: u32 = p.version.trim_start_matches('V').parse().unwrap();
         assert!(n <= newest);
     }
-    // V1's irregular key is the recorded one, not a derivation.
+    // V42's key bytes match the registry entry.
     assert_eq!(
         list.last().unwrap().key.bytes()[..4],
-        [0x1a, 0x93, 0x30, 0x82]
+        [0xd3, 0x91, 0x66, 0x58]
     );
     // None is the delegate this build carries.
     assert!(

@@ -3788,3 +3788,37 @@ fn the_read_write_interval_counts_from_dispatch_not_from_queueing() {
     assert!(w.next_request(false, t0 + s(18)).is_some());
     assert_eq!(read_tasks_of(&w, &second.0), 1);
 }
+
+#[test]
+fn a_noop_carry_does_not_ask_for_a_reload() {
+    let mut w = Work::default();
+    let pred = carry_task(&mut w);
+    let _ = next(&mut w);
+    assert!(w.on_predecessor(
+        &pred.key,
+        &[ChatDelegateResponseMsg::ListResponse { keys: Vec::new() }]
+    ));
+    // Walk through fixed keys (`rooms_data`, `outbound_dms`) that carry probes even when unlisted.
+    while w.busy() {
+        let req = next(&mut w);
+        let ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages { ref key, .. }) = req
+        else {
+            panic!("expected predecessor probe");
+        };
+        assert_eq!(*key, pred.key);
+        let ChatDelegateRequestMsg::GetRequest { key: k } = delegate_msg(&req).unwrap() else {
+            panic!("expected GetRequest");
+        };
+        assert!(w.on_predecessor(
+            &pred.key,
+            &[ChatDelegateResponseMsg::GetResponse {
+                key: k,
+                value: None,
+            }]
+        ));
+    }
+    assert!(
+        !w.take_reload(),
+        "a carry that wrote no rooms or tombstones must not trigger a spurious store reload"
+    );
+}

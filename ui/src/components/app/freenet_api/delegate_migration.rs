@@ -3588,9 +3588,8 @@ mod tests {
     fn lineage_generation_matches_the_sweep_merge_rank_scale() {
         let pairs = chat_delegate::legacy_delegate_pairs();
         assert!(
-            pairs.len() >= 20,
-            "the real registry has 20+ generations; got {} — wrong table?",
-            pairs.len()
+            !pairs.is_empty(),
+            "the real registry must contain at least one legacy generation"
         );
         let lineage = river_delegate_lineage(pairs);
         for (entry, (dk, _)) in lineage.iter().zip(pairs.iter()) {
@@ -3598,6 +3597,21 @@ mod tests {
                 entry.generation,
                 chat_delegate::source_rank_for_delegate_key(dk.as_slice()),
                 "lineage generation and sweep merge rank diverged for a registry row"
+            );
+        }
+        // Multi-row parity check so an order inversion is caught even when the
+        // live registry retains a single generation.
+        let synthetic = [
+            ([0x10; 32], [0x11; 32]),
+            ([0x20; 32], [0x21; 32]),
+            ([0x30; 32], [0x31; 32]),
+        ];
+        let synth_lineage = river_delegate_lineage(&synthetic);
+        for (entry, (dk, _)) in synth_lineage.iter().zip(synthetic.iter()) {
+            assert_eq!(
+                entry.generation,
+                chat_delegate::source_rank_in(&synthetic, dk.as_slice()),
+                "multi-generation lineage rank and source_rank_in must agree"
             );
         }
     }

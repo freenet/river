@@ -3656,17 +3656,17 @@ fn rooms_panel(t: Look, access: &Access, k: &Kit, node: &NodeChoice) -> El {
             let url = approve_url.clone();
             let body = if existing {
                 format!(
-                    "Freenet keeps your rooms for River in your browser. Press the button to \
-                     open a Freenet page in your browser that asks whether this app may use \
-                     them too, then choose Allow there. The page is at {at}, so that address \
-                     has to work in this computer's browser too: for a node reached through an \
-                     SSH tunnel it is the tunnel's address on this computer, such as \
-                     localhost:7509."
+                    "Freenet stores your River rooms on your node and asks for your permission \
+                     before letting this desktop app access them. Press the button to open \
+                     Freenet's approval page in your browser, then choose Allow. The page is at \
+                     {at}, so that address has to work in this computer's browser too: for a node \
+                     reached through an SSH tunnel it is the tunnel's address on this computer, \
+                     such as localhost:7509."
                 )
             } else {
-                "Freenet keeps your rooms for River in your browser. Press the button to open \
-                 a Freenet page in your browser that asks whether this app may use them too, \
-                 then choose Allow there."
+                "Freenet stores your River rooms on your local node and asks for your permission \
+                 before letting this desktop app access them. Press the button to open Freenet's \
+                 approval page in your browser, then choose Allow."
                     .to_owned()
             };
             panel(

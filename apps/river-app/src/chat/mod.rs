@@ -65,7 +65,7 @@ mod settings_tests;
 /// what a share link is (its tests, and the shared vector file, run here too).
 #[path = "../../../../ui/src/util/share_link.rs"]
 #[allow(dead_code)]
-mod share_link;
+pub(crate) mod share_link;
 pub mod shortcodes;
 pub mod shortcuts;
 pub(crate) mod style;

@@ -309,23 +309,31 @@ pub static LOAD_WORKERS_CHANGED: GlobalSignal<u64> = Global::new(|| 0);
 // identity from months earlier.
 //
 // The rank below is that missing order. `LEGACY_DELEGATES` is generated from
-// `legacy_delegates.toml` in age order (V1 oldest first), so an entry's INDEX
-// is its generation: higher index = newer delegate = more authoritative, and
-// the current delegate outranks every legacy generation.
+// `legacy_delegates.toml` in age order (oldest retained generation first), so
+// an entry's INDEX is its generation: higher index = newer delegate = more
+// authoritative, and the current delegate outranks every legacy generation.
 
 /// Rank of the CURRENT delegate — above every legacy generation.
 pub(crate) fn current_delegate_source_rank() -> u32 {
     LEGACY_DELEGATES.len() as u32
 }
 
-/// Rank of the delegate generation `key_bytes` identifies. An unrecognised key
-/// is the current delegate (the only non-legacy delegate River talks to).
-pub(crate) fn source_rank_for_delegate_key(key_bytes: &[u8]) -> u32 {
-    LEGACY_DELEGATES
+/// Rank of `key_bytes` within an oldest-first legacy table `table` (or
+/// `table.len()` if absent, representing the current delegate). Factored out
+/// so multi-generation ordering and lineage-parity tests stay non-vacuous even
+/// when `LEGACY_DELEGATES` holds a single retained generation.
+pub(crate) fn source_rank_in(table: &[([u8; 32], [u8; 32])], key_bytes: &[u8]) -> u32 {
+    table
         .iter()
         .position(|(dk, _)| dk.as_slice() == key_bytes)
         .map(|i| i as u32)
-        .unwrap_or_else(current_delegate_source_rank)
+        .unwrap_or(table.len() as u32)
+}
+
+/// Rank of the delegate generation `key_bytes` identifies. An unrecognised key
+/// is the current delegate (the only non-legacy delegate River talks to).
+pub(crate) fn source_rank_for_delegate_key(key_bytes: &[u8]) -> u32 {
+    source_rank_in(LEGACY_DELEGATES, key_bytes)
 }
 
 /// Which source supplied the identity each room in `ROOMS` currently carries,
@@ -2089,8 +2097,8 @@ mod tests {
     #[test]
     fn legacy_delegate_ranks_run_oldest_to_newest_and_below_the_current_delegate() {
         assert!(
-            LEGACY_DELEGATES.len() >= 2,
-            "need at least two generations to have an order to check"
+            !LEGACY_DELEGATES.is_empty(),
+            "need at least one legacy generation to check"
         );
 
         // THE REAL CHECK: the generated registry carries each entry's date as a
@@ -2145,20 +2153,9 @@ mod tests {
             );
         }
 
-        // Anchor to two SPECIFIC keys of known age, taken from
-        // legacy_delegates.toml: V1 (2026-01-15, the first entry ever recorded)
-        // and V29 (2026-07-27, the generation immediately before this fix).
-        //
-        // This anchoring is the whole point of the test. Asserting "rank ==
-        // index" above only checks `position()` against itself: if the codegen
-        // ever emitted the registry in a different order, every index-based
-        // assertion would still pass while the authority order silently
-        // inverted and the fix started preferring the OLDEST copy — the exact
-        // bug it exists to prevent. Only comparing keys whose real-world age we
-        // know independently can catch that.
-        //
-        // This does not rot as entries are appended: V1 stays older than V29
-        // no matter how many generations follow.
+        // Anchor to V42 (2026-12-03, the oldest retained generation after
+        // pruning pre-December 2026 entries) and check it ranks below the
+        // current delegate.
         fn hex32(s: &str) -> [u8; 32] {
             let mut out = [0u8; 32];
             for (i, b) in out.iter_mut().enumerate() {
@@ -2166,33 +2163,30 @@ mod tests {
             }
             out
         }
-        let v1_oldest = hex32("1a9330820e806cda54eca7dab22b84f20cfa793ebe61a2615312cc6e6ebcfff6");
-        let v29_newest = hex32("d46b5363858c82ed91f0709d179c620c74c1ab84483b114181594c08a3d4b915");
+        let v42 = hex32("d39166581bb0a449ab02f4f0206de646df67c14c4f24aded4ec637d9aff016f7");
 
-        // Both must still BE legacy entries — otherwise `source_rank_for_delegate_key`
-        // falls through to the current-delegate rank and the comparison below
-        // would pass for the wrong reason.
         assert!(
-            is_legacy_delegate_key(&v1_oldest),
-            "V1 must still be in the registry for this test to mean anything"
-        );
-        assert!(
-            is_legacy_delegate_key(&v29_newest),
-            "V29 must still be in the registry for this test to mean anything"
+            is_legacy_delegate_key(&v42),
+            "V42 must still be in the registry for this test to mean anything"
         );
 
-        let oldest = source_rank_for_delegate_key(&v1_oldest);
-        let newest = source_rank_for_delegate_key(&v29_newest);
+        let v42_rank = source_rank_for_delegate_key(&v42);
         assert!(
-            oldest < newest,
-            "V1 (2026-01-15) must rank BELOW V29 (2026-07-27) — if this fails, \
-             legacy_delegates.toml or its codegen changed order and the #527 \
-             identity ordering is now inverted, so the oldest copy would win"
-        );
-        assert!(
-            newest < current_delegate_source_rank(),
+            v42_rank < current_delegate_source_rank(),
             "the current delegate must outrank every legacy generation"
         );
+
+        // Multi-generation ordering check on a synthetic oldest-first table so
+        // rank monotonicity stays tested even when the live registry has 1 row.
+        let synthetic = [
+            ([1u8; 32], [11u8; 32]),
+            ([2u8; 32], [12u8; 32]),
+            ([3u8; 32], [13u8; 32]),
+        ];
+        assert_eq!(source_rank_in(&synthetic, &[1u8; 32]), 0);
+        assert_eq!(source_rank_in(&synthetic, &[2u8; 32]), 1);
+        assert_eq!(source_rank_in(&synthetic, &[3u8; 32]), 2);
+        assert_eq!(source_rank_in(&synthetic, &[99u8; 32]), 3);
     }
 
     /// An unrecognised key is the current delegate — the only non-legacy
@@ -7343,17 +7337,16 @@ mod tests {
             }
         }
 
-        /// The first two entries of the REAL legacy registry. Real keys are
-        /// what make `is_legacy_delegate_key` (and therefore the response-side
-        /// scoping decision) behave as it does in production; two entries is
-        /// enough for the property and keeps the walk short.
+        /// Up to the first two entries of the REAL legacy registry. Real keys
+        /// are what make `is_legacy_delegate_key` (and therefore the
+        /// response-side scoping decision) behave as it does in production.
         fn real_lineage() -> Vec<freenet_migrate::DelegateLineageEntry> {
             let pairs = legacy_delegate_pairs();
             assert!(
-                pairs.len() >= 2,
-                "these tests need at least two real legacy delegate generations"
+                !pairs.is_empty(),
+                "these tests need at least one real legacy delegate generation"
             );
-            river_delegate_lineage(&pairs[..2])
+            river_delegate_lineage(&pairs[..pairs.len().min(2)])
         }
 
         fn lineage_key(entry: &freenet_migrate::DelegateLineageEntry) -> DelegateKey {
