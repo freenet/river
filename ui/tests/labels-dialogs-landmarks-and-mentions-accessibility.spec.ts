@@ -72,8 +72,8 @@ async function expectFocusTrappedInDialog(page: Page, dialog: Locator) {
     const sel =
       'button:not([disabled]), a[href], summary, input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const isRendered = (el: HTMLElement) => {
-      if (el.tabIndex < 0 || el.hidden || el.getAttribute("aria-hidden") === "true") return false;
-      if (el.closest("[inert], [hidden]")) return false;
+      if (el.tabIndex < 0 || el.hidden || el.hasAttribute("disabled")) return false;
+      if (el.closest('[inert], [hidden], [aria-hidden="true"], fieldset[disabled]')) return false;
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") {
         return false;
@@ -307,6 +307,17 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await expect(notifDialog).toHaveCount(0);
     await expect(notifBtn).toBeFocused();
 
+    expect(panics).toEqual([]);
+  });
+
+  test("stacked member/DM dialogs, non-owner EditRoomModal, and modal handoff keep focus and labels intact", async ({
+    page,
+  }) => {
+    const panics = panicsOf(page);
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+
     // 8. MemberInfoModal + stacked Confirm Ban modal + stacked InviteViaDmPickerModal.
     const otherMemberBtn = memberRows(page)
       .filter({ hasNot: page.getByTestId("member-list-self") })
@@ -489,14 +500,46 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     expect(secondActive).not.toBe(firstActive);
     await expect(listbox.locator(`#${secondActive}[role="option"][aria-selected="true"]`)).toHaveCount(1);
 
-    // Shift+Tab must NOT focus an option button inside the listbox and must dismiss the dropdown.
+    // Shift+Tab must NOT fire focusin on any option button inside the listbox, must dismiss
+    // the dropdown, and must move focus to a real preceding control (not document.body).
+    await page.evaluate((id) => {
+      const lb = document.getElementById(id);
+      (window as unknown as { __lbFocusCount: number }).__lbFocusCount = 0;
+      lb?.addEventListener("focusin", () => {
+        (window as unknown as { __lbFocusCount: number }).__lbFocusCount += 1;
+      });
+    }, controlsId);
     await page.keyboard.press("Shift+Tab");
     await expect(input).toHaveAttribute("aria-expanded", "false");
-    const focusedInsideListbox = await page.evaluate(
-      (id) => !!document.getElementById(id)?.contains(document.activeElement),
-      controlsId,
-    );
-    expect(focusedInsideListbox).toBe(false);
+    const shiftTabResult = await page.evaluate(() => ({
+      listboxFocusCount: (window as unknown as { __lbFocusCount: number }).__lbFocusCount,
+      activeTag: document.activeElement?.tagName ?? "",
+      activeId: document.activeElement?.id ?? "",
+    }));
+    expect(shiftTabResult.listboxFocusCount, "Shift+Tab must never focus an option in the listbox").toBe(0);
+    expect(shiftTabResult.activeTag, "Shift+Tab must land on a real control, not body").not.toBe("BODY");
+    expect(shiftTabResult.activeId).not.toBe("message-input");
+
+    // Screen-reader browse-mode / focus-then-click on an option must keep the listbox open
+    // while the option holds focus and insert the mention once on onclick.
+    await input.click();
+    await input.fill("");
+    await input.type("Click @");
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    await page.evaluate((id) => {
+      const opt = document.querySelector<HTMLElement>(`#${id} [role="option"]`);
+      opt?.focus();
+    }, controlsId);
+    // Wait past a macrotask to confirm onfocusout did NOT unmount the listbox while an option holds focus.
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 30)));
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    await page.evaluate((id) => {
+      const opt = document.querySelector<HTMLElement>(`#${id} [role="option"]`);
+      opt?.click();
+    }, controlsId);
+    await expect(input).toHaveAttribute("aria-expanded", "false");
+    const afterClickVal = await input.inputValue();
+    expect(afterClickVal).toMatch(/^Click @\S+/);
 
     // Re-open dropdown and verify Escape closes it and clears aria-controls / aria-activedescendant.
     await input.click();

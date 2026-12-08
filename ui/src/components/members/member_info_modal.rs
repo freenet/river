@@ -26,12 +26,19 @@ use wasm_bindgen::JsCast;
 /// `NicknameField` on Enter.
 pub(super) fn focus_member_info_backdrop() {
     #[cfg(target_arch = "wasm32")]
-    if let Some(el) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("member-info-backdrop"))
-        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        let _ = el.focus();
+        if !crate::modal_a11y::is_dialog_id_topmost("member-info-backdrop") {
+            return;
+        }
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("member-info-backdrop"))
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let opts = web_sys::FocusOptions::new();
+            opts.set_prevent_scroll(true);
+            let _ = el.focus_with_options(&opts);
+        }
     }
 }
 
@@ -781,12 +788,15 @@ pub fn MemberInfoModal() -> Element {
                                             class: "flex-1 px-3 py-1.5 bg-surface hover:bg-surface-hover text-text text-[15px] font-medium rounded-lg transition-colors border border-border",
                                             "aria-label": "Send direct message",
                                             onclick: move |_| {
+                                                // Open DM thread BEFORE closing MemberInfoModal so
+                                                // DialogA11yGuard transfers the member-row opener onto
+                                                // DmThreadModal instead of dropping focus to body.
+                                                open_dm_thread(dm_room, member_id);
                                                 crate::util::defer(move || {
                                                     MEMBER_INFO_MODAL.with_mut(|signal| {
                                                         signal.member = None;
                                                     });
                                                 });
-                                                open_dm_thread(dm_room, member_id);
                                             },
                                             "DM"
                                         }

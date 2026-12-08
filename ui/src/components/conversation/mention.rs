@@ -282,6 +282,44 @@ pub fn active_option_id(listbox_id: &str, mention: &Option<MentionAutocomplete>)
     Some(format!("{listbox_id}-opt-{idx}"))
 }
 
+/// Dismiss the `@mention` autocomplete popup on textarea `focusout`, unless
+/// focus moved into the associated listbox (e.g. NVDA browse mode or touch
+/// screen-reader focus-then-click on an option) or back into the textarea.
+/// Uses `crate::util::try_set` so unmounting the composer before the deferred
+/// tick runs never panics on a dropped signal.
+pub fn dismiss_mention_if_unfocused(
+    input_id: String,
+    listbox_id: String,
+    mention: Signal<Option<MentionAutocomplete>>,
+) {
+    if mention.peek().is_none() {
+        return;
+    }
+    crate::util::defer(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                if let Some(active) = doc.active_element() {
+                    let stays_in_combobox = doc
+                        .get_element_by_id(&input_id)
+                        .is_some_and(|el| el.contains(Some(active.as_ref())))
+                        || doc
+                            .get_element_by_id(&listbox_id)
+                            .is_some_and(|el| el.contains(Some(active.as_ref())));
+                    if stays_in_combobox {
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (&input_id, &listbox_id);
+        }
+        crate::util::try_set(mention, None);
+    });
+}
+
 /// The `@mention` autocomplete dropdown. Renders nothing when `mention` is
 /// `None`. Anchored `absolute bottom-full` so the caller must place it inside a
 /// `position: relative` container that also holds the textarea. `on_pick` is

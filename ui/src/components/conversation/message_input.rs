@@ -598,9 +598,11 @@ pub fn MessageInput(
                                 }
                             },
                             onfocusout: move |_| {
-                                if mention.peek().is_some() {
-                                    crate::util::defer(move || mention.set(None));
-                                }
+                                super::mention::dismiss_mention_if_unfocused(
+                                    "message-input".to_string(),
+                                    "message-input-mention-listbox".to_string(),
+                                    mention,
+                                );
                             },
                         }
                         // Byte counter — shown when approaching the limit (>80%).

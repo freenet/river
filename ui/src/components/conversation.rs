@@ -4345,7 +4345,7 @@ fn MessageGroupComponent(
     // @mention autocomplete state for the inline edit form (mirrors the
     // composer in message_input.rs). One signal suffices: at most one message
     // in this group is edited at a time.
-    let mut edit_mention = use_signal(|| None as Option<mention::MentionAutocomplete>);
+    let edit_mention = use_signal(|| None as Option<mention::MentionAutocomplete>);
 
     // Mentionable members for the edit form's @ autocomplete: every member with
     // a (decrypted) nickname except self, sorted by name — the same shape the
@@ -4682,6 +4682,8 @@ fn MessageGroupComponent(
                                                                 &edit_mention_state,
                                                             );
                                                             drop(edit_mention_state);
+                                                            let focusout_input_id = edit_id.clone();
+                                                            let focusout_listbox_id = edit_listbox_id.clone();
                                                             rsx! {
                                                                 // @mention autocomplete dropdown (floats above the textarea)
                                                                 mention::MentionDropdown {
@@ -4749,7 +4751,11 @@ fn MessageGroupComponent(
                                                                     // (click elsewhere). Dropdown rows use mousedown +
                                                                     // preventDefault, so picking one does not blur first.
                                                                     onfocusout: move |_| {
-                                                                        crate::util::defer(move || edit_mention.set(None));
+                                                                        mention::dismiss_mention_if_unfocused(
+                                                                            focusout_input_id.clone(),
+                                                                            focusout_listbox_id.clone(),
+                                                                            edit_mention,
+                                                                        );
                                                                     },
                                                                 }
                                                             }

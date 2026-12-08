@@ -29,6 +29,7 @@ mod stack {
 
     pub(super) struct StackEntry<T> {
         pub(super) token: u64,
+        pub(super) dialog_id: String,
         pub(super) openers: Vec<T>,
     }
 
@@ -58,19 +59,27 @@ mod stack {
             }
         }
 
-        pub(super) fn push(&mut self, opener: Option<T>) -> u64 {
+        pub(super) fn push(&mut self, dialog_id: String, opener: Option<T>) -> u64 {
             let token = self.next_token;
             self.next_token += 1;
             let mut openers = Vec::new();
             if let Some(op) = opener {
                 openers.push(op);
             }
-            self.entries.push(StackEntry { token, openers });
+            self.entries.push(StackEntry {
+                token,
+                dialog_id,
+                openers,
+            });
             token
         }
 
         pub(super) fn top(&self) -> Option<u64> {
             self.entries.last().map(|e| e.token)
+        }
+
+        pub(super) fn top_dialog_id(&self) -> Option<&str> {
+            self.entries.last().map(|e| e.dialog_id.as_str())
         }
 
         pub(super) fn is_topmost(&self, token: u64) -> bool {
@@ -120,8 +129,8 @@ mod stack {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn push_dialog(opener: Option<web_sys::HtmlElement>) -> u64 {
-        DIALOG_STACK.with(|s| s.borrow_mut().push(opener))
+    pub(super) fn push_dialog(dialog_id: String, opener: Option<web_sys::HtmlElement>) -> u64 {
+        DIALOG_STACK.with(|s| s.borrow_mut().push(dialog_id, opener))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -135,9 +144,27 @@ mod stack {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(super) fn is_dialog_id_topmost(dialog_id: &str) -> bool {
+        DIALOG_STACK.with(|s| {
+            s.borrow()
+                .top_dialog_id()
+                .is_none_or(|top| top == dialog_id)
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(super) fn top() -> Option<u64> {
         DIALOG_STACK.with(|s| s.borrow().top())
     }
+}
+
+/// Returns `true` when `dialog_id` is currently topmost on `DIALOG_STACK` (or
+/// the stack is empty). Used by legacy focus helpers like
+/// `focus_member_info_backdrop` so they never steal focus from a stacked modal
+/// painted above them.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn is_dialog_id_topmost(dialog_id: &str) -> bool {
+    stack::is_dialog_id_topmost(dialog_id)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -236,8 +263,9 @@ pub(crate) fn use_dialog_a11y(
         type KeydownListenerSlot = Rc<RefCell<Option<KeydownClosure>>>;
         type LatestProps = Rc<RefCell<(String, Option<EventHandler<()>>, bool)>>;
 
-        let (token, alive, escape_in_flight, latest_props): (
+        let (token, alive, escape_in_flight, did_initial_focus, latest_props): (
             u64,
+            Rc<Cell<bool>>,
             Rc<Cell<bool>>,
             Rc<Cell<bool>>,
             LatestProps,
@@ -254,10 +282,11 @@ pub(crate) fn use_dialog_a11y(
                     el.dyn_into::<web_sys::HtmlElement>().ok()
                 }
             });
-            let tok = stack::push_dialog(active);
+            let tok = stack::push_dialog(dialog_id.clone(), active);
             (
                 tok,
                 Rc::new(Cell::new(true)),
+                Rc::new(Cell::new(false)),
                 Rc::new(Cell::new(false)),
                 Rc::new(RefCell::new((dialog_id.clone(), on_close, restore_focus))),
             )
@@ -268,18 +297,19 @@ pub(crate) fn use_dialog_a11y(
         // stale or dropped values.
         *latest_props.borrow_mut() = (dialog_id.clone(), on_close, restore_focus);
 
-        // Move initial focus into the dialog container on first mount if a
-        // descendant did not already claim focus (e.g. via `onmounted`).
-        let mut did_initial_focus = use_signal(|| false);
+        // Move initial focus into the dialog container on first mount if this
+        // dialog is topmost and a descendant did not already claim focus
+        // (e.g. via `onmounted`).
         let effect_props = latest_props.clone();
+        let did_initial_focus_effect = did_initial_focus.clone();
         use_effect(move || {
-            if *did_initial_focus.peek() {
+            if did_initial_focus_effect.get() || !stack::is_topmost(token) {
                 return;
             }
             let current_dialog_id = effect_props.borrow().0.clone();
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 if let Some(dialog) = doc.get_element_by_id(&current_dialog_id) {
-                    did_initial_focus.set(true);
+                    did_initial_focus_effect.set(true);
                     let active_in_dialog = doc
                         .active_element()
                         .is_some_and(|a| dialog.contains(Some(a.as_ref())));
@@ -460,12 +490,14 @@ mod tests {
     #[test]
     fn stacked_dialogs_route_only_to_topmost_and_pop_cleanly() {
         let mut s: DialogStack<&str> = DialogStack::new();
-        let outer = s.push(Some("member-row"));
+        let outer = s.push("outer".into(), Some("member-row"));
         assert!(s.is_topmost(outer));
+        assert_eq!(s.top_dialog_id(), Some("outer"));
 
-        let inner = s.push(Some("ban-button"));
+        let inner = s.push("inner".into(), Some("ban-button"));
         assert!(!s.is_topmost(outer));
         assert!(s.is_topmost(inner));
+        assert_eq!(s.top_dialog_id(), Some("inner"));
 
         let restore_inner = s.pop(inner);
         assert_eq!(
@@ -494,8 +526,8 @@ mod tests {
         // Models JoinWithCodeModal -> ReceiveInvitationModal handoff AND
         // simultaneous MemberInfoModal + InviteViaDmPickerModal close.
         let mut s: DialogStack<&str> = DialogStack::new();
-        let lower = s.push(Some("sidebar-button"));
-        let upper = s.push(Some("button-inside-lower"));
+        let lower = s.push("join".into(), Some("sidebar-button"));
+        let upper = s.push("receive".into(), Some("button-inside-lower"));
 
         // Unknown pop is a no-op.
         assert_eq!(s.pop(u64::MAX), None);
