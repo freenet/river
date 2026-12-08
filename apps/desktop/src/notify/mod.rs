@@ -396,15 +396,27 @@ fn intent_of(response: &NotificationResponse) -> Intent {
 fn perform(handle: &AppHandle<RiverApp>, room: String, message: String, intent: Intent) {
     match intent {
         Intent::Open => {
-            // `open` also restores a minimised window and shows one hidden in the tray.
+            let seq = crate::tray::show_seq_advance();
+            // `open` also restores a minimised window and shows one hidden in the tray; run it
+            // inside `handle.update` guarded by `show_seq_is` so it serializes on the UI thread
+            // after any Wayland remap without clobbering a newer tray hide/token.
+            let window = handle.clone();
             handle.update(move |s, _| {
                 s.open_message(&room, &message);
+                if crate::tray::show_seq_is(seq) {
+                    window.open();
+                }
             });
-            handle.open();
         }
         Intent::OpenToReply => {
-            handle.update(move |s, _| s.open_room_to_reply(&room));
-            handle.open();
+            let seq = crate::tray::show_seq_advance();
+            let window = handle.clone();
+            handle.update(move |s, _| {
+                s.open_room_to_reply(&room);
+                if crate::tray::show_seq_is(seq) {
+                    window.open();
+                }
+            });
         }
         Intent::MarkRead => handle.update(move |s, _| s.mark_read_through(&room, &message)),
         Intent::Send(text) => {

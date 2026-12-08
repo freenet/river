@@ -75,6 +75,9 @@ pub struct RiverApp {
     /// Whether a focus event has arrived. Until one has, the title treats the window as
     /// focused, so a focused window never shows an unread prefix it should not.
     focus_known: bool,
+    /// Monotonic count of `focus_changed(true)` deliveries, so the desktop shell can tell whether
+    /// an activation request actually focused the window before a fallback runs.
+    focus_generation: u64,
     /// Whether a window is on screen from the start. Only a windowed start counts as in front
     /// before the first focus event ([`RiverApp::window_in_front`]); a windowless one (started
     /// at login into the tray) does not.
@@ -241,6 +244,7 @@ impl RiverApp {
             notifier: Box::new(notify::Silent),
             focused: false,
             focus_known: false,
+            focus_generation: 0,
             window_shown: false,
             blurred_at: None,
             missed: Default::default(),
@@ -331,6 +335,7 @@ impl RiverApp {
             notifier: Box::new(notify::Silent),
             focused: false,
             focus_known: false,
+            focus_generation: 0,
             window_shown: false,
             blurred_at: None,
             missed: Default::default(),
@@ -540,6 +545,7 @@ impl RiverApp {
         self.focus_known = true;
         self.chat.set_window_front(focused);
         if focused {
+            self.focus_generation = self.focus_generation.wrapping_add(1);
             self.missed = Default::default();
             // The update block in front counts as told.
             self.pending_notice = None;
@@ -714,6 +720,18 @@ impl RiverApp {
     /// login, into the tray) has none, so what arrives still notifies.
     pub fn window_in_front(&self) -> bool {
         self.focused || (!self.focus_known && self.window_shown)
+    }
+
+    /// Whether the window currently holds OS focus (strictly from `focus_changed`, without the
+    /// `!focus_known && window_shown` fallback of [`RiverApp::window_in_front`]).
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// How many times the window has received focus (`focus_changed(true)`). Used by the tray
+    /// shell to detect whether an activation request actually focused the window.
+    pub fn focus_generation(&self) -> u64 {
+        self.focus_generation
     }
 
     /// Whether a click on the tray icon found the window in front: it is, or it lost focus no
@@ -4185,6 +4203,30 @@ mod tests {
         state.focus_changed(false);
         state.focus_changed(true);
         assert_eq!(resyncs(&link), 1);
+    }
+
+    #[test]
+    fn focus_generation_tracks_os_focus_and_ignores_tray_flags() {
+        let mut state = RiverApp::detached();
+        assert_eq!(state.focus_generation(), 0);
+        assert!(!state.is_focused());
+        state.shown_by_tray();
+        assert_eq!(state.focus_generation(), 0);
+        assert!(!state.is_focused());
+        assert!(state.window_in_front());
+        state.hidden_by_tray();
+        assert_eq!(state.focus_generation(), 0);
+        assert!(!state.is_focused());
+        state.focus_changed(false);
+        assert_eq!(state.focus_generation(), 0);
+        state.focus_changed(true);
+        assert_eq!(state.focus_generation(), 1);
+        assert!(state.is_focused());
+        state.focus_changed(true);
+        assert_eq!(state.focus_generation(), 2);
+        state.focus_changed(false);
+        assert_eq!(state.focus_generation(), 2);
+        assert!(!state.is_focused());
     }
 
     #[test]

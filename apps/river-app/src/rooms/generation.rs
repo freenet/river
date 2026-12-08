@@ -787,16 +787,33 @@ impl Watch {
         let shared = self.shared.clone();
         let ids: Vec<ContractInstanceId> = self.watched.iter().map(|w| w.pointer_id).collect();
         let (authority, token, wait) = (authority.to_owned(), token.clone(), pace.fetch_wait);
-        std::thread::spawn(move || {
-            // Judged here, as each answer arrives: a newer record closes the gate at once.
-            let deliver = |id, fetch: Fetch| {
-                shared.judge_one(id, &fetch);
-            };
-            source.fetch(&authority, &token, &ids, wait, &deliver);
-            let _ = tx.send(Event::Done);
-        });
-        inner.in_flight = Some(rx);
-        inner.first_started.get_or_insert(now);
+        let spawned = std::thread::Builder::new()
+            .name("river-pointers".into())
+            .spawn(move || {
+                // Judged here, as each answer arrives: a newer record closes the gate at once.
+                let deliver = |id, fetch: Fetch| {
+                    shared.judge_one(id, &fetch);
+                };
+                source.fetch(&authority, &token, &ids, wait, &deliver);
+                let _ = tx.send(Event::Done);
+            });
+        match spawned {
+            Ok(_) => {
+                inner.in_flight = Some(rx);
+                inner.first_started.get_or_insert(now);
+            }
+            Err(e) => {
+                inner.first_started.get_or_insert(now);
+                drop(inner);
+                // Delegate scheduling to `finish` so transient spawn failures retry at
+                // `first_retry` within `first_wait` and persistent failures back off to `recheck`.
+                self.finish(pace, now);
+                crate::diag!(
+                    "river: could not start the pointer check thread: {}",
+                    crate::diag::scrub(&e)
+                );
+            }
+        }
         closed
     }
 

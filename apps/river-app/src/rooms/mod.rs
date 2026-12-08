@@ -360,85 +360,132 @@ impl Link {
             .store(generation, Ordering::Release);
         let me = self.clone();
         let inner = self.inner.clone();
-        std::thread::spawn(move || {
-            // Nothing a stopped session still has to say is about the node now in use.
-            let report = |u: RoomsUpdate| {
-                if inner.generation.load(Ordering::Acquire) == generation {
-                    (inner.report)(u, generation)
-                }
-            };
-            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Only one session runs at a time (`running`), so this is never contended; a
-                // poisoned lock only means an earlier session panicked, which is reported.
-                let inbox = inner
-                    .inbox
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut outbox = inner
-                    .outbox
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if inner.drop_pending.swap(false, Ordering::AcqRel) {
-                    *outbox = outbox::Outbox::default();
-                    while inbox.try_recv().is_ok() {}
-                }
-                // Each session starts knowing nothing of the window: tell it the room shown.
-                let viewing = inner
-                    .viewing
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(room) = viewing {
-                    me.send(Command {
-                        room,
-                        action: Action::Viewing,
+        let on_err = self.inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("river-rooms".into())
+            .spawn(move || {
+                // Nothing a stopped session still has to say is about the node now in use.
+                let report = |u: RoomsUpdate| {
+                    if inner.generation.load(Ordering::Acquire) == generation {
+                        (inner.report)(u, generation)
+                    }
+                };
+                let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Only one session runs at a time (`running`), so this is never contended; a
+                    // poisoned lock only means an earlier session panicked, which is reported.
+                    let inbox = inner
+                        .inbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut outbox = inner
+                        .outbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if inner.drop_pending.swap(false, Ordering::AcqRel) {
+                        *outbox = outbox::Outbox::default();
+                        while inbox.try_recv().is_ok() {}
+                    }
+                    // Each session starts knowing nothing of the window: tell it the room shown.
+                    let viewing = inner
+                        .viewing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(room) = viewing {
+                        me.send(Command {
+                            room,
+                            action: Action::Viewing,
+                        });
+                    }
+                    let authority = inner
+                        .authority
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let watch = inner
+                        .watch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    // The permission saved for this node, in the directory its grants live in.
+                    let token_dir = inner.config_dir.as_deref().map(|d| {
+                        token::node_dir(d, &authority, inner.explicit.load(Ordering::Acquire))
                     });
-                }
-                let authority = inner
-                    .authority
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let watch = inner
-                    .watch
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                // The permission saved for this node, in the directory its grants live in.
-                let token_dir = inner.config_dir.as_deref().map(|d| {
-                    token::node_dir(d, &authority, inner.explicit.load(Ordering::Acquire))
+                    // This device's record of the deletions it sent lives in the app's config
+                    // directory, whatever node River follows: a record kept per node would split
+                    // when the node changes.
+                    outbox.keep_purge_record_in(inner.config_dir.as_deref());
+                    session::run(
+                        &authority,
+                        token_dir.as_deref(),
+                        &report,
+                        &session::Pace::default(),
+                        &|| inner.generation.load(Ordering::Acquire) != generation,
+                        &inbox,
+                        &mut outbox,
+                        &watch,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    Access::Refused(
+                        "Something unexpected went wrong while reading your rooms. Try again."
+                            .into(),
+                    )
                 });
-                // This device's record of the deletions it sent lives in the app's config
-                // directory, whatever node River follows: a record kept per node would split
-                // when the node changes.
-                outbox.keep_purge_record_in(inner.config_dir.as_deref());
-                session::run(
-                    &authority,
-                    token_dir.as_deref(),
-                    &report,
-                    &session::Pace::default(),
-                    &|| inner.generation.load(Ordering::Acquire) != generation,
-                    &inbox,
-                    &mut outbox,
-                    &watch,
-                )
-            }))
-            .unwrap_or_else(|_| {
-                Access::Refused(
-                    "Something unexpected went wrong while reading your rooms. Try again.".into(),
-                )
-            });
-            // Free the link BEFORE reporting where it stopped, so the button that state shows
-            // works the moment it appears.
-            inner.running.store(false, Ordering::Release);
-            if inner.generation.load(Ordering::Acquire) != generation {
-                // Stopped for a node change: what it ended with is about the old node.
-                if inner.restart.swap(false, Ordering::AcqRel) {
-                    me.start();
+                // Free the link BEFORE reporting where it stopped, so the button that state shows
+                // works the moment it appears.
+                inner.running.store(false, Ordering::Release);
+                if inner.generation.load(Ordering::Acquire) != generation {
+                    // Stopped for a node change: what it ended with is about the old node.
+                    if inner.restart.swap(false, Ordering::AcqRel) {
+                        me.start();
+                    }
+                    return;
                 }
-                return;
+                report(RoomsUpdate::Access(end));
+            });
+        if let Err(e) = spawned {
+            on_err.running.store(false, Ordering::Release);
+            let current = on_err.generation.load(Ordering::Acquire);
+            if current == generation {
+                if !on_err.running.load(Ordering::Acquire)
+                    && on_err.running_generation.load(Ordering::Acquire) == generation
+                    && on_err.generation.load(Ordering::Acquire) == generation
+                {
+                    (on_err.report)(
+                        RoomsUpdate::Access(Access::Refused(
+                            "Could not start the background rooms thread. Try again.".into(),
+                        )),
+                        generation,
+                    );
+                }
+            } else if !on_err.running.load(Ordering::Acquire)
+                && on_err.running_generation.load(Ordering::Acquire) == generation
+                && on_err.restart.swap(false, Ordering::AcqRel)
+            {
+                let latest_running = on_err.running.load(Ordering::Acquire);
+                let latest_running_gen = on_err.running_generation.load(Ordering::Acquire);
+                let latest_gen = on_err.generation.load(Ordering::Acquire);
+                if latest_running || latest_running_gen != generation {
+                    // Another session started concurrently after our pre-check and before
+                    // `restart.swap(false)`: only hand the restart back via `self.start()` if
+                    // `latest_gen` has not already started (or finished for user input).
+                    if latest_running_gen != latest_gen {
+                        self.start();
+                    }
+                } else if latest_gen == current {
+                    (on_err.report)(
+                        RoomsUpdate::Access(Access::Refused(
+                            "Could not start the background rooms thread. Try again.".into(),
+                        )),
+                        current,
+                    );
+                }
             }
-            report(RoomsUpdate::Access(end));
-        });
+            crate::diag!(
+                "river: could not start the rooms thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 }

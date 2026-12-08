@@ -254,31 +254,39 @@ impl Controller {
     /// the app notices. It never touches the node.
     pub fn watch_version(&self, every: Duration) {
         let this = self.clone();
-        thread::spawn(move || {
-            let mut last: Option<String> = None;
-            loop {
-                thread::sleep(every);
-                if this.busy.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let node = this.node();
-                let probe = if node.is_existing_node() {
-                    this.host.probe_at(&node.address.authority())
-                } else {
-                    this.host.probe()
-                };
-                if let NodeProbe::Running { version } = probe
-                    && last.as_ref() != Some(&version)
-                {
-                    if last.is_some() {
-                        (this.report)(Setup::Connected {
-                            version: version.clone(),
-                        });
+        if let Err(e) = thread::Builder::new()
+            .name("river-node-ver".into())
+            .spawn(move || {
+                let mut last: Option<String> = None;
+                loop {
+                    thread::sleep(every);
+                    if this.busy.load(Ordering::SeqCst) {
+                        continue;
                     }
-                    last = Some(version);
+                    let node = this.node();
+                    let probe = if node.is_existing_node() {
+                        this.host.probe_at(&node.address.authority())
+                    } else {
+                        this.host.probe()
+                    };
+                    if let NodeProbe::Running { version } = probe
+                        && last.as_ref() != Some(&version)
+                    {
+                        if last.is_some() {
+                            (this.report)(Setup::Connected {
+                                version: version.clone(),
+                            });
+                        }
+                        last = Some(version);
+                    }
                 }
-            }
-        });
+            })
+        {
+            crate::diag!(
+                "river: could not start the node version watcher thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 
     /// Ask the node in use for its version once, for the node status dialog, and report what it
@@ -291,24 +299,26 @@ impl Controller {
         let fallback = report.clone();
         let host = self.host.clone();
         let node = self.node();
-        let started = thread::Builder::new().spawn(move || {
-            // If the probe panics, the dialog still hears that the question ended.
-            let mut guard = EndGuard::new(report, StatusEvent::Aborted);
-            let authority = node.address.authority();
-            let probe = if node.is_existing_node() {
-                host.probe_at(&authority)
-            } else {
-                host.probe()
-            };
-            let reach = match probe {
-                NodeProbe::Running { version } => Reach::Answered { version },
-                NodeProbe::Outdated { running, .. } => Reach::TooOld { running },
-                NodeProbe::Unreachable
-                | NodeProbe::InstalledNotRunning
-                | NodeProbe::NotInstalled => Reach::Silent,
-            };
-            guard.finish(StatusEvent::Reach { authority, reach });
-        });
+        let started = thread::Builder::new()
+            .name("river-probe".into())
+            .spawn(move || {
+                // If the probe panics, the dialog still hears that the question ended.
+                let mut guard = EndGuard::new(report, StatusEvent::Aborted);
+                let authority = node.address.authority();
+                let probe = if node.is_existing_node() {
+                    host.probe_at(&authority)
+                } else {
+                    host.probe()
+                };
+                let reach = match probe {
+                    NodeProbe::Running { version } => Reach::Answered { version },
+                    NodeProbe::Outdated { running, .. } => Reach::TooOld { running },
+                    NodeProbe::Unreachable
+                    | NodeProbe::InstalledNotRunning
+                    | NodeProbe::NotInstalled => Reach::Silent,
+                };
+                guard.finish(StatusEvent::Reach { authority, reach });
+            });
         if started.is_err() {
             fallback(StatusEvent::Aborted);
         }
@@ -327,11 +337,13 @@ impl Controller {
         };
         let fallback = report.clone();
         let host = self.host.clone();
-        let started = thread::Builder::new().spawn(move || {
-            let mut guard = EndGuard::new(report, StatusEvent::Latest(None));
-            let latest = host.latest_version();
-            guard.finish(StatusEvent::Latest(latest));
-        });
+        let started = thread::Builder::new()
+            .name("river-latest".into())
+            .spawn(move || {
+                let mut guard = EndGuard::new(report, StatusEvent::Latest(None));
+                let latest = host.latest_version();
+                guard.finish(StatusEvent::Latest(latest));
+            });
         if started.is_err() {
             fallback(StatusEvent::Latest(None));
         }
@@ -416,32 +428,45 @@ impl Controller {
         let mut ctl = self.clone();
         ctl.my_epoch = self.epoch.load(Ordering::Acquire);
         ctl.set(first);
-        thread::spawn(move || {
-            // Taken here, not above: work that just ended frees it a moment after it reports,
-            // which must not turn the person's next press into a refusal.
-            let _held = if local {
-                match ctl.hold_local_work() {
-                    Some(held) => Some(held),
-                    None => {
-                        return ctl.set(Setup::Failed(
-                            "River is still finishing what it was doing with Freenet on this \
+        let mut on_err = self.clone();
+        on_err.my_epoch = ctl.my_epoch;
+        let spawned = thread::Builder::new()
+            .name("river-setup".into())
+            .spawn(move || {
+                // Taken here, not above: work that just ended frees it a moment after it reports,
+                // which must not turn the person's next press into a refusal.
+                let _held = if local {
+                    match ctl.hold_local_work() {
+                        Some(held) => Some(held),
+                        None => {
+                            return ctl.set(Setup::Failed(
+                                "River is still finishing what it was doing with Freenet on this \
                              computer before you chose another node. Wait a moment, then try \
                              again."
-                                .into(),
-                        ));
+                                    .into(),
+                            ));
+                        }
                     }
+                } else {
+                    None
+                };
+                // Every path through `work` ends with a settled report, which frees the controller
+                // (see `set`). A panic skips that, so report it here.
+                if panic::catch_unwind(AssertUnwindSafe(|| work(&ctl))).is_err() {
+                    ctl.set(Setup::Failed(
+                        "Something unexpected went wrong. Try again.".into(),
+                    ));
                 }
-            } else {
-                None
-            };
-            // Every path through `work` ends with a settled report, which frees the controller
-            // (see `set`). A panic skips that, so report it here.
-            if panic::catch_unwind(AssertUnwindSafe(|| work(&ctl))).is_err() {
-                ctl.set(Setup::Failed(
-                    "Something unexpected went wrong. Try again.".into(),
-                ));
-            }
-        });
+            });
+        if let Err(e) = spawned {
+            crate::diag!(
+                "river: could not start the setup thread: {}",
+                crate::diag::scrub(&e)
+            );
+            on_err.set(Setup::Failed(format!(
+                "Could not start background setup work: {e}"
+            )));
+        }
     }
 
     fn start_and_wait(&self) {

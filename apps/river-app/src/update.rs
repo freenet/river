@@ -118,7 +118,16 @@ pub fn fetch_key_record(
         return KeyRecord::Unavailable;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || drop(tx.send(source.fetch(id, wait))));
+    if let Err(e) = thread::Builder::new()
+        .name("river-keyrec".into())
+        .spawn(move || drop(tx.send(source.fetch(id, wait))))
+    {
+        crate::diag!(
+            "river: could not start the update key-record thread: {}",
+            crate::diag::scrub(&e)
+        );
+        return KeyRecord::Unavailable;
+    }
     // A panic drops the sender, which ends the wait at once.
     rx.recv_timeout(wait + grace)
         .unwrap_or(KeyRecord::Unavailable)
@@ -302,47 +311,91 @@ impl UpdateController {
     pub fn check_now(&self) {
         let Some(claim) = self.claim() else { return };
         let this = self.clone();
-        thread::spawn(move || {
-            let _claim = claim;
-            this.check_and_fetch();
-        });
+        if let Err(e) = thread::Builder::new()
+            .name("river-updater".into())
+            .spawn(move || {
+                let _claim = claim;
+                this.check_and_fetch();
+            })
+        {
+            self.status(UpdateStatus::Failed(format!(
+                "Could not start background update check: {e}"
+            )));
+            crate::diag!(
+                "river: could not start the update check thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 
     /// Download what the last check offered. On a worker thread.
     pub fn download(&self) {
         let Some(claim) = self.claim() else { return };
         let this = self.clone();
-        thread::spawn(move || {
-            let _claim = claim;
-            this.fetch();
-        });
+        if let Err(e) = thread::Builder::new()
+            .name("river-updater".into())
+            .spawn(move || {
+                let _claim = claim;
+                this.fetch();
+            })
+        {
+            self.status(UpdateStatus::Failed(format!(
+                "Could not start background update download: {e}"
+            )));
+            crate::diag!(
+                "river: could not start the update download thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 
     /// Install and restart. On a worker thread; on success the process exits.
     pub fn restart(&self) {
         let Some(claim) = self.claim() else { return };
         let this = self.clone();
-        thread::spawn(move || {
-            let _claim = claim;
-            this.status(UpdateStatus::Restarting);
-            if let Err(e) = this.host.restart() {
-                this.status(UpdateStatus::Failed(e));
-            }
-        });
+        if let Err(e) = thread::Builder::new()
+            .name("river-updater".into())
+            .spawn(move || {
+                let _claim = claim;
+                this.status(UpdateStatus::Restarting);
+                if let Err(e) = this.host.restart() {
+                    this.status(UpdateStatus::Failed(e));
+                }
+            })
+        {
+            // Match the normal worker path: `UpdateUi::apply` populates `restart_error` (shown in
+            // the sidebar update block) on the `(Restarting, Failed)` transition.
+            self.status(UpdateStatus::Restarting);
+            self.status(UpdateStatus::Failed(format!(
+                "Could not start background update restart: {e}"
+            )));
+            crate::diag!(
+                "river: could not start the update restart thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 
     /// The background schedule: a first check soon after start, then one every 6 to 12 hours.
     pub fn start_schedule(&self) {
         let this = self.clone();
-        thread::spawn(move || {
-            thread::sleep(jittered(FIRST_CHECK));
-            loop {
-                if let Some(_claim) = this.claim() {
-                    this.check_and_fetch();
+        if let Err(e) = thread::Builder::new()
+            .name("river-updater".into())
+            .spawn(move || {
+                thread::sleep(jittered(FIRST_CHECK));
+                loop {
+                    if let Some(_claim) = this.claim() {
+                        this.check_and_fetch();
+                    }
+                    thread::sleep(jittered(CHECK_EVERY));
                 }
-                thread::sleep(jittered(CHECK_EVERY));
-            }
-        });
+            })
+        {
+            crate::diag!(
+                "river: could not start the update schedule thread: {}",
+                crate::diag::scrub(&e)
+            );
+        }
     }
 
     fn check_and_fetch(&self) {
