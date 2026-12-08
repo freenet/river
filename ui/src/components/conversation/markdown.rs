@@ -90,9 +90,11 @@ pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, S
 }
 
 /// Reduce markdown to its plain-text content (emphasis/headings/code-fences
-/// removed, links rendered as their visible text). Used for the single-line
-/// reply-preview snapshot, never for the message body (which renders full
-/// markdown). Falls back to the input unchanged if parsing fails.
+/// removed, links rendered as their visible text, except bare Freenet
+/// web-contract URLs, which collapse to a short `freenet:<id-prefix>` label).
+/// Used for the single-line reply-preview snapshot and accessible message
+/// snippets, never for the message body (which renders full markdown). Falls
+/// back to the input unchanged if parsing fails.
 fn strip_markdown(text: &str) -> String {
     // The preview is truncated anyway, so parse at most a bounded prefix.
     let text = truncate_to_char_boundary(text, MARKDOWN_MAX_SOURCE_BYTES);
@@ -116,8 +118,38 @@ fn strip_markdown(text: &str) -> String {
 /// text, and a recursive walk of a deep tree overflows the stack.
 fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
     use markdown::mdast::Node;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    enum Frame<'a> {
+        Visit(&'a Node),
+        FinishLink { start_len: usize, url: &'a str },
+    }
+    let mut stack = vec![Frame::Visit(root)];
+    while let Some(frame) = stack.pop() {
+        let node = match frame {
+            Frame::Visit(node) => node,
+            // A bare Freenet web-contract URL collapses to the short
+            // `freenet:<id-prefix>` label, so a quoted reply or screen-reader
+            // snippet does not show the sender's raw gateway address.
+            // `[label](url)` text is left alone, mirroring `finalize_anchors`'
+            // "visible text equals href" rule for the message body.
+            //
+            // Mirroring, not identical: `finalize_anchors` compares the scraped
+            // HTML anchor text against the href after markdown's `sanitize_uri`
+            // percent-encoding, while here both sides are raw mdast. A URL
+            // whose suffix markdown percent-encodes (non-ASCII, `^`, `|`, ...)
+            // therefore shortens in the preview but not in the body. One-way
+            // superset and harmless: the preview is a non-clickable text node,
+            // so the worst case is a shortened label where the body kept the
+            // full URL, never the reverse.
+            Frame::FinishLink { start_len, url } => {
+                if &out[start_len..] == url && !pasted_url_poses_before_its_path(url) {
+                    if let Some(label) = beautify_freenet_label(url) {
+                        out.truncate(start_len);
+                        out.push_str(&label);
+                    }
+                }
+                continue;
+            }
+        };
         match node {
             Node::Paragraph(_)
             | Node::Heading(_)
@@ -140,10 +172,18 @@ fn collect_mdast_text(root: &markdown::mdast::Node, out: &mut String) {
             // A hard/soft break or thematic break becomes a space so words on
             // separate lines don't run together in the single-line preview.
             Node::Break(_) | Node::ThematicBreak(_) => out.push(' '),
+            Node::Link(l) => {
+                stack.push(Frame::FinishLink {
+                    start_len: out.len(),
+                    url: &l.url,
+                });
+                stack.extend(l.children.iter().rev().map(Frame::Visit));
+                continue;
+            }
             _ => {}
         }
         if let Some(children) = node.children() {
-            stack.extend(children.iter().rev());
+            stack.extend(children.iter().rev().map(Frame::Visit));
         }
     }
 }
@@ -4390,6 +4430,82 @@ mod tests {
             "markdown stripped: {cleaned}"
         );
         assert!(cleaned.contains("see"));
+    }
+
+    /// A quoted reply showing a bare Freenet URL renders the short
+    /// `freenet:<id-prefix>` label instead of the sender's raw gateway
+    /// host/port. User-written `[label](url)` text is untouched.
+    ///
+    /// Asserts this path's own behaviour, not byte-parity with the body
+    /// renderer (see the encoding caveat on the `Node::Link` arm).
+    #[test]
+    fn clean_reply_preview_shortens_bare_freenet_urls() {
+        let names = HashMap::new();
+        let id = SAMPLE_ID;
+
+        let bare = clean_reply_preview(
+            &format!("look http://127.0.0.1:7509/v1/contract/web/{id}/index.html here"),
+            &names,
+        );
+        assert_eq!(bare, "look freenet:UDzGbcWr/index.html here", "{bare}");
+
+        // Any host, not just loopback.
+        let lan = clean_reply_preview(
+            &format!("https://10.0.0.4:7509/v1/contract/web/{id}/"),
+            &names,
+        );
+        assert_eq!(lan, "freenet:UDzGbcWr", "{lan}");
+
+        // River room links shorten both the contract id and the room key.
+        let room = clean_reply_preview(
+            &format!("http://127.0.0.1:7509/v1/contract/web/{RIVER_ID}/?room={SAMPLE_ID_2}"),
+            &names,
+        );
+        assert_eq!(room, "freenet:raAqMhMG/?room=EqJ5YpEEV3XL", "{room}");
+
+        // Non-Freenet links keep their visible text.
+        let other = clean_reply_preview("see http://example.com/a", &names);
+        assert_eq!(other, "see http://example.com/a", "{other}");
+
+        // A hostile URL that only mentions the marker in its query must not
+        // be labelled. This matters more here than in the body: the preview is
+        // plain text with no href, so a false-positive label is a spoof the
+        // reader cannot hover to check.
+        let spoof = clean_reply_preview(
+            &format!("https://evil.example/r?next=/v1/contract/web/{id}/"),
+            &names,
+        );
+        assert!(!spoof.contains("freenet:"), "{spoof}");
+
+        // A URL posing before its contract path (userinfo or claimed id in the
+        // host) stays unshortened, matching the body renderer.
+        let posing = clean_reply_preview(
+            &format!("http://freenet:{SAMPLE_ID_2}@evil.example/v1/contract/web/{id}/"),
+            &names,
+        );
+        assert!(posing.starts_with("http://"), "{posing}");
+
+        // A URL whose suffix tries to look like another Freenet contract stays
+        // unshortened, matching `beautify_freenet_label`.
+        let suffix_spoof = clean_reply_preview(
+            &format!("http://127.0.0.1:7509/v1/contract/web/{id}/freenet:{SAMPLE_ID_2}"),
+            &names,
+        );
+        assert!(suffix_spoof.starts_with("http://"), "{suffix_spoof}");
+
+        // Explicit link text wins over the label.
+        let labeled = clean_reply_preview(
+            &format!("[my site](http://127.0.0.1:7509/v1/contract/web/{id}/)"),
+            &names,
+        );
+        assert_eq!(labeled, "my site", "{labeled}");
+
+        // Bare URL inside inline formatting still shortens.
+        let formatted = clean_reply_preview(
+            &format!("**http://127.0.0.1:7509/v1/contract/web/{id}/**"),
+            &names,
+        );
+        assert_eq!(formatted, "freenet:UDzGbcWr", "{formatted}");
     }
 
     #[test]
