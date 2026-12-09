@@ -595,7 +595,8 @@ fn toggle(handle: &AppHandle<RiverApp>, token: Option<String>) {
 }
 
 /// How long a Wayland tray activation gets to focus an already-mapped window before the fallback
-/// unmaps and recreates it on the active workspace. Compositors that honor `xdg_activation_v1`
+/// focuses it through the compositor's IPC (Hyprland, sway) or else unmaps and recreates it on the
+/// active workspace. Compositors that honor `xdg_activation_v1`
 /// (KDE, GNOME, Hyprland with `focus_on_activate = true`) focus within a few milliseconds; those
 /// that ignore it or mark the window urgent instead (Hyprland's default, or bars without
 /// `ProvideXdgActivationToken`, or a token arriving after `Activate` on `ksni`'s single-threaded
@@ -643,15 +644,28 @@ fn finish_wayland_remap_turn1(
     armed_seq: u64,
     armed_focus_gen: u64,
 ) -> bool {
-    if current_seq != armed_seq
-        || app.focus_generation() != armed_focus_gen
-        || !window.visible()
-        || app.is_focused()
-    {
+    if !wayland_focus_still_missing(app, window, current_seq, armed_seq, armed_focus_gen) {
         return false;
     }
     window.hide();
     true
+}
+
+/// Whether the activation a tray "show" asked for has still not focused the window: nothing
+/// newer happened, the window is still shown, and it has neither gained focus since nor got it
+/// now. The fallback acts only then, by the compositor's focus command or by Turn 1's unmap.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn wayland_focus_still_missing(
+    app: &RiverApp,
+    window: &impl Window,
+    current_seq: u64,
+    armed_seq: u64,
+    armed_focus_gen: u64,
+) -> bool {
+    current_seq == armed_seq
+        && app.focus_generation() == armed_focus_gen
+        && window.visible()
+        && !app.is_focused()
 }
 
 /// Second UI-thread turn of the Wayland remap fallback: runs on the drain after `hide()` unmapped
@@ -833,10 +847,71 @@ fn arm_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
     );
 }
 
+/// How long the fallback thread waits for the UI thread to say whether the window is still
+/// unfocused. Long, so a busy UI thread (start-up, a long drain) delays the click rather than
+/// losing it; a closure the UI thread drops unanswered ends the wait at once.
+#[cfg(all(unix, not(target_os = "macos")))]
+const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether the generic unmap and re-map should still run after the compositor's focus command.
+/// Only when it surely did nothing: after a success, or a request that went out unanswered (it
+/// may still act on it), an unmap would put the window back tiled (#1202), or hide it again
+/// after the compositor switched to it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn remap_after_compositor_focus(outcome: &crate::compositor::Outcome) -> bool {
+    matches!(
+        outcome,
+        crate::compositor::Outcome::Refused(_) | crate::compositor::Outcome::NotOurs
+    )
+}
+
+/// Runs on the `river-tray-map` thread once the activation deadline passes.
+///
+/// Under a tiling compositor an unmap and re-map turns a floating window tiled
+/// (freenet/river#1202), so where the compositor has a focus command over IPC (Hyprland, sway;
+/// [`crate::compositor`]) the window is focused with it instead, which also switches to the
+/// workspace it is on (#1189). Only when that is not possible (another compositor, or it
+/// refuses or cannot be reached) does the generic unmap and re-map run.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
     if SHOW_SEQ.load(Ordering::Acquire) != seq {
         return;
+    }
+    if let Some(plan) = crate::compositor::plan() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let window = handle.clone();
+        // `update_if` returning false: a check, not a state change, so nothing is rebuilt.
+        handle.update_if(move |app, _| {
+            let current = SHOW_SEQ.load(Ordering::Acquire);
+            let _ = tx.send(wayland_focus_still_missing(
+                app, &window, current, seq, focus_gen,
+            ));
+            false
+        });
+        if rx.recv_timeout(UI_CHECK_TIMEOUT) != Ok(true) {
+            return;
+        }
+        if SHOW_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        if let Some((name, outcome)) =
+            crate::compositor::focus_first(&plan, |c, server| c.focus_own_window(server))
+        {
+            if !remap_after_compositor_focus(&outcome) {
+                if let crate::compositor::Outcome::Unknown(e) = &outcome {
+                    river_app::diag!("river: {name} did not answer the focus request ({e})");
+                }
+                return;
+            }
+            if let crate::compositor::Outcome::Refused(e) = &outcome {
+                river_app::diag!(
+                    "river: {name} could not focus the window ({e}); showing it again instead"
+                );
+            }
+        }
+        if SHOW_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
     }
     let window = handle.clone();
     let reopen = handle.clone();
@@ -1705,6 +1780,65 @@ mod tests {
         let hidden = Spy(Default::default(), false);
         assert!(!finish_wayland_remap_turn1(&app, &hidden, 9, 9, armed_gen));
         assert!(hidden.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_focus_check_the_compositor_path_uses_never_touches_the_window() {
+        let mut app = RiverApp::detached();
+        app.focus_changed(true);
+        app.focus_changed(false);
+        let armed_gen = app.focus_generation();
+        let spy = Spy(Default::default(), true);
+        assert!(wayland_focus_still_missing(&app, &spy, 3, 3, armed_gen));
+        // A newer click, a window that hid, or focus that came and went all say no.
+        assert!(!wayland_focus_still_missing(&app, &spy, 4, 3, armed_gen));
+        let hidden = Spy(Default::default(), false);
+        assert!(!wayland_focus_still_missing(&app, &hidden, 3, 3, armed_gen));
+        app.focus_changed(true);
+        assert!(!wayland_focus_still_missing(&app, &spy, 3, 3, armed_gen));
+        // Checking hides nothing: only Turn 1, after the compositor path failed, unmaps.
+        assert!(spy.0.borrow().is_empty());
+        assert!(hidden.0.borrow().is_empty());
+    }
+
+    /// Under a tiling compositor the unmap and re-map turns a floating window tiled (#1202), so
+    /// the fallback must try the compositor's focus command before Turn 1 can hide the window.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_fallback_asks_the_compositor_before_it_unmaps() {
+        // A Windows checkout has CRLF line endings.
+        let tray = include_str!("tray.rs").replace("\r\n", "\n");
+        let start = tray.find("fn trigger_wayland_remap(").unwrap();
+        let body = &tray[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let ask = body.find("crate::compositor::focus_first(").unwrap();
+        let unmap = body.find("finish_wayland_remap_turn1").unwrap();
+        assert!(
+            ask < unmap,
+            "the compositor focus must come before the unmap"
+        );
+        assert!(
+            body[..ask].contains("wayland_focus_still_missing"),
+            "the compositor path must check focus is still missing first"
+        );
+        assert!(
+            body[ask..unmap].contains("if !remap_after_compositor_focus(&outcome)"),
+            "the unmap must be gated on remap_after_compositor_focus"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn only_a_refusal_from_the_compositor_lets_the_unmap_run() {
+        use crate::compositor::Outcome;
+        assert!(!remap_after_compositor_focus(&Outcome::Focused));
+        assert!(!remap_after_compositor_focus(&Outcome::Unknown(
+            "timed out".into()
+        )));
+        assert!(remap_after_compositor_focus(&Outcome::Refused(
+            "refused".into()
+        )));
+        assert!(remap_after_compositor_focus(&Outcome::NotOurs));
     }
 
     #[test]

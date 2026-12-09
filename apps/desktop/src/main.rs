@@ -20,16 +20,22 @@
 
 mod autostart;
 mod background;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod compositor;
 #[cfg(windows)]
 mod console;
 mod cpu_render;
 mod diagnostics;
 mod host;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod hyprland;
 mod install;
 mod log;
 mod notify;
 mod release;
 mod single;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod sway;
 mod system_info;
 mod tray;
 mod update;
@@ -45,6 +51,9 @@ use river_app::address::NodeChoice;
 use river_app::{Controller, NodeHost, RiverApp};
 
 fn main() {
+    // Before the window connects: libwayland removes `WAYLAND_SOCKET` once it uses it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    compositor::note_start_env();
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         // Not println!, which panics when stdout is a closed pipe.
         use std::io::Write;
