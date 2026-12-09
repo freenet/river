@@ -595,7 +595,7 @@ fn toggle(handle: &AppHandle<RiverApp>, token: Option<String>) {
 }
 
 /// How long a Wayland tray activation gets to focus an already-mapped window before the fallback
-/// focuses it through Hyprland's IPC (under Hyprland) or else unmaps and recreates it on the
+/// focuses it through the compositor's IPC (Hyprland, sway) or else unmaps and recreates it on the
 /// active workspace. Compositors that honor `xdg_activation_v1`
 /// (KDE, GNOME, Hyprland with `focus_on_activate = true`) focus within a few milliseconds; those
 /// that ignore it or mark the window urgent instead (Hyprland's default, or bars without
@@ -653,7 +653,7 @@ fn finish_wayland_remap_turn1(
 
 /// Whether the activation a tray "show" asked for has still not focused the window: nothing
 /// newer happened, the window is still shown, and it has neither gained focus since nor got it
-/// now. The fallback acts only then, by Hyprland's focus dispatcher or by Turn 1's unmap.
+/// now. The fallback acts only then, by the compositor's focus command or by Turn 1's unmap.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn wayland_focus_still_missing(
     app: &RiverApp,
@@ -853,27 +853,28 @@ fn arm_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
 #[cfg(all(unix, not(target_os = "macos")))]
 const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Whether the generic unmap and re-map should still run after Hyprland's focus dispatch. Only
-/// when Hyprland surely did nothing: after `ok`, or a request that went out unanswered (Hyprland
+/// Whether the generic unmap and re-map should still run after the compositor's focus command.
+/// Only when it surely did nothing: after a success, or a request that went out unanswered (it
 /// may still act on it), an unmap would put the window back tiled (#1202), or hide it again
-/// after Hyprland switched to it.
+/// after the compositor switched to it.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn remap_after_hyprland(outcome: &crate::hyprland::Outcome) -> bool {
-    matches!(outcome, crate::hyprland::Outcome::Refused(_))
+fn remap_after_compositor_focus(outcome: &crate::compositor::Outcome) -> bool {
+    matches!(outcome, crate::compositor::Outcome::Refused(_))
 }
 
 /// Runs on the `river-tray-map` thread once the activation deadline passes.
 ///
-/// Under Hyprland, an unmap and re-map turns a floating window tiled (freenet/river#1202), so
-/// the window is focused with Hyprland's own dispatcher instead, which also switches to the
-/// workspace it is on (#1189). Only when that is not possible (not Hyprland, its socket
-/// refuses, or neither dispatch form is understood) does the generic unmap and re-map run.
+/// Under a tiling compositor an unmap and re-map turns a floating window tiled
+/// (freenet/river#1202), so where the compositor has a focus command over IPC (Hyprland, sway;
+/// [`crate::compositor`]) the window is focused with it instead, which also switches to the
+/// workspace it is on (#1189). Only when that is not possible (another compositor, or it
+/// refuses or cannot be reached) does the generic unmap and re-map run.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
     if SHOW_SEQ.load(Ordering::Acquire) != seq {
         return;
     }
-    if let Some(socket) = crate::hyprland::socket() {
+    if let Some(compositor) = crate::compositor::Compositor::detect() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let window = handle.clone();
         // `update_if` returning false: a check, not a state change, so nothing is rebuilt.
@@ -890,16 +891,17 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;
         }
-        let outcome = crate::hyprland::focus_own_window(&socket);
-        if !remap_after_hyprland(&outcome) {
-            if let crate::hyprland::Outcome::Unknown(e) = &outcome {
-                river_app::diag!("river: Hyprland did not answer the focus request ({e})");
+        let outcome = compositor.focus_own_window();
+        let name = compositor.name();
+        if !remap_after_compositor_focus(&outcome) {
+            if let crate::compositor::Outcome::Unknown(e) = &outcome {
+                river_app::diag!("river: {name} did not answer the focus request ({e})");
             }
             return;
         }
-        if let crate::hyprland::Outcome::Refused(e) = &outcome {
+        if let crate::compositor::Outcome::Refused(e) = &outcome {
             river_app::diag!(
-                "river: Hyprland could not focus the window ({e}); showing it again instead"
+                "river: {name} could not focus the window ({e}); showing it again instead"
             );
         }
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
@@ -1776,7 +1778,7 @@ mod tests {
     }
 
     #[test]
-    fn the_focus_check_the_hyprland_path_uses_never_touches_the_window() {
+    fn the_focus_check_the_compositor_path_uses_never_touches_the_window() {
         let mut app = RiverApp::detached();
         app.focus_changed(true);
         app.focus_changed(false);
@@ -1789,39 +1791,46 @@ mod tests {
         assert!(!wayland_focus_still_missing(&app, &hidden, 3, 3, armed_gen));
         app.focus_changed(true);
         assert!(!wayland_focus_still_missing(&app, &spy, 3, 3, armed_gen));
-        // Checking hides nothing: only Turn 1, after the Hyprland path failed, unmaps.
+        // Checking hides nothing: only Turn 1, after the compositor path failed, unmaps.
         assert!(spy.0.borrow().is_empty());
         assert!(hidden.0.borrow().is_empty());
     }
 
-    /// Under Hyprland the unmap and re-map turns a floating window tiled (#1202), so the
-    /// fallback must try Hyprland's focus dispatcher before Turn 1 can hide the window.
+    /// Under a tiling compositor the unmap and re-map turns a floating window tiled (#1202), so
+    /// the fallback must try the compositor's focus command before Turn 1 can hide the window.
     #[test]
-    fn the_fallback_asks_hyprland_before_it_unmaps() {
+    fn the_fallback_asks_the_compositor_before_it_unmaps() {
         let tray = include_str!("tray.rs");
         let start = tray.find("fn trigger_wayland_remap(").unwrap();
         let body = &tray[start..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let ask = body.find("crate::hyprland::focus_own_window").unwrap();
+        let ask = body.find("compositor.focus_own_window()").unwrap();
         let unmap = body.find("finish_wayland_remap_turn1").unwrap();
-        assert!(ask < unmap, "Hyprland focus must come before the unmap");
         assert!(
-            body[..ask].contains("wayland_focus_still_missing"),
-            "the Hyprland path must check focus is still missing first"
+            ask < unmap,
+            "the compositor focus must come before the unmap"
         );
         assert!(
-            body[ask..unmap].contains("if !remap_after_hyprland(&outcome)"),
-            "the unmap must be gated on remap_after_hyprland"
+            body[..ask].contains("wayland_focus_still_missing"),
+            "the compositor path must check focus is still missing first"
+        );
+        assert!(
+            body[ask..unmap].contains("if !remap_after_compositor_focus(&outcome)"),
+            "the unmap must be gated on remap_after_compositor_focus"
         );
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn only_a_refusal_from_hyprland_lets_the_unmap_run() {
-        use crate::hyprland::Outcome;
-        assert!(!remap_after_hyprland(&Outcome::Focused));
-        assert!(!remap_after_hyprland(&Outcome::Unknown("timed out".into())));
-        assert!(remap_after_hyprland(&Outcome::Refused("refused".into())));
+    fn only_a_refusal_from_the_compositor_lets_the_unmap_run() {
+        use crate::compositor::Outcome;
+        assert!(!remap_after_compositor_focus(&Outcome::Focused));
+        assert!(!remap_after_compositor_focus(&Outcome::Unknown(
+            "timed out".into()
+        )));
+        assert!(remap_after_compositor_focus(&Outcome::Refused(
+            "refused".into()
+        )));
     }
 
     #[test]

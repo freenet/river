@@ -20,6 +20,8 @@
 
 mod autostart;
 mod background;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod compositor;
 #[cfg(windows)]
 mod console;
 mod cpu_render;
@@ -32,6 +34,8 @@ mod log;
 mod notify;
 mod release;
 mod single;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod sway;
 mod system_info;
 mod tray;
 mod update;

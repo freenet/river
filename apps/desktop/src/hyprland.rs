@@ -12,39 +12,20 @@
 //! Hyprland 0.57 moved its config, and with it `dispatch`, to Lua, so the Lua form is tried
 //! first and the older `focuswindow` dispatcher second. Both answer `ok` on success.
 //!
-//! Accepted limit: a Hyprland that answers `ok` without focusing (a `nofocus` window rule, or a
-//! pid that matches no window of ours, e.g. River in a pid namespace) gets no unmap and re-map
-//! after it; doing one would bring the tiling bug back for every slow focus.
+//! Accepted limit: a Hyprland that answers `ok` without focusing gets no unmap and re-map after
+//! it, since doing one would bring the tiling bug back for every slow focus. That is a
+//! `nofocus` window rule, or, on hyprlang releases whose `focuswindow` answered `ok`
+//! unconditionally, a pid that matches no window of ours (River in a pid namespace). 0.57
+//! answers that case with a warning, which counts as a refusal.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
 
-/// How long one request may take. Hyprland answers on its main loop, normally in well under a
-/// millisecond; this runs on the tray's fallback thread, never on the UI thread.
-const TIMEOUT: Duration = Duration::from_millis(500);
+use crate::compositor::{Outcome, SendError, TIMEOUT, loggable};
+
 /// Hyprland's answer to a dispatch is a word or a line of error text.
 const MAX_REPLY: u64 = 4 * 1024;
-
-/// What a focus request came to.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    /// Hyprland answered `ok`.
-    Focused,
-    /// The request went out but no answer came back in time. Hyprland may still focus the
-    /// window, so the caller must not unmap it as well.
-    Unknown(String),
-    /// Hyprland refused every form, or could not be reached: nothing was done.
-    Refused(String),
-}
-
-/// One request's failure: before the request was fully sent, or after.
-#[derive(Debug)]
-pub(crate) enum SendError {
-    NotSent(std::io::Error),
-    NoAnswer(std::io::Error),
-}
 
 /// Hyprland's request socket paths for an instance, newest layout first: under
 /// `$XDG_RUNTIME_DIR/hypr` since 0.40, under `/tmp/hypr` before. None without an instance
@@ -79,20 +60,6 @@ pub(crate) fn focus_requests(pid: u32) -> [String; 2] {
         format!("dispatch hl.dsp.focus({{ window = 'pid:{pid}' }})"),
         format!("dispatch focuswindow pid:{pid}"),
     ]
-}
-
-/// A reply fit for one log line: its first line, without control characters, at most 120
-/// characters.
-fn loggable(reply: &str) -> String {
-    reply
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
 }
 
 /// Focus the window of `pid`, sending each request through `send` until one answers `ok`.
@@ -136,7 +103,6 @@ fn request(socket: &PathBuf, body: &str) -> Result<String, SendError> {
         .set_read_timeout(Some(TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
         .map_err(SendError::NotSent)?;
-    // A partly written request is not run: Hyprland parses only what it read in full.
     stream
         .write_all(body.as_bytes())
         .map_err(SendError::NotSent)?;
