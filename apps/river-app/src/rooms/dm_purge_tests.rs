@@ -1083,11 +1083,16 @@ fn a_pruned_newcomer_cannot_send_a_direct_message_delete_or_ban() {
     let pruned = unlisted(&listed, &f);
     assert_eq!(
         crate::rooms::outbox::participation(&pruned),
-        Err(Blocked::Pruned)
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
     );
 
     // Asked for while pruned: refused with the reason.
-    let why = Blocked::Pruned.reason();
+    let why = Blocked::Pruned {
+        never_joined: false,
+    }
+    .reason();
     let mut ob = outbox();
     let dm = ob.send_dm(&pruned, them_id(), "hello").unwrap_err();
     assert!(dm.contains(why), "{dm}");
@@ -1163,7 +1168,9 @@ fn a_key_upgrade_queued_before_a_prune_does_not_go_out() {
     let pruned = unlisted(&listed, &f);
     assert_eq!(
         crate::rooms::outbox::participation(&pruned),
-        Err(Blocked::Pruned)
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
     );
     assert!(next(&mut ob, &pruned).is_none(), "nothing goes out");
     assert_eq!(

@@ -8307,6 +8307,7 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
                 note: note.into(),
                 proof: None,
                 waiting: Vec::new(),
+                first: false,
             });
         }
     });
@@ -8350,6 +8351,7 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
                 note: note.into(),
                 proof: Some(proof),
                 waiting: vec!["back".into(), "Your reaction".into()],
+                first: false,
             });
         }
         rt.invalidate();
@@ -9980,4 +9982,42 @@ mod context_menu_fallback {
         cmd_key(&mut rt, 'c');
         assert_eq!(board_text(&board).as_deref(), Some("Line one\nLine two"));
     }
+}
+
+/// A room joined from its link is joined, not rejoined, by its first message: the proof's line
+/// says so.
+#[test]
+fn the_proof_of_a_first_join_is_said_as_joining() {
+    use super::model::Proof;
+    let line = super::conversation::proof_line;
+    assert_eq!(
+        line(Proof::Working(42), true),
+        "Joining: proving you are not a bot (about 42%)"
+    );
+    assert_eq!(
+        line(Proof::BehindAnotherRoom, true),
+        "Joining starts when another room finishes joining"
+    );
+    assert_eq!(
+        line(Proof::Working(42), false),
+        "Rejoining: proving you are not a bot (about 42%)"
+    );
+    // On screen: the note above the composer and the progress line say it.
+    let note = "Your first message joins you.";
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.rejoin = Some(super::model::Rejoin {
+                note: note.into(),
+                proof: Some(Proof::Working(42)),
+                waiting: vec!["hello".into()],
+                first: true,
+            });
+        }
+    });
+    rt.frame(0.5);
+    assert!(shows(&rt, note));
+    assert!(shows(&rt, "Joining: proving you are not a bot (about 42%)"));
+    assert!(!shows(&rt, "Rejoining"));
+    assert!(!shows(&rt, "pushed yours out"));
+    assert!(rt.find("rejoin-progress-text").is_some());
 }

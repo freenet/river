@@ -250,6 +250,17 @@ enum Kind {
         /// retried much later is not stamped with a time the room has trimmed.
         plan: Option<Box<JoinPlan>>,
     },
+    /// Join the open room `room` from its link, as `nickname`, with the fresh member key `key`
+    /// (the web UI's join from the room viewer): read it (`Get`), store it (`Slot`) as a
+    /// newcomer not yet admitted, and name it (`Meta`). Nothing is sent: the first message
+    /// carries the proof of work ([`create::link_join`]). No nickname: the one generated from
+    /// `key` (the web UI's `nickname_for`), cut to what the room allows once it is read.
+    LinkJoin {
+        room: VerifyingKey,
+        key: ed25519_dalek::SigningKey,
+        nickname: Option<String>,
+        plan: Option<Box<JoinPlan>>,
+    },
     /// Store `mode` as `room`'s notification mode in `rooms_meta` (the one step, `Meta`).
     /// Not about a room being created or joined: it has no owner as far as the rest of this
     /// module is concerned (so it holds no room), and is not shown unless it fails.
@@ -482,6 +493,10 @@ impl Kind {
             }
             *plan = None;
         }
+        if let Kind::LinkJoin { key, plan, .. } = self {
+            *key = ed25519_dalek::SigningKey::from_bytes(&[0; 32]);
+            *plan = None;
+        }
     }
 
     /// Wipe the invitation of a join: its room secrets, and its signing key (replaced by a zero
@@ -541,6 +556,7 @@ impl Task {
         match &self.kind {
             Kind::Create(plan) => Some(plan.room.owner_vk),
             Kind::Join { invitation, .. } => Some(invitation.room),
+            Kind::LinkJoin { room, .. } => Some(*room),
             Kind::Leave { room, .. } => Some(*room),
             Kind::Import { export, .. } => Some(export.room_owner),
             Kind::Seed { room, .. } => Some(*room),
@@ -598,7 +614,7 @@ impl Task {
     fn room(&self) -> Option<&NewRoom> {
         match &self.kind {
             Kind::Create(plan) => Some(&plan.room),
-            Kind::Join { plan, .. } => plan.as_ref().map(|p| &p.room),
+            Kind::Join { plan, .. } | Kind::LinkJoin { plan, .. } => plan.as_ref().map(|p| &p.room),
             Kind::Leave { .. }
             | Kind::Mode { .. }
             | Kind::Order { .. }
@@ -614,15 +630,15 @@ impl Task {
     fn view(&self) -> WorkView {
         let what = match &self.kind {
             Kind::Create(plan) => format!("Creating “{}”", plan.name()),
-            Kind::Join { .. } if self.done_name.is_some() => format!(
+            Kind::Join { .. } | Kind::LinkJoin { .. } if self.done_name.is_some() => format!(
                 "Joining “{}”",
                 self.done_name.as_deref().unwrap_or_default()
             ),
-            Kind::Join { plan: Some(p), .. } => format!(
+            Kind::Join { plan: Some(p), .. } | Kind::LinkJoin { plan: Some(p), .. } => format!(
                 "Joining “{}”",
                 super::room::LiveRoom::new(stored(&p.room)).name()
             ),
-            Kind::Join { .. } => "Joining a room".to_owned(),
+            Kind::Join { .. } | Kind::LinkJoin { .. } => "Joining a room".to_owned(),
             Kind::Import { replace: true, .. } => "Replacing your ID in a room".to_owned(),
             Kind::Import { .. } => "Importing your ID".to_owned(),
             Kind::Mode { .. } => "Saving the notification setting".to_owned(),
@@ -682,7 +698,7 @@ impl Task {
     }
 
     fn is_join(&self) -> bool {
-        matches!(self.kind, Kind::Join { .. })
+        matches!(self.kind, Kind::Join { .. } | Kind::LinkJoin { .. })
     }
 
     /// On to the next step.
@@ -707,7 +723,12 @@ impl Task {
         self.step = match (&self.kind, self.step) {
             (Kind::Create(_), Step::Slot) => Step::Put,
             (Kind::Create(_), Step::Put) => Step::Meta,
-            (Kind::Join { .. } | Kind::Import { .. }, Step::Get | Step::Forward) => Step::Slot,
+            (
+                Kind::Join { .. } | Kind::LinkJoin { .. } | Kind::Import { .. },
+                Step::Get | Step::Forward,
+            ) => Step::Slot,
+            // Nothing is sent at a join from a link: the first message carries the proof.
+            (Kind::LinkJoin { .. }, Step::Slot) => Step::Meta,
             (Kind::Seed { .. }, Step::Probe) => Step::Forward,
             (Kind::Seed { .. }, Step::Forward) => Step::Done,
             // Nothing to send: the room, read just before, already has the invitee as a member
@@ -730,7 +751,9 @@ impl Task {
         // A finished join has no use for the invitation or the plan: nothing reads them after the
         // last write but the line that names the room, which keeps the name.
         if self.step == Step::Done {
-            if let Kind::Join { plan: Some(p), .. } = &self.kind {
+            if let Kind::Join { plan: Some(p), .. } | Kind::LinkJoin { plan: Some(p), .. } =
+                &self.kind
+            {
                 self.done_name = Some(super::room::LiveRoom::new(stored(&p.room)).name());
             }
             self.kind.wipe_credential();
@@ -887,8 +910,11 @@ impl Task {
                 ImportWrite::Refuse(why) => Err(why),
             };
         }
-        // Joining may overwrite a tombstone: accepting an invitation is an explicit rejoin.
-        let over_tombstone = matches!(self.kind, Kind::Join { .. });
+        // Joining may overwrite a tombstone: accepting an invitation is an explicit rejoin, and
+        // so is joining from a room's link, asked for after the room was left; refusing it would
+        // leave a room once left with no way back from its link. (The web UI's join from the
+        // viewer does not clear its own leave record, `removed_rooms`: a difference, not a model.)
+        let over_tombstone = matches!(self.kind, Kind::Join { .. } | Kind::LinkJoin { .. });
         match reconcile_new_room(value, room, over_tombstone) {
             NewRoomWrite::Store(bytes) => Ok(Some(bytes)),
             NewRoomWrite::AlreadyStored => Ok(None),
@@ -901,6 +927,10 @@ impl Task {
 #[derive(Default)]
 pub struct Work {
     tasks: VecDeque<Task>,
+    /// The rooms joined from their link whose first message the room has not taken yet, kept
+    /// on disk ([`super::link_pending`]): set when a [`Kind::LinkJoin`] finishes, cleared by
+    /// [`super::outbox::Outbox::reconcile`] once the room holds the user's entry.
+    pub(crate) link_pending: super::link_pending::LinkPending,
     next_id: u64,
     /// A task finished since the stored rooms were last read: read them now.
     reload: bool,
@@ -1176,6 +1206,67 @@ impl Work {
             Step::Get,
         );
         Ok(())
+    }
+
+    /// Join the open room `room` from its link, as `nickname`, with a fresh member key (the web
+    /// UI's join from the room viewer). Refused at once, as a failed row, when it is in the list
+    /// already or joined by another task; whether the room admits this way is decided when it is
+    /// read ([`create::link_join`]).
+    pub fn link_join(
+        &mut self,
+        room: VerifyingKey,
+        nickname: Option<&str>,
+        shown: &dyn Fn(&VerifyingKey) -> bool,
+    ) {
+        const WHAT: &str = "Joining a room";
+        if let Some(why) = nickname.and_then(create::join_refusal) {
+            return self.refuse(WHAT, why);
+        }
+        if shown(&room) {
+            // The web UI's `AlreadyMember`: a second key in a room is never made.
+            return self.refuse(WHAT, "You are already in this room.".into());
+        }
+        let earlier = self
+            .tasks
+            .iter()
+            .filter(|t| t.owner() == Some(room) && !t.is_leave())
+            .find_map(|t| {
+                if t.step == Step::Done && t.failed.is_none() {
+                    Some("You have just joined this room.")
+                } else if t.running() {
+                    Some("You're already joining this room.")
+                } else if matches!(t.failed, Some((_, true))) {
+                    Some(
+                        "You're already joining this room: use Try again on it, or dismiss it \
+                         first.",
+                    )
+                } else {
+                    None
+                }
+            });
+        if let Some(why) = earlier {
+            return self.refuse(WHAT, why.into());
+        }
+        self.tasks.retain(|t| {
+            let over = if t.is_leave() {
+                t.failed.is_some()
+            } else {
+                t.is_join() && matches!(t.failed, Some((_, false)))
+            };
+            !(over && t.owner() == Some(room))
+        });
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random::<[u8; 32]>());
+        // None keeps the nickname generated from the key, as the web UI's `nickname_for`.
+        let nickname = nickname.map(|n| n.trim().to_owned());
+        self.push(
+            Kind::LinkJoin {
+                room,
+                key,
+                nickname,
+                plan: None,
+            },
+            Step::Get,
+        );
     }
 
     /// Leave `room`, which the screen calls `name`. Nothing is queued when it is being left
@@ -1624,7 +1715,7 @@ impl Work {
         // UPDATE's outcome is unknown (no answer, or an error that says nothing about it), the
         // same join goes again: the node may hold it, and the same message id can't show twice.
         let refused = std::mem::take(&mut t.refused);
-        if let Kind::Join { plan, .. } = &mut t.kind
+        if let Kind::Join { plan, .. } | Kind::LinkJoin { plan, .. } = &mut t.kind
             && (matches!(t.step, Step::Get | Step::Probe | Step::Forward | Step::Slot)
                 || (t.step == Step::Update && refused))
         {
@@ -2115,7 +2206,10 @@ impl Work {
             (Step::Forward, ContractResponse::PutResponse { key }) if *key.id() == id => {
                 match (&t.kind, t.carried.take()) {
                     // A join or an import goes on as if the current key had answered with it.
-                    (Kind::Join { .. } | Kind::Import { .. }, Some(state)) => {
+                    (
+                        Kind::Join { .. } | Kind::LinkJoin { .. } | Kind::Import { .. },
+                        Some(state),
+                    ) => {
                         if !take_state(t, &state) {
                             return false;
                         }
@@ -2398,6 +2492,13 @@ impl Work {
             // add an unnecessary store read that can race with early user updates.
             let noop_carry =
                 matches!(&t.kind, Kind::Carry(c) if c.carried == 0 && c.tombstones == 0);
+            if t.step == Step::Done
+                && t.failed.is_none()
+                && !t.reload_asked
+                && let Kind::LinkJoin { room, .. } = &t.kind
+            {
+                self.link_pending.insert(*room);
+            }
             if (t.step == Step::Done || restored) && !t.reload_asked && !t.is_seed() && !noop_carry
             {
                 t.reload_asked = true;
@@ -2417,6 +2518,7 @@ impl Work {
                     && invitation.invitee_signing_key.to_bytes() == [0; 32]
                     && plan.is_none()
             }
+            Kind::LinkJoin { key, plan, .. } => key.to_bytes() == [0; 32] && plan.is_none(),
             _ => true,
         })
     }
@@ -2543,6 +2645,43 @@ const NOT_FOUND: &str = "Freenet couldn't find this room. It may be gone, or Fre
 /// False when the task is neither.
 fn take_state(t: &mut Task, state: &ChatRoomStateV1) -> bool {
     match &mut t.kind {
+        Kind::LinkJoin {
+            room,
+            key,
+            nickname,
+            plan,
+        } => {
+            // A nickname made for the user is cut to what this room allows, as for a join from
+            // a message; one the user typed is not changed.
+            let nick = match nickname {
+                Some(typed) => Some(typed.clone()),
+                None => create::fit_nickname(
+                    &crate::chat::visual_fold::generate_default_nickname(&key.verifying_key()),
+                    &state.configuration.configuration,
+                ),
+            };
+            let Some(nick) = nick else {
+                t.fail(
+                    "This room's nickname limit is too small for a generated nickname. Join again with a shorter nickname.",
+                    false,
+                );
+                return true;
+            };
+            match create::link_join(
+                *room,
+                key.clone(),
+                &nick,
+                state,
+                create::contract_key(room),
+                crate::signed_time::now(),
+            ) {
+                Ok(p) => {
+                    *plan = Some(Box::new(p));
+                    t.advance();
+                }
+                Err(refusal) => t.fail(refusal.why, refusal.retry),
+            }
+        }
         Kind::Join {
             invitation,
             nickname,

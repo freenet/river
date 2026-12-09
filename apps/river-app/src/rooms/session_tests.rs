@@ -11836,7 +11836,9 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
     );
     assert_eq!(
         crate::rooms::outbox::participation(shown(&rooms, &room)),
-        Err(crate::rooms::outbox::Blocked::Pruned)
+        Err(crate::rooms::outbox::Blocked::Pruned {
+            never_joined: false
+        })
     );
 
     // The store is read again: its copy is the pruned one (the web UI stored it since).
@@ -11865,7 +11867,9 @@ fn a_pruned_newcomer_rejoins_with_the_entry_seen_before_a_reread() {
     );
     assert_eq!(
         crate::rooms::outbox::participation(&live),
-        Err(crate::rooms::outbox::Blocked::Pruned)
+        Err(crate::rooms::outbox::Blocked::Pruned {
+            never_joined: false
+        })
     );
 
     assert!(rooms.outbox.command(
@@ -11933,4 +11937,144 @@ fn proofs_of_work_run_only_while_connected() {
         follow[call..].contains("rooms.outbox.pause_solves(true);"),
         "paused when the connection ends"
     );
+}
+
+/// A room joined from its link (the web UI's join from the room viewer): read, stored as a
+/// newcomer not yet admitted in the web UI's `build_room_data` shape, and nothing sent; the
+/// first message then goes with the proof of work and the join's record in one UPDATE.
+#[test]
+fn joining_an_open_room_from_its_link_stores_it_and_the_first_message_joins() {
+    use river_core::room_state::provisional::{PowPolicy, PublicRoomPolicy};
+    let node = fake_node(vec![]);
+    let mut room = TestRoom::new(42, "Lobby", 1, &["welcome"]);
+    let mut config = room.state.configuration.configuration.clone();
+    config.public_admission = Some(PublicRoomPolicy {
+        listed: false,
+        max_provisional: 4,
+        max_provisional_messages: 8,
+        max_provisional_bans: 0,
+        pow: Some(PowPolicy {
+            difficulty_bits: 0,
+            epoch: 1,
+        }),
+    });
+    config.configuration_version += 1;
+    room.state.configuration = AuthorizedConfigurationV1::new(config, &room.owner);
+    let real = super::super::create::contract_key(&room.vk());
+    node.with(|w| {
+        w.contracts
+            .insert(*real.id(), (real, Contract::State(cbor(&room.state))));
+    });
+    let other = TestRoom::new(1, "A", 1, &["a1"]);
+    let (session, dir) = following(&node, &[&other], "link-join", quick());
+    session.list(Action::JoinByLink {
+        room: room.vk(),
+        nickname: Some("Bea".into()),
+    });
+    session.wait_rooms("the joined room is in the list", |r, _, _| {
+        r.iter().any(|r| r.name == "Lobby")
+    });
+    let me = node.with(|w| {
+        let StoredRoomSlot::Present(stored) =
+            decode_room_slot(&w.slots[&room_storage_key(&room.vk())]).unwrap()
+        else {
+            panic!("the room is stored");
+        };
+        assert_eq!(stored.contract_key, real);
+        assert!(stored.self_authorized_member.is_none());
+        assert!(stored.invite_chain.is_empty());
+        assert_eq!(stored.self_nickname.as_deref(), Some("Bea"));
+        let info = stored.self_member_info.as_ref().expect("the join's record");
+        assert_eq!(info.member_info.version, 1);
+        assert!(info.member_info.kem_public_key.is_some());
+        assert!(w.puts.is_empty());
+        assert!(w.updates.is_empty(), "nothing is sent before a message");
+        stored.self_verifying_key().expect("a fresh key")
+    });
+    assert_ne!(me, room.vk());
+    // This device's record of the link join, which the room itself cannot keep.
+    let kept = std::fs::read_to_string(dir.join("link-joins-pending")).expect("recorded");
+    assert!(kept.contains(&bs58::encode(room.vk().to_bytes()).into_string()));
+    // A new run, as after restarting the app: the stored room alone says the first message
+    // joins, and the first message is sent from it.
+    drop(session);
+    let session = Running::start(&node, &dir, quick());
+    session.wait_rooms("the joined room is read back", |r, _, s| {
+        s == LinkStatus::Live
+            && r.iter().any(|r| {
+                r.name == "Lobby"
+                    && r.rejoin.as_ref().is_some_and(|j| {
+                        j.first && j.note == crate::rooms::readmit::FIRST_MESSAGE_JOINS
+                    })
+            })
+    });
+    session.act(
+        &room,
+        Action::Send {
+            text: "hello".into(),
+            reply_to: None,
+        },
+    );
+    session.wait_until("the first message goes out", || {
+        node.with(|w| !w.updates.is_empty())
+    });
+    node.with(|w| {
+        assert_eq!(w.updates.len(), 1);
+        let (key, delta) = &w.updates[0];
+        assert_eq!(*key, real);
+        let entries = &delta.provisional.as_ref().expect("the proof").entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].provisional.member_vk, me);
+        let info = delta.member_info.as_ref().expect("the record");
+        assert_eq!(info[0].member_info.member_id, MemberId::from(&me));
+        assert_eq!(info[0].member_info.version, 1);
+        let messages = delta.recent_messages.as_ref().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message.author, MemberId::from(&me));
+        assert!(delta.members.is_none(), "no invitation, no member");
+    });
+    // The fake node takes any update without validating it: the room contract's own apply and
+    // verify of a first message, at a nonzero difficulty, are in `outbox_tests`
+    // (`a_room_joined_from_its_link_is_joined_by_its_first_message`).
+}
+
+/// A link to a room the user holds already, or to one that admits nobody this way, joins
+/// nothing: the web UI's `AlreadyMember` and `NotOpen`.
+#[test]
+fn a_link_join_is_refused_for_a_room_held_or_not_open() {
+    let node = fake_node(vec![]);
+    let closed = TestRoom::new(43, "Closed", 1, &["hi"]);
+    let real = super::super::create::contract_key(&closed.vk());
+    node.with(|w| {
+        w.contracts
+            .insert(*real.id(), (real, Contract::State(cbor(&closed.state))));
+    });
+    let other = TestRoom::new(1, "A", 1, &["a1"]);
+    let (session, _dir) = following(&node, &[&other], "link-refuse", quick());
+    session.list(Action::JoinByLink {
+        room: other.vk(),
+        nickname: Some("Bea".into()),
+    });
+    session.list(Action::JoinByLink {
+        room: closed.vk(),
+        nickname: None,
+    });
+    session.wait_until("both are refused", || {
+        let failed: Vec<String> = session
+            .last_work()
+            .into_iter()
+            .filter_map(|w| match w.state {
+                WorkState::Failed { why, .. } => Some(why),
+                _ => None,
+            })
+            .collect();
+        failed.iter().any(|w| w == "You are already in this room.")
+            && failed
+                .iter()
+                .any(|w| w == crate::rooms::create::LINK_NOT_OPEN)
+    });
+    node.with(|w| {
+        assert!(w.updates.is_empty());
+        assert!(!w.slots.contains_key(&room_storage_key(&closed.vk())));
+    });
 }

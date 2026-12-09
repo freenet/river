@@ -207,6 +207,13 @@ pub enum Action {
         code: InviteCode,
         nickname: String,
     },
+    /// Join the open room `room` (its owner's key) from its link, as `nickname` or, with
+    /// `None`, the nickname generated from the fresh member key, as the web UI does
+    /// ([`super::work::Work::link_join`]). `room` (the command's) is empty.
+    JoinByLink {
+        room: VerifyingKey,
+        nickname: Option<String>,
+    },
     /// Try a failed create or join again ([`super::work`]). `room` is empty.
     RetryWork {
         id: u64,
@@ -361,6 +368,11 @@ impl std::fmt::Debug for Action {
             Action::Join { code, .. } => f
                 .debug_struct("Join")
                 .field("code", code)
+                .field("nickname", &"<hidden>")
+                .finish(),
+            Action::JoinByLink { room, .. } => f
+                .debug_struct("JoinByLink")
+                .field("room", room)
                 .field("nickname", &"<hidden>")
                 .finish(),
             Action::RetryWork { id } => f.debug_struct("RetryWork").field("id", id).finish(),
@@ -680,6 +692,7 @@ impl Action {
             self,
             Action::CreateRoom { .. }
                 | Action::Join { .. }
+                | Action::JoinByLink { .. }
                 | Action::RetryWork { .. }
                 | Action::DismissWork { .. }
                 | Action::SetNotificationMode { .. }
@@ -702,7 +715,14 @@ pub enum Blocked {
     /// An open-admission member the room pruned (`RoomData::is_pruned_open_member`). They can
     /// post: their next message rejoins with their stored entry or a fresh proof of work
     /// ([`super::readmit`]). What needs a listed member stays closed to them.
-    Pruned,
+    /// `never_joined`: joined from the room's link on this device and never in it
+    /// ([`never_joined`]): their first message joins them.
+    Pruned {
+        never_joined: bool,
+    },
+    /// Joined from the room's link ([`never_joined`]), and the room stopped admitting newcomers
+    /// before it took the first message: an invitation is the way in.
+    LinkClosed,
     /// A provisional (open-admission) newcomer: the room takes their messages and nickname, but
     /// not direct messages, invitations, bans or purges, which need a listed member.
     Newcomer,
@@ -718,11 +738,23 @@ impl Blocked {
             }
             Blocked::Banned => "You have been banned from sending messages in this room.",
             Blocked::NotMember => {
-                "You're not a member of this room. To join, ask a member for an invitation."
+                "You're not a member of this room. To join again, ask a member for an invitation, \
+                 leave this room, then use the invitation."
             }
-            Blocked::Pruned => {
+            Blocked::Pruned {
+                never_joined: false,
+            } => {
                 "The room keeps a limited number of newcomers and their recent messages, and \
                  newer activity pushed yours out. Send a message in the room to rejoin; direct \
+                 messages, invitations and bans need full membership."
+            }
+            Blocked::LinkClosed => {
+                "This room stopped letting people join from its link before your first message. \
+                 To join, ask a member for an invitation, leave this room, then use the \
+                 invitation."
+            }
+            Blocked::Pruned { never_joined: true } => {
+                "You haven't joined this room yet. Your first message joins you; direct \
                  messages, invitations and bans need full membership."
             }
             Blocked::Newcomer => {
@@ -743,7 +775,7 @@ impl Blocked {
 /// for that message, [`build_record`]).
 pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
     match participation(room) {
-        Err(Blocked::Newcomer | Blocked::Pruned) => secret_check(room),
+        Err(Blocked::Newcomer | Blocked::Pruned { .. }) => secret_check(room),
         other => other,
     }
 }
@@ -826,7 +858,11 @@ pub fn participation(room: &LiveRoom) -> Result<(), Blocked> {
         return Err(if provisional {
             Blocked::Newcomer
         } else if pruned_open_member(room, &vk) {
-            Blocked::Pruned
+            Blocked::Pruned {
+                never_joined: never_joined(room, &vk),
+            }
+        } else if never_joined(room, &vk) {
+            Blocked::LinkClosed
         } else {
             Blocked::NotMember
         });
@@ -850,6 +886,24 @@ fn pruned_open_member(room: &LiveRoom, vk: &VerifyingKey) -> bool {
         && room.stored.self_authorized_member.is_none()
         && room.stored.self_member_info.is_some()
         && river_core::room_state::admission::admits_by_pow(config)
+}
+
+/// Whether the user joined `room` from its link on this device and has never been in it: this
+/// device's record says so ([`super::link_pending`], since nothing in the room can: its cleanup
+/// drops a pruned newcomer's entry and record with their last message), and the room holds no
+/// invitation, record or message of theirs. Then their first message joins them.
+pub(super) fn never_joined(room: &LiveRoom, vk: &VerifyingKey) -> bool {
+    let me = MemberId::from(vk);
+    let state = &room.stored.room_state;
+    room.joined_by_link
+        && room.stored.self_authorized_member.is_none()
+        && room.own_entry.is_none()
+        && state.member_info.canonical(me).is_none()
+        && !state
+            .recent_messages
+            .messages
+            .iter()
+            .any(|m| m.message.author == me)
 }
 
 /// The web UI's `is_self_enforced_banned`: the room's enforced bans, with this member and
@@ -1405,7 +1459,7 @@ fn build_record(
     // record sent with the re-adding would be dropped with the member. A message re-adds them
     // for good, and a change after it holds.
     // A newcomer the room pruned likewise: the room takes their record only with a message.
-    if rejoin(room).0.is_some() || participation(room) == Err(Blocked::Pruned) {
+    if rejoin(room).0.is_some() || matches!(participation(room), Err(Blocked::Pruned { .. })) {
         return Err(if edit.nickname.is_some() {
             PRUNED
         } else {
@@ -1986,6 +2040,9 @@ fn why_not_kept(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> String {
 
 pub(super) const REJOIN_CANCELLED: &str =
     "You stopped the proof of work that rejoins the room, so this was not sent.";
+/// The same for a first message, which joins ([`super::readmit::first_join`]).
+pub(super) const JOIN_CANCELLED: &str =
+    "You stopped the proof of work that joins the room, so this was not sent.";
 pub(super) const KEY_NOT_HERE: &str =
     "The room's copy on this computer doesn't have the key it was sealed with yet.";
 pub(super) const CAPPED: &str = "The room keeps only its newest messages, and this was not among \
@@ -2441,7 +2498,7 @@ impl Outbox {
     /// was seen to hold ([`super::readmit::pick`]).
     fn stored_entry(&self, room: &LiveRoom) -> Option<super::readmit::Held> {
         // Only a newcomer the room pruned rejoins: nothing to check for anyone else.
-        if participation(room) != Err(Blocked::Pruned) {
+        if !matches!(participation(room), Err(Blocked::Pruned { .. })) {
             return None;
         }
         super::readmit::pick(
@@ -3293,10 +3350,15 @@ impl Outbox {
                 if !matches!(decided, Readmit::Solve { .. }) {
                     return stopped;
                 }
+                let why = if super::readmit::first_join(room, &decided) {
+                    JOIN_CANCELLED
+                } else {
+                    REJOIN_CANCELLED
+                };
                 let mut any = false;
                 for e in &mut self.entries {
                     if e.room == vk && awaits_proof(e) {
-                        e.status = Status::Failed(REJOIN_CANCELLED.into());
+                        e.status = Status::Failed(why.into());
                         any = true;
                     }
                 }
@@ -3381,7 +3443,11 @@ impl Outbox {
             // is that (a pruned newcomer, say), not the depth check below that follows from it.
             // A passing condition (a secret not here yet) is left to the send, which can retry.
             if let Err(
-                b @ (Blocked::Pruned | Blocked::Newcomer | Blocked::NotMember | Blocked::Banned),
+                b @ (Blocked::Pruned { .. }
+                | Blocked::Newcomer
+                | Blocked::NotMember
+                | Blocked::LinkClosed
+                | Blocked::Banned),
             ) = participation(room)
             {
                 return Err((label, b.reason().to_owned()));
@@ -3548,6 +3614,7 @@ impl Outbox {
             | Action::Invite
             | Action::CreateRoom { .. }
             | Action::Join { .. }
+            | Action::JoinByLink { .. }
             | Action::RetryWork { .. }
             | Action::DismissWork { .. }
             | Action::SetNotificationMode { .. }
@@ -3763,8 +3830,10 @@ impl Outbox {
                 // prune (a nickname, a ban) fails with that reason.
                 let allowed = if entry.dm.is_some() || entry.purge.is_some() {
                     participation(room)
-                } else if !is_message_entry(entry) && participation(room) == Err(Blocked::Pruned) {
-                    Err(Blocked::Pruned)
+                } else if let (false, b @ Err(Blocked::Pruned { .. })) =
+                    (is_message_entry(entry), participation(room))
+                {
+                    b
                 } else if kem {
                     can_fix_own_record(room)
                 } else if entry.config.is_some() && seals_nothing(entry) {
@@ -3948,7 +4017,7 @@ impl Outbox {
     /// them before newer messages in the room, and the room prunes the oldest first). `None`
     /// when nothing in the room waits on a rejoin.
     fn stamp_for_send(&mut self, room: &LiveRoom, changed: &mut bool) -> Option<SystemTime> {
-        if participation(room) != Err(Blocked::Pruned) {
+        if !matches!(participation(room), Err(Blocked::Pruned { .. })) {
             return None;
         }
         let vk = room.stored.owner_vk;
@@ -4316,6 +4385,13 @@ impl Outbox {
     /// re-adds a pruned member (as when the node answers), and one another record of yours
     /// replaced is not dropped silently: it stays as a notice saying so.
     pub fn reconcile(&mut self, room: &mut LiveRoom) -> bool {
+        // The record of a room joined from its link, kept until the room holds the user's
+        // entry (its first message was taken).
+        let linked = &mut self.work.link_pending;
+        if room.own_entry.is_some() || room.stored.self_authorized_member.is_some() {
+            linked.remove(&room.stored.owner_vk);
+        }
+        room.joined_by_link = linked.contains(&room.stored.owner_vk);
         let mut changed = false;
         let mut cache = None;
         let vk = room.stored.owner_vk;
@@ -4414,6 +4490,7 @@ impl Outbox {
         self.preview = self.preview.take().filter(|(vk, _)| vk != room);
         self.entries.retain(|e| e.room != *room);
         self.held.remove(room);
+        self.work.link_pending.remove(room);
         self.retain_solves();
         if let Some(owed) = self.owed.remove(room)
             && !owed.is_empty()
@@ -4450,6 +4527,7 @@ impl Outbox {
         self.entries.retain(|e| shown.contains(&e.room));
         self.owed.retain(|room, _| shown.contains(room));
         self.held.retain(|room, _| shown.contains(room));
+        self.work.link_pending.retain(shown);
         self.retain_solves();
     }
 
@@ -4657,9 +4735,12 @@ impl Outbox {
         view.send_block = can_post(room).err().map(|b| b.reason().to_owned());
         view.not_member = matches!(
             participation(room),
-            Err(Blocked::Banned | Blocked::NotMember | Blocked::Pruned)
+            Err(Blocked::Banned
+                | Blocked::NotMember
+                | Blocked::LinkClosed
+                | Blocked::Pruned { .. })
         );
-        let pruned = participation(room) == Err(Blocked::Pruned);
+        let pruned = matches!(participation(room), Err(Blocked::Pruned { .. }));
         if pruned && view.send_block.is_none() {
             view.rejoin = self.rejoin_view(room);
             // Banned, another key holds the id, or the room stopped admitting: no message helps.
@@ -4708,6 +4789,7 @@ impl Outbox {
         let stored = self.stored_entry(room);
         let decided = super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), self.now());
         let note = super::readmit::note(room, stored.as_ref(), &decided)?;
+        let first = super::readmit::first_join(room, &decided);
         let waiting: Vec<String> = self
             .entries
             .iter()
@@ -4734,6 +4816,7 @@ impl Outbox {
             note,
             proof,
             waiting,
+            first,
         })
     }
 }
@@ -4973,7 +5056,9 @@ fn gate(
     changed: &mut bool,
 ) -> Gate {
     let vk = room.stored.owner_vk;
-    let req = match super::readmit::decide(room, stored.map(|(e, _)| e), time) {
+    let decided = super::readmit::decide(room, stored.map(|(e, _)| e), time);
+    let first = super::readmit::first_join(room, &decided);
+    let req = match decided {
         // A proof still under way is no longer needed.
         Readmit::NotNeeded => {
             solves.remove(&vk);
@@ -5007,6 +5092,10 @@ fn gate(
                 Ok(solve) => {
                     solves.insert(vk, solve);
                     Gate::Wait
+                }
+                // The words of a first message, which joins, rather than a rejoin.
+                Err(why) if first && why == super::readmit::NOT_STARTED => {
+                    Gate::Fail(super::readmit::NOT_STARTED_FIRST.into())
                 }
                 Err(why) => Gate::Fail(why),
             };

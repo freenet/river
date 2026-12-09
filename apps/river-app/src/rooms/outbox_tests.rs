@@ -5298,9 +5298,35 @@ fn a_pruned_open_member_is_told_to_send_a_message_before_changing_their_nickname
 #[test]
 fn a_pruned_open_member_is_told_so_and_a_plain_non_member_is_not() {
     let f = Fixture::new();
-    let pruned = open_room(&f, false);
-    assert_eq!(participation(&pruned), Err(Blocked::Pruned));
-    let why = Blocked::Pruned.reason();
+    // Nothing of theirs left in the room and no entry seen here, as the room's cleanup leaves
+    // a pruned newcomer: not a link join of this device, so the rejoin wording.
+    let bare = open_room(&f, false);
+    assert_eq!(
+        participation(&bare),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    // The room still holds their record: they were in it.
+    let mut pruned = open_room(&f, false);
+    let record = pruned.stored.self_member_info.clone().unwrap();
+    pruned
+        .stored
+        .room_state
+        .member_info
+        .member_info
+        .push(record);
+    let pruned = LiveRoom::new(pruned.stored);
+    assert_eq!(
+        participation(&pruned),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    let why = Blocked::Pruned {
+        never_joined: false,
+    }
+    .reason();
     assert!(why.contains("pushed yours out"), "{why}");
     assert!(!why.contains("not a member"), "{why}");
     assert!(!why.contains("browser"), "{why}");
@@ -5403,10 +5429,15 @@ fn raise_difficulty(f: &Fixture, room: &mut LiveRoom, bits: u8) {
 /// to 2 authors and then two other newcomers posting at `others_at`: newer than `me`'s message,
 /// so the room prunes `me` (entry, message and record).
 fn pruned_after_holding(f: &Fixture, others_at: u64) -> LiveRoom {
+    prune_newcomer(f, open_room(f, true), others_at)
+}
+
+/// `room` (which holds `me`'s entry and message) with the pool cut to 2 authors and then two
+/// other newcomers posting at `others_at`: the room's own cleanup prunes `me`.
+fn prune_newcomer(f: &Fixture, mut room: LiveRoom, others_at: u64) -> LiveRoom {
     use river_core::room_state::provisional::{
         AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalDelta, ProvisionalMember,
     };
-    let mut room = open_room(f, true);
     room.stored.room_state = with_config(f, room.stored.room_state.clone(), |c| {
         c.public_admission.as_mut().unwrap().max_provisional = 2;
     });
@@ -5457,7 +5488,12 @@ fn pruned_after_holding(f: &Fixture, others_at: u64) -> LiveRoom {
         "the room pruned me"
     );
     assert!(!holds(&room, "first"), "and my message");
-    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
     room
 }
 
@@ -5571,7 +5607,12 @@ fn a_pruned_newcomer_this_app_never_saw_held_solves_a_proof_and_rejoins() {
     let f = Fixture::new();
     // The app never saw the room hold the entry (joined in the browser, pruned since).
     let room = open_room(&f, false);
-    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
     let mut ob = outbox();
     assert!(ob.command(&room, say("hello again")));
     let d = next_solved(&mut ob, &room);
@@ -5954,14 +5995,24 @@ fn a_nickname_queued_before_the_room_pruned_its_newcomer_fails_with_that_reason(
         }
     ));
     push_newcomers(&f, &mut room, &[90], BASE + 500);
-    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
     assert!(
         next(&mut ob, &room, Instant::now()).is_none(),
         "nothing sent"
     );
     let notices = ob.view(&room, &minutes).notices;
     assert!(
-        notices[0].text.contains(Blocked::Pruned.reason()),
+        notices[0].text.contains(
+            Blocked::Pruned {
+                never_joined: false
+            }
+            .reason()
+        ),
         "{notices:?}"
     );
 }
@@ -6168,7 +6219,12 @@ fn a_raise_after_the_entry_was_seen_is_told_as_one_once_pruned() {
     // difficulty it was seen at.
     assert!(room.stored.room_state.provisional.entries.is_empty());
     push_newcomers(&f, &mut room, &[90, 91], BASE + 500);
-    assert_eq!(participation(&room), Err(Blocked::Pruned));
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
     let note = outbox().view(&room, &minutes).rejoin.expect("a note").note;
     assert!(note.starts_with("Room security was raised."), "{note}");
 }
@@ -6589,7 +6645,9 @@ fn only_the_missing_secret_is_let_through_for_a_change_that_seals_nothing() {
         Blocked::NoKey,
         Blocked::Banned,
         Blocked::NotMember,
-        Blocked::Pruned,
+        Blocked::Pruned {
+            never_joined: false,
+        },
         Blocked::Newcomer,
     ] {
         assert_eq!(seal_free_gate(Err(b)), Err(b));
@@ -6628,4 +6686,374 @@ fn nothing_to_sign_is_dropped_while_an_answer_is_owed() {
     assert!(changed);
     assert_eq!(outbox.entries.len(), 1, "only the open in flight is left");
     assert!(!nothing_to_sign(&outbox.entries[0]));
+}
+
+/// A room joined from its link (`create::link_join`, the web UI's join from the room viewer) is
+/// a newcomer the room does not hold yet: its first message solves the proof of work and goes
+/// with the entry and the join's record in one delta, as the web UI's `build_submission` does.
+#[test]
+fn a_room_joined_from_its_link_is_joined_by_its_first_message() {
+    let f = Fixture::new();
+    let owner = f.owner.verifying_key();
+    let plan = crate::rooms::create::link_join(
+        owner,
+        f.me.clone(),
+        "Mia",
+        &open_state(&f, false),
+        crate::rooms::create::contract_key(&owner),
+        SystemTime::now(),
+    )
+    .expect("an open room is joined");
+    assert!(plan.delta.is_none(), "nothing is sent before a message");
+    let mut room = LiveRoom::new(crate::rooms::work::stored(&plan.room));
+    // A difficulty the proof has to work for, so the room contract checks a real one.
+    raise_difficulty(&f, &mut room, 8);
+    let mut ob = outbox();
+    mark_link_joined(&mut ob, &mut room);
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned { never_joined: true })
+    );
+    assert_eq!(can_post(&room), Ok(()));
+    assert!(ob.command(&room, say("hello")));
+    let d = next_solved(&mut ob, &room);
+    let record = plan.room.self_member_info.clone().unwrap();
+    assert_eq!(
+        d.member_info.as_deref(),
+        Some(&[record.clone()][..]),
+        "the join's record goes with the first message"
+    );
+    // The room contract's own apply and verify take it: entry, record and message.
+    let after = through_the_contract(&room, &d);
+    let me = MemberId::from(&f.me.verifying_key());
+    assert_eq!(after.member_info.canonical(me), Some(&record));
+    assert!(
+        after
+            .provisional
+            .entries
+            .iter()
+            .any(|e| e.provisional.member_vk == f.me.verifying_key())
+    );
+    rejoins_with(&f, &room, d, "hello");
+}
+
+/// Record `room` as joined from its link by this device, as `Work` does when the join ends, and
+/// let the outbox read the record into the room.
+fn mark_link_joined(ob: &mut Outbox, room: &mut LiveRoom) {
+    ob.work.link_pending.insert(room.stored.owner_vk);
+    ob.reconcile(room);
+}
+
+/// A room joined from its link (`create::link_join`), before the room holds anything of the
+/// user's, as this device stored it.
+fn link_joined(f: &Fixture) -> LiveRoom {
+    let owner = f.owner.verifying_key();
+    let plan = crate::rooms::create::link_join(
+        owner,
+        f.me.clone(),
+        "Mia",
+        &open_state(f, false),
+        crate::rooms::create::contract_key(&owner),
+        SystemTime::now(),
+    )
+    .unwrap();
+    LiveRoom::new(crate::rooms::work::stored(&plan.room))
+}
+
+/// What the composer of `room` says about the first message: its note and whether it is a first
+/// join. `None` when it says nothing.
+fn first_note(ob: &mut Outbox, room: &LiveRoom) -> Option<(String, bool)> {
+    ob.view(room, &minutes).rejoin.map(|r| (r.note, r.first))
+}
+
+fn first_message_joins() -> Option<(String, bool)> {
+    Some((crate::rooms::readmit::FIRST_MESSAGE_JOINS.to_owned(), true))
+}
+
+/// An outbox as a new run of the app makes it, reading this device's records from `dir`.
+fn outbox_in(dir: &std::path::Path) -> Outbox {
+    let mut ob = outbox();
+    ob.work.link_pending.open(Some(dir));
+    ob
+}
+
+/// Until the room takes the first message, a room joined from its link says what the web UI's
+/// composer says to a visitor, never that newer activity pushed the user out. The record is this
+/// device's, kept on disk, so it holds with a proof found and in flight, after that send fails,
+/// and in a new run; it is cleared once the room holds the user's entry.
+#[test]
+fn a_room_joined_from_its_link_says_the_first_message_joins() {
+    let dir = std::env::temp_dir().join(format!("link-first-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    // Not recorded as a link join: the rejoin wording, as for a pruned newcomer.
+    assert_eq!(
+        first_note(&mut ob, &room).map(|(_, first)| first),
+        Some(false)
+    );
+    mark_link_joined(&mut ob, &mut room);
+    assert_eq!(first_note(&mut ob, &room), first_message_joins());
+    let view = ob.view(&room, &minutes);
+    assert_eq!(view.send_block, None);
+    assert_eq!(
+        Blocked::Pruned { never_joined: true }.reason(),
+        "You haven't joined this room yet. Your first message joins you; direct messages, \
+         invitations and bans need full membership."
+    );
+    assert!(ob.command(&room, say("hello")));
+    // The proof is found and held: the message goes out with it, and the room has not taken it.
+    let d = next_solved(&mut ob, &room);
+    assert!(d.provisional.is_some());
+    assert!(matches!(
+        crate::rooms::readmit::decide(
+            &room,
+            ob.stored_entry(&room).as_ref().map(|(e, _)| e),
+            SystemTime::now()
+        ),
+        Readmit::Attach(_)
+    ));
+    assert_eq!(
+        first_note(&mut ob, &room),
+        first_message_joins(),
+        "in flight"
+    );
+    assert!(ob.answered(&mut room, Err("no".into())));
+    assert_eq!(
+        first_note(&mut ob, &room),
+        first_message_joins(),
+        "after a failed send"
+    );
+    // A new run: a fresh copy of the stored room, the record read back from disk.
+    let mut again = LiveRoom::new(room.stored.clone());
+    let mut ob2 = outbox_in(&dir);
+    ob2.reconcile(&mut again);
+    assert_eq!(
+        first_note(&mut ob2, &again),
+        first_message_joins(),
+        "after a restart"
+    );
+    // Once the room takes the message it is a newcomer, nothing is said, and the record is gone.
+    room.apply_delta(d).unwrap();
+    assert_eq!(participation(&room), Err(Blocked::Newcomer));
+    ob.reconcile(&mut room);
+    assert!(!ob.work.link_pending.contains(&room.stored.owner_vk));
+    assert!(!room.joined_by_link);
+    assert_eq!(first_note(&mut ob, &room), None);
+    assert!(
+        !outbox_in(&dir)
+            .work
+            .link_pending
+            .contains(&room.stored.owner_vk),
+        "on disk too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling the proof of a first message leaves it a first message, and says it in its words.
+#[test]
+fn a_cancelled_first_message_is_still_a_first_join() {
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    raise_difficulty(&f, &mut room, 30);
+    let mut ob = outbox();
+    mark_link_joined(&mut ob, &mut room);
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned { never_joined: true })
+    );
+    assert!(ob.command(&room, say("hello")));
+    assert!(
+        next(&mut ob, &room, Instant::now()).is_none(),
+        "waits for a proof"
+    );
+    assert!(ob.solving(&room.stored.owner_vk));
+    let rejoin = ob.view(&room, &minutes).rejoin.unwrap();
+    assert!(rejoin.first);
+    assert_eq!(rejoin.waiting, vec!["hello".to_owned()]);
+    assert!(ob.command(&room, Action::CancelRejoin));
+    assert!(!ob.solving(&room.stored.owner_vk));
+    let notices = ob.view(&room, &minutes).notices;
+    assert!(
+        notices.iter().any(|n| n.text.contains(JOIN_CANCELLED)),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.text.contains("rejoins")),
+        "{notices:?}"
+    );
+    assert_eq!(first_note(&mut ob, &room), first_message_joins());
+}
+
+/// A link joiner whose room stopped admitting before the first message is told how to get in.
+#[test]
+fn a_link_join_whose_room_closed_says_so() {
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox();
+    mark_link_joined(&mut ob, &mut room);
+    let closed = with_config(&f, room.stored.room_state.clone(), |c| {
+        c.public_admission = None;
+    });
+    room.apply_delta(ChatRoomStateV1Delta {
+        configuration: Some(closed.configuration),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(participation(&room), Err(Blocked::LinkClosed));
+    let view = ob.view(&room, &minutes);
+    let why = view.send_block.clone().expect("blocked");
+    assert!(
+        why.contains("stopped letting people join from its link"),
+        "{why}"
+    );
+    assert!(
+        why.contains("leave this room, then use the invitation"),
+        "{why}"
+    );
+    assert!(view.not_member);
+    // Without the record, the plain refusal, which also says how to use an invitation here.
+    room.joined_by_link = false;
+    assert_eq!(participation(&room), Err(Blocked::NotMember));
+    assert_eq!(
+        Blocked::NotMember.reason(),
+        "You're not a member of this room. To join again, ask a member for an invitation, \
+         leave this room, then use the invitation."
+    );
+}
+
+/// The record is the device's, not the room's: a room that is gone from a complete read of the
+/// stored list (left from another device or the web UI) loses it, in memory and on disk.
+#[test]
+fn a_room_gone_from_the_stored_list_loses_its_link_record() {
+    let dir = std::env::temp_dir().join(format!("link-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    let owner = room.stored.owner_vk;
+    ob.keep_rooms(&HashSet::from([owner]));
+    assert!(ob.work.link_pending.contains(&owner), "still shown");
+    ob.keep_rooms(&HashSet::new());
+    assert!(!ob.work.link_pending.contains(&owner));
+    assert!(
+        !outbox_in(&dir).work.link_pending.contains(&owner),
+        "on disk"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An invitation makes the user a member: the record of a first-message join is cleared.
+#[test]
+fn an_invitation_clears_the_link_record() {
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox();
+    mark_link_joined(&mut ob, &mut room);
+    assert!(room.joined_by_link);
+    room.stored.self_authorized_member = Some(admitted(&f));
+    ob.reconcile(&mut room);
+    assert!(!ob.work.link_pending.contains(&room.stored.owner_vk));
+    assert!(!room.joined_by_link);
+}
+
+/// Leaving a room clears its record, so a later pruned state is not worded as a first join.
+#[test]
+fn leaving_a_room_clears_its_link_record() {
+    let dir = std::env::temp_dir().join(format!("link-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    ob.purge_room(&room.stored.owner_vk, room.contract_id());
+    assert!(!ob.work.link_pending.contains(&room.stored.owner_vk));
+    assert!(
+        !outbox_in(&dir)
+            .work
+            .link_pending
+            .contains(&room.stored.owner_vk),
+        "on disk too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sequence behind the marker: joined from the link, the first message accepted (the record
+/// cleared), then the room's own cleanup prunes the entry, record and message. In a new run the
+/// room is a newcomer it pushed out, with the rejoin wording, not a first join.
+#[test]
+fn a_link_joined_room_that_took_the_first_message_and_then_pruned_it_is_not_a_first_join() {
+    let dir = std::env::temp_dir().join(format!("link-pruned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let f = Fixture::new();
+    let mut room = link_joined(&f);
+    let mut ob = outbox_in(&dir);
+    mark_link_joined(&mut ob, &mut room);
+    assert!(ob.command(&room, say("first")));
+    let d = next_solved(&mut ob, &room);
+    room.apply_delta(d).unwrap();
+    ob.reconcile(&mut room);
+    assert!(!room.joined_by_link, "the room holds the entry");
+    let room = prune_newcomer(&f, room, BASE + 1000);
+    assert_eq!(
+        participation(&room),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    // A new run, reading the record from the same directory.
+    let mut again = LiveRoom::new(room.stored.clone());
+    let mut ob2 = outbox_in(&dir);
+    ob2.reconcile(&mut again);
+    assert_eq!(
+        participation(&again),
+        Err(Blocked::Pruned {
+            never_joined: false
+        })
+    );
+    let (note, first) = first_note(&mut ob2, &again).unwrap();
+    assert!(!first && note.contains("pushed yours out"), "{note}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A newcomer the room really pruned (its own cleanup dropped their entry, record and message)
+/// gets the rejoin wording, in this run and in a new one, where nothing of theirs is left in the
+/// room: only this device's record of a link join gives the first-message wording.
+#[test]
+fn a_really_pruned_newcomer_is_told_newer_activity_pushed_them_out_after_a_restart() {
+    let f = Fixture::new();
+    let room = pruned_after_holding(&f, BASE - 20);
+    let me = MemberId::from(&f.me.verifying_key());
+    let state = &room.stored.room_state;
+    assert!(
+        state.member_info.canonical(me).is_none(),
+        "the cleanup dropped the record"
+    );
+    assert!(
+        !state
+            .recent_messages
+            .messages
+            .iter()
+            .any(|m| m.message.author == me)
+    );
+    for (copy, run) in [
+        (room.clone(), "this run"),
+        (LiveRoom::new(room.stored.clone()), "a new run"),
+    ] {
+        let mut ob = outbox();
+        let mut copy = copy;
+        ob.reconcile(&mut copy);
+        assert_eq!(
+            participation(&copy),
+            Err(Blocked::Pruned {
+                never_joined: false
+            }),
+            "{run}"
+        );
+        let (note, first) = first_note(&mut ob, &copy).unwrap();
+        assert!(!first, "{run}");
+        assert!(note.contains("pushed yours out"), "{run}: {note}");
+    }
 }

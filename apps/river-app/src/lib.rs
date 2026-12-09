@@ -5479,6 +5479,44 @@ mod tests {
         assert!(!first.is_empty() && !second.is_empty());
     }
 
+    /// An invitation to a room in the list that no longer has the user (or never did, a link
+    /// join) is not used over it, and the dialog says to leave the room first.
+    #[test]
+    fn an_invitation_to_a_room_held_but_not_joined_says_to_leave_it_first() {
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        let (link, _) = invite_link_for(12);
+        let owner = rooms::create::decode_invitation(&link).unwrap().room;
+        let key = bs58::encode(owner.to_bytes()).into_string();
+        rt.update({
+            let key = key.clone();
+            move |s, _| {
+                let mut rooms = s.chat.rooms().to_vec();
+                rooms[2].key = key;
+                rooms[2].name = "Garden".into();
+                rooms[2].not_member = true;
+                s.chat.set_rooms(rooms);
+            }
+        });
+        press(&mut rt, "enter-invite");
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+        });
+        settle(&mut rt);
+        assert!(matches!(
+            rt.state.chat.form.join,
+            chat::JoinPreview::Have { .. }
+        ));
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("To use the invitation, leave the room first.")),
+            "{texts:?}"
+        );
+    }
+
     #[test]
     fn an_invitation_to_a_room_already_joined_opens_that_room_and_joins_nothing() {
         let board = rune::clipboard::memory();
@@ -5548,16 +5586,12 @@ mod tests {
         assert!(why.contains("different room"), "{why}");
     }
 
-    /// Open in browser, for a room link not in the list: the exact link on the user's node, and
-    /// the dialog closes; when River cannot open it, the dialog stays and gives the link.
+    /// Open in browser, for a room link not in the list that names a short handle, not the
+    /// room's key (it cannot be joined here): the exact link on the user's node, and the dialog
+    /// closes; when River cannot open it, the dialog stays and gives the link.
     #[test]
     fn open_in_browser_opens_the_room_link_or_says_where_to_go() {
-        let elsewhere = bs58::encode(
-            ed25519_dalek::SigningKey::from_bytes(&[23; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .into_string();
+        let elsewhere = bs58::encode([23u8; 16]).into_string();
         let paste = |rt: &mut Runtime<RiverApp>| {
             press(rt, "enter-invite");
             let link = chat::details_public_room_link(&elsewhere);
@@ -5573,6 +5607,8 @@ mod tests {
             let board = rune::clipboard::memory();
             let mut rt = node_rooms(&board);
             paste(&mut rt);
+            let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(texts.iter().any(|t| t == "Open in browser"), "{texts:?}");
             press(&mut rt, "form-submit");
             assert_eq!(
                 rt.take_url_requests(),
@@ -5600,20 +5636,16 @@ mod tests {
     }
 
     /// The link room details shares for a public room (and the web UI's), pasted into the join
-    /// dialog: it is read as a room link and opened in River in the browser, which is where a
-    /// room anyone can join is joined, not refused as "not a valid invite code". A room in the
-    /// list is opened.
+    /// dialog: it is read as a room link, not refused as "not a valid invite code", and a room
+    /// not in the list is joined from it, as the web UI's join from the room viewer (a nickname
+    /// asked, empty keeping the generated one). A room in the list is opened.
     #[test]
     fn a_pasted_room_link_is_opened_not_refused() {
         let _node = address::use_authority_in_test("192.168.1.20:7600");
         let board = rune::clipboard::memory();
         let mut rt = node_rooms(&board);
-        let elsewhere = bs58::encode(
-            ed25519_dalek::SigningKey::from_bytes(&[21; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .into_string();
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[21; 32]).verifying_key();
+        let elsewhere = bs58::encode(owner.to_bytes()).into_string();
         press(&mut rt, "enter-invite");
         let link = chat::details_public_room_link(&elsewhere);
         rt.update(move |s, _| {
@@ -5621,29 +5653,59 @@ mod tests {
             s.chat.join_code_edited();
         });
         settle(&mut rt);
-        let chat::JoinPreview::RoomLink { target, name, url } = rt.state.chat.form.join.clone()
+        let chat::JoinPreview::RoomLink { target, name, .. } = rt.state.chat.form.join.clone()
         else {
             panic!("a room link is not refused: {:?}", rt.state.chat.form.join);
         };
         assert_eq!(target, elsewhere);
         assert_eq!(name, None);
-        assert_eq!(
-            url,
-            format!(
-                "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
-                rooms::grant::RIVER_WEB_APP
-            )
-        );
-        assert!(rt.find("join-note").is_some(), "the note says what to do");
+        assert!(rt.find("join-note").is_some(), "the note says what happens");
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(
-            rt.find("join-nickname").is_none(),
-            "no nickname is asked for"
+            texts
+                .iter()
+                .any(|t| t.contains("your first message joins you")),
+            "{texts:?}"
         );
-        // Enter in the code box joins nothing and refuses nothing.
+        // Joined here, so nothing offers the browser (the short-handle link's button).
+        assert!(!texts.iter().any(|t| t == "Open in browser"), "{texts:?}");
+        assert!(
+            rt.find("join-nickname").is_some(),
+            "a nickname is asked for, as the web UI's prompt"
+        );
+        // Joined, with the nickname generated from the join's key when none is typed (the web
+        // UI's default); Enter in the code box does the same.
         rt.update(|s, _| s.chat.submit_join());
-        assert!(rt.state.chat.outgoing.is_empty());
-        assert_eq!(rt.state.chat.form.error, None);
-        assert!(rt.find("join-room-dialog").is_some());
+        settle(&mut rt);
+        let sent = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].action,
+            rooms::Action::JoinByLink {
+                room: owner,
+                nickname: None,
+            }
+        );
+        assert!(rt.find("join-room-dialog").is_none());
+        // A typed nickname goes with it.
+        rt.update(|s, _| s.chat.open_dialog(chat::DialogKind::Join));
+        settle(&mut rt);
+        let link = chat::details_public_room_link(&elsewhere);
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+            s.chat.form.nickname.replace_text(" Bo ");
+        });
+        settle(&mut rt);
+        press(&mut rt, "form-submit");
+        let sent = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(
+            sent[0].action,
+            rooms::Action::JoinByLink {
+                room: owner,
+                nickname: Some("Bo".into()),
+            }
+        );
 
         // A room in the list is opened by its link.
         let key = bs58::encode(
@@ -5663,6 +5725,7 @@ mod tests {
         assert_ne!(rt.state.chat.room().unwrap().key, key);
         let link = chat::details_public_room_link(&key);
         rt.update(move |s, _| {
+            s.chat.open_dialog(chat::DialogKind::Join);
             s.chat.form.code.replace_text(&link);
             s.chat.join_code_edited();
         });
@@ -5675,6 +5738,53 @@ mod tests {
         assert!(rt.find("join-room-dialog").is_none());
         assert_eq!(rt.state.chat.room().unwrap().key, key, "the room is opened");
         assert!(rt.state.chat.outgoing.is_empty(), "nothing is joined");
+    }
+
+    /// A nickname generated for an invitation pasted before is not a room link's: it is cleared,
+    /// so the link's join generates one from its own key. One the user typed is kept.
+    #[test]
+    fn a_room_link_drops_a_nickname_generated_for_an_earlier_invitation() {
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[24; 32]).verifying_key();
+        let room_link =
+            chat::details_public_room_link(&bs58::encode(owner.to_bytes()).into_string());
+        press(&mut rt, "enter-invite");
+        let (link, _) = invite_link_for(9);
+        type_text(&mut rt, &link);
+        assert!(
+            !rt.state.chat.form.nickname.text.is_empty(),
+            "generated for the invitation"
+        );
+        let paste = |rt: &mut Runtime<RiverApp>, text: String| {
+            rt.update(move |s, _| {
+                s.chat.form.code.replace_text(&text);
+                s.chat.join_code_edited();
+            });
+            settle(rt);
+        };
+        paste(&mut rt, room_link.clone());
+        assert!(matches!(
+            rt.state.chat.form.join,
+            chat::JoinPreview::RoomLink { .. }
+        ));
+        assert_eq!(rt.state.chat.form.nickname.text, "", "not the invitation's");
+        rt.update(|s, _| s.chat.submit_join());
+        settle(&mut rt);
+        assert_eq!(
+            std::mem::take(&mut rt.state.chat.outgoing)[0].action,
+            rooms::Action::JoinByLink {
+                room: owner,
+                nickname: None
+            }
+        );
+        // Typed over the generated one: kept through the link.
+        rt.update(|s, _| s.chat.open_dialog(chat::DialogKind::Join));
+        settle(&mut rt);
+        paste(&mut rt, link);
+        rt.update(|s, _| s.chat.form.nickname.replace_text("Bea"));
+        paste(&mut rt, room_link);
+        assert_eq!(rt.state.chat.form.nickname.text, "Bea");
     }
 
     #[test]

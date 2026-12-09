@@ -215,6 +215,18 @@ pub(crate) const ROOM_LINK_NOTE: &str = "This is a link to a room, not an invite
 anyone can join, you join by sending a message in River in your browser, and the room then shows \
 up here too. For an invite-only room, ask a member for an invitation.";
 
+/// Said for a link to a room not in the list that names the room's key: it is joined here.
+pub(crate) const ROOM_LINK_JOIN_NOTE: &str = "This is a link to a room, not an invite code. If \
+anyone can join the room, you can join it here: your first message joins you, after your \
+computer solves a short puzzle. For an invite-only room, ask a member for an invitation.";
+
+/// Whether the join dialog's link names a room not in the list by its key: then it is joined
+/// here, not opened in the browser.
+fn room_link_joins(join: &JoinPreview) -> bool {
+    matches!(join, JoinPreview::RoomLink { name: None, target, .. }
+        if crate::rooms::create::room_link_key(target).is_some())
+}
+
 /// The join dialog's invite code box. Each edit decides what the code is
 /// ([`Chat::join_code_edited`]). The word keys edit without the field's change hook, so the
 /// change is noticed there, as in the import dialog.
@@ -356,18 +368,34 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                         crate::rooms::create::room_name_or_standin(name)
                     )));
                 }
+                JoinPreview::RoomLink {
+                    name: None, target, ..
+                } if crate::rooms::create::room_link_key(target).is_some() => {
+                    body = body.child(note(ROOM_LINK_JOIN_NOTE.to_owned()));
+                }
                 JoinPreview::RoomLink { name: None, .. } => {
                     body = body.child(note(ROOM_LINK_NOTE.to_owned()));
                 }
                 JoinPreview::Have { name, .. } => {
                     body = body.child(note(format!(
                         "You already have “{}” in your list, but you are not a current member \
-                         of it. This invitation is not used for it; open the room to see why.",
+                         of it. This invitation is not used for it; open the room to see why. \
+                         To use the invitation, leave the room first.",
                         crate::rooms::create::room_name_or_standin(name)
                     )));
                 }
             }
-            if !matches!(
+            let link_join = room_link_joins(&chat.form.join);
+            if link_join {
+                // Empty keeps the nickname generated from the key the join makes, as the web UI.
+                body = body.child(field(
+                    "join-nickname",
+                    "Your nickname",
+                    "Leave empty for a generated nickname",
+                    &chat.form.nickname,
+                    |s| &mut s.chat.form.nickname,
+                ));
+            } else if !matches!(
                 chat.form.join,
                 JoinPreview::Member { .. }
                     | JoinPreview::Have { .. }
@@ -437,7 +465,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 name: None, url, ..
             },
             DialogKind::Join,
-        ) => {
+        ) if !room_link_joins(&chat.form.join) => {
             let url = url.clone();
             Button::new("Open in browser")
                 .variant(ButtonVariant::Contrast)
