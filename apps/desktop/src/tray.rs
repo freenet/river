@@ -1798,9 +1798,11 @@ mod tests {
 
     /// Under a tiling compositor the unmap and re-map turns a floating window tiled (#1202), so
     /// the fallback must try the compositor's focus command before Turn 1 can hide the window.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn the_fallback_asks_the_compositor_before_it_unmaps() {
-        let tray = include_str!("tray.rs");
+        // A Windows checkout has CRLF line endings.
+        let tray = include_str!("tray.rs").replace("\r\n", "\n");
         let start = tray.find("fn trigger_wayland_remap(").unwrap();
         let body = &tray[start..];
         let body = &body[..body.find("\n}\n").unwrap()];
