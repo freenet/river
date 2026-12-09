@@ -201,13 +201,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_sway_that_never_answers_is_unknown_and_a_missing_one_refused() {
+    fn a_sway_that_never_answers_is_unknown_and_a_missing_one_not_ours() {
         let (path, server, done) = fake_sway("mute", None);
         assert!(matches!(focus_own_window(&path, me()), Outcome::Unknown(_)));
         let _ = done.send(());
         server.join().unwrap();
+        // No socket at all: not ours, so the next candidate is asked.
         let _ = std::fs::remove_file(&path);
-        assert!(matches!(focus_own_window(&path, me()), Outcome::Refused(_)));
+        assert_eq!(focus_own_window(&path, me()), Outcome::NotOurs);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -25,10 +25,11 @@ pub(crate) enum Outcome {
     /// The request went out but no answer came back in time. The compositor may still focus
     /// the window, so the caller must not unmap it as well.
     Unknown(String),
-    /// The compositor refused, or could not be reached: nothing was done.
+    /// Our compositor refused, or a request to it failed before it was sent: nothing was done.
     Refused(String),
-    /// The socket is served by another process than the one serving River's display (another
-    /// session's compositor): nothing was sent, and the next candidate is tried.
+    /// The socket is not confirmed to be served by the process serving River's display: it is
+    /// another session's compositor, or nobody answers it (a socket file a crashed compositor
+    /// left). Nothing was sent, and the next candidate is tried.
     NotOurs,
 }
 
@@ -37,15 +38,19 @@ pub(crate) enum Outcome {
 pub(crate) enum SendError {
     NotSent(std::io::Error),
     NoAnswer(std::io::Error),
-    /// Connected, but to another process than the expected compositor; nothing was written.
+    /// Not confirmed to be the expected compositor: the connect failed (nobody listens), or
+    /// another process serves the socket. Nothing was written.
     WrongServer,
 }
 
 /// Connect to a compositor's IPC socket, checking on the same connection, before anything is
-/// written, that it is served by `expected_server` (the process serving River's display). No
-/// connection is made only to look: a compositor answers even an empty request.
+/// written, that it is served by `expected_server` (the process serving River's display).
+/// Nothing is written to another server (it may still see a connection open and close), and our
+/// own compositor is never connected to without a request, since it answers even an empty one.
+/// A socket nobody listens on is not ours either: an environment variable a crashed or earlier
+/// session left must not stop the next candidate from being asked.
 pub(crate) fn connect_checked(path: &Path, expected_server: i32) -> Result<UnixStream, SendError> {
-    let stream = UnixStream::connect(path).map_err(SendError::NotSent)?;
+    let stream = UnixStream::connect(path).map_err(|_| SendError::WrongServer)?;
     if peer_pid(&stream) != Some(expected_server) {
         return Err(SendError::WrongServer);
     }
@@ -335,6 +340,13 @@ mod tests {
         // A refusal from ours stops there: it is the compositor River is on.
         let r = focus_first(&plan, |_, _| Outcome::Refused("no".into()));
         assert_eq!(r, Some(("Hyprland", Outcome::Refused("no".into()))));
+        // A Hyprland socket an earlier session left behind (nobody listens): sway is still asked.
+        let r = focus_first(&plan, |c, _| match c {
+            Compositor::Hyprland(p) => crate::hyprland::focus_own_window(p, 200),
+            Compositor::Sway(_) => Outcome::Focused,
+        });
+        assert_eq!(r, Some(("sway", Outcome::Focused)));
+
         // None of them ours: the generic fallback runs.
         assert_eq!(focus_first(&plan, |_, _| Outcome::NotOurs), None);
     }
@@ -463,7 +475,7 @@ mod tests {
         assert_eq!(display_server_pid(&path), None);
         assert!(matches!(
             connect_checked(&path, me),
-            Err(SendError::NotSent(_))
+            Err(SendError::WrongServer)
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
