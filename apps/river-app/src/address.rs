@@ -466,6 +466,13 @@ pub fn current_authority() -> String {
 
 /// Record the node in use, for the links River writes.
 pub fn set_current(address: &NodeAddress) {
+    // In tests the node is the test's own: a test that changes node (`apply_node`) must not
+    // change the links every other test running beside it writes.
+    #[cfg(test)]
+    {
+        TEST_AUTHORITY.with(|t| *t.borrow_mut() = Some(address.authority()));
+    }
+    #[cfg(not(test))]
     if let Ok(mut g) = CURRENT.write() {
         *g = Some(address.authority());
     }

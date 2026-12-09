@@ -187,13 +187,15 @@ impl Chat {
         hits
     }
 
-    /// The chips offered: the [`MAX_CHIPS`] most listed tags, and any switched on besides.
+    /// The chips offered: the [`MAX_CHIPS`] most listed tags, and every one switched on
+    /// besides, even one the index no longer lists (an update arrived while it was on), so a
+    /// filter in force always has a chip to switch it off.
     pub fn discover_chips(&self, hits: &[RoomHit]) -> Vec<String> {
         let mut chips = tag_chips(hits);
-        let rest = chips.split_off(chips.len().min(MAX_CHIPS));
-        for t in rest {
-            if self.discover.tags.iter().any(|s| same_tag(s, &t)) {
-                chips.push(t);
+        chips.truncate(MAX_CHIPS);
+        for t in &self.discover.tags {
+            if !chips.iter().any(|c| same_tag(c, t)) {
+                chips.push(t.clone());
             }
         }
         chips

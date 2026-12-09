@@ -681,20 +681,34 @@ fn with_no_reader_retry_keeps_the_error() {
 
 #[test]
 fn a_change_of_node_keeps_the_reader_and_its_list() {
-    let (old_app, host) = node_app(DiscoverIndex::Ready(super::discover::example_hits("x")));
-    let mut old = old_app.chat;
-    assert!(old.open_discover());
-    // As `RiverApp::apply_node` replaces the chat for another node.
-    let mut chat = super::Chat::new(
-        super::Source::Node(super::LinkStatus::Loading),
-        Vec::new(),
-        0,
-        0,
-        0,
-    );
-    chat.keep_device_settings(&mut old);
-    assert!(!chat.discover.open);
-    assert!(chat.open_discover());
+    let (mut s, host) = node_app(DiscoverIndex::Ready(super::discover::example_hits("x")));
+    assert!(s.chat.open_discover());
+    // The app's own path: the chat is replaced for the other node.
+    s.apply_node(crate::address::NodeChoice::saved(
+        crate::address::NodeAddress::parse("other.example:7509").unwrap(),
+    ));
+    assert!(!s.chat.discover.open);
+    assert!(s.chat.open_discover());
     assert_eq!(*host.calls.lock().unwrap(), ["open", "close", "open"]);
-    assert!(matches!(chat.discover.index, DiscoverIndex::Ready(_)));
+    assert!(matches!(s.chat.discover.index, DiscoverIndex::Ready(_)));
+}
+
+#[test]
+fn a_tag_switched_on_keeps_its_chip_when_the_index_drops_it() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    press(&mut rt, "discover-tag-hobby");
+    // An update arrives without the only room tagged "hobby".
+    let DiscoverIndex::Ready(mut hits) = last(&views) else {
+        unreachable!()
+    };
+    hits.retain(|h| !h.tags.iter().any(|t| t == "hobby"));
+    rt.state.chat.discover.set_index(DiscoverIndex::Ready(hits));
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("discover-no-match").is_some());
+    press(&mut rt, "discover-tag-hobby");
+    assert!(rt.state.chat.discover.tags.is_empty());
+    assert!(rt.find(&format!("discover-card-{}", owner(11))).is_some());
 }
