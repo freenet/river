@@ -908,6 +908,11 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
                     "river: {name} could not focus the window ({e}); showing it again instead"
                 );
             }
+        } else {
+            river_app::diag!(
+                "river: no compositor socket the environment names answered for River's display; \
+                 showing the window again instead"
+            );
         }
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;

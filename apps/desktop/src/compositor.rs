@@ -340,7 +340,8 @@ mod tests {
         // A refusal from ours stops there: it is the compositor River is on.
         let r = focus_first(&plan, |_, _| Outcome::Refused("no".into()));
         assert_eq!(r, Some(("Hyprland", Outcome::Refused("no".into()))));
-        // A Hyprland socket an earlier session left behind (nobody listens): sway is still asked.
+        // A Hyprland socket that cannot be reached (gone, or left by an earlier session with
+        // nobody listening): sway is still asked.
         let r = focus_first(&plan, |c, _| match c {
             Compositor::Hyprland(p) => crate::hyprland::focus_own_window(p, 200),
             Compositor::Sway(_) => Outcome::Focused,
