@@ -595,7 +595,8 @@ fn toggle(handle: &AppHandle<RiverApp>, token: Option<String>) {
 }
 
 /// How long a Wayland tray activation gets to focus an already-mapped window before the fallback
-/// unmaps and recreates it on the active workspace. Compositors that honor `xdg_activation_v1`
+/// focuses it through Hyprland's IPC (under Hyprland) or else unmaps and recreates it on the
+/// active workspace. Compositors that honor `xdg_activation_v1`
 /// (KDE, GNOME, Hyprland with `focus_on_activate = true`) focus within a few milliseconds; those
 /// that ignore it or mark the window urgent instead (Hyprland's default, or bars without
 /// `ProvideXdgActivationToken`, or a token arriving after `Activate` on `ksni`'s single-threaded
@@ -643,15 +644,28 @@ fn finish_wayland_remap_turn1(
     armed_seq: u64,
     armed_focus_gen: u64,
 ) -> bool {
-    if current_seq != armed_seq
-        || app.focus_generation() != armed_focus_gen
-        || !window.visible()
-        || app.is_focused()
-    {
+    if !wayland_focus_still_missing(app, window, current_seq, armed_seq, armed_focus_gen) {
         return false;
     }
     window.hide();
     true
+}
+
+/// Whether the activation a tray "show" asked for has still not focused the window: nothing
+/// newer happened, the window is still shown, and it has neither gained focus since nor got it
+/// now. The fallback acts only then, by Hyprland's focus dispatcher or by Turn 1's unmap.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn wayland_focus_still_missing(
+    app: &RiverApp,
+    window: &impl Window,
+    current_seq: u64,
+    armed_seq: u64,
+    armed_focus_gen: u64,
+) -> bool {
+    current_seq == armed_seq
+        && app.focus_generation() == armed_focus_gen
+        && window.visible()
+        && !app.is_focused()
 }
 
 /// Second UI-thread turn of the Wayland remap fallback: runs on the drain after `hide()` unmapped
@@ -833,10 +847,46 @@ fn arm_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
     );
 }
 
+/// How long the fallback thread waits for the UI thread to say whether the window is still
+/// unfocused, before it gives up on this click (a later click arms a new fallback).
+#[cfg(all(unix, not(target_os = "macos")))]
+const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs on the `river-tray-map` thread once the activation deadline passes.
+///
+/// Under Hyprland, an unmap and re-map turns a floating window tiled (freenet/river#1202), so
+/// the window is focused with Hyprland's own dispatcher instead, which also switches to the
+/// workspace it is on (#1189). Only when that is not possible (not Hyprland, its socket
+/// refuses, or neither dispatch form is understood) does the generic unmap and re-map run.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
     if SHOW_SEQ.load(Ordering::Acquire) != seq {
         return;
+    }
+    if let Some(socket) = crate::hyprland::socket() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let window = handle.clone();
+        handle.update(move |app, _| {
+            let current = SHOW_SEQ.load(Ordering::Acquire);
+            let _ = tx.send(wayland_focus_still_missing(
+                app, &window, current, seq, focus_gen,
+            ));
+        });
+        if rx.recv_timeout(UI_CHECK_TIMEOUT) != Ok(true) {
+            return;
+        }
+        if SHOW_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        match crate::hyprland::focus_own_window(&socket) {
+            Ok(()) => return,
+            Err(e) => river_app::diag!(
+                "river: Hyprland could not focus the window ({e}); showing it again instead"
+            ),
+        }
+        if SHOW_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
     }
     let window = handle.clone();
     let reopen = handle.clone();
@@ -1705,6 +1755,47 @@ mod tests {
         let hidden = Spy(Default::default(), false);
         assert!(!finish_wayland_remap_turn1(&app, &hidden, 9, 9, armed_gen));
         assert!(hidden.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_focus_check_the_hyprland_path_uses_never_touches_the_window() {
+        let mut app = RiverApp::detached();
+        app.focus_changed(true);
+        app.focus_changed(false);
+        let armed_gen = app.focus_generation();
+        let spy = Spy(Default::default(), true);
+        assert!(wayland_focus_still_missing(&app, &spy, 3, 3, armed_gen));
+        // A newer click, a window that hid, or focus that came and went all say no.
+        assert!(!wayland_focus_still_missing(&app, &spy, 4, 3, armed_gen));
+        let hidden = Spy(Default::default(), false);
+        assert!(!wayland_focus_still_missing(&app, &hidden, 3, 3, armed_gen));
+        app.focus_changed(true);
+        assert!(!wayland_focus_still_missing(&app, &spy, 3, 3, armed_gen));
+        // Checking hides nothing: only Turn 1, after the Hyprland path failed, unmaps.
+        assert!(spy.0.borrow().is_empty());
+        assert!(hidden.0.borrow().is_empty());
+    }
+
+    /// Under Hyprland the unmap and re-map turns a floating window tiled (#1202), so the
+    /// fallback must try Hyprland's focus dispatcher before Turn 1 can hide the window.
+    #[test]
+    fn the_fallback_asks_hyprland_before_it_unmaps() {
+        let tray = include_str!("tray.rs");
+        let start = tray.find("fn trigger_wayland_remap(").unwrap();
+        let body = &tray[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let ask = body.find("crate::hyprland::focus_own_window").unwrap();
+        let unmap = body.find("finish_wayland_remap_turn1").unwrap();
+        assert!(ask < unmap, "Hyprland focus must come before the unmap");
+        assert!(
+            body[..ask].contains("wayland_focus_still_missing"),
+            "the Hyprland path must check focus is still missing first"
+        );
+        let ok = &body[ask..unmap];
+        assert!(
+            ok.contains("Ok(()) => return"),
+            "a focused window must not be unmapped"
+        );
     }
 
     #[test]

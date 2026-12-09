@@ -25,6 +25,8 @@ mod console;
 mod cpu_render;
 mod diagnostics;
 mod host;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod hyprland;
 mod install;
 mod log;
 mod notify;

@@ -1,0 +1,199 @@
+//! Focusing River's window through Hyprland's IPC socket, for the tray's Wayland fallback.
+//!
+//! A tray click on Wayland asks the compositor to activate the window (`xdg_activation_v1`).
+//! Hyprland grants focus only to a token carrying a recent input serial of the client that
+//! asked for it, and Waybar's tray passes none, so the click usually only marks River urgent.
+//! The generic fallback then unmaps and re-maps the window, and Hyprland lays a re-mapped
+//! toplevel out as a new window: tiled, whatever it was before (freenet/river#1202). Hyprland's
+//! own focus dispatcher brings the window forward, switching to its workspace if no monitor
+//! shows it, and leaves it floating or tiled as it was, so the tray uses it first when River
+//! runs under Hyprland.
+//!
+//! Hyprland 0.57 moved its config, and with it `dispatch`, to Lua, so the Lua form is tried
+//! first and the older `focuswindow` dispatcher second. Both answer `ok` on success.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// How long one request may take. Hyprland answers on its main loop, normally in well under a
+/// millisecond; this runs on the tray's fallback thread, never on the UI thread.
+const TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Hyprland's request socket paths for an instance, newest layout first: under
+/// `$XDG_RUNTIME_DIR/hypr` since 0.40, under `/tmp/hypr` before. None without an instance
+/// signature, which Hyprland sets for every client it starts.
+pub(crate) fn socket_paths(runtime_dir: Option<&str>, signature: Option<&str>) -> Vec<PathBuf> {
+    let Some(signature) = signature.filter(|s| !s.is_empty() && !s.contains('/')) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    if let Some(dir) = runtime_dir.filter(|d| !d.is_empty()) {
+        paths.push(
+            PathBuf::from(dir)
+                .join("hypr")
+                .join(signature)
+                .join(".socket.sock"),
+        );
+    }
+    paths.push(
+        PathBuf::from("/tmp/hypr")
+            .join(signature)
+            .join(".socket.sock"),
+    );
+    paths
+}
+
+/// The requests that focus the window of process `pid`, in the order to try them: Lua
+/// (Hyprland 0.57 and later), then hyprlang.
+pub(crate) fn focus_requests(pid: u32) -> [String; 2] {
+    [
+        format!("dispatch hl.dsp.focus({{ window = 'pid:{pid}' }})"),
+        format!("dispatch focuswindow pid:{pid}"),
+    ]
+}
+
+/// Focus the window of `pid`, sending each request through `send` until one answers `ok`.
+/// Stops at the first transport error: the other form goes to the same socket.
+pub(crate) fn focus_with(
+    pid: u32,
+    mut send: impl FnMut(&str) -> std::io::Result<String>,
+) -> Result<(), String> {
+    let mut replies = Vec::new();
+    for request in focus_requests(pid) {
+        match send(&request) {
+            Ok(reply) if reply.trim() == "ok" => return Ok(()),
+            Ok(reply) => replies.push(reply.trim().chars().take(120).collect::<String>()),
+            Err(e) => {
+                replies.push(e.to_string());
+                break;
+            }
+        }
+    }
+    Err(replies.join(" / "))
+}
+
+/// The socket of the Hyprland this process runs under, if it does.
+pub(crate) fn socket() -> Option<PathBuf> {
+    socket_paths(
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
+    )
+    .into_iter()
+    .find(|p| p.exists())
+}
+
+/// One request and its answer: Hyprland reads the request, writes the answer and closes.
+fn request(socket: &PathBuf, body: &str) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.write_all(body.as_bytes())?;
+    let mut reply = Vec::new();
+    stream.take(64 * 1024).read_to_end(&mut reply)?;
+    Ok(String::from_utf8_lossy(&reply).into_owned())
+}
+
+/// Focus this process's window through Hyprland at `socket`. Blocks for up to a few timeouts:
+/// call it off the UI thread.
+pub(crate) fn focus_own_window(socket: &PathBuf) -> Result<(), String> {
+    focus_with(std::process::id(), |body| request(socket, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_socket_is_found_from_the_runtime_dir_and_signature() {
+        assert_eq!(
+            socket_paths(Some("/run/user/1000"), Some("abc_1_2")),
+            [
+                PathBuf::from("/run/user/1000/hypr/abc_1_2/.socket.sock"),
+                PathBuf::from("/tmp/hypr/abc_1_2/.socket.sock"),
+            ]
+        );
+        assert_eq!(
+            socket_paths(None, Some("abc")),
+            [PathBuf::from("/tmp/hypr/abc/.socket.sock")]
+        );
+        // Not under Hyprland, or a signature that would walk out of its directory.
+        assert!(socket_paths(Some("/run/user/1000"), None).is_empty());
+        assert!(socket_paths(Some("/run/user/1000"), Some("")).is_empty());
+        assert!(socket_paths(Some("/run/user/1000"), Some("../x")).is_empty());
+    }
+
+    #[test]
+    fn the_lua_form_goes_first_and_the_hyprlang_form_second() {
+        assert_eq!(
+            focus_requests(4242),
+            [
+                "dispatch hl.dsp.focus({ window = 'pid:4242' })".to_string(),
+                "dispatch focuswindow pid:4242".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_stops_at_the_first_ok_and_reports_every_refusal() {
+        // Lua Hyprland: the first form works.
+        let mut sent = Vec::new();
+        let r = focus_with(7, |b| {
+            sent.push(b.to_string());
+            Ok("ok".into())
+        });
+        assert!(r.is_ok());
+        assert_eq!(sent.len(), 1);
+
+        // Hyprlang Hyprland refuses the Lua form and takes the old dispatcher.
+        let mut sent = Vec::new();
+        let r = focus_with(7, |b| {
+            sent.push(b.to_string());
+            Ok(if b.contains("focuswindow") {
+                "ok\n"
+            } else {
+                "Invalid dispatcher"
+            }
+            .into())
+        });
+        assert!(r.is_ok());
+        assert_eq!(sent.len(), 2);
+
+        // No window of ours mapped (hidden meanwhile): both refuse, and the caller falls back.
+        let r = focus_with(7, |_| Ok("hl.focus: window not found".into()));
+        assert_eq!(
+            r.unwrap_err(),
+            "hl.focus: window not found / hl.focus: window not found"
+        );
+
+        // A dead socket is not tried twice.
+        let mut calls = 0;
+        let r = focus_with(7, |_| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_request_round_trips_over_a_unix_socket() {
+        let dir = std::env::temp_dir().join(format!("river-hypr-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".socket.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 256];
+            let n = conn.read(&mut buf).unwrap();
+            let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+            conn.write_all(b"ok").unwrap();
+            got
+        });
+        assert_eq!(request(&path, "dispatch focuswindow pid:1").unwrap(), "ok");
+        assert_eq!(server.join().unwrap(), "dispatch focuswindow pid:1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
