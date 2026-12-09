@@ -473,7 +473,12 @@ pub fn set_current(address: &NodeAddress) {
         TEST_AUTHORITY.with(|t| *t.borrow_mut() = Some(address.authority()));
     }
     #[cfg(not(test))]
-    if let Ok(mut g) = CURRENT.write() {
+    record(&CURRENT, address);
+}
+
+/// Write `address` into `slot`, the one the links read from ([`CURRENT`] in the app).
+fn record(slot: &RwLock<Option<String>>, address: &NodeAddress) {
+    if let Ok(mut g) = slot.write() {
         *g = Some(address.authority());
     }
 }
@@ -481,14 +486,14 @@ pub fn set_current(address: &NodeAddress) {
 /// For tests: use `authority` on this thread only, until the guard drops.
 #[cfg(test)]
 pub(crate) fn use_authority_in_test(authority: &str) -> impl Drop {
-    struct Reset;
+    /// Puts back what the thread used before, which may be a node `set_current` chose.
+    struct Reset(Option<String>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            TEST_AUTHORITY.with(|t| *t.borrow_mut() = None);
+            TEST_AUTHORITY.with(|t| *t.borrow_mut() = self.0.take());
         }
     }
-    TEST_AUTHORITY.with(|t| *t.borrow_mut() = Some(authority.to_owned()));
-    Reset
+    Reset(TEST_AUTHORITY.with(|t| t.borrow_mut().replace(authority.to_owned())))
 }
 
 #[cfg(test)]
@@ -742,6 +747,25 @@ mod tests {
         assert_eq!(current_authority(), DEFAULT_AUTHORITY);
         let _g = use_authority_in_test("localhost:40302");
         assert_eq!(current_authority(), "localhost:40302");
+    }
+
+    #[test]
+    fn a_node_chosen_is_recorded_for_the_links_and_a_guard_gives_it_back() {
+        // The app's path, into a slot of the test's own rather than the process's.
+        let slot = RwLock::new(None);
+        record(&slot, &ok_address("node.example:7600"));
+        assert_eq!(slot.read().unwrap().as_deref(), Some("node.example:7600"));
+        // In tests, set_current is this thread's, and a guard taken after it restores it.
+        set_current(&ok_address("chosen.example:7509"));
+        {
+            let _g = use_authority_in_test("localhost:40302");
+            assert_eq!(current_authority(), "localhost:40302");
+        }
+        assert_eq!(current_authority(), "chosen.example:7509");
+    }
+
+    fn ok_address(s: &str) -> NodeAddress {
+        NodeAddress::parse(s).unwrap()
     }
 
     #[test]
