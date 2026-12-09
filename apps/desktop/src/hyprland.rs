@@ -11,6 +11,10 @@
 //!
 //! Hyprland 0.57 moved its config, and with it `dispatch`, to Lua, so the Lua form is tried
 //! first and the older `focuswindow` dispatcher second. Both answer `ok` on success.
+//!
+//! Accepted limit: a Hyprland that answers `ok` without focusing (a `nofocus` window rule, or a
+//! pid that matches no window of ours, e.g. River in a pid namespace) gets no unmap and re-map
+//! after it; doing one would bring the tiling bug back for every slow focus.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -20,12 +24,35 @@ use std::time::Duration;
 /// How long one request may take. Hyprland answers on its main loop, normally in well under a
 /// millisecond; this runs on the tray's fallback thread, never on the UI thread.
 const TIMEOUT: Duration = Duration::from_millis(500);
+/// Hyprland's answer to a dispatch is a word or a line of error text.
+const MAX_REPLY: u64 = 4 * 1024;
+
+/// What a focus request came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Hyprland answered `ok`.
+    Focused,
+    /// The request went out but no answer came back in time. Hyprland may still focus the
+    /// window, so the caller must not unmap it as well.
+    Unknown(String),
+    /// Hyprland refused every form, or could not be reached: nothing was done.
+    Refused(String),
+}
+
+/// One request's failure: before the request was fully sent, or after.
+#[derive(Debug)]
+pub(crate) enum SendError {
+    NotSent(std::io::Error),
+    NoAnswer(std::io::Error),
+}
 
 /// Hyprland's request socket paths for an instance, newest layout first: under
 /// `$XDG_RUNTIME_DIR/hypr` since 0.40, under `/tmp/hypr` before. None without an instance
 /// signature, which Hyprland sets for every client it starts.
 pub(crate) fn socket_paths(runtime_dir: Option<&str>, signature: Option<&str>) -> Vec<PathBuf> {
-    let Some(signature) = signature.filter(|s| !s.is_empty() && !s.contains('/')) else {
+    let Some(signature) =
+        signature.filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+    else {
         return Vec::new();
     };
     let mut paths = Vec::new();
@@ -54,24 +81,42 @@ pub(crate) fn focus_requests(pid: u32) -> [String; 2] {
     ]
 }
 
+/// A reply fit for one log line: its first line, without control characters, at most 120
+/// characters.
+fn loggable(reply: &str) -> String {
+    reply
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect()
+}
+
 /// Focus the window of `pid`, sending each request through `send` until one answers `ok`.
 /// Stops at the first transport error: the other form goes to the same socket.
 pub(crate) fn focus_with(
     pid: u32,
-    mut send: impl FnMut(&str) -> std::io::Result<String>,
-) -> Result<(), String> {
+    mut send: impl FnMut(&str) -> Result<String, SendError>,
+) -> Outcome {
     let mut replies = Vec::new();
     for request in focus_requests(pid) {
         match send(&request) {
-            Ok(reply) if reply.trim() == "ok" => return Ok(()),
-            Ok(reply) => replies.push(reply.trim().chars().take(120).collect::<String>()),
-            Err(e) => {
+            Ok(reply) if reply.trim() == "ok" => return Outcome::Focused,
+            Ok(reply) => replies.push(loggable(&reply)),
+            Err(SendError::NoAnswer(e)) => {
+                replies.push(e.to_string());
+                return Outcome::Unknown(replies.join(" / "));
+            }
+            Err(SendError::NotSent(e)) => {
                 replies.push(e.to_string());
                 break;
             }
         }
     }
-    Err(replies.join(" / "))
+    Outcome::Refused(replies.join(" / "))
 }
 
 /// The socket of the Hyprland this process runs under, if it does.
@@ -85,19 +130,29 @@ pub(crate) fn socket() -> Option<PathBuf> {
 }
 
 /// One request and its answer: Hyprland reads the request, writes the answer and closes.
-fn request(socket: &PathBuf, body: &str) -> std::io::Result<String> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(body.as_bytes())?;
+fn request(socket: &PathBuf, body: &str) -> Result<String, SendError> {
+    let mut stream = UnixStream::connect(socket).map_err(SendError::NotSent)?;
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+        .map_err(SendError::NotSent)?;
+    // A partly written request is not run: Hyprland parses only what it read in full.
+    stream
+        .write_all(body.as_bytes())
+        .map_err(SendError::NotSent)?;
     let mut reply = Vec::new();
-    stream.take(64 * 1024).read_to_end(&mut reply)?;
+    stream
+        .take(MAX_REPLY)
+        .read_to_end(&mut reply)
+        .map_err(SendError::NoAnswer)?;
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
-/// Focus this process's window through Hyprland at `socket`. Blocks for up to a few timeouts:
-/// call it off the UI thread.
-pub(crate) fn focus_own_window(socket: &PathBuf) -> Result<(), String> {
+/// Focus this process's window through Hyprland at `socket`. Blocking: call it off the UI
+/// thread. Reads and writes are bounded by [`TIMEOUT`]; the connect is not, but a local
+/// socket's connect blocks only while Hyprland's accept backlog is full, when the desktop is
+/// frozen anyway.
+pub(crate) fn focus_own_window(socket: &PathBuf) -> Outcome {
     focus_with(std::process::id(), |body| request(socket, body))
 }
 
@@ -122,6 +177,8 @@ mod tests {
         assert!(socket_paths(Some("/run/user/1000"), None).is_empty());
         assert!(socket_paths(Some("/run/user/1000"), Some("")).is_empty());
         assert!(socket_paths(Some("/run/user/1000"), Some("../x")).is_empty());
+        assert!(socket_paths(Some("/run/user/1000"), Some("..")).is_empty());
+        assert!(socket_paths(Some("/run/user/1000"), Some(".")).is_empty());
     }
 
     #[test]
@@ -137,13 +194,14 @@ mod tests {
 
     #[test]
     fn focus_stops_at_the_first_ok_and_reports_every_refusal() {
+        let not_sent = || SendError::NotSent(std::io::ErrorKind::ConnectionRefused.into());
         // Lua Hyprland: the first form works.
         let mut sent = Vec::new();
         let r = focus_with(7, |b| {
             sent.push(b.to_string());
             Ok("ok".into())
         });
-        assert!(r.is_ok());
+        assert_eq!(r, Outcome::Focused);
         assert_eq!(sent.len(), 1);
 
         // Hyprlang Hyprland refuses the Lua form and takes the old dispatcher.
@@ -157,24 +215,66 @@ mod tests {
             }
             .into())
         });
-        assert!(r.is_ok());
+        assert_eq!(r, Outcome::Focused);
         assert_eq!(sent.len(), 2);
 
-        // No window of ours mapped (hidden meanwhile): both refuse, and the caller falls back.
-        let r = focus_with(7, |_| Ok("hl.focus: window not found".into()));
+        // No window of ours mapped: both refuse, on one log line each, and the caller falls
+        // back. Lua Hyprland's multi-line note is cut to its first line.
+        let r = focus_with(7, |b| {
+            Ok(if b.contains("focuswindow") {
+                "warning: bad\n\n → Note: dispatch in lua\x1b[31m"
+            } else {
+                "warning: hl.focus: window not found"
+            }
+            .into())
+        });
         assert_eq!(
-            r.unwrap_err(),
-            "hl.focus: window not found / hl.focus: window not found"
+            r,
+            Outcome::Refused("warning: hl.focus: window not found / warning: bad".into())
         );
 
         // A dead socket is not tried twice.
         let mut calls = 0;
         let r = focus_with(7, |_| {
             calls += 1;
-            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            Err(not_sent())
         });
-        assert!(r.is_err());
+        assert!(matches!(r, Outcome::Refused(_)));
         assert_eq!(calls, 1);
+
+        // Sent but unanswered: Hyprland may still focus, so this is not a refusal, and the
+        // other form is not sent on top of it.
+        let mut calls = 0;
+        let r = focus_with(7, |_| {
+            calls += 1;
+            Err(SendError::NoAnswer(std::io::ErrorKind::WouldBlock.into()))
+        });
+        assert!(matches!(r, Outcome::Unknown(_)));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_socket_that_takes_the_request_but_never_answers_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("river-hypr-mute-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".socket.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            // Hold the connection open without answering until the client gave up.
+            let _ = done_rx.recv();
+            drop(conn);
+        });
+        let r = focus_own_window(&path);
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert!(matches!(r, Outcome::Unknown(_)), "{r:?}");
+        // No socket at all: nothing was sent.
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(focus_own_window(&path), Outcome::Refused(_)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -192,7 +292,10 @@ mod tests {
             conn.write_all(b"ok").unwrap();
             got
         });
-        assert_eq!(request(&path, "dispatch focuswindow pid:1").unwrap(), "ok");
+        assert_eq!(
+            request(&path, "dispatch focuswindow pid:1").ok().as_deref(),
+            Some("ok")
+        );
         assert_eq!(server.join().unwrap(), "dispatch focuswindow pid:1");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -848,9 +848,19 @@ fn arm_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) {
 }
 
 /// How long the fallback thread waits for the UI thread to say whether the window is still
-/// unfocused, before it gives up on this click (a later click arms a new fallback).
+/// unfocused. Long, so a busy UI thread (start-up, a long drain) delays the click rather than
+/// losing it; a closure the UI thread drops unanswered ends the wait at once.
 #[cfg(all(unix, not(target_os = "macos")))]
-const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether the generic unmap and re-map should still run after Hyprland's focus dispatch. Only
+/// when Hyprland surely did nothing: after `ok`, or a request that went out unanswered (Hyprland
+/// may still act on it), an unmap would put the window back tiled (#1202), or hide it again
+/// after Hyprland switched to it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn remap_after_hyprland(outcome: &crate::hyprland::Outcome) -> bool {
+    matches!(outcome, crate::hyprland::Outcome::Refused(_))
+}
 
 /// Runs on the `river-tray-map` thread once the activation deadline passes.
 ///
@@ -866,11 +876,13 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
     if let Some(socket) = crate::hyprland::socket() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let window = handle.clone();
-        handle.update(move |app, _| {
+        // `update_if` returning false: a check, not a state change, so nothing is rebuilt.
+        handle.update_if(move |app, _| {
             let current = SHOW_SEQ.load(Ordering::Acquire);
             let _ = tx.send(wayland_focus_still_missing(
                 app, &window, current, seq, focus_gen,
             ));
+            false
         });
         if rx.recv_timeout(UI_CHECK_TIMEOUT) != Ok(true) {
             return;
@@ -878,11 +890,17 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;
         }
-        match crate::hyprland::focus_own_window(&socket) {
-            Ok(()) => return,
-            Err(e) => river_app::diag!(
+        let outcome = crate::hyprland::focus_own_window(&socket);
+        if !remap_after_hyprland(&outcome) {
+            if let crate::hyprland::Outcome::Unknown(e) = &outcome {
+                river_app::diag!("river: Hyprland did not answer the focus request ({e})");
+            }
+            return;
+        }
+        if let crate::hyprland::Outcome::Refused(e) = &outcome {
+            river_app::diag!(
                 "river: Hyprland could not focus the window ({e}); showing it again instead"
-            ),
+            );
         }
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;
@@ -1791,11 +1809,19 @@ mod tests {
             body[..ask].contains("wayland_focus_still_missing"),
             "the Hyprland path must check focus is still missing first"
         );
-        let ok = &body[ask..unmap];
         assert!(
-            ok.contains("Ok(()) => return"),
-            "a focused window must not be unmapped"
+            body[ask..unmap].contains("if !remap_after_hyprland(&outcome)"),
+            "the unmap must be gated on remap_after_hyprland"
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn only_a_refusal_from_hyprland_lets_the_unmap_run() {
+        use crate::hyprland::Outcome;
+        assert!(!remap_after_hyprland(&Outcome::Focused));
+        assert!(!remap_after_hyprland(&Outcome::Unknown("timed out".into())));
+        assert!(remap_after_hyprland(&Outcome::Refused("refused".into())));
     }
 
     #[test]
