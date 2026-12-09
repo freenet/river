@@ -1755,13 +1755,14 @@ enum DiscoverScene {
 fn discover_scene(s: &mut RiverApp, scene: DiscoverScene) {
     use river_discover::{DiscoverIndex, Unavailable};
     connect(s);
+    // Opened first: with no reader attached, opening reports one missing.
+    s.chat.open_discover();
     s.chat.discover.index = match scene {
         DiscoverScene::List => DiscoverIndex::Ready(chat::discover::example_hits("town-square")),
         DiscoverScene::Empty => DiscoverIndex::Empty,
         DiscoverScene::Error => DiscoverIndex::Unavailable(Unavailable::PointerUnreachable),
         DiscoverScene::Loading => DiscoverIndex::Loading,
     };
-    s.chat.open_discover();
 }
 
 /// The search panel open on the open room with `query` typed, after `extra` more messages that

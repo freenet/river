@@ -319,14 +319,23 @@ fn an_empty_or_never_published_index_shows_no_rooms_yet_not_a_failure() {
 #[test]
 fn a_node_that_cannot_be_reached_surfaces_unavailable_with_retry() {
     let (mut w, views) = worker(None, true);
-    // Nothing is shown but Loading while the first attempts fail quietly.
-    run(&mut w, 30);
-    assert!(
-        views.lock().unwrap().is_empty(),
-        "{:?}",
-        views.lock().unwrap()
-    );
-    run(&mut w, 400);
+    let start = Instant::now();
+    w.open_for_test(start);
+    for tick in 0..=450u64 {
+        let now = start + Duration::from_millis(tick * 100);
+        w.fire(now);
+        w.receive(Duration::ZERO, now);
+        if tick == 300 {
+            // Nothing but Loading while the first attempts fail quietly.
+            assert!(
+                views.lock().unwrap().is_empty(),
+                "{:?}",
+                views.lock().unwrap()
+            );
+        }
+    }
+    // A GET that could not be sent is not waited on for the node's 20 s: the error shows
+    // after the retries (4 + 4 + 8 + 8 + 16 s), not after minutes.
     assert_eq!(
         last(&views),
         DiscoverIndex::Unavailable(Unavailable::PointerUnreachable)
@@ -366,7 +375,7 @@ fn a_card_opens_the_join_dialog_with_its_link_and_joins_the_room_by_link() {
     let form = &rt.state.chat.form;
     assert_eq!(form.open, Some(DialogKind::Join));
     assert_eq!(form.code.text, card_link(&a));
-    assert!(form.from_discover);
+    assert_eq!(form.from_discover.as_deref(), Some(card_link(&a).as_str()));
     assert!(
         matches!(&form.join, JoinPreview::RoomLink { name: None, target, .. } if *target == a),
         "{:?}",
@@ -401,4 +410,175 @@ fn a_card_for_a_room_already_in_the_list_opens_it() {
         rt.state.chat.room().map(|r| r.key.as_str()),
         Some("rust-help")
     );
+}
+
+#[test]
+fn the_reader_thread_reads_on_open_and_again_after_a_close() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let session = Session::new(sk(5).verifying_key(), POINTER_APP_ID, params()).unwrap();
+    let gets: Arc<Mutex<Vec<(ContractInstanceId, bool)>>> = Arc::default();
+    let t = Scripted {
+        index: Some(signed_index()),
+        down: false,
+        queue: Vec::new(),
+        gets: Arc::clone(&gets),
+    };
+    let reader = crate::discover::Reader::with_session(session, Box::new(t), move |v| {
+        let _ = tx.send(v);
+    });
+    // Nothing is read, and no thread runs, before the dialog opens; a close first is a no-op.
+    reader.close();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(gets.lock().unwrap().is_empty());
+    let ready = |rx: &std::sync::mpsc::Receiver<DiscoverIndex>| loop {
+        match rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a view in time")
+        {
+            DiscoverIndex::Ready(hits) => return hits.len(),
+            DiscoverIndex::Loading => continue,
+            other => panic!("{other:?}"),
+        }
+    };
+    reader.open();
+    assert_eq!(ready(&rx), 2);
+    let after_first = gets.lock().unwrap().len();
+    reader.close();
+    reader.open();
+    // The list showing stays; the index is read again (and re-subscribed) on the new
+    // connection. The view is reported only if it changed, so wait on the request.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gets.lock().unwrap().len() == after_first {
+        assert!(Instant::now() < deadline, "read again after a reopen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        gets.lock().unwrap().last().copied(),
+        Some((fixture_index_id(), true))
+    );
+    // Every request it made was a GET of the pointer or of the index.
+    let allowed = [pointer_id(), fixture_index_id()];
+    assert!(
+        gets.lock()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| allowed.contains(id))
+    );
+}
+
+#[test]
+fn the_native_reader_only_ever_sends_gets() {
+    // As the web UI's `the_reader_never_writes_rooms_the_delegate_or_storage` pins its reader.
+    let src = include_str!("../discover.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        code.matches("ContractRequest::").count(),
+        1,
+        "one request kind"
+    );
+    assert!(code.contains("ContractRequest::Get {"));
+    assert_eq!(code.matches("ClientRequest::").count(), 1);
+    assert!(code.contains("ClientRequest::ContractOp(get)"));
+    for forbidden in [
+        "DelegateOp",
+        "DelegateRequest",
+        "Put {",
+        "Update {",
+        "WriteGate::close",
+    ] {
+        assert!(!code.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
+fn closing_clears_the_search_and_the_chips() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    press(&mut rt, "discover-tag-hobby");
+    rt.state.chat.discover.query.replace_text("garden");
+    press(&mut rt, "discover-close");
+    press(&mut rt, "discover-rooms");
+    assert!(rt.state.chat.discover.tags.is_empty());
+    assert!(rt.state.chat.discover.query.text.is_empty());
+    assert!(rt.find(&format!("discover-card-{}", owner(11))).is_some());
+}
+
+#[test]
+fn a_chip_and_its_filter_fold_case_alike() {
+    let mut hit = room(1, 1, "Ödland", owner(11));
+    hit.tags = vec!["Ödland/Wild".into()];
+    let mut other = room(2, 1, "Other", owner(12));
+    other.tags = vec!["chat".into()];
+    let state = river_discover::atlas::fixtures::encode(&build(vec![hit, other]).state);
+    let (mut w, views) = worker(Some(state), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    // A `/` in a tag does not reach the element key, where it separates a key path.
+    assert!(rt.find("discover-tag-Ödland_Wild").is_some());
+    // Switched on under another spelling (an index that changed its case since).
+    rt.state.chat.discover.tags = vec!["ödland/wild".into()];
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find(&format!("discover-card-{}", owner(12))).is_none());
+    press(&mut rt, "discover-tag-Ödland_Wild");
+    assert!(
+        rt.state.chat.discover.tags.is_empty(),
+        "and switches it off"
+    );
+}
+
+#[test]
+fn editing_the_link_drops_the_discover_note() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    press(&mut rt, &format!("discover-card-{}", owner(11)));
+    assert!(shows(&rt, "the room you picked in Discover"));
+    rt.state.chat.form.code.replace_text(card_link(&owner(12)));
+    rt.state.chat.join_code_edited();
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!shows(&rt, "the room you picked in Discover"));
+}
+
+#[test]
+fn with_no_reader_the_dialog_says_discover_is_unavailable() {
+    let (mut s, _) = node_app(DiscoverIndex::Loading);
+    s.chat.discover = super::discover::DiscoverUi::default();
+    let mut rt = render(s);
+    press(&mut rt, "discover-rooms");
+    assert!(rt.find("discover-error").is_some());
+    assert!(rt.find("discover-loading").is_none());
+}
+
+#[test]
+fn a_long_index_lays_out_a_page_of_cards_and_says_how_to_find_the_rest() {
+    let base = super::discover::example_hits("none").remove(0);
+    let n = super::discover::MAX_CARDS + 5;
+    let hits = (0..n)
+        .map(|i| {
+            let mut h = base.clone();
+            h.owner_key = format!("room{i}");
+            h.title = format!("Room {i}");
+            h
+        })
+        .collect();
+    let (rt, _) = open(DiscoverIndex::Ready(hits));
+    let cards = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("discover-card-room") && !k.contains("-title"))
+        })
+        .count();
+    assert!(cards <= super::discover::MAX_CARDS, "{cards}");
+    assert!(rt.find("discover-more").is_some());
+    assert!(shows(&rt, &format!("of {n} rooms")));
 }

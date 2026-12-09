@@ -17,11 +17,13 @@
 //!
 //! # Which node
 //!
-//! The one the rooms link uses now, with the grant saved for it ([`crate::rooms::Link::
-//! node_access`]), looked up each time a connection is made, so a change of node is followed.
-//! With no saved grant there is nothing to ask with: the request goes unanswered, and the
-//! session's own timeout and retries turn that into "unavailable" with Retry, as the web UI
-//! shows for a node that cannot be reached.
+//! The one the rooms link uses, with the grant saved for it ([`crate::rooms::Link::
+//! node_access`]), looked up each time a connection is made: at each open of the dialog (a
+//! close drops the connection) and after a connection fails. A change of node while the
+//! dialog is open is followed at its next open. With no saved grant, or no node, there is
+//! nothing to ask with: the request counts as unanswered at once, and the session's retries
+//! turn that into "unavailable" with Retry, as the web UI shows for a node that cannot be
+//! reached.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -183,17 +185,25 @@ struct Fx<'a> {
     timers: &'a mut Vec<(Instant, Timer)>,
     report: &'a (dyn Fn(DiscoverIndex) + Send + Sync),
     now: Instant,
+    /// The last GET could not be sent.
+    unsent: bool,
 }
 
 impl Effects for Fx<'_> {
     fn get(&mut self, id: ContractInstanceId, subscribe: bool) {
-        // Unsent counts as unanswered: the session's timeout handles both alike.
-        let _ = self.transport.get(id, subscribe);
+        self.unsent = !self.transport.get(id, subscribe);
     }
     fn set_view(&mut self, view: DiscoverIndex) {
         (self.report)(view);
     }
     fn after(&mut self, delay_ms: u64, timer: Timer) {
+        // A GET that was never sent will never be answered: its timeout is due now, not after
+        // the 20 s a node is given to answer, so a missing node shows its error in the
+        // retries' time (about 40 s) rather than minutes.
+        let delay_ms = match timer {
+            Timer::Timeout(_) if std::mem::take(&mut self.unsent) => 0,
+            _ => delay_ms,
+        };
         self.timers
             .push((self.now + Duration::from_millis(delay_ms), timer));
     }
@@ -220,6 +230,7 @@ impl Worker {
             timers: &mut self.timers,
             report: self.report.as_ref(),
             now,
+            unsent: false,
         };
         f(&mut self.session, &mut fx)
     }
@@ -327,6 +338,8 @@ struct ReaderInner {
     tx: Mutex<Option<Sender<Control>>>,
     /// What the thread is started with, taken at the first open.
     parts: Mutex<Option<Worker>>,
+    /// Where views go: kept here too, to say the reader is gone if its thread ever ends.
+    report: Arc<dyn Fn(DiscoverIndex) + Send + Sync>,
 }
 
 impl Reader {
@@ -357,10 +370,12 @@ impl Reader {
         transport: Box<dyn Transport>,
         report: impl Fn(DiscoverIndex) + Send + Sync + 'static,
     ) -> Self {
+        let report: Arc<dyn Fn(DiscoverIndex) + Send + Sync> = Arc::new(report);
         Reader {
             inner: Arc::new(ReaderInner {
                 tx: Mutex::new(None),
-                parts: Mutex::new(Some(Worker::new(session, transport, Arc::new(report)))),
+                parts: Mutex::new(Some(Worker::new(session, transport, report.clone()))),
+                report,
             }),
         }
     }
@@ -387,7 +402,12 @@ impl Reader {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         else {
-            // The thread ended (it panicked): there is nothing left to read with.
+            // The thread ended (it panicked): there is nothing left to read with. Say so, with
+            // Retry, rather than leave the dialog on "Looking for public rooms" for good.
+            crate::diag!("river: the discover thread is gone");
+            (self.inner.report)(DiscoverIndex::Unavailable(
+                river_discover::Unavailable::PointerUnreachable,
+            ));
             return;
         };
         let (t, rx) = channel();
@@ -397,10 +417,15 @@ impl Reader {
             .spawn(move || worker.run(rx))
         {
             Ok(_) => *tx = Some(t),
-            Err(e) => crate::diag!(
-                "river: could not start the discover thread: {}",
-                crate::diag::scrub(&e)
-            ),
+            Err(e) => {
+                crate::diag!(
+                    "river: could not start the discover thread: {}",
+                    crate::diag::scrub(&e)
+                );
+                (self.inner.report)(DiscoverIndex::Unavailable(
+                    river_discover::Unavailable::PointerUnreachable,
+                ));
+            }
         }
     }
 

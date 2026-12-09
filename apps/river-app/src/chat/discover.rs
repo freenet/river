@@ -12,10 +12,17 @@
 //! - **A dialog, not the main pane.** Every other surface of this kind here (Settings, the
 //!   overview, the switcher) is a dialog.
 //! - **A card opens the join dialog with the room's link**, not a read-only viewer, which this
-//!   app does not have. The join dialog then does what it does for any pasted room link: a
-//!   room anyone can join is joined here (`create::link_join`, the web UI's join from the
-//!   viewer), and one that is not is refused there, with why. A card for a room already in the
-//!   list opens that room, as the web UI switches to it.
+//!   app does not have. The join dialog then does what it does for any pasted room link: the
+//!   person picks a nickname and presses Join, and a room anyone can join is joined
+//!   (`create::link_join`, the web UI's join from the viewer). A room that is no longer open, or
+//!   that nobody hosts, is found out only then, and shows as a failed join on its row in the
+//!   room list with why; the web UI's viewer says so before anything is committed. A card for a
+//!   room already in the list opens that room, as the web UI switches to it.
+//! - **"Enter invite code or link"** under the empty panes, where the web UI only says to open
+//!   a link: this app has no address bar to open one in. The empty panes' hint says "enter"
+//!   rather than the web UI's "open it to read and join" for the same reason.
+//! - **"In your list" on a card** for a room already in the list, since pressing it opens that
+//!   room rather than joining; and the Close button every dialog here has.
 //! - **"No index yet" reads as no rooms yet** (freenet/river#1030): when Atlas has never
 //!   published its index pointer, the empty pane shows, not "unavailable". The web UI still
 //!   shows its error there.
@@ -25,7 +32,7 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
 
 use river_discover::atlas::RoomHit;
 use river_discover::view::{
-    EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
+    EMPTY_TITLE, HIDDEN_TITLE, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
     attribution, availability_note, narrow, pane, tag_chips,
 };
 use river_discover::{DiscoverIndex, Unavailable};
@@ -35,6 +42,14 @@ use super::style::{self as st, Palette};
 use super::view::label;
 use super::{Chat, DialogKind};
 use crate::RiverApp;
+
+/// The empty panes' hint. The web UI's (`river_discover::view::LINK_HINT`) says to open a link
+/// "to read and join"; here a link can only be entered in the join dialog, to join.
+pub const LINK_HINT: &str = "Have a link to a room? Enter it to join.";
+
+/// The most cards the list lays out at once. Atlas may list up to 20,000 rooms; past this the
+/// search box finds the rest, and the list says so.
+pub const MAX_CARDS: usize = 100;
 
 /// What reads the index for the dialog ([`crate::discover::Reader`] in the app).
 pub trait DiscoverHost {
@@ -107,20 +122,28 @@ impl Chat {
         self.composer.focused = false;
         self.discover.open = true;
         self.discover.query.focused = true;
-        if let Some(h) = &self.discover.host {
-            h.open();
+        match &self.discover.host {
+            Some(h) => h.open(),
+            // No reader, and nothing else says what to show (example rooms show none): this
+            // build's Atlas trust anchor is unusable, as the web UI reports it.
+            None if self.discover.index == DiscoverIndex::Loading => {
+                self.discover.index = DiscoverIndex::Unavailable(Unavailable::BadAnchor)
+            }
+            None => {}
         }
         true
     }
 
     /// Close it: the reader stops retrying and drops its connection. The search and chips are
-    /// kept for the next open, as the web UI keeps nothing but the list.
+    /// cleared, as the web UI's are (they live in its view, which closing drops), so a chip for
+    /// a tag a later index no longer lists cannot stay switched on unseen.
     pub fn close_discover(&mut self) {
         if !self.discover.open {
             return;
         }
         self.discover.open = false;
-        self.discover.query.focused = false;
+        self.discover.query = TextEdit::new("");
+        self.discover.tags.clear();
         if let Some(h) = &self.discover.host {
             h.close();
         }
@@ -139,7 +162,7 @@ impl Chat {
     /// Switch a tag chip on or off.
     pub fn discover_toggle_tag(&mut self, tag: &str) {
         let tags = &mut self.discover.tags;
-        match tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+        match tags.iter().position(|t| same_tag(t, tag)) {
             Some(i) => {
                 tags.remove(i);
             }
@@ -147,12 +170,16 @@ impl Chat {
         }
     }
 
-    /// The hits the dialog lists now: the index's, narrowed by the search box and the chips.
+    /// The hits the dialog lists now: the index's, narrowed by the search box and the chips,
+    /// one per room (a card's key is its room's).
     pub fn discover_shown(&self) -> Vec<RoomHit> {
-        match shown(&self.discover.index) {
+        let mut hits = match shown(&self.discover.index) {
             Pane::List(hits) => narrow(hits, &self.discover.query.text, &self.discover.tags),
             _ => Vec::new(),
-        }
+        };
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|h| seen.insert(h.owner_key.clone()));
+        hits
     }
 
     /// A card was pressed: a room in the list opens; another is offered in the join dialog,
@@ -171,7 +198,7 @@ impl Chat {
         self.form.code.replace_text(card_link(owner_key));
         self.form.code.focused = false;
         self.form.nickname.focused = true;
-        self.form.from_discover = true;
+        self.form.from_discover = Some(card_link(owner_key));
         self.join_code_edited();
     }
 
@@ -218,6 +245,16 @@ fn enter_link_button(chat: &Chat, k: &Kit) -> El {
         .key("discover-enter-link")
 }
 
+/// Whether two spellings are one tag, folded as [`narrow`] and [`tag_chips`] fold them.
+fn same_tag(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// An element key for `text`: `/` separates the parts of a key path, so it is not kept.
+fn key_part(text: &str) -> String {
+    text.replace('/', "_")
+}
+
 fn chip(tag: &str, on: bool, p: &Palette) -> El {
     let toggle = tag.to_owned();
     let (ink, line, fill) = if on {
@@ -226,7 +263,7 @@ fn chip(tag: &str, on: bool, p: &Palette) -> El {
         (p.text_muted, p.line_strong, None)
     };
     let mut c = row()
-        .key(format!("discover-tag-{tag}"))
+        .key(format!("discover-tag-{}", key_part(tag)))
         .role("switch")
         .checked(on)
         .label(tag.to_owned())
@@ -408,7 +445,7 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                         .gap(6.0)
                         .flex_wrap()
                         .children(chips.iter().map(|t| {
-                            let on = chat.discover.tags.iter().any(|s| s.eq_ignore_ascii_case(t));
+                            let on = chat.discover.tags.iter().any(|s| same_tag(s, t));
                             chip(t, on, &p)
                         })),
                 );
@@ -418,19 +455,33 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                 body = body.child(
                     label(NO_MATCH, st::BODY, p.text_muted)
                         .key("discover-no-match")
+                        .role("status")
                         .wrap()
                         .w_full(),
                 );
             } else {
-                let cards =
-                    col()
-                        .key("discover-list")
-                        .w_full()
-                        .gap(10.0)
-                        .children(list.iter().map(|h| {
-                            let member = chat.rooms().iter().any(|r| r.key == h.owner_key);
-                            card(h, member, &p)
-                        }));
+                let keys: std::collections::HashSet<&str> =
+                    chat.rooms().iter().map(|r| r.key.as_str()).collect();
+                let mut cards = col().key("discover-list").w_full().gap(10.0).children(
+                    list.iter()
+                        .take(MAX_CARDS)
+                        .map(|h| card(h, keys.contains(h.owner_key.as_str()), &p)),
+                );
+                if list.len() > MAX_CARDS {
+                    cards = cards.child(
+                        label(
+                            format!(
+                                "Showing {MAX_CARDS} of {} rooms. Search to find the others.",
+                                list.len()
+                            ),
+                            st::SMALL,
+                            p.text_muted,
+                        )
+                        .key("discover-more")
+                        .wrap()
+                        .w_full(),
+                    );
+                }
                 body = body.child(
                     cards
                         .scroll(rune::ScrollSpec {

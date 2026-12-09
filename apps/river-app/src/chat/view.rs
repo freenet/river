@@ -380,11 +380,13 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 JoinPreview::RoomLink {
                     name: None, target, ..
                 } if crate::rooms::create::room_link_key(target).is_some() => {
-                    body = body.child(note(if chat.form.from_discover {
-                        ROOM_LINK_DISCOVER_NOTE.to_owned()
-                    } else {
-                        ROOM_LINK_JOIN_NOTE.to_owned()
-                    }));
+                    body = body.child(note(
+                        if chat.form.from_discover.as_deref() == Some(chat.form.code.text.trim()) {
+                            ROOM_LINK_DISCOVER_NOTE.to_owned()
+                        } else {
+                            ROOM_LINK_JOIN_NOTE.to_owned()
+                        },
+                    ));
                 }
                 JoinPreview::RoomLink { name: None, .. } => {
                     body = body.child(note(ROOM_LINK_NOTE.to_owned()));

@@ -170,8 +170,9 @@ pub struct Form {
     pub decoded_hash: Option<u64>,
     /// The room key of the invitation last decoded, so the preview can follow the room list.
     pub decoded_room: Option<String>,
-    /// The join dialog was opened from a Discover card, with that room's link filled in.
-    pub from_discover: bool,
+    /// The join dialog was opened from a Discover card, with this link (that room's) filled in.
+    /// The note it brings is shown only while the field still holds it.
+    pub from_discover: Option<String>,
 }
 
 /// What the join dialog makes of the invite code or link typed in it. It holds nothing from the
@@ -233,7 +234,7 @@ impl Default for Form {
             generated_nickname: String::new(),
             decoded_hash: None,
             decoded_room: None,
-            from_discover: false,
+            from_discover: None,
         }
     }
 }

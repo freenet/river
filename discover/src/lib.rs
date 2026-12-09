@@ -401,8 +401,9 @@ impl Session {
         }
     }
 
-    /// Discover went away: no more retries. The subscription stays, so a
-    /// reopen shows a current list at once.
+    /// Discover went away: no more retries. In the web UI the subscription
+    /// stays, so a reopen shows a current list at once; the native app drops
+    /// its connection, and the subscription with it, and reads again.
     pub fn close(&mut self) {
         self.active = false;
         self.epoch += 1;

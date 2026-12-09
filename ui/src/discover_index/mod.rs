@@ -225,6 +225,11 @@ mod tests {
                 !src.contains("discover_index::open"),
                 "{f:?} must not open Discover: it is fetched only when the view is opened"
             );
+            // The shared crate's session is reachable without this module too.
+            assert!(
+                !src.contains("river_discover"),
+                "{f:?} must not reach the Discover reader's crate directly"
+            );
             let hooks = f.to_string_lossy().contains("response_handler");
             if !hooks {
                 assert!(
