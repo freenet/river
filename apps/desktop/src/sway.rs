@@ -186,6 +186,7 @@ mod tests {
         (path, server, done_tx)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_command_round_trips_over_a_connection_sway_keeps_open() {
         let (path, server, done) = fake_sway("ok", Some(br#"[ { "success": true } ]"#));
@@ -196,6 +197,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_sway_that_never_answers_is_unknown_and_a_missing_one_refused() {
         let (path, server, done) = fake_sway("mute", None);
@@ -226,6 +228,7 @@ mod tests {
         (path, server)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reply_with_bad_magic_or_too_long_is_unknown() {
         // The command went out, so a reply that is not sway's cannot prove nothing was done.

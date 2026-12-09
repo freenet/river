@@ -339,9 +339,102 @@ mod tests {
         assert_eq!(focus_first(&plan, |_, _| Outcome::NotOurs), None);
     }
 
+    /// Set in the child [`another_process_serves_the_socket`] starts: the socket to serve.
+    const CHILD_SOCKET: &str = "RIVER_TEST_PEER_CHILD_SOCKET";
+
+    /// Not a test of its own: the server half of [`another_process_serves_the_socket`], run in
+    /// a child process. Accepts three connections and writes how many bytes they carried.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_connection_is_checked_against_its_server_before_anything_is_written() {
+    fn peer_child_server() {
+        let Some(path) = std::env::var_os(CHILD_SOCKET) else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Never outlive a parent that failed before connecting three times.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut total = 0usize;
+        for _ in 0..3 {
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "parent never came");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = Vec::new();
+            use std::io::Read;
+            conn.read_to_end(&mut buf).unwrap();
+            total += buf.len();
+        }
+        std::fs::write(path.with_extension("bytes"), total.to_string()).unwrap();
+    }
+
+    /// The pid check reads the peer's pid, not this process's: a socket another process serves
+    /// is that process's, ours gets `WrongServer`, and nothing is written to it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_process_serves_the_socket() {
+        let dir = std::env::temp_dir().join(format!("river-peer-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        /// Kills the child if the test fails before it is waited for.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reap(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "compositor::tests::peer_child_server",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_SOCKET, &path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while UnixStream::connect(&path).is_err() {
+            assert!(std::time::Instant::now() < deadline, "child never listened");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // That probe was the child's first connection (0 bytes).
+        let me = std::process::id() as i32;
+        let them = child.0.id() as i32;
+        assert_eq!(display_server_pid(&path), Some(them));
+        assert!(matches!(
+            connect_checked(&path, me),
+            Err(SendError::WrongServer)
+        ));
+        assert!(child.0.wait().unwrap().success(), "the child server failed");
+        let bytes = std::fs::read_to_string(path.with_extension("bytes")).unwrap();
+        assert_eq!(
+            bytes, "0",
+            "nothing may be written to another process's socket"
+        );
+        assert_ne!(me, them);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_is_checked_against_its_server() {
         let dir = std::env::temp_dir().join(format!("river-peer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");

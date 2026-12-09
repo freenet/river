@@ -80,8 +80,10 @@ pub(crate) fn focus_with(
                 replies.push(e.to_string());
                 break;
             }
-            // Only the first request can meet another server; nothing was sent to it.
-            Err(SendError::WrongServer) => return Outcome::NotOurs,
+            // Nothing was sent to it. After ours already answered (the socket changed hands in
+            // between), this compositor is still the one that refused.
+            Err(SendError::WrongServer) if replies.is_empty() => return Outcome::NotOurs,
+            Err(SendError::WrongServer) => break,
         }
     }
     Outcome::Refused(replies.join(" / "))
@@ -227,6 +229,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_that_takes_the_request_but_never_answers_is_unknown() {
         let dir = std::env::temp_dir().join(format!("river-hypr-mute-{}", std::process::id()));
@@ -254,6 +257,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_request_round_trips_over_a_unix_socket() {
         let dir = std::env::temp_dir().join(format!("river-hypr-test-{}", std::process::id()));
