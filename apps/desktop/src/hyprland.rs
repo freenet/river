@@ -262,12 +262,12 @@ mod tests {
         let _ = done_tx.send(());
         server.join().unwrap();
         assert!(matches!(r, Outcome::Unknown(_)), "{r:?}");
-        // No socket at all: nothing was sent.
+        // No socket at all: not ours, so the next candidate is asked.
         let _ = std::fs::remove_file(&path);
-        assert!(matches!(
+        assert_eq!(
             focus_own_window(&path, std::process::id() as i32),
-            Outcome::Refused(_)
-        ));
+            Outcome::NotOurs
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

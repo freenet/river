@@ -164,11 +164,24 @@ fn first(dir: &Path, lock: File) -> std::io::Result<Start> {
     }))
 }
 
+impl Drop for Guard {
+    /// Let go of the lock the same way [`Guard::release`] does, so a child forked while River
+    /// quits does not hold it a moment longer.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl Guard {
     /// Let go of the lock, so a River started now is first. Requests already queued on the
     /// port still get answered.
     pub fn release(&self) {
-        drop(self.lock.lock().unwrap_or_else(|p| p.into_inner()).take());
+        if let Some(lock) = self.lock.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            // Unlock before closing: the lock belongs to the open file, which a child forked at
+            // this moment (any thread's `Command::spawn`) shares until it execs, so closing our
+            // descriptor alone could leave the lock held for a replacement that starts now.
+            let _ = lock.unlock();
+        }
     }
 
     /// Take the lock back, and put this instance's port and token in the port file again (a
@@ -433,6 +446,25 @@ mod tests {
         assert!(is_running(dir.path()).unwrap());
         guard.release();
         assert!(!is_running(dir.path()).unwrap());
+    }
+
+    /// A copy of the lock's file that outlives the release, as a child forked at that moment
+    /// holds one until it execs, does not keep the lock held.
+    #[test]
+    fn a_released_lock_is_free_while_another_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = first_in(dir.path());
+        let copy = guard
+            .lock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        guard.release();
+        assert!(!is_running(dir.path()).unwrap());
+        drop(copy);
     }
 
     #[test]
