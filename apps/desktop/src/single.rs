@@ -164,6 +164,14 @@ fn first(dir: &Path, lock: File) -> std::io::Result<Start> {
     }))
 }
 
+impl Drop for Guard {
+    /// Let go of the lock the same way [`Guard::release`] does, so a child forked while River
+    /// quits does not hold it a moment longer.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl Guard {
     /// Let go of the lock, so a River started now is first. Requests already queued on the
     /// port still get answered.

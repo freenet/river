@@ -910,8 +910,8 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
             }
         } else {
             river_app::diag!(
-                "river: no compositor socket the environment names answered for River's display; \
-                 showing the window again instead"
+                "river: none of the compositor sockets the environment names serves River's \
+                 display; showing the window again instead"
             );
         }
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
