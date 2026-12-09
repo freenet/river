@@ -204,4 +204,40 @@ mod tests {
         assert!(matches!(focus_own_window(&path), Outcome::Refused(_)));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    /// A server that reads the command and answers raw bytes.
+    fn raw_server(name: &str, reply: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!("river-sway-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sway-ipc.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut header = [0u8; 14];
+            conn.read_exact(&mut header).unwrap();
+            let len = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).unwrap();
+            conn.write_all(&reply).unwrap();
+        });
+        (path, server)
+    }
+
+    #[test]
+    fn a_reply_with_bad_magic_or_too_long_is_unknown() {
+        // The command went out, so a reply that is not sway's cannot prove nothing was done.
+        let mut bad_magic = frame(RUN_COMMAND, r#"[ { "success": true } ]"#);
+        bad_magic[..6].copy_from_slice(b"xx-ipc");
+        let mut too_long = b"i3-ipc".to_vec();
+        too_long.extend_from_slice(&(MAX_REPLY + 1).to_ne_bytes());
+        too_long.extend_from_slice(&RUN_COMMAND.to_ne_bytes());
+        for (name, reply) in [("magic", bad_magic), ("long", too_long)] {
+            let (path, server) = raw_server(name, reply);
+            let r = focus_own_window(&path);
+            server.join().unwrap();
+            assert!(matches!(r, Outcome::Unknown(_)), "{name}: {r:?}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
 }
