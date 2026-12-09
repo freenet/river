@@ -12,10 +12,9 @@
 //! `"No matching node."`. sway keeps the connection open, so the reply is read by its length.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use crate::compositor::{Outcome, SendError, TIMEOUT, loggable};
+use crate::compositor::{Outcome, SendError, connect_checked, loggable};
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
@@ -76,12 +75,8 @@ fn socket_from(swaysock: Option<&str>) -> Option<PathBuf> {
 }
 
 /// One command and its answer's payload.
-fn request(socket: &Path, command: &str) -> Result<Vec<u8>, SendError> {
-    let mut stream = UnixStream::connect(socket).map_err(SendError::NotSent)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
-        .map_err(SendError::NotSent)?;
+fn request(socket: &Path, expected_server: i32, command: &str) -> Result<Vec<u8>, SendError> {
+    let mut stream = connect_checked(socket, expected_server)?;
     stream
         .write_all(&frame(RUN_COMMAND, command))
         .map_err(SendError::NotSent)?;
@@ -104,10 +99,12 @@ fn request(socket: &Path, command: &str) -> Result<Vec<u8>, SendError> {
     Ok(payload)
 }
 
-/// Focus this process's window through sway at `socket`. Blocking: call it off the UI thread.
-pub(crate) fn focus_own_window(socket: &Path) -> Outcome {
-    match request(socket, &focus_command(std::process::id())) {
+/// Focus this process's window through sway at `socket`, if `display_server` serves it.
+/// Blocking: call it off the UI thread.
+pub(crate) fn focus_own_window(socket: &Path, display_server: i32) -> Outcome {
+    match request(socket, display_server, &focus_command(std::process::id())) {
         Ok(reply) => outcome_of(&reply),
+        Err(SendError::WrongServer) => Outcome::NotOurs,
         Err(SendError::NotSent(e)) => Outcome::Refused(e.to_string()),
         // The command went out: sway may have run it, so this is not a refusal.
         Err(SendError::NoAnswer(e)) => Outcome::Unknown(e.to_string()),
@@ -117,6 +114,11 @@ pub(crate) fn focus_own_window(socket: &Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fake servers run in this process, so it is their server pid.
+    fn me() -> i32 {
+        std::process::id() as i32
+    }
 
     #[test]
     fn the_command_names_our_pid_and_frames_as_i3_ipc() {
@@ -187,7 +189,7 @@ mod tests {
     #[test]
     fn a_command_round_trips_over_a_connection_sway_keeps_open() {
         let (path, server, done) = fake_sway("ok", Some(br#"[ { "success": true } ]"#));
-        assert_eq!(focus_own_window(&path), Outcome::Focused);
+        assert_eq!(focus_own_window(&path, me()), Outcome::Focused);
         let _ = done.send(());
         let sent = server.join().unwrap();
         assert_eq!(sent, focus_command(std::process::id()).as_bytes());
@@ -197,11 +199,11 @@ mod tests {
     #[test]
     fn a_sway_that_never_answers_is_unknown_and_a_missing_one_refused() {
         let (path, server, done) = fake_sway("mute", None);
-        assert!(matches!(focus_own_window(&path), Outcome::Unknown(_)));
+        assert!(matches!(focus_own_window(&path, me()), Outcome::Unknown(_)));
         let _ = done.send(());
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(matches!(focus_own_window(&path), Outcome::Refused(_)));
+        assert!(matches!(focus_own_window(&path, me()), Outcome::Refused(_)));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -234,7 +236,7 @@ mod tests {
         too_long.extend_from_slice(&RUN_COMMAND.to_ne_bytes());
         for (name, reply) in [("magic", bad_magic), ("long", too_long)] {
             let (path, server) = raw_server(name, reply);
-            let r = focus_own_window(&path);
+            let r = focus_own_window(&path, me());
             server.join().unwrap();
             assert!(matches!(r, Outcome::Unknown(_)), "{name}: {r:?}");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());

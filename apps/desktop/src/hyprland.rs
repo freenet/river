@@ -19,10 +19,9 @@
 //! answers that case with a warning, which counts as a refusal.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::compositor::{Outcome, SendError, TIMEOUT, loggable};
+use crate::compositor::{Outcome, SendError, connect_checked, loggable};
 
 /// Hyprland's answer to a dispatch is a word or a line of error text.
 const MAX_REPLY: u64 = 4 * 1024;
@@ -81,6 +80,8 @@ pub(crate) fn focus_with(
                 replies.push(e.to_string());
                 break;
             }
+            // Only the first request can meet another server; nothing was sent to it.
+            Err(SendError::WrongServer) => return Outcome::NotOurs,
         }
     }
     Outcome::Refused(replies.join(" / "))
@@ -97,12 +98,8 @@ pub(crate) fn socket() -> Option<PathBuf> {
 }
 
 /// One request and its answer: Hyprland reads the request, writes the answer and closes.
-fn request(socket: &PathBuf, body: &str) -> Result<String, SendError> {
-    let mut stream = UnixStream::connect(socket).map_err(SendError::NotSent)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
-        .map_err(SendError::NotSent)?;
+fn request(socket: &Path, expected_server: i32, body: &str) -> Result<String, SendError> {
+    let mut stream = connect_checked(socket, expected_server)?;
     stream
         .write_all(body.as_bytes())
         .map_err(SendError::NotSent)?;
@@ -114,12 +111,14 @@ fn request(socket: &PathBuf, body: &str) -> Result<String, SendError> {
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
-/// Focus this process's window through Hyprland at `socket`. Blocking: call it off the UI
-/// thread. Reads and writes are bounded by [`TIMEOUT`]; the connect is not, but a local
-/// socket's connect blocks only while Hyprland's accept backlog is full, when the desktop is
-/// frozen anyway.
-pub(crate) fn focus_own_window(socket: &PathBuf) -> Outcome {
-    focus_with(std::process::id(), |body| request(socket, body))
+/// Focus this process's window through Hyprland at `socket`, if `display_server` serves it.
+/// Blocking: call it off the UI thread. Reads and writes are bounded by the compositor
+/// timeout; the connect is not, but a local socket's connect blocks only while the accept
+/// backlog is full, when the desktop is frozen anyway.
+pub(crate) fn focus_own_window(socket: &Path, display_server: i32) -> Outcome {
+    focus_with(std::process::id(), |body| {
+        request(socket, display_server, body)
+    })
 }
 
 #[cfg(test)]
@@ -208,6 +207,15 @@ mod tests {
         assert!(matches!(r, Outcome::Refused(_)));
         assert_eq!(calls, 1);
 
+        // Another session's Hyprland: nothing is sent to it, and nothing more is tried.
+        let mut calls = 0;
+        let r = focus_with(7, |_| {
+            calls += 1;
+            Err(SendError::WrongServer)
+        });
+        assert_eq!(r, Outcome::NotOurs);
+        assert_eq!(calls, 1);
+
         // Sent but unanswered: Hyprland may still focus, so this is not a refusal, and the
         // other form is not sent on top of it.
         let mut calls = 0;
@@ -233,13 +241,16 @@ mod tests {
             let _ = done_rx.recv();
             drop(conn);
         });
-        let r = focus_own_window(&path);
+        let r = focus_own_window(&path, std::process::id() as i32);
         let _ = done_tx.send(());
         server.join().unwrap();
         assert!(matches!(r, Outcome::Unknown(_)), "{r:?}");
         // No socket at all: nothing was sent.
         let _ = std::fs::remove_file(&path);
-        assert!(matches!(focus_own_window(&path), Outcome::Refused(_)));
+        assert!(matches!(
+            focus_own_window(&path, std::process::id() as i32),
+            Outcome::Refused(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -259,7 +270,13 @@ mod tests {
             got
         });
         assert_eq!(
-            request(&path, "dispatch focuswindow pid:1").ok().as_deref(),
+            request(
+                &path,
+                std::process::id() as i32,
+                "dispatch focuswindow pid:1"
+            )
+            .ok()
+            .as_deref(),
             Some("ok")
         );
         assert_eq!(server.join().unwrap(), "dispatch focuswindow pid:1");

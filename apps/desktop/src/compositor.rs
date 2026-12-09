@@ -27,6 +27,9 @@ pub(crate) enum Outcome {
     Unknown(String),
     /// The compositor refused, or could not be reached: nothing was done.
     Refused(String),
+    /// The socket is served by another process than the one serving River's display (another
+    /// session's compositor): nothing was sent, and the next candidate is tried.
+    NotOurs,
 }
 
 /// One request's failure: before the request was fully sent, or after.
@@ -34,6 +37,23 @@ pub(crate) enum Outcome {
 pub(crate) enum SendError {
     NotSent(std::io::Error),
     NoAnswer(std::io::Error),
+    /// Connected, but to another process than the expected compositor; nothing was written.
+    WrongServer,
+}
+
+/// Connect to a compositor's IPC socket, checking on the same connection, before anything is
+/// written, that it is served by `expected_server` (the process serving River's display). No
+/// connection is made only to look: a compositor answers even an empty request.
+pub(crate) fn connect_checked(path: &Path, expected_server: i32) -> Result<UnixStream, SendError> {
+    let stream = UnixStream::connect(path).map_err(SendError::NotSent)?;
+    if peer_pid(&stream) != Some(expected_server) {
+        return Err(SendError::WrongServer);
+    }
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+        .map_err(SendError::NotSent)?;
+    Ok(stream)
 }
 
 /// A reply fit for one log line: its first line, without control characters, at most 120
@@ -57,10 +77,25 @@ pub(crate) enum Compositor {
     Sway(PathBuf),
 }
 
+/// Whether River was handed its Wayland connection as an fd (`$WAYLAND_SOCKET`) rather than a
+/// display name. libwayland and winit remove the variable once they connect, so it is noted at
+/// start by [`note_start_env`].
+static STARTED_WITH_WAYLAND_SOCKET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Note what the environment said at start, before the window connects. Call first in `main`.
+pub(crate) fn note_start_env() {
+    STARTED_WITH_WAYLAND_SOCKET
+        .get_or_init(|| std::env::var_os("WAYLAND_SOCKET").is_some_and(|s| !s.is_empty()));
+}
+
 /// The Wayland display socket River's window is on: `$WAYLAND_DISPLAY`, absolute or under
-/// `$XDG_RUNTIME_DIR`, as libwayland resolves it (default `wayland-0`).
+/// `$XDG_RUNTIME_DIR`, `wayland-0` when unset, as libwayland resolves it. An empty value names
+/// the runtime directory itself to libwayland, which is no socket.
 fn wayland_display_path(display: Option<&str>, runtime_dir: Option<&str>) -> Option<PathBuf> {
-    let display = display.filter(|d| !d.is_empty()).unwrap_or("wayland-0");
+    let display = display.unwrap_or("wayland-0");
+    if display.is_empty() {
+        return None;
+    }
     if display.starts_with('/') {
         return Some(PathBuf::from(display));
     }
@@ -69,7 +104,9 @@ fn wayland_display_path(display: Option<&str>, runtime_dir: Option<&str>) -> Opt
         .map(|d| Path::new(d).join(display))
 }
 
-/// The pid of the process serving a connected unix socket.
+/// The pid of the process serving a connected unix socket. That is the process that called
+/// `listen()`: a compositor whose socket a display manager or systemd made for it does not
+/// match, and then no compositor IPC is used (the generic fallback runs, as before).
 #[cfg(target_os = "linux")]
 fn peer_pid(stream: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
@@ -90,7 +127,9 @@ fn peer_pid(stream: &UnixStream) -> Option<i32> {
             &mut len,
         )
     };
-    (r == 0 && cred.pid > 0).then_some(cred.pid)
+    // A peer in another pid namespace reads as pid 0.
+    (r == 0 && len as usize == std::mem::size_of::<libc::ucred>() && cred.pid > 0)
+        .then_some(cred.pid)
 }
 
 /// Elsewhere the server cannot be told, so no compositor socket is trusted.
@@ -99,62 +138,84 @@ fn peer_pid(_stream: &UnixStream) -> Option<i32> {
     None
 }
 
-/// The pid of the process listening on `path`, by connecting and asking the kernel.
-fn server_pid(path: &Path) -> Option<i32> {
+/// The pid of the process serving River's Wayland display socket. Connecting registers a
+/// Wayland client that leaves at once, which every compositor handles.
+fn display_server_pid(path: &Path) -> Option<i32> {
     peer_pid(&UnixStream::connect(path).ok()?)
 }
 
-/// The first candidate served by the process that serves River's display. Environment variables
-/// can name another compositor than the one River's window is on (a nested session, or ones a
-/// systemd user manager imported from an earlier session), and a request sent there would focus
-/// nothing or, answered `ok`, stop the fallback from bringing the window forward.
-fn pick(display_server: i32, candidates: Vec<(Compositor, Option<i32>)>) -> Option<Compositor> {
-    candidates
-        .into_iter()
-        .find(|(_, pid)| *pid == Some(display_server))
-        .map(|(c, _)| c)
+/// The compositors to ask, and the process each must be served by.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) display_server: i32,
+    pub(crate) candidates: Vec<Compositor>,
+}
+
+/// Environment variables can name another compositor than the one River's window is on (a
+/// nested session, or variables a systemd user manager imported from an earlier session), and a
+/// request sent there would focus nothing or, answered `ok`, stop the fallback from bringing
+/// the window forward. So a candidate is asked only over a connection served by the process
+/// that serves River's display ([`connect_checked`]).
+fn plan_with(
+    started_with_wayland_socket: bool,
+    display: Option<&str>,
+    runtime_dir: Option<&str>,
+    candidates: Vec<Compositor>,
+    display_server_pid: impl Fn(&Path) -> Option<i32>,
+) -> Option<Plan> {
+    // Handed an fd, River's display cannot be found by path, so nothing can be matched.
+    if started_with_wayland_socket || candidates.is_empty() {
+        return None;
+    }
+    let display_server = display_server_pid(&wayland_display_path(display, runtime_dir)?)?;
+    Some(Plan {
+        display_server,
+        candidates,
+    })
+}
+
+/// What to ask for this process, if anything. Blocking (a local connect): off the UI thread.
+pub(crate) fn plan() -> Option<Plan> {
+    let candidates = [
+        crate::hyprland::socket().map(Compositor::Hyprland),
+        crate::sway::socket().map(Compositor::Sway),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    plan_with(
+        STARTED_WITH_WAYLAND_SOCKET.get().copied().unwrap_or(false)
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|s| !s.is_empty()),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        candidates,
+        display_server_pid,
+    )
+}
+
+/// Ask each candidate in turn until one served by River's display server answers: its name and
+/// what it said, or None when none is (the generic fallback then runs).
+pub(crate) fn focus_first(
+    plan: &Plan,
+    mut focus: impl FnMut(&Compositor, i32) -> Outcome,
+) -> Option<(&'static str, Outcome)> {
+    plan.candidates
+        .iter()
+        .find_map(|c| match focus(c, plan.display_server) {
+            Outcome::NotOurs => None,
+            outcome => Some((c.name(), outcome)),
+        })
 }
 
 impl Compositor {
-    /// The compositor River's window is on, if it is one with a focus command: a candidate
-    /// socket from the environment counts only when the process serving it also serves
-    /// River's Wayland display.
-    pub(crate) fn detect() -> Option<Compositor> {
-        // Handed a connected socket instead of a display name: which server it is cannot be
-        // checked by path, so no compositor socket is trusted.
-        if std::env::var_os("WAYLAND_SOCKET").is_some_and(|s| !s.is_empty()) {
-            return None;
-        }
-        let display = wayland_display_path(
-            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-        )?;
-        let display_server = server_pid(&display)?;
-        let candidates = [
-            crate::hyprland::socket().map(Compositor::Hyprland),
-            crate::sway::socket().map(Compositor::Sway),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|c| {
-            let pid = server_pid(c.socket());
-            (c, pid)
-        })
-        .collect();
-        pick(display_server, candidates)
-    }
-
-    fn socket(&self) -> &Path {
+    /// Ask it to focus this process's window, over a connection served by `display_server`.
+    /// Blocking: call it off the UI thread.
+    pub(crate) fn focus_own_window(&self, display_server: i32) -> Outcome {
         match self {
-            Compositor::Hyprland(p) | Compositor::Sway(p) => p,
-        }
-    }
-
-    /// Ask it to focus this process's window. Blocking: call it off the UI thread.
-    pub(crate) fn focus_own_window(&self) -> Outcome {
-        match self {
-            Compositor::Hyprland(socket) => crate::hyprland::focus_own_window(socket),
-            Compositor::Sway(socket) => crate::sway::focus_own_window(socket),
+            Compositor::Hyprland(socket) => {
+                crate::hyprland::focus_own_window(socket, display_server)
+            }
+            Compositor::Sway(socket) => crate::sway::focus_own_window(socket, display_server),
         }
     }
 
@@ -191,6 +252,7 @@ mod tests {
             wayland_display_path(None, Some("/run/user/1000")),
             Some(PathBuf::from("/run/user/1000/wayland-0"))
         );
+        assert_eq!(wayland_display_path(Some(""), Some("/run/user/1000")), None);
         assert_eq!(
             wayland_display_path(Some("/tmp/w"), None),
             Some(PathBuf::from("/tmp/w"))
@@ -199,32 +261,107 @@ mod tests {
     }
 
     #[test]
-    fn only_the_compositor_serving_rivers_display_is_used() {
+    fn the_plan_needs_candidates_and_a_display_server_and_no_handed_fd() {
         let hypr = || Compositor::Hyprland(PathBuf::from("/h"));
         let sway = || Compositor::Sway(PathBuf::from("/s"));
-        // sway nested in Hyprland: River is on sway, Hyprland's signature was inherited.
+        let server = |p: &Path| (p == Path::new("/run/user/1/wayland-1")).then_some(42);
         assert_eq!(
-            pick(200, vec![(hypr(), Some(100)), (sway(), Some(200))]),
-            Some(sway())
+            plan_with(
+                false,
+                Some("wayland-1"),
+                Some("/run/user/1"),
+                vec![hypr(), sway()],
+                server
+            ),
+            Some(Plan {
+                display_server: 42,
+                candidates: vec![hypr(), sway()]
+            })
         );
-        // A stale socket (nobody listening) or one served by someone else is never used.
-        assert_eq!(pick(100, vec![(hypr(), None), (sway(), Some(300))]), None);
-        assert_eq!(pick(100, vec![(hypr(), Some(100))]), Some(hypr()));
-        assert_eq!(pick(100, vec![]), None);
+        // No candidates: the display is not even connected to.
+        let never = |_: &Path| -> Option<i32> { panic!("connected with no candidates") };
+        assert_eq!(
+            plan_with(false, Some("wayland-1"), Some("/run/user/1"), vec![], never),
+            None
+        );
+        // Handed an fd at start, or no display server to compare with.
+        assert_eq!(
+            plan_with(
+                true,
+                Some("wayland-1"),
+                Some("/run/user/1"),
+                vec![hypr()],
+                server
+            ),
+            None
+        );
+        assert_eq!(
+            plan_with(
+                false,
+                Some("wayland-9"),
+                Some("/run/user/1"),
+                vec![hypr()],
+                server
+            ),
+            None
+        );
+        assert_eq!(
+            plan_with(false, Some(""), Some("/run/user/1"), vec![hypr()], server),
+            None
+        );
+    }
+
+    #[test]
+    fn a_compositor_served_by_another_process_is_passed_over() {
+        let plan = Plan {
+            display_server: 200,
+            candidates: vec![
+                Compositor::Hyprland(PathBuf::from("/h")),
+                Compositor::Sway(PathBuf::from("/s")),
+            ],
+        };
+        // sway nested in Hyprland: River is on sway, Hyprland's signature was inherited.
+        let mut asked = Vec::new();
+        let r = focus_first(&plan, |c, server| {
+            asked.push(c.name());
+            assert_eq!(server, 200);
+            match c {
+                Compositor::Hyprland(_) => Outcome::NotOurs,
+                Compositor::Sway(_) => Outcome::Focused,
+            }
+        });
+        assert_eq!(r, Some(("sway", Outcome::Focused)));
+        assert_eq!(asked, ["Hyprland", "sway"]);
+        // A refusal from ours stops there: it is the compositor River is on.
+        let r = focus_first(&plan, |_, _| Outcome::Refused("no".into()));
+        assert_eq!(r, Some(("Hyprland", Outcome::Refused("no".into()))));
+        // None of them ours: the generic fallback runs.
+        assert_eq!(focus_first(&plan, |_, _| Outcome::NotOurs), None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_server_pid_is_read_from_the_kernel() {
+    fn a_connection_is_checked_against_its_server_before_anything_is_written() {
         let dir = std::env::temp_dir().join(format!("river-peer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.sock");
         let _ = std::fs::remove_file(&path);
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert_eq!(server_pid(&path), Some(std::process::id() as i32));
-        drop(_listener);
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(server_pid(&path), None);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let me = std::process::id() as i32;
+        assert_eq!(display_server_pid(&path), Some(me));
+        assert!(connect_checked(&path, me).is_ok());
+        assert!(matches!(
+            connect_checked(&path, me + 1),
+            Err(SendError::WrongServer)
+        ));
+        // A stale socket file nobody listens on (a compositor that crashed).
+        drop(listener);
+        assert!(path.exists());
+        assert_eq!(display_server_pid(&path), None);
+        assert!(matches!(
+            connect_checked(&path, me),
+            Err(SendError::NotSent(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

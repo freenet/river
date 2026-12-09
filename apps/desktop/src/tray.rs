@@ -859,7 +859,10 @@ const UI_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// after the compositor switched to it.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn remap_after_compositor_focus(outcome: &crate::compositor::Outcome) -> bool {
-    matches!(outcome, crate::compositor::Outcome::Refused(_))
+    matches!(
+        outcome,
+        crate::compositor::Outcome::Refused(_) | crate::compositor::Outcome::NotOurs
+    )
 }
 
 /// Runs on the `river-tray-map` thread once the activation deadline passes.
@@ -874,7 +877,7 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
     if SHOW_SEQ.load(Ordering::Acquire) != seq {
         return;
     }
-    if let Some(compositor) = crate::compositor::Compositor::detect() {
+    if let Some(plan) = crate::compositor::plan() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let window = handle.clone();
         // `update_if` returning false: a check, not a state change, so nothing is rebuilt.
@@ -891,18 +894,20 @@ fn trigger_wayland_remap(handle: AppHandle<RiverApp>, seq: u64, focus_gen: u64) 
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;
         }
-        let outcome = compositor.focus_own_window();
-        let name = compositor.name();
-        if !remap_after_compositor_focus(&outcome) {
-            if let crate::compositor::Outcome::Unknown(e) = &outcome {
-                river_app::diag!("river: {name} did not answer the focus request ({e})");
+        if let Some((name, outcome)) =
+            crate::compositor::focus_first(&plan, |c, server| c.focus_own_window(server))
+        {
+            if !remap_after_compositor_focus(&outcome) {
+                if let crate::compositor::Outcome::Unknown(e) = &outcome {
+                    river_app::diag!("river: {name} did not answer the focus request ({e})");
+                }
+                return;
             }
-            return;
-        }
-        if let crate::compositor::Outcome::Refused(e) = &outcome {
-            river_app::diag!(
-                "river: {name} could not focus the window ({e}); showing it again instead"
-            );
+            if let crate::compositor::Outcome::Refused(e) = &outcome {
+                river_app::diag!(
+                    "river: {name} could not focus the window ({e}); showing it again instead"
+                );
+            }
         }
         if SHOW_SEQ.load(Ordering::Acquire) != seq {
             return;
@@ -1806,7 +1811,7 @@ mod tests {
         let start = tray.find("fn trigger_wayland_remap(").unwrap();
         let body = &tray[start..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let ask = body.find("compositor.focus_own_window()").unwrap();
+        let ask = body.find("crate::compositor::focus_first(").unwrap();
         let unmap = body.find("finish_wayland_remap_turn1").unwrap();
         assert!(
             ask < unmap,
@@ -1833,6 +1838,7 @@ mod tests {
         assert!(remap_after_compositor_focus(&Outcome::Refused(
             "refused".into()
         )));
+        assert!(remap_after_compositor_focus(&Outcome::NotOurs));
     }
 
     #[test]
