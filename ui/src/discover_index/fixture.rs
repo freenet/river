@@ -5,11 +5,13 @@
 //! So a test of "hidden rooms are absent", Retry, timers or the monotonicity
 //! guard exercises the production code, not a hand-made list.
 
-use super::atlas::fixtures::{audience, build, encode, owner_b58, params, room, sk, verify_status};
+use super::atlas::fixtures::{
+    audience, build, encode, owner_b58, params, pointer_record as signed_pointer, room, sk,
+    verify_status,
+};
 use super::atlas::{Locator, Verification};
 use super::{index_id, Session, POINTER_APP_ID};
 use dioxus::prelude::*;
-use ed25519_dalek::Signer;
 use freenet_migrate::{PointerFloor, PointerResolver};
 use freenet_stdlib::prelude::ContractInstanceId;
 use std::cell::RefCell;
@@ -46,16 +48,7 @@ fn pointer_id() -> Option<ContractInstanceId> {
 }
 
 fn pointer_record() -> Vec<u8> {
-    let sk = pointer_sk();
-    let pp = freenet_migrate::pointer_params(&sk.verifying_key(), POINTER_APP_ID).unwrap();
-    let msg = freenet_migrate::pointer_signing_message(&pp, 1, &INDEX_HASH);
-    freenet_migrate::PointerRecord {
-        version: 1,
-        code_hash: INDEX_HASH,
-        signature: sk.sign(&msg).to_bytes(),
-    }
-    .encode()
-    .to_vec()
+    signed_pointer(&pointer_sk(), POINTER_APP_ID, 1, INDEX_HASH)
 }
 
 /// The bytes a GET of `id` is answered with, or `None` for no answer.

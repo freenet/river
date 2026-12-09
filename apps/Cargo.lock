@@ -3884,6 +3884,7 @@ dependencies = [
  "pulldown-cmark",
  "rand 0.8.8",
  "river-core",
+ "river-discover",
  "rune",
  "rune-kit",
  "serde",
@@ -3949,6 +3950,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "winresource",
  "zip",
+]
+
+[[package]]
+name = "river-discover"
+version = "0.7.0"
+dependencies = [
+ "bs58",
+ "ciborium",
+ "ed25519-dalek",
+ "freenet-migrate",
+ "freenet-stdlib",
+ "serde",
 ]
 
 [[package]]

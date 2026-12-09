@@ -8,6 +8,7 @@
 pub mod address;
 pub mod chat;
 pub mod diag;
+pub mod discover;
 #[cfg(test)]
 mod keys_ui_tests;
 pub mod node;
@@ -460,6 +461,13 @@ impl RiverApp {
     /// tray icon and login item).
     pub fn with_background(mut self, host: std::sync::Arc<dyn chat::BackgroundHost>) -> Self {
         self.chat.background = Some(chat::BackgroundUi::new(host));
+        self
+    }
+
+    /// Read Atlas's room index for the Discover rooms dialog through `host`
+    /// ([`discover::Reader::for_link`] in the desktop app).
+    pub fn with_discover(mut self, host: Box<dyn chat::discover::DiscoverHost>) -> Self {
+        self.chat.discover.set_host(host);
         self
     }
 
@@ -1736,6 +1744,26 @@ fn overview_scene(s: &mut RiverApp, caught_up: bool) {
     s.chat.toggle_overview();
 }
 
+enum DiscoverScene {
+    List,
+    Empty,
+    Error,
+    Loading,
+}
+
+/// The Discover rooms dialog open on the example rooms, showing `scene`.
+fn discover_scene(s: &mut RiverApp, scene: DiscoverScene) {
+    use river_discover::{DiscoverIndex, Unavailable};
+    connect(s);
+    s.chat.discover.index = match scene {
+        DiscoverScene::List => DiscoverIndex::Ready(chat::discover::example_hits("town-square")),
+        DiscoverScene::Empty => DiscoverIndex::Empty,
+        DiscoverScene::Error => DiscoverIndex::Unavailable(Unavailable::PointerUnreachable),
+        DiscoverScene::Loading => DiscoverIndex::Loading,
+    };
+    s.chat.open_discover();
+}
+
 /// The search panel open on the open room with `query` typed, after `extra` more messages that
 /// all contain "release" have been added to it.
 fn search_scene(s: &mut RiverApp, query: &str, extra: usize) {
@@ -2806,6 +2834,22 @@ pub const SCENES: &[Scene] = &[
     // the one with a mention first, a muted room left out; and when everything is read.
     ("chat-overview", |s| overview_scene(s, false)),
     ("chat-overview-empty", |s| overview_scene(s, true)),
+    // Discover rooms, opened from the button beside Create room: Atlas's listed rooms with the
+    // search box and tag chips; no rooms listed yet (also what an index Atlas never published
+    // shows); the network failing, with Retry; still asking; and the narrow window.
+    ("chat-discover", |s| discover_scene(s, DiscoverScene::List)),
+    ("chat-discover-empty", |s| {
+        discover_scene(s, DiscoverScene::Empty)
+    }),
+    ("chat-discover-error", |s| {
+        discover_scene(s, DiscoverScene::Error)
+    }),
+    ("chat-discover-loading", |s| {
+        discover_scene(s, DiscoverScene::Loading)
+    }),
+    ("chat-discover-narrow", |s| {
+        discover_scene(s, DiscoverScene::List)
+    }),
     // The quick switcher (Ctrl+K): a blank box lists rooms with unread first, then the open
     // room's members; typing narrows it; a query nothing matches says so.
     ("chat-switcher", |s| {

@@ -17,6 +17,8 @@ on:
     paths:
       - 'apps/**'
       - 'common/**'
+      # The Discover rooms reader the app shares with the web UI.
+      - 'discover/**'
       # river-core inherits its dependency versions from the root manifest.
       - 'Cargo.toml'
       # A test checks the apps use the freenet-stdlib river-core resolves to here.
@@ -47,6 +49,8 @@ on:
     paths:
       - 'apps/**'
       - 'common/**'
+      # The Discover rooms reader the app shares with the web UI.
+      - 'discover/**'
       # river-core inherits its dependency versions from the root manifest.
       - 'Cargo.toml'
       # A test checks the apps use the freenet-stdlib river-core resolves to here.

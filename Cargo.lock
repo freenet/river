@@ -4974,6 +4974,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "river-discover"
+version = "0.7.0"
+dependencies = [
+ "blake3",
+ "bs58",
+ "ciborium",
+ "ed25519-dalek",
+ "freenet-migrate",
+ "freenet-stdlib 0.12.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "river-ui"
 version = "0.7.0"
 dependencies = [
@@ -5001,6 +5015,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.6",
  "river-core",
+ "river-discover",
  "rqrr",
  "serde",
  "serde_json",

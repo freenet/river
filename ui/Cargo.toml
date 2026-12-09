@@ -9,7 +9,7 @@ default = ["open-admission-ui"]
 delegate = [] # Define the delegate feature
 # `lipsum` is only used by the (feature-gated) example_data module, so it is an
 # optional dependency pulled in only when example-data is enabled.
-example-data = ["dep:lipsum"]
+example-data = ["dep:lipsum", "river-discover/fixtures"]
 no-sync = []
 # Owner-facing "Anyone can join" actions that OPEN admission (the create-room
 # checkbox, and turning it on in room details). On by default, so published
@@ -130,6 +130,8 @@ freenet-stdlib = { workspace = true, features = ["net"] }
 # code as 0.7.0 (published from ff457290, the commit River's #763 real-node
 # rehearsal ran against, freenet/freenet-migrate#43) built on stdlib 0.12.
 freenet-migrate = "0.8"
+# Atlas's room index for Discover Rooms, shared with the native app.
+river-discover = { path = "../discover" }
 
 futures = "0.3.30"
 futures-timer = "3.0.3"

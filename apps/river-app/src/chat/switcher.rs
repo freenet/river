@@ -241,6 +241,7 @@ impl Chat {
             || self.settings.open
             || self.status.open
             || self.overview
+            || self.discover.open
             || self.shortcuts_open
     }
 

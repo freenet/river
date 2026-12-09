@@ -1,0 +1,498 @@
+//! The Discover rooms dialog (freenet/river#1091): the public rooms Atlas lists, as the web UI's
+//! Discover view shows them (`ui/src/components/discover.rs`), opened from the button beside
+//! "Create room" in the room list's heading, where the web UI puts it.
+//!
+//! What each state of the index shows, how the search box and tag chips narrow the list, and
+//! how Atlas's text is attributed are the web UI's own rules, shared through
+//! [`river_discover::view`]. The index is read by [`crate::discover::Reader`] behind a
+//! [`DiscoverHost`]; this module holds what the dialog shows and what a press does.
+//!
+//! # Where it differs from the web UI, and why
+//!
+//! - **A dialog, not the main pane.** Every other surface of this kind here (Settings, the
+//!   overview, the switcher) is a dialog.
+//! - **A card opens the join dialog with the room's link**, not a read-only viewer, which this
+//!   app does not have. The join dialog then does what it does for any pasted room link: a
+//!   room anyone can join is joined here (`create::link_join`, the web UI's join from the
+//!   viewer), and one that is not is refused there, with why. A card for a room already in the
+//!   list opens that room, as the web UI switches to it.
+//! - **"No index yet" reads as no rooms yet** (freenet/river#1030): when Atlas has never
+//!   published its index pointer, the empty pane shows, not "unavailable". The web UI still
+//!   shows its error there.
+
+use rune::{El, TextEdit, col, icon, row};
+use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
+
+use river_discover::atlas::RoomHit;
+use river_discover::view::{
+    EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
+    attribution, availability_note, narrow, pane, tag_chips,
+};
+use river_discover::{DiscoverIndex, Unavailable};
+
+use super::dialog_kit::{self as dk, DialogSpec};
+use super::style::{self as st, Palette};
+use super::view::label;
+use super::{Chat, DialogKind};
+use crate::RiverApp;
+
+/// What reads the index for the dialog ([`crate::discover::Reader`] in the app).
+pub trait DiscoverHost {
+    fn open(&self);
+    fn close(&self);
+    fn retry(&self);
+}
+
+/// The dialog's state on the chat screen.
+pub struct DiscoverUi {
+    pub open: bool,
+    /// What the reader knows of the index now.
+    pub index: DiscoverIndex,
+    /// The search box.
+    pub query: TextEdit,
+    /// The tag chips switched on.
+    pub tags: Vec<String>,
+    host: Option<Box<dyn DiscoverHost>>,
+}
+
+impl Default for DiscoverUi {
+    fn default() -> Self {
+        DiscoverUi {
+            open: false,
+            index: DiscoverIndex::Loading,
+            query: TextEdit::new(""),
+            tags: Vec::new(),
+            host: None,
+        }
+    }
+}
+
+impl DiscoverUi {
+    /// Read the index through `host` from now on.
+    pub fn set_host(&mut self, host: Box<dyn DiscoverHost>) {
+        self.host = Some(host);
+    }
+
+    /// The reader reached `view`.
+    pub fn set_index(&mut self, view: DiscoverIndex) {
+        self.index = view;
+    }
+}
+
+/// What the dialog shows for `index`: the shared rule, except that an index Atlas has never
+/// published is no rooms yet (freenet/river#1030), not a failure.
+pub fn shown(index: &DiscoverIndex) -> Pane<'_> {
+    match index {
+        DiscoverIndex::Unavailable(Unavailable::PointerNeverPublished) => Pane::Empty,
+        other => pane(other),
+    }
+}
+
+/// The text the join dialog is opened with for a card: the room's share link, which it reads
+/// as a link to that room.
+pub fn card_link(owner_key: &str) -> String {
+    super::details::public_room_link(owner_key)
+}
+
+impl Chat {
+    /// Open the Discover dialog and start reading the index. False (nothing happens) while
+    /// another dialog is up.
+    pub fn open_discover(&mut self) -> bool {
+        if self.other_dialog_open() || self.switcher.is_some() {
+            return false;
+        }
+        self.emoji_open = false;
+        self.picker = None;
+        self.members_overlay = false;
+        self.composer.focused = false;
+        self.discover.open = true;
+        self.discover.query.focused = true;
+        if let Some(h) = &self.discover.host {
+            h.open();
+        }
+        true
+    }
+
+    /// Close it: the reader stops retrying and drops its connection. The search and chips are
+    /// kept for the next open, as the web UI keeps nothing but the list.
+    pub fn close_discover(&mut self) {
+        if !self.discover.open {
+            return;
+        }
+        self.discover.open = false;
+        self.discover.query.focused = false;
+        if let Some(h) = &self.discover.host {
+            h.close();
+        }
+    }
+
+    /// The error pane's Retry: read again from the pointer.
+    pub fn discover_retry(&mut self) {
+        if matches!(self.discover.index, DiscoverIndex::Unavailable(_)) {
+            self.discover.index = DiscoverIndex::Loading;
+        }
+        if let Some(h) = &self.discover.host {
+            h.retry();
+        }
+    }
+
+    /// Switch a tag chip on or off.
+    pub fn discover_toggle_tag(&mut self, tag: &str) {
+        let tags = &mut self.discover.tags;
+        match tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+            Some(i) => {
+                tags.remove(i);
+            }
+            None => tags.push(tag.to_owned()),
+        }
+    }
+
+    /// The hits the dialog lists now: the index's, narrowed by the search box and the chips.
+    pub fn discover_shown(&self) -> Vec<RoomHit> {
+        match shown(&self.discover.index) {
+            Pane::List(hits) => narrow(hits, &self.discover.query.text, &self.discover.tags),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A card was pressed: a room in the list opens; another is offered in the join dialog,
+    /// with its link filled in.
+    pub fn discover_choose(&mut self, owner_key: &str) {
+        if self.rooms().iter().any(|r| r.key == owner_key) {
+            self.close_discover();
+            self.open_room(owner_key);
+            return;
+        }
+        if !self.can_change_rooms() {
+            return;
+        }
+        self.close_discover();
+        self.open_dialog(DialogKind::Join);
+        self.form.code.replace_text(card_link(owner_key));
+        self.form.code.focused = false;
+        self.form.nickname.focused = true;
+        self.form.from_discover = true;
+        self.join_code_edited();
+    }
+
+    /// "Enter invite code or link" under the empty panes: the join dialog, empty.
+    pub fn discover_enter_link(&mut self) {
+        if !self.can_change_rooms() {
+            return;
+        }
+        self.close_discover();
+        self.open_dialog(DialogKind::Join);
+    }
+}
+
+/// A pane's title and body, centred, as the web UI's `Notice`.
+fn notice(key: &'static str, title: &str, body: &str, p: &Palette) -> El {
+    let mut c = col()
+        .key(key)
+        .role("status")
+        .w_full()
+        .py(28.0)
+        .gap(6.0)
+        .center()
+        .child(
+            label(title.to_owned(), st::HEADER_SMALL, p.text)
+                .wrap()
+                .key(format!("{key}-title")),
+        );
+    if !body.is_empty() {
+        c = c.child(
+            label(body.to_owned(), st::BODY, p.text_secondary)
+                .wrap()
+                .key(format!("{key}-body")),
+        );
+    }
+    c
+}
+
+fn enter_link_button(chat: &Chat, k: &Kit) -> El {
+    Button::new("Enter invite code or link")
+        .variant(ButtonVariant::Ghost)
+        .disabled(!chat.can_change_rooms())
+        .on_press(|s: &mut RiverApp| s.chat.discover_enter_link())
+        .build(k)
+        .key("discover-enter-link")
+}
+
+fn chip(tag: &str, on: bool, p: &Palette) -> El {
+    let toggle = tag.to_owned();
+    let (ink, line, fill) = if on {
+        (p.accent, p.accent, Some(p.accent_soft))
+    } else {
+        (p.text_muted, p.line_strong, None)
+    };
+    let mut c = row()
+        .key(format!("discover-tag-{tag}"))
+        .role("switch")
+        .checked(on)
+        .label(tag.to_owned())
+        .focusable(true)
+        .h(24.0)
+        .px(10.0)
+        .radius(12.0)
+        .center()
+        .border(1.0, line)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.surface_hover)
+        .on_press(move |s: &mut RiverApp| s.chat.discover_toggle_tag(&toggle))
+        .child(label(tag.to_owned(), st::SMALL, ink));
+    if let Some(f) = fill {
+        c = c.fill(f);
+    }
+    c
+}
+
+fn small_tag(text: String, p: &Palette) -> El {
+    row()
+        .h(20.0)
+        .px(8.0)
+        .radius(10.0)
+        .center()
+        .border(1.0, p.line)
+        .child(label(text, st::SMALL, p.text_muted))
+}
+
+/// One listed room. Its title and snippet are Atlas's, said so under each.
+fn card(hit: &RoomHit, member: bool, p: &Palette) -> El {
+    let owner = hit.owner_key.clone();
+    let mut title = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        label(hit.title.clone(), st::ROOM_STRONG, p.text)
+            .wrap()
+            .w_full()
+            .key(format!("discover-card-title-{}", hit.owner_key)),
+    );
+    title = title.child(label(LISTED_NAME, st::SMALL, p.text_muted));
+    let mut side = col().gap(4.0);
+    if hit.featured {
+        side = side.child(
+            row()
+                .h(20.0)
+                .px(8.0)
+                .radius(10.0)
+                .center()
+                .fill(p.accent_soft)
+                .child(label("Featured", st::SMALL, p.accent))
+                .key(format!("discover-card-featured-{}", hit.owner_key)),
+        );
+    }
+    if member {
+        side = side.child(label("In your list", st::SMALL, p.text_muted));
+    }
+    if let Some(note) = availability_note(hit.availability) {
+        side = side.child(
+            label(note, st::SMALL, p.text_muted)
+                .key(format!("discover-card-unavailable-{}", hit.owner_key)),
+        );
+    }
+    let mut c = col()
+        .key(format!("discover-card-{}", hit.owner_key))
+        .role("button")
+        .label(hit.title.clone())
+        .focusable(true)
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(p.surface)
+        .border(1.0, p.line)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.surface_hover)
+        .on_press(move |s: &mut RiverApp| s.chat.discover_choose(&owner))
+        .child(row().w_full().gap(8.0).child(title).child(side));
+    if !hit.snippet.is_empty() {
+        c = c
+            .child(
+                label(hit.snippet.clone(), st::BODY, p.text)
+                    .wrap()
+                    .w_full()
+                    .key(format!("discover-card-snippet-{}", hit.owner_key)),
+            )
+            .child(label(
+                attribution(hit.snippet_source),
+                st::SMALL,
+                p.text_muted,
+            ));
+    }
+    if !hit.tags.is_empty() {
+        c = c.child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .flex_wrap()
+                .children(hit.tags.iter().map(|t| small_tag(t.clone(), p))),
+        );
+    }
+    c
+}
+
+pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<El>) {
+    if !chat.discover.open {
+        return;
+    }
+    let p = st::palette();
+    let index = &chat.discover.index;
+    let mut body = DialogSpec::new("discover", "Discover rooms", |s: &mut RiverApp| {
+        s.chat.close_discover()
+    })
+    .body_key("discover-body")
+    .width(560.0);
+    match shown(index) {
+        Pane::Loading => {
+            body = body.child(notice("discover-loading", LOADING_TITLE, LOADING_BODY, &p));
+        }
+        Pane::Error(message) => {
+            body = body.child(dk::notice(
+                dk::NoticeKind::Warning,
+                "discover-error",
+                vec![
+                    label(message, st::BODY, p.text).wrap().w_full(),
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut RiverApp| s.chat.discover_retry())
+                        .build(k)
+                        .key("discover-retry"),
+                ],
+            ));
+        }
+        Pane::Empty => {
+            body = body
+                .child(notice("discover-empty", EMPTY_TITLE, LINK_HINT, &p))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .child(enter_link_button(chat, k)),
+                );
+        }
+        Pane::Hidden => {
+            body = body
+                .child(notice("discover-hidden", HIDDEN_TITLE, LINK_HINT, &p))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .child(enter_link_button(chat, k)),
+                );
+        }
+        Pane::List(hits) => {
+            let search = row()
+                .key("discover-search-row")
+                .role("search")
+                .label("Search rooms")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&rune_kit::glyphs::SEARCH, 15.0).color(p.text_muted))
+                .child(
+                    TextInput::new(&chat.discover.query)
+                        .placeholder("Search rooms")
+                        .width(None)
+                        .on_edit(|s: &mut RiverApp| &mut s.chat.discover.query)
+                        .build(k)
+                        .key("discover-search")
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            body = body.child(search);
+            let chips = tag_chips(hits);
+            if !chips.is_empty() {
+                body = body.child(
+                    row()
+                        .key("discover-tags")
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .children(chips.iter().map(|t| {
+                            let on = chat.discover.tags.iter().any(|s| s.eq_ignore_ascii_case(t));
+                            chip(t, on, &p)
+                        })),
+                );
+            }
+            let list = chat.discover_shown();
+            if list.is_empty() {
+                body = body.child(
+                    label(NO_MATCH, st::BODY, p.text_muted)
+                        .key("discover-no-match")
+                        .wrap()
+                        .w_full(),
+                );
+            } else {
+                let cards =
+                    col()
+                        .key("discover-list")
+                        .w_full()
+                        .gap(10.0)
+                        .children(list.iter().map(|h| {
+                            let member = chat.rooms().iter().any(|r| r.key == h.owner_key);
+                            card(h, member, &p)
+                        }));
+                body = body.child(
+                    cards
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .max_h((win_h - 260.0).max(200.0))
+                        .scroll_bar(k),
+                );
+            }
+        }
+    }
+    body.footer(dk::close_footer(k, "discover-close", |s: &mut RiverApp| {
+        s.chat.close_discover()
+    }))
+    .build(k, layer);
+}
+
+/// Listings for the scenes: two rooms anyone could join, one of them featured, one Atlas could
+/// not reach lately, and one whose owner key is an example room's (so it is in the list).
+pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
+    use river_discover::atlas::{Availability, TextSource};
+    let hit = |owner: &str, title: &str, snippet: &str, tags: &[&str]| RoomHit {
+        owner_key: owner.to_owned(),
+        subject_id: owner.to_owned(),
+        title: title.to_owned(),
+        snippet: snippet.to_owned(),
+        snippet_source: Some(TextSource::Curator),
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        featured: false,
+        added_at: 0,
+        availability: Availability::Live,
+        last_verified_at: Some(1),
+        landing: Some("general".to_owned()),
+        has_adult_sections: Some(false),
+        config_version: None,
+    };
+    let mut open = hit(
+        "6MpL9vJ2k1cQw8rT5yZ3nB7xH4dF2aS9uE1oG6iK8mN",
+        "Freenet Official",
+        "Questions, news and help with Freenet and River.",
+        &["freenet", "help"],
+    );
+    open.featured = true;
+    let mut garden = hit(
+        "9QwE2rT6yU1iO5pA8sD3fG7hJ4kL2zX6cV9bN1mQ3wE",
+        "Slow Gardening",
+        "Seeds, soil and patience.",
+        &["hobby", "chat"],
+    );
+    garden.snippet_source = Some(TextSource::Llm);
+    let mut far = hit(
+        "3ZxC5vB8nM2aS6dF9gH1jK4lQ7wE3rT6yU9iO2pA5sD",
+        "Local History",
+        "Old maps and the stories behind them.",
+        &["history"],
+    );
+    far.availability = Availability::Unreachable;
+    let member = hit(
+        member_key,
+        "Town Square",
+        "A room you are already in.",
+        &["chat"],
+    );
+    vec![open, garden, far, member]
+}

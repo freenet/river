@@ -1,0 +1,404 @@
+//! The Discover rooms dialog driven headlessly: the button, a list read by the real reader from
+//! a signed fixture index, the empty and failed states, and joining from a card.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use freenet_stdlib::prelude::ContractInstanceId;
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+use river_discover::atlas::fixtures::{build, params, pointer_record, room, sk};
+use river_discover::view::{EMPTY_TITLE, ERROR_MESSAGE, HIDDEN_TITLE, NO_MATCH};
+use river_discover::{DiscoverIndex, POINTER_APP_ID, Session, Unavailable, index_id};
+
+use super::discover::{DiscoverHost, card_link};
+use super::{DialogKind, JoinPreview};
+use crate::discover::{Incoming, Transport, Worker};
+use crate::rooms::Action;
+use crate::{RiverApp, Setup, WINDOW_SIZE, view};
+
+const INDEX_HASH: [u8; 32] = [7; 32];
+
+// ---- a node scripted from fixtures ---------------------------------------------------------
+
+/// Answers the pointer with a record signed by fixture key 5 naming [`INDEX_HASH`], and the
+/// index it names with `index` (`None`: the index is not found). `down`: nothing is sent or
+/// answered at all.
+struct Scripted {
+    index: Option<Vec<u8>>,
+    down: bool,
+    queue: Vec<Incoming>,
+    gets: Arc<Mutex<Vec<(ContractInstanceId, bool)>>>,
+}
+
+fn pointer_id() -> ContractInstanceId {
+    freenet_migrate::PointerResolver::new(
+        &sk(5).verifying_key(),
+        POINTER_APP_ID,
+        freenet_migrate::PointerFloor::never_resolved(),
+    )
+    .unwrap()
+    .pointer_id()
+}
+
+fn fixture_index_id() -> ContractInstanceId {
+    index_id(&INDEX_HASH, &params())
+}
+
+impl Transport for Scripted {
+    fn get(&mut self, id: ContractInstanceId, subscribe: bool) -> bool {
+        self.gets.lock().unwrap().push((id, subscribe));
+        if self.down {
+            return false;
+        }
+        if id == pointer_id() {
+            self.queue.push(Incoming::State(
+                id,
+                pointer_record(&sk(5), POINTER_APP_ID, 1, INDEX_HASH),
+            ));
+        } else if id == fixture_index_id() {
+            self.queue.push(match &self.index {
+                Some(b) => Incoming::State(id, b.clone()),
+                None => Incoming::NotFound(id),
+            });
+        }
+        true
+    }
+    fn recv(&mut self, _wait: Duration) -> Option<Incoming> {
+        (!self.queue.is_empty()).then(|| self.queue.remove(0))
+    }
+    fn close(&mut self) {
+        self.queue.clear();
+    }
+}
+
+type Views = Arc<Mutex<Vec<DiscoverIndex>>>;
+
+fn worker(index: Option<Vec<u8>>, down: bool) -> (Worker, Views) {
+    let views: Views = Arc::default();
+    let seen = views.clone();
+    let session = Session::new(sk(5).verifying_key(), POINTER_APP_ID, params()).unwrap();
+    let t = Scripted {
+        index,
+        down,
+        queue: Vec::new(),
+        gets: Arc::default(),
+    };
+    let w = Worker::new(
+        session,
+        Box::new(t),
+        Arc::new(move |v| seen.lock().unwrap().push(v)),
+    );
+    (w, views)
+}
+
+/// Open, then answer and run timers until nothing changes, over `secs` of simulated time.
+fn run(w: &mut Worker, secs: u64) {
+    let start = Instant::now();
+    w.open_for_test(start);
+    for tick in 0..=secs * 10 {
+        let now = start + Duration::from_millis(tick * 100);
+        w.fire(now);
+        for _ in 0..4 {
+            w.receive(Duration::ZERO, now);
+        }
+    }
+}
+
+fn last(views: &Views) -> DiscoverIndex {
+    views
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap_or(DiscoverIndex::Loading)
+}
+
+fn signed_index() -> Vec<u8> {
+    let mut a = room(1, 1, "Freenet Official", owner(11));
+    a.snippet = "Questions and help.".into();
+    a.tags = vec!["help".into(), "freenet".into()];
+    a.featured = true;
+    let mut b = room(2, 1, "Slow Gardening", owner(12));
+    b.tags = vec!["hobby".into()];
+    let mut hidden = room(3, 1, "Hidden Unclassified", owner(13));
+    hidden.class = None;
+    river_discover::atlas::fixtures::encode(&build(vec![a, b, hidden]).state)
+}
+
+fn owner(n: u8) -> String {
+    bs58::encode(sk(n).verifying_key().to_bytes()).into_string()
+}
+
+// ---- the window ----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Host {
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl DiscoverHost for Arc<Host> {
+    fn open(&self) {
+        self.calls.lock().unwrap().push("open");
+    }
+    fn close(&self) {
+        self.calls.lock().unwrap().push("close");
+    }
+    fn retry(&self) {
+        self.calls.lock().unwrap().push("retry");
+    }
+}
+
+fn node_app(index: DiscoverIndex) -> (RiverApp, Arc<Host>) {
+    let mut s = RiverApp::detached();
+    s.setup = Setup::Connected {
+        version: "0.2.155".into(),
+    };
+    let mut chat = super::Chat::new(
+        super::Source::Node(super::LinkStatus::Live),
+        Vec::new(),
+        0,
+        0,
+        0,
+    );
+    chat.show_node_rooms(
+        super::example::data().rooms,
+        None,
+        super::LinkStatus::Live,
+        29_000_000,
+    );
+    s.chat = chat;
+    let host = Arc::new(Host::default());
+    s.chat.discover.set_host(Box::new(host.clone()));
+    s.chat.discover.index = index;
+    (s, host)
+}
+
+fn render(state: RiverApp) -> Runtime<RiverApp> {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(state, view, WINDOW_SIZE, env);
+    rt.on_key = crate::spec().on_key;
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn settle(rt: &mut Runtime<RiverApp>) {
+    for i in 0..6 {
+        rt.frame(1.0 + f64::from(i) / 60.0);
+    }
+}
+
+fn press(rt: &mut Runtime<RiverApp>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn shows(rt: &Runtime<RiverApp>, needle: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .any(|t| t.contains(needle))
+}
+
+fn open(index: DiscoverIndex) -> (Runtime<RiverApp>, Arc<Host>) {
+    let (s, host) = node_app(index);
+    let mut rt = render(s);
+    press(&mut rt, "discover-rooms");
+    (rt, host)
+}
+
+// ---- tests ---------------------------------------------------------------------------------
+
+#[test]
+fn the_reader_resolves_the_pointer_and_lists_the_verified_index() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let DiscoverIndex::Ready(hits) = last(&views) else {
+        panic!("not a list: {:?}", last(&views));
+    };
+    let titles: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+    // Safe search leaves the unclassified listing out, as the web UI's reader does.
+    assert_eq!(titles, ["Freenet Official", "Slow Gardening"]);
+}
+
+#[test]
+fn the_button_opens_the_dialog_reading_the_index_and_close_stops_it() {
+    let (s, host) = node_app(DiscoverIndex::Loading);
+    let mut rt = render(s);
+    let button = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("discover-rooms"))
+        .expect("the Discover rooms button");
+    assert_eq!(button.role, "button");
+    assert_eq!(button.label.as_deref(), Some("Discover rooms"));
+    assert!(
+        host.calls.lock().unwrap().is_empty(),
+        "nothing read before it opens"
+    );
+    press(&mut rt, "discover-rooms");
+    assert!(rt.find("discover-dialog").is_some());
+    assert!(rt.find("discover-loading").is_some());
+    press(&mut rt, "discover-close");
+    assert!(rt.find("discover-dialog").is_none());
+    assert_eq!(*host.calls.lock().unwrap(), ["open", "close"]);
+    // Escape closes it too.
+    press(&mut rt, "discover-rooms");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(!rt.state.chat.discover.open);
+}
+
+#[test]
+fn the_list_renders_from_a_fixture_index_and_search_and_chips_narrow_it() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    let (a, b) = (owner(11), owner(12));
+    assert!(rt.find(&format!("discover-card-{a}")).is_some());
+    assert!(rt.find(&format!("discover-card-{b}")).is_some());
+    assert!(rt.find(&format!("discover-card-featured-{a}")).is_some());
+    assert!(shows(&rt, "Questions and help."));
+    // No snippet source in the record: attributed to Atlas, never to the owner.
+    assert!(shows(&rt, "From Atlas"));
+    assert!(!shows(&rt, "Hidden Unclassified"));
+    // A chip narrows to the rooms carrying it, and again shows all when switched off.
+    press(&mut rt, "discover-tag-hobby");
+    assert!(rt.find(&format!("discover-card-{a}")).is_none());
+    assert!(rt.find(&format!("discover-card-{b}")).is_some());
+    press(&mut rt, "discover-tag-hobby");
+    assert!(rt.find(&format!("discover-card-{a}")).is_some());
+    // The search box narrows by title; nothing matching says so.
+    rt.state.chat.discover.query.replace_text("garden");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find(&format!("discover-card-{a}")).is_none());
+    assert!(rt.find(&format!("discover-card-{b}")).is_some());
+    rt.state.chat.discover.query.replace_text("zzz");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("discover-no-match").is_some());
+    assert!(shows(&rt, NO_MATCH));
+}
+
+#[test]
+fn an_empty_or_never_published_index_shows_no_rooms_yet_not_a_failure() {
+    // Verified, with nothing listed.
+    let (mut w, views) = worker(
+        Some(river_discover::atlas::fixtures::encode(
+            &build(vec![]).state,
+        )),
+        false,
+    );
+    run(&mut w, 1);
+    assert_eq!(last(&views), DiscoverIndex::Empty);
+    for index in [
+        last(&views),
+        DiscoverIndex::Unavailable(Unavailable::PointerNeverPublished),
+    ] {
+        let (rt, _) = open(index.clone());
+        assert!(rt.find("discover-empty").is_some(), "{index:?}");
+        assert!(shows(&rt, EMPTY_TITLE), "{index:?}");
+        assert!(rt.find("discover-error").is_none(), "{index:?}");
+        assert!(rt.find("discover-enter-link").is_some());
+    }
+    // Listed, but all hidden by safe search: said so, not "no rooms".
+    let (rt, _) = open(DiscoverIndex::Hidden);
+    assert!(shows(&rt, HIDDEN_TITLE));
+}
+
+#[test]
+fn a_node_that_cannot_be_reached_surfaces_unavailable_with_retry() {
+    let (mut w, views) = worker(None, true);
+    // Nothing is shown but Loading while the first attempts fail quietly.
+    run(&mut w, 30);
+    assert!(
+        views.lock().unwrap().is_empty(),
+        "{:?}",
+        views.lock().unwrap()
+    );
+    run(&mut w, 400);
+    assert_eq!(
+        last(&views),
+        DiscoverIndex::Unavailable(Unavailable::PointerUnreachable)
+    );
+    let (mut rt, host) = open(last(&views));
+    assert!(shows(&rt, ERROR_MESSAGE));
+    press(&mut rt, "discover-retry");
+    assert_eq!(*host.calls.lock().unwrap(), ["open", "retry"]);
+    assert!(
+        rt.find("discover-loading").is_some(),
+        "Retry shows Loading again"
+    );
+}
+
+#[test]
+fn an_index_nobody_has_is_unavailable_not_empty() {
+    let (mut w, views) = worker(None, false);
+    run(&mut w, 400);
+    assert_eq!(
+        last(&views),
+        DiscoverIndex::Unavailable(Unavailable::IndexNotFound)
+    );
+}
+
+#[test]
+fn a_card_opens_the_join_dialog_with_its_link_and_joins_the_room_by_link() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, host) = open(last(&views));
+    let a = owner(11);
+    press(&mut rt, &format!("discover-card-{a}"));
+    assert!(
+        !rt.state.chat.discover.open,
+        "Discover gives way to the join dialog"
+    );
+    assert_eq!(*host.calls.lock().unwrap(), ["open", "close"]);
+    let form = &rt.state.chat.form;
+    assert_eq!(form.open, Some(DialogKind::Join));
+    assert_eq!(form.code.text, card_link(&a));
+    assert!(form.from_discover);
+    assert!(
+        matches!(&form.join, JoinPreview::RoomLink { name: None, target, .. } if *target == a),
+        "{:?}",
+        form.join
+    );
+    assert!(shows(&rt, "the room you picked in Discover"));
+    press(&mut rt, "form-submit");
+    let sent: Vec<Action> = std::mem::take(&mut rt.state.chat.outgoing)
+        .into_iter()
+        .map(|c| c.action)
+        .collect();
+    assert!(
+        sent.iter()
+            .any(|act| matches!(act, Action::JoinByLink { room, .. }
+            if bs58::encode(room.to_bytes()).into_string() == a)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_card_for_a_room_already_in_the_list_opens_it() {
+    let hits = super::discover::example_hits("rust-help");
+    let (mut rt, _) = open(DiscoverIndex::Ready(hits));
+    assert!(shows(&rt, "In your list"));
+    press(&mut rt, "discover-card-rust-help");
+    assert!(!rt.state.chat.discover.open);
+    assert!(
+        rt.state.chat.form.open.is_none(),
+        "no join dialog for a room you have"
+    );
+    assert_eq!(
+        rt.state.chat.room().map(|r| r.key.as_str()),
+        Some("rust-help")
+    );
+}

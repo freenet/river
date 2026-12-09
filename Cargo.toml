@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "common",
+    "discover",
     "ui",
     "cli",
     "contracts/room-contract",

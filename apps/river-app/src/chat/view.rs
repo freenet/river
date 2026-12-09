@@ -81,6 +81,10 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     }
     super::switcher::switcher_dialog(chat, &k, &mut layer);
     super::overview::overview_dialog(chat, &k, &mut layer);
+    {
+        let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
+        super::discover::discover_dialog(chat, win_h, &k, &mut layer);
+    }
     if chat.shortcuts_open {
         let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
         super::shortcuts::shortcuts_dialog(chat, win_h, &k, &mut layer);
@@ -219,6 +223,11 @@ up here too. For an invite-only room, ask a member for an invitation.";
 pub(crate) const ROOM_LINK_JOIN_NOTE: &str = "This is a link to a room, not an invite code. If \
 anyone can join the room, you can join it here: your first message joins you, after your \
 computer solves a short puzzle. For an invite-only room, ask a member for an invitation.";
+
+/// Said for a room picked in Discover (its link is filled in): it is joined here.
+pub(crate) const ROOM_LINK_DISCOVER_NOTE: &str = "This is the room you picked in Discover. If \
+anyone can join it, you can join it here: your first message joins you, after your computer \
+solves a short puzzle. For an invite-only room, ask a member for an invitation.";
 
 /// Whether the join dialog's link names a room not in the list by its key: then it is joined
 /// here, not opened in the browser.
@@ -371,7 +380,11 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 JoinPreview::RoomLink {
                     name: None, target, ..
                 } if crate::rooms::create::room_link_key(target).is_some() => {
-                    body = body.child(note(ROOM_LINK_JOIN_NOTE.to_owned()));
+                    body = body.child(note(if chat.form.from_discover {
+                        ROOM_LINK_DISCOVER_NOTE.to_owned()
+                    } else {
+                        ROOM_LINK_JOIN_NOTE.to_owned()
+                    }));
                 }
                 JoinPreview::RoomLink { name: None, .. } => {
                     body = body.child(note(ROOM_LINK_NOTE.to_owned()));
@@ -564,6 +577,32 @@ fn icon_button(key: &str, name: &str, glyph: &'static rune::Icon, p: &Palette) -
         .child(icon(glyph, 15.0).color(p.text_muted))
 }
 
+/// "Discover rooms" beside Create room in the room list's heading, where the web UI puts it: the
+/// search icon and the words in the link colour, the icon alone in a narrow window. It opens the
+/// Discover dialog, which shows the example build's empty index too.
+fn discover_button(narrow: bool, p: &Palette) -> El {
+    let mut b = row()
+        .key("discover-rooms")
+        .role("button")
+        .label("Discover rooms")
+        .help("Discover public rooms")
+        .h(26.0)
+        .px(6.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .hover(p.surface_hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut RiverApp| {
+            s.chat.open_discover();
+        })
+        .child(icon(&rune_kit::glyphs::SEARCH, 13.0).color(p.accent));
+    if !narrow {
+        b = b.child(label("Discover rooms", st::SMALL_STRONG, p.accent));
+    }
+    b
+}
+
 /// A full-width outlined button, as the rails' footers use.
 fn outlined(key: &str, name: &str, glyph: &'static rune::Icon, h: f32, p: &Palette) -> El {
     row()
@@ -671,6 +710,7 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
         .child(label("Rooms", st::SECTION, p.text_muted))
         .child(spacer())
         .children(super::zoom::badge(chat))
+        .child(discover_button(narrow, p))
         .child(if chat.can_change_rooms() {
             icon_button("create-room", "Create room", &icons::PLUS, p)
                 .help("Create room")
@@ -1134,6 +1174,26 @@ fn no_rooms(chat: &Chat, p: &Palette) -> El {
                 .key("no-rooms-hint")
                 .wrap()
                 .max_w(460.0),
+        )
+        // As the web UI's empty room list offers it: a public room is one way to start.
+        .child(
+            row()
+                .key("no-rooms-discover")
+                .role("button")
+                .label("Discover rooms")
+                .h(34.0)
+                .px(14.0)
+                .gap(8.0)
+                .radius(8.0)
+                .center()
+                .border(1.0, p.line_strong)
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RiverApp| {
+                    s.chat.open_discover();
+                })
+                .child(icon(&rune_kit::glyphs::SEARCH, 14.0).color(p.accent))
+                .child(label("Discover rooms", st::ROOM, p.accent)),
         )
 }
 

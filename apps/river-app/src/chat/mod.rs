@@ -14,6 +14,9 @@ mod conversation;
 mod details;
 mod diagnostics;
 mod dialog_kit;
+pub mod discover;
+#[cfg(test)]
+mod discover_tests;
 pub mod dm_archive;
 pub mod dm_compose;
 pub mod dm_invite;
@@ -167,6 +170,8 @@ pub struct Form {
     pub decoded_hash: Option<u64>,
     /// The room key of the invitation last decoded, so the preview can follow the room list.
     pub decoded_room: Option<String>,
+    /// The join dialog was opened from a Discover card, with that room's link filled in.
+    pub from_discover: bool,
 }
 
 /// What the join dialog makes of the invite code or link typed in it. It holds nothing from the
@@ -228,6 +233,7 @@ impl Default for Form {
             generated_nickname: String::new(),
             decoded_hash: None,
             decoded_room: None,
+            from_discover: false,
         }
     }
 }
@@ -490,6 +496,8 @@ pub struct Chat {
     /// Direct messages: the rail's threads, the open thread and what has been read
     /// ([`dm_view`]).
     pub dm: dm_view::DmUi,
+    /// The Discover rooms dialog ([`discover`]).
+    pub discover: discover::DiscoverUi,
 }
 
 /// Snapshot of which chat dialog, overlay, sub-view, or composer mode is active for stale pop-up
@@ -821,6 +829,7 @@ impl Chat {
             theme_dirty: false,
             shortcuts_open: false,
             dm: Default::default(),
+            discover: Default::default(),
             catching_up: true,
             full_list: false,
             modes: HashMap::new(),
@@ -849,13 +858,16 @@ impl Chat {
 
     pub fn example() -> Self {
         let data = example::data();
-        Chat::new(
+        let mut chat = Chat::new(
             Source::Example,
             data.rooms,
             data.today,
             data.day_zero,
             data.now,
-        )
+        );
+        // Nothing is read from the network here, so Discover has nothing listed.
+        chat.discover.index = river_discover::DiscoverIndex::Empty;
+        chat
     }
 
     /// Test support: mark the first message of room `room` as not yet taken by the node.
@@ -1541,6 +1553,7 @@ impl Chat {
             || self.status.open
             || self.settings.open
             || self.overview
+            || self.discover.open
             || self.shortcuts_open
             || self.link_menu.is_some()
             || self.picker.is_some()
@@ -1565,6 +1578,7 @@ impl Chat {
             self.settings.in_section,
             self.dnd.settings.schedule.is_some(),
             self.overview,
+            self.discover.open,
             self.shortcuts_open,
             self.link_menu.is_some(),
             self.room_menu.is_some(),
