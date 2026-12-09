@@ -363,9 +363,10 @@ args = ["test", "--package", "chat-delegate", "--target-dir", "target/native", "
 # gitignored ui/assets/styles.css ("Asset at /assets/styles.css doesn't
 # exist"). CI's build job generates it in its `cargo make build` step.
 [tasks.test-ui]
-description = "Run river-ui unit tests (default features, example-data,no-sync, and with open-admission-ui off)"
+description = "Run river-ui unit tests (default features, example-data,no-sync, and with open-admission-ui off), and those of the Discover reader it shares with the native app"
 dependencies = ["build-tailwind"]
 script = '''
+cargo test -p river-discover
 cargo test -p river-ui --bins
 cargo test -p river-ui --bins --features example-data,no-sync
 cargo test -p river-ui --bins --no-default-features

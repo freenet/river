@@ -1,0 +1,28 @@
+[package]
+name = "river-discover"
+description = "Reading Atlas's public room index for River's Discover Rooms, shared by the web UI and the native app"
+version.workspace = true
+edition.workspace = true
+license = "LGPL-3.0-only"
+publish = false
+
+# No UI and no network: the web UI (ui/) and the native app (apps/river-app) each wire a
+# `Session` to their own connection. Never a dependency of the room contract or chat delegate.
+
+[features]
+# Builders for signed test indexes and pointer records (test keys only): the web UI's example
+# build and the native app's tests.
+fixtures = []
+
+[dependencies]
+bs58 = "0.5.0"
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+freenet-stdlib.workspace = true
+# The pointer resolver the web UI's generation watch uses; 0.8 is the freenet-stdlib 0.12 line.
+freenet-migrate = "0.8"
+
+[dev-dependencies]
+serde_json = "1"
+blake3.workspace = true

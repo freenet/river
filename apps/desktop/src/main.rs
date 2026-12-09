@@ -244,6 +244,12 @@ fn main() {
                 rooms.update(move |s, tx| s.apply_rooms_from(update, generation, tx))
             },
         );
+        // Atlas's room index for Discover rooms, read only when the dialog opens, through the
+        // node the rooms link uses.
+        let discover_report = handle.clone();
+        let discover = river_app::discover::Reader::for_link(link.clone(), move |view| {
+            discover_report.update(move |s, _| s.chat.discover.set_index(view))
+        });
         let app = RiverApp::attached_at_startup(
             Controller::new(host, handle).with_node(node),
             link,
@@ -253,6 +259,10 @@ fn main() {
         .with_background(for_settings)
         .with_window_shown(!windowless_in.load(std::sync::atomic::Ordering::Acquire));
         let app = app.with_log(Arc::new(diagnostics::DesktopLog::new(log_state)));
+        let app = match discover {
+            Some(reader) => app.with_discover(Box::new(reader)),
+            None => app,
+        };
         match updates {
             Some(updates) => app.with_updates(updates),
             None => app,

@@ -8,7 +8,8 @@ use crate::components::icons::{line_icon, SEARCH_ICON_PATH};
 use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
 use crate::discover_view::{
-    attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN,
+    attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN, EMPTY_TITLE,
+    HIDDEN_TITLE, LINK_HINT, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
 
@@ -118,8 +119,8 @@ pub fn DiscoverPane() -> Element {
                         Pane::Loading => rsx! {
                             Notice {
                                 testid: "discover-loading",
-                                title: "Looking for public rooms",
-                                body: "Asking the network. This can take a few seconds.",
+                                title: LOADING_TITLE,
+                                body: LOADING_BODY,
                             }
                         },
                         Pane::Error(message) => rsx! {
@@ -136,15 +137,15 @@ pub fn DiscoverPane() -> Element {
                         Pane::Empty => rsx! {
                             Notice {
                                 testid: "discover-empty",
-                                title: "Public rooms will appear here soon.",
-                                body: "Have a link to a room? Open it to read and join.",
+                                title: EMPTY_TITLE,
+                                body: LINK_HINT,
                             }
                         },
                         Pane::Hidden => rsx! {
                             Notice {
                                 testid: "discover-hidden",
-                                title: "All listed rooms are hidden by safe search.",
-                                body: "Have a link to a room? Open it to read and join.",
+                                title: HIDDEN_TITLE,
+                                body: LINK_HINT,
                             }
                         },
                         Pane::List(hits) => {
@@ -199,7 +200,7 @@ pub fn DiscoverPane() -> Element {
                                 }
                                 if shown.is_empty() {
                                     p { class: "text-sm text-text-muted py-6 text-center", "data-testid": "discover-no-match",
-                                        "No rooms match your search."
+                                        "{NO_MATCH}"
                                     }
                                 } else {
                                     ul { class: "space-y-3", "data-testid": "discover-list",
@@ -255,7 +256,7 @@ fn Card(hit: RoomHit) -> Element {
                 span { class: "flex items-start justify-between gap-2",
                     span { class: "block min-w-0",
                         span { class: "block text-base font-semibold text-text break-words", "data-testid": "discover-card-title", "{hit.title}" }
-                        span { class: "block text-[11px] text-text-muted", "Name as Atlas listed it" }
+                        span { class: "block text-[11px] text-text-muted", "{LISTED_NAME}" }
                     }
                     span { class: "flex flex-col items-end gap-1 flex-shrink-0",
                         if hit.featured {

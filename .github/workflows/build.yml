@@ -263,6 +263,14 @@ jobs:
       # RIVER_EXPECT_PQ_TESTS: see pq_wire.rs's sentinel test.
       run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
 
+    - name: Test river-discover (Atlas index reader shared by the UI and the native app)
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # The reader's tests (Atlas's golden index, pointer outcomes, retries)
+      # moved here from ui/src/discover_index/ when the native app came to
+      # share it; neither `-p river-ui` run below compiles them.
+      run: cargo test -p river-discover
+
     - name: Test river-ui (UI crate unit tests)
       env:
         RUST_MIN_STACK: 8388608

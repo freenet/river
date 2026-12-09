@@ -543,9 +543,9 @@ pub fn search(state: &IndexState, filter: &RoomFilter) -> Vec<RoomHit> {
 }
 
 /// Builders for tests that need a state signed with keys of their own, and for
-/// the example build's Discover fixtures.
-#[cfg(any(test, all(feature = "example-data", feature = "no-sync")))]
-pub(crate) mod fixtures {
+/// the web UI's example build's Discover fixtures. Test keys only.
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -668,5 +668,25 @@ pub(crate) mod fixtures {
         let mut buf = Vec::new();
         ciborium::ser::into_writer(state, &mut buf).unwrap();
         buf
+    }
+
+    /// A pointer record signed by `sk` for the app `app_id`, naming `code_hash` at `version`:
+    /// what a node serves for the pointer contract.
+    pub fn pointer_record(
+        sk: &SigningKey,
+        app_id: &[u8],
+        version: u32,
+        code_hash: [u8; 32],
+    ) -> Vec<u8> {
+        let pp = freenet_migrate::pointer_params(&sk.verifying_key(), app_id)
+            .expect("a pointer for a valid key");
+        let msg = freenet_migrate::pointer_signing_message(&pp, version, &code_hash);
+        freenet_migrate::PointerRecord {
+            version,
+            code_hash,
+            signature: sk.sign(&msg).to_bytes(),
+        }
+        .encode()
+        .to_vec()
     }
 }
