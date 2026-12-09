@@ -470,8 +470,13 @@ mod tests {
             connect_checked(&path, me + 1),
             Err(SendError::WrongServer)
         ));
-        // A stale socket file nobody listens on (a compositor that crashed).
         drop(listener);
+        // A stale socket file nobody listens on (a compositor that crashed). Not made by dropping
+        // the listener above: a child another test forks at that moment holds a copy of the
+        // listening fd until it execs, so a connect could still succeed and read our pid. A
+        // datagram socket never listens, whoever holds it.
+        std::fs::remove_file(&path).unwrap();
+        drop(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
         assert!(path.exists());
         assert_eq!(display_server_pid(&path), None);
         assert!(matches!(
