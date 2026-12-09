@@ -340,10 +340,11 @@ mod tests {
     }
 
     /// Set in the child [`another_process_serves_the_socket`] starts: the socket to serve.
+    #[cfg(target_os = "linux")]
     const CHILD_SOCKET: &str = "RIVER_TEST_PEER_CHILD_SOCKET";
 
     /// Not a test of its own: the server half of [`another_process_serves_the_socket`], run in
-    /// a child process. Accepts three connections and writes how many bytes they carried.
+    /// a child process. Accepts five connections and writes how many bytes they carried.
     #[cfg(target_os = "linux")]
     #[test]
     fn peer_child_server() {
@@ -352,11 +353,11 @@ mod tests {
         };
         let path = PathBuf::from(path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        // Never outlive a parent that failed before connecting three times.
+        // Never outlive a parent that failed before connecting five times.
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut total = 0usize;
-        for _ in 0..3 {
+        for _ in 0..5 {
             let mut conn = loop {
                 match listener.accept() {
                     Ok((conn, _)) => break conn,
@@ -411,6 +412,9 @@ mod tests {
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while UnixStream::connect(&path).is_err() {
+            if let Ok(Some(status)) = child.0.try_wait() {
+                panic!("the child server exited before listening: {status}");
+            }
             assert!(std::time::Instant::now() < deadline, "child never listened");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -422,6 +426,12 @@ mod tests {
             connect_checked(&path, me),
             Err(SendError::WrongServer)
         ));
+        // And the callers that write: neither sends anything to it.
+        assert_eq!(
+            crate::hyprland::focus_own_window(&path, me),
+            Outcome::NotOurs
+        );
+        assert_eq!(crate::sway::focus_own_window(&path, me), Outcome::NotOurs);
         assert!(child.0.wait().unwrap().success(), "the child server failed");
         let bytes = std::fs::read_to_string(path.with_extension("bytes")).unwrap();
         assert_eq!(

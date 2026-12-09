@@ -218,6 +218,20 @@ mod tests {
         assert_eq!(r, Outcome::NotOurs);
         assert_eq!(calls, 1);
 
+        // Ours refused the Lua form, then the socket changed hands: still ours that refused, so
+        // the generic fallback runs rather than another compositor being asked.
+        let mut calls = 0;
+        let r = focus_with(7, |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok("Invalid dispatcher".into())
+            } else {
+                Err(SendError::WrongServer)
+            }
+        });
+        assert_eq!(r, Outcome::Refused("Invalid dispatcher".into()));
+        assert_eq!(calls, 2);
+
         // Sent but unanswered: Hyprland may still focus, so this is not a refusal, and the
         // other form is not sent on top of it.
         let mut calls = 0;

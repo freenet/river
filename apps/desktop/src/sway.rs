@@ -115,6 +115,7 @@ pub(crate) fn focus_own_window(socket: &Path, display_server: i32) -> Outcome {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     /// The fake servers run in this process, so it is their server pid.
     fn me() -> i32 {
         std::process::id() as i32
@@ -154,6 +155,7 @@ mod tests {
         assert_eq!(socket_from(Some("/nonexistent/sway-ipc.sock")), None);
     }
 
+    #[cfg(target_os = "linux")]
     /// A fake sway: reads one framed command, answers, and (like sway) keeps the connection open.
     fn fake_sway(
         name: &str,
@@ -209,6 +211,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[cfg(target_os = "linux")]
     /// A server that reads the command and answers raw bytes.
     fn raw_server(name: &str, reply: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
         let dir = std::env::temp_dir().join(format!("river-sway-{name}-{}", std::process::id()));
