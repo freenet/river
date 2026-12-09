@@ -33,7 +33,7 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
 use river_discover::atlas::RoomHit;
 use river_discover::view::{
     EMPTY_TITLE, HIDDEN_TITLE, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
-    attribution, availability_note, narrow, pane, tag_chips,
+    attribution, availability_note, narrowed, pane, tag_chips,
 };
 use river_discover::{DiscoverIndex, Unavailable};
 
@@ -50,6 +50,9 @@ pub const LINK_HINT: &str = "Have a link to a room? Enter it to join.";
 /// The most cards the list lays out at once. Atlas may list up to 20,000 rooms; past this the
 /// search box finds the rest, and the list says so.
 pub const MAX_CARDS: usize = 100;
+
+/// The most tag chips offered: the most listed ones, plus any switched on.
+pub const MAX_CHIPS: usize = 30;
 
 /// What reads the index for the dialog ([`crate::discover::Reader`] in the app).
 pub trait DiscoverHost {
@@ -149,14 +152,16 @@ impl Chat {
         }
     }
 
-    /// The error pane's Retry: read again from the pointer.
+    /// The error pane's Retry: read again from the pointer. With no reader there is nothing
+    /// to read with, and the error stays.
     pub fn discover_retry(&mut self) {
+        let Some(h) = &self.discover.host else {
+            return;
+        };
         if matches!(self.discover.index, DiscoverIndex::Unavailable(_)) {
             self.discover.index = DiscoverIndex::Loading;
         }
-        if let Some(h) = &self.discover.host {
-            h.retry();
-        }
+        h.retry();
     }
 
     /// Switch a tag chip on or off.
@@ -172,14 +177,26 @@ impl Chat {
 
     /// The hits the dialog lists now: the index's, narrowed by the search box and the chips,
     /// one per room (a card's key is its room's).
-    pub fn discover_shown(&self) -> Vec<RoomHit> {
+    pub fn discover_shown(&self) -> Vec<&RoomHit> {
         let mut hits = match shown(&self.discover.index) {
-            Pane::List(hits) => narrow(hits, &self.discover.query.text, &self.discover.tags),
+            Pane::List(hits) => narrowed(hits, &self.discover.query.text, &self.discover.tags),
             _ => Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| seen.insert(h.owner_key.clone()));
+        hits.retain(|h| seen.insert(h.owner_key.as_str()));
         hits
+    }
+
+    /// The chips offered: the [`MAX_CHIPS`] most listed tags, and any switched on besides.
+    pub fn discover_chips(&self, hits: &[RoomHit]) -> Vec<String> {
+        let mut chips = tag_chips(hits);
+        let rest = chips.split_off(chips.len().min(MAX_CHIPS));
+        for t in rest {
+            if self.discover.tags.iter().any(|s| same_tag(s, &t)) {
+                chips.push(t);
+            }
+        }
+        chips
     }
 
     /// A card was pressed: a room in the list opens; another is offered in the join dialog,
@@ -436,7 +453,7 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                         .min_w(0.0),
                 );
             body = body.child(search);
-            let chips = tag_chips(hits);
+            let chips = chat.discover_chips(hits);
             if !chips.is_empty() {
                 body = body.child(
                     row()

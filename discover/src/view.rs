@@ -77,15 +77,21 @@ pub fn availability_note(a: Availability) -> Option<&'static str> {
 /// The tags to offer as chips: each tag once (compared without case), most
 /// listed first, then alphabetical.
 pub fn tag_chips(hits: &[RoomHit]) -> Vec<String> {
+    // Indexed by the folded tag, so a large index costs one pass, not one pass
+    // per distinct tag; the first spelling seen is the one shown.
     let mut counts: Vec<(String, String, usize)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for tag in hits.iter().flat_map(|h| h.tags.iter()) {
         let lower = tag.to_lowercase();
         if lower.is_empty() {
             continue;
         }
-        match counts.iter_mut().find(|(l, _, _)| *l == lower) {
-            Some((_, _, n)) => *n += 1,
-            None => counts.push((lower, tag.clone(), 1)),
+        match at.get(&lower) {
+            Some(&i) => counts[i].2 += 1,
+            None => {
+                at.insert(lower.clone(), counts.len());
+                counts.push((lower, tag.clone(), 1));
+            }
         }
     }
     counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
@@ -108,6 +114,11 @@ fn score(h: &RoomHit, q: &str) -> u8 {
 /// carrying every selected tag. The input order (featured first) is kept;
 /// with text, better matches (title, then tag, then snippet) come first.
 pub fn narrow(hits: &[RoomHit], text: &str, tags: &[String]) -> Vec<RoomHit> {
+    narrowed(hits, text, tags).into_iter().cloned().collect()
+}
+
+/// [`narrow`], borrowing the hits rather than copying them.
+pub fn narrowed<'a>(hits: &'a [RoomHit], text: &str, tags: &[String]) -> Vec<&'a RoomHit> {
     let q = text.trim().to_lowercase();
     let wanted: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
     let mut scored: Vec<(u8, &RoomHit)> = hits
@@ -128,7 +139,7 @@ pub fn narrow(hits: &[RoomHit], text: &str, tags: &[String]) -> Vec<RoomHit> {
         .collect();
     // Stable: equal scores keep Atlas's order.
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    scored.into_iter().map(|(_, h)| h.clone()).collect()
+    scored.into_iter().map(|(_, h)| h).collect()
 }
 
 #[cfg(test)]

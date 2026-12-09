@@ -581,6 +581,11 @@ impl Chat {
         std::mem::swap(&mut self.dnd, &mut old.dnd);
         std::mem::swap(&mut self.private_previews, &mut old.private_previews);
         std::mem::swap(&mut self.previews_dirty, &mut old.previews_dirty);
+        // The Discover reader is not the node's: it reaches whichever node the link uses at
+        // its next connection (it closes on close). Its index is Atlas's signed list, the same
+        // from any node, and kept so a reopen that finds it unchanged still shows it.
+        old.close_discover();
+        std::mem::swap(&mut self.discover, &mut old.discover);
     }
 
     /// The appearance to save, once, if it changed since the last call.

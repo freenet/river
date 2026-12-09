@@ -342,6 +342,21 @@ struct ReaderInner {
     report: Arc<dyn Fn(DiscoverIndex) + Send + Sync>,
 }
 
+/// Held by the reader thread: if it panics, the dialog is told Discover is unavailable (with
+/// Retry, which then says so again) instead of staying on "Looking for public rooms".
+struct Gone(Arc<dyn Fn(DiscoverIndex) + Send + Sync>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            crate::diag!("river: the discover thread stopped");
+            (self.0)(DiscoverIndex::Unavailable(
+                river_discover::Unavailable::PointerUnreachable,
+            ));
+        }
+    }
+}
+
 impl Reader {
     /// A reader of Atlas's real index through `transport`, handing every view it reaches to
     /// `report` (from its thread). `None` if this build's Atlas trust anchor is unusable.
@@ -412,10 +427,13 @@ impl Reader {
         };
         let (t, rx) = channel();
         let _ = t.send(c);
+        let gone = Gone(self.inner.report.clone());
         match std::thread::Builder::new()
             .name("river-discover".into())
-            .spawn(move || worker.run(rx))
-        {
+            .spawn(move || {
+                let _gone = gone;
+                worker.run(rx);
+            }) {
             Ok(_) => *tx = Some(t),
             Err(e) => {
                 crate::diag!(

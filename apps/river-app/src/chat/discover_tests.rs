@@ -64,8 +64,13 @@ impl Transport for Scripted {
         }
         true
     }
-    fn recv(&mut self, _wait: Duration) -> Option<Incoming> {
-        (!self.queue.is_empty()).then(|| self.queue.remove(0))
+    fn recv(&mut self, wait: Duration) -> Option<Incoming> {
+        if self.queue.is_empty() {
+            // As a socket waits: the reader thread must not spin on an idle transport.
+            std::thread::sleep(wait);
+            return None;
+        }
+        Some(self.queue.remove(0))
     }
     fn close(&mut self) {
         self.queue.clear();
@@ -525,11 +530,25 @@ fn a_chip_and_its_filter_fold_case_alike() {
     rt.invalidate();
     settle(&mut rt);
     assert!(rt.find(&format!("discover-card-{}", owner(12))).is_none());
+    let border = |rt: &Runtime<RiverApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.border_color)
+    };
+    assert_ne!(
+        border(&rt, "discover-tag-Ödland_Wild"),
+        border(&rt, "discover-tag-chat"),
+        "the chip shows as on"
+    );
     press(&mut rt, "discover-tag-Ödland_Wild");
+    // One press switches it off, not on a second time under the chip's spelling.
     assert!(
         rt.state.chat.discover.tags.is_empty(),
-        "and switches it off"
+        "{:?}",
+        rt.state.chat.discover.tags
     );
+    assert!(rt.find(&format!("discover-card-{}", owner(12))).is_some());
 }
 
 #[test]
@@ -565,6 +584,7 @@ fn a_long_index_lays_out_a_page_of_cards_and_says_how_to_find_the_rest() {
             let mut h = base.clone();
             h.owner_key = format!("room{i}");
             h.title = format!("Room {i}");
+            h.tags = vec![format!("tag{i}")];
             h
         })
         .collect();
@@ -578,7 +598,103 @@ fn a_long_index_lays_out_a_page_of_cards_and_says_how_to_find_the_rest() {
                 .is_some_and(|k| k.starts_with("discover-card-room") && !k.contains("-title"))
         })
         .count();
-    assert!(cards <= super::discover::MAX_CARDS, "{cards}");
+    assert_eq!(cards, super::discover::MAX_CARDS);
+    let chips = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("discover-tag-"))
+        })
+        .count();
+    assert_eq!(
+        chips,
+        super::discover::MAX_CHIPS,
+        "one tag per room, capped"
+    );
     assert!(rt.find("discover-more").is_some());
     assert!(shows(&rt, &format!("of {n} rooms")));
+}
+
+#[test]
+fn one_card_per_room_when_atlas_lists_a_room_twice() {
+    // The shared reader keeps one listing per room already; the dialog does not rely on it,
+    // since a card's element key is its room's.
+    let mut hits = super::discover::example_hits("none");
+    let mut twice = hits[0].clone();
+    twice.owner_key = owner(11);
+    let mut again = twice.clone();
+    again.title = "Second listing".into();
+    hits = vec![twice, again];
+    let (rt, _) = open(DiscoverIndex::Ready(hits));
+    let key = format!("discover-card-{}", owner(11));
+    let cards = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some(key.as_str()))
+        .count();
+    assert_eq!(cards, 1);
+}
+
+/// A node connection whose reads fail in a way the reader does not expect.
+struct Panicking;
+
+impl Transport for Panicking {
+    fn get(&mut self, _: ContractInstanceId, _: bool) -> bool {
+        true
+    }
+    fn recv(&mut self, _: Duration) -> Option<Incoming> {
+        panic!("a reader thread that dies (expected by this test)");
+    }
+    fn close(&mut self) {}
+}
+
+#[test]
+fn a_reader_thread_that_dies_says_discover_is_unavailable() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let session = Session::new(sk(5).verifying_key(), POINTER_APP_ID, params()).unwrap();
+    let reader = crate::discover::Reader::with_session(session, Box::new(Panicking), move |v| {
+        let _ = tx.send(v);
+    });
+    let unavailable = DiscoverIndex::Unavailable(Unavailable::PointerUnreachable);
+    reader.open();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)),
+        Ok(unavailable.clone())
+    );
+    // Its Retry finds no thread, and says so again rather than showing Loading for good.
+    reader.retry();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(unavailable));
+}
+
+#[test]
+fn with_no_reader_retry_keeps_the_error() {
+    let (mut s, _) = node_app(DiscoverIndex::Loading);
+    s.chat.discover = super::discover::DiscoverUi::default();
+    let mut rt = render(s);
+    press(&mut rt, "discover-rooms");
+    press(&mut rt, "discover-retry");
+    assert!(rt.find("discover-error").is_some());
+    assert!(rt.find("discover-loading").is_none());
+}
+
+#[test]
+fn a_change_of_node_keeps_the_reader_and_its_list() {
+    let (old_app, host) = node_app(DiscoverIndex::Ready(super::discover::example_hits("x")));
+    let mut old = old_app.chat;
+    assert!(old.open_discover());
+    // As `RiverApp::apply_node` replaces the chat for another node.
+    let mut chat = super::Chat::new(
+        super::Source::Node(super::LinkStatus::Loading),
+        Vec::new(),
+        0,
+        0,
+        0,
+    );
+    chat.keep_device_settings(&mut old);
+    assert!(!chat.discover.open);
+    assert!(chat.open_discover());
+    assert_eq!(*host.calls.lock().unwrap(), ["open", "close", "open"]);
+    assert!(matches!(chat.discover.index, DiscoverIndex::Ready(_)));
 }
