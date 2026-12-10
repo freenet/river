@@ -10400,13 +10400,17 @@ fn a_search_result_draws_the_authors_tag() {
         .replace_text("hi there");
     rt.invalidate();
     settle(&mut rt);
-    assert!(rt.find("search-row-0").is_some());
+    // The rows' own labels: the same names are drawn in the conversation behind the panel.
+    let rows: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("search-row-")))
+        .filter_map(|e| e.label)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
     for tag in [&a, &b] {
-        assert!(
-            shows(&rt, &format!("Moralchad \u{b7} {tag}")),
-            "{tag}: {:?}",
-            texts(&rt)
-        );
+        let want = format!("Moralchad \u{b7} {tag}: hi there");
+        assert!(rows.iter().any(|r| *r == want), "{want}: {rows:?}");
     }
 }
 
