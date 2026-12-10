@@ -4818,11 +4818,12 @@ fn MessageGroupComponent(
                                                 title: "Member ID: {author_id}",
                                                 onclick: open_author_info,
                                                 "{group.author_name}"
-                                                // Member-ID tag when another member's name
-                                                // looks the same (freenet/river#1213).
-                                                if let Some(tag) = group.author_tag.as_deref() {
-                                                    {crate::components::members::member_id_tag("message-author-id-tag", tag)}
-                                                }
+                                            }
+                                            // Member-ID tag when another member's name
+                                            // looks the same (freenet/river#1213). Beside
+                                            // the name, not in it, as in the member list.
+                                            if let Some(tag) = group.author_tag.as_deref() {
+                                                {crate::components::members::member_id_tag("message-author-id-tag", tag)}
                                             }
                                             // Role tags. The owner tag reads the room's
                                             // owner id, the same fact as the member
