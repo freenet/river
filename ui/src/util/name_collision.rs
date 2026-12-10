@@ -1298,20 +1298,47 @@ mod tests {
             match (open, semi) {
                 (Some(o), Some(sc)) if sc < o => rest = &rest[sc + 1..],
                 (Some(o), _) => {
-                    let mut depth = 0usize;
-                    let mut end = rest.len();
-                    for (k, c) in rest[o..].char_indices() {
-                        match c {
-                            '{' => depth += 1,
-                            '}' => {
+                    // Braces inside string and char literals (`"map(|e|{"`,
+                    // `'}'`, `r#"{"#`) are not counted, or the item would end
+                    // in the wrong place. Delimiters are ASCII, so bytes do.
+                    let b = rest[o..].as_bytes();
+                    let (mut i, mut depth, mut end) = (0, 0usize, rest.len());
+                    while i < b.len() {
+                        match b[i] {
+                            b'"' => {
+                                i += 1;
+                                while i < b.len() && b[i] != b'"' {
+                                    i += if b[i] == b'\\' { 2 } else { 1 };
+                                }
+                            }
+                            b'r' if b.get(i + 1) == Some(&b'#') => {
+                                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                                if b.get(i + 1 + hashes) == Some(&b'"') {
+                                    let close = format!("\"{}", "#".repeat(hashes));
+                                    let from = i + 2 + hashes;
+                                    i = rest[o + from..]
+                                        .find(&close)
+                                        .map_or(b.len(), |at| from + at + close.len() - 1);
+                                }
+                            }
+                            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                                i += 2;
+                                while i < b.len() && b[i] != b'\'' {
+                                    i += 1;
+                                }
+                            }
+                            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+                            b'{' => depth += 1,
+                            b'}' => {
                                 depth -= 1;
                                 if depth == 0 {
-                                    end = o + k + 1;
+                                    end = o + i + 1;
                                     break;
                                 }
                             }
                             _ => {}
                         }
+                        i += 1;
                     }
                     rest = &rest[end..];
                 }
@@ -1333,6 +1360,10 @@ mod tests {
     fn production_code_drops_comments_and_test_items() {
         let src = "fn a() { tagged(x) }\n// tagged(y)\n#[cfg(test)]\nmod tests { fn t() { tagged(z) { } } }\n#[cfg(test)]\nuse q::tagged;\nfn b() {}";
         assert_eq!(production_code(src), "fna(){tagged(x)}fnb(){}");
+        // A brace in a test's string or char literal does not end the item early
+        // or late, so code after it is still read.
+        let src = "#[cfg(test)]\nmod tests { fn t() { f(\"map(|e|{\"); g('}', '\"', '\\''); h(\"\\\"\"); k(r#\"}\"{\"#); } }\nfn c() { tagged(w) }";
+        assert_eq!(production_code(src), "fnc(){tagged(w)}");
     }
 
     /// The source files the surfaces below live in, by short name.
