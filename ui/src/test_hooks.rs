@@ -1182,15 +1182,31 @@ pub fn install_test_hooks() {
 
     set_hook(
         "appendMessage",
-        // Resolves once the message is in the room's state, so a spec that
-        // appends many in a row waits on the appends themselves, not on a
-        // wall-clock budget that a loaded machine overruns (#1215).
+        // Resolves once the message is in the room's STATE (its row renders
+        // after, so a spec still waits for the row). A spec that appends many
+        // in a row so waits on the appends themselves, not on a wall-clock
+        // budget that a loaded machine overruns (#1215). Rejects when there is
+        // no current room to append to, so the await fails at the call.
         Closure::<dyn FnMut(String) -> js_sys::Promise>::new(move |text: String| {
-            js_sys::Promise::new(&mut |resolve, _reject| {
+            js_sys::Promise::new(&mut |resolve, reject| {
+                // The executor is an FnMut that may run again, so it hands the
+                // deferred closure its own copy of `text` rather than moving it.
                 let text = text.clone();
                 crate::util::defer(move || {
-                    deliver([(text, Delivery::Append)]);
-                    let _ = resolve.call0(&JsValue::NULL);
+                    let mut appended = false;
+                    with_current_room_mut(|room, room_key| {
+                        push_test_message(room, room_key, text, Delivery::Append);
+                        prune_to_cap(room);
+                        appended = true;
+                    });
+                    if appended {
+                        let _ = resolve.call0(&JsValue::NULL);
+                    } else {
+                        let _ = reject.call1(
+                            &JsValue::NULL,
+                            &JsValue::from_str("__riverTest.appendMessage: no current room"),
+                        );
+                    }
                 });
             })
         })
