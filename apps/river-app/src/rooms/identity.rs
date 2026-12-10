@@ -86,6 +86,37 @@ fn plain(s: &str, max: usize) -> String {
     out
 }
 
+/// The first line of every identity token.
+const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What Import says about pasted text that is not an identity token, instead of the decoder's
+/// Base58 error (freenet/river#1218; the web UI's words).
+pub const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
+     A token starts with the line -----BEGIN RIVER IDENTITY-----.";
+
+/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin alphabet).
+const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Whether pasted text could be an identity token, as the web UI's `could_be_identity_token`
+/// decides: it has the `-----BEGIN RIVER IDENTITY-----` line, or the lines the decoder keeps
+/// (trimmed, not empty, not a `-----` armor line) are all base58, since the decoder takes a
+/// bare token with the armor left off. A sentence (such as an old Export error copied by
+/// mistake) is not a token.
+pub fn could_be_identity_token(pasted: &str) -> bool {
+    if pasted
+        .lines()
+        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
+    {
+        return true;
+    }
+    pasted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .flat_map(str::chars)
+        .all(|c| BASE58_ALPHABET.contains(c))
+}
+
 /// Read and check a pasted token. The error is what the screen says (the web UI's
 /// "Invalid token: ..."), bounded and with nothing the token could use to draw on the screen.
 ///
@@ -100,6 +131,9 @@ pub fn parse_token(pasted: &str) -> Result<IdentityExport, String> {
     }
     if pasted.len() > MAX_TOKEN_LEN {
         return Err("Invalid token: it is far longer than an identity token.".into());
+    }
+    if !could_be_identity_token(pasted) {
+        return Err(NOT_AN_IDENTITY_TOKEN.into());
     }
     let export = IdentityExport::from_armored_string(pasted)
         .map_err(|e| format!("Invalid token: {}", plain(&e, 160)))?;
@@ -246,6 +280,14 @@ pub fn room_key(owner: &VerifyingKey) -> String {
     bs58::encode(owner.to_bytes()).into_string()
 }
 
+/// Why a newcomer gets no export token (the web UI's words, freenet/river#1218).
+pub const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
+     newcomer here. You can export your identity once a member sponsors you.";
+
+/// Why someone the room does not list as a member gets no export token (the web UI's words).
+pub const EXPORT_NO_MEMBERSHIP: &str =
+    "Cannot export: this room does not list you as a member right now.";
+
 /// The export token for `room`, as the web UI's export dialog builds it, or why there is none.
 pub fn export_token(room: &LiveRoom) -> Result<String, String> {
     let stored = &room.stored;
@@ -285,9 +327,27 @@ pub fn export_token(room: &LiveRoom) -> Result<String, String> {
                 })
         };
     let Some((authorized_member, invite_chain)) = resolved else {
-        return Err(
-            "Cannot export: membership data not available. Try sending a message first.".into(),
-        );
+        // A newcomer (joined an open room without an invitation, not yet sponsored) has no
+        // membership record a token could carry (freenet/river#1218).
+        let newcomer = stored.self_authorized_member.is_none()
+            && !stored
+                .room_state
+                .members
+                .members
+                .iter()
+                .any(|m| m.member.member_vk == vk)
+            && stored
+                .room_state
+                .provisional
+                .entries
+                .iter()
+                .any(|e| e.provisional.member_vk == vk);
+        return Err(if newcomer {
+            EXPORT_NEWCOMER
+        } else {
+            EXPORT_NO_MEMBERSHIP
+        }
+        .into());
     };
     let room_name = room.unseal(&stored.room_state.configuration.configuration.display.name);
     let member_info = stored.self_member_info.clone().or_else(|| {

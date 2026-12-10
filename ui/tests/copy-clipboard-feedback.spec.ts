@@ -6,9 +6,12 @@ import { waitForApp, selectRoom } from "./example-room";
 // leaving the user unsure whether anything had happened (Matrix bug report
 // from Ivvor, 2026-04-30).
 
-// Use a room where the test user is a member (not the owner) so the
-// "Export ID" affordance is available.
-const ROOM_NAME = "Public Discussion Room";
+// A room where the test user is an invited member (not the owner), so Export
+// ID has a token and Copy. This used to name "Public Discussion Room", where
+// the example user is only an observer: Export had no token there, and the
+// test passed only because Copy was offered anyway and copied the error
+// sentence (freenet/river#1218).
+const ROOM_NAME = "Team Chat Room";
 
 test.describe("Export Identity copy feedback", { tag: "@chromium-only" }, () => {
   test.use({ viewport: { width: 1280, height: 800 } });

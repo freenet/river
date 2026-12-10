@@ -2266,10 +2266,164 @@ pub fn MemberList() -> Element {
     }
 }
 
+/// What Export ID can offer for a room: the token, or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExportOutcome {
+    /// The armored identity token. It is the private key.
+    Token(String),
+    /// No token can be made. The dialog says why and offers nothing to copy.
+    Refused(ExportRefusal),
+}
+
+/// Why Export ID has no token for a room (freenet/river#1218).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportRefusal {
+    /// The room's signing key is kept elsewhere, and the token is that key.
+    NoSigningKey,
+    /// Joined an open room without an invitation and not yet sponsored. A
+    /// token carries a signed membership record, which a newcomer does not
+    /// have, so there is nothing to export until a member sponsors them.
+    Newcomer,
+    /// No membership record for this identity can be found for the room.
+    NoMembership,
+}
+
+impl ExportRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            ExportRefusal::NoSigningKey => {
+                "Cannot export: the signing key for this room is not stored here."
+            }
+            ExportRefusal::Newcomer => {
+                "You joined this room without an invitation, so you are a newcomer here. \
+                 You can export your identity once a member sponsors you."
+            }
+            ExportRefusal::NoMembership => {
+                "Cannot export: this room does not list you as a member right now."
+            }
+        }
+    }
+}
+
+/// Build the Export ID token for `room_data`, or say why there is none.
+///
+/// Pure (no signal access) so the decision is unit-testable. The exportable
+/// membership record is resolved in this order:
+/// 1. the cached `self_authorized_member` (with its stored invite chain),
+/// 2. for the owner, a self-signed record,
+/// 3. otherwise the record and a valid invite chain from the room state (an
+///    export with a broken chain would fail validation on import).
+///
+/// A newcomer (in `provisional`, not in `members`, no cached record) has none
+/// of these, and `IdentityExport` cannot carry a newcomer's admission, so that
+/// case gets its own refusal rather than the generic one.
+fn export_identity(room_data: &crate::room_data::RoomData) -> ExportOutcome {
+    let owner_key = room_data.owner_vk;
+    // An identity export IS the private key, so a room whose blob keeps the
+    // key elsewhere has nothing to export.
+    let Some(self_sk) = room_data.signing_key().cloned() else {
+        return ExportOutcome::Refused(ExportRefusal::NoSigningKey);
+    };
+    let verifying_key = self_sk.verifying_key();
+    let listed = room_data
+        .room_state
+        .members
+        .members
+        .iter()
+        .find(|m| m.member.member_vk == verifying_key);
+
+    let resolved = if let Some(ref am) = room_data.self_authorized_member {
+        Some((am.clone(), room_data.invite_chain.clone()))
+    } else if verifying_key == room_data.owner_vk {
+        let owner_id = MemberId::from(&owner_key);
+        let member = river_core::room_state::member::Member {
+            owner_member_id: owner_id,
+            invited_by: owner_id,
+            member_vk: owner_key,
+        };
+        Some((AuthorizedMember::new(member, &self_sk), vec![]))
+    } else {
+        let params = ChatRoomParametersV1 { owner: owner_key };
+        listed.and_then(|m| {
+            room_data
+                .room_state
+                .members
+                .get_invite_chain(m, &params)
+                .ok()
+                .map(|chain| (m.clone(), chain))
+        })
+    };
+
+    let Some((authorized_member, invite_chain)) = resolved else {
+        let newcomer = room_data.self_authorized_member.is_none()
+            && listed.is_none()
+            && room_data.is_self_provisional();
+        return ExportOutcome::Refused(if newcomer {
+            ExportRefusal::Newcomer
+        } else {
+            ExportRefusal::NoMembership
+        });
+    };
+
+    // Room name for inclusion in export (None if encrypted and undecryptable).
+    let sealed_name = &room_data
+        .room_state
+        .configuration
+        .configuration
+        .display
+        .name;
+    let room_name = unseal_bytes_with_secrets(sealed_name, &room_data.secrets)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string());
+
+    // Look up member_info from cached or current state. Routed through
+    // `canonical` (highest member_info_rank: version, then signature digest),
+    // not a version-only `max_by_key`, so a same-version duplicate can't export
+    // the losing record (freenet/river#411 round 8).
+    let member_info = room_data.self_member_info.clone().or_else(|| {
+        let member_id = MemberId::from(&verifying_key);
+        room_data
+            .room_state
+            .member_info
+            .canonical(member_id)
+            .cloned()
+    });
+
+    let export = IdentityExport {
+        room_owner: owner_key,
+        signing_key: self_sk,
+        authorized_member,
+        invite_chain,
+        member_info,
+        room_name,
+        // Carry the chosen nickname in plaintext so an export taken before the
+        // private-room join-heal sealed `member_info` doesn't lose it on
+        // re-import (freenet/river#298).
+        self_nickname: room_data.self_nickname.clone(),
+        // Carry the invitation-carried room secrets so a non-owner of a
+        // private room keeps the secret across a device migration and can
+        // still forward useful `room_secrets` via new invitations
+        // (freenet/river#306). Empty for public rooms and for owners.
+        // `IdentityExport` keeps a `HashMap` (it lives in river-core, which is
+        // published — bumping it would force a contract migration), so
+        // convert at the boundary rather than changing the shared type.
+        invitation_secrets: room_data
+            .invitation_secrets
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect(),
+    };
+    ExportOutcome::Token(export.to_armored_string())
+}
+
 #[component]
 fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     const COPY_BUTTON_DEFAULT: &str = "Copy to Clipboard";
-    let mut token_text = use_signal(String::new);
+    // `None` until the token (or the reason there is none) is worked out.
+    // Only `ExportOutcome::Token` ever renders a token field or Copy, so an
+    // error sentence can never be copied as if it were a token
+    // (freenet/river#1218).
+    let mut outcome = use_signal(|| None::<ExportOutcome>);
     // Label flips to "Copied!" on click and is reset by the close-side effect
     // below so reopening always starts on the default label.
     let mut copy_button_text = use_signal(|| COPY_BUTTON_DEFAULT.to_string());
@@ -2279,7 +2433,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     // path like an X icon or Escape key handler).
     use_effect(move || {
         if !*is_active.read() {
-            token_text.set(String::new());
+            outcome.set(None);
             copy_button_text.set(COPY_BUTTON_DEFAULT.to_string());
         }
     });
@@ -2302,115 +2456,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                     return;
                 };
                 if let Some(room_data) = rooms_read.map.get(&owner_key) {
-                    // An identity export IS the private key, so a room whose
-                    // blob keeps the key elsewhere has nothing to export.
-                    // Reuse the modal's existing "cannot export" surface
-                    // rather than inventing a new UI state.
-                    let Some(self_sk) = room_data.signing_key().cloned() else {
-                        token_text.set(
-                            "Cannot export: the signing key for this room is not stored here."
-                                .to_string(),
-                        );
-                        return;
-                    };
-                    let verifying_key = self_sk.verifying_key();
-
-                    // Resolve the AuthorizedMember and invite chain for export:
-                    // 1. Use cached self_authorized_member if available
-                    // 2. For owners: create a self-signed AuthorizedMember
-                    // 3. For non-owners: look up from current room state
-                    let resolved = if let Some(ref am) = room_data.self_authorized_member {
-                        Some((am.clone(), room_data.invite_chain.clone()))
-                    } else if verifying_key == room_data.owner_vk {
-                        let owner_id = MemberId::from(&owner_key);
-                        let member = river_core::room_state::member::Member {
-                            owner_member_id: owner_id,
-                            invited_by: owner_id,
-                            member_vk: owner_key,
-                        };
-                        Some((AuthorizedMember::new(member, &self_sk), vec![]))
-                    } else {
-                        // Look up member and invite chain from current room state
-                        let params = ChatRoomParametersV1 { owner: owner_key };
-                        room_data
-                            .room_state
-                            .members
-                            .members
-                            .iter()
-                            .find(|m| m.member.member_vk == verifying_key)
-                            .and_then(|m| {
-                                // Require a valid invite chain — an export with a broken
-                                // chain would fail validation on import
-                                room_data
-                                    .room_state
-                                    .members
-                                    .get_invite_chain(m, &params)
-                                    .ok()
-                                    .map(|chain| (m.clone(), chain))
-                            })
-                    };
-
-                    if let Some((authorized_member, invite_chain)) = resolved {
-                        // Extract room name for inclusion in export (None if encrypted and undecryptable)
-                        let sealed_name = &room_data
-                            .room_state
-                            .configuration
-                            .configuration
-                            .display
-                            .name;
-                        let room_name = unseal_bytes_with_secrets(sealed_name, &room_data.secrets)
-                            .ok()
-                            .map(|bytes| String::from_utf8_lossy(&bytes).to_string());
-
-                        // Look up member_info from cached or current state.
-                        // Routed through `canonical` (highest member_info_rank:
-                        // version, then signature digest), not a version-only
-                        // `max_by_key`, so a same-version duplicate can't export
-                        // the losing record (freenet/river#411 round 8).
-                        let member_info = room_data.self_member_info.clone().or_else(|| {
-                            let member_id = MemberId::from(&verifying_key);
-                            room_data
-                                .room_state
-                                .member_info
-                                .canonical(member_id)
-                                .cloned()
-                        });
-
-                        let export = IdentityExport {
-                            room_owner: owner_key,
-                            signing_key: self_sk.clone(),
-                            authorized_member,
-                            invite_chain,
-                            member_info,
-                            room_name,
-                            // Carry the chosen nickname in plaintext so an
-                            // export taken before the private-room join-heal
-                            // sealed `member_info` doesn't lose it on
-                            // re-import (freenet/river#298).
-                            self_nickname: room_data.self_nickname.clone(),
-                            // Carry the invitation-carried room secrets so a
-                            // non-owner of a private room keeps the secret
-                            // across a device migration and can still forward
-                            // useful `room_secrets` via new invitations
-                            // (freenet/river#306). Empty for public rooms and
-                            // for owners.
-                            // `IdentityExport` keeps a `HashMap` (it lives in river-core, which is
-                            // published — bumping it would force a contract migration), so
-                            // convert at the boundary rather than changing the shared type.
-                            invitation_secrets: room_data
-                                .invitation_secrets
-                                .iter()
-                                .map(|(k, v)| (*k, *v))
-                                .collect(),
-                        };
-                        token_text.set(export.to_armored_string());
-                    } else {
-                        token_text.set(
-                            "Cannot export: membership data not available. \
-                             Try sending a message first."
-                                .to_string(),
-                        );
-                    }
+                    outcome.set(Some(export_identity(room_data)));
                 }
             }
         }
@@ -2428,9 +2474,26 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
         return rsx! {};
     }
 
+    let current = outcome.read().clone();
+    let token_text = match &current {
+        Some(ExportOutcome::Token(token)) => Some(token.clone()),
+        _ => None,
+    };
+    let has_token = token_text.is_some();
+    let refusal = match &current {
+        Some(ExportOutcome::Refused(why)) => Some(*why),
+        _ => None,
+    };
+    let refusal_testid = match refusal {
+        Some(ExportRefusal::Newcomer) => "export-identity-newcomer",
+        _ => "export-identity-refused",
+    };
+
     let handle_copy = move |_| {
-        let text = token_text.read().clone();
-        crate::util::copy_to_clipboard(&text);
+        // Copies only a real token: the button is not rendered otherwise.
+        if let Some(ExportOutcome::Token(text)) = &*outcome.read() {
+            crate::util::copy_to_clipboard(text);
+        }
         copy_button_text.set("Copied!".to_string());
     };
 
@@ -2455,17 +2518,26 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                     class: "text-[16px] font-semibold text-text mb-4",
                     "Export Identity"
                 }
-                p { class: "text-[13px] text-text-muted mb-3",
-                    "Copy this token and import it in another River client (UI or riverctl) to use the same identity."
-                }
-                p { class: "text-[13px] text-text font-medium mb-3 px-3 py-2 rounded-lg bg-warning-bg border-l-[3px] border-warning",
-                    "⚠ This token contains your private key. Treat it like a password — do not share it publicly."
-                }
-                textarea {
-                    "aria-label": "Exported identity token",
-                    class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
-                    readonly: true,
-                    value: "{token_text}",
+                if let Some(token_text) = token_text {
+                    p { class: "text-[13px] text-text-muted mb-3",
+                        "Copy this token and import it in another River client (UI or riverctl) to use the same identity."
+                    }
+                    p { class: "text-[13px] text-text font-medium mb-3 px-3 py-2 rounded-lg bg-warning-bg border-l-[3px] border-warning",
+                        "⚠ This token contains your private key. Treat it like a password — do not share it publicly."
+                    }
+                    textarea {
+                        "data-testid": "export-identity-token",
+                        "aria-label": "Exported identity token",
+                        class: "w-full h-40 bg-surface border border-border rounded-xl p-3 text-xs font-mono text-text resize-none",
+                        readonly: true,
+                        value: "{token_text}",
+                    }
+                } else if let Some(why) = refusal {
+                    p {
+                        "data-testid": refusal_testid,
+                        class: "text-[13px] text-text mb-3",
+                        "{why.message()}"
+                    }
                 }
                 div { class: "flex justify-end gap-3 mt-4",
                     button {
@@ -2473,15 +2545,56 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                         onclick: move |_| on_close_export.call(()),
                         "Close"
                     }
-                    button {
-                        class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] font-medium rounded-lg transition-colors",
-                        onclick: handle_copy,
-                        "{copy_button_text}"
+                    if has_token {
+                        button {
+                            "data-testid": "export-identity-copy",
+                            class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text text-[15px] font-medium rounded-lg transition-colors",
+                            onclick: handle_copy,
+                            "{copy_button_text}"
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/// The first line of every identity token (`IdentityExport::to_armored_string`).
+const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What Import ID says about pasted text that is not an identity token,
+/// instead of the decoder's Base58 error (freenet/river#1218).
+const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
+     A token starts with the line -----BEGIN RIVER IDENTITY-----.";
+
+/// Characters of the base58 alphabet `IdentityExport` encodes with
+/// (bs58's default, the Bitcoin alphabet).
+const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Whether pasted Import ID text could be an identity token, so is worth
+/// handing to the decoder.
+///
+/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
+/// text without it whose body (the lines the decoder keeps: trimmed, not
+/// empty, not a `-----` armor line) is all base58: the decoder accepts a bare
+/// token with the armor lines left off, and that must keep working. Anything
+/// else (a sentence, such as an old Export error copied by mistake) is not a
+/// token, and the dialog says so in plain words rather than showing the
+/// decoder's Base58 error. Empty text goes to the decoder, which says it is
+/// empty.
+fn could_be_identity_token(input: &str) -> bool {
+    if input
+        .lines()
+        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
+    {
+        return true;
+    }
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .flat_map(str::chars)
+        .all(|c| BASE58_ALPHABET.contains(c))
 }
 
 /// Whether a room identity is already stored for `owner_key`.
@@ -3440,6 +3553,13 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 
     let handle_import = move |_| {
         let input = token_input.read().clone();
+        if !could_be_identity_token(&input) {
+            crate::util::defer(move || {
+                error_msg.set(Some(NOT_AN_IDENTITY_TOKEN.to_string()));
+                success_msg.set(None);
+            });
+            return;
+        }
         match IdentityExport::from_armored_string(&input) {
             Ok(export) => {
                 let owner_key = export.room_owner;
@@ -3587,7 +3707,9 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                     },
                 }
                 if let Some(err) = &*error_msg.read() {
-                    div { class: "mt-2 text-sm text-danger",
+                    div {
+                        "data-testid": "import-identity-error",
+                        class: "mt-2 text-sm text-danger",
                         "{err}"
                     }
                 }
@@ -9047,6 +9169,274 @@ mod tests {
                 assert!(by_id(6).warning.is_none());
                 assert!(by_id(7).warning.is_none());
             });
+        }
+    }
+
+    /// freenet/river#1218: what Export ID offers for each kind of identity.
+    mod export_identity_decision {
+        use super::super::{export_identity, ExportOutcome, ExportRefusal};
+        use ed25519_dalek::{Signer, SigningKey};
+        use river_core::room_state::identity::IdentityExport;
+        use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+
+        fn owner() -> SigningKey {
+            SigningKey::from_bytes(&[7u8; 32])
+        }
+
+        /// A room held by `me` (not the owner), with nothing about `me` in it.
+        fn room(me: &SigningKey) -> crate::room_data::RoomData {
+            let mut room = crate::room_data::test_minimal_room_data(owner().verifying_key());
+            room.self_sk = Some(me.clone());
+            room
+        }
+
+        fn invited(me: &SigningKey) -> AuthorizedMember {
+            let owner = owner();
+            AuthorizedMember::new(
+                Member {
+                    owner_member_id: MemberId::from(&owner.verifying_key()),
+                    invited_by: MemberId::from(&owner.verifying_key()),
+                    member_vk: me.verifying_key(),
+                },
+                &owner,
+            )
+        }
+
+        fn newcomer_entry(me: &SigningKey) -> AuthorizedProvisionalMember {
+            AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: me.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: me.sign(b"test"),
+            }
+        }
+
+        fn token(outcome: ExportOutcome) -> IdentityExport {
+            match outcome {
+                ExportOutcome::Token(t) => {
+                    IdentityExport::from_armored_string(&t).expect("a token that imports")
+                }
+                other => panic!("expected a token, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_newcomer_is_told_a_sponsor_is_needed_and_gets_no_token() {
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            let mut room = room(&me);
+            room.room_state
+                .provisional
+                .entries
+                .push(newcomer_entry(&me));
+            assert_eq!(
+                export_identity(&room),
+                ExportOutcome::Refused(ExportRefusal::Newcomer)
+            );
+            let text = ExportRefusal::Newcomer.message();
+            assert!(text.contains("once a member sponsors you"), "{text}");
+        }
+
+        #[test]
+        fn someone_neither_listed_nor_a_newcomer_gets_the_plain_refusal() {
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            assert_eq!(
+                export_identity(&room(&me)),
+                ExportOutcome::Refused(ExportRefusal::NoMembership)
+            );
+            // Another key's newcomer entry does not make me one.
+            let mut room = room(&me);
+            let other = SigningKey::from_bytes(&[4u8; 32]);
+            room.room_state
+                .provisional
+                .entries
+                .push(newcomer_entry(&other));
+            assert_eq!(
+                export_identity(&room),
+                ExportOutcome::Refused(ExportRefusal::NoMembership)
+            );
+        }
+
+        #[test]
+        fn no_signing_key_is_refused_before_anything_else() {
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            let mut room = room(&me);
+            room.room_state
+                .provisional
+                .entries
+                .push(newcomer_entry(&me));
+            room.self_sk = None;
+            room.self_vk = Some(me.verifying_key());
+            assert_eq!(
+                export_identity(&room),
+                ExportOutcome::Refused(ExportRefusal::NoSigningKey)
+            );
+        }
+
+        #[test]
+        fn members_and_owners_get_a_token_that_imports() {
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            // Listed in the room's members, invited by the owner.
+            let mut listed = room(&me);
+            listed.room_state.members.members.push(invited(&me));
+            assert_eq!(
+                token(export_identity(&listed)).signing_key.verifying_key(),
+                me.verifying_key()
+            );
+            // A cached record wins even while a newcomer entry for the same
+            // key is still in the room (sponsored, state not caught up).
+            let mut cached = room(&me);
+            cached.self_authorized_member = Some(invited(&me));
+            cached
+                .room_state
+                .provisional
+                .entries
+                .push(newcomer_entry(&me));
+            assert_eq!(
+                token(export_identity(&cached)).authorized_member,
+                invited(&me)
+            );
+            // The owner signs their own record.
+            let owner_room = room(&owner());
+            assert_eq!(
+                token(export_identity(&owner_room)).room_owner,
+                owner().verifying_key()
+            );
+        }
+
+        #[test]
+        fn refusal_messages_are_plain() {
+            for why in [
+                ExportRefusal::NoSigningKey,
+                ExportRefusal::Newcomer,
+                ExportRefusal::NoMembership,
+            ] {
+                let text = why.message();
+                assert!(!text.contains("Try sending a message"), "{text}");
+                assert!(!text.contains('\u{2014}'), "no em-dash: {text}");
+                assert!(!text.contains("-----BEGIN"), "{text}");
+            }
+        }
+
+        /// The rendered dialog shows a token field and Copy only for a token.
+        /// A source check, since the modal itself needs a Dioxus runtime.
+        #[test]
+        fn copy_and_the_token_field_render_only_for_a_token() {
+            let raw = include_str!("members.rs");
+            let src = &raw[..raw.find("mod tests {").expect("a test module")];
+            let start = src
+                .find("fn ExportIdentityModal(")
+                .expect("the export modal");
+            let body = &src[start..];
+            let body = &body[..body.find("\n}\n").expect("end of the modal")];
+            let gate = body
+                .find("if let Some(token_text) = token_text {")
+                .expect("the token field is gated on a token");
+            let field = body
+                .find("\"export-identity-token\"")
+                .expect("the token field");
+            assert!(gate < field, "the token field sits inside the token gate");
+            let copy_gate = body.find("if has_token {").expect("Copy is gated");
+            let copy = body
+                .find("\"export-identity-copy\"")
+                .expect("the Copy button");
+            assert!(copy_gate < copy, "Copy sits inside its gate");
+            assert_eq!(
+                body.matches("copy_to_clipboard(").count(),
+                1,
+                "one copy site"
+            );
+        }
+    }
+
+    /// freenet/river#1218: which pasted text Import ID hands to the decoder.
+    mod import_text_classification {
+        use super::super::{could_be_identity_token, BASE58_ALPHABET, NOT_AN_IDENTITY_TOKEN};
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::identity::IdentityExport;
+        use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
+
+        fn real_token() -> String {
+            let owner = SigningKey::from_bytes(&[7u8; 32]);
+            let owner_id = MemberId::from(&owner.verifying_key());
+            IdentityExport {
+                room_owner: owner.verifying_key(),
+                signing_key: owner.clone(),
+                authorized_member: AuthorizedMember::new(
+                    Member {
+                        owner_member_id: owner_id,
+                        invited_by: owner_id,
+                        member_vk: owner.verifying_key(),
+                    },
+                    &owner,
+                ),
+                invite_chain: vec![],
+                member_info: None,
+                room_name: None,
+                self_nickname: None,
+                invitation_secrets: Default::default(),
+            }
+            .to_armored_string()
+        }
+
+        #[test]
+        fn a_sentence_is_not_a_token() {
+            for text in [
+                "Cannot export: membership data not available. Try sending a message first.",
+                "hello there",
+                "Hello",
+                "-----END RIVER IDENTITY-----\nsome words",
+            ] {
+                assert!(!could_be_identity_token(text), "{text:?}");
+            }
+        }
+
+        #[test]
+        fn real_tokens_still_go_to_the_decoder() {
+            let token = real_token();
+            assert!(could_be_identity_token(&token));
+            IdentityExport::from_armored_string(&token).expect("imports");
+            // Pasted with surrounding blank lines and indentation.
+            assert!(could_be_identity_token(&format!(
+                "\n  {}\n\n",
+                token.replace('\n', "\n  ")
+            )));
+            // A bare token with the armor lines left off, which the decoder accepts.
+            let bare: String = token
+                .lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            IdentityExport::from_armored_string(&bare).expect("the decoder takes a bare token");
+            assert!(could_be_identity_token(&bare));
+            // A token whose body was damaged still reaches the decoder, which
+            // says what is wrong with it.
+            assert!(could_be_identity_token(
+                "-----BEGIN RIVER IDENTITY-----\nnot base58 at all\n-----END RIVER IDENTITY-----"
+            ));
+            // Empty text goes to the decoder, which says it is empty.
+            assert!(could_be_identity_token(""));
+        }
+
+        #[test]
+        fn the_alphabet_is_the_decoders() {
+            assert!(bs58::decode(BASE58_ALPHABET).into_vec().is_ok());
+            for c in (0x21u8..0x7f).map(char::from) {
+                let ours = BASE58_ALPHABET.contains(c);
+                let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
+                assert_eq!(ours, theirs, "{c:?}");
+            }
+        }
+
+        #[test]
+        fn the_message_says_what_a_token_looks_like() {
+            assert!(NOT_AN_IDENTITY_TOKEN.contains("not a River identity token"));
+            assert!(NOT_AN_IDENTITY_TOKEN.contains("-----BEGIN RIVER IDENTITY-----"));
+            assert!(!NOT_AN_IDENTITY_TOKEN.contains("Base58"));
+            assert!(!NOT_AN_IDENTITY_TOKEN.contains('\u{2014}'));
         }
     }
 }

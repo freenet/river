@@ -256,25 +256,27 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .wrap()
         .w_full()
         .key("export-room"),
-    )
-    .child(
-        label(EXPORT_INTRO, st::BODY, p.text_secondary)
-            .wrap()
-            .w_full()
-            .key("export-intro"),
-    )
-    .child(notice_text(
-        NoticeKind::Warning,
-        "export-warning",
-        // The notice draws its own warning icon in place of the text's leading one.
-        EXPORT_WARNING.trim_start_matches('\u{26a0}').trim_start(),
-    ));
-    let mut copy = Button::new(if dialog.copied {
-        "Copied!"
-    } else {
-        "Copy to clipboard"
-    })
-    .variant(ButtonVariant::Contrast);
+    );
+    // A refusal is said on its own: no "copy this token" and no warning about a token that
+    // there is not (freenet/river#1218).
+    if !matches!(dialog.state, ExportState::Failed(_)) {
+        body = body
+            .child(
+                label(EXPORT_INTRO, st::BODY, p.text_secondary)
+                    .wrap()
+                    .w_full()
+                    .key("export-intro"),
+            )
+            .child(notice_text(
+                NoticeKind::Warning,
+                "export-warning",
+                // The notice draws its own warning icon in place of the text's leading one.
+                EXPORT_WARNING.trim_start_matches('\u{26a0}').trim_start(),
+            ));
+    }
+    // Copy is there only when there is a token to copy: never while it is being made, and never
+    // beside a reason there is none (freenet/river#1218, as the web UI).
+    let mut copy = None;
     match &dialog.state {
         ExportState::Making => {
             body = body.child(
@@ -285,7 +287,6 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .key("export-status"),
             );
-            copy = copy.disabled(true);
         }
         ExportState::Failed(why) => {
             body = body.child(
@@ -294,7 +295,6 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     .w_full()
                     .key("export-error"),
             );
-            copy = copy.disabled(true);
         }
         ExportState::Ready(Secret(token)) => {
             body = body.child(
@@ -318,22 +318,30 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     .scroll_bar(k),
             );
             let token = token.clone();
-            copy = copy.on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
-                tx.copy(token.clone());
-                s.chat.export_copied();
-            });
+            copy = Some(
+                Button::new(if dialog.copied {
+                    "Copied!"
+                } else {
+                    "Copy to clipboard"
+                })
+                .variant(ButtonVariant::Contrast)
+                .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+                    tx.copy(token.clone());
+                    s.chat.export_copied();
+                }),
+            );
         }
     }
-    body.footer(dk::footer(
-        Vec::new(),
-        vec![
-            dk::quiet_button(k, "Close", "export-close", |s: &mut RiverApp| {
-                s.chat.close_export()
-            }),
-            copy.build(k).key("export-copy"),
-        ],
-    ))
-    .build(k, layer);
+    let mut buttons = vec![dk::quiet_button(
+        k,
+        "Close",
+        "export-close",
+        |s: &mut RiverApp| s.chat.close_export(),
+    )];
+    if let Some(copy) = copy {
+        buttons.push(copy.build(k).key("export-copy"));
+    }
+    body.footer(dk::footer(Vec::new(), buttons)).build(k, layer);
 }
 
 /// "Import identity", when it is the open dialog.

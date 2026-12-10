@@ -3017,13 +3017,7 @@ pub const SCENES: &[Scene] = &[
         identity_scene(s, |c| {
             c.open_export();
             let room = c.room().map(|r| r.key.clone()).unwrap_or_default();
-            c.identity_exported(
-                room,
-                Err(
-                    "Cannot export: membership data not available. Try sending a message first."
-                        .into(),
-                ),
-            );
+            c.identity_exported(room, Err(rooms::identity::EXPORT_NEWCOMER.into()));
         })
     }),
     // Settings > Notifications in each state its first line can describe, and the room list's
@@ -6683,8 +6677,11 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("export-error").is_some());
         assert!(rt.find("export-token").is_none());
-        press(&mut rt, "export-copy");
-        assert_eq!(board.text(), None, "a disabled Copy copies nothing");
+        // freenet/river#1218: no Copy, and no warning about a token there is not.
+        assert!(rt.find("export-copy").is_none(), "no Copy without a token");
+        assert!(rt.find("export-warning").is_none());
+        assert!(rt.find("export-intro").is_none());
+        assert_eq!(board.text(), None);
     }
 
     #[test]
@@ -6703,7 +6700,7 @@ mod tests {
                 .form
                 .error
                 .as_deref()
-                .is_some_and(|e| e.starts_with("Invalid token: ")),
+                .is_some_and(|e| e == rooms::identity::NOT_AN_IDENTITY_TOKEN),
             "{:?}",
             rt.state.chat.form.error
         );
