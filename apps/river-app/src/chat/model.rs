@@ -199,6 +199,31 @@ pub struct DeputyChange {
     pub pending: Pending,
 }
 
+/// A newcomer (admitted by proof of work, not invited) and what their "NEW" marker does for
+/// this viewer (freenet/river#1222, [`crate::rooms::sponsor`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Newcomer {
+    /// `Member::uid`.
+    pub uid: String,
+    /// `Member::full_id`: what a sponsorship is addressed by.
+    pub full_id: i64,
+    pub name: String,
+    pub mark: NewcomerMark,
+}
+
+/// What a newcomer's marker does for the viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewcomerMark {
+    /// A plain marker: the viewer cannot sponsor (a newcomer themselves, or no key here).
+    Inert,
+    /// A plain marker, because the room is too full to sponsor anyone: held of max members.
+    NearlyFull { held: usize, max: usize },
+    /// The marker is the Sponsor control.
+    Sponsor,
+    /// The viewer's sponsorship of them is on its way, or failed.
+    Sponsoring(Pending),
+}
+
 /// What a ban would do to the room's other bans (the room keeps a fixed number of them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BanPreview {
@@ -470,6 +495,9 @@ pub struct Room {
     /// written. They count as current members for the name tags, so the nickname notice counts
     /// them too (freenet/river#1213). Each is the member's full id and the name.
     pub silent_names: Vec<(i64, String)>,
+    /// The room's newcomers, written or silent, with what each one's marker does for this
+    /// viewer, and those whose sponsorship by the viewer is on its way.
+    pub newcomers: Vec<Newcomer>,
 }
 
 impl Room {
@@ -521,6 +549,11 @@ impl Room {
                     .iter()
                     .map(|(id, name)| (*id, Some(name.as_str()))),
             )
+    }
+
+    /// The newcomer with this full id, if they are one (or are being sponsored).
+    pub fn newcomer(&self, full_id: i64) -> Option<&Newcomer> {
+        self.newcomers.iter().find(|n| n.full_id == full_id)
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -993,6 +1026,7 @@ mod tests {
             newcomer_note: None,
             wraps: None,
             silent_names: Vec::new(),
+            newcomers: Vec::new(),
             details: Details::default(),
         };
         let id = room.send("hi", 100);

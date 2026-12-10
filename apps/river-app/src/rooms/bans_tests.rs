@@ -24,17 +24,17 @@ use crate::chat::model::{BanOffer, BanPreview};
 use crate::rooms::room::LiveRoom;
 use crate::rooms::room_tests::{Fixture, SECRET};
 
-pub(super) const TIME: u64 = 1_700_000_000;
+pub(in crate::rooms) const TIME: u64 = 1_700_000_000;
 
-pub(super) fn at(secs: u64) -> SystemTime {
+pub(in crate::rooms) fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
 }
 
-pub(super) fn k(n: u8) -> SigningKey {
+pub(in crate::rooms) fn k(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
-pub(super) fn id(sk: &SigningKey) -> MemberId {
+pub(in crate::rooms) fn id(sk: &SigningKey) -> MemberId {
     MemberId::from(&sk.verifying_key())
 }
 
@@ -216,7 +216,7 @@ pub(super) fn blob(
 }
 
 /// The contract's own answer: `state` after `delta`, which must also verify.
-pub(super) fn contract_apply(
+pub(in crate::rooms) fn contract_apply(
     w: &World,
     state: &ChatRoomStateV1,
     delta: ChatRoomStateV1Delta,

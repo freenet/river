@@ -623,6 +623,7 @@ fn build_history_row(
                 a.full_id.hash(&mut h);
                 (a.role as u8).hash(&mut h);
                 a.deputy_tooltip().hash(&mut h);
+                format!("{:?}", room.newcomer(a.full_id)).hash(&mut h);
             } else {
                 false.hash(&mut h);
             }
@@ -908,6 +909,13 @@ fn group_el_body(
             name_row = name_row.child(tag("OWNER", p));
         } else if let Some(tooltip) = author.and_then(Member::deputy_tooltip) {
             name_row = name_row.child(deputy_tag(tooltip, p));
+        }
+        // A newcomer's NEW marker, which sponsors them for a viewer who can
+        // (freenet/river#1222).
+        if let Some(mark) = author.and_then(|m| {
+            super::newcomer_sponsor::marker(room, m.full_id, &format!("message-{}", first.key), p)
+        }) {
+            name_row = name_row.child(mark);
         }
         // The web UI's `message-author-impersonation-warning`: after the role tags (a deputy's name
         // can collide with another's, so both can show), the sign and "Similar name", the tooltip

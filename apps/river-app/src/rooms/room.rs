@@ -921,6 +921,10 @@ impl LiveRoom {
             details: self.details(),
             wraps: Some(wraps),
             silent_names,
+            // With the member-ID tag when another current member's name looks the same.
+            newcomers: super::sponsor::newcomers(self, |id| {
+                crate::chat::name_tags::tagged(&self.nickname(id, me), tags.get(id.0.0))
+            }),
         }
     }
 

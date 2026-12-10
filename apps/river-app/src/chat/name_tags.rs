@@ -908,8 +908,9 @@ mod tests {
             // (a wire value); 249 `LiveRoom::member_name`'s bare lookup; 707 and 827 build
             // `Member::nickname`, the bare name every surface pairs with `Member::tag`; 862,
             // 874, 886 the bare-name map the messages' authors are read from; 1113 the join line,
-            // which wraps it in `tagged`; 1047 the chosen names the tags are computed from.
-            ("rooms/room.rs", 10),
+            // which wraps it in `tagged`; 1047 the chosen names the tags are computed from; the
+            // newcomers' names for the sponsor prompt and markers, wrapped in `tagged`.
+            ("rooms/room.rs", 11),
             // A hash of what the search shows.
             ("search.rs", 1),
             // The member items the switcher matches on; the row shows `m.shown_name()`.

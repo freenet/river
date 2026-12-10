@@ -10693,3 +10693,150 @@ fn the_join_notice_scene_draws_the_notice() {
     assert!(rt.find("join-name-notice").is_some());
     assert!(shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
 }
+
+// Sponsoring a newcomer (freenet/river#1222) ----------------------------------------------------
+
+/// The author of the open room's newest message from someone else (on screen), as a newcomer
+/// whose marker does `mark` for the viewer.
+fn with_newcomer(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
+    let mut rt = node_rooms(|_| {});
+    let room = rt.state.chat.room().unwrap();
+    let author = room
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.author != room.me)
+        .unwrap()
+        .author;
+    let jonas = room.member(author).unwrap().clone();
+    rt.state.chat.edit_rooms(|r| {
+        r[0].newcomers = vec![super::model::Newcomer {
+            uid: jonas.uid.clone(),
+            full_id: jonas.full_id,
+            name: jonas.nickname.clone(),
+            mark,
+        }];
+    });
+    if !rt.state.chat.members_open {
+        rt.state.chat.toggle_members(false);
+    }
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    (rt, jonas.full_id)
+}
+
+/// The key of the newcomer's marker in `place`: on their newest message for "message".
+fn mark_key(rt: &Runtime<RiverApp>, place: &str, id: i64) -> String {
+    if place != "message" {
+        return format!("newcomer-mark-{place}-{id}");
+    }
+    rt.elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .rfind(|k| k.starts_with("newcomer-mark-message-") && k.ends_with(&format!("-{id}")))
+        .expect("a marker on their message")
+}
+
+fn element(rt: &Runtime<RiverApp>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+#[test]
+fn a_newcomers_marker_sponsors_them_with_one_press_and_only_once() {
+    for place in ["member", "message", "waiting"] {
+        let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+        let key = mark_key(&rt, place, id);
+        let e = element(&rt, &key);
+        assert_eq!(e.role, "button", "{place}");
+        assert_eq!(
+            e.help.as_deref(),
+            Some(super::newcomer_sponsor::SPONSOR_TOOLTIP)
+        );
+        assert!(
+            e.label.as_deref().unwrap().starts_with("Sponsor "),
+            "{place}: {:?}",
+            e.label
+        );
+        assert!(shows(&rt, "NEW · SPONSOR"));
+        assert!(shows(&rt, "1 newcomer waiting for a sponsor"));
+        press(&mut rt, &key);
+        // No dialog: one command, and the marker is on its way at once.
+        assert!(rt.state.chat.member_modal.is_none(), "{place}");
+        assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }], "{place}");
+        assert!(shows(&rt, "NEW · SPONSORING…"), "{place}");
+        assert!(shows(&rt, "Sponsoring"), "{place}");
+        // A second press sends nothing.
+        if rt.find(&key).is_some() {
+            press(&mut rt, &key);
+        }
+        rt.state.chat.sponsor(id);
+        assert!(sent(&mut rt).is_empty(), "{place}");
+    }
+}
+
+#[test]
+fn enter_on_a_focused_marker_sponsors() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let want = format!("newcomer-mark-member-{id}");
+    let mut reached = false;
+    for _ in 0..120 {
+        key(&mut rt, Key::Tab);
+        if rt
+            .elements()
+            .into_iter()
+            .any(|e| e.focused && e.key.as_deref() == Some(want.as_str()))
+        {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {want}");
+    key(&mut rt, Key::Enter);
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+}
+
+#[test]
+fn a_plain_marker_is_no_control_and_a_full_room_says_why() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Inert);
+    let key = format!("newcomer-mark-member-{id}");
+    let e = element(&rt, &key);
+    assert_ne!(e.role, "button");
+    assert!(!e.focusable);
+    assert_eq!(
+        e.help.as_deref(),
+        Some(super::newcomer_sponsor::INERT_TOOLTIP)
+    );
+    assert!(rt.find("newcomers-waiting").is_none(), "no prompt");
+    press(&mut rt, &key);
+    rt.state.chat.sponsor(id);
+    assert!(sent(&mut rt).is_empty());
+
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::NearlyFull { held: 9, max: 10 });
+    let key = mark_key(&rt, "message", id);
+    let e = element(&rt, &key);
+    assert_ne!(e.role, "button");
+    let why = "The room is nearly full (9 of 10 members), so new members can't be sponsored.";
+    assert!(e.help.as_deref().unwrap().ends_with(why));
+    assert!(e.label.as_deref().unwrap().ends_with(why));
+    assert!(shows(&rt, why), "the prompt says it too");
+    press(&mut rt, &key);
+    rt.state.chat.sponsor(id);
+    assert!(sent(&mut rt).is_empty());
+}
+
+#[test]
+fn a_refused_sponsorship_offers_to_sponsor_again() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsoring(
+        super::model::Pending {
+            entry: 4,
+            failed: Some("Freenet refused it: no".into()),
+            retry: true,
+        },
+    ));
+    assert!(shows(&rt, "NEW · SPONSOR AGAIN"));
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+}

@@ -1384,6 +1384,43 @@ fn deputy_scene(
     chat_edit(&mut s.chat);
 }
 
+/// The example room as a room from the node, with the author of its newest message from
+/// someone else and a silent newcomer, Quill, as newcomers whose markers do `mark`
+/// (freenet/river#1222).
+fn sponsor_scene(s: &mut RiverApp, mark: fn() -> chat::model::NewcomerMark) {
+    connect(s);
+    let mut rooms = chat::example::data().rooms;
+    s.chat.source = chat::Source::Node(chat::LinkStatus::Live);
+    let room = &mut rooms[0];
+    let author = room
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.author != room.me)
+        .map(|m| m.author);
+    if let Some(m) = author.and_then(|a| room.member(a)).cloned() {
+        room.newcomers.push(chat::model::Newcomer {
+            uid: m.uid.clone(),
+            full_id: m.full_id,
+            name: m.nickname.clone(),
+            mark: mark(),
+        });
+    }
+    room.newcomers.push(chat::model::Newcomer {
+        uid: "777".into(),
+        full_id: 777,
+        name: "Quill".into(),
+        mark: match mark() {
+            chat::model::NewcomerMark::Sponsoring(_) => chat::model::NewcomerMark::Sponsor,
+            other => other,
+        },
+    });
+    let key = room.key.clone();
+    s.chat
+        .show_node_rooms(rooms, None, chat::LinkStatus::Live, 29_000_000);
+    s.chat.select(&key);
+}
+
 /// Offer Ban for Priya (27) in the example room.
 fn offer_ban(r: &mut chat::model::Room) {
     r.ban_offers
@@ -2750,6 +2787,32 @@ pub const SCENES: &[Scene] = &[
             room.members.push(m);
         });
         s.chat.open_member("90");
+    }),
+    // Newcomers waiting for a sponsor: the prompt at the top of the members panel, and the
+    // NEW marker on the newcomer's row and message, each a one-press Sponsor control.
+    ("chat-sponsor", |s| {
+        sponsor_scene(s, || chat::model::NewcomerMark::Sponsor)
+    }),
+    // A sponsorship on its way.
+    ("chat-sponsor-sending", |s| {
+        sponsor_scene(s, || {
+            chat::model::NewcomerMark::Sponsoring(chat::model::Pending {
+                entry: 1,
+                failed: None,
+                retry: false,
+            })
+        })
+    }),
+    // A room at 90% of its member limit: the markers are plain, and the prompt says why.
+    ("chat-sponsor-full", |s| {
+        sponsor_scene(s, || chat::model::NewcomerMark::NearlyFull {
+            held: 45,
+            max: 50,
+        })
+    }),
+    // What a newcomer (or anyone who can't sponsor) sees: plain markers, no prompt.
+    ("chat-sponsor-inert", |s| {
+        sponsor_scene(s, || chat::model::NewcomerMark::Inert)
     }),
     // A deputy's info dialog: the Deputy tag and who appointed them. In the example room Jonas
     // is the owner's deputy, so the author line and the members list show him too.

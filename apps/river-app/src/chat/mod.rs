@@ -49,6 +49,7 @@ mod member_modal;
 mod mention;
 pub mod model;
 pub(crate) mod name_tags;
+mod newcomer_sponsor;
 pub mod node_status;
 pub(crate) mod node_ui;
 mod notify_dialog;
@@ -2041,6 +2042,45 @@ impl Chat {
             Source::Node(_) => self.emit(key, Action::Ban { target: uid }),
         }
         self.close_member();
+    }
+
+    /// Sponsor the newcomer with this full id in the open room: one press, no dialog
+    /// (freenet/river#1222). Nothing happens unless their marker offers it, so a second press
+    /// while it is on its way sends nothing.
+    pub fn sponsor(&mut self, full_id: i64) {
+        let Some(room) = self.room() else {
+            return;
+        };
+        let offered = room.newcomer(full_id).is_some_and(|n| match &n.mark {
+            model::NewcomerMark::Sponsor => true,
+            model::NewcomerMark::Sponsoring(p) => p.failed.is_some(),
+            _ => false,
+        });
+        if !offered {
+            return;
+        }
+        let key = room.key.clone();
+        match self.source {
+            Source::Example => {
+                if let Some(r) = self.room_mut() {
+                    r.newcomers.retain(|n| n.full_id != full_id);
+                }
+            }
+            Source::Node(_) => {
+                self.emit(key, Action::Sponsor { target: full_id });
+                // Shown as on its way at once, before the background answers with a view.
+                if let Some(n) = self
+                    .room_mut()
+                    .and_then(|r| r.newcomers.iter_mut().find(|n| n.full_id == full_id))
+                {
+                    n.mark = model::NewcomerMark::Sponsoring(model::Pending {
+                        entry: 0,
+                        failed: None,
+                        retry: false,
+                    });
+                }
+            }
+        }
     }
 
     /// What the open member dialog offers about making this member your deputy, and what stops
