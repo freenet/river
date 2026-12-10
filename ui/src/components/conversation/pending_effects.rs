@@ -137,6 +137,7 @@ mod tests {
             is_self: true,
             can_ban_newcomer: false,
             is_newcomer: false,
+            sponsor_mode: Default::default(),
             first_time: DateTime::<Utc>::UNIX_EPOCH,
             messages,
         })]

@@ -28,6 +28,7 @@
 //! where the synchronizer handles it, which does not yet carry its socket's
 //! attempt (freenet/river#852).
 
+use crate::components::conversation::newcomer_sponsor::{self, WaitEnd};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::client_api::{ClientError, ContractError, ErrorKind, RequestError};
@@ -54,6 +55,11 @@ impl UserWaits {
     /// Marks `room` as waiting since `now_ms`; a later action restamps it.
     fn mark(&mut self, room: VerifyingKey, now_ms: u64) {
         self.rooms.insert(room, now_ms);
+    }
+
+    /// The rooms waiting now.
+    fn waiting_rooms(&self) -> Vec<VerifyingKey> {
+        self.rooms.keys().copied().collect()
     }
 
     pub fn is_waiting(&self, room: &VerifyingKey) -> bool {
@@ -150,17 +156,21 @@ pub(crate) fn mark_user_change(room: VerifyingKey) {
 
 /// A reply to an UPDATE of `key` arrived: end its room's feedback.
 pub(crate) fn note_update_response(key: ContractKey) {
-    crate::util::defer(move || end_for_contract(*key.id()));
+    crate::util::defer(move || end_for_contract(*key.id(), WaitEnd::Reply));
 }
 
 /// The current connection reported an UPDATE failure.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn note_update_failure(failure: UpdateFailure) {
     crate::util::defer(move || match failure {
-        UpdateFailure::Keyed(id) => end_for_contract(id),
+        UpdateFailure::Keyed(id) => end_for_contract(id, WaitEnd::Failed),
         UpdateFailure::Unkeyed => {
             if !USER_WAITS.peek().is_empty() {
+                let rooms = USER_WAITS.peek().waiting_rooms();
                 USER_WAITS.with_mut(|w| w.complete_all());
+                for room in rooms {
+                    newcomer_sponsor::note_wait_end(&room, WaitEnd::Failed);
+                }
             }
         }
     });
@@ -172,10 +182,11 @@ pub(crate) fn clear_room_now(room: &VerifyingKey) {
     if USER_WAITS.peek().is_waiting(room) {
         USER_WAITS.with_mut(|w| w.complete(room));
     }
+    newcomer_sponsor::note_wait_end(room, WaitEnd::Left);
 }
 
 /// From a deferred closure only.
-fn end_for_contract(id: ContractInstanceId) {
+fn end_for_contract(id: ContractInstanceId, end: WaitEnd) {
     let room = crate::components::app::ROOMS
         .peek()
         .map
@@ -187,6 +198,8 @@ fn end_for_contract(id: ContractInstanceId) {
         if USER_WAITS.peek().is_waiting(&room) {
             USER_WAITS.with_mut(|w| w.complete(&room));
         }
+        // A sponsorship's "sponsoring" state ends with its room's wait.
+        newcomer_sponsor::note_wait_end(&room, end);
     }
 }
 
@@ -217,7 +230,13 @@ fn arm_sweep() {
                 waits.next_deadline().is_some_and(|d| d <= now)
             };
             if expired {
+                let before = USER_WAITS.peek().waiting_rooms();
                 USER_WAITS.with_mut(|w| w.sweep(now));
+                for room in before {
+                    if !USER_WAITS.peek().is_waiting(&room) {
+                        newcomer_sponsor::note_wait_end(&room, WaitEnd::Expired);
+                    }
+                }
             }
             arm_sweep();
         });

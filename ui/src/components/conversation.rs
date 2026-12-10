@@ -62,6 +62,7 @@ mod mobile_message_sheet;
 mod mobile_sheet_drag;
 mod mobile_surface;
 pub(crate) mod newcomer_ban;
+pub(crate) mod newcomer_sponsor;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::message_input::has_unsent_draft as composer_has_unsent_draft;
 #[cfg(target_arch = "wasm32")]
@@ -470,6 +471,9 @@ struct MessageGroup {
     /// The author is a newcomer (a provisional member): shown with a "new"
     /// badge, the same one the members panel's Newcomers group carries.
     is_newcomer: bool,
+    /// What the newcomer marker does for this reader: a label, or the one-click
+    /// Sponsor control (`newcomer_sponsor`, freenet/river#1222).
+    sponsor_mode: newcomer_sponsor::MarkerMode,
     /// The first message's time, for the day separators. The header's time is
     /// NOT this: it describes the first message still rendered, which a
     /// pending delete can change (see [`header_time_labels`]).
@@ -1084,6 +1088,7 @@ fn group_messages(
                 is_self,
                 can_ban_newcomer: false,
                 is_newcomer: false,
+                sponsor_mode: newcomer_sponsor::MarkerMode::Inert,
                 first_time: message_time,
                 messages: vec![grouped_message],
             }));
@@ -2344,9 +2349,15 @@ pub fn Conversation() -> Element {
                         .map(|n| n.id)
                         .collect();
                 if !newcomer_ids.is_empty() {
+                    // Whether the marker is the Sponsor control: one context
+                    // per pass, from the shared rule (`newcomer_sponsor`).
+                    let sponsor = newcomer_sponsor::SponsorContext::for_room(room_data, &key);
                     for item in groups.iter_mut() {
                         if let DisplayItem::Messages(group) = item {
                             group.is_newcomer = newcomer_ids.contains(&group.author_id);
+                            if group.is_newcomer {
+                                group.sponsor_mode = sponsor.mode(group.author_id);
+                            }
                         }
                     }
                 }
@@ -4263,10 +4274,6 @@ fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str
     }
 }
 
-/// What the "new" badge says it is, on hover and to a screen reader.
-pub(crate) const NEWCOMER_BADGE_TOOLTIP: &str =
-    "New: joined without an invitation, limited until a member sponsors them";
-
 /// A role tag after an author's name ("OWNER", "DEPUTY"): small outlined
 /// caps, an optional line icon, its tooltip also its accessible label.
 fn name_tag(
@@ -4854,9 +4861,18 @@ fn MessageGroupComponent(
                                             // `crate::util::display_name`.
                                             {group.author_badge.as_ref().map(|badge| name_tag("message-author-deputy-badge", badge.tooltip(), Some(SHIELD_ICON_PATH), "Deputy"))}
                                             // Newcomer tag: joined without an invitation, so
-                                            // limited until a member sponsors them.
-                                            if group.is_newcomer {
-                                                {name_tag("message-newcomer-badge", NEWCOMER_BADGE_TOOLTIP.to_string(), None, "new")}
+                                            // limited until a member sponsors them. For a reader
+                                            // who can sponsor it is the one-click Sponsor control;
+                                            // it stays mounted for every author so a pending
+                                            // sponsorship keeps showing after the record lands
+                                            // (freenet/river#1222).
+                                            newcomer_sponsor::NewcomerMarker {
+                                                testid: "message-newcomer-badge",
+                                                room: None,
+                                                id: group.author_id,
+                                                name: crate::util::name_collision::tagged(&group.author_name, group.author_tag.as_deref()),
+                                                mode: group.sponsor_mode,
+                                                shown: group.is_newcomer,
                                             }
                                             // Impersonation warning, after the tags.
                                             // The tag and the warning are NOT mutually
