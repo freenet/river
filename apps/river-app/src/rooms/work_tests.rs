@@ -1632,7 +1632,7 @@ mod importing {
         let mut w = Work::default();
         w.import_identity(&IdentityToken("garbage".into()), false, &|_| false);
         let (why, retry) = failed(&w);
-        assert!(why.starts_with("Invalid token"), "{why}");
+        assert_eq!(why, crate::rooms::identity::NOT_AN_IDENTITY_TOKEN);
         assert!(!retry);
         assert!(w.next_request(false, Instant::now()).is_none());
     }

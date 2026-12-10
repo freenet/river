@@ -86,8 +86,73 @@ fn plain(s: &str, max: usize) -> String {
     out
 }
 
-/// Read and check a pasted token. The error is what the screen says (the web UI's
-/// "Invalid token: ..."), bounded and with nothing the token could use to draw on the screen.
+// BEGIN identity token check (freenet/river#1218). Kept byte-identical in
+// ui/src/components/members.rs, apps/river-app/src/rooms/identity.rs and
+// cli/src/commands/identity.rs: river-ui's
+// `the_token_check_is_identical_in_the_web_ui_desktop_app_and_riverctl` test
+// compares the three. It is not in river-core because that crate is compiled
+// into the room contract and chat delegate, and riverctl pins its published
+// version.
+
+/// The first line of every identity token (`IdentityExport::to_armored_string`).
+pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What import says about pasted text that is not an identity token, instead
+/// of the decoder's Base58 error.
+pub const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
+     A token starts with the line -----BEGIN RIVER IDENTITY-----.";
+
+/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin
+/// alphabet).
+pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// The fewest characters a token pasted without its armor lines may have. The
+/// smallest real token (an owner's, with no invite chain, name or nickname) is
+/// several hundred, so this only keeps a short word that happens to be all
+/// base58, such as "Thanks", from being taken for a token.
+pub const MIN_BARE_TOKEN_LEN: usize = 100;
+
+/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
+/// writes at the start of a saved file. The decoder trims whitespace from each
+/// line but not this mark, so a token saved that way would not decode. Every
+/// client calls this before the check and before decoding.
+pub fn without_bom(pasted: &str) -> &str {
+    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+}
+
+/// Whether pasted text could be an identity token, so is worth handing to the
+/// decoder.
+///
+/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
+/// text without it whose body (the lines the decoder keeps: trimmed, not
+/// empty, not a `-----` armor line) is all base58 and at least
+/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
+/// armor lines left off. Empty text also goes to the decoder, which says it is
+/// empty. Anything else (a sentence, such as an old Export error copied by
+/// mistake) is not a token.
+pub fn could_be_identity_token(pasted: &str) -> bool {
+    let pasted = without_bom(pasted);
+    if pasted
+        .lines()
+        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
+    {
+        return true;
+    }
+    let body: String = pasted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    body.is_empty()
+        || (body.chars().count() >= MIN_BARE_TOKEN_LEN
+            && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
+}
+// END identity token check
+
+/// Read and check a pasted token. The error is what the screen says, in the web UI's words:
+/// "Paste an identity token." for an empty box, [`NOT_AN_IDENTITY_TOKEN`] for text that is not
+/// a token at all ([`could_be_identity_token`]), and otherwise "Invalid token: ...", bounded and
+/// with nothing the token could use to draw on the screen.
 ///
 /// river-core's decoder checks that the signing key is the member's and the signatures of the
 /// chain links whose inviter it can find, and skips the rest. That is not enough to replace a
@@ -101,7 +166,10 @@ pub fn parse_token(pasted: &str) -> Result<IdentityExport, String> {
     if pasted.len() > MAX_TOKEN_LEN {
         return Err("Invalid token: it is far longer than an identity token.".into());
     }
-    let export = IdentityExport::from_armored_string(pasted)
+    if !could_be_identity_token(pasted) {
+        return Err(NOT_AN_IDENTITY_TOKEN.into());
+    }
+    let export = IdentityExport::from_armored_string(without_bom(pasted))
         .map_err(|e| format!("Invalid token: {}", plain(&e, 160)))?;
     check_chain(&export).map_err(|why| format!("Invalid token: {why}"))?;
     Ok(export)
@@ -246,6 +314,20 @@ pub fn room_key(owner: &VerifyingKey) -> String {
     bs58::encode(owner.to_bytes()).into_string()
 }
 
+/// Why a newcomer the room still holds gets no export token (the web UI's words,
+/// freenet/river#1218).
+pub const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
+     newcomer here. You can export your identity once a member sponsors you.";
+
+/// Why a newcomer the room pushed out (#975) gets no export token: members cannot see them to
+/// sponsor them until they send a message (the web UI's words).
+pub const EXPORT_PRUNED_NEWCOMER: &str = "You joined this room without an invitation. Send a \
+     message so members can see you; once a member sponsors you, you can export your identity.";
+
+/// Why someone the room does not list as a member gets no export token (the web UI's words).
+pub const EXPORT_NO_MEMBERSHIP: &str =
+    "Cannot export: this room does not list you as a member right now.";
+
 /// The export token for `room`, as the web UI's export dialog builds it, or why there is none.
 pub fn export_token(room: &LiveRoom) -> Result<String, String> {
     let stored = &room.stored;
@@ -285,9 +367,27 @@ pub fn export_token(room: &LiveRoom) -> Result<String, String> {
                 })
         };
     let Some((authorized_member, invite_chain)) = resolved else {
-        return Err(
-            "Cannot export: membership data not available. Try sending a message first.".into(),
-        );
+        // A newcomer (admitted by proof of work and not sponsored) has no membership record a
+        // token could carry (freenet/river#1218). The same test the invitation dialog uses, the
+        // web UI's `RoomData::is_self_newcomer`: `Newcomer` while the room holds their entry,
+        // `Pruned` once it pushed the entry out, when members cannot see them to sponsor them.
+        // A banned newcomer (a member ban, which `participation` reports first, or a newcomer
+        // ban) is told the room does not list them, as on the web and in riverctl.
+        use super::outbox::Blocked;
+        let me = MemberId::from(&vk);
+        let newcomer_banned = stored
+            .room_state
+            .provisional
+            .bans
+            .iter()
+            .any(|b| b.ban.target == me);
+        let why = match super::outbox::participation(room) {
+            _ if newcomer_banned => EXPORT_NO_MEMBERSHIP,
+            Err(Blocked::Newcomer) => EXPORT_NEWCOMER,
+            Err(Blocked::Pruned { .. }) => EXPORT_PRUNED_NEWCOMER,
+            _ => EXPORT_NO_MEMBERSHIP,
+        };
+        return Err(why.into());
     };
     let room_name = room.unseal(&stored.room_state.configuration.configuration.display.name);
     let member_info = stored.self_member_info.clone().or_else(|| {

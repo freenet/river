@@ -141,10 +141,14 @@ fn an_export_is_refused_without_the_key_or_without_any_membership_record() {
     let mut room = new_room(&e, &w.state, w.key).unwrap();
     // No cached record, and the room state does not hold the member either.
     room.self_authorized_member = None;
-    assert_eq!(
-        export_token(&LiveRoom::new(work::stored(&room))).unwrap_err(),
-        "Cannot export: membership data not available. Try sending a message first."
+    let refused = export_token(&LiveRoom::new(work::stored(&room))).unwrap_err();
+    assert_eq!(refused, EXPORT_NO_MEMBERSHIP);
+    // The words themselves, not only the constant (freenet/river#1218).
+    assert!(
+        refused.contains("does not list you as a member"),
+        "{refused}"
     );
+    assert!(!refused.contains("Try sending a message"), "{refused}");
     // A slot that keeps the key elsewhere has nothing to export.
     let mut keyless = work::stored(&new_room(&e, &w.state, w.key).unwrap());
     keyless.self_sk = None;
@@ -242,7 +246,7 @@ fn the_web_ui_still_exports_and_imports_with_the_same_type() {
     let web = include_str!("../../../../ui/src/components/members.rs").replace("\r\n", "\n");
     assert!(web.contains("use river_core::room_state::identity::IdentityExport;"));
     assert!(web.contains("export.to_armored_string()"));
-    assert!(web.contains("IdentityExport::from_armored_string(&input)"));
+    assert!(web.contains("IdentityExport::from_armored_string(without_bom(&input))"));
     let literal = web
         .split("let export = IdentityExport {")
         .nth(1)
@@ -290,10 +294,9 @@ fn a_token_is_checked_before_anything_else_happens() {
         parse_token("   \n").unwrap_err(),
         "Paste an identity token."
     );
-    assert!(
-        parse_token("not a token")
-            .unwrap_err()
-            .starts_with("Invalid token: ")
+    assert_eq!(
+        parse_token("not a token").unwrap_err(),
+        NOT_AN_IDENTITY_TOKEN
     );
     assert!(
         parse_token("-----BEGIN RIVER IDENTITY-----\n-----END RIVER IDENTITY-----")
@@ -967,5 +970,94 @@ fn nothing_prints_a_token() {
     ];
     for s in shown {
         assert!(!s.contains(marker) && !s.contains("BEGIN"), "{s}");
+    }
+}
+
+/// freenet/river#1218: a newcomer (an entry in `provisional`, no membership record) is told a
+/// sponsor is needed, not to send a message; another key's newcomer entry does not make a
+/// non-member one.
+#[test]
+fn a_newcomer_is_told_export_waits_for_a_sponsor() {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+    };
+    let entry = |sk: &SigningKey| AuthorizedProvisionalMember {
+        provisional: ProvisionalMember {
+            member_vk: sk.verifying_key(),
+            evidence: AdmissionEvidence::Pow { nonce: 0 },
+        },
+        signature: ed25519_dalek::Signer::sign(sk, b"test"),
+    };
+    let w = world();
+    let e = member_export(&w);
+    let mut room = new_room(&e, &w.state, w.key).unwrap();
+    room.self_authorized_member = None;
+    let mut stored = work::stored(&room);
+    stored.room_state.provisional.entries.push(entry(&w.member));
+    let err = export_token(&LiveRoom::new(stored.clone())).unwrap_err();
+    assert_eq!(err, EXPORT_NEWCOMER);
+    assert!(err.contains("once a member sponsors you"), "{err}");
+    assert!(!err.contains("Try sending a message"), "{err}");
+
+    let mut other = work::stored(&room);
+    other
+        .room_state
+        .provisional
+        .entries
+        .push(entry(&SigningKey::from_bytes(&[99; 32])));
+    assert_eq!(
+        export_token(&LiveRoom::new(other)).unwrap_err(),
+        EXPORT_NO_MEMBERSHIP
+    );
+
+    // Sponsored (a cached record) while the newcomer entry is still there: a token.
+    let mut sponsored = stored;
+    sponsored.self_authorized_member = Some(w.invitee.clone());
+    assert!(export_token(&LiveRoom::new(sponsored)).is_ok());
+}
+
+/// freenet/river#1218: pasted text that is not a token is said to be one in plain words, not
+/// with the decoder's Base58 error; real tokens, armored or bare, still decode.
+#[test]
+fn a_sentence_pasted_as_a_token_is_said_not_to_be_one() {
+    for text in [
+        "Cannot export: membership data not available. Try sending a message first.",
+        "hello there",
+        "Hello",
+        // All base58, but far shorter than any token (MIN_BARE_TOKEN_LEN).
+        "Thanks",
+    ] {
+        let err = parse_token(text).unwrap_err();
+        assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+        assert!(!err.contains("Base58"), "{err}");
+    }
+    let token = golden();
+    assert!(could_be_identity_token(&token));
+    parse_token(&token).expect("the golden token imports");
+    // Saved by Notepad, with a byte order mark first (freenet/river#1218).
+    parse_token(&format!("\u{feff}{token}")).expect("a token after a byte order mark");
+    let bare: String = token
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(could_be_identity_token(&bare));
+    parse_token(&bare).expect("a bare token, armor left off, still imports");
+    // A damaged token keeps the decoder's own reason.
+    assert!(
+        parse_token("-----BEGIN RIVER IDENTITY-----\nnot base58\n-----END RIVER IDENTITY-----")
+            .unwrap_err()
+            .starts_with("Invalid token:")
+    );
+}
+
+/// The alphabet the check uses is the one the decoder takes, character for character.
+#[test]
+fn the_token_check_uses_the_decoders_alphabet() {
+    // '-' is left out: a line of dashes is read as an armor line, as the decoder reads it.
+    for c in (0x21u8..0x7f).map(char::from).filter(|&c| c != '-') {
+        let ours = could_be_identity_token(&c.to_string().repeat(MIN_BARE_TOKEN_LEN));
+        let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
+        assert_eq!(ours, theirs, "{c:?}");
     }
 }

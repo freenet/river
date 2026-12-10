@@ -159,6 +159,8 @@ type RiverTestHooks = {
   // Production room setup. false lists first; true is Retry (register first).
   // This build has no node, so the outgoing send fails.
   reloadRooms(registerFirst: boolean): void;
+  // The migration journal answers as finished with nothing pending (the import gate opens).
+  completeMigrationJournal(): void;
   // The identity-import dialog offers Retry after this long on "Loading your rooms" (default 30 s).
   setImportLoadStallMs(ms: number): void;
   // ...and offers it this long after opening whatever the load is doing (default 3 min).

@@ -2150,6 +2150,54 @@ mod tests {
         (data, sk, entry)
     }
 
+    /// freenet/river#1218: a newcomer the room pushed out (their entry pruned,
+    /// #975) is still a newcomer to Export ID. Members cannot see them, so they
+    /// are told to send a message first, then wait for a sponsor.
+    #[test]
+    fn a_pruned_newcomer_is_told_export_waits_for_a_sponsor() {
+        use crate::components::members::{export_identity, ExportOutcome, ExportRefusal};
+        let (data, _, _) = pruned_member();
+        assert!(data.is_pruned_open_member() && !data.is_self_provisional());
+        assert_eq!(
+            export_identity(&data),
+            ExportOutcome::Refused(ExportRefusal::PrunedNewcomer)
+        );
+        let text = ExportRefusal::PrunedNewcomer.message();
+        assert!(
+            text.contains("Send a message so members can see you"),
+            "{text}"
+        );
+    }
+
+    /// freenet/river#1218: a banned newcomer, held or pushed out, is told the
+    /// room does not list them (as the desktop app and riverctl say), never to
+    /// wait for a sponsor.
+    #[test]
+    fn a_banned_newcomer_is_not_told_to_wait_for_a_sponsor() {
+        use crate::components::conversation::newcomer_ban::build_ban;
+        use crate::components::members::{export_identity, ExportOutcome, ExportRefusal};
+        let (mut data, sk, entry) = pruned_member();
+        let ban = build_ban(
+            &data.owner_vk,
+            &owner(),
+            MemberId::from(&sk.verifying_key()),
+            SystemTime::now(),
+        );
+        data.room_state.provisional.bans.push(ban);
+        assert_eq!(
+            export_identity(&data),
+            ExportOutcome::Refused(ExportRefusal::NoMembership),
+            "pushed out and banned"
+        );
+        data.room_state.provisional.entries.push(entry);
+        assert!(data.is_self_provisional());
+        assert_eq!(
+            export_identity(&data),
+            ExportOutcome::Refused(ExportRefusal::NoMembership),
+            "held and banned"
+        );
+    }
+
     #[test]
     fn a_newcomer_ban_built_by_the_menu_is_kept_by_the_rooms_own_apply() {
         use crate::components::conversation::newcomer_ban::{

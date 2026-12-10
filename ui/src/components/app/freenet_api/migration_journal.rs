@@ -311,6 +311,16 @@ pub(crate) fn current_import_gate() -> ImportGate {
     import_gate(&session(), GATE_OVERRIDE.load(Ordering::Relaxed))
 }
 
+/// Test hook (`__riverTest.completeMigrationJournal`): this page load's journal
+/// answers as a finished migration with nothing pending, as a real `begin`
+/// would on a node whose rooms all moved over. The example build never talks
+/// to a delegate, so without this its import gate stays `Pending` for good.
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub(crate) fn complete_for_test() {
+    session().on_begin_ok(JournalStatus::Complete { rejected_items: 0 });
+    bump_gate_version();
+}
+
 /// The user's override: import an identity even though the journal blocks it.
 pub(crate) fn override_import_gate() {
     warn!("identity import: the user overrode the migration-journal gate");

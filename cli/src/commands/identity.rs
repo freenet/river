@@ -4,6 +4,7 @@ use crate::storage::{SelfIdentity, Storage};
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use river_core::room_state::admission::{admission_status, AdmissionStatus, NeedsAdmissionReason};
 use river_core::room_state::identity::IdentityExport;
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::ChatRoomParametersV1;
@@ -231,6 +232,115 @@ pub(crate) fn parse_inline_signing_key(encoded: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
+/// Why a newcomer the room still holds gets no export token (the web UI's
+/// words, freenet/river#1218).
+const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
+     newcomer here. You can export your identity once a member sponsors you.";
+
+/// Why a newcomer the room pushed out (#975) gets no export token: members
+/// cannot see them to sponsor them until they send a message.
+const EXPORT_PRUNED_NEWCOMER: &str = "You joined this room without an invitation. Send a \
+     message so members can see you; once a member sponsors you, you can export your identity.";
+
+/// Why someone the room does not list as a member gets no export token.
+const EXPORT_NO_MEMBERSHIP: &str =
+    "Cannot export: this room does not list you as a member right now.";
+
+/// Why export fails when nothing is stored and the room cannot be read.
+const EXPORT_UNREADABLE: &str = "Cannot export: no membership record is stored for this room, \
+     and the room could not be read from the network. Check that your node is running, then \
+     try again.";
+
+/// What export says to someone the room does not list, given where they stand
+/// in it (`admission_status`). A newcomer, whether the room holds their entry
+/// or pushed it out (an entry this device keeps that the room no longer
+/// holds), has no membership record a token could carry until a member
+/// sponsors them (the web UI's `RoomData::is_self_newcomer`).
+///
+/// Matches the web UI and the desktop app: a newcomer the room still holds
+/// (`Provisional`) waits for a sponsor. One whose entry is gone (`Pruned`,
+/// `RoomFull`, or `PolicyChanged` after the difficulty rose) must send a
+/// message first so members can see them, but only while the room still
+/// admits by proof of work (`room_admits_by_pow`), as the web UI's
+/// `is_pruned_open_member` requires. A room gone invite-only, and a ban, give
+/// the plain refusal.
+fn export_refusal(status: &AdmissionStatus, room_admits_by_pow: bool) -> &'static str {
+    match status {
+        AdmissionStatus::Provisional => EXPORT_NEWCOMER,
+        AdmissionStatus::NeedsAdmission {
+            reason:
+                NeedsAdmissionReason::Pruned
+                | NeedsAdmissionReason::RoomFull
+                | NeedsAdmissionReason::PolicyChanged(_),
+            ..
+        } if room_admits_by_pow => EXPORT_PRUNED_NEWCOMER,
+        _ => EXPORT_NO_MEMBERSHIP,
+    }
+}
+
+// BEGIN identity token check (freenet/river#1218). Kept byte-identical in
+// ui/src/components/members.rs, apps/river-app/src/rooms/identity.rs and
+// cli/src/commands/identity.rs: river-ui's
+// `the_token_check_is_identical_in_the_web_ui_desktop_app_and_riverctl` test
+// compares the three. It is not in river-core because that crate is compiled
+// into the room contract and chat delegate, and riverctl pins its published
+// version.
+
+/// The first line of every identity token (`IdentityExport::to_armored_string`).
+pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What import says about pasted text that is not an identity token, instead
+/// of the decoder's Base58 error.
+pub const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
+     A token starts with the line -----BEGIN RIVER IDENTITY-----.";
+
+/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin
+/// alphabet).
+pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// The fewest characters a token pasted without its armor lines may have. The
+/// smallest real token (an owner's, with no invite chain, name or nickname) is
+/// several hundred, so this only keeps a short word that happens to be all
+/// base58, such as "Thanks", from being taken for a token.
+pub const MIN_BARE_TOKEN_LEN: usize = 100;
+
+/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
+/// writes at the start of a saved file. The decoder trims whitespace from each
+/// line but not this mark, so a token saved that way would not decode. Every
+/// client calls this before the check and before decoding.
+pub fn without_bom(pasted: &str) -> &str {
+    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+}
+
+/// Whether pasted text could be an identity token, so is worth handing to the
+/// decoder.
+///
+/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
+/// text without it whose body (the lines the decoder keeps: trimmed, not
+/// empty, not a `-----` armor line) is all base58 and at least
+/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
+/// armor lines left off. Empty text also goes to the decoder, which says it is
+/// empty. Anything else (a sentence, such as an old Export error copied by
+/// mistake) is not a token.
+pub fn could_be_identity_token(pasted: &str) -> bool {
+    let pasted = without_bom(pasted);
+    if pasted
+        .lines()
+        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
+    {
+        return true;
+    }
+    let body: String = pasted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    body.is_empty()
+        || (body.chars().count() >= MIN_BARE_TOKEN_LEN
+            && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
+}
+// END identity token check
+
 async fn export_identity(
     api_client: &ApiClient,
     room_key_str: &str,
@@ -277,27 +387,41 @@ async fn export_identity(
             let state = api_client
                 .get_room(&room_owner_key, false)
                 .await
-                .map_err(|_| {
-                    anyhow!(
-                        "No authorized member data cached and could not fetch from network. \
-                     Try sending a message first."
-                    )
-                })?;
+                .map_err(|_| anyhow!("{}", EXPORT_UNREADABLE))?;
             let vk = signing_key.verifying_key();
             let params = ChatRoomParametersV1 {
                 owner: room_owner_key,
             };
-            let m = state
+            let Some(m) = state
                 .members
                 .members
                 .iter()
                 .find(|m| m.member.member_vk == vk)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "You are not in this room's member list. \
-                         Try sending a message first to populate membership data."
-                    )
-                })?;
+            else {
+                // Not listed: a newcomer (held, or pushed out with an entry this
+                // device keeps) is told what they need (freenet/river#1218). A
+                // stored entry that cannot be read is said, not taken for none.
+                let stored = api_client
+                    .storage()
+                    .get_provisional_entry(&room_owner_key, &vk)
+                    .map_err(|e| {
+                        anyhow!(
+                            "Cannot export: this device's stored newcomer entry for the \
+                             room could not be read ({e})."
+                        )
+                    })?;
+                let status = admission_status(
+                    &state,
+                    &params,
+                    &vk,
+                    stored.as_ref(),
+                    crate::signed_time::now(),
+                );
+                let admits = river_core::room_state::admission::admits_by_pow(
+                    &state.configuration.configuration,
+                );
+                return Err(anyhow!("{}", export_refusal(&status, admits)));
+            };
             let chain = state
                 .members
                 .get_invite_chain(m, &params)
@@ -372,6 +496,17 @@ async fn export_identity(
     Ok(())
 }
 
+/// Decode a token given to `identity import`. Text that is not a token at all
+/// (such as an old Export error copied by mistake) is said to be one in plain
+/// words, not with the decoder's Base58 error (freenet/river#1218).
+fn parse_pasted_token(armored: &str) -> Result<IdentityExport> {
+    if !could_be_identity_token(armored) {
+        return Err(anyhow!("{}", NOT_AN_IDENTITY_TOKEN));
+    }
+    IdentityExport::from_armored_string(without_bom(armored))
+        .map_err(|e| anyhow!("Invalid identity token: {}", e))
+}
+
 async fn import_identity(
     api_client: &ApiClient,
     token: Option<String>,
@@ -395,8 +530,7 @@ async fn import_identity(
         buf
     };
 
-    let export = IdentityExport::from_armored_string(&armored)
-        .map_err(|e| anyhow!("Invalid identity token: {}", e))?;
+    let export = parse_pasted_token(&armored)?;
 
     let room_key_str = bs58::encode(export.room_owner.as_bytes()).into_string();
 
@@ -1047,5 +1181,119 @@ mod tests {
             1,
             "overwrite replaces in place — no duplicate room entry"
         );
+    }
+}
+
+#[cfg(test)]
+mod newcomer_export_tests {
+    //! freenet/river#1218: what riverctl says to a newcomer on export, and to
+    //! text that is not a token on import.
+    use super::*;
+    use river_core::room_state::admission::AdmissionRequirements;
+
+    fn needs(reason: NeedsAdmissionReason) -> AdmissionStatus {
+        AdmissionStatus::NeedsAdmission {
+            reason,
+            requirements: AdmissionRequirements::InviteOnly,
+        }
+    }
+
+    #[test]
+    fn a_newcomer_held_or_pushed_out_is_told_export_waits_for_a_sponsor() {
+        let held = export_refusal(&AdmissionStatus::Provisional, true);
+        assert_eq!(held, EXPORT_NEWCOMER);
+        assert!(held.contains("once a member sponsors you"));
+        let raised = || {
+            needs(NeedsAdmissionReason::PolicyChanged(
+                river_core::room_state::provisional::AdmissionError::InsufficientWork {
+                    required: 22,
+                    achieved: 20,
+                },
+            ))
+        };
+        for status in [
+            needs(NeedsAdmissionReason::Pruned),
+            needs(NeedsAdmissionReason::RoomFull),
+            raised(),
+        ] {
+            let text = export_refusal(&status, true);
+            assert_eq!(text, EXPORT_PRUNED_NEWCOMER, "{status:?}");
+            assert!(text.contains("Send a message so members can see you"));
+            // The room went invite-only: not a newcomer any more, as on the
+            // web and in the desktop app.
+            assert_eq!(
+                export_refusal(&status, false),
+                EXPORT_NO_MEMBERSHIP,
+                "{status:?}"
+            );
+        }
+        for status in [
+            needs(NeedsAdmissionReason::NeverAdmitted),
+            needs(NeedsAdmissionReason::Shadowed),
+            AdmissionStatus::Banned,
+        ] {
+            assert_eq!(
+                export_refusal(&status, true),
+                EXPORT_NO_MEMBERSHIP,
+                "{status:?}"
+            );
+        }
+        for text in [
+            EXPORT_NEWCOMER,
+            EXPORT_PRUNED_NEWCOMER,
+            EXPORT_NO_MEMBERSHIP,
+            EXPORT_UNREADABLE,
+        ] {
+            assert!(!text.contains("Try sending a message"), "{text}");
+            assert!(!text.contains('\u{2014}'), "{text}");
+        }
+    }
+
+    #[test]
+    fn import_says_a_sentence_is_not_a_token_and_still_takes_real_ones() {
+        for text in [
+            "Cannot export: membership data not available. Try sending a message first.",
+            "Thanks",
+        ] {
+            let err = parse_pasted_token(text).unwrap_err().to_string();
+            assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+            assert!(!err.contains("Base58"));
+        }
+        let owner = SigningKey::from_bytes(&[7u8; 32]);
+        let owner_id = MemberId::from(&owner.verifying_key());
+        let token = IdentityExport {
+            room_owner: owner.verifying_key(),
+            signing_key: owner.clone(),
+            authorized_member: AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner_id,
+                    invited_by: owner_id,
+                    member_vk: owner.verifying_key(),
+                },
+                &owner,
+            ),
+            invite_chain: vec![],
+            member_info: None,
+            room_name: None,
+            self_nickname: None,
+            invitation_secrets: Default::default(),
+        }
+        .to_armored_string();
+        parse_pasted_token(&token).expect("an armored token");
+        // Saved by Notepad, with a byte order mark first.
+        parse_pasted_token(&format!("\u{feff}{token}")).expect("a token after a BOM");
+        let bare: String = token
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_pasted_token(&bare).expect("a bare token, armor left off");
+        // A damaged token keeps the decoder's own reason.
+        assert!(parse_pasted_token(
+            "-----BEGIN RIVER IDENTITY-----\nnot base58\n-----END RIVER IDENTITY-----"
+        )
+        .unwrap_err()
+        .to_string()
+        .starts_with("Invalid identity token:"));
     }
 }

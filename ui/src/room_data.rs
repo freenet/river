@@ -1206,7 +1206,7 @@ impl RoomData {
     /// `invited_by` edges also being present. Pushing the full `invite_chain`
     /// (every cached ancestor up to the owner) closes that gap (freenet/river
     /// #411 round 8).
-    fn is_self_enforced_banned(&self) -> bool {
+    pub(crate) fn is_self_enforced_banned(&self) -> bool {
         // With no local identity there is nobody for a ban to name. Reporting
         // "not banned" matches what every caller wants from an unknown
         // identity: the ban check must not be the thing that decides the user
