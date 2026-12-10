@@ -1117,6 +1117,11 @@ mod tests {
                 "the secrets are part of the key"
             );
             assert_eq!(tagged_ids(&with_secret.tags()), [1, 3, 11]);
+            let other_secret = room_names(&state, &owner, &HashMap::from([(1u32, [7; 32])]));
+            assert!(
+                !Rc::ptr_eq(&with_secret, &other_secret),
+                "a secret's value is part of the key, not only its version"
+            );
         }
 
         /// Every change to who is current makes a new build: a newcomer with
@@ -1429,6 +1434,9 @@ mod tests {
                 "members.rs",
                 &[
                     ("member_id_tag(\"member-list-id-tag\"", 1),
+                    // the tag's tooltip says why it is shown
+                    ("letwhy=crate::util::name_collision::tag_tooltip(name);", 1),
+                    ("title:why,", 1),
                     ("member_id_tag(\"newcomer-id-tag\"", 1),
                     ("Appointer::Member(name,id)=>{crate::util::name_collision::tagged(name,name_tags.get(*id))}", 1),
                     ("tagged(&row.name,row.id_tag.as_deref())", 2),
