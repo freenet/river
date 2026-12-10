@@ -2529,6 +2529,7 @@ pub const SCENES: &[Scene] = &[
             id: 1,
             what: "Joining a room".into(),
             room: Some(key.clone()),
+            joined_existing: false,
             state: rooms::work::WorkState::Done { room: key },
         }]);
     }),
@@ -6910,6 +6911,7 @@ mod tests {
                 id: 5,
                 what: "Creating “Book club”".into(),
                 room: None,
+                joined_existing: false,
                 state: rooms::work::WorkState::Done {
                     room: "not-yet-shown".into(),
                 },
@@ -6937,6 +6939,7 @@ mod tests {
                 id: 4,
                 what: "Creating “Book club”".into(),
                 room: None,
+                joined_existing: false,
                 state: rooms::work::WorkState::Failed {
                     why: "River's storage refused".into(),
                     retry: true,

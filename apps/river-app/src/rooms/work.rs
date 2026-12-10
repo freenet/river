@@ -173,6 +173,9 @@ pub struct WorkView {
     /// The room a join is for (its key), from the start, so a card that started a join can tell
     /// its own from another. `None` for everything else.
     pub room: Option<String>,
+    /// For a finished join: the invitee was already a member, so the room kept the nickname it
+    /// already held and the name was not chosen by this join. Always false for a link join.
+    pub joined_existing: bool,
     pub state: WorkState,
 }
 
@@ -439,6 +442,9 @@ struct Task {
     /// For a finished join: the room's name, kept for the line that says it is done after the
     /// plan (which holds the invitee's key and the room's secrets) has been wiped.
     done_name: Option<String>,
+    /// For a finished join: the invitee was already a member of the room, so the join added no
+    /// member and kept the nickname the room already held (set before the plan is wiped).
+    joined_existing: bool,
     /// Reading the room's earlier contract keys (the `Probe` step).
     probe: Option<Box<Probe>>,
     /// The state found under an earlier key, to PUT under the current one (the `Forward` step).
@@ -544,6 +550,7 @@ impl Task {
             dm_archive_dropped: Vec::new(),
             dm_refusal: None,
             done_name: None,
+            joined_existing: false,
             probe: None,
             carried: None,
             unresolved: Vec::new(),
@@ -674,6 +681,7 @@ impl Task {
                 .then(|| self.owner())
                 .flatten()
                 .map(|o| bs58::encode(o.to_bytes()).into_string()),
+            joined_existing: self.joined_existing,
             state,
         }
     }
@@ -755,6 +763,9 @@ impl Task {
                 &self.kind
             {
                 self.done_name = Some(super::room::LiveRoom::new(stored(&p.room)).name());
+            }
+            if let Kind::Join { plan: Some(p), .. } = &self.kind {
+                self.joined_existing = !p.adds_member();
             }
             self.kind.wipe_credential();
         }

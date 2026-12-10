@@ -461,6 +461,10 @@ fn joining_reads_the_room_stores_it_over_a_tombstone_then_sends_the_join() {
         CasStoreResult::Stored { generation: 1 },
     ));
     assert!(matches!(state(&w), WorkState::Done { .. }));
+    assert!(
+        !w.views()[0].joined_existing,
+        "this join added the invitee as a member"
+    );
     assert!(!w.holds(&owner));
     // Done: the invitation and the plan (the invitee's key and the room's secrets) were wiped
     // when the join finished, and the line still names the room.
@@ -602,6 +606,17 @@ fn a_join_the_room_already_has_sends_nothing() {
         3,
     ));
     expect_read(&mut w, ROOMS_META_KEY);
+    w.on_delegate(&read_answer(ROOMS_META_KEY, None, 0));
+    expect_store(&mut w, ROOMS_META_KEY, 0);
+    w.on_delegate(&store_answer(
+        ROOMS_META_KEY,
+        CasStoreResult::Stored { generation: 1 },
+    ));
+    assert!(matches!(state(&w), WorkState::Done { .. }));
+    assert!(
+        w.views()[0].joined_existing,
+        "the room already had the invitee, so its name was not chosen by this join"
+    );
 }
 
 /// A join started from a direct message must add a new member: an invitation for a key the room

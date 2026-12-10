@@ -197,6 +197,7 @@ impl Chat {
         self.drafts.remove(&key);
         // Where it was read up to is not kept: joined again, it counts unread afresh.
         self.read.remove(&key);
+        self.forget_join_name(&key);
         match self.source {
             Source::Node(_) => self.emit(key, Action::LeaveRoom),
             // Example rooms are only in memory: the room just goes.

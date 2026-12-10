@@ -10172,6 +10172,7 @@ fn join_done(id: u64, room: &str) -> super::WorkView {
         id,
         what: "Joining a room".into(),
         room: Some(room.into()),
+        joined_existing: false,
         state: super::WorkState::Done { room: room.into() },
     }
 }
@@ -10292,13 +10293,189 @@ fn the_join_is_checked_once_the_own_record_arrives_and_only_then() {
         .chat
         .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_000);
     assert!(rt.state.chat.join_name_notice(&key));
-    // It was decided: a later rename to a unique name does not take it back, and a later
-    // collision does not raise a second one after a dismissal.
+    // It was decided: a later rename to a unique name does not take it back.
+    let mut renamed = rooms.clone();
+    own_name(&mut renamed[0], "Sam the Second");
+    rt.state
+        .chat
+        .show_node_rooms(renamed, None, super::LinkStatus::Live, 29_000_000);
+    assert!(rt.state.chat.join_name_notice(&key));
+    // And once dismissed, a later collision does not raise a second one.
     rt.state.chat.dismiss_join_name_notice(&key);
     rt.state
         .chat
         .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
     assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A member of the first example room other than the user, renamed to `name`.
+fn rename_other(rooms: &mut [super::Room], name: &str) {
+    let me = rooms[0].me;
+    let other = rooms[0].members.iter_mut().find(|m| m.id != me).unwrap();
+    other.nickname = name.to_owned();
+    other.named = true;
+}
+
+/// The user's own record in the first example room, not yet arrived.
+fn own_record_pending(rooms: &mut [super::Room], name: &str) {
+    own_name(&mut rooms[0], name);
+    let me = rooms[0].me;
+    rooms[0]
+        .members
+        .iter_mut()
+        .find(|m| m.id == me)
+        .unwrap()
+        .named = false;
+}
+
+/// The list as the node sends it, with the user's own record arrived (named) or not.
+fn own_record_arrives(rt: &mut Runtime<RiverApp>) {
+    rt.state.chat.edit_rooms(|rooms| {
+        let me = rooms[0].me;
+        rooms[0]
+            .members
+            .iter_mut()
+            .find(|m| m.id == me)
+            .unwrap()
+            .named = true;
+    });
+}
+
+fn live_list(rt: &mut Runtime<RiverApp>, rooms: Vec<super::Room>) {
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
+}
+
+/// Decided once, at the join: another member taking the name later is not a collision at join.
+#[test]
+fn a_member_taking_your_name_after_the_join_shows_no_notice() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "Sam the Second"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    rename_other(&mut rooms, "Sam the Second");
+    live_list(&mut rt, rooms);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A complete list without the room takes its notice and its pending mark; a finished join
+/// still in the work list keeps its mark while its room is on the way.
+#[test]
+fn a_full_list_without_the_room_ends_its_join_marks() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    assert!(rt.state.chat.join_name_notice(&key));
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    assert!(!rt.state.chat.join_name_notice(&key), "the notice goes");
+    // The room comes back (the same colliding name) with no new join: no notice.
+    live_list(&mut rt, all.clone());
+    assert!(!rt.state.chat.join_name_notice(&key));
+
+    // A finished join whose room is not in the list yet keeps its mark ...
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    live_list(&mut rt, without.clone());
+    live_list(&mut rt, all.clone());
+    assert!(rt.state.chat.join_name_notice(&key), "decided on arrival");
+
+    // ... and a finished join that was put away does not: its mark goes with the next full
+    // list, so the room arriving later is not judged.
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.state.chat.show_work(Vec::new());
+    live_list(&mut rt, without);
+    live_list(&mut rt, all);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A join of a room that was joined before: the old banner does not stand for the new join.
+#[test]
+fn a_rejoin_does_not_show_the_old_notice() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    assert!(rt.state.chat.join_name_notice(&key));
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    own_name(&mut rooms[0], "Sam the Second");
+    live_list(&mut rt, rooms);
+    assert!(rt.state.chat.join_name_notice(&key), "decided at the first join");
+    rt.state.chat.show_work(vec![join_done(2, &key)]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// An invitation accepted by a member keeps the name the room held: this join chose none.
+#[test]
+fn a_join_that_found_you_already_a_member_shows_no_notice() {
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut w = join_done(1, &key);
+    w.joined_existing = true;
+    rt.state.chat.show_work(vec![w]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    // The control: the same join that did add a member shows it.
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(rt.state.chat.join_name_notice(&key));
+}
+
+/// Renaming in the room ends the check and the notice of the name joined with.
+#[test]
+fn renaming_in_the_room_ends_its_join_marks() {
+    // Pending: the own record has not arrived when the user renames.
+    let mut rt = own_dialog(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    type_nickname(&mut rt, "Sam the Second");
+    press(&mut rt, "nickname-save");
+    own_record_arrives(&mut rt);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    // Notice up.
+    let mut rt = own_dialog(|rooms| own_name(&mut rooms[0], "jonas"));
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(rt.state.chat.join_name_notice(&key));
+    type_nickname(&mut rt, "Sam the Second");
+    press(&mut rt, "nickname-save");
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// Leaving the room ends its marks too: it may come back under another join.
+#[test]
+fn leaving_the_room_ends_its_join_marks() {
+    let mut rt = node_rooms(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.state.chat.open_details();
+    rt.state.chat.ask_leave();
+    rt.state.chat.confirm_leave();
+    own_record_arrives(&mut rt);
+    assert!(!rt.state.chat.join_name_notice(&key), "pending ended");
+
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    assert!(rt.state.chat.join_name_notice(&key));
+    rt.state.chat.open_details();
+    rt.state.chat.ask_leave();
+    rt.state.chat.confirm_leave();
+    assert!(!rt.state.chat.join_name_notice(&key), "notice ended");
+}
+
+/// Every way into the list decides a join, not only a node update: an in-place edit does.
+#[test]
+fn a_join_is_decided_by_an_edit_of_the_list_too() {
+    let mut rt = node_rooms(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    own_record_arrives(&mut rt);
+    assert!(rt.state.chat.join_name_notice(&key));
 }
 
 // Surfaces that show a tagged name (freenet/river#1213), checked as drawn -------------------------

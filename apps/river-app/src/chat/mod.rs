@@ -972,6 +972,12 @@ impl Chat {
     /// all of them), and a room missing from one step may be in the next; a draft costs a few
     /// bytes, and losing typed text costs the user.
     pub fn set_rooms(&mut self, rooms: Vec<Room>) {
+        self.apply_rooms(rooms);
+        // Every way into the list, so a join's name is decided whichever path brings its room.
+        self.check_join_names();
+    }
+
+    fn apply_rooms(&mut self, rooms: Vec<Room>) {
         let removed_or_shrunk = self.rooms.iter().any(|old| {
             rooms
                 .iter()
@@ -1092,7 +1098,6 @@ impl Chat {
         let first = !self.node_rooms_shown && !rooms.is_empty();
         self.reads_held = true;
         self.set_rooms(rooms);
-        self.check_join_names();
         if first {
             self.node_rooms_shown = true;
             if let Some(open) = open {
@@ -2193,6 +2198,8 @@ impl Chat {
             self.close_member();
             return;
         }
+        // A new name is not the one the user joined with: nothing left to say about that one.
+        self.forget_join_name(&key);
         match self.source {
             Source::Example => {
                 if let Some(r) = self.room_mut()
@@ -2464,7 +2471,10 @@ impl Chat {
             {
                 // A join (not a create) checks the name it joined with once its members are
                 // known (freenet/river#1213).
-                if w.room.is_some() {
+                // A join into a room the user was already a member of keeps the name the room
+                // held, which this join did not choose. A rejoin never shows an older banner.
+                if w.room.is_some() && !w.joined_existing {
+                    self.join_name_notices.remove(room);
                     self.join_name_pending.insert(room.clone());
                 }
                 if self.rooms.iter().any(|r| &r.key == room) {
@@ -2719,6 +2729,7 @@ mod state_tests {
             id,
             what: String::new(),
             room: None,
+            joined_existing: false,
             state: WorkState::Done { room: room.into() },
         }]
     }

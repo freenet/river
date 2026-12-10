@@ -22,6 +22,7 @@
 
 use super::Chat;
 use super::model::{Member, Room};
+use crate::rooms::work::WorkState;
 use super::visual_fold::comparison_folds;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -345,8 +346,16 @@ impl Chat {
     /// the list and the user's own nickname record is in it: before that the user's identity
     /// is a placeholder (see `LiveRoom::current_names`) and the other members may not be
     /// known. The check counts the same current members the tags do, never the user's own
-    /// entry. It runs once: the room is then no longer pending, so a later sync cannot show
-    /// the notice again, and a dismissed notice stays dismissed.
+    /// entry. It runs once per join: the room is then no longer pending, so a later sync, or
+    /// another member taking the name afterwards, cannot show the notice, and a dismissed
+    /// notice stays dismissed.
+    ///
+    /// The marks end with the join they belong to. [`Chat::set_rooms`] runs this after every
+    /// change to the list, and a complete list that no longer holds a room takes that room's
+    /// notice and its pending mark, except for a room a finished join in `work` names, which may
+    /// still be on its way into the list. Renaming oneself in the room, leaving it
+    /// ([`Chat::forget_join_name`]) or joining it again ([`Chat::show_work`]) also ends them. A
+    /// join that found the user already a member never marks the room: it chose no name.
     pub(super) fn check_join_names(&mut self) {
         if self.join_name_pending.is_empty() && self.join_name_notices.is_empty() {
             return;
@@ -369,13 +378,25 @@ impl Chat {
                 self.join_name_notices.insert(key);
             }
         }
-        // A complete list that no longer holds the room (left, removed) takes its notice. Not a
-        // pending join: its room may be on its way into the list.
         if self.full_list {
             let rooms = &self.rooms;
+            let work = &self.work;
             self.join_name_notices
                 .retain(|k| rooms.iter().any(|r| &r.key == k));
+            self.join_name_pending.retain(|k| {
+                rooms.iter().any(|r| &r.key == k)
+                    || work
+                        .iter()
+                        .any(|w| matches!(&w.state, WorkState::Done { room } if room == k))
+            });
         }
+    }
+
+    /// Forget the join-name check and notice of the room keyed `key`: the user renamed
+    /// themselves there or left it.
+    pub(super) fn forget_join_name(&mut self, key: &str) {
+        self.join_name_pending.remove(key);
+        self.join_name_notices.remove(key);
     }
 
     /// Whether the room keyed `key` shows the notice that the name joined with is in use.
