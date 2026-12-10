@@ -24,6 +24,9 @@
 //! non-River caller from getting a River member key to sign them, as for
 //! River's other domain tags.
 
+/// Sponsoring a newcomer: who may, the checks, and the delta (freenet/river#1222).
+pub mod sponsor;
+
 use crate::room_state::configuration::Configuration;
 use crate::room_state::member::MemberId;
 use crate::room_state::member_info::AuthorizedMemberInfo;

@@ -6811,12 +6811,19 @@ impl ApiClient {
         let (signing_key, _stored_state, _contract_key_str) = room_data;
         let room_state = self.get_room(room_owner_key, false).await?;
 
-        let me: MemberId = signing_key.verifying_key().into();
-        let owner_id: MemberId = room_owner_key.into();
-        let (target_id, target_vk) = sponsor_preflight(&room_state, me, owner_id, target)?;
+        let (target_id, target_vk) = sponsor_preflight(
+            &room_state,
+            &signing_key.verifying_key(),
+            room_owner_key,
+            target,
+        )?;
         info!("Sponsoring provisional member with ID: {}", target_id);
 
-        let delta = sponsor_delta(owner_id, me, &signing_key, target_vk);
+        let delta = river_core::room_state::admission::sponsor::sponsor_delta(
+            room_owner_key,
+            &signing_key,
+            target_vk,
+        );
         let delta_bytes = {
             let mut buf = Vec::new();
             ciborium::ser::into_writer(&delta, &mut buf)
@@ -7728,23 +7735,24 @@ fn provisional_ban_delta(
 }
 
 /// Every check `member sponsor` makes before it signs, and the target it
-/// resolves: the provisional entry's id and key. Pure, so it is tested without a
-/// node. Refuses when the signer is not the owner or a present member (the
-/// contract would drop the record), when the target is not a present
-/// provisional entry, when it is banned in either list, or when the room is at
-/// or above 90% of `max_members`.
+/// resolves: the provisional entry's id and key. Resolves `input` (a full key,
+/// an id prefix or the first 8 characters) to one provisional entry, then runs
+/// the shared check (`river_core::room_state::admission::sponsor`), which the
+/// web UI and the desktop app also use: the signer must be the owner or a
+/// present member, the target a present provisional entry that is not banned
+/// in either list, and the room below 90% of `max_members`. A full key must be
+/// the entry's own key, not just one that hashes to the same id.
 fn sponsor_preflight(
     room_state: &ChatRoomStateV1,
-    me: MemberId,
-    owner_id: MemberId,
+    me: &VerifyingKey,
+    owner_vk: &VerifyingKey,
     input: &str,
 ) -> Result<(MemberId, VerifyingKey)> {
-    let members = room_state.members.members_by_member_id();
-    if me != owner_id && !members.contains_key(&me) {
-        return Err(anyhow!(
-            "Only the room owner or a present member can sponsor a provisional member."
-        ));
+    use river_core::room_state::admission::sponsor;
+    if !sponsor::can_sponsor(room_state, owner_vk, me) {
+        return Err(sponsor::SponsorRefusal::NotASponsor.into());
     }
+    let members = room_state.members.members_by_member_id();
     provisional_ambiguity(room_state, input)?;
     let target = resolve_provisional_target(room_state, input)
         .filter(|id| !members.contains_key(id))
@@ -7755,84 +7763,13 @@ fn sponsor_preflight(
                 input
             )
         })?;
-    if room_state
-        .provisional
-        .bans
-        .iter()
-        .any(|b| b.ban.target == target)
-        || room_state
-            .bans
-            .0
-            .iter()
-            .any(|b| b.ban.banned_user == target)
-    {
-        return Err(anyhow!("Member '{}' is banned; not sponsoring.", target));
-    }
-    let keys: Vec<VerifyingKey> = room_state
-        .provisional
-        .entries
-        .iter()
-        .filter(|e| e.member_id() == target)
-        .map(|e| e.provisional.member_vk)
-        .collect();
-    let target_vk = match keys.as_slice() {
-        [k] => *k,
-        _ => {
-            return Err(anyhow!(
-                "Member '{}' has no single provisional key to sponsor.",
-                target
-            ))
-        }
-    };
-    // A full key names one exact key: the entry must carry it, not just a key
-    // that hashes to the same id.
-    if let Some(typed) = bs58::decode(input.trim())
+    let typed = bs58::decode(input.trim())
         .into_vec()
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
-    {
-        if typed != target_vk {
-            return Err(anyhow!(
-                "The key given does not match the provisional entry's key for '{}'; not \
-                 sponsoring.",
-                target
-            ));
-        }
-    }
-    let held = room_state.members.members.len();
-    let max = room_state.configuration.configuration.max_members;
-    if held * 10 >= max * 9 {
-        return Err(anyhow!(
-            "The room is at {held} of {max} members (90% or more); not sponsoring, so \
-             room for invited members is kept."
-        ));
-    }
+        .and_then(|b| VerifyingKey::from_bytes(&b).ok());
+    let target_vk = sponsor::sponsor_preflight(room_state, owner_vk, me, target, typed.as_ref())?;
     Ok((target, target_vk))
-}
-
-/// The signed delta `member sponsor` sends: one ordinary membership record for
-/// the provisional member's existing key, invited by the signer. Their
-/// `member_info` and messages are already in the room, so nothing else rides
-/// along; the record supersedes their provisional entry.
-fn sponsor_delta(
-    owner_id: MemberId,
-    sponsor: MemberId,
-    signing_key: &SigningKey,
-    target_vk: VerifyingKey,
-) -> ChatRoomStateV1Delta {
-    let member = Member {
-        owner_member_id: owner_id,
-        invited_by: sponsor,
-        member_vk: target_vk,
-    };
-    ChatRoomStateV1Delta {
-        members: Some(MembersDelta::new(vec![AuthorizedMember::new(
-            member,
-            signing_key,
-        )])),
-        ..Default::default()
-    }
 }
 
 /// Resolve a ban target among the provisional (proof-of-work admitted)
@@ -16117,16 +16054,26 @@ mod provisional_ban_tests {
         // Signed by the owner, and by an ordinary (probation) member.
         for by_member in [false, true] {
             let mut f = fixture();
-            let (me, key) = if by_member {
-                (id(&f.m), f.m.clone())
+            let key = if by_member {
+                f.m.clone()
             } else {
-                (id(&f.owner), f.owner.clone())
+                f.owner.clone()
             };
-            let (target, vk) =
-                sponsor_preflight(&f.state, me, id(&f.owner), &short(&f.a)).expect("allowed");
+            let me = id(&key);
+            let (target, vk) = sponsor_preflight(
+                &f.state,
+                &key.verifying_key(),
+                &f.params.owner,
+                &short(&f.a),
+            )
+            .expect("allowed");
             assert_eq!(target, id(&f.a));
             assert_eq!(vk, f.a.verifying_key());
-            let delta = sponsor_delta(id(&f.owner), me, &key, vk);
+            let delta = river_core::room_state::admission::sponsor::sponsor_delta(
+                &f.params.owner,
+                &key,
+                vk,
+            );
             apply(&mut f, delta);
             let held = f
                 .state
@@ -16155,29 +16102,38 @@ mod provisional_ban_tests {
         let f = fixture();
         let owner_id = id(&f.owner);
         // A present member is not a provisional target.
-        let err = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.m)).unwrap_err();
+        let err = sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.m))
+            .unwrap_err();
         assert!(
             err.to_string().contains("not a provisional member"),
             "{err}"
         );
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ").is_err());
+        assert!(sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, "ZZZZZZZZ").is_err());
         // A provisional ban on the key.
         let mut banned = f.state.clone();
         let pb = provisional_ban_delta(&f.params.owner, owner_id, &f.owner, id(&f.a), at(9))
             .provisional
             .unwrap();
         banned.provisional.bans = pb.bans;
-        let err = sponsor_preflight(&banned, owner_id, owner_id, &short(&f.a)).unwrap_err();
+        let err =
+            sponsor_preflight(&banned, &f.params.owner, &f.params.owner, &short(&f.a)).unwrap_err();
         assert!(err.to_string().contains("banned"), "{err}");
         // A UserBan on the key.
         let mut banned = f.state.clone();
         banned.bans.0 = user_ban_delta(owner_id, owner_id, &f.owner, id(&f.a), at(9))
             .bans
             .unwrap();
-        let err = sponsor_preflight(&banned, owner_id, owner_id, &short(&f.a)).unwrap_err();
+        let err =
+            sponsor_preflight(&banned, &f.params.owner, &f.params.owner, &short(&f.a)).unwrap_err();
         assert!(err.to_string().contains("banned"), "{err}");
         // A signer who is neither owner nor member.
-        let err = sponsor_preflight(&f.state, id(&f.a), owner_id, &short(&f.a)).unwrap_err();
+        let err = sponsor_preflight(
+            &f.state,
+            &f.a.verifying_key(),
+            &f.params.owner,
+            &short(&f.a),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("owner or a present member"),
             "{err}"
@@ -16194,9 +16150,11 @@ mod provisional_ban_tests {
             f.state.configuration = AuthorizedConfigurationV1::new(config, &f.owner);
         };
         set_max(&mut f, 22);
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_ok());
+        assert!(
+            sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a)).is_ok()
+        );
         set_max(&mut f, 2);
-        let err = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a))
+        let err = sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a))
             .unwrap_err()
             .to_string();
         assert!(err.contains("2 of 2"), "{err}");
@@ -16204,9 +16162,13 @@ mod provisional_ban_tests {
         push_chain(&mut f, &[60, 61, 62, 63, 64, 65, 66]);
         assert_eq!(f.state.members.members.len(), 9);
         set_max(&mut f, 10);
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_err());
+        assert!(
+            sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a)).is_err()
+        );
         set_max(&mut f, 11);
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).is_ok());
+        assert!(
+            sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a)).is_ok()
+        );
     }
 
     #[test]
@@ -16236,8 +16198,13 @@ mod provisional_ban_tests {
         // Sponsored: the member stays.
         let mut f = fixture();
         let owner_id = id(&f.owner);
-        let (_, vk) = sponsor_preflight(&f.state, owner_id, owner_id, &short(&f.a)).unwrap();
-        let sponsor = sponsor_delta(owner_id, owner_id, &f.owner.clone(), vk);
+        let (_, vk) =
+            sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a)).unwrap();
+        let sponsor = river_core::room_state::admission::sponsor::sponsor_delta(
+            &f.params.owner,
+            &f.owner,
+            vk,
+        );
         apply(&mut f, sponsor);
         let d = raise(&f);
         apply(&mut f, d);
@@ -16340,7 +16307,7 @@ mod provisional_ban_tests {
         assert_eq!(f.state.provisional.entries.len(), 2);
         let input = first(&f.a).to_string();
         let owner_id = id(&f.owner);
-        let err = sponsor_preflight(&f.state, owner_id, owner_id, &input)
+        let err = sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &input)
             .unwrap_err()
             .to_string();
         assert!(
@@ -16356,12 +16323,12 @@ mod provisional_ban_tests {
         );
         // The full key still names one.
         let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &full).is_ok());
+        assert!(sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &full).is_ok());
         assert!(ban_preflight(&f.state, owner_id, owner_id, &full, BanSafety::default()).is_ok());
         // Padded full-key input is trimmed before the key check, as the id
         // resolver trims it.
         let padded = format!("  {full}\n");
-        assert!(sponsor_preflight(&f.state, owner_id, owner_id, &padded).is_ok());
+        assert!(sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &padded).is_ok());
     }
 
     fn safety(exact: bool, desc: bool, dep: bool) -> BanSafety {
