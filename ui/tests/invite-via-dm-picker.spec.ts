@@ -177,6 +177,8 @@ test.describe("Invite-via-DM picker (structured-Invite variant)", () => {
     // appending, so they are the same length and neither is a prefix of the
     // other; this still implicitly proves titleA != titleB.)
     expect(titleA.length).toBeGreaterThan(0);
+    expect(textA.length, "premise: member A's row has a name").toBeGreaterThan(0);
+    expect(textB.length, "premise: member B's row has a name").toBeGreaterThan(0);
     expect(titleA.startsWith(textA)).toBeTruthy();
     expect(titleB.startsWith(textB)).toBeTruthy();
   });
