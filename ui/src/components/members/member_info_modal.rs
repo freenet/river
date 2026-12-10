@@ -830,15 +830,17 @@ pub fn MemberInfoModal() -> Element {
                                                 }
                                             ),
                                             disabled: !share_button_enabled,
-                                            "aria-label": if share_button_enabled {
-                                                "Share an invite to one of your other rooms via direct message"
-                                            } else {
-                                                "Share invite is disabled — you are not a member of any other rooms"
+                                            // `None` means the room list could not be read
+                                            // just now; do not claim there are no other rooms.
+                                            "aria-label": match other_rooms_count {
+                                                Some(n) if n > 0 => "Share an invite to one of your other rooms via direct message",
+                                                Some(_) => "Share invite is disabled — you are not a member of any other rooms",
+                                                None => "Share invite is unavailable right now",
                                             },
-                                            title: if share_button_enabled {
-                                                "Generate an invite to one of your other rooms and drop it in a DM here"
-                                            } else {
-                                                "You aren't a member of any other rooms yet"
+                                            title: match other_rooms_count {
+                                                Some(n) if n > 0 => "Generate an invite to one of your other rooms and drop it in a DM here",
+                                                Some(_) => "You aren't a member of any other rooms yet",
+                                                None => "Share invite is unavailable right now",
                                             },
                                             onclick: move |_| {
                                                 if share_button_enabled {

@@ -487,20 +487,27 @@ pub fn ViewedMemberList() -> Element {
     }
 }
 
+/// The room state [`ViewedRailRow`] shows a row for, if any. The one place
+/// that decides whether the rail has a viewed row, so the row and
+/// [`viewed_rail_row_shown`] cannot disagree.
+fn rail_row_state(viewed: &Option<ViewedRoom>) -> Option<&ChatRoomStateV1> {
+    match viewed {
+        Some(ViewedRoom {
+            owner_vk: Some(_),
+            status: ViewedRoomStatus::Public(state),
+            ..
+        }) => Some(state),
+        _ => None,
+    }
+}
+
 /// Whether [`ViewedRailRow`] is showing a row. The rail's "No rooms yet" panel
 /// counts saved rooms only, so it checks this to avoid contradicting a viewed
 /// room listed right below it. An unreadable signal reads as `false`.
 pub(crate) fn viewed_rail_row_shown() -> bool {
     crate::util::signal_guard::anchor();
     match VIEWED_ROOM.try_read() {
-        Ok(v) => matches!(
-            &*v,
-            Some(ViewedRoom {
-                owner_vk: Some(_),
-                status: ViewedRoomStatus::Public(_),
-                ..
-            })
-        ),
+        Ok(v) => rail_row_state(&v).is_some(),
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
             false
@@ -520,12 +527,7 @@ pub fn ViewedRailRow() -> Element {
             return rsx! {};
         }
     };
-    let Some(ViewedRoom {
-        owner_vk: Some(_),
-        status: ViewedRoomStatus::Public(state),
-        ..
-    }) = viewed
-    else {
+    let Some(state) = rail_row_state(&viewed) else {
         return rsx! {};
     };
     let name = state

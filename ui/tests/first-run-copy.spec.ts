@@ -25,7 +25,7 @@ test.describe("First-run copy", { tag: "@chromium-only" }, () => {
   test("a viewed room replaces 'No rooms yet' but keeps the older-versions button", async ({ page }) => {
     const panics = panicsOf(page);
     await start(page);
-    // The example build always seeds rooms; loading-then-loaded clears them.
+    // The example build always seeds rooms; setRoomsLoadState clears them.
     await callRiverTest(page, "setRoomsLoadState", "loaded");
     await expect(page.getByTestId("room-list-empty")).toHaveCount(1);
 
@@ -69,7 +69,7 @@ test.describe("First-run copy", { tag: "@chromium-only" }, () => {
   // The hint's shown case (no other room, ROOMS readable) has no fixture: the
   // example build always seeds several rooms, and setRoomsLoadState clears the
   // list but leaves no member to open. The absent case is covered here.
-  test("member info: no Share invite hint while another room exists", async ({ page }) => {
+  test("member info: Share invite enabled and no hint while another room exists", async ({ page }) => {
     await start(page);
     await selectListedRoom(page, "Team Chat Room");
     const row = nonSelfMemberRows(page).first();
