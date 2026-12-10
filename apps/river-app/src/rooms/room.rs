@@ -273,7 +273,12 @@ impl LiveRoom {
         cache: &super::dm_cache::OutboundCache,
         room_label: &dyn Fn(&ed25519_dalek::VerifyingKey) -> Option<String>,
     ) -> super::dm::Threads {
-        self.with_dm_source(cache, room_label, super::dm::threads)
+        self.with_dm_source(
+            cache,
+            room_label,
+            &std::cell::OnceCell::new(),
+            super::dm::threads,
+        )
     }
 
     /// Run `f` on what [`super::dm::threads`] reads from this room.
@@ -281,11 +286,15 @@ impl LiveRoom {
         &self,
         cache: &super::dm_cache::OutboundCache,
         room_label: &dyn Fn(&ed25519_dalek::VerifyingKey) -> Option<String>,
+        tags: &std::cell::OnceCell<NameTags<i64>>,
         f: impl FnOnce(&super::dm::Source<'_>) -> R,
     ) -> R {
         // Peers are named as the conversation shows them, tag included (freenet/river#1213).
-        let tags = self.current_name_tags();
-        let name_of = |id: RiverMemberId| self.shown_member_name(id, &tags);
+        // `tags` is built when the first peer is named, so a room with no direct messages
+        // never builds it, and a caller that names peers itself shares what it built.
+        let name_of = |id: RiverMemberId| {
+            self.shown_member_name(id, tags.get_or_init(|| self.current_name_tags()))
+        };
         f(&super::dm::Source {
             room_key: &self.key(),
             room_name: &self.name(),
@@ -312,6 +321,7 @@ impl LiveRoom {
     ) -> super::dm::DmKey {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
+        let tags = std::cell::OnceCell::new();
         for name in all_room_names {
             name.hash(&mut h);
         }
@@ -338,14 +348,16 @@ impl LiveRoom {
                 .collect();
             peers.sort_by_key(|p| p.0.0);
             peers.dedup();
-            let tags = self.current_name_tags();
             for peer in peers {
                 peer.0.0.hash(&mut h);
-                self.shown_member_name(peer, &tags).hash(&mut h);
+                self.shown_member_name(peer, tags.get_or_init(|| self.current_name_tags()))
+                    .hash(&mut h);
             }
         }
         let names = h.finish();
-        self.with_dm_source(cache, room_label, |src| super::dm::DmKey::of(src, names))
+        self.with_dm_source(cache, room_label, &tags, |src| {
+            super::dm::DmKey::of(src, names)
+        })
     }
 
     /// Every secret this member holds for the room, by version, ascending: what an invitation
@@ -659,7 +671,11 @@ impl LiveRoom {
         // web UI's set: the owner, the member list and the newcomers, each with the name they
         // chose (`None` under a placeholder). Worked out before the messages, whose mention
         // chips carry them.
-        let tags = self.name_tags(owner, me, &newcomers);
+        let names = self.current_names(owner, me, &newcomers);
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, n.as_deref())),
+            crate::chat::name_tags::member_id_text,
+        );
 
         let mut ids = Ids::default();
         let mut members = Vec::new();
@@ -815,6 +831,14 @@ impl LiveRoom {
         for m in &mut members {
             m.tag = tags.get(m.full_id).map(str::to_owned);
         }
+        // Newcomers who chose a name but have not written are current members the tags count
+        // and the member list does not show: the nickname notice counts them too.
+        let listed: std::collections::HashSet<i64> = members.iter().map(|m| m.full_id).collect();
+        let silent_names: Vec<(i64, String)> = names
+            .into_iter()
+            .filter(|(id, _)| !listed.contains(id))
+            .filter_map(|(id, name)| Some((id, name?)))
+            .collect();
 
         let me_id = match me {
             Some(me) => ids.of(me),
@@ -896,6 +920,7 @@ impl LiveRoom {
             newcomer_note: None,
             details: self.details(),
             wraps: Some(wraps),
+            silent_names,
         }
     }
 
@@ -976,9 +1001,6 @@ impl LiveRoom {
             .count()
     }
 
-    /// Whether `id` has published a nickname this computer can read and that shows something:
-    /// the web UI's `claimed_name`, which never protects a name the member did not choose
-    /// ("Member <id>" here is the stand-in for its "Unknown", "UNNAMED" and "[Encrypted: ...]").
     /// [`NameTags`] for this room's current members, keyed by full member id.
     fn name_tags(
         &self,
@@ -986,10 +1008,30 @@ impl LiveRoom {
         me: Option<RiverMemberId>,
         newcomers: &std::collections::HashSet<RiverMemberId>,
     ) -> NameTags<i64> {
+        let names = self.current_names(owner, me, newcomers);
+        NameTags::new(
+            names.iter().map(|(id, n)| (*id, n.as_deref())),
+            crate::chat::name_tags::member_id_text,
+        )
+    }
+
+    /// The current members, each with the name they chose (`None` under a placeholder): the
+    /// owner, the member list and the newcomers, in a fixed order. What the tags and the
+    /// nickname notice are both worked out from.
+    ///
+    /// The user's own identity just after a join is a placeholder here until its sealed
+    /// nickname record has arrived ([`Self::claimed_nickname`] needs the record), so it is not
+    /// tagged and does not count as a name in use until then.
+    fn current_names(
+        &self,
+        owner: RiverMemberId,
+        me: Option<RiverMemberId>,
+        newcomers: &std::collections::HashSet<RiverMemberId>,
+    ) -> Vec<(i64, Option<String>)> {
         let state = &self.stored.room_state;
         let mut newcomers: Vec<RiverMemberId> = newcomers.iter().copied().collect();
         newcomers.sort();
-        let names: Vec<(i64, Option<String>)> = std::iter::once(owner)
+        std::iter::once(owner)
             .chain(
                 state
                     .members
@@ -1005,11 +1047,7 @@ impl LiveRoom {
                     self.claimed_nickname(id).then(|| self.nickname(id, me)),
                 )
             })
-            .collect();
-        NameTags::new(
-            names.iter().map(|(id, n)| (*id, n.as_deref())),
-            crate::chat::name_tags::member_id_text,
-        )
+            .collect()
     }
 
     /// The room's newcomers: provisional members who are neither the owner, nor in the member
@@ -1033,6 +1071,9 @@ impl LiveRoom {
             .collect()
     }
 
+    /// Whether `id` has published a nickname this computer can read and that shows something:
+    /// the web UI's `claimed_name`, which never protects a name the member did not choose
+    /// ("Member <id>" here is the stand-in for its "Unknown", "UNNAMED" and "[Encrypted: ...]").
     fn claimed_nickname(&self, id: RiverMemberId) -> bool {
         self.stored
             .room_state

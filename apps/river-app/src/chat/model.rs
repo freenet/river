@@ -466,6 +466,10 @@ pub struct Room {
     /// builds it. A key missing from it is a message the node no longer shows, which a reply
     /// fails on. `None` for example rooms, which send nothing.
     pub wraps: Option<std::collections::HashMap<String, ReplyWrap>>,
+    /// The names current members chose who are not in `members`: newcomers who have not
+    /// written. They count as current members for the name tags, so the nickname notice counts
+    /// them too (freenet/river#1213). Each is the member's full id and the name.
+    pub silent_names: Vec<(i64, String)>,
 }
 
 impl Room {
@@ -504,6 +508,19 @@ impl Room {
     pub fn shown_name(&self, id: MemberId) -> String {
         self.member(id)
             .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
+    }
+
+    /// Every current member's chosen name, by full id: the members who chose one
+    /// ([`Member::named`]) and the silent newcomers. The set the tags are worked out from.
+    pub fn names_in_use(&self) -> impl Iterator<Item = (i64, Option<&str>)> {
+        self.members
+            .iter()
+            .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str())))
+            .chain(
+                self.silent_names
+                    .iter()
+                    .map(|(id, name)| (*id, Some(name.as_str()))),
+            )
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -975,6 +992,7 @@ mod tests {
             deputies_full: false,
             newcomer_note: None,
             wraps: None,
+            silent_names: Vec::new(),
             details: Details::default(),
         };
         let id = room.send("hi", 100);

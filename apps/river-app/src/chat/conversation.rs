@@ -1542,6 +1542,36 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     for n in &room.notices {
         column = column.child(notice(n, p));
     }
+    // Told once after a join under a name another member already uses; information, so muted
+    // (freenet/river#1213).
+    if chat.join_name_notice(&room.key) {
+        let key = room.key.clone();
+        column = column.child(
+            col()
+                .key("join-name-notice")
+                .w_full()
+                .gap(4.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .border(1.0, p.line_strong)
+                .child(
+                    label(
+                        super::name_tags::NAME_TAKEN_ON_JOIN.to_owned(),
+                        st::SMALL,
+                        p.text_muted,
+                    )
+                    .wrap()
+                    .w_full(),
+                )
+                .child(text_button(
+                    "join-name-notice-dismiss".to_owned(),
+                    "Dismiss",
+                    p.text_secondary,
+                    move |s| s.chat.dismiss_join_name_notice(&key),
+                )),
+        );
+    }
     for (key, said) in chat.reply_notices(&room.key) {
         let key = key.to_owned();
         column = column.child(

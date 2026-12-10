@@ -262,7 +262,7 @@ fn nickname_editor(room: &Room, m: &Member, chat: &Chat, p: &Palette, k: &Kit) -
     // typed name looks like another current member's (freenet/river#1213). Not for your own
     // current name.
     let typed = chat.nickname.text.trim();
-    if !typed.is_empty() && super::name_tags::name_taken(typed, Some(m.full_id), &room.members) {
+    if !typed.is_empty() && super::name_tags::name_taken(typed, Some(m.full_id), room) {
         editor = editor.child(
             label(
                 super::name_tags::NAME_TAKEN_WARNING,

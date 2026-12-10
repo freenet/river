@@ -11,7 +11,8 @@
 
 #![allow(dead_code, clippy::all)]
 
-use super::model::Member;
+use super::Chat;
+use super::model::{Member, Room};
 use super::visual_fold::comparison_folds;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -308,16 +309,61 @@ pub(crate) fn tag_members(members: &mut [Member]) {
 }
 
 /// Whether `candidate`, typed by the member `me`, folds to a name another current member
-/// chose: the nickname fields' warning. A newcomer who has not written is not counted here
-/// (the desktop app does not keep their name), unlike in the tags.
-pub(crate) fn name_taken(candidate: &str, me: Option<i64>, members: &[Member]) -> bool {
-    name_taken_by_another(
-        candidate,
-        me,
-        members
+/// chose: the nickname fields' notice and the join notice. Counts the same current members the
+/// tags do ([`Room::names_in_use`]: the members who chose a name and the newcomers who have
+/// not written yet), so the notice and the tags never disagree about who is here.
+pub(crate) fn name_taken(candidate: &str, me: Option<i64>, room: &Room) -> bool {
+    name_taken_by_another(candidate, me, room.names_in_use())
+}
+
+impl Chat {
+    /// Decide, once per join, whether the name the user joined a room with is already in use
+    /// there (freenet/river#1213, the notice on join). A join is decided when the room is in
+    /// the list and the user's own nickname record is in it: before that the user's identity
+    /// is a placeholder (see `LiveRoom::current_names`) and the other members may not be
+    /// known. The check counts the same current members the tags do, never the user's own
+    /// entry. It runs once: the room is then no longer pending, so a later sync cannot show
+    /// the notice again, and a dismissed notice stays dismissed.
+    pub(super) fn check_join_names(&mut self) {
+        if self.join_name_pending.is_empty() && self.join_name_notices.is_empty() {
+            return;
+        }
+        let decided: Vec<(String, bool)> = self
+            .join_name_pending
             .iter()
-            .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str()))),
-    )
+            .filter_map(|key| {
+                let room = self.rooms.iter().find(|r| &r.key == key)?;
+                let me = room.member(room.me).filter(|m| m.named)?;
+                Some((
+                    key.clone(),
+                    name_taken(&me.nickname, Some(me.full_id), room),
+                ))
+            })
+            .collect();
+        for (key, taken) in decided {
+            self.join_name_pending.remove(&key);
+            if taken {
+                self.join_name_notices.insert(key);
+            }
+        }
+        // A complete list that no longer holds the room (left, removed) takes its notice. Not a
+        // pending join: its room may be on its way into the list.
+        if self.full_list {
+            let rooms = &self.rooms;
+            self.join_name_notices
+                .retain(|k| rooms.iter().any(|r| &r.key == k));
+        }
+    }
+
+    /// Whether the room keyed `key` shows the notice that the name joined with is in use.
+    pub fn join_name_notice(&self, key: &str) -> bool {
+        self.join_name_notices.contains(key)
+    }
+
+    /// Dismiss the notice of the room keyed `key`.
+    pub fn dismiss_join_name_notice(&mut self, key: &str) {
+        self.join_name_notices.remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -386,14 +432,34 @@ mod tests {
         assert!(ms[2].tag.is_some());
     }
 
-    /// The rename notice ignores your own current name and stand-ins.
+    fn room_of(members: Vec<Member>, silent: &[(i64, &str)]) -> Room {
+        let mut room = super::super::example::data().rooms.remove(0);
+        room.members = members;
+        room.silent_names = silent.iter().map(|(i, n)| (*i, (*n).to_owned())).collect();
+        room
+    }
+
+    /// The rename notice ignores your own current name and stand-ins, and counts a newcomer
+    /// who has not written, as the tags do.
     #[test]
     fn name_taken_ignores_you_and_stand_ins() {
         let mut ms = vec![member(1, "Sam"), member(2, "Jo")];
         ms[1].named = false;
-        assert!(!name_taken("sam", Some(1), &ms), "your own name");
-        assert!(name_taken("sam", Some(2), &ms));
-        assert!(!name_taken("jo", Some(1), &ms), "a stand-in is not a name");
+        let room = room_of(ms, &[(7, "Kit")]);
+        assert!(!name_taken("sam", Some(1), &room), "your own name");
+        assert!(name_taken("sam", Some(2), &room));
+        assert!(
+            !name_taken("jo", Some(1), &room),
+            "a stand-in is not a name"
+        );
+        assert!(
+            name_taken("k1t", Some(1), &room),
+            "a silent newcomer's name is in use"
+        );
+        assert!(
+            !name_taken("kit", Some(7), &room),
+            "a newcomer's own name is not"
+        );
     }
 
     /// Every desktop surface that names a member shows the tag (freenet/river#1213). Behaviour
@@ -432,7 +498,7 @@ mod tests {
                     "(_,Some(t))=>t.shown_name(),",
                     "label(owner.shown_name(),",
                     "label(i.shown_name(),",
-                    "super::name_tags::name_taken(typed,Some(m.full_id),&room.members)",
+                    "super::name_tags::name_taken(typed,Some(m.full_id),&room)",
                 ],
             ),
             (

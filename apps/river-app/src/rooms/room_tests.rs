@@ -1443,3 +1443,205 @@ fn a_newcomer_who_has_not_written_still_collides() {
         "a silent newcomer is not listed"
     );
 }
+
+/// `state` with one more member of the room under `name`, invited by the owner.
+fn with_member(f: &Fixture, state: &mut ChatRoomStateV1, key: &SigningKey, name: &str) {
+    state.members.members.push(AuthorizedMember::new(
+        Member {
+            owner_member_id: f.owner_id(),
+            invited_by: f.owner_id(),
+            member_vk: key.verifying_key(),
+        },
+        &f.owner,
+    ));
+    state.member_info.member_info.push(f.nickname(key, name));
+}
+
+/// Two signing keys whose member IDs start with the same four characters, so a tag of four
+/// would not tell them apart. Found by trying keys in order: about a thousand, since the
+/// prefix is 20 bits.
+fn twin_keys() -> (SigningKey, SigningKey) {
+    use crate::chat::name_tags::{MIN_TAG_LEN, member_id_text};
+    let mut seen: BTreeMap<String, SigningKey> = BTreeMap::new();
+    for i in 0u32.. {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&i.to_le_bytes());
+        seed[31] = 9;
+        let key = SigningKey::from_bytes(&seed);
+        let id = MemberId::from(&key.verifying_key()).0.0;
+        let prefix: String = member_id_text(id).chars().take(MIN_TAG_LEN).collect();
+        if let Some(other) = seen.insert(prefix, key.clone()) {
+            return (other, key);
+        }
+    }
+    unreachable!()
+}
+
+fn tags_by_name(room: &crate::chat::Room, name: &str) -> Vec<String> {
+    room.members
+        .iter()
+        .filter(|m| m.nickname == name)
+        .map(|m| m.tag.clone().expect("tagged"))
+        .collect()
+}
+
+/// freenet/river#1213: three names that fold together all carry a tag, each its own.
+#[test]
+fn a_three_way_collision_tags_all_three_members_differently() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    state.member_info.member_info[0] = f.nickname(&f.owner, "MIA");
+    with_member(&f, &mut state, &SigningKey::from_bytes(&[5; 32]), "m1a");
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    assert_eq!(room.members.len(), 3);
+    let tags: std::collections::HashSet<String> = room
+        .members
+        .iter()
+        .map(|m| m.tag.clone().expect("every one of the three is tagged"))
+        .collect();
+    assert_eq!(tags.len(), 3, "three different tags");
+    for m in &room.members {
+        assert!(
+            m.shown_name()
+                .ends_with(&format!(" · {}", m.tag.as_ref().unwrap()))
+        );
+    }
+}
+
+/// Two members whose IDs share their first characters get a tag long enough to tell them
+/// apart, and a third member of the same name gets the same length (the tag is lengthened for
+/// the whole group).
+#[test]
+fn a_tag_is_lengthened_for_a_group_whose_ids_share_a_prefix() {
+    use crate::chat::name_tags::{MIN_TAG_LEN, member_id_text};
+    let f = Fixture::new();
+    let (a, b) = twin_keys();
+    let mut state = f.private_state();
+    with_member(&f, &mut state, &a, "Twin");
+    with_member(&f, &mut state, &b, "twin");
+    with_member(&f, &mut state, &SigningKey::from_bytes(&[6; 32]), "TWIN");
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let tags: Vec<String> = ["Twin", "twin", "TWIN"]
+        .iter()
+        .map(|n| room.members.iter().find(|m| &m.nickname == n).unwrap())
+        .map(|m| m.tag.clone().unwrap())
+        .collect();
+    assert!(
+        tags.iter().all(|t| t.len() > MIN_TAG_LEN),
+        "lengthened past {MIN_TAG_LEN}: {tags:?}"
+    );
+    assert_eq!(
+        tags.iter()
+            .map(String::len)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        1,
+        "one length for the group"
+    );
+    assert_eq!(
+        tags.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+    for (key, tag) in [(&a, &tags[0]), (&b, &tags[1])] {
+        let id = MemberId::from(&key.verifying_key()).0.0;
+        assert!(member_id_text(id).starts_with(tag.as_str()));
+    }
+}
+
+/// Nothing is stored: when the collision ends (a rename) the next view has no tag.
+#[test]
+fn a_tag_vanishes_when_a_rename_ends_the_collision() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    state.member_info.member_info[0] = f.nickname(&f.owner, "MIA");
+    let before = LiveRoom::new(f.stored(state.clone())).view(&minutes);
+    assert!(before.members.iter().all(|m| m.tag.is_some()));
+    state.member_info.member_info[0] = f.nickname(&f.owner, "Olive");
+    let after = LiveRoom::new(f.stored(state)).view(&minutes);
+    assert!(after.members.iter().all(|m| m.tag.is_none()), "no tag left");
+    assert!(after.members.iter().all(|m| m.shown_name() == m.nickname));
+}
+
+/// A member who types a tag into their nickname is tagged themselves, so what shows is not
+/// what a real tag looks like.
+#[test]
+fn a_nickname_that_imitates_a_tag_is_tagged_itself() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    state.member_info.member_info[0] = f.nickname(&f.owner, "MIA");
+    let real = LiveRoom::new(f.stored(state.clone())).view(&minutes);
+    let real_tag = tags_by_name(&real, "Mia").remove(0);
+    let forger = SigningKey::from_bytes(&[8; 32]);
+    with_member(&f, &mut state, &forger, &format!("Mia · {real_tag}"));
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let fake = room
+        .members
+        .iter()
+        .find(|m| m.nickname.starts_with("Mia · "))
+        .unwrap();
+    let fake_tag = fake.tag.clone().expect("the imitation is tagged");
+    assert_eq!(fake.shown_name(), format!("Mia · {real_tag} · {fake_tag}"));
+    assert_ne!(
+        fake.shown_name(),
+        room.members
+            .iter()
+            .find(|m| m.nickname == "Mia")
+            .unwrap()
+            .shown_name()
+    );
+}
+
+/// The user's own identity before its sealed nickname record arrives is a placeholder: it is
+/// not tagged and its name is not in use.
+#[test]
+fn your_own_identity_without_a_record_is_a_placeholder_until_it_arrives() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    state.member_info.member_info[0] = f.nickname(&f.owner, "Mia");
+    state
+        .member_info
+        .member_info
+        .retain(|r| r.member_info.member_id != f.me_id());
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let me = room
+        .members
+        .iter()
+        .find(|m| m.full_id == f.me_id().0.0)
+        .unwrap();
+    assert!(!me.named && me.tag.is_none());
+    assert!(room.members.iter().all(|m| m.tag.is_none()));
+}
+
+/// A silent newcomer's name is in use for the rename notice, as it is for the tags.
+#[test]
+fn a_silent_newcomers_name_counts_for_the_rename_notice() {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+    };
+    let f = Fixture::new();
+    let newcomer = SigningKey::from_bytes(&[77; 32]);
+    let mut state = f.private_state();
+    state.provisional.entries.push(AuthorizedProvisionalMember {
+        provisional: ProvisionalMember {
+            member_vk: newcomer.verifying_key(),
+            evidence: AdmissionEvidence::Pow { nonce: 0 },
+        },
+        signature: ed25519_dalek::Signer::sign(&newcomer, b"test"),
+    });
+    state
+        .member_info
+        .member_info
+        .push(f.nickname(&newcomer, "Quill"));
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let newcomer_id = MemberId::from(&newcomer.verifying_key()).0.0;
+    assert_eq!(room.silent_names, [(newcomer_id, "Quill".to_owned())]);
+    let me = f.me_id().0.0;
+    assert!(crate::chat::name_tags::name_taken("QUILL", Some(me), &room));
+    assert!(!crate::chat::name_tags::name_taken(
+        "Quill",
+        Some(newcomer_id),
+        &room
+    ));
+    // A member who is listed is not repeated there.
+    assert!(!room.silent_names.iter().any(|(id, _)| *id == me));
+}

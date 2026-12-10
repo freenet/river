@@ -210,6 +210,7 @@ fn town_square() -> Room {
         deputies_full: false,
         newcomer_note: None,
         wraps: None,
+        silent_names: Vec::new(),
         details: Details::default(),
     }
 }
@@ -271,6 +272,7 @@ fn design_crew() -> Room {
         deputies_full: false,
         newcomer_note: None,
         wraps: None,
+        silent_names: Vec::new(),
         details: Details::default(),
     }
 }
@@ -322,6 +324,7 @@ fn rust_help() -> Room {
         deputies_full: false,
         newcomer_note: None,
         wraps: None,
+        silent_names: Vec::new(),
         details: Details::default(),
     }
 }
@@ -362,6 +365,7 @@ fn family() -> Room {
         deputies_full: false,
         newcomer_note: None,
         wraps: None,
+        silent_names: Vec::new(),
         details: Details::default(),
     }
 }
@@ -392,6 +396,7 @@ fn book_club() -> Room {
         deputies_full: false,
         newcomer_note: None,
         wraps: None,
+        silent_names: Vec::new(),
         details: Details::default(),
     }
 }

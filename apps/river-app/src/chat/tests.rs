@@ -10153,3 +10153,150 @@ fn renaming_to_a_name_in_use_shows_a_notice_and_still_saves() {
         }]
     );
 }
+
+// The notice on join: the name joined with is already in use (freenet/river#1213) -----------------
+
+/// A join of the first example room that finished, where `edit` has set up its members. The
+/// window shows the joined room; the room list was refreshed once with the finished join.
+fn joined(edit: impl FnOnce(&mut Vec<super::Room>)) -> Runtime<RiverApp> {
+    let mut rt = node_rooms(edit);
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.invalidate();
+    settle(&mut rt);
+    rt
+}
+
+fn join_done(id: u64, room: &str) -> super::WorkView {
+    super::WorkView {
+        id,
+        what: "Joining a room".into(),
+        room: Some(room.into()),
+        state: super::WorkState::Done { room: room.into() },
+    }
+}
+
+/// Rename the user's own member in `room`.
+fn own_name(room: &mut super::Room, name: &str) {
+    let me = room.me;
+    let m = room.members.iter_mut().find(|m| m.id == me).unwrap();
+    m.nickname = name.to_owned();
+    m.named = true;
+}
+
+#[test]
+fn a_join_under_a_name_in_use_shows_one_informational_notice() {
+    let rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    assert!(rt.find("join-name-notice").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+    assert!(rt.find("join-name-notice-dismiss").is_some());
+}
+
+#[test]
+fn a_join_under_a_unique_name_shows_no_notice() {
+    let rt = joined(|rooms| own_name(&mut rooms[0], "Sam the Second"));
+    assert!(rt.find("join-name-notice").is_none());
+    assert!(!shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+}
+
+/// The user's own entry is never "another member", and a member shown under a placeholder has
+/// no name to share.
+#[test]
+fn the_join_notice_ignores_your_own_entry_and_stand_ins() {
+    let rt = joined(|rooms| {
+        own_name(&mut rooms[0], "jonas");
+        for m in &mut rooms[0].members {
+            if m.nickname == "Jonas" {
+                m.named = false;
+            }
+        }
+    });
+    assert!(rt.find("join-name-notice").is_none());
+}
+
+/// A newcomer who has not written is a current member the tags count, so the notice does.
+#[test]
+fn the_join_notice_counts_a_silent_newcomer() {
+    let rt = joined(|rooms| {
+        own_name(&mut rooms[0], "Kit");
+        rooms[0].silent_names.push((777, "KIT".into()));
+    });
+    assert!(rt.find("join-name-notice").is_some());
+}
+
+/// A create finishes the same way a join does, but has no name to check.
+#[test]
+fn finishing_a_create_shows_no_join_notice() {
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut w = join_done(1, &key);
+    w.room = None;
+    rt.state.chat.show_work(vec![w]);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+}
+
+#[test]
+fn a_dismissed_join_notice_stays_dismissed_and_is_not_shown_again_on_a_sync() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    press(&mut rt, "join-name-notice-dismiss");
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+    // The next syncs: the same rooms again, and the same finished join reported again.
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    for _ in 0..2 {
+        rt.state
+            .chat
+            .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_000);
+        rt.state.chat.show_work(vec![join_done(1, &key)]);
+    }
+    rooms.clear();
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// Decided once, when the user's own record is in the room: a room whose own name has not
+/// arrived yet is checked when it does, and is not checked again after that.
+#[test]
+fn the_join_is_checked_once_the_own_record_arrives_and_only_then() {
+    let mut rt = node_rooms(|rooms| {
+        own_name(&mut rooms[0], "jonas");
+        let me = rooms[0].me;
+        rooms[0]
+            .members
+            .iter_mut()
+            .find(|m| m.id == me)
+            .unwrap()
+            .named = false;
+    });
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(
+        !rt.state.chat.join_name_notice(&key),
+        "own name not known yet"
+    );
+    // The record arrives.
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let me = rooms[0].me;
+    rooms[0]
+        .members
+        .iter_mut()
+        .find(|m| m.id == me)
+        .unwrap()
+        .named = true;
+    rt.state
+        .chat
+        .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_000);
+    assert!(rt.state.chat.join_name_notice(&key));
+    // It was decided: a later rename to a unique name does not take it back, and a later
+    // collision does not raise a second one after a dismissal.
+    rt.state.chat.dismiss_join_name_notice(&key);
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}

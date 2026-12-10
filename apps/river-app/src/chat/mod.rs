@@ -484,6 +484,12 @@ pub struct Chat {
     scroll_memory: scroll_memory::ScrollMemory,
     /// Why a reply typed into a notification was not sent, shown above the composer.
     reply_notices: std::collections::BTreeMap<String, String>,
+    /// Rooms just joined whose name has not been checked against the other members' yet
+    /// ([`name_tags`]), by room key.
+    join_name_pending: HashSet<String>,
+    /// Rooms where the name joined with is in use and the notice about it has not been
+    /// dismissed, by room key ([`name_tags`]).
+    join_name_notices: std::collections::BTreeSet<String>,
     /// When the switcher's chord last arrived, for [`switcher::chord_gate`].
     chord_at: Option<std::time::Instant>,
     /// `:shortcode:` autocomplete in the composer ([`shortcodes`]).
@@ -854,6 +860,8 @@ impl Chat {
             reveal: None,
             scroll_memory: Default::default(),
             reply_notices: Default::default(),
+            join_name_pending: HashSet::new(),
+            join_name_notices: Default::default(),
             chord_at: None,
             node: Default::default(),
             update: Default::default(),
@@ -1084,6 +1092,7 @@ impl Chat {
         let first = !self.node_rooms_shown && !rooms.is_empty();
         self.reads_held = true;
         self.set_rooms(rooms);
+        self.check_join_names();
         if first {
             self.node_rooms_shown = true;
             if let Some(open) = open {
@@ -2453,6 +2462,11 @@ impl Chat {
             if let WorkState::Done { room } = &w.state
                 && self.opened.insert(w.id)
             {
+                // A join (not a create) checks the name it joined with once its members are
+                // known (freenet/river#1213).
+                if w.room.is_some() {
+                    self.join_name_pending.insert(room.clone());
+                }
                 if self.rooms.iter().any(|r| &r.key == room) {
                     self.select(room);
                 } else {
@@ -2461,6 +2475,7 @@ impl Chat {
             }
         }
         self.work = work;
+        self.check_join_names();
     }
 
     pub fn retry_work(&mut self, id: u64) {
