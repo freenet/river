@@ -232,9 +232,15 @@ pub(crate) fn parse_inline_signing_key(encoded: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
-/// Why a newcomer gets no export token (the web UI's words, freenet/river#1218).
+/// Why a newcomer the room still holds gets no export token (the web UI's
+/// words, freenet/river#1218).
 const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
      newcomer here. You can export your identity once a member sponsors you.";
+
+/// Why a newcomer the room pushed out (#975) gets no export token: members
+/// cannot see them to sponsor them until they send a message.
+const EXPORT_PRUNED_NEWCOMER: &str = "You joined this room without an invitation. Send a \
+     message so members can see you; once a member sponsors you, you can export your identity.";
 
 /// Why someone the room does not list as a member gets no export token.
 const EXPORT_NO_MEMBERSHIP: &str =
@@ -250,16 +256,24 @@ const EXPORT_UNREADABLE: &str = "Cannot export: no membership record is stored f
 /// or pushed it out (an entry this device keeps that the room no longer
 /// holds), has no membership record a token could carry until a member
 /// sponsors them (the web UI's `RoomData::is_self_newcomer`).
-fn export_refusal(status: &AdmissionStatus) -> &'static str {
+///
+/// Matches the web UI and the desktop app: a newcomer the room still holds
+/// (`Provisional`) waits for a sponsor. One whose entry is gone (`Pruned`,
+/// `RoomFull`, or `PolicyChanged` after the difficulty rose) must send a
+/// message first so members can see them, but only while the room still
+/// admits by proof of work (`room_admits_by_pow`), as the web UI's
+/// `is_pruned_open_member` requires. A room gone invite-only, and a ban, give
+/// the plain refusal.
+fn export_refusal(status: &AdmissionStatus, room_admits_by_pow: bool) -> &'static str {
     match status {
-        AdmissionStatus::Provisional
-        | AdmissionStatus::NeedsAdmission {
+        AdmissionStatus::Provisional => EXPORT_NEWCOMER,
+        AdmissionStatus::NeedsAdmission {
             reason:
                 NeedsAdmissionReason::Pruned
                 | NeedsAdmissionReason::RoomFull
                 | NeedsAdmissionReason::PolicyChanged(_),
             ..
-        } => EXPORT_NEWCOMER,
+        } if room_admits_by_pow => EXPORT_PRUNED_NEWCOMER,
         _ => EXPORT_NO_MEMBERSHIP,
     }
 }
@@ -290,6 +304,14 @@ pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkm
 /// base58, such as "Thanks", from being taken for a token.
 pub const MIN_BARE_TOKEN_LEN: usize = 100;
 
+/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
+/// writes at the start of a saved file. The decoder trims whitespace from each
+/// line but not this mark, so a token saved that way would not decode. Every
+/// client calls this before the check and before decoding.
+pub fn without_bom(pasted: &str) -> &str {
+    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+}
+
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
@@ -301,6 +323,7 @@ pub const MIN_BARE_TOKEN_LEN: usize = 100;
 /// empty. Anything else (a sentence, such as an old Export error copied by
 /// mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
+    let pasted = without_bom(pasted);
     if pasted
         .lines()
         .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
@@ -369,28 +392,36 @@ async fn export_identity(
             let params = ChatRoomParametersV1 {
                 owner: room_owner_key,
             };
-            let m = state
+            let Some(m) = state
                 .members
                 .members
                 .iter()
                 .find(|m| m.member.member_vk == vk)
-                .ok_or_else(|| {
-                    // Not listed: a newcomer (held, or pushed out with an entry this
-                    // device keeps) is told a sponsor is needed (freenet/river#1218).
-                    let stored = api_client
-                        .storage()
-                        .get_provisional_entry(&room_owner_key, &vk)
-                        .ok()
-                        .flatten();
-                    let status = admission_status(
-                        &state,
-                        &params,
-                        &vk,
-                        stored.as_ref(),
-                        crate::signed_time::now(),
-                    );
-                    anyhow!("{}", export_refusal(&status))
-                })?;
+            else {
+                // Not listed: a newcomer (held, or pushed out with an entry this
+                // device keeps) is told what they need (freenet/river#1218). A
+                // stored entry that cannot be read is said, not taken for none.
+                let stored = api_client
+                    .storage()
+                    .get_provisional_entry(&room_owner_key, &vk)
+                    .map_err(|e| {
+                        anyhow!(
+                            "Cannot export: this device's stored newcomer entry for the \
+                             room could not be read ({e})."
+                        )
+                    })?;
+                let status = admission_status(
+                    &state,
+                    &params,
+                    &vk,
+                    stored.as_ref(),
+                    crate::signed_time::now(),
+                );
+                let admits = river_core::room_state::admission::admits_by_pow(
+                    &state.configuration.configuration,
+                );
+                return Err(anyhow!("{}", export_refusal(&status, admits)));
+            };
             let chain = state
                 .members
                 .get_invite_chain(m, &params)
@@ -472,7 +503,7 @@ fn parse_pasted_token(armored: &str) -> Result<IdentityExport> {
     if !could_be_identity_token(armored) {
         return Err(anyhow!("{}", NOT_AN_IDENTITY_TOKEN));
     }
-    IdentityExport::from_armored_string(armored)
+    IdentityExport::from_armored_string(without_bom(armored))
         .map_err(|e| anyhow!("Invalid identity token: {}", e))
 }
 
@@ -1169,23 +1200,50 @@ mod newcomer_export_tests {
 
     #[test]
     fn a_newcomer_held_or_pushed_out_is_told_export_waits_for_a_sponsor() {
+        let held = export_refusal(&AdmissionStatus::Provisional, true);
+        assert_eq!(held, EXPORT_NEWCOMER);
+        assert!(held.contains("once a member sponsors you"));
+        let raised = || {
+            needs(NeedsAdmissionReason::PolicyChanged(
+                river_core::room_state::provisional::AdmissionError::InsufficientWork {
+                    required: 22,
+                    achieved: 20,
+                },
+            ))
+        };
         for status in [
-            AdmissionStatus::Provisional,
             needs(NeedsAdmissionReason::Pruned),
             needs(NeedsAdmissionReason::RoomFull),
+            raised(),
         ] {
-            let text = export_refusal(&status);
-            assert_eq!(text, EXPORT_NEWCOMER, "{status:?}");
-            assert!(text.contains("once a member sponsors you"));
+            let text = export_refusal(&status, true);
+            assert_eq!(text, EXPORT_PRUNED_NEWCOMER, "{status:?}");
+            assert!(text.contains("Send a message so members can see you"));
+            // The room went invite-only: not a newcomer any more, as on the
+            // web and in the desktop app.
+            assert_eq!(
+                export_refusal(&status, false),
+                EXPORT_NO_MEMBERSHIP,
+                "{status:?}"
+            );
         }
         for status in [
             needs(NeedsAdmissionReason::NeverAdmitted),
             needs(NeedsAdmissionReason::Shadowed),
             AdmissionStatus::Banned,
         ] {
-            assert_eq!(export_refusal(&status), EXPORT_NO_MEMBERSHIP, "{status:?}");
+            assert_eq!(
+                export_refusal(&status, true),
+                EXPORT_NO_MEMBERSHIP,
+                "{status:?}"
+            );
         }
-        for text in [EXPORT_NEWCOMER, EXPORT_NO_MEMBERSHIP, EXPORT_UNREADABLE] {
+        for text in [
+            EXPORT_NEWCOMER,
+            EXPORT_PRUNED_NEWCOMER,
+            EXPORT_NO_MEMBERSHIP,
+            EXPORT_UNREADABLE,
+        ] {
             assert!(!text.contains("Try sending a message"), "{text}");
             assert!(!text.contains('\u{2014}'), "{text}");
         }
@@ -1222,6 +1280,8 @@ mod newcomer_export_tests {
         }
         .to_armored_string();
         parse_pasted_token(&token).expect("an armored token");
+        // Saved by Notepad, with a byte order mark first.
+        parse_pasted_token(&format!("\u{feff}{token}")).expect("a token after a BOM");
         let bare: String = token
             .lines()
             .filter(|l| !l.starts_with("-----"))

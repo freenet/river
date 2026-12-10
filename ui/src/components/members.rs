@@ -2290,17 +2290,20 @@ impl std::fmt::Debug for ExportOutcome {
 pub(crate) enum ExportRefusal {
     /// The room's signing key is kept elsewhere, and the token is that key.
     NoSigningKey,
-    /// Joined an open room without an invitation and not yet sponsored, or
-    /// pushed out of it since (`RoomData::is_self_newcomer`). A token carries
-    /// a signed membership record, which a newcomer does not have, so there is
-    /// nothing to export until a member sponsors them.
+    /// Joined an open room without an invitation and not yet sponsored, and
+    /// the room still holds their entry. A token carries a signed membership
+    /// record, which a newcomer does not have, so there is nothing to export
+    /// until a member sponsors them.
     Newcomer,
+    /// A newcomer the room has pushed out (#975): their entry is gone, so
+    /// members cannot see them to sponsor them until they send a message.
+    PrunedNewcomer,
     /// No membership record for this identity can be found for the room.
     NoMembership,
 }
 
 impl ExportRefusal {
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             ExportRefusal::NoSigningKey => {
                 "Cannot export: the signing key for this room is not stored here."
@@ -2308,6 +2311,10 @@ impl ExportRefusal {
             ExportRefusal::Newcomer => {
                 "You joined this room without an invitation, so you are a newcomer here. \
                  You can export your identity once a member sponsors you."
+            }
+            ExportRefusal::PrunedNewcomer => {
+                "You joined this room without an invitation. Send a message so members \
+                 can see you; once a member sponsors you, you can export your identity."
             }
             ExportRefusal::NoMembership => {
                 "Cannot export: this room does not list you as a member right now."
@@ -2328,7 +2335,8 @@ impl ExportRefusal {
 /// A newcomer (`RoomData::is_self_newcomer`: admitted by proof of work and not
 /// sponsored, whether the room still holds their entry or pushed it out) has
 /// none of these, and `IdentityExport` cannot carry a newcomer's admission, so
-/// that case gets its own refusal rather than the generic one.
+/// those cases get their own refusals rather than the generic one. A banned
+/// newcomer gets the generic one, as in the desktop app and riverctl.
 pub(crate) fn export_identity(room_data: &crate::room_data::RoomData) -> ExportOutcome {
     let owner_key = room_data.owner_vk;
     // An identity export IS the private key, so a room whose blob keeps the
@@ -2367,10 +2375,23 @@ pub(crate) fn export_identity(room_data: &crate::room_data::RoomData) -> ExportO
     };
 
     let Some((authorized_member, invite_chain)) = resolved else {
-        return ExportOutcome::Refused(if room_data.is_self_newcomer() {
+        // A banned newcomer (a member ban, or a newcomer ban in `provisional`)
+        // is told what the desktop app and riverctl tell them: the room does
+        // not list them. Waiting for a sponsor would not help.
+        let self_id = MemberId::from(&verifying_key);
+        let banned = room_data.is_self_enforced_banned()
+            || room_data
+                .room_state
+                .provisional
+                .bans
+                .iter()
+                .any(|b| b.ban.target == self_id);
+        return ExportOutcome::Refused(if banned || !room_data.is_self_newcomer() {
+            ExportRefusal::NoMembership
+        } else if room_data.is_self_provisional() {
             ExportRefusal::Newcomer
         } else {
-            ExportRefusal::NoMembership
+            ExportRefusal::PrunedNewcomer
         });
     };
 
@@ -2494,7 +2515,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
         _ => None,
     };
     let refusal_testid = match refusal {
-        Some(ExportRefusal::Newcomer) => "export-identity-newcomer",
+        Some(ExportRefusal::Newcomer | ExportRefusal::PrunedNewcomer) => "export-identity-newcomer",
         _ => "export-identity-refused",
     };
 
@@ -2594,6 +2615,14 @@ pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkm
 /// base58, such as "Thanks", from being taken for a token.
 pub const MIN_BARE_TOKEN_LEN: usize = 100;
 
+/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
+/// writes at the start of a saved file. The decoder trims whitespace from each
+/// line but not this mark, so a token saved that way would not decode. Every
+/// client calls this before the check and before decoding.
+pub fn without_bom(pasted: &str) -> &str {
+    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+}
+
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
@@ -2605,6 +2634,7 @@ pub const MIN_BARE_TOKEN_LEN: usize = 100;
 /// empty. Anything else (a sentence, such as an old Export error copied by
 /// mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
+    let pasted = without_bom(pasted);
     if pasted
         .lines()
         .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
@@ -3585,7 +3615,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
             });
             return;
         }
-        match IdentityExport::from_armored_string(&input) {
+        match IdentityExport::from_armored_string(without_bom(&input)) {
             Ok(export) => {
                 let owner_key = export.room_owner;
 
@@ -9356,6 +9386,7 @@ mod tests {
             for why in [
                 ExportRefusal::NoSigningKey,
                 ExportRefusal::Newcomer,
+                ExportRefusal::PrunedNewcomer,
                 ExportRefusal::NoMembership,
             ] {
                 let text = why.message();
@@ -9502,6 +9533,25 @@ mod tests {
                 let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
                 assert_eq!(ours, theirs, "{c:?}");
             }
+        }
+
+        /// A token saved by Notepad starts with a UTF-8 byte order mark. It is
+        /// still a token, and decodes once the mark is taken off.
+        #[test]
+        fn a_token_after_a_byte_order_mark_is_still_a_token() {
+            use super::super::without_bom;
+            let token = format!("\u{feff}{}", real_token());
+            assert!(could_be_identity_token(&token));
+            IdentityExport::from_armored_string(without_bom(&token))
+                .expect("decodes without the mark");
+            let bare: String = real_token()
+                .lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect();
+            assert!(could_be_identity_token(&format!("\u{feff}{bare}")));
+            // Only a leading mark is taken off.
+            assert_eq!(without_bom("a\u{feff}"), "a\u{feff}");
+            assert!(!could_be_identity_token("\u{feff}Thanks"));
         }
 
         /// The same check is copied into the desktop app and riverctl (river-core

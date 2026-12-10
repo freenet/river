@@ -246,7 +246,7 @@ fn the_web_ui_still_exports_and_imports_with_the_same_type() {
     let web = include_str!("../../../../ui/src/components/members.rs").replace("\r\n", "\n");
     assert!(web.contains("use river_core::room_state::identity::IdentityExport;"));
     assert!(web.contains("export.to_armored_string()"));
-    assert!(web.contains("IdentityExport::from_armored_string(&input)"));
+    assert!(web.contains("IdentityExport::from_armored_string(without_bom(&input))"));
     let literal = web
         .split("let export = IdentityExport {")
         .nth(1)
@@ -1034,6 +1034,8 @@ fn a_sentence_pasted_as_a_token_is_said_not_to_be_one() {
     let token = golden();
     assert!(could_be_identity_token(&token));
     parse_token(&token).expect("the golden token imports");
+    // Saved by Notepad, with a byte order mark first (freenet/river#1218).
+    parse_token(&format!("\u{feff}{token}")).expect("a token after a byte order mark");
     let bare: String = token
         .lines()
         .filter(|l| !l.starts_with("-----"))

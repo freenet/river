@@ -112,6 +112,14 @@ pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkm
 /// base58, such as "Thanks", from being taken for a token.
 pub const MIN_BARE_TOKEN_LEN: usize = 100;
 
+/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
+/// writes at the start of a saved file. The decoder trims whitespace from each
+/// line but not this mark, so a token saved that way would not decode. Every
+/// client calls this before the check and before decoding.
+pub fn without_bom(pasted: &str) -> &str {
+    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+}
+
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
@@ -123,6 +131,7 @@ pub const MIN_BARE_TOKEN_LEN: usize = 100;
 /// empty. Anything else (a sentence, such as an old Export error copied by
 /// mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
+    let pasted = without_bom(pasted);
     if pasted
         .lines()
         .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
@@ -160,7 +169,7 @@ pub fn parse_token(pasted: &str) -> Result<IdentityExport, String> {
     if !could_be_identity_token(pasted) {
         return Err(NOT_AN_IDENTITY_TOKEN.into());
     }
-    let export = IdentityExport::from_armored_string(pasted)
+    let export = IdentityExport::from_armored_string(without_bom(pasted))
         .map_err(|e| format!("Invalid token: {}", plain(&e, 160)))?;
     check_chain(&export).map_err(|why| format!("Invalid token: {why}"))?;
     Ok(export)
@@ -305,9 +314,15 @@ pub fn room_key(owner: &VerifyingKey) -> String {
     bs58::encode(owner.to_bytes()).into_string()
 }
 
-/// Why a newcomer gets no export token (the web UI's words, freenet/river#1218).
+/// Why a newcomer the room still holds gets no export token (the web UI's words,
+/// freenet/river#1218).
 pub const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
      newcomer here. You can export your identity once a member sponsors you.";
+
+/// Why a newcomer the room pushed out (#975) gets no export token: members cannot see them to
+/// sponsor them until they send a message (the web UI's words).
+pub const EXPORT_PRUNED_NEWCOMER: &str = "You joined this room without an invitation. Send a \
+     message so members can see you; once a member sponsors you, you can export your identity.";
 
 /// Why someone the room does not list as a member gets no export token (the web UI's words).
 pub const EXPORT_NO_MEMBERSHIP: &str =
@@ -352,20 +367,27 @@ pub fn export_token(room: &LiveRoom) -> Result<String, String> {
                 })
         };
     let Some((authorized_member, invite_chain)) = resolved else {
-        // A newcomer (admitted by proof of work and not sponsored, whether the room still holds
-        // their entry or pushed it out) has no membership record a token could carry
-        // (freenet/river#1218). The same test the invitation dialog uses, the web UI's
-        // `RoomData::is_self_newcomer`.
-        let newcomer = matches!(
-            super::outbox::participation(room),
-            Err(super::outbox::Blocked::Newcomer | super::outbox::Blocked::Pruned { .. })
-        );
-        return Err(if newcomer {
-            EXPORT_NEWCOMER
-        } else {
-            EXPORT_NO_MEMBERSHIP
-        }
-        .into());
+        // A newcomer (admitted by proof of work and not sponsored) has no membership record a
+        // token could carry (freenet/river#1218). The same test the invitation dialog uses, the
+        // web UI's `RoomData::is_self_newcomer`: `Newcomer` while the room holds their entry,
+        // `Pruned` once it pushed the entry out, when members cannot see them to sponsor them.
+        // A banned newcomer (a member ban, which `participation` reports first, or a newcomer
+        // ban) is told the room does not list them, as on the web and in riverctl.
+        use super::outbox::Blocked;
+        let me = MemberId::from(&vk);
+        let newcomer_banned = stored
+            .room_state
+            .provisional
+            .bans
+            .iter()
+            .any(|b| b.ban.target == me);
+        let why = match super::outbox::participation(room) {
+            _ if newcomer_banned => EXPORT_NO_MEMBERSHIP,
+            Err(Blocked::Newcomer) => EXPORT_NEWCOMER,
+            Err(Blocked::Pruned { .. }) => EXPORT_PRUNED_NEWCOMER,
+            _ => EXPORT_NO_MEMBERSHIP,
+        };
+        return Err(why.into());
     };
     let room_name = room.unseal(&stored.room_state.configuration.configuration.display.name);
     let member_info = stored.self_member_info.clone().or_else(|| {

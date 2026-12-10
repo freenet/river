@@ -4980,20 +4980,48 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
     LiveRoom::new(stored)
 }
 
-/// freenet/river#1218: Export tells a newcomer that it waits for a sponsor, whether the room
-/// still holds their entry or pushed it out (#975), never that the room does not list them.
+/// freenet/river#1218: Export tells a newcomer the room still holds that it waits for a sponsor,
+/// one it pushed out (#975) to send a message first, and a banned one that the room does not
+/// list them, as the web UI and riverctl do.
 #[test]
 fn export_tells_a_newcomer_held_or_pushed_out_that_it_waits_for_a_sponsor() {
     let f = Fixture::new();
+    use crate::rooms::identity::{
+        EXPORT_NEWCOMER, EXPORT_NO_MEMBERSHIP, EXPORT_PRUNED_NEWCOMER, export_token,
+    };
+    // Held: a member can see them and sponsor them.
+    let held = open_room(&f, true);
+    assert_eq!(participation(&held), Err(Blocked::Newcomer));
+    assert_eq!(export_token(&held).unwrap_err(), EXPORT_NEWCOMER);
+    // Pushed out: nobody can see them until they send a message.
+    let pushed = open_room(&f, false);
+    assert!(matches!(
+        participation(&pushed),
+        Err(Blocked::Pruned { .. })
+    ));
+    let text = export_token(&pushed).unwrap_err();
+    assert_eq!(text, EXPORT_PRUNED_NEWCOMER);
+    assert!(
+        text.contains("Send a message so members can see you"),
+        "{text}"
+    );
+    // Banned by a newcomer ban, held or pushed out: not told to wait for a sponsor.
     for held in [true, false] {
-        let room = open_room(&f, held);
-        assert!(matches!(
-            participation(&room),
-            Err(Blocked::Newcomer | Blocked::Pruned { .. })
-        ));
+        let mut room = open_room(&f, held);
+        room.stored.room_state.provisional.bans.push(
+            river_core::room_state::provisional::AuthorizedProvisionalBan::new(
+                &f.owner.verifying_key(),
+                river_core::room_state::provisional::ProvisionalBan {
+                    banned_by: MemberId::from(&f.owner.verifying_key()),
+                    banned_at: river_core::SignedTime::new(1_700_000_000, 0).unwrap(),
+                    target: f.me_id(),
+                },
+                &f.owner,
+            ),
+        );
         assert_eq!(
-            crate::rooms::identity::export_token(&room).unwrap_err(),
-            crate::rooms::identity::EXPORT_NEWCOMER,
+            export_token(&room).unwrap_err(),
+            EXPORT_NO_MEMBERSHIP,
             "held: {held}"
         );
     }
