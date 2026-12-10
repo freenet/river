@@ -2510,6 +2510,28 @@ pub const SCENES: &[Scene] = &[
             chat::name_tags::tag_members(&mut room.members);
         });
     }),
+    // freenet/river#1213: just joined under a name another member already uses. One quiet
+    // notice above the composer says so, with Dismiss; the two members carry their tags.
+    ("chat-join-name-taken", |s| {
+        connect(s);
+        let mut key = String::new();
+        s.chat.edit_rooms(|rooms| {
+            let room = &mut rooms[0];
+            key = room.key.clone();
+            let me = room.me;
+            if let Some(m) = room.members.iter_mut().find(|m| m.id == me) {
+                m.nickname = "Jonas".into();
+                m.named = true;
+            }
+            chat::name_tags::tag_members(&mut room.members);
+        });
+        s.chat.show_work(vec![rooms::work::WorkView {
+            id: 1,
+            what: "Joining a room".into(),
+            room: Some(key.clone()),
+            state: rooms::work::WorkState::Done { room: key },
+        }]);
+    }),
     ("chat-members-search", |s| members_scene(s, Some("an"))),
     ("chat-members-search-none", |s| {
         members_scene(s, Some("zzz"))

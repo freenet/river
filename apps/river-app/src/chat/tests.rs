@@ -10419,3 +10419,18 @@ fn renaming_to_a_silent_newcomers_name_shows_the_notice() {
     type_nickname(&mut rt, "Sam the Second");
     assert!(rt.find("member-nickname-taken").is_none());
 }
+
+/// The screenshot scene for the join notice shows it.
+#[test]
+fn the_join_notice_scene_draws_the_notice() {
+    let apply = crate::SCENES
+        .iter()
+        .find(|(n, _)| *n == "chat-join-name-taken")
+        .expect("the scene")
+        .1;
+    let mut s = RiverApp::detached();
+    apply(&mut s);
+    let rt = render(s, WINDOW_SIZE);
+    assert!(rt.find("join-name-notice").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+}
