@@ -2513,14 +2513,23 @@ pub const SCENES: &[Scene] = &[
     // freenet/river#1213: just joined under a name another member already uses. One quiet
     // notice above the composer says so, with Dismiss; the two members carry their tags.
     ("chat-join-name-taken", |s| {
+        use chat::model::Role;
         connect(s);
         let mut key = String::new();
         s.chat.edit_rooms(|rooms| {
             let room = &mut rooms[0];
             key = room.key.clone();
             let me = room.me;
+            // Another plain member's name (not a deputy's, which would add the "Similar name"
+            // warning), so the only thing to see is the tag.
+            let partner = room
+                .members
+                .iter()
+                .find(|m| m.id != me && m.role == Role::Member && m.named)
+                .map(|m| m.nickname.clone())
+                .unwrap_or_default();
             if let Some(m) = room.members.iter_mut().find(|m| m.id == me) {
-                m.nickname = "Jonas".into();
+                m.nickname = partner;
                 m.named = true;
             }
             chat::name_tags::tag_members(&mut room.members);
@@ -2532,6 +2541,8 @@ pub const SCENES: &[Scene] = &[
             joined_existing: false,
             state: rooms::work::WorkState::Done { room: key },
         }]);
+        // The card for the finished join is put away; the notice stays.
+        s.chat.show_work(Vec::new());
     }),
     ("chat-members-search", |s| members_scene(s, Some("an"))),
     ("chat-members-search-none", |s| {
