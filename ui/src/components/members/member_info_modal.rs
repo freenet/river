@@ -190,13 +190,12 @@ pub fn MemberInfoModal() -> Element {
     // Count rooms other than the current one — used to gate the
     // "Share invite" button so it doesn't lead to an empty picker
     // (Skeptical L1 on PR #260).
-    let other_rooms_count = ROOMS
-        .try_read()
-        .map(|r| {
-            let current = CURRENT_ROOM.read().owner_key;
-            r.map.keys().filter(|k| Some(**k) != current).count()
-        })
-        .unwrap_or(0);
+    // `None` when ROOMS could not be read: the button stays disabled, but the
+    // "join or create another room" hint is only true for a successful read of 0.
+    let other_rooms_count: Option<usize> = ROOMS.try_read().ok().map(|r| {
+        let current = CURRENT_ROOM.read().owner_key;
+        r.map.keys().filter(|k| Some(**k) != current).count()
+    });
 
     // Extract member info and members list
     let member_info_v1 = &room_state.room_state.member_info;
@@ -800,7 +799,7 @@ pub fn MemberInfoModal() -> Element {
                         if member_id != self_member_id {
                             {
                                 let dm_room = owner_key_signal.unwrap();
-                                let share_button_enabled = other_rooms_count > 0;
+                                let share_button_enabled = other_rooms_count.unwrap_or(0) > 0;
                                 rsx! {
                                     div { class: "mb-4 flex gap-2",
                                         button {
@@ -849,7 +848,7 @@ pub fn MemberInfoModal() -> Element {
                                             "Share invite"
                                         }
                                     }
-                                    if !share_button_enabled {
+                                    if other_rooms_count == Some(0) {
                                         p {
                                             "data-testid": "member-info-share-invite-hint",
                                             class: "-mt-2 mb-4 text-xs text-text-muted",
