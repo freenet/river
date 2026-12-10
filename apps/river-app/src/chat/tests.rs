@@ -10021,3 +10021,135 @@ fn the_proof_of_a_first_join_is_said_as_joining() {
     assert!(!shows(&rt, "pushed yours out"));
     assert!(rt.find("rejoin-progress-text").is_some());
 }
+
+/// freenet/river#1213: one person with two identities (two devices, or two joins) under one
+/// name, as the reporter's "Moralchad" was. Both author lines and both member rows carry a
+/// quiet member-ID tag, the member dialog says why, and neither identity is marked as an
+/// impostor: the ⚠ is for a name that resembles the owner's or a deputy's.
+#[test]
+fn two_identities_under_one_name_are_tagged_neutrally() {
+    use super::model::{Member, Message, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let owner = room
+            .members
+            .iter()
+            .find(|m| m.role == Role::Owner)
+            .unwrap()
+            .id;
+        let mut time = room.messages.last().map_or(0, |m| m.time);
+        for (id, key) in [(91, "moral-laptop"), (92, "moral-phone")] {
+            let mut m = Member::new(id, "Moralchad", Role::Member);
+            m.invited_by = Some(owner);
+            room.members.push(m);
+            time += 10;
+            let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+            room.messages.push(Message {
+                id: mid,
+                key: key.into(),
+                author: id,
+                time,
+                text: "hi".into(),
+                source: String::new(),
+                md: String::new(),
+                reply_to: None,
+                reply_gone: false,
+                reactions: Vec::new(),
+                edited: false,
+                pending: None,
+            });
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let mut rt = render(state, WINDOW_SIZE);
+    let room = rt.state.chat.room().unwrap();
+    let tag = |id| room.member(id).unwrap().tag.clone().unwrap();
+    assert_ne!(tag(91), tag(92), "each identity has its own tag");
+    for (id, key) in [(91, "moral-laptop"), (92, "moral-phone")] {
+        assert!(
+            rt.find(&format!("author-id-tag-{key}")).is_some(),
+            "author line of {key}"
+        );
+        assert!(
+            rt.find(&format!("member-id-tag-{id}")).is_some(),
+            "member row {id}"
+        );
+        assert!(
+            rt.find(&format!("author-impersonation-{key}")).is_none(),
+            "{key} is not marked as an impostor"
+        );
+    }
+    for uid in ["91", "92"] {
+        rt.state.chat.open_member(uid);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("member-info-id-tag").is_some(), "dialog of {uid}");
+        assert!(rt.find("member-impersonation").is_none());
+        assert!(rt.find("member-tag-impersonation").is_none());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+    // A unique name gets no tag.
+    assert!(rt.find("member-info-id-tag").is_none());
+    let jonas = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.nickname == "Jonas")
+        .unwrap()
+        .id;
+    assert!(rt.find(&format!("member-id-tag-{jonas}")).is_none());
+}
+
+/// freenet/river#1213: the @mention popup tells two members with one name apart by the same
+/// tag every other surface shows.
+#[test]
+fn the_mention_popup_shows_the_tag_of_a_colliding_name() {
+    use super::model::{Member, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        for id in [91, 92] {
+            room.members
+                .push(Member::new(id, "Moralchad", Role::Member));
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let mut rt = render(state, WINDOW_SIZE);
+    type_text(&mut rt, "@Moral");
+    let popup = rt.state.chat.mention_popup().expect("the popup is open");
+    assert_eq!(popup.candidates.len(), 2);
+    assert!(popup.candidates.iter().all(|c| c.tag.is_some()));
+}
+
+/// freenet/river#1213: typing a name another current member uses shows an informational notice
+/// (not a warning colour, not a block); your own current name does not.
+#[test]
+fn renaming_to_a_name_in_use_shows_a_notice_and_still_saves() {
+    let mut rt = own_dialog(|_| {});
+    assert!(
+        rt.find("member-nickname-taken").is_none(),
+        "your own current name"
+    );
+    type_nickname(&mut rt, "jonas");
+    assert!(rt.find("member-nickname-taken").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_WARNING));
+    type_nickname(&mut rt, "Sam the Second");
+    assert!(rt.find("member-nickname-taken").is_none());
+    type_nickname(&mut rt, "J0nas");
+    assert!(
+        rt.find("member-nickname-taken").is_some(),
+        "a look-alike too"
+    );
+    press(&mut rt, "nickname-save");
+    assert_eq!(
+        sent(&mut rt),
+        [Action::SetNickname {
+            nickname: "J0nas".into()
+        }]
+    );
+}

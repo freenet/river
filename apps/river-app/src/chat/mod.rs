@@ -2186,12 +2186,13 @@ impl Chat {
         }
         match self.source {
             Source::Example => {
-                if let Some(m) = self
-                    .room_mut()
-                    .and_then(|r| r.members.iter_mut().find(|m| m.id == me))
+                if let Some(r) = self.room_mut()
+                    && let Some(m) = r.members.iter_mut().find(|m| m.id == me)
                 {
                     m.nickname = typed;
                     m.claimed = true;
+                    m.named = true;
+                    name_tags::tag_members(&mut r.members);
                 }
                 self.close_member();
             }

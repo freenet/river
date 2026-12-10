@@ -85,7 +85,7 @@ pub fn row_of(room: &Room, mode: NotificationMode) -> Option<OverviewRow> {
         preview: newest
             .map(|m| {
                 model::preview(
-                    &format!("{}: {}", room.nickname(m.author), m.text),
+                    &format!("{}: {}", room.shown_name(m.author), m.text),
                     PREVIEW_CHARS,
                 )
             })

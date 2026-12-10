@@ -243,21 +243,22 @@ fn id_text(m: &Member) -> String {
 }
 
 /// Set every member's [`Member::tag`] from the names current members chose
-/// ([`Member::named`]). `others` are the chosen names of current members who are not in
-/// `members` at all (a newcomer who has not written), keyed by full id, so they still collide
-/// with the members shown.
-pub(crate) fn tag_members(members: &mut [Member], others: &[(i64, String)]) {
-    let names = members
-        .iter()
-        .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str())))
-        .chain(others.iter().map(|(id, n)| (*id, Some(n.as_str()))));
+/// ([`Member::named`]). For a room built without River state (the example rooms) and for a
+/// local rename the node has not confirmed yet; a room read from the node is tagged from its
+/// state, newcomers included (`rooms::room::LiveRoom::view`).
+pub(crate) fn tag_members(members: &mut [Member]) {
     let texts: HashMap<i64, String> = members.iter().map(|m| (m.full_id, id_text(m))).collect();
-    let tags = NameTags::new(names, |id| {
-        texts
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| member_id_text(id))
-    });
+    let tags = NameTags::new(
+        members
+            .iter()
+            .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str()))),
+        |id| {
+            texts
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| member_id_text(id))
+        },
+    );
     for m in members.iter_mut() {
         m.tag = tags.get(m.full_id).map(str::to_owned);
     }
@@ -305,5 +306,148 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 1);
+    }
+
+    fn member(id: u32, name: &str) -> Member {
+        Member::new(id, name, super::super::model::Role::Member)
+    }
+
+    /// The desktop glue: members who chose a name and collide are tagged; a stand-in
+    /// (`named` false) never collides; an example member is tagged from its `uid`, a member
+    /// read from River from the start of its base32 Member ID.
+    #[test]
+    fn tag_members_tags_only_chosen_colliding_names() {
+        let mut ms = vec![member(1, "Ravon"), member(2, "RAV0N"), member(3, "Lea")];
+        let mut standin = member(4, "Ravon");
+        standin.named = false;
+        ms.push(standin);
+        let mut river = member(5, "Lea");
+        river.full_id = 0x1234_5678_9abc_def0;
+        river.uid = member_id_text(river.full_id)[..8].to_owned();
+        ms.push(river);
+        tag_members(&mut ms);
+        assert_eq!(ms[0].tag.as_deref(), Some("1"));
+        assert_eq!(ms[1].tag.as_deref(), Some("2"));
+        assert_eq!(ms[3].tag, None, "a stand-in name never collides");
+        let lea_river = ms[4].tag.clone().expect("Lea collides with Lea");
+        assert!(ms[4].uid.starts_with(&lea_river));
+        assert_eq!(lea_river.len(), MIN_TAG_LEN);
+        assert!(ms[2].tag.is_some());
+    }
+
+    /// The rename notice ignores your own current name and stand-ins.
+    #[test]
+    fn name_taken_ignores_you_and_stand_ins() {
+        let mut ms = vec![member(1, "Sam"), member(2, "Jo")];
+        ms[1].named = false;
+        assert!(!name_taken("sam", Some(1), &ms), "your own name");
+        assert!(name_taken("sam", Some(2), &ms));
+        assert!(!name_taken("jo", Some(1), &ms), "a stand-in is not a name");
+    }
+
+    /// Every desktop surface that names a member shows the tag (freenet/river#1213). Behaviour
+    /// is tested where a surface has a seam (`chat/tests.rs`, `rooms/room_tests.rs`); this pins
+    /// the rest. Each needle is the line that puts the tagged name on screen.
+    #[test]
+    fn the_tag_is_wired_into_every_name_surface() {
+        let squashed = |s: &str| s.split_whitespace().collect::<String>();
+        let files: &[(&str, &str, &[&str])] = &[
+            (
+                "conversation.rs",
+                include_str!("conversation.rs"),
+                &[
+                    "super::view::id_tag(format!(\"author-id-tag-{}\",first.key),",
+                    "letauthor=plan.shown_name(room,reply.author);",
+                    ".map(|id|plan.shown_name(room,*id))",
+                    "room.shown_name(m.author)",
+                    "ifletSome(tag)=&c.tag{item.description(tag.clone())",
+                    "a.tag.hash(&muth);",
+                ],
+            ),
+            (
+                "view.rs",
+                include_str!("view.rs"),
+                &[
+                    "id_tag(format!(\"member-id-tag-{}\",m.id),t,p)",
+                    "room.shown_name(m.author)",
+                    "m.tag.hash(&muth);",
+                ],
+            ),
+            (
+                "member_modal.rs",
+                include_str!("member_modal.rs"),
+                &[
+                    ".key(\"member-info-id-tag\")",
+                    "(_,Some(t))=>t.shown_name(),",
+                    "label(owner.shown_name(),",
+                    "label(i.shown_name(),",
+                    "super::name_tags::name_taken(typed,Some(m.full_id),&room.members)",
+                ],
+            ),
+            (
+                "details.rs",
+                include_str!("details.rs"),
+                &["label(owner.shown_name(),"],
+            ),
+            (
+                "overview.rs",
+                include_str!("overview.rs"),
+                &["room.shown_name(m.author)"],
+            ),
+            (
+                "dm_view.rs",
+                include_str!("dm_view.rs"),
+                &["model::Member::shown_name"],
+            ),
+            (
+                "dm_picker.rs",
+                include_str!("dm_picker.rs"),
+                &["clean_name(&m.shown_name())"],
+            ),
+            (
+                "dm_archive.rs",
+                include_str!("dm_archive.rs"),
+                &["(0,member.shown_name())", ".map(|m|m.shown_name())"],
+            ),
+            (
+                "switcher.rs",
+                include_str!("switcher.rs"),
+                &["m.shown_name(),"],
+            ),
+            (
+                "search.rs",
+                include_str!("search.rs"),
+                &["m.shown_name()", "&m.tag"],
+            ),
+            (
+                "mention.rs",
+                include_str!("mention.rs"),
+                &["tag:m.tag.clone(),"],
+            ),
+            (
+                "notify.rs",
+                include_str!("../notify.rs"),
+                &["tidy(&room.shown_name(shown.author),AUTHOR_CHARS)"],
+            ),
+            (
+                "rooms/room.rs",
+                include_str!("../rooms/room.rs"),
+                &[
+                    "m.tag=tags.get(m.full_id).map(str::to_owned);",
+                    "self.render_md(w,&tags)",
+                    "tags.get(m.message.author.0.0)",
+                    "letname_of=|id:RiverMemberId|self.shown_member_name(id,&tags);",
+                ],
+            ),
+        ];
+        for (name, src, needles) in files {
+            let code = squashed(src);
+            for needle in *needles {
+                assert!(
+                    code.contains(&squashed(needle)),
+                    "{name}: the name-tag wiring `{needle}` is missing"
+                );
+            }
+        }
     }
 }

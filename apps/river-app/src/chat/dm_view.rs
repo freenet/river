@@ -1114,7 +1114,7 @@ pub(super) fn thread_pane(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> El
         peer_name: name(&thread.map_or_else(
             || {
                 room.and_then(|r| r.member_by_peer_key(uid))
-                    .map_or_else(String::new, |m| m.nickname.clone())
+                    .map_or_else(String::new, model::Member::shown_name)
             },
             |t| t.peer_name.clone(),
         )),

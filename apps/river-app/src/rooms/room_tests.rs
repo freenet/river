@@ -1373,3 +1373,73 @@ fn view_wraps_match_reply_wrap_for_every_message_and_merge_state_skips_identical
         );
     }
 }
+
+/// freenet/river#1213: when two current members' names fold together, both carry a member-ID
+/// tag, on the member, in a mention chip and in a join line; the plain text (what search and a
+/// reply snapshot read) keeps the bare name.
+#[test]
+fn colliding_names_are_tagged_on_members_mention_chips_and_join_lines() {
+    let f = Fixture::new();
+    let mut state = f.private_state();
+    let mention = format!("Hello @[stale](rv:{}) and all", f.me_id());
+    state.recent_messages.messages = vec![f.message(
+        &f.owner,
+        60,
+        f.private_body(1, 1, &TextContentV1::new(mention).encode()),
+    )];
+    let mut state = with_joins_on(&f, state, &[(0, &f.me, 90)]);
+    // The owner renames to a look-alike of "Mia".
+    state.member_info.member_info[0] = f.nickname(&f.owner, "MIA");
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let member = |name: &str| room.members.iter().find(|m| m.nickname == name).unwrap();
+    let (owner, me) = (member("MIA"), member("Mia"));
+    let (t_owner, t_me) = (owner.tag.clone().unwrap(), me.tag.clone().unwrap());
+    assert_ne!(t_owner, t_me);
+    assert!(
+        me.uid.starts_with(&t_me),
+        "the tag is the start of the Member ID"
+    );
+    assert!(
+        room.messages[0].md.contains(&format!("@Mia · {t_me}")),
+        "{}",
+        room.messages[0].md
+    );
+    assert_eq!(room.messages[0].text, "Hello @Mia and all");
+    assert_eq!(room.joins[0].names, [format!("Mia · {t_me}")]);
+}
+
+/// A newcomer (a provisional member) counts as a current member even before they write, as
+/// in the web UI: a member whose name a silent newcomer shares is tagged.
+#[test]
+fn a_newcomer_who_has_not_written_still_collides() {
+    use river_core::room_state::provisional::{
+        AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+    };
+    let f = Fixture::new();
+    let plain = LiveRoom::new(f.stored(f.private_state())).view(&minutes);
+    assert!(
+        plain.members.iter().all(|m| m.tag.is_none()),
+        "no collision yet"
+    );
+
+    let newcomer = SigningKey::from_bytes(&[77; 32]);
+    let mut state = f.private_state();
+    state.provisional.entries.push(AuthorizedProvisionalMember {
+        provisional: ProvisionalMember {
+            member_vk: newcomer.verifying_key(),
+            evidence: AdmissionEvidence::Pow { nonce: 0 },
+        },
+        signature: ed25519_dalek::Signer::sign(&newcomer, b"test"),
+    });
+    state
+        .member_info
+        .member_info
+        .push(f.nickname(&newcomer, "mia"));
+    let room = LiveRoom::new(f.stored(state)).view(&minutes);
+    let me = room.members.iter().find(|m| m.nickname == "Mia").unwrap();
+    assert!(me.tag.is_some(), "Mia shares her name with the newcomer");
+    assert!(
+        room.members.iter().all(|m| m.nickname != "mia"),
+        "a silent newcomer is not listed"
+    );
+}

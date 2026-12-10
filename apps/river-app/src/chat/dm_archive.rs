@@ -278,7 +278,7 @@ impl Chat {
                 else {
                     return false;
                 };
-                (0, member.nickname.clone())
+                (0, member.shown_name())
             }
         };
         let name = crate::rooms::room::clean(&name);
@@ -490,7 +490,7 @@ fn listed(chat: &Chat) -> Vec<Listed> {
                 .map(|t| t.peer_name.clone())
                 .or_else(|| {
                     r.and_then(|r| r.member_by_peer_key(peer))
-                        .map(|m| m.nickname.clone())
+                        .map(|m| m.shown_name())
                 })
                 .unwrap_or_else(|| "A member who has left".to_owned());
             let room_name = thread

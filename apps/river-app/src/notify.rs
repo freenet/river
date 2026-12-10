@@ -284,7 +284,7 @@ pub fn arrivals(
             mention: shown.md.contains(&chip),
             for_me_count: fresh.iter().filter(|m| room.is_for_me(m)).count(),
             message_key: shown.key.clone(),
-            author: tidy(room.nickname(shown.author), AUTHOR_CHARS),
+            author: tidy(&room.shown_name(shown.author), AUTHOR_CHARS),
             text: tidy(&shown.text, BODY_CHARS),
             quiet: false,
         });

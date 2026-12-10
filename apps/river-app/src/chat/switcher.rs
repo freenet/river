@@ -479,7 +479,7 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
                 return el().key(format!("switcher-row-{i}"));
             };
             (
-                m.nickname.clone(),
+                m.shown_name(),
                 Some(avatar(Some(m), m.id, 24.0)),
                 "Member",
                 0,

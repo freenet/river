@@ -1791,9 +1791,12 @@ pub(super) fn mention_overlay(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let items = popup.candidates.iter().map(|c| {
-        // Two members with one name look the same, so say which is which.
+        // Two members with one name look the same, so say which is which: by the member-ID tag
+        // every name surface shows (freenet/river#1213), else by the member ID.
         let item = rune_kit::PopupItem::new(c.uid.clone(), format!("@{}", c.name));
-        if c.duplicate {
+        if let Some(tag) = &c.tag {
+            item.description(tag.clone())
+        } else if c.duplicate {
             item.description(c.uid.clone())
         } else {
             item

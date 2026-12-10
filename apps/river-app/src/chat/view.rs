@@ -1071,7 +1071,7 @@ fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Pa
         || "No messages yet".into(),
         |m| {
             model::preview(
-                &format!("{}: {}", room.nickname(m.author), m.text),
+                &format!("{}: {}", room.shown_name(m.author), m.text),
                 preview_chars(width, unread),
             )
         },

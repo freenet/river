@@ -1156,7 +1156,7 @@ fn owner_link(room: &Room, editable: bool, p: &Palette) -> El {
     row()
         .key("details-owner-open")
         .role("button")
-        .label(format!("Member info: {}", owner.nickname))
+        .label(format!("Member info: {}", owner.shown_name()))
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .hover(p.surface_hover)
@@ -1177,7 +1177,7 @@ fn owner_link(room: &Room, editable: bool, p: &Palette) -> El {
                 .shrink()
                 .min_w(0.0)
                 .child(
-                    label(owner.nickname.clone(), st::BODY, p.accent)
+                    label(owner.shown_name(), st::BODY, p.accent)
                         .truncate()
                         .shrink()
                         .min_w(0.0),

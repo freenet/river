@@ -321,7 +321,7 @@ pub fn with_pending(
                     room_name: room.name(),
                     peer_key,
                     peer: row.recipient,
-                    peer_name: room.member_name(row.recipient),
+                    peer_name: room.shown_member_name(row.recipient, &room.current_name_tags()),
                     peer_is_member: peer_vk(room, row.recipient).is_some(),
                     last_ts: m.timestamp,
                     last_inbound_ts: 0,
