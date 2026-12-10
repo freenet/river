@@ -4822,13 +4822,15 @@ fn MessageGroupComponent(
                                             // Member-ID tag when another member's name
                                             // looks the same (freenet/river#1213). Beside
                                             // the name, not in it, as in the member list.
-                                            // The wrapper is one 20px line box at the top
-                                            // of the row, so the tag's smaller mono face
-                                            // keeps the name's baseline without growing
-                                            // the author line (a baseline-aligned flex
-                                            // item grew it by up to 3px).
+                                            // The wrapper is a fixed 20px line box at the
+                                            // top of the row, so the tag's smaller mono
+                                            // face keeps the name's baseline without
+                                            // growing the author line. Baseline-aligned,
+                                            // it grew the line by up to 3px; without the
+                                            // fixed height, a fallback mono font still
+                                            // grew it by 0.6px on Android.
                                             if let Some(tag) = group.author_tag.as_deref() {
-                                                span { class: "self-start leading-5",
+                                                span { class: "self-start h-5 leading-5",
                                                     {crate::components::members::member_id_tag("message-author-id-tag", tag)}
                                                 }
                                             }
