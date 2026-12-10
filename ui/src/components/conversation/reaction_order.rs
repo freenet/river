@@ -487,6 +487,7 @@ mod tests {
             &HashMap::new(),
             &ImpersonationChecker::default(),
             member(1),
+            &crate::util::name_collision::NameTags::default(),
             MessageClock {
                 receive_times: &ReceiveTimes::default(),
                 fallback_now: chrono::Utc::now(),
@@ -505,6 +506,7 @@ mod tests {
             &ImpersonationChecker::default(),
             member(1),
             &HashMap::new(),
+            &crate::util::name_collision::NameTags::default(),
         );
         assert_eq!(
             reactions

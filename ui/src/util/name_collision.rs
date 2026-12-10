@@ -63,9 +63,17 @@ pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";
 
 /// The short member-ID tag each member whose name collides must show.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NameTags<K: Eq + Hash> {
     tags: HashMap<K, String>,
+}
+
+impl<K: Eq + Hash> Default for NameTags<K> {
+    fn default() -> Self {
+        NameTags {
+            tags: HashMap::new(),
+        }
+    }
 }
 
 impl<K: Copy + Eq + Hash> NameTags<K> {

@@ -206,8 +206,14 @@ fn composer_reply_status(reply: Option<&ReplyContext>, cancelled: bool) -> (Stri
         Some(ctx) => {
             let snippet =
                 truncate_accessible_snippet(&ctx.content_preview, ACCESSIBLE_SNIPPET_MAX_CHARS);
-            let announcement = message_action_label("Replying", "to", &ctx.author_name, &snippet);
-            let author = ctx.author_name.trim();
+            // With the member-ID tag when the author's name collides
+            // (freenet/river#1213), as the strip shows it.
+            let shown = crate::util::name_collision::tagged(
+                ctx.author_name.trim(),
+                ctx.author_tag.as_deref(),
+            );
+            let announcement = message_action_label("Replying", "to", &shown, &snippet);
+            let author = shown.trim();
             let label = if author.is_empty() {
                 "Reply".to_string()
             } else {
@@ -412,6 +418,10 @@ pub fn MessageInput(
     /// name. Drives the `@` autocomplete. Changes only when membership changes,
     /// so it does not affect keystroke-level re-rendering.
     members: Vec<(MemberId, String)>,
+    /// Member-ID tags for colliding names, shown in the `@` autocomplete rows
+    /// (freenet/river#1213).
+    #[props(default)]
+    name_tags: crate::util::name_collision::NameTags<MemberId>,
 ) -> Element {
     let draft_key = (room, author);
     let draft_rev = use_signal(|| 0u64);
@@ -819,7 +829,10 @@ pub fn MessageInput(
                 // Reply preview strip
                 {
                     if let Some(ctx) = shown_reply.as_ref() {
-                        let reply_author = ctx.author_name.clone();
+                        let reply_author = crate::util::name_collision::tagged(
+                            &ctx.author_name,
+                            ctx.author_tag.as_deref(),
+                        );
                         let preview = ctx.content_preview.clone();
                         rsx! {
                             div {
@@ -947,6 +960,7 @@ pub fn MessageInput(
                             input_id: "message-input".to_string(),
                             listbox_id: "message-input-mention-listbox".to_string(),
                             mention,
+                            name_tags: name_tags.clone(),
                             on_pick: move |i| apply_mention_selection(
                                 "message-input".to_string(),
                                 draft,
@@ -1154,6 +1168,7 @@ mod tests {
         ReplyContext {
             message_id: MessageId(FastHash(42)),
             author_name: "Alice".to_string(),
+            author_tag: None,
             content_preview: "préview 🎉 of the quoted message".to_string(),
         }
     }
@@ -1219,6 +1234,7 @@ mod tests {
         let empty_author = ReplyContext {
             message_id: ctx.message_id.clone(),
             author_name: "   ".to_string(),
+            author_tag: None,
             content_preview: "orphan text".to_string(),
         };
         assert_eq!(
@@ -1228,6 +1244,7 @@ mod tests {
         let long_preview = ReplyContext {
             message_id: ctx.message_id,
             author_name: "Alice".to_string(),
+            author_tag: None,
             content_preview: "this is a very long preview string that definitely exceeds sixty characters altogether".to_string(),
         };
         assert_eq!(

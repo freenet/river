@@ -1411,6 +1411,26 @@ pub(crate) fn impersonation_warning_for_display(
     })
 }
 
+/// The short member-ID tag rendered after a member's name when another current
+/// member's name folds to the same one (freenet/river#1213): `Ravon · 6TYP`.
+///
+/// One rendering for every surface that shows a name as markup, so the tag
+/// reads the same in the conversation, the member list and the dialogs. The
+/// separator is part of the text, so a copied name keeps it. Plain-text
+/// surfaces (tooltips, notifications) use
+/// [`crate::util::name_collision::tagged`] instead.
+pub(crate) fn member_id_tag(test_id: &str, tag: &str) -> Element {
+    let sep = crate::util::name_collision::NAME_TAG_SEPARATOR;
+    rsx! {
+        span {
+            "data-testid": "{test_id}",
+            class: "member-id-tag font-normal font-mono text-[0.85em] text-text-muted whitespace-nowrap",
+            title: crate::util::name_collision::NAME_TAG_TOOLTIP,
+            "{sep}{tag}"
+        }
+    }
+}
+
 /// The privilege `member_id` holds in this viewer's view, if any.
 ///
 /// One definition for every surface, from the same badge map the 🛡 and the
