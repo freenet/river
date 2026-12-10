@@ -562,15 +562,15 @@ pub(super) fn label(s: impl Into<String>, style: TextStyle, color: Color) -> El 
 }
 
 /// A member's ID tag after their name (`· 6TYP`), muted, with the web UI's tooltip saying
-/// what it is (freenet/river#1213). Never shrinks, so a long name truncates before it.
-pub(super) fn id_tag(key: String, tag: &str, p: &Palette) -> El {
+/// what it is (freenet/river#1213); `name` is the member's own, which picks the tooltip. Never shrinks, so a long name truncates before it.
+pub(super) fn id_tag(key: String, name: &str, tag: &str, p: &Palette) -> El {
     label(
         format!("{}{tag}", super::name_tags::NAME_TAG_SEPARATOR.trim_start()),
         st::SMALL,
         p.text_muted,
     )
     .key(key)
-    .help(super::name_tags::NAME_TAG_TOOLTIP)
+    .help(super::name_tags::tag_tooltip(name))
 }
 
 /// A control that is drawn but does nothing yet: dimmed, reported as disabled, no hover and no
@@ -1503,7 +1503,7 @@ fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette
         );
     // The member-ID tag when another member's name looks the same (freenet/river#1213).
     if let Some(t) = &m.tag {
-        r = r.child(id_tag(format!("member-id-tag-{}", m.id), t, p));
+        r = r.child(id_tag(format!("member-id-tag-{}", m.id), &m.nickname, t, p));
     }
     // The web UI shows every member whose name is nothing but symbols as "Unnamed", the same
     // for each; the Member ID in their dialog is what tells them apart, so it is offered here.

@@ -22,8 +22,8 @@
 
 use super::Chat;
 use super::model::{Member, Room};
-use crate::rooms::work::WorkState;
 use super::visual_fold::comparison_folds;
+use crate::rooms::work::WorkState;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -548,6 +548,40 @@ mod tests {
         );
     }
 
+    /// The separators are spelled out here, independent of the rule's own list: a lone member
+    /// whose name ends like a tag is tagged (forced); a name that does not, is not.
+    #[test]
+    fn a_lone_name_that_ends_like_a_tag_is_tagged_and_other_names_are_not() {
+        let tagged = |name: &str| {
+            let mut ms = vec![member(1, name)];
+            tag_members(&mut ms);
+            ms[0].tag.is_some()
+        };
+        for sep in [
+            " \u{2024} ",
+            " \u{2e33} ",
+            " \u{25cf} ",
+            " \u{1427} ",
+            " \u{ff0e} ",
+            " | ",
+            " : ",
+            " \u{b7} ",
+            " \u{2022} ",
+        ] {
+            let name = format!("Ravon{sep}Q7AB");
+            assert!(tagged(&name), "{name:?} reads as tagged");
+        }
+        for name in [
+            "Ravon Q7AB",
+            "Col\u{b7}lectiu",
+            "\u{30de}\u{30ea}\u{30aa}\u{30fb}\u{30eb}\u{30a4}\u{30fc}\u{30b8}",
+            "Ravon \u{b7} Q7A",
+            "Ravon \u{b7} q7ab",
+        ] {
+            assert!(!tagged(name), "{name:?} does not read as tagged");
+        }
+    }
+
     fn room_of(members: Vec<Member>, silent: &[(i64, &str)]) -> Room {
         let mut room = super::super::example::data().rooms.remove(0);
         room.members = members;
@@ -795,8 +829,8 @@ mod tests {
         let allowed: &[(&str, usize)] = &[
             // 366 the plan's bare-name lookup, used for the author line whose tag is drawn
             // beside it (`author-id-tag-`) and for the reply wire; 621 a hash; 795 the avatar's
-            // initials; 873 the author line's name.
-            ("conversation.rs", 4),
+            // initials; 873 the author line's name; 900 the name `id_tag` picks its tooltip by.
+            ("conversation.rs", 5),
             // The create and join form's nickname field.
             ("discover.rs", 1),
             // 279 the member search matches the bare name; 324 a hash.
@@ -816,13 +850,20 @@ mod tests {
             ("model.rs", 3),
             // `tag_members` and the join check, which compare bare names.
             ("name_tags.rs", 2),
+            // 165, 189 the name a mention is written with in the text that is sent or stored
+            // (a wire value); 249 `LiveRoom::member_name`'s bare lookup; 707 and 827 build
+            // `Member::nickname`, the bare name every surface pairs with `Member::tag`; 862,
+            // 874, 886 the bare-name map the messages' authors are read from; 1113 the join line,
+            // which wraps it in `tagged`; 1047 the chosen names the tags are computed from.
+            ("rooms/room.rs", 10),
             // A hash of what the search shows.
             ("search.rs", 1),
             // The member items the switcher matches on; the row shows `m.shown_name()`.
             ("switcher.rs", 1),
             // 313-424 the create and join form's nickname field; 1468 a hash; 1500 the member
-            // row's name, with `member-id-tag-` beside it; 1510 the unnamed check.
-            ("view.rs", 9),
+            // row's name, with `member-id-tag-` beside it, and the same name picking that tag's
+            // tooltip; 1510 the unnamed check.
+            ("view.rs", 10),
         ];
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat");
         let mut found: Vec<(String, usize)> = Vec::new();
@@ -842,6 +883,21 @@ mod tests {
                 .count();
             if n > 0 {
                 found.push((name, n));
+            }
+        }
+        // Outside chat/: the node-side room view and the notifications, which build names too.
+        for rel in ["rooms/room.rs", "notify.rs"] {
+            let path = format!("{}/src/{rel}", env!("CARGO_MANIFEST_DIR"));
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            let n = code
+                .match_indices(".nickname")
+                .filter(|(i, _)| {
+                    !code[i + ".nickname".len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+                .count();
+            if n > 0 {
+                found.push((rel.to_owned(), n));
             }
         }
         found.sort();

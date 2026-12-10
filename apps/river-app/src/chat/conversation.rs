@@ -899,6 +899,7 @@ fn group_el_body(
         if let Some(t) = author_tag {
             name_row = name_row.child(super::view::id_tag(
                 format!("author-id-tag-{}", first.key),
+                author.map_or("", |m| m.nickname.as_str()),
                 t,
                 p,
             ));

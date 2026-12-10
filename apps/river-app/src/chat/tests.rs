@@ -10105,6 +10105,58 @@ fn two_identities_under_one_name_are_tagged_neutrally() {
     assert!(rt.find(&format!("member-id-tag-{jonas}")).is_none());
 }
 
+/// freenet/river#1213: the tag's tooltip says why it is there. A tag cut from a name that
+/// itself ends like a tag (forced, on a lone member) says so; a collision tag says what it is.
+#[test]
+fn the_tag_tooltip_follows_why_the_tag_is_shown() {
+    use super::model::{Member, Message, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let owner = room
+            .members
+            .iter()
+            .find(|m| m.role == Role::Owner)
+            .unwrap()
+            .id;
+        let mut time = room.messages.last().map_or(0, |m| m.time);
+        for (id, name, key) in [
+            (91, "Moralchad", "moral-laptop"),
+            (92, "Moralchad", "moral-phone"),
+            (93, "Ravon \u{b7} Q7AB", "ravon-forced"),
+        ] {
+            let mut m = Member::new(id, name, Role::Member);
+            m.invited_by = Some(owner);
+            room.members.push(m);
+            time += 10;
+            let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+            room.messages.push(Message {
+                id: mid,
+                key: key.into(),
+                author: id,
+                time,
+                text: "hi".into(),
+                source: String::new(),
+                md: String::new(),
+                reply_to: None,
+                reply_gone: false,
+                reactions: Vec::new(),
+                edited: false,
+                pending: None,
+            });
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let rt = render(state, WINDOW_SIZE);
+    let collision = Some(super::name_tags::NAME_TAG_TOOLTIP.to_owned());
+    let forced = Some(super::name_tags::LOOKS_TAGGED_TOOLTIP.to_owned());
+    assert_ne!(collision, forced);
+    assert_eq!(help_of(&rt, "member-id-tag-91"), collision);
+    assert_eq!(help_of(&rt, "author-id-tag-moral-laptop"), collision);
+    assert_eq!(help_of(&rt, "member-id-tag-93"), forced);
+    assert_eq!(help_of(&rt, "author-id-tag-ravon-forced"), forced);
+}
+
 /// freenet/river#1213: the @mention popup tells two members with one name apart by the same
 /// tag every other surface shows.
 #[test]
@@ -10407,7 +10459,10 @@ fn a_rejoin_does_not_show_the_old_notice() {
     let mut rooms = rt.state.chat.rooms().to_vec();
     own_name(&mut rooms[0], "Sam the Second");
     live_list(&mut rt, rooms);
-    assert!(rt.state.chat.join_name_notice(&key), "decided at the first join");
+    assert!(
+        rt.state.chat.join_name_notice(&key),
+        "decided at the first join"
+    );
     rt.state.chat.show_work(vec![join_done(2, &key)]);
     assert!(!rt.state.chat.join_name_notice(&key));
 }
@@ -10537,13 +10592,28 @@ fn the_mention_popup_draws_each_candidates_own_tag() {
     type_text(&mut rt, "@Moral");
     let popup = rt.state.chat.mention_popup().expect("the popup is open");
     assert_eq!(popup.candidates.len(), 2);
-    let drawn = texts(&rt);
-    for tag in [&a, &b] {
+    // Each candidate's own row draws that candidate's own tag.
+    let elements = rt.elements();
+    for c in &popup.candidates {
+        let key = format!("mention-popup-option-{}", c.uid);
+        let option = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("no row {key}"));
+        let own: Vec<&str> = elements
+            .iter()
+            .filter(|e| e.path.starts_with(&option.path) && e.path != option.path)
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        let tag = c.tag.as_deref().expect("a colliding name has a tag");
         assert!(
-            drawn.iter().any(|t| t == tag),
-            "the popup draws {tag}: {drawn:?}"
+            [&a, &b].contains(&&tag.to_owned()),
+            "{tag} is one of the two"
         );
+        assert!(own.contains(&tag), "row {key} draws {tag}: {own:?}");
     }
+    let tags: Vec<_> = popup.candidates.iter().map(|c| c.tag.clone()).collect();
+    assert_ne!(tags[0], tags[1], "told apart, row by row");
 }
 
 #[test]

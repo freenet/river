@@ -2431,5 +2431,12 @@ mod tests {
         };
         assert!(dm_arrival(&d, true).author.ends_with(" · 6TYP"));
         assert!(tidy_tagged("Short", AUTHOR_CHARS) == "Short");
+        // A name that imitates a tag ("<long> · Q7AB") is cut as a whole: the real tag is the
+        // last one, so it is the one kept (a `split_once` would keep "Q7AB · 6TYP").
+        let forged = format!("{long} \u{b7} Q7AB");
+        assert_eq!(
+            tidy_tagged(&format!("{forged} \u{b7} 6TYP"), AUTHOR_CHARS),
+            format!("{} \u{b7} 6TYP", tidy(&forged, AUTHOR_CHARS)),
+        );
     }
 }
