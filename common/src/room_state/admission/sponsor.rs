@@ -450,6 +450,21 @@ mod tests {
                 Err(SponsorRefusal::NotANewcomer(target))
             );
         }
+        // A member record beside a newcomer entry for the same key (a state the room
+        // never keeps, built by hand): a member already, so not sponsored again.
+        let mut both = f.state.clone();
+        both.members.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&f.owner),
+                invited_by: id(&f.owner),
+                member_vk: f.a.verifying_key(),
+            },
+            &f.owner,
+        ));
+        assert_eq!(
+            sponsor_preflight(&both, &owner_vk, &me, id(&f.a), None),
+            Err(SponsorRefusal::NotANewcomer(id(&f.a)))
+        );
     }
 
     #[test]
