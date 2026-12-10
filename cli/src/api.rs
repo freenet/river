@@ -16143,7 +16143,6 @@ mod provisional_ban_tests {
     #[test]
     fn sponsor_refuses_at_ninety_percent_of_max_members_and_prints_the_counts() {
         let mut f = fixture();
-        let owner_id = id(&f.owner);
         let set_max = |f: &mut Fixture, max: usize| {
             let mut config = f.state.configuration.configuration.clone();
             config.max_members = max;
@@ -16197,7 +16196,6 @@ mod provisional_ban_tests {
         assert!(!has_msg_by(&control, &control.a));
         // Sponsored: the member stays.
         let mut f = fixture();
-        let owner_id = id(&f.owner);
         let (_, vk) =
             sponsor_preflight(&f.state, &f.params.owner, &f.params.owner, &short(&f.a)).unwrap();
         let sponsor = river_core::room_state::admission::sponsor::sponsor_delta(
