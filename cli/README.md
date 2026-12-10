@@ -4,7 +4,7 @@ Command-line interface for [River](https://github.com/freenet/river), a decentra
 
 ## Prerequisites
 
-* [Rust toolchain](https://rustup.rs/)
+* [Rust toolchain](https://rustup.rs/) (`cargo install riverctl` builds it from source, so a Rust toolchain is required)
 * A running [Freenet peer](https://freenet.org/quickstart/)
 
 ## Install
@@ -15,7 +15,7 @@ cargo install riverctl
 
 ## First steps
 
-Accept an invite to an existing room (the easiest way to start). Click **Get Invite Code** on the [Freenet quickstart page](https://freenet.org/quickstart/) and expand "Using riverctl?" to copy the invite string, then:
+Accept an invite to an existing room (the easiest way to start). Ask a member to open the room in River, click **Invite someone**, and send you the **Portable invite code** from the dialog. Then:
 
 ```bash
 riverctl invite accept <invite-code>

@@ -25,7 +25,7 @@ async function expectInviteLink(page: Page) {
   const link = page.locator(`a[href="${INVITE_HREF}"]`);
   await expect(link).toBeVisible({ timeout: 5_000 });
   await expect(link).toHaveText(
-    /Click here to get an invitation to channel "Freenet Official"/
+    /Click here to get an invitation to room "Freenet Official"/
   );
   // External link must open in a new tab and be safe against tabnabbing.
   await expect(link).toHaveAttribute("target", "_blank");

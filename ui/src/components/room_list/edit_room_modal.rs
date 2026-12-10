@@ -170,6 +170,15 @@ pub fn EditRoomModal() -> Element {
                             }
                         }
 
+                        // Everyone else sees the same greyed-out fields; say why.
+                        if !*user_is_owner.read() {
+                            p {
+                                "data-testid": "edit-room-not-owner-notice",
+                                class: "mb-4 text-sm text-text-muted",
+                                "Only the room owner can change the room name, description and limits."
+                            }
+                        }
+
                         // Public link (freenet/river#513): shown at the top of Room Details
                         // so owners and members can copy and share a public room without
                         // scrolling past numeric room configuration limits.
@@ -1379,11 +1388,11 @@ fn MaxMembersField(
                 label {
                     r#for: "max-members-input",
                     class: "block text-sm font-medium text-text-muted mb-2",
-                    "Members ({member_count}/{max_members})"
+                    "Members ({member_count}/{max_members}, plus the owner)"
                 }
             } else {
                 div { class: "block text-sm font-medium text-text-muted mb-2",
-                    "Members ({member_count}/{max_members})"
+                    "Members ({member_count}/{max_members}, plus the owner)"
                 }
             }
             if is_full {

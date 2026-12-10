@@ -95,7 +95,7 @@ test.describe("Room Details: in-progress typing survives room-state updates", ()
     // ROOMS and re-rendered through the dialog. If this fails the write never
     // landed and the assertion below would prove nothing.
     await expect(
-      page.getByTestId("edit-room-modal").getByText(new RegExp(`Members \\(\\d+/${newCap}\\)`)),
+      page.getByTestId("edit-room-modal").getByText(new RegExp(`Members \\(\\d+/${newCap}, plus the owner\\)`)),
     ).toBeVisible({ timeout: 15_000 });
 
     // The actual regression: the description must still hold the uncommitted
@@ -155,7 +155,7 @@ test.describe("Room Details: in-progress typing survives room-state updates", ()
     const newCap = Number(await maxMembers.inputValue()) + 3;
     await commitMaxMembersWithoutBlurring(page, newCap);
     await expect(
-      page.getByTestId("edit-room-modal").getByText(new RegExp(`Members \\(\\d+/${newCap}\\)`)),
+      page.getByTestId("edit-room-modal").getByText(new RegExp(`Members \\(\\d+/${newCap}, plus the owner\\)`)),
     ).toBeVisible({ timeout: 15_000 });
 
     // Blur to commit (the description saves on `onchange`), then close and

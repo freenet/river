@@ -190,13 +190,12 @@ pub fn MemberInfoModal() -> Element {
     // Count rooms other than the current one — used to gate the
     // "Share invite" button so it doesn't lead to an empty picker
     // (Skeptical L1 on PR #260).
-    let other_rooms_count = ROOMS
-        .try_read()
-        .map(|r| {
-            let current = CURRENT_ROOM.read().owner_key;
-            r.map.keys().filter(|k| Some(**k) != current).count()
-        })
-        .unwrap_or(0);
+    // `None` when ROOMS could not be read: the button stays disabled, but the
+    // "join or create another room" hint is only true for a successful read of 0.
+    let other_rooms_count: Option<usize> = ROOMS.try_read().ok().map(|r| {
+        let current = CURRENT_ROOM.read().owner_key;
+        r.map.keys().filter(|k| Some(**k) != current).count()
+    });
 
     // Extract member info and members list
     let member_info_v1 = &room_state.room_state.member_info;
@@ -800,7 +799,7 @@ pub fn MemberInfoModal() -> Element {
                         if member_id != self_member_id {
                             {
                                 let dm_room = owner_key_signal.unwrap();
-                                let share_button_enabled = other_rooms_count > 0;
+                                let share_button_enabled = other_rooms_count.unwrap_or(0) > 0;
                                 rsx! {
                                     div { class: "mb-4 flex gap-2",
                                         button {
@@ -831,15 +830,17 @@ pub fn MemberInfoModal() -> Element {
                                                 }
                                             ),
                                             disabled: !share_button_enabled,
-                                            "aria-label": if share_button_enabled {
-                                                "Share an invite to one of your other rooms via direct message"
-                                            } else {
-                                                "Share invite is disabled — you are not a member of any other rooms"
+                                            // `None` means the room list could not be read
+                                            // just now; do not claim there are no other rooms.
+                                            "aria-label": match other_rooms_count {
+                                                Some(n) if n > 0 => "Share an invite to one of your other rooms via direct message",
+                                                Some(_) => "Share invite is disabled — you are not a member of any other rooms",
+                                                None => "Share invite is unavailable right now",
                                             },
-                                            title: if share_button_enabled {
-                                                "Generate an invite to one of your other rooms and drop it in a DM here"
-                                            } else {
-                                                "You aren't a member of any other rooms yet"
+                                            title: match other_rooms_count {
+                                                Some(n) if n > 0 => "Generate an invite to one of your other rooms and drop it in a DM here",
+                                                Some(_) => "You aren't a member of any other rooms yet",
+                                                None => "Share invite is unavailable right now",
                                             },
                                             onclick: move |_| {
                                                 if share_button_enabled {
@@ -847,6 +848,13 @@ pub fn MemberInfoModal() -> Element {
                                                 }
                                             },
                                             "Share invite"
+                                        }
+                                    }
+                                    if other_rooms_count == Some(0) {
+                                        p {
+                                            "data-testid": "member-info-share-invite-hint",
+                                            class: "-mt-2 mb-4 text-xs text-text-muted",
+                                            "Share invite sends an invite to one of your other rooms. Join or create another room to use it."
                                         }
                                     }
                                 }

@@ -555,6 +555,22 @@ pub fn RoomList() -> Element {
                             span { class: "text-xs text-text-muted opacity-70", "(one-time step after an update)" }
                         }
                     },
+                    // A room opened from a link is listed below and is not a saved
+                    // room, so "No rooms yet" would contradict it. The older-versions
+                    // button has no other entry point, so it stays.
+                    RoomListDisplay::Empty if crate::components::viewed_room::viewed_rail_row_shown() => rsx! {
+                        li {
+                            key: "{ROOM_LIST_STATE_KEY}",
+                            class: "flex flex-col items-center justify-center py-2 px-4 text-center",
+                            button {
+                                r#type: "button",
+                                "data-testid": "room-list-empty-older-rooms",
+                                class: "px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
+                                onclick: move |_| retry_rooms_load(),
+                                span { "Look for rooms from older versions" }
+                            }
+                        }
+                    },
                     RoomListDisplay::Empty => rsx! {
                         li {
                             key: "{ROOM_LIST_STATE_KEY}",

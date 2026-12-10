@@ -1436,7 +1436,7 @@ fn NoRoomFooter() -> Element {
                 href: "https://freenet.org/quickstart#invite-form",
                 target: "_blank",
                 rel: "noopener noreferrer",
-                "Click here to get an invitation to channel \"Freenet Official\""
+                "Click here to get an invitation to room \"Freenet Official\""
             }
         }
         div { class: "mt-8 md:hidden",
