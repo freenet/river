@@ -328,8 +328,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     // freenet/river#1213: this member's member-ID tag when their name collides
     // with another current member's, and, while editing one's own name,
     // whether the name typed folds to one another current member already uses.
-    // Information, never a block or an accusation. A contended read shows neither for this render.
-    let (id_tag, name_taken) = name_collision_hints(member_id, is_self, &temp_nickname());
+    // Information, never a block or an accusation. A contended read shows
+    // neither for this render and asks for another.
+    let (id_tag, notice) = name_collision_hints(member_id, is_self, &temp_nickname());
 
     rsx! {
         div {
@@ -379,12 +380,12 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     "{reason}"
                 }
             }
-            if name_taken {
+            if let Some(notice) = notice {
                 p {
                     "data-testid": "nickname-taken-notice",
                     class: "mt-1 text-xs text-text-muted",
                     role: "status",
-                    "{crate::util::name_collision::NAME_TAKEN_WARNING}"
+                    "{notice}"
                 }
             }
             if let Some(tag) = id_tag {
@@ -401,31 +402,34 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     }
 }
 
-/// The member-ID tag `member_id` shows in the open room, and whether
-/// `typed` (only checked when `is_self`) folds to a name another current
-/// member uses (freenet/river#1213). `(None, false)` when the room cannot be
-/// read for this render.
-fn name_collision_hints(member_id: MemberId, is_self: bool, typed: &str) -> (Option<String>, bool) {
-    let Some(owner) = CURRENT_ROOM.try_read().ok().and_then(|r| r.owner_key) else {
-        return (None, false);
+/// The member-ID tag `member_id` shows in the open room, and the notice under
+/// the field when `typed` (only checked when `is_self`) folds to a name another
+/// current member uses (freenet/river#1213). `(None, None)` when the room
+/// cannot be read for this render; a busy read asks for another render, since
+/// a failed `try_read` does not subscribe.
+fn name_collision_hints(
+    member_id: MemberId,
+    is_self: bool,
+    typed: &str,
+) -> (Option<String>, Option<&'static str>) {
+    use crate::util::name_collision::{nickname_notice, render_again_after_busy_read, room_names};
+    let (Ok(current), Ok(rooms)) = (CURRENT_ROOM.try_read(), ROOMS.try_read()) else {
+        render_again_after_busy_read();
+        return (None, None);
     };
-    let Ok(rooms) = ROOMS.try_read() else {
-        return (None, false);
+    let Some(owner) = current.owner_key else {
+        return (None, None);
     };
     let Some(room) = rooms.map.get(&owner) else {
-        return (None, false);
+        return (None, None);
     };
-    let tags =
-        crate::util::name_collision::name_tags_for_room(&room.room_state, &owner, &room.secrets);
-    let taken = is_self
-        && crate::util::name_collision::name_taken_in_room(
-            typed,
-            Some(member_id),
-            &room.room_state,
-            &owner,
-            &room.secrets,
-        );
-    (tags.get(member_id).map(str::to_owned), taken)
+    let names = room_names(&room.room_state, &owner, &room.secrets);
+    let notice = if is_self {
+        nickname_notice(&names, typed, Some(member_id))
+    } else {
+        None
+    };
+    (names.tags().get(member_id).map(str::to_owned), notice)
 }
 
 /// Why `nickname` must not be signed in a room with `config`, if it must

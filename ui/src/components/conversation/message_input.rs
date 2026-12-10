@@ -421,7 +421,7 @@ pub fn MessageInput(
     /// Member-ID tags for colliding names, shown in the `@` autocomplete rows
     /// (freenet/river#1213).
     #[props(default)]
-    name_tags: crate::util::name_collision::NameTags<MemberId>,
+    name_tags: std::rc::Rc<crate::util::name_collision::NameTags<MemberId>>,
 ) -> Element {
     let draft_key = (room, author);
     let draft_rev = use_signal(|| 0u64);

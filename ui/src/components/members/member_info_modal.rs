@@ -423,6 +423,10 @@ pub fn MemberInfoModal() -> Element {
             &member_info.member_info.preferred_nickname,
             &room_state.secrets,
         );
+        // The same with its member-ID tag when the name collides (#1213), for
+        // the deputy and ban copy, so two members sharing a name are told apart.
+        let target_shown =
+            crate::util::name_collision::tagged(&target_nickname, name_tags.get(member_id));
 
         // The ⚠ impersonation warning (freenet/river#489), through the SAME
         // entry point the member-list row and the conversation's author line
@@ -910,7 +914,7 @@ pub fn MemberInfoModal() -> Element {
                                             target: member_id,
                                             viewer_has_authority: viewer_has_authority,
                                             target_is_my_deputy: target_is_my_deputy,
-                                            nickname: target_nickname.clone(),
+                                            nickname: target_shown.clone(),
                                         }
                                     }
                                 }
@@ -936,8 +940,9 @@ pub fn MemberInfoModal() -> Element {
             {
                 BanConfirmationModal {
                     member_to_ban: member_id,
-                    // The DECRYPTED, sanitised name — same value `DeputyButton` gets.
-                    nickname: target_nickname.clone(),
+                    // The DECRYPTED, sanitised name with its tag, the same
+                    // value `DeputyButton` gets.
+                    nickname: target_shown.clone(),
                     confirm_ban_member,
                 }
             }

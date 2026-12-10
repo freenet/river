@@ -485,17 +485,14 @@ pub async fn handle_get_response(
             // (the room is unknown until this GET), so the name-in-use
             // notice for an invitation join is given here, once the join is
             // going ahead: a toast, never a block (freenet/river#1213).
-            if crate::util::name_collision::name_taken_in_room(
-                &preferred_nickname,
-                Some(member_id),
+            if let Some(notice) = crate::util::name_collision::join_notice(
                 &retrieved_state,
                 &owner_vk,
                 &invitation_secrets,
+                &preferred_nickname,
+                member_id,
             ) {
-                crate::components::toast::show_toast(
-                    crate::util::name_collision::NAME_TAKEN_ON_JOIN,
-                    None,
-                );
+                crate::components::toast::show_toast(notice, None);
             }
 
             // Rank this identity above every delegate generation IMMEDIATELY,

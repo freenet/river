@@ -330,7 +330,7 @@ struct Line {
 fn viewed_name_tags(
     state: &ChatRoomStateV1,
     owner_vk: Option<&VerifyingKey>,
-) -> crate::util::name_collision::NameTags<MemberId> {
+) -> std::rc::Rc<crate::util::name_collision::NameTags<MemberId>> {
     owner_vk
         .map(|owner| crate::util::name_collision::name_tags_for_room(state, owner, &HashMap::new()))
         .unwrap_or_default()
@@ -661,7 +661,8 @@ fn PublicRoomView(
     let note = composer_note(&state);
     let rows = lines(&state, &viewed_name_tags(&state, owner_vk.as_ref()));
     let can_join = offers_join(&state);
-    let member_count = member_names(&state, owner_vk.as_ref()).len();
+    // As many as `member_names` lists, counted without reading any name.
+    let member_count = usize::from(owner_vk.is_some()) + state.members.members.len();
     crate::util::signal_guard::anchor();
     let (queued, waiting_line) = match owner_vk {
         Some(o) => match JOIN.try_read() {
@@ -909,23 +910,34 @@ const NICKNAME_CONTINUE_ID: &str = "viewed-room-nickname-continue-button";
 const NICKNAME_CANCEL_ID: &str = "viewed-room-nickname-cancel-button";
 const NICKNAME_FIELD_ID: &str = "viewed-room-nickname-field";
 
-/// The names the room's current members chose, other than the reader's own:
-/// what the join prompt mentions (freenet/river#1213). Read from the
-/// viewed room's public state for a visitor, or from the reader's own copy of
-/// the room for a member being re-admitted. Empty when neither can be read
-/// for this render, which only drops the notice.
-fn names_in_use(owner_vk: &VerifyingKey) -> Vec<String> {
-    let collect =
-        |state: &ChatRoomStateV1, secrets: &HashMap<u32, [u8; 32]>, me: Option<MemberId>| {
-            crate::util::name_collision::current_member_names(state, owner_vk, secrets)
-                .into_iter()
-                .filter(|(id, _)| Some(*id) != me)
-                .filter_map(|(_, name)| name)
-                .collect::<Vec<_>>()
-        };
-    if let Ok(rooms) = ROOMS.try_read() {
-        if let Some(room) = rooms.map.get(owner_vk) {
-            return collect(&room.room_state, &room.secrets, room.self_member_id());
+/// The room's current members and their names, and the reader's own member
+/// id, for the join prompt's name-in-use notice (freenet/river#1213). Read
+/// from the reader's own copy of the room for a member being re-admitted, or
+/// from the viewed room's public state for a visitor; also from the public
+/// state when the reader's copy holds no members yet. `None` when neither can
+/// be read for this render, which drops the notice and asks for another render.
+fn names_in_use(
+    owner_vk: &VerifyingKey,
+) -> Option<(
+    std::rc::Rc<crate::util::name_collision::RoomNames>,
+    Option<MemberId>,
+)> {
+    use crate::util::name_collision::{render_again_after_busy_read, room_names};
+    match ROOMS.try_read() {
+        Ok(rooms) => {
+            if let Some(room) = rooms.map.get(owner_vk).filter(|room| {
+                !room.room_state.members.members.is_empty()
+                    || !room.room_state.member_info.member_info.is_empty()
+            }) {
+                return Some((
+                    room_names(&room.room_state, owner_vk, &room.secrets),
+                    room.self_member_id(),
+                ));
+            }
+        }
+        Err(_) => {
+            render_again_after_busy_read();
+            return None;
         }
     }
     match VIEWED_ROOM.try_read() {
@@ -934,10 +946,13 @@ fn names_in_use(owner_vk: &VerifyingKey) -> Vec<String> {
                 owner_vk: Some(o),
                 status: ViewedRoomStatus::Public(state),
                 ..
-            }) if o == owner_vk => collect(state, &HashMap::new(), None),
-            _ => Vec::new(),
+            }) if o == owner_vk => Some((room_names(state, owner_vk, &HashMap::new()), None)),
+            _ => None,
         },
-        Err(_) => Vec::new(),
+        Err(_) => {
+            render_again_after_busy_read();
+            None
+        }
     }
 }
 
@@ -959,11 +974,14 @@ fn name_choice(default: &str, typed: &str) -> Option<String> {
 fn NicknamePrompt(
     default: String,
     on_done: EventHandler<NameAnswer>,
-    /// The names other current members of the room chose (`names_in_use`):
-    /// a name that folds to one of them gets an informational notice, never a block
-    /// (freenet/river#1213).
+    /// The room's current members and the reader's own member id
+    /// (`names_in_use`): a name that folds to another member's gets an
+    /// informational notice, never a block (freenet/river#1213).
     #[props(default)]
-    taken: Vec<String>,
+    taken: Option<(
+        std::rc::Rc<crate::util::name_collision::RoomNames>,
+        Option<MemberId>,
+    )>,
 ) -> Element {
     let mut nickname = use_signal({
         let default = default.clone();
@@ -977,11 +995,9 @@ fn NicknamePrompt(
     let has_emoji = contains_hidden_chars(&nickname.read());
     let too_long = nickname.read().len() > river_core::room_state::member_info::NICKNAME_CEILING;
     let disabled = invitation_accept_disabled(&nickname.read(), None);
-    let name_taken = crate::util::name_collision::name_taken_by_another(
-        &nickname.read(),
-        None::<usize>,
-        taken.iter().enumerate().map(|(i, n)| (i, Some(n.as_str()))),
-    );
+    let notice = taken.as_ref().and_then(|(names, me)| {
+        crate::util::name_collision::nickname_notice(names, &nickname.read(), *me)
+    });
     rsx! {
         div {
             // The layer scrolls and the dialog centres with `m-auto`, which
@@ -1088,12 +1104,12 @@ fn NicknamePrompt(
                                 "That display name is too long."
                             }
                         }
-                        if name_taken {
+                        if let Some(notice) = notice {
                             p {
                                 "data-testid": "viewed-room-nickname-taken-notice",
                                 class: "mt-1 text-xs text-text-muted",
                                 role: "status",
-                                "{crate::util::name_collision::NAME_TAKEN_WARNING}"
+                                "{notice}"
                             }
                         }
                         p { class: "mt-2 text-xs text-text-muted",

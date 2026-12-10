@@ -351,7 +351,7 @@ pub fn MentionDropdown(
     /// (freenet/river#1213): a tagged candidate shows its tag, as its name does
     /// everywhere else.
     #[props(default)]
-    name_tags: crate::util::name_collision::NameTags<MemberId>,
+    name_tags: std::rc::Rc<crate::util::name_collision::NameTags<MemberId>>,
     on_pick: EventHandler<usize>,
 ) -> Element {
     // Snapshot dropdown state for rendering (drops the read guard before rsx).
@@ -428,12 +428,10 @@ pub fn MentionDropdown(
                     span { class: "font-medium truncate min-w-0 flex-1", "@{name}" }
                     // The room-wide member-ID tag when this name collides with
                     // another current member's (freenet/river#1213).
+                    // Shown as everywhere else: ` · 6TYP`.
                     if let Some(tag) = name_tags.get(id) {
-                        span {
-                            "data-testid": "mention-option-id-tag",
-                            class: "text-xs text-text-muted font-mono shrink-0",
-                            title: crate::util::name_collision::NAME_TAG_TOOLTIP,
-                            "{tag}"
+                        span { class: "shrink-0",
+                            {crate::components::members::member_id_tag("mention-option-id-tag", tag)}
                         }
                     } else if dups.contains(&name.to_lowercase()) {
                         // Show the member id when another shown candidate shares

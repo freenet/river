@@ -120,7 +120,9 @@ pub fn DmRailSection() -> Element {
 fn DmRailRow(entry: DmRailEntry) -> Element {
     let room = entry.room;
     let peer = entry.peer;
-    let nickname = entry.peer_nickname.clone();
+    // With the tag, for the archive toast (#1213).
+    let nickname =
+        crate::util::name_collision::tagged(&entry.peer_nickname, entry.peer_tag.as_deref());
     let last_inbound_ts = entry.last_inbound_ts;
     let click = move |_| {
         open_dm_thread(room, peer);
@@ -184,10 +186,13 @@ fn DmRailRow(entry: DmRailEntry) -> Element {
                         "{initials}"
                     }
                     div { class: "flex-1 min-w-0",
-                        div { class: "truncate text-sm",
-                            "{entry.peer_nickname}"
+                        // The name truncates; the tag beside it does not (#1213).
+                        div { class: "flex min-w-0 text-sm",
+                            span { class: "truncate", "{entry.peer_nickname}" }
                             if let Some(tag) = entry.peer_tag.as_deref() {
-                                {crate::components::members::member_id_tag("dm-rail-peer-id-tag", tag)}
+                                span { class: "flex-shrink-0",
+                                    {crate::components::members::member_id_tag("dm-rail-peer-id-tag", tag)}
+                                }
                             }
                         }
                         div { class: "truncate text-[10px] text-text-muted",
@@ -368,9 +373,12 @@ fn ArchivedThreadRow(entry: ArchivedEntry) -> Element {
         li {
             div { class: "flex items-center justify-between gap-2 text-xs px-2 py-1 rounded hover:bg-surface",
                 div { class: "min-w-0 flex-1",
-                    div { class: "truncate text-text", "{entry.peer_nickname}"
+                    div { class: "flex min-w-0 text-text",
+                        span { class: "truncate", "{entry.peer_nickname}" }
                         if let Some(tag) = entry.peer_tag.as_deref() {
-                            {crate::components::members::member_id_tag("dm-archived-peer-id-tag", tag)}
+                            span { class: "flex-shrink-0",
+                                {crate::components::members::member_id_tag("dm-archived-peer-id-tag", tag)}
+                            }
                         }
                     }
                     div { class: "truncate text-[10px] text-text-muted", "in {entry.room_name}" }
@@ -762,7 +770,7 @@ struct ArchivedRoomMeta {
     room_name: String,
     nicknames: HashMap<MemberId, String>,
     /// Member-ID tags for colliding names (freenet/river#1213).
-    tags: crate::util::name_collision::NameTags<MemberId>,
+    tags: std::rc::Rc<crate::util::name_collision::NameTags<MemberId>>,
 }
 
 fn build_archived_view() -> Option<Vec<ArchivedEntry>> {

@@ -2184,9 +2184,14 @@ pub fn MemberList() -> Element {
                                     r#type: "button",
                                     class: "ml-auto flex-shrink-0 px-2 py-1 text-xs font-medium text-danger hover:bg-surface rounded-lg",
                                     title: "Ban newcomer",
-                                    "aria-label": "Ban newcomer {row.name}",
+                                    // Tagged, so two newcomers sharing a name are
+                                    // told apart here and in the dialog (#1213).
+                                    "aria-label": "Ban newcomer {crate::util::name_collision::tagged(&row.name, row.id_tag.as_deref())}",
                                     onclick: {
-                                        let (id, name) = (row.id, row.name.clone());
+                                        let (id, name) = (
+                                            row.id,
+                                            crate::util::name_collision::tagged(&row.name, row.id_tag.as_deref()),
+                                        );
                                         move |_| {
                                             crate::components::conversation::newcomer_ban::request_ban(
                                                 room,

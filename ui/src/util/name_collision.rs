@@ -7,22 +7,46 @@
 //! fires for a name that folds onto the owner's or a deputy's, on purpose. This
 //! module covers the ordinary case: when two or more current members' names
 //! fold together, EVERY one of them is shown with a short prefix of their member
-//! ID, e.g. `Ravon · 6TYP`. The ID is derived from the member's key, so it
-//! cannot be chosen, and it is the same "Member ID" the member-info dialog
-//! already shows.
+//! ID, e.g. `Ravon · 6TYP`. It is the start of the same "Member ID" the
+//! member-info dialog already shows.
+//!
+//! ## What a tag does and does not prove
+//!
+//! A member ID is derived from the member's key. A four-character tag is about
+//! 20 bits of it, so a member who wants a particular tag can generate keys
+//! until one matches, in seconds. A tag tells apart the members shown under one
+//! name in one view: within a colliding group the tags are lengthened until no
+//! two are the same. It is not proof of identity.
+//!
+//! A member can also type something that looks like a tag into their own
+//! nickname (`Ravon · Q7AB`). Such a name does not fold onto `Ravon`, so it
+//! would otherwise show untagged and match a real tagged `Ravon` character for
+//! character wherever names render as plain text. So any name containing the
+//! separator's dot, or a character that looks like it ([`TAG_LOOKALIKE_DOTS`]),
+//! is always tagged: it renders as `Ravon · Q7AB · XXXX`.
 //!
 //! ## Rules
 //!
 //! * **Same fold as the impersonation check.** Two names collide when they agree
 //!   under either of [`crate::util::confusable::comparison_folds`]: case,
 //!   look-alike letters, stripped accents and removed spaces. A look-alike gets
-//!   the tag as surely as an exact copy does.
+//!   the tag as surely as an exact copy does. Look-alikes the fold does not
+//!   cover (`Ravon2`, `Ravon_`) are not tagged, as they are not flagged by the
+//!   impersonation check.
+//! * **Groups are transitive.** Members are joined into a group when either fold
+//!   matches, and groups join through shared members. So `lan` and `ian` are
+//!   both tagged when an `Ian` is present (`lan` matches `Ian` under the visual
+//!   fold, `ian` under the case fold) even though they match neither fold of
+//!   each other. A tagged member may not look like every other member tagged
+//!   with them.
 //! * **Symmetric.** Every member of a colliding group is tagged, so the tag
 //!   never suggests that one holder of the name is the real one. Which member
 //!   took the name first is not something peers can agree on.
-//! * **From the current member set only.** Computed from scratch every time, so
+//! * **From the current member set only.** Computed from the current state, so
 //!   a tag disappears as soon as the collision does (a member leaves, is pruned
-//!   or renames). Nothing is stored.
+//!   or renames). Nothing is stored. A former member's old messages show no
+//!   tag, and neither does a reply quote whose original is gone: the quote
+//!   carries only the name its author had when the reply was written.
 //! * **Unchosen names never collide.** A member with no record yet (`Unknown`),
 //!   a nickname this viewer cannot decrypt (`[Encrypted: …]`) or one that
 //!   sanitises to nothing (`Unnamed`) shows a placeholder that is a function of
@@ -31,7 +55,9 @@
 //!   light the whole member list up with IDs for a state that fixes itself, and
 //!   the tag would then mean nothing when it matters. Callers pass `None` for
 //!   such a member. A generated handle (`Amber Worm`) IS a real name that
-//!   readers see, so two members holding the same one are tagged.
+//!   readers see, so two members holding the same one are tagged. A room viewed
+//!   through a public link is read with no room secrets, so there only names
+//!   stored in the clear can collide.
 //! * **Linear.** One pass folds each name once and joins members through two
 //!   hash maps (one per fold), so a 2000-member room costs 2000 folds, not
 //!   2000² comparisons.
@@ -41,13 +67,40 @@
 //! test fails when a copy drifts.
 
 use crate::util::confusable::comparison_folds;
+use ed25519_dalek::VerifyingKey;
 use river_core::room_state::member::MemberId;
+use river_core::room_state::member_info::{admissible, AuthorizedMemberInfo, MemberInfoV1};
+use river_core::room_state::ChatRoomStateV1;
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
+
+/// The separator's dot and the characters that look like it. A name holding
+/// any of them is always tagged, so a tag typed into a nickname cannot pass for
+/// a real one (see the module documentation).
+pub const TAG_LOOKALIKE_DOTS: &[char] = &[
+    '\u{00B7}', // MIDDLE DOT, the separator's
+    '\u{0387}', // GREEK ANO TELEIA
+    '\u{16EB}', // RUNIC SINGLE PUNCTUATION
+    '\u{2022}', // BULLET
+    '\u{2027}', // HYPHENATION POINT
+    '\u{2219}', // BULLET OPERATOR
+    '\u{22C5}', // DOT OPERATOR
+    '\u{2E31}', // WORD SEPARATOR MIDDLE DOT
+    '\u{30FB}', // KATAKANA MIDDLE DOT
+    '\u{A78F}', // LATIN LETTER SINOLOGICAL DOT
+    '\u{FF65}', // HALFWIDTH KATAKANA MIDDLE DOT
+];
+
+/// Whether `name` holds a character from [`TAG_LOOKALIKE_DOTS`].
+pub fn looks_tagged(name: &str) -> bool {
+    name.contains(TAG_LOOKALIKE_DOTS)
+}
 
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
 /// this long (see [`NameTags::new`]).
@@ -64,16 +117,16 @@ pub const NAME_TAKEN_WARNING: &str =
 /// another current member already uses. The invitation's nickname prompt
 /// cannot say it, because the room's members are unknown until the room is
 /// fetched. Informational, as [`NAME_TAKEN_WARNING`].
-pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses the name \
-     you joined with; others will see a short ID next to it. You can change your \
-     name in your member info.";
+pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your name; \
+     others will see a short ID next to it. You can change your name in your \
+     member info.";
 
 /// The tooltip on a tag, saying what it is and why it is there.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";
 
 /// The short member-ID tag each member whose name collides must show.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameTags<K: Eq + Hash> {
     tags: HashMap<K, String>,
 }
@@ -98,28 +151,42 @@ impl<K: Copy + Eq + Hash> NameTags<K> {
         members: impl IntoIterator<Item = (K, Option<&'a str>)>,
         id_text: impl Fn(K) -> String,
     ) -> Self {
+        Self::from_folded(
+            members.into_iter().filter_map(|(id, name)| {
+                name.map(|name| (id, looks_tagged(name), fold_name(name)))
+            }),
+            id_text,
+        )
+    }
+
+    /// [`Self::new`] from names already folded: each member's id, whether
+    /// their name [`looks_tagged`], and its [`fold_name`]. Members shown under
+    /// a placeholder are left out by the caller.
+    pub fn from_folded<F: Eq + Hash>(
+        members: impl IntoIterator<Item = (K, bool, [Option<F>; 2])>,
+        id_text: impl Fn(K) -> String,
+    ) -> Self {
         let mut ids: Vec<K> = Vec::new();
         let mut parent: Vec<usize> = Vec::new();
+        // Whether the member's name looks like it already carries a tag.
+        let mut forced: Vec<bool> = Vec::new();
         let mut seen: HashSet<K> = HashSet::new();
         // First member seen per fold; a later member with the same fold joins its group.
-        let mut first: [HashMap<String, usize>; 2] = [HashMap::new(), HashMap::new()];
-        for (id, name) in members {
-            let Some(name) = name else { continue };
+        let mut first: [HashMap<F, usize>; 2] = [HashMap::new(), HashMap::new()];
+        for (id, looks_tagged, folds) in members {
             if !seen.insert(id) {
                 continue;
             }
-            let folds = comparison_folds(name);
-            if folds[0].is_empty() {
+            if folds[0].is_none() {
                 // Folds to nothing: matches nothing, as in the impersonation check.
                 continue;
             }
             let at = ids.len();
             ids.push(id);
             parent.push(at);
+            forced.push(looks_tagged);
             for (by_fold, fold) in first.iter_mut().zip(folds) {
-                if fold.is_empty() {
-                    continue;
-                }
+                let Some(fold) = fold else { continue };
                 match by_fold.entry(fold) {
                     Entry::Occupied(e) => union_groups(&mut parent, *e.get(), at),
                     Entry::Vacant(e) => {
@@ -134,7 +201,10 @@ impl<K: Copy + Eq + Hash> NameTags<K> {
             groups.entry(root).or_default().push(i);
         }
         let mut tags = HashMap::new();
-        for members in groups.values().filter(|g| g.len() > 1) {
+        for members in groups
+            .values()
+            .filter(|g| g.len() > 1 || g.iter().any(|&i| forced[i]))
+        {
             let texts: Vec<Vec<char>> = members
                 .iter()
                 .map(|&i| id_text(ids[i]).chars().collect())
@@ -207,6 +277,17 @@ pub fn tagged(name: &str, tag: Option<&str>) -> String {
     }
 }
 
+/// Both comparison folds of `name` ([`comparison_folds`]), `None` for one
+/// that is empty. A name whose first fold is `None` matches nothing.
+pub fn fold_name(name: &str) -> [Option<String>; 2] {
+    comparison_folds(name).map(|fold| (!fold.is_empty()).then_some(fold))
+}
+
+/// Whether two names, folded with [`fold_name`], collide: either fold agrees.
+pub fn folds_collide(a: &[Option<String>; 2], b: &[Option<String>; 2]) -> bool {
+    a[0].is_some() && b[0].is_some() && (a[0] == b[0] || (a[1].is_some() && a[1] == b[1]))
+}
+
 /// Whether `candidate` folds to a name another current member already uses.
 ///
 /// `me` is the member choosing the name: their own entry never counts, so
@@ -217,18 +298,11 @@ pub fn name_taken_by_another<'a, K: Copy + Eq>(
     me: Option<K>,
     members: impl IntoIterator<Item = (K, Option<&'a str>)>,
 ) -> bool {
-    let mine = comparison_folds(candidate);
-    if mine[0].is_empty() {
-        return false;
-    }
-    members.into_iter().any(|(id, name)| {
-        Some(id) != me
-            && name.is_some_and(|name| {
-                let theirs = comparison_folds(name);
-                !theirs[0].is_empty()
-                    && (theirs[0] == mine[0] || (!mine[1].is_empty() && theirs[1] == mine[1]))
-            })
-    })
+    let mine = fold_name(candidate);
+    mine[0].is_some()
+        && members.into_iter().any(|(id, name)| {
+            Some(id) != me && name.is_some_and(|name| folds_collide(&mine, &fold_name(name)))
+        })
 }
 
 /// A member's full ID text: the RFC 4648 base32 of the little-endian bytes of
@@ -258,34 +332,155 @@ pub fn member_id_text(id: i64) -> String {
 // Web UI glue (not copied to the desktop app).
 // ---------------------------------------------------------------------------
 
-/// The name `id` chose, as this viewer renders it, or `None` when they are
-/// shown under a placeholder: no `member_info` record (`Unknown`), a nickname
-/// this viewer cannot decrypt (`[Encrypted: …]`), or one that sanitises to
-/// nothing (`Unnamed`). Decided from the state, never by matching the
-/// placeholder's text, so a member who types `Unknown` still has a name.
-pub(crate) fn chosen_name(
-    member_info: &river_core::room_state::member_info::MemberInfoV1,
-    id: MemberId,
-    secrets: &HashMap<u32, [u8; 32]>,
-) -> Option<String> {
-    let sealed = &member_info.canonical(id)?.member_info.preferred_nickname;
-    let raw = crate::util::ecies::unseal_bytes_with_secrets(sealed, secrets).ok()?;
-    let raw = String::from_utf8_lossy(&raw);
-    if comparison_folds(&raw)[0].is_empty() {
-        return None;
-    }
-    Some(crate::util::display_name::sanitize_display_name(&raw))
+/// The record [`MemberInfoV1::canonical`] picks for each member, found in one
+/// pass. `canonical` scans every record for one member, so calling it for each
+/// of N members costs N²; the stored state holds at most one record per member
+/// after `dedup_to_canonical`, so a member with one record needs no ranking, and
+/// `canonical` is asked only when a member has several.
+///
+/// [`MemberInfoV1::canonical`]: river_core::room_state::member_info::MemberInfoV1::canonical
+struct CanonicalRecords<'a> {
+    member_info: &'a MemberInfoV1,
+    by_id: HashMap<MemberId, (usize, &'a AuthorizedMemberInfo)>,
 }
 
-/// The current members' chosen names, each with [`chosen_name`]: the owner,
-/// everyone in the members list, and the room's newcomers (provisional
-/// members, who post under a name like anyone else). Members kept only as ban
-/// evidence are left out, as the @mention pickers leave them out.
-pub(crate) fn current_member_names(
-    state: &river_core::room_state::ChatRoomStateV1,
-    owner_vk: &ed25519_dalek::VerifyingKey,
+impl<'a> CanonicalRecords<'a> {
+    fn new(member_info: &'a MemberInfoV1) -> Self {
+        let mut by_id: HashMap<MemberId, (usize, &AuthorizedMemberInfo)> = HashMap::new();
+        for info in &member_info.member_info {
+            by_id
+                .entry(info.member_info.member_id)
+                .and_modify(|(n, _)| *n += 1)
+                .or_insert((1, info));
+        }
+        CanonicalRecords { member_info, by_id }
+    }
+
+    fn get(&self, id: MemberId) -> Option<&'a AuthorizedMemberInfo> {
+        match self.by_id.get(&id)? {
+            (1, info) => admissible(info).then_some(*info),
+            _ => self.member_info.canonical(id),
+        }
+    }
+}
+
+/// The name `record`'s member chose, as this viewer renders it, with its
+/// [`fold_name`], or `None` when they are shown under a placeholder: no
+/// `member_info` record (`Unknown`), a nickname this viewer cannot decrypt
+/// (`[Encrypted: …]`), or one that sanitises to nothing (`Unnamed`). Decided
+/// from the state, never by matching the placeholder's text, so a member who
+/// types `Unknown` still has a name.
+fn chosen_name(
+    record: Option<&AuthorizedMemberInfo>,
     secrets: &HashMap<u32, [u8; 32]>,
-) -> Vec<(MemberId, Option<String>)> {
+) -> Option<(String, [Option<String>; 2])> {
+    let sealed = &record?.member_info.preferred_nickname;
+    let raw = crate::util::ecies::unseal_bytes_with_secrets(sealed, secrets).ok()?;
+    let raw = String::from_utf8_lossy(&raw);
+    let name = crate::util::display_name::sanitize_display_name(&raw);
+    // The sanitiser shows a name with nothing visible in it as `Unnamed`. Only
+    // then is the raw name folded too, to tell that placeholder from a member
+    // who typed `Unnamed`; every other name is folded once.
+    if name == crate::util::display_name::UNNAMED && fold_name(&raw)[0].is_none() {
+        return None;
+    }
+    let folds = fold_name(&name);
+    folds[0].is_some().then_some((name, folds))
+}
+
+/// One current member as [`RoomNames`] holds them.
+#[derive(Debug)]
+struct NamedMember {
+    id: MemberId,
+    /// The name they chose and its folds; `None` under a placeholder.
+    name: Option<(String, [Option<String>; 2])>,
+}
+
+/// A room's current members, the names they chose and their [`NameTags`],
+/// built once per room state by [`room_names`] and shared by every surface.
+#[derive(Debug)]
+pub(crate) struct RoomNames {
+    members: Vec<NamedMember>,
+    tags: Rc<NameTags<MemberId>>,
+}
+
+/// Equal only to itself: a build is shared by [`room_names`] until the state
+/// it was built from changes, so a prop holding one re-renders exactly when a
+/// new build replaces it.
+impl PartialEq for RoomNames {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl RoomNames {
+    /// The current members, owner first, then the members list, then the
+    /// newcomers, each with the name they chose (`None` under a placeholder).
+    pub(crate) fn names(&self) -> impl Iterator<Item = (MemberId, Option<&str>)> {
+        self.members
+            .iter()
+            .map(|m| (m.id, m.name.as_ref().map(|(name, _)| name.as_str())))
+    }
+
+    /// How many current members the room has.
+    pub(crate) fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// The tags, shared: cloning is a reference count.
+    pub(crate) fn tags(&self) -> Rc<NameTags<MemberId>> {
+        Rc::clone(&self.tags)
+    }
+
+    /// Whether `candidate`, typed by `me` (`None` before joining), folds to a
+    /// name another current member uses: the name-in-use notice. The
+    /// candidate is folded once and compared with the folds kept here.
+    pub(crate) fn taken_by_another(&self, candidate: &str, me: Option<MemberId>) -> bool {
+        let mine = fold_name(candidate);
+        mine[0].is_some()
+            && self.members.iter().any(|m| {
+                Some(m.id) != me
+                    && m.name
+                        .as_ref()
+                        .is_some_and(|(_, folds)| folds_collide(&mine, folds))
+            })
+    }
+
+    fn build(
+        ids: Vec<MemberId>,
+        records: &CanonicalRecords<'_>,
+        secrets: &HashMap<u32, [u8; 32]>,
+    ) -> Self {
+        let members: Vec<NamedMember> = ids
+            .into_iter()
+            .map(|id| NamedMember {
+                id,
+                name: chosen_name(records.get(id), secrets),
+            })
+            .collect();
+        let tags = NameTags::from_folded(
+            members.iter().filter_map(|m| {
+                let (name, folds) = m.name.as_ref()?;
+                Some((
+                    m.id,
+                    looks_tagged(name),
+                    [folds[0].as_ref(), folds[1].as_ref()],
+                ))
+            }),
+            |id: MemberId| member_id_text(id.0 .0),
+        );
+        RoomNames {
+            members,
+            tags: Rc::new(tags),
+        }
+    }
+}
+
+/// The current members' ids: the owner, everyone in the members list, and the
+/// room's newcomers (provisional members, who post under a name like anyone
+/// else). Members kept only as ban evidence are left out, as the @mention
+/// pickers leave them out.
+fn current_member_ids(state: &ChatRoomStateV1, owner_vk: &VerifyingKey) -> Vec<MemberId> {
     let owner = MemberId::from(owner_vk);
     let newcomers = crate::components::conversation::newcomer_ban::newcomers_of(state, owner_vk);
     std::iter::once(owner)
@@ -298,39 +493,115 @@ pub(crate) fn current_member_names(
                 .filter(|id| *id != owner),
         )
         .chain(newcomers.into_iter().map(|n| n.id))
-        .map(|id| (id, chosen_name(&state.member_info, id, secrets)))
         .collect()
 }
 
-/// [`NameTags`] for a room's current members. Build it once per render of a
-/// surface, outside any per-member or per-message loop.
-pub(crate) fn name_tags_for_room(
-    state: &river_core::room_state::ChatRoomStateV1,
-    owner_vk: &ed25519_dalek::VerifyingKey,
-    secrets: &HashMap<u32, [u8; 32]>,
-) -> NameTags<MemberId> {
-    let names = current_member_names(state, owner_vk, secrets);
-    NameTags::new(
-        names.iter().map(|(id, name)| (*id, name.as_deref())),
-        |id: MemberId| member_id_text(id.0 .0),
-    )
+/// How many rooms' [`RoomNames`] are kept. A render touches the current room,
+/// the DM rail's rooms and a notification's room.
+const ROOM_NAMES_KEPT: usize = 8;
+
+thread_local! {
+    /// Recently built [`RoomNames`], newest last, keyed by what they depend on.
+    static ROOM_NAMES: RefCell<Vec<(u64, Rc<RoomNames>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether `candidate`, typed by `me` (`None` before joining), folds to a name
-/// another current member of the room uses: the nickname-field warning.
-pub(crate) fn name_taken_in_room(
-    candidate: &str,
-    me: Option<MemberId>,
-    state: &river_core::room_state::ChatRoomStateV1,
-    owner_vk: &ed25519_dalek::VerifyingKey,
+/// A room's [`RoomNames`]: built once per room state and shared, so the many
+/// surfaces that render names, and every keystroke in a nickname field, reuse
+/// one build instead of unsealing and folding every member again.
+///
+/// The key is a hash of everything the result depends on: the owner, the
+/// current member ids in order, each one's canonical record (version and
+/// signature, which fixes its content) and the room secrets. Computing it reads
+/// each member once and allocates nothing per member, which is the cheap part
+/// of a build; unsealing and folding are skipped on a hit.
+pub(crate) fn room_names(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
     secrets: &HashMap<u32, [u8; 32]>,
-) -> bool {
-    let names = current_member_names(state, owner_vk, secrets);
-    name_taken_by_another(
-        candidate,
-        me,
-        names.iter().map(|(id, name)| (*id, name.as_deref())),
-    )
+) -> Rc<RoomNames> {
+    let ids = current_member_ids(state, owner_vk);
+    let records = CanonicalRecords::new(&state.member_info);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    owner_vk.as_bytes().hash(&mut hasher);
+    for id in &ids {
+        id.hash(&mut hasher);
+        match records.get(*id) {
+            Some(info) => {
+                info.member_info.version.hash(&mut hasher);
+                info.signature.to_bytes().hash(&mut hasher);
+            }
+            None => 0xFFu8.hash(&mut hasher),
+        }
+    }
+    let mut versions: Vec<(&u32, &[u8; 32])> = secrets.iter().collect();
+    versions.sort_unstable();
+    versions.hash(&mut hasher);
+    let key = hasher.finish();
+    ROOM_NAMES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(at) = cache.iter().position(|(k, _)| *k == key) {
+            let hit = cache.remove(at);
+            let names = Rc::clone(&hit.1);
+            cache.push(hit);
+            return names;
+        }
+        let names = Rc::new(RoomNames::build(ids, &records, secrets));
+        if cache.len() >= ROOM_NAMES_KEPT {
+            cache.remove(0);
+        }
+        cache.push((key, Rc::clone(&names)));
+        names
+    })
+}
+
+/// [`NameTags`] for a room's current members (see [`room_names`]).
+pub(crate) fn name_tags_for_room(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    secrets: &HashMap<u32, [u8; 32]>,
+) -> Rc<NameTags<MemberId>> {
+    room_names(state, owner_vk, secrets).tags()
+}
+
+/// The notice for a join going ahead under `name` as `member_id`, if another
+/// current member of the room already uses that name (freenet/river#1213).
+/// The joining member's own entry never counts, so a re-join under the name
+/// they already hold does not warn.
+pub(crate) fn join_notice(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    secrets: &HashMap<u32, [u8; 32]>,
+    name: &str,
+    member_id: MemberId,
+) -> Option<&'static str> {
+    room_names(state, owner_vk, secrets)
+        .taken_by_another(name, Some(member_id))
+        .then_some(NAME_TAKEN_ON_JOIN)
+}
+
+/// Mark the rendering component for another render. For a render that read a
+/// signal with `try_read` and found it busy: a failed `try_read` does not
+/// subscribe, so without this the component could keep its empty fallback
+/// until some unrelated signal changed. Does nothing outside a render.
+pub(crate) fn render_again_after_busy_read() {
+    if let Some(rt) = dioxus::dioxus_core::Runtime::try_current() {
+        if let Some(scope) = rt.try_current_scope_id() {
+            rt.needs_update(scope);
+        }
+    }
+}
+
+/// The notice under a nickname field, if any: shown while the typed name folds
+/// to one another current member uses, and never for the member's own name.
+/// `me` is `None` before joining.
+pub(crate) fn nickname_notice(
+    names: &RoomNames,
+    typed: &str,
+    me: Option<MemberId>,
+) -> Option<&'static str> {
+    names
+        .taken_by_another(typed, me)
+        .then_some(NAME_TAKEN_WARNING)
 }
 
 #[cfg(test)]
@@ -498,173 +769,595 @@ mod tests {
         }
     }
 
-    /// 2000 members, the size the issue names, all sharing one name in the worst
-    /// case and all distinct in the common one, then 50,000 to show the cost is
-    /// linear: a pairwise comparison would make that run take minutes.
+    thread_local! {
+        static FOLD_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A fold result that counts how often two are compared.
+    #[derive(Hash)]
+    struct Counted(String);
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            FOLD_EQ_CALLS.with(|c| c.set(c.get() + 1));
+            self.0 == other.0
+        }
+    }
+    impl Eq for Counted {}
+
+    /// Tags for `names` with every fold, fold comparison and `id_text` call
+    /// counted: (tags, folds, comparisons, id_text calls).
+    fn counted(names: &[(u32, Option<&str>)]) -> (NameTags<u32>, usize, usize, usize) {
+        let folds = std::cell::Cell::new(0);
+        let ids = std::cell::Cell::new(0);
+        FOLD_EQ_CALLS.with(|c| c.set(0));
+        let t = NameTags::from_folded(
+            names.iter().filter_map(|&(id, name)| {
+                let name = name?;
+                folds.set(folds.get() + 1);
+                Some((
+                    id,
+                    looks_tagged(name),
+                    fold_name(name).map(|f| f.map(Counted)),
+                ))
+            }),
+            |id: u32| {
+                ids.set(ids.get() + 1);
+                member_id_text(i64::from(id) << 24)
+            },
+        );
+        (t, folds.get(), FOLD_EQ_CALLS.with(|c| c.get()), ids.get())
+    }
+
+    /// 2000 members, the size the issue names, in the common case (all distinct)
+    /// and the worst (all sharing one name). Counted, not timed: each name is
+    /// folded once, folds are compared only when their hashes look alike (once
+    /// per fold for a member joining a group), and only tagged members' IDs are
+    /// read. A pairwise comparison would make about 2,000,000 comparisons here.
     #[test]
     fn large_rooms_are_linear() {
-        let names: Vec<String> = (0..2000).map(|i| format!("Member {i}")).collect();
-        let start = std::time::Instant::now();
-        let t = NameTags::new(
-            names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (i as u32, Some(n.as_str()))),
-            |id: u32| member_id_text(i64::from(id)),
-        );
+        const N: usize = 2000;
+        let names: Vec<String> = (0..N).map(|i| format!("Member {i}")).collect();
+        let distinct: Vec<(u32, Option<&str>)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i as u32, Some(n.as_str())))
+            .collect();
+        let (t, folds, compares, ids) = counted(&distinct);
         assert!(t.is_empty());
-        let same = NameTags::new((0..2000u32).map(|i| (i, Some("Ravon"))), |id: u32| {
-            member_id_text(i64::from(id) << 24)
-        });
-        assert_eq!(same.len(), 2000);
-        let distinct: HashSet<&str> = (0..2000u32).filter_map(|i| same.get(i)).collect();
-        assert_eq!(distinct.len(), 2000, "every tag in one group is distinct");
+        assert_eq!(folds, N, "one fold per member");
+        // The hash table compares two keys whose hashes share their top bits,
+        // a few hundred times here; a pairwise check would make 2,000,000.
+        assert!(compares <= N, "{compares} comparisons for distinct names");
+        assert_eq!(ids, 0, "no ID read for an untagged member");
+
+        let same: Vec<(u32, Option<&str>)> = (0..N as u32).map(|i| (i, Some("Ravon"))).collect();
+        let (t, folds, compares, ids) = counted(&same);
+        assert_eq!(t.len(), N);
+        assert_eq!(folds, N);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "2000-member rooms took {:?}",
-            start.elapsed()
+            compares <= 3 * N,
+            "{compares} comparisons for one shared name"
         );
-        let big: Vec<String> = (0..50_000).map(|i| format!("Member {i}")).collect();
-        let start = std::time::Instant::now();
-        let t = NameTags::new(
-            big.iter()
-                .enumerate()
-                .map(|(i, n)| (i as u32, Some(n.as_str()))),
-            |id: u32| member_id_text(i64::from(id)),
-        );
-        assert!(t.is_empty());
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
-            "50,000 members took {:?}",
-            start.elapsed()
-        );
+        assert_eq!(ids, N);
+        let tags: HashSet<&str> = (0..N as u32).filter_map(|i| t.get(i)).collect();
+        assert_eq!(tags.len(), N, "every tag in one group is distinct");
+        for i in 0..N as u32 {
+            let tag = t.get(i).unwrap();
+            assert!(member_id_text(i64::from(i) << 24).starts_with(tag));
+            assert!((MIN_TAG_LEN..=13).contains(&tag.len()), "{tag}");
+        }
     }
 
-    /// A source file with whitespace removed, so formatting cannot break a
-    /// needle. The needles are render lines, which no test in those files
-    /// spells out.
-    fn squashed(src: &str) -> String {
-        src.split_whitespace().collect()
-    }
-
-    /// Every web surface that names a member is wired to the tag, and both
-    /// prompts that pick a name are wired to the name-in-use notice (freenet/river#1213).
-    /// Behaviour is tested where a surface has a pure seam
-    /// (`colliding_author_names_carry_member_id_tags`,
-    /// `newcomers_with_colliding_names_carry_member_id_tags`, the tests above);
-    /// this pins the render sites that have none. Each needle is the line that
-    /// puts the tag or the notice on screen, so deleting it fails here.
     #[test]
-    fn the_tag_is_wired_into_every_name_surface() {
-        let files: &[(&str, &str, &[&str])] = &[
+    fn member_id_text_known_vectors() {
+        assert_eq!(member_id_text(0), "AAAAAAAAAAAAA");
+        assert_eq!(member_id_text(-1), "7777777777776");
+        assert_eq!(member_id_text(1), "AEAAAAAAAAAAA");
+    }
+
+    /// A nickname that already looks tagged (`Ravon · Q7AB`) does not fold onto
+    /// `Ravon`, so it would otherwise render exactly like a real tagged Ravon on
+    /// every plain-text surface. It is always tagged, alone or not.
+    #[test]
+    fn a_name_that_looks_tagged_is_always_tagged() {
+        let t = tags(&[
+            (1, Some("Ravon")),
+            (2, Some("Ravon")),
+            (3, Some("Ravon · Q7AB")),
+            (4, Some("Alice")),
+        ]);
+        assert!(
+            t.get(3).is_some(),
+            "the forged tag gets a real one after it"
+        );
+        assert!(t.get(1).is_some() && t.get(2).is_some());
+        assert_eq!(t.get(4), None);
+        for dot in TAG_LOOKALIKE_DOTS {
+            let name = format!("Ravon {dot} Q7AB");
+            assert_eq!(tags(&[(1, Some(name.as_str()))]).len(), 1, "{dot:?} alone");
+        }
+        assert!(tags(&[(1, Some("Ravon - Q7AB"))]).is_empty());
+    }
+
+    /// The web glue against a real room state: who counts as a current member
+    /// and which names are placeholders is decided from the state.
+    mod pipeline {
+        use super::super::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        use river_core::room_state::member_info::MemberInfo;
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+
+        const SECRET: [u8; 32] = [9; 32];
+
+        fn key(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+
+        fn id(n: u8) -> MemberId {
+            MemberId::from(&key(n).verifying_key())
+        }
+
+        /// Owner 1 is "Ravon". Members: 2 "ravon", 3 "Ravon" sealed under the
+        /// room secret, 4 typed "Unknown", 5 with no record, 6 a name of
+        /// spaces, 7 "Alice". 8 "Ravon" is held only as ban evidence. Newcomer
+        /// 10 is "RAVON".
+        fn state() -> (ChatRoomStateV1, VerifyingKey) {
+            let owner = key(1);
+            let owner_id = id(1);
+            let mut state = ChatRoomStateV1::default();
+            state.configuration.configuration.owner_member_id = owner_id;
+            let record = |n: u8| {
+                AuthorizedMember::new(
+                    Member {
+                        owner_member_id: owner_id,
+                        invited_by: owner_id,
+                        member_vk: key(n).verifying_key(),
+                    },
+                    &owner,
+                )
+            };
+            for n in [2, 3, 4, 5, 6, 7] {
+                state.members.members.push(record(n));
+            }
+            state.ban_evidence.members.push(record(8));
+            state.provisional.entries.push(AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: key(10).verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: key(10).sign(b"test"),
+            });
+            for (n, text) in [
+                (1, "Ravon"),
+                (2, "ravon"),
+                (4, "Unknown"),
+                (6, "   "),
+                (7, "Alice"),
+                (8, "Ravon"),
+                (10, "RAVON"),
+            ] {
+                name(&mut state, n, text);
+            }
+            let mut sealed = MemberInfo::new_public(id(3), 1, String::new());
+            sealed.preferred_nickname = river_core::ecies::seal_bytes(b"Ravon", &SECRET, 1);
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(sealed, &key(3)));
+            (state, owner.verifying_key())
+        }
+
+        fn name(state: &mut ChatRoomStateV1, n: u8, text: &str) {
+            state
+                .member_info
+                .member_info
+                .retain(|i| i.member_info.member_id != id(n));
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo::new_public(id(n), 2, text.into()),
+                    &key(n),
+                ));
+        }
+
+        fn tagged_ids(tags: &NameTags<MemberId>) -> Vec<u8> {
+            (1..=10).filter(|&n| tags.get(id(n)).is_some()).collect()
+        }
+
+        #[test]
+        fn current_members_and_chosen_names_come_from_the_state() {
+            let (state, owner) = state();
+            let names = room_names(&state, &owner, &HashMap::new());
+            assert_eq!(
+                names.names().map(|(m, _)| m).collect::<Vec<_>>(),
+                [1, 2, 3, 4, 5, 6, 7, 10].map(id),
+                "owner, members, newcomers; not ban evidence"
+            );
+            let name_of = |n: u8| names.names().find(|(m, _)| *m == id(n)).unwrap().1;
+            assert_eq!(name_of(3), None, "undecryptable without the secret");
+            assert_eq!(name_of(4), Some("Unknown"), "a typed Unknown is a name");
+            assert_eq!(name_of(5), None, "no record");
+            assert_eq!(name_of(6), None, "folds to nothing");
+            assert_eq!(names.len(), 8);
+            // The owner, a member and a newcomer collide; the sealed Ravon cannot
+            // be read, and the ban-evidence Ravon is not in the room.
+            assert_eq!(tagged_ids(&names.tags()), [1, 2, 10]);
+
+            let secrets = HashMap::from([(1u32, SECRET)]);
+            let tags = name_tags_for_room(&state, &owner, &secrets);
+            assert_eq!(tagged_ids(&tags), [1, 2, 3, 10], "readable with the secret");
+        }
+
+        #[test]
+        fn a_typed_unknown_collides_only_with_another_typed_one() {
+            let (mut state, owner) = state();
+            assert!(
+                tagged_ids(&name_tags_for_room(&state, &owner, &HashMap::new()))
+                    .iter()
+                    .all(|n| ![4, 5].contains(n))
+            );
+            name(&mut state, 7, "unknown");
+            let tags = name_tags_for_room(&state, &owner, &HashMap::new());
+            assert!(tags.get(id(4)).is_some() && tags.get(id(7)).is_some());
+            assert_eq!(tags.get(id(5)), None, "the placeholder never collides");
+        }
+
+        /// One build per state, shared; a rename makes a new one, and the
+        /// tags follow it.
+        #[test]
+        fn a_build_is_shared_until_the_state_changes() {
+            let (mut state, owner) = state();
+            let a = room_names(&state, &owner, &HashMap::new());
+            let b = room_names(&state, &owner, &HashMap::new());
+            assert!(Rc::ptr_eq(&a, &b), "the second call reuses the first build");
+            name(&mut state, 2, "Bob");
+            name(&mut state, 10, "Carol");
+            let c = room_names(&state, &owner, &HashMap::new());
+            assert!(!Rc::ptr_eq(&a, &c));
+            assert!(c.tags().is_empty(), "the collision ended with the renames");
+            let with_secret = room_names(&state, &owner, &HashMap::from([(1u32, SECRET)]));
+            assert!(
+                !Rc::ptr_eq(&c, &with_secret),
+                "the secrets are part of the key"
+            );
+            assert_eq!(tagged_ids(&with_secret.tags()), [1, 3]);
+        }
+
+        /// The nickname field's notice: shown for a name another member uses,
+        /// never for the member's own, never for a placeholder.
+        #[test]
+        fn the_nickname_notice_ignores_your_own_name_and_placeholders() {
+            let (state, owner) = state();
+            let names = room_names(&state, &owner, &HashMap::new());
+            assert_eq!(
+                nickname_notice(&names, "\u{0410}lice", Some(id(2))),
+                Some(NAME_TAKEN_WARNING),
+                "a look-alike (Cyrillic A) of another member's name"
+            );
+            assert_eq!(
+                nickname_notice(&names, "Alice", Some(id(7))),
+                None,
+                "your own name"
+            );
+            assert_eq!(
+                nickname_notice(&names, "Alice", None),
+                Some(NAME_TAKEN_WARNING),
+                "before joining, every member counts"
+            );
+            assert_eq!(nickname_notice(&names, "Unknown", Some(id(4))), None);
+            assert_eq!(nickname_notice(&names, "   ", Some(id(4))), None, "empty");
+            assert_eq!(nickname_notice(&names, "Zed", Some(id(4))), None);
+        }
+
+        /// The toast after an invitation join: the joiner's own entry never
+        /// counts, so re-joining under the name you hold says nothing.
+        #[test]
+        fn the_join_notice_ignores_the_joiners_own_entry() {
+            let (state, owner) = state();
+            let secrets = HashMap::new();
+            assert_eq!(
+                join_notice(&state, &owner, &secrets, "ALICE", id(9)),
+                Some(NAME_TAKEN_ON_JOIN)
+            );
+            assert_eq!(join_notice(&state, &owner, &secrets, "Alice", id(7)), None);
+            assert_eq!(join_notice(&state, &owner, &secrets, "Zed", id(9)), None);
+            // The placeholder of member 5 is not a name anyone uses.
+            assert_eq!(
+                join_notice(&state, &owner, &secrets, "Unknown", id(4)),
+                None
+            );
+        }
+
+        /// `CanonicalRecords` agrees with `MemberInfoV1::canonical` when a member
+        /// holds several records, as before `dedup_to_canonical` runs.
+        #[test]
+        fn several_records_for_one_member_resolve_as_canonical_does() {
+            let (mut state, owner) = state();
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo::new_public(id(7), 5, "Ravon".into()),
+                    &key(7),
+                ));
+            let records = CanonicalRecords::new(&state.member_info);
+            for n in 1..=10 {
+                assert_eq!(
+                    records.get(id(n)).map(|r| r.signature),
+                    state.member_info.canonical(id(n)).map(|r| r.signature),
+                    "member {n}"
+                );
+            }
+            let tags = name_tags_for_room(&state, &owner, &HashMap::new());
+            assert!(tags.get(id(7)).is_some(), "the newer record's name counts");
+        }
+    }
+
+    /// A source file's production code with whitespace removed: full-line
+    /// comments and every `#[cfg(test)]` item are dropped first, so a needle
+    /// cannot be satisfied by a comment or a test that spells it out, and
+    /// formatting cannot break one.
+    fn production_code(src: &str) -> String {
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut out = String::new();
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("#[cfg(test)]") {
+            out.push_str(&rest[..at]);
+            rest = &rest[at + "#[cfg(test)]".len()..];
+            // Skip the item: to its `;` or past its balanced braces.
+            let open = rest.find('{');
+            let semi = rest.find(';');
+            match (open, semi) {
+                (Some(o), Some(sc)) if sc < o => rest = &rest[sc + 1..],
+                (Some(o), _) => {
+                    let mut depth = 0usize;
+                    let mut end = rest.len();
+                    for (k, c) in rest[o..].char_indices() {
+                        match c {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = o + k + 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    rest = &rest[end..];
+                }
+                (None, Some(sc)) => rest = &rest[sc + 1..],
+                (None, None) => rest = "",
+            }
+        }
+        out.push_str(rest);
+        out.split_whitespace().collect()
+    }
+
+    fn count(code: &str, needle: &str) -> usize {
+        let needle: String = needle.split_whitespace().collect();
+        code.matches(&needle).count()
+    }
+
+    /// `production_code` drops what it must and keeps what it must.
+    #[test]
+    fn production_code_drops_comments_and_test_items() {
+        let src = "fn a() { tagged(x) }\n// tagged(y)\n#[cfg(test)]\nmod tests { fn t() { tagged(z) { } } }\n#[cfg(test)]\nuse q::tagged;\nfn b() {}";
+        assert_eq!(production_code(src), "fna(){tagged(x)}fnb(){}");
+    }
+
+    /// The source files the surfaces below live in, by short name.
+    fn sources() -> Vec<(&'static str, &'static str)> {
+        vec![
             (
                 "conversation.rs",
                 include_str!("../components/conversation.rs"),
-                &[
-                    // author line
-                    "member_id_tag(\"message-author-id-tag\",tag)",
-                    // mention chips and reply quotes are rendered from the tagged names
-                    "tagged_names=member_names.iter().map(|(id,name)|(*id,tagged(name,name_tags.get(*id))))",
-                    "tag_reply_author(&mutreply_strip,messages_state,name_tags);",
-                    // join/leave event summaries
-                    "names:vec![tagged(&author_name,name_tags.get(author_id))]",
-                    ".push(tagged(&author_name,name_tags.get(author_id)));",
-                    // reactor list
-                    "tagged(&name,name_tags.get(*reactor_id))",
-                    // the reply banner gets the group's tag
-                    "author_tag:group.author_tag.clone(),",
-                    "author_tag:reply_author_tag.clone(),",
-                    // mention autocomplete, composer and edit form
-                    "name_tags:composer_name_tags,",
-                    "name_tags:name_tags.clone(),",
-                ],
             ),
             (
                 "conversation/message_input.rs",
                 include_str!("../components/conversation/message_input.rs"),
-                &["ctx.author_tag.as_deref()", "name_tags:name_tags.clone()"],
             ),
             (
                 "conversation/mention.rs",
                 include_str!("../components/conversation/mention.rs"),
-                &["\"data-testid\":\"mention-option-id-tag\""],
             ),
-            (
-                "members.rs",
-                include_str!("../components/members.rs"),
-                &[
-                    "member_id_tag(\"member-list-id-tag\"",
-                    "member_id_tag(\"newcomer-id-tag\"",
-                    "Appointer::Member(name,id)=>{crate::util::name_collision::tagged(name,name_tags.get(*id))}",
-                ],
-            ),
+            ("members.rs", include_str!("../components/members.rs")),
             (
                 "members/member_info_modal.rs",
                 include_str!("../components/members/member_info_modal.rs"),
-                &["badge.appointer_names(&name_tags)"],
             ),
             (
                 "members/member_info_modal/nickname_field.rs",
                 include_str!("../components/members/member_info_modal/nickname_field.rs"),
-                &[
-                    "\"data-testid\":\"nickname-taken-notice\"",
-                    "\"data-testid\":\"member-info-id-tag\"",
-                    "name_taken_in_room(",
-                ],
             ),
             (
                 "direct_messages/dm_thread_modal.rs",
                 include_str!("../components/direct_messages/dm_thread_modal.rs"),
-                &[
-                    "member_id_tag(\"dm-thread-peer-id-tag\"",
-                    "member_id_tag(\"dm-author-id-tag\"",
-                ],
             ),
             (
                 "direct_messages/invite_via_dm_picker_modal.rs",
                 include_str!("../components/direct_messages/invite_via_dm_picker_modal.rs"),
-                &["tags.get(target_peer)"],
             ),
             (
                 "room_list/dm_rail_section.rs",
                 include_str!("../components/room_list/dm_rail_section.rs"),
-                &[
-                    "member_id_tag(\"dm-rail-peer-id-tag\"",
-                    "member_id_tag(\"dm-archived-peer-id-tag\"",
-                    "peer_tag:name_tags.get(peer).map(str::to_owned),",
-                    "letpeer_tag=meta.and_then(|m|m.tags.get(*peer))",
-                ],
             ),
             (
                 "app/notifications.rs",
                 include_str!("../components/app/notifications.rs"),
-                &["letsender_name=crate::util::name_collision::tagged(&sender_name,sender_tag.as_deref());"],
             ),
             (
                 "viewed_room.rs",
                 include_str!("../components/viewed_room.rs"),
-                &[
-                    "member_id_tag(\"viewed-room-author-id-tag\"",
-                    "member_id_tag(\"viewed-room-member-id-tag\"",
-                    "\"data-testid\":\"viewed-room-nickname-taken-notice\"",
-                    "taken:names_in_use(&owner_vk)",
-                ],
             ),
             (
                 "get_response.rs",
                 include_str!("../components/app/freenet_api/response_handler/get_response.rs"),
-                &["crate::util::name_collision::NAME_TAKEN_ON_JOIN"],
+            ),
+        ]
+    }
+
+    /// Every web surface that names a member is wired to the tag, and both
+    /// prompts that pick a name are wired to the name-in-use notice
+    /// (freenet/river#1213). Behaviour is tested where a surface has a pure
+    /// seam (`colliding_author_names_carry_member_id_tags`,
+    /// `newcomers_with_colliding_names_carry_member_id_tags`, the pipeline
+    /// tests above); this pins the render sites that have none. Each needle is
+    /// the line that puts the tag or the notice on screen, counted in
+    /// production code only, so deleting one of two sites fails here too.
+    #[test]
+    fn the_tag_is_wired_into_every_name_surface() {
+        let wiring: &[(&str, &[(&str, usize)])] = &[
+            (
+                "conversation.rs",
+                &[
+                    // author line
+                    ("member_id_tag(\"message-author-id-tag\",tag)", 1),
+                    // mention chips and reply quotes are rendered from the tagged names
+                    ("tagged_names=member_names.iter().map(|(id,name)|(*id,tagged(name,name_tags.get(*id))))", 1),
+                    ("tag_reply_author(&mutreply_strip,messages_state,name_tags);", 1),
+                    // join/leave event summaries
+                    ("names:vec![tagged(&author_name,name_tags.get(author_id))]", 1),
+                    (".push(tagged(&author_name,name_tags.get(author_id)));", 1),
+                    // reactor list
+                    ("tagged(&name,name_tags.get(*reactor_id))", 1),
+                    // the reply banner gets the group's tag
+                    ("author_tag:group.author_tag.clone(),", 1),
+                    ("author_tag:reply_author_tag.clone(),", 1),
+                    // mention autocomplete, composer and edit form
+                    ("name_tags:composer_name_tags,", 1),
+                    ("name_tags:name_tags.clone(),", 1),
+                    // newcomer ban (mobile sheet and footer) and the aria labels
+                    ("tagged(&group.author_name,group.author_tag.as_deref())", 2),
+                    ("ban_newcomer_label(&shown_author)", 1),
+                    ("message_action_label(\"Reply\",\"to\",&shown_author,", 1),
+                ],
+            ),
+            (
+                "conversation/message_input.rs",
+                &[("ctx.author_tag.as_deref()", 2), ("name_tags:name_tags.clone()", 1)],
+            ),
+            (
+                "conversation/mention.rs",
+                &[("member_id_tag(\"mention-option-id-tag\",tag)", 1)],
+            ),
+            (
+                "members.rs",
+                &[
+                    ("member_id_tag(\"member-list-id-tag\"", 1),
+                    ("member_id_tag(\"newcomer-id-tag\"", 1),
+                    ("Appointer::Member(name,id)=>{crate::util::name_collision::tagged(name,name_tags.get(*id))}", 1),
+                    ("tagged(&row.name,row.id_tag.as_deref())", 2),
+                ],
+            ),
+            (
+                "members/member_info_modal.rs",
+                &[
+                    ("badge.appointer_names(&name_tags)", 1),
+                    ("tagged(&nickname,name_tags.get(inviter_id))", 1),
+                    ("nickname:target_shown.clone(),", 2),
+                ],
+            ),
+            (
+                "members/member_info_modal/nickname_field.rs",
+                &[
+                    ("\"data-testid\":\"nickname-taken-notice\"", 1),
+                    ("\"data-testid\":\"member-info-id-tag\"", 1),
+                    ("nickname_notice(&names,typed,Some(member_id))", 1),
+                ],
+            ),
+            (
+                "direct_messages/dm_thread_modal.rs",
+                &[
+                    ("member_id_tag(\"dm-thread-peer-id-tag\"", 1),
+                    ("member_id_tag(\"dm-author-id-tag\"", 1),
+                ],
+            ),
+            (
+                "direct_messages/invite_via_dm_picker_modal.rs",
+                &[("tags.get(target_peer)", 1)],
+            ),
+            (
+                "room_list/dm_rail_section.rs",
+                &[
+                    ("member_id_tag(\"dm-rail-peer-id-tag\"", 1),
+                    ("member_id_tag(\"dm-archived-peer-id-tag\"", 1),
+                    ("peer_tag:name_tags.get(peer).map(str::to_owned),", 1),
+                    ("letpeer_tag=meta.and_then(|m|m.tags.get(*peer))", 1),
+                    ("tagged(&entry.peer_nickname,entry.peer_tag.as_deref())", 1),
+                ],
+            ),
+            (
+                "app/notifications.rs",
+                &[("letsender_name=crate::util::name_collision::tagged(&sender_name,sender_tag.as_deref());", 1)],
+            ),
+            (
+                "viewed_room.rs",
+                &[
+                    ("member_id_tag(\"viewed-room-author-id-tag\"", 1),
+                    ("member_id_tag(\"viewed-room-member-id-tag\"", 1),
+                    ("\"data-testid\":\"viewed-room-nickname-taken-notice\"", 1),
+                    ("taken:names_in_use(&owner_vk)", 1),
+                    ("nickname_notice(names,&nickname.read(),*me)", 1),
+                ],
+            ),
+            (
+                "get_response.rs",
+                &[("crate::util::name_collision::join_notice(", 1), ("show_toast(notice,None)", 1)],
             ),
         ];
-        for (name, src, needles) in files {
-            let code = squashed(src);
-            for needle in *needles {
-                let needle: String = needle.split_whitespace().collect();
-                assert!(
-                    code.contains(&needle),
-                    "{name}: the name-collision wiring `{needle}` is missing"
+        let sources = sources();
+        for (file, needles) in wiring {
+            let src = sources.iter().find(|(f, _)| f == file).expect(file).1;
+            let code = production_code(src);
+            for (needle, want) in *needles {
+                assert_eq!(
+                    count(&code, needle),
+                    *want,
+                    "{file}: the name-collision wiring `{needle}`"
                 );
             }
+        }
+    }
+
+    /// The places that read a member's bare nickname, per file. A new one
+    /// fails here, so whoever adds it decides whether it renders a name and
+    /// needs the tag (#1213). Avatar initials, sorting, search and the
+    /// tag-free inputs to tagging are the expected bare reads.
+    #[test]
+    fn bare_nickname_reads_are_accounted_for() {
+        let allowed: &[(&str, usize)] = &[
+            ("conversation.rs", 3),
+            ("members.rs", 4),
+            ("members/member_info_modal.rs", 2),
+            ("members/member_info_modal/nickname_field.rs", 1),
+            ("direct_messages/dm_thread_modal.rs", 1),
+            ("direct_messages/invite_via_dm_picker_modal.rs", 1),
+            ("room_list/dm_rail_section.rs", 2),
+            ("app/notifications.rs", 1),
+            ("viewed_room.rs", 2),
+            ("conversation/message_input.rs", 0),
+            ("conversation/mention.rs", 0),
+            ("get_response.rs", 0),
+        ];
+        let sources = sources();
+        for (file, want) in allowed {
+            let src = sources.iter().find(|(f, _)| f == file).expect(file).1;
+            let code = production_code(src);
+            assert_eq!(
+                count(&code, "display_nickname(") - count(&code, "fndisplay_nickname("),
+                *want,
+                "{file}: bare nickname reads changed; does the new one render a name?"
+            );
         }
     }
 }

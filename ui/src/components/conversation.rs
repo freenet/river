@@ -1407,7 +1407,7 @@ type MessageGroupsValue = Rc<(
     ImpersonationChecker,
     HashMap<MemberId, DeputyBadge>,
     MemberId,
-    NameTags<MemberId>,
+    std::rc::Rc<NameTags<MemberId>>,
 )>;
 
 /// The two affordances the no-room screen must offer in EVERY load state
@@ -2702,7 +2702,12 @@ pub fn Conversation() -> Element {
                 }
                 MobileAction::BanNewcomer if group.can_ban_newcomer => {
                     if let Some(room) = CURRENT_ROOM.peek().owner_key {
-                        newcomer_ban::request_ban(room, group.author_id, group.author_name.clone());
+                        // Tagged, so two newcomers sharing a name are told apart (#1213).
+                        newcomer_ban::request_ban(
+                            room,
+                            group.author_id,
+                            tagged(&group.author_name, group.author_tag.as_deref()),
+                        );
                     }
                 }
                 MobileAction::Edit | MobileAction::Delete | MobileAction::BanNewcomer => {}
@@ -4497,7 +4502,7 @@ fn MessageGroupComponent(
     owner_id: MemberId,
     /// Member-ID tags for colliding names (freenet/river#1213). Holds only the
     /// tagged members, so it is small to clone and compare.
-    name_tags: NameTags<MemberId>,
+    name_tags: std::rc::Rc<NameTags<MemberId>>,
     /// Room max message size in ENCODED content bytes — bounds the edit
     /// action body (`RoomMessageBody::measure_edit`), not the raw text.
     max_message_size: usize,
@@ -5315,15 +5320,19 @@ fn MessageGroupComponent(
                                         let reply_preview_names = preview_names.clone();
                                         let reply_author_name = group.author_name.clone();
                                         let reply_author_tag = group.author_tag.clone();
-                                        let ban_author_name = group.author_name.clone();
+                                        // The author's name with their member-ID tag, so
+                                        // a screen reader and the ban dialog tell two
+                                        // members sharing a name apart (#1213).
+                                        let shown_author =
+                                            tagged(&group.author_name, group.author_tag.as_deref());
+                                        let ban_author_name = shown_author.clone();
                                         let reply_aria_label = message_action_label(
                                             "Reply",
                                             "to",
-                                            &group.author_name,
+                                            &shown_author,
                                             &msg.accessible_snippet,
                                         );
-                                        let ban_aria_label =
-                                            ban_newcomer_label(&group.author_name);
+                                        let ban_aria_label = ban_newcomer_label(&shown_author);
                                         let edit_aria_label = own_message_action_label(
                                             "Edit message",
                                             &msg.accessible_snippet,

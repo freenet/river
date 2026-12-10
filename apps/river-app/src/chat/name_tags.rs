@@ -21,6 +21,28 @@ use std::hash::Hash;
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
 
+/// The separator's dot and the characters that look like it. A name holding
+/// any of them is always tagged, so a tag typed into a nickname cannot pass for
+/// a real one (see the module documentation).
+pub const TAG_LOOKALIKE_DOTS: &[char] = &[
+    '\u{00B7}', // MIDDLE DOT, the separator's
+    '\u{0387}', // GREEK ANO TELEIA
+    '\u{16EB}', // RUNIC SINGLE PUNCTUATION
+    '\u{2022}', // BULLET
+    '\u{2027}', // HYPHENATION POINT
+    '\u{2219}', // BULLET OPERATOR
+    '\u{22C5}', // DOT OPERATOR
+    '\u{2E31}', // WORD SEPARATOR MIDDLE DOT
+    '\u{30FB}', // KATAKANA MIDDLE DOT
+    '\u{A78F}', // LATIN LETTER SINOLOGICAL DOT
+    '\u{FF65}', // HALFWIDTH KATAKANA MIDDLE DOT
+];
+
+/// Whether `name` holds a character from [`TAG_LOOKALIKE_DOTS`].
+pub fn looks_tagged(name: &str) -> bool {
+    name.contains(TAG_LOOKALIKE_DOTS)
+}
+
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
 /// this long (see [`NameTags::new`]).
 pub const MIN_TAG_LEN: usize = 4;
@@ -36,16 +58,16 @@ pub const NAME_TAKEN_WARNING: &str =
 /// another current member already uses. The invitation's nickname prompt
 /// cannot say it, because the room's members are unknown until the room is
 /// fetched. Informational, as [`NAME_TAKEN_WARNING`].
-pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses the name \
-     you joined with; others will see a short ID next to it. You can change your \
-     name in your member info.";
+pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your name; \
+     others will see a short ID next to it. You can change your name in your \
+     member info.";
 
 /// The tooltip on a tag, saying what it is and why it is there.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";
 
 /// The short member-ID tag each member whose name collides must show.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameTags<K: Eq + Hash> {
     tags: HashMap<K, String>,
 }
@@ -70,28 +92,42 @@ impl<K: Copy + Eq + Hash> NameTags<K> {
         members: impl IntoIterator<Item = (K, Option<&'a str>)>,
         id_text: impl Fn(K) -> String,
     ) -> Self {
+        Self::from_folded(
+            members.into_iter().filter_map(|(id, name)| {
+                name.map(|name| (id, looks_tagged(name), fold_name(name)))
+            }),
+            id_text,
+        )
+    }
+
+    /// [`Self::new`] from names already folded: each member's id, whether
+    /// their name [`looks_tagged`], and its [`fold_name`]. Members shown under
+    /// a placeholder are left out by the caller.
+    pub fn from_folded<F: Eq + Hash>(
+        members: impl IntoIterator<Item = (K, bool, [Option<F>; 2])>,
+        id_text: impl Fn(K) -> String,
+    ) -> Self {
         let mut ids: Vec<K> = Vec::new();
         let mut parent: Vec<usize> = Vec::new();
+        // Whether the member's name looks like it already carries a tag.
+        let mut forced: Vec<bool> = Vec::new();
         let mut seen: HashSet<K> = HashSet::new();
         // First member seen per fold; a later member with the same fold joins its group.
-        let mut first: [HashMap<String, usize>; 2] = [HashMap::new(), HashMap::new()];
-        for (id, name) in members {
-            let Some(name) = name else { continue };
+        let mut first: [HashMap<F, usize>; 2] = [HashMap::new(), HashMap::new()];
+        for (id, looks_tagged, folds) in members {
             if !seen.insert(id) {
                 continue;
             }
-            let folds = comparison_folds(name);
-            if folds[0].is_empty() {
+            if folds[0].is_none() {
                 // Folds to nothing: matches nothing, as in the impersonation check.
                 continue;
             }
             let at = ids.len();
             ids.push(id);
             parent.push(at);
+            forced.push(looks_tagged);
             for (by_fold, fold) in first.iter_mut().zip(folds) {
-                if fold.is_empty() {
-                    continue;
-                }
+                let Some(fold) = fold else { continue };
                 match by_fold.entry(fold) {
                     Entry::Occupied(e) => union_groups(&mut parent, *e.get(), at),
                     Entry::Vacant(e) => {
@@ -106,7 +142,10 @@ impl<K: Copy + Eq + Hash> NameTags<K> {
             groups.entry(root).or_default().push(i);
         }
         let mut tags = HashMap::new();
-        for members in groups.values().filter(|g| g.len() > 1) {
+        for members in groups
+            .values()
+            .filter(|g| g.len() > 1 || g.iter().any(|&i| forced[i]))
+        {
             let texts: Vec<Vec<char>> = members
                 .iter()
                 .map(|&i| id_text(ids[i]).chars().collect())
@@ -179,6 +218,17 @@ pub fn tagged(name: &str, tag: Option<&str>) -> String {
     }
 }
 
+/// Both comparison folds of `name` ([`comparison_folds`]), `None` for one
+/// that is empty. A name whose first fold is `None` matches nothing.
+pub fn fold_name(name: &str) -> [Option<String>; 2] {
+    comparison_folds(name).map(|fold| (!fold.is_empty()).then_some(fold))
+}
+
+/// Whether two names, folded with [`fold_name`], collide: either fold agrees.
+pub fn folds_collide(a: &[Option<String>; 2], b: &[Option<String>; 2]) -> bool {
+    a[0].is_some() && b[0].is_some() && (a[0] == b[0] || (a[1].is_some() && a[1] == b[1]))
+}
+
 /// Whether `candidate` folds to a name another current member already uses.
 ///
 /// `me` is the member choosing the name: their own entry never counts, so
@@ -189,18 +239,11 @@ pub fn name_taken_by_another<'a, K: Copy + Eq>(
     me: Option<K>,
     members: impl IntoIterator<Item = (K, Option<&'a str>)>,
 ) -> bool {
-    let mine = comparison_folds(candidate);
-    if mine[0].is_empty() {
-        return false;
-    }
-    members.into_iter().any(|(id, name)| {
-        Some(id) != me
-            && name.is_some_and(|name| {
-                let theirs = comparison_folds(name);
-                !theirs[0].is_empty()
-                    && (theirs[0] == mine[0] || (!mine[1].is_empty() && theirs[1] == mine[1]))
-            })
-    })
+    let mine = fold_name(candidate);
+    mine[0].is_some()
+        && members.into_iter().any(|(id, name)| {
+            Some(id) != me && name.is_some_and(|name| folds_collide(&mine, &fold_name(name)))
+        })
 }
 
 /// A member's full ID text: the RFC 4648 base32 of the little-endian bytes of
@@ -288,6 +331,14 @@ mod tests {
         let unix = |s: &str| s.replace("\r\n", "\n");
         let web = unix(include_str!("../../../../ui/src/util/name_collision.rs"));
         let mine = unix(include_str!("name_tags.rs"));
+        // The web's pure part: from its first item to the glue's banner.
+        let start = web
+            .find("/// Between a name and its tag")
+            .expect("the web's first pure item");
+        let end = web
+            .find("\n// ---------------------------------------------------------------------------\n// Web UI glue")
+            .expect("the web's glue banner");
+        let web_block = web[start..end].trim_end();
         let body = mine.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let mut checked = 0;
         for chunk in body.split("//@@ ").skip(1) {
@@ -299,10 +350,10 @@ mod tests {
                 .unwrap()
                 .trim_end();
             assert!(
-                web.contains(item),
-                "the copy of the web UI's name_collision.rs no longer matches it"
+                item == web_block,
+                "the copy of the web UI's name_collision.rs pure part no longer matches it \
+                 exactly; re-copy the block"
             );
-            assert!(item.contains("pub fn name_taken_by_another"));
             checked += 1;
         }
         assert_eq!(checked, 1);
