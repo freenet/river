@@ -4,6 +4,15 @@
 //! impersonation check, every member of a colliding group tagged, computed from the current
 //! members only, placeholder names never colliding, one linear pass.
 //!
+//! Grouping is transitive: two names that collide with a third through different folds are
+//! tagged together, so a tagged member need not look the same as every other member of their
+//! group. The tag tells members apart within one view; it is not proof of who someone is: a
+//! four-character prefix of the member ID is about 20 bits, which a person can search for, so
+//! a name that holds a tag's dot is always tagged itself rather than trusted. A member whose
+//! name this computer cannot read (a private room's missing secret, a stand-in) never
+//! collides. The user's own identity just after joining is such a stand-in until its sealed
+//! nickname record arrives, so it is not tagged and the join notice waits for it.
+//!
 //! The block marked `//@@` is a VERBATIM copy of the web module's pure part, as
 //! `visual_fold.rs` copies its items; `tests::copies_match_the_web_ui` fails when it drifts.
 //! To update: re-copy the block. The desktop glue below it decides who is current and what a
@@ -432,6 +441,78 @@ mod tests {
         assert!(ms[2].tag.is_some());
     }
 
+    /// A group whose members' IDs share more than four characters gets a tag long enough to
+    /// tell them apart, the same length for the whole group; a member whose name is unique
+    /// stays untagged.
+    #[test]
+    fn tag_members_lengthens_a_tag_for_a_group_sharing_a_prefix() {
+        // Equal but for the top byte: the first ten characters of the ID text agree.
+        let ids = [
+            0x0100_0000_0000_0042_i64,
+            0x0200_0000_0000_0042,
+            0x0300_0000_0000_0042,
+        ];
+        let mut ms: Vec<Member> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &full)| {
+                let mut m = member(i as u32 + 1, "Twin");
+                m.full_id = full;
+                m.uid = member_id_text(full)[..8].to_owned();
+                m
+            })
+            .collect();
+        ms.push(member(9, "Alone"));
+        tag_members(&mut ms);
+        let tags: Vec<String> = ms[..3].iter().map(|m| m.tag.clone().unwrap()).collect();
+        assert!(tags.iter().all(|t| t.len() > MIN_TAG_LEN), "{tags:?}");
+        assert!(tags.iter().all(|t| t.len() == tags[0].len()), "{tags:?}");
+        assert_eq!(tags.iter().collect::<HashSet<_>>().len(), 3);
+        for (m, t) in ms.iter().zip(&tags) {
+            assert!(member_id_text(m.full_id).starts_with(t.as_str()));
+        }
+        assert_eq!(ms[3].tag, None);
+    }
+
+    /// A member whose `uid` is not the start of their ID text (an example room's member) is
+    /// tagged from the `uid`, lengthened the same way.
+    #[test]
+    fn tag_members_falls_back_to_the_uid_when_it_is_not_the_id_text() {
+        let mut ms = vec![member(1, "Ravon"), member(2, "ravon")];
+        ms[0].uid = "ABCDEFG1".into();
+        ms[1].uid = "ABCDEFG2".into();
+        assert!(!member_id_text(ms[0].full_id).starts_with("ABCDEFG1"));
+        tag_members(&mut ms);
+        assert_eq!(ms[0].tag.as_deref(), Some("ABCDEFG1"));
+        assert_eq!(ms[1].tag.as_deref(), Some("ABCDEFG2"));
+    }
+
+    /// A name that imitates a tag, with the separator's dot or one that looks like it, is
+    /// itself tagged, even alone, so it never reads as another member's tagged name.
+    #[test]
+    fn a_name_imitating_a_tag_is_tagged_itself() {
+        let mut ms = vec![
+            member(1, "Moralchad"),
+            member(2, "MORALCHAD"),
+            member(3, "Moralchad \u{b7} 71XX"),
+            member(4, "Moralchad \u{2022} 71XX"),
+            member(5, "Ravon \u{b7} Q7AB"),
+            member(6, "Lea"),
+        ];
+        tag_members(&mut ms);
+        for i in 2..5 {
+            assert!(ms[i].tag.is_some(), "{} is tagged", ms[i].nickname);
+        }
+        assert_eq!(ms[5].tag, None);
+        assert_eq!(ms[4].shown_name(), "Ravon \u{b7} Q7AB \u{b7} 5");
+        assert_ne!(ms[2].shown_name(), ms[0].shown_name());
+        assert!(
+            ms[2]
+                .shown_name()
+                .starts_with("Moralchad \u{b7} 71XX \u{b7} ")
+        );
+    }
+
     fn room_of(members: Vec<Member>, silent: &[(i64, &str)]) -> Room {
         let mut room = super::super::example::data().rooms.remove(0);
         room.members = members;
@@ -453,7 +534,7 @@ mod tests {
             "a stand-in is not a name"
         );
         assert!(
-            name_taken("k1t", Some(1), &room),
+            name_taken("KIT", Some(1), &room),
             "a silent newcomer's name is in use"
         );
         assert!(
@@ -462,109 +543,274 @@ mod tests {
         );
     }
 
+    /// `src` as production code: `#[cfg(test)]` items and full-line `//` comments (doc
+    /// comments included) removed, so a needle cannot be satisfied by a test or a comment that
+    /// spells it out. A test item ends at its closing brace in the attribute's own column (as
+    /// rustfmt writes it), or on its first line when that ends in `;` (`mod tests;`). A comment
+    /// after code on the same line is kept.
+    fn production_code(src: &str) -> String {
+        let mut out = String::new();
+        let mut lines = src.lines();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#[cfg(test)]") {
+                let indent = &line[..line.len() - trimmed.len()];
+                // The item's first line decides: ending in `;` it is the whole item;
+                // otherwise it runs to the closing brace in the attribute's column.
+                let mut first = true;
+                for item in lines.by_ref() {
+                    if item.trim_start().starts_with("#[") {
+                        continue;
+                    }
+                    if first && item.trim_end().ends_with(';') {
+                        break;
+                    }
+                    first = false;
+                    if item.starts_with(&format!("{indent}}}")) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn squashed(s: &str) -> String {
+        s.split_whitespace().collect()
+    }
+
+    /// The scrape pins read production code only and count each needle exactly.
+    #[test]
+    fn the_pins_read_production_code_only() {
+        let src = [
+            "fn real() { shown(m.tag); }",
+            "// shown(m.tag);",
+            "/// shown(m.tag);",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn t() { shown(m.tag); }",
+            "}",
+            "#[cfg(test)]",
+            "mod more_tests;",
+            "fn also() { shown(m.tag); }",
+            "impl X {",
+            "    #[cfg(test)]",
+            "    fn only_in_tests(&self) {",
+            "        shown(m.tag);",
+            "    }",
+            "    fn kept(&self) { shown(m.tag); }",
+            "}",
+        ]
+        .join("\n");
+        let code = production_code(&src);
+        assert_eq!(
+            squashed(&code).matches("shown(m.tag);").count(),
+            3,
+            "{code}"
+        );
+        assert!(!code.contains("mod tests") && !code.contains("only_in_tests"));
+        assert!(code.contains("fn kept"));
+    }
+
     /// Every desktop surface that names a member shows the tag (freenet/river#1213). Behaviour
     /// is tested where a surface has a seam (`chat/tests.rs`, `rooms/room_tests.rs`); this pins
-    /// the rest. Each needle is the line that puts the tagged name on screen.
+    /// the rest. Each needle is the line that puts the tagged name on screen, with how many
+    /// times the file's production code holds it: deleting one of several sites fails too.
     #[test]
     fn the_tag_is_wired_into_every_name_surface() {
-        let squashed = |s: &str| s.split_whitespace().collect::<String>();
-        let files: &[(&str, &str, &[&str])] = &[
+        let files: &[(&str, &str, &[(&str, usize)])] = &[
             (
                 "conversation.rs",
                 include_str!("conversation.rs"),
                 &[
-                    "super::view::id_tag(format!(\"author-id-tag-{}\",first.key),",
-                    "letauthor=plan.shown_name(room,reply.author);",
-                    ".map(|id|plan.shown_name(room,*id))",
-                    "room.shown_name(m.author)",
-                    "ifletSome(tag)=&c.tag{item.description(tag.clone())",
-                    "a.tag.hash(&muth);",
+                    (
+                        "super::view::id_tag(format!(\"author-id-tag-{}\",first.key),",
+                        1,
+                    ),
+                    ("letauthor=plan.shown_name(room,reply.author);", 1),
+                    (".map(|id|plan.shown_name(room,*id))", 1),
+                    ("room.shown_name(m.author)", 1),
+                    ("ifletSome(tag)=&c.tag{item.description(tag.clone())", 1),
+                    ("a.tag.hash(&muth);", 1),
                 ],
             ),
             (
                 "view.rs",
                 include_str!("view.rs"),
                 &[
-                    "id_tag(format!(\"member-id-tag-{}\",m.id),t,p)",
-                    "room.shown_name(m.author)",
-                    "m.tag.hash(&muth);",
+                    ("id_tag(format!(\"member-id-tag-{}\",m.id),t,p)", 1),
+                    ("room.shown_name(m.author)", 1),
+                    ("m.tag.hash(&muth);", 1),
                 ],
             ),
             (
                 "member_modal.rs",
                 include_str!("member_modal.rs"),
                 &[
-                    ".key(\"member-info-id-tag\")",
-                    "(_,Some(t))=>t.shown_name(),",
-                    "label(owner.shown_name(),",
-                    "label(i.shown_name(),",
-                    "super::name_tags::name_taken(typed,Some(m.full_id),&room)",
+                    (".key(\"member-info-id-tag\")", 1),
+                    ("(_,Some(t))=>t.shown_name(),", 1),
+                    ("label(owner.shown_name(),", 1),
+                    ("label(i.shown_name(),", 1),
+                    (
+                        "super::name_tags::name_taken(typed,Some(m.full_id),room)",
+                        1,
+                    ),
                 ],
             ),
             (
                 "details.rs",
                 include_str!("details.rs"),
-                &["label(owner.shown_name(),"],
+                &[("label(owner.shown_name(),", 1)],
             ),
             (
                 "overview.rs",
                 include_str!("overview.rs"),
-                &["room.shown_name(m.author)"],
+                &[("room.shown_name(m.author)", 1)],
             ),
             (
                 "dm_view.rs",
                 include_str!("dm_view.rs"),
-                &["model::Member::shown_name"],
+                &[("model::Member::shown_name", 1)],
             ),
             (
                 "dm_picker.rs",
                 include_str!("dm_picker.rs"),
-                &["clean_name(&m.shown_name())"],
+                &[("clean_name(&m.shown_name())", 1)],
             ),
             (
                 "dm_archive.rs",
                 include_str!("dm_archive.rs"),
-                &["(0,member.shown_name())", ".map(|m|m.shown_name())"],
+                &[
+                    ("(0,member.shown_name())", 1),
+                    (".map(|m|m.shown_name())", 1),
+                ],
             ),
             (
                 "switcher.rs",
                 include_str!("switcher.rs"),
-                &["m.shown_name(),"],
+                &[("m.shown_name(),", 1)],
             ),
             (
                 "search.rs",
                 include_str!("search.rs"),
-                &["m.shown_name()", "&m.tag"],
+                &[("m.shown_name()", 1), ("&m.tag", 1)],
             ),
             (
                 "mention.rs",
                 include_str!("mention.rs"),
-                &["tag:m.tag.clone(),"],
+                &[("tag:m.tag.clone(),", 1)],
             ),
             (
                 "notify.rs",
                 include_str!("../notify.rs"),
-                &["tidy(&room.shown_name(shown.author),AUTHOR_CHARS)"],
+                &[
+                    (
+                        "tidy_tagged(&room.shown_name(shown.author),AUTHOR_CHARS)",
+                        1,
+                    ),
+                    ("tidy_tagged(&d.peer_name,AUTHOR_CHARS)", 1),
+                ],
             ),
             (
                 "rooms/room.rs",
                 include_str!("../rooms/room.rs"),
                 &[
-                    "m.tag=tags.get(m.full_id).map(str::to_owned);",
-                    "self.render_md(w,&tags)",
-                    "tags.get(m.message.author.0.0)",
-                    "letname_of=|id:RiverMemberId|self.shown_member_name(id,&tags);",
+                    ("m.tag=tags.get(m.full_id).map(str::to_owned);", 1),
+                    ("self.render_md(w,&tags)", 1),
+                    ("tags.get(m.message.author.0.0)", 1),
+                    (
+                        "self.shown_member_name(id,tags.get_or_init(||self.current_name_tags()))",
+                        1,
+                    ),
+                    (
+                        "self.shown_member_name(peer,tags.get_or_init(||self.current_name_tags()))",
+                        1,
+                    ),
                 ],
             ),
         ];
+        let mut wrong = Vec::new();
         for (name, src, needles) in files {
-            let code = squashed(src);
-            for needle in *needles {
-                assert!(
-                    code.contains(&squashed(needle)),
-                    "{name}: the name-tag wiring `{needle}` is missing"
-                );
+            let code = squashed(&production_code(src));
+            for (needle, count) in *needles {
+                let found = code.matches(&squashed(needle)).count();
+                if found != *count {
+                    wrong.push(format!(
+                        "{name}: the name-tag wiring `{needle}` is held {found} times, expected {count}"
+                    ));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The other direction: how many times each file's production code reads a member's bare
+    /// name (`.nickname`). A new read is a new place a name may be drawn without its tag, so
+    /// it must be classified here: either it is not a surface (a hash, a fold, a wire value,
+    /// the nickname editor) or the tag is added beside it.
+    #[test]
+    fn bare_name_reads_are_each_classified() {
+        // Each file's count, and what its reads are. None draws a name without its tag.
+        let allowed: &[(&str, usize)] = &[
+            // 366 the plan's bare-name lookup, used for the author line whose tag is drawn
+            // beside it (`author-id-tag-`) and for the reply wire; 621 a hash; 795 the avatar's
+            // initials; 873 the author line's name.
+            ("conversation.rs", 4),
+            // The create and join form's nickname field.
+            ("discover.rs", 1),
+            // 279 the member search matches the bare name; 324 a hash.
+            ("member_list.rs", 2),
+            // 91-109 the impersonation check on bare names; 164 a hash; 228-264 the nickname
+            // editor (`chat.nickname`); 586 the ban confirmation, which names the member by
+            // their ID as well; 783 the dialog title, with its `member-info-id-tag` beside it.
+            ("member_modal.rs", 11),
+            // 78-79 the bare name the mention is written with, which carries no tag (a mention
+            // is a wire value); the popup shows the tag as the candidate's description.
+            ("mention.rs", 2),
+            // The nickname editor and the create and join form (925-932, 1883-2201, 2242-2441),
+            // and 1400 the reply wire measure, which measures what is sent (the bare name).
+            ("mod.rs", 20),
+            // 141 `Member::shown_name` itself, 504 the "Unknown" stand-in of
+            // `Room::shown_name`, 518 `Room::names_in_use`.
+            ("model.rs", 3),
+            // `tag_members` and the join check, which compare bare names.
+            ("name_tags.rs", 2),
+            // A hash of what the search shows.
+            ("search.rs", 1),
+            // The member items the switcher matches on; the row shows `m.shown_name()`.
+            ("switcher.rs", 1),
+            // 313-424 the create and join form's nickname field; 1468 a hash; 1500 the member
+            // row's name, with `member-id-tag-` beside it; 1510 the unnamed check.
+            ("view.rs", 9),
+        ];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat");
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name.contains("tests") {
+                continue;
+            }
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            let n = code
+                .match_indices(".nickname")
+                .filter(|(i, _)| {
+                    !code[i + ".nickname".len()..]
+                        .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+                .count();
+            if n > 0 {
+                found.push((name, n));
+            }
+        }
+        found.sort();
+        let found: Vec<(&str, usize)> = found.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        assert_eq!(found, allowed, "{found:#?}");
     }
 }
