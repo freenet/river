@@ -55,6 +55,14 @@ pub struct Member {
     /// River's own ordering of member ids (the hash a `MemberId` wraps), which the web UI sorts
     /// protected names by. `uid` is a label and does not sort the same way. 0 in example rooms.
     pub order: i64,
+    /// Whether `nickname` is a name a CURRENT member of the room chose: false for a stand-in
+    /// ("Member <id>") and for someone kept only to name an old message or reaction. Unlike
+    /// `claimed`, true for a newcomer who wrote. What the duplicate-name tag compares
+    /// (freenet/river#1213, `name_tags.rs`).
+    pub named: bool,
+    /// The start of their member ID, shown after their name because another current member's
+    /// name looks the same (`Ravon · 6TYP`). Set by `name_tags::tag_members`.
+    pub tag: Option<String>,
 }
 
 /// One appointer behind a deputy's shield. The owner and you are kept apart from other members
@@ -121,7 +129,16 @@ impl Member {
             can_ban_you: None,
             my_deputy: false,
             order: 0,
+            named: true,
+            tag: None,
         }
+    }
+
+    /// The name as shown wherever a member is named: with their tag when another member's name
+    /// looks the same (freenet/river#1213). Never written into a message: a mention or a reply
+    /// carries `nickname`.
+    pub fn shown_name(&self) -> String {
+        super::name_tags::tagged(&self.nickname, self.tag.as_deref())
     }
 }
 
@@ -449,6 +466,10 @@ pub struct Room {
     /// builds it. A key missing from it is a message the node no longer shows, which a reply
     /// fails on. `None` for example rooms, which send nothing.
     pub wraps: Option<std::collections::HashMap<String, ReplyWrap>>,
+    /// The names current members chose who are not in `members`: newcomers who have not
+    /// written. They count as current members for the name tags, so the nickname notice counts
+    /// them too (freenet/river#1213). Each is the member's full id and the name.
+    pub silent_names: Vec<(i64, String)>,
 }
 
 impl Room {
@@ -481,6 +502,25 @@ impl Room {
 
     pub fn nickname(&self, id: MemberId) -> &str {
         self.member(id).map_or("Unknown", |m| m.nickname.as_str())
+    }
+
+    /// [`Member::shown_name`] of `id`: the name to show, never to send.
+    pub fn shown_name(&self, id: MemberId) -> String {
+        self.member(id)
+            .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
+    }
+
+    /// Every current member's chosen name, by full id: the members who chose one
+    /// ([`Member::named`]) and the silent newcomers. The set the tags are worked out from.
+    pub fn names_in_use(&self) -> impl Iterator<Item = (i64, Option<&str>)> {
+        self.members
+            .iter()
+            .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str())))
+            .chain(
+                self.silent_names
+                    .iter()
+                    .map(|(id, name)| (*id, Some(name.as_str()))),
+            )
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -952,6 +992,7 @@ mod tests {
             deputies_full: false,
             newcomer_note: None,
             wraps: None,
+            silent_names: Vec::new(),
             details: Details::default(),
         };
         let id = room.send("hi", 100);

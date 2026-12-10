@@ -30,6 +30,7 @@ use crate::chat::model::{
     self, Appointer, Details, Editable, Join, Limits, Member, MemberId, Message, Reaction, ReplyTo,
     Role, Room, RotateOffer, Usage,
 };
+use crate::chat::name_tags::NameTags;
 
 /// Why the owner can't change the room's details here (the web UI's `edit-room-no-key-notice`).
 pub const NO_KEY_TO_EDIT: &str =
@@ -168,7 +169,7 @@ impl LiveRoom {
 
     /// Text as written as markdown for display: each mention a link to
     /// [`model::mention_scheme`] carrying the member's current nickname.
-    fn render_md(&self, raw: &str) -> String {
+    fn render_md(&self, raw: &str, tags: &NameTags<i64>) -> String {
         use river_core::mention::{MentionSegment, parse_segments};
         let state = &self.stored.room_state;
         let owner = RiverMemberId::from(&self.stored.owner_vk);
@@ -192,7 +193,8 @@ impl LiveRoom {
                     let name = if name.is_empty() {
                         "Member".to_owned()
                     } else {
-                        name
+                        // With the member's ID tag when their name collides (freenet/river#1213).
+                        crate::chat::name_tags::tagged(&name, id.and_then(|id| tags.get(id.0.0)))
                     };
                     // A member this room knows carries their id, so a click on the chip can
                     // open their dialog.
@@ -247,6 +249,23 @@ impl LiveRoom {
         self.nickname(id, me)
     }
 
+    /// [`NameTags`] for this room's current members (freenet/river#1213). Build once per pass,
+    /// outside any per-member loop.
+    pub fn current_name_tags(&self) -> NameTags<i64> {
+        let owner = RiverMemberId::from(&self.stored.owner_vk);
+        let me = self
+            .stored
+            .self_verifying_key()
+            .map(|vk| RiverMemberId::from(&vk));
+        self.name_tags(owner, me, &self.newcomers())
+    }
+
+    /// [`Self::member_name`] with the member's ID tag when their name collides: the name to
+    /// show, never to send (a reply carries [`Self::member_name`]).
+    pub fn shown_member_name(&self, id: RiverMemberId, tags: &NameTags<i64>) -> String {
+        crate::chat::name_tags::tagged(&self.member_name(id), tags.get(id.0.0))
+    }
+
     /// The room's direct-message threads for this user, read-only (see [`super::dm`]).
     /// `room_label` names the room an invitation is for when the caller has that room.
     pub fn dm_threads(
@@ -254,7 +273,12 @@ impl LiveRoom {
         cache: &super::dm_cache::OutboundCache,
         room_label: &dyn Fn(&ed25519_dalek::VerifyingKey) -> Option<String>,
     ) -> super::dm::Threads {
-        self.with_dm_source(cache, room_label, super::dm::threads)
+        self.with_dm_source(
+            cache,
+            room_label,
+            &std::cell::OnceCell::new(),
+            super::dm::threads,
+        )
     }
 
     /// Run `f` on what [`super::dm::threads`] reads from this room.
@@ -262,9 +286,15 @@ impl LiveRoom {
         &self,
         cache: &super::dm_cache::OutboundCache,
         room_label: &dyn Fn(&ed25519_dalek::VerifyingKey) -> Option<String>,
+        tags: &std::cell::OnceCell<NameTags<i64>>,
         f: impl FnOnce(&super::dm::Source<'_>) -> R,
     ) -> R {
-        let name_of = |id: RiverMemberId| self.member_name(id);
+        // Peers are named as the conversation shows them, tag included (freenet/river#1213).
+        // `tags` is built when the first peer is named, so a room with no direct messages
+        // never builds it, and a caller that names peers itself shares what it built.
+        let name_of = |id: RiverMemberId| {
+            self.shown_member_name(id, tags.get_or_init(|| self.current_name_tags()))
+        };
         f(&super::dm::Source {
             room_key: &self.key(),
             room_name: &self.name(),
@@ -291,6 +321,7 @@ impl LiveRoom {
     ) -> super::dm::DmKey {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
+        let tags = std::cell::OnceCell::new();
         for name in all_room_names {
             name.hash(&mut h);
         }
@@ -319,11 +350,14 @@ impl LiveRoom {
             peers.dedup();
             for peer in peers {
                 peer.0.0.hash(&mut h);
-                self.member_name(peer).hash(&mut h);
+                self.shown_member_name(peer, tags.get_or_init(|| self.current_name_tags()))
+                    .hash(&mut h);
             }
         }
         let names = h.finish();
-        self.with_dm_source(cache, room_label, |src| super::dm::DmKey::of(src, names))
+        self.with_dm_source(cache, room_label, &tags, |src| {
+            super::dm::DmKey::of(src, names)
+        })
     }
 
     /// Every secret this member holds for the room, by version, ascending: what an invitation
@@ -630,6 +664,19 @@ impl LiveRoom {
             .self_verifying_key()
             .map(|vk| RiverMemberId::from(&vk));
 
+        // The room's newcomers (provisional members), as the web UI's `newcomers_of` lists
+        // them: current members for the name tags, though not listed as members.
+        let newcomers = self.newcomers();
+        // Member-ID tags for names two current members share (freenet/river#1213), from the
+        // web UI's set: the owner, the member list and the newcomers, each with the name they
+        // chose (`None` under a placeholder). Worked out before the messages, whose mention
+        // chips carry them.
+        let names = self.current_names(owner, me, &newcomers);
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, n.as_deref())),
+            crate::chat::name_tags::member_id_text,
+        );
+
         let mut ids = Ids::default();
         let mut members = Vec::new();
         // Who is a deputy in this viewer's view. Without a local identity nobody is "you" and
@@ -672,6 +719,8 @@ impl LiveRoom {
                 can_ban_you: badge.and_then(|b| b.can_ban_viewer),
                 my_deputy: my_deputies.contains(&id),
                 order: id.0.0,
+                named: self.claimed_nickname(id),
+                tag: None,
             });
         };
         let key_of = |vk: &ed25519_dalek::VerifyingKey| bs58::encode(vk.as_bytes()).into_string();
@@ -701,7 +750,7 @@ impl LiveRoom {
             .display_messages()
             .filter(|m| !m.message.content.is_event())
             .collect();
-        let joins = self.joins(me, minutes);
+        let joins = self.joins(me, minutes, &tags);
         let message_ids: HashMap<RiverMessageId, model::MessageId> = shown
             .iter()
             .enumerate()
@@ -757,7 +806,7 @@ impl LiveRoom {
                 source: written[i].clone().unwrap_or_default(),
                 md: written[i]
                     .as_deref()
-                    .map(|w| self.render_md(w))
+                    .map(|w| self.render_md(w, &tags))
                     .unwrap_or_default(),
                 reply_to,
                 reply_gone,
@@ -774,9 +823,22 @@ impl LiveRoom {
                 full_id: river_id.0.0,
                 claimed: false,
                 order: river_id.0.0,
+                named: newcomers.contains(&river_id) && self.claimed_nickname(river_id),
                 ..Member::new(id, self.nickname(river_id, me), Role::Member)
             });
         }
+        // Tags for names two current members share (freenet/river#1213), worked out above.
+        for m in &mut members {
+            m.tag = tags.get(m.full_id).map(str::to_owned);
+        }
+        // Newcomers who chose a name but have not written are current members the tags count
+        // and the member list does not show: the nickname notice counts them too.
+        let listed: std::collections::HashSet<i64> = members.iter().map(|m| m.full_id).collect();
+        let silent_names: Vec<(i64, String)> = names
+            .into_iter()
+            .filter(|(id, _)| !listed.contains(id))
+            .filter_map(|(id, name)| Some((id, name?)))
+            .collect();
 
         let me_id = match me {
             Some(me) => ids.of(me),
@@ -858,6 +920,7 @@ impl LiveRoom {
             newcomer_note: None,
             details: self.details(),
             wraps: Some(wraps),
+            silent_names,
         }
     }
 
@@ -938,6 +1001,76 @@ impl LiveRoom {
             .count()
     }
 
+    /// [`NameTags`] for this room's current members, keyed by full member id.
+    fn name_tags(
+        &self,
+        owner: RiverMemberId,
+        me: Option<RiverMemberId>,
+        newcomers: &std::collections::HashSet<RiverMemberId>,
+    ) -> NameTags<i64> {
+        let names = self.current_names(owner, me, newcomers);
+        NameTags::new(
+            names.iter().map(|(id, n)| (*id, n.as_deref())),
+            crate::chat::name_tags::member_id_text,
+        )
+    }
+
+    /// The current members, each with the name they chose (`None` under a placeholder): the
+    /// owner, the member list and the newcomers, in a fixed order. What the tags and the
+    /// nickname notice are both worked out from.
+    ///
+    /// The user's own identity just after a join is a placeholder here until its sealed
+    /// nickname record has arrived ([`Self::claimed_nickname`] needs the record), so it is not
+    /// tagged and does not count as a name in use until then.
+    fn current_names(
+        &self,
+        owner: RiverMemberId,
+        me: Option<RiverMemberId>,
+        newcomers: &std::collections::HashSet<RiverMemberId>,
+    ) -> Vec<(i64, Option<String>)> {
+        let state = &self.stored.room_state;
+        let mut newcomers: Vec<RiverMemberId> = newcomers.iter().copied().collect();
+        newcomers.sort();
+        std::iter::once(owner)
+            .chain(
+                state
+                    .members
+                    .members
+                    .iter()
+                    .map(|m| m.member.id())
+                    .filter(|id| *id != owner),
+            )
+            .chain(newcomers)
+            .map(|id| {
+                (
+                    id.0.0,
+                    self.claimed_nickname(id).then(|| self.nickname(id, me)),
+                )
+            })
+            .collect()
+    }
+
+    /// The room's newcomers: provisional members who are neither the owner, nor in the member
+    /// list, nor banned as newcomers. The web UI's `newcomer_ban::newcomers_of`.
+    fn newcomers(&self) -> std::collections::HashSet<RiverMemberId> {
+        let state = &self.stored.room_state;
+        let owner = RiverMemberId::from(&self.stored.owner_vk);
+        let members = state.members.members_by_member_id();
+        let banned: std::collections::HashSet<RiverMemberId> = state
+            .provisional
+            .bans
+            .iter()
+            .map(|b| b.ban.target)
+            .collect();
+        state
+            .provisional
+            .entries
+            .iter()
+            .map(|e| RiverMemberId::from(&e.provisional.member_vk))
+            .filter(|id| *id != owner && !members.contains_key(id) && !banned.contains(id))
+            .collect()
+    }
+
     /// Whether `id` has published a nickname this computer can read and that shows something:
     /// the web UI's `claimed_name`, which never protects a name the member did not choose
     /// ("Member <id>" here is the stand-in for its "Unknown", "UNNAMED" and "[Encrypted: ...]").
@@ -954,7 +1087,12 @@ impl LiveRoom {
     /// between them) within an hour of the one before fold into one line, as the web UI does.
     /// Events are not messages here: they are in no list a count, a search or a notification
     /// reads.
-    fn joins(&self, me: Option<RiverMemberId>, minutes: &dyn Fn(SystemTime) -> u32) -> Vec<Join> {
+    fn joins(
+        &self,
+        me: Option<RiverMemberId>,
+        minutes: &dyn Fn(SystemTime) -> u32,
+        tags: &NameTags<i64>,
+    ) -> Vec<Join> {
         let mut out: Vec<Join> = Vec::new();
         // The newest folded event's real time: the fold compares instants, as the web UI does,
         // not the local minutes shown (which lose seconds and jump at a clock change).
@@ -970,7 +1108,11 @@ impl LiveRoom {
                 .time
                 .duration_since(SystemTime::UNIX_EPOCH.into())
                 .map_or(0, |d| d.as_secs());
-            let name = self.nickname(m.message.author, me);
+            // With the member-ID tag when the name collides (freenet/river#1213).
+            let name = crate::chat::name_tags::tagged(
+                &self.nickname(m.message.author, me),
+                tags.get(m.message.author.0.0),
+            );
             match out.last_mut() {
                 Some(j)
                     if j.before == before

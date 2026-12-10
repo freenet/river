@@ -481,6 +481,20 @@ pub async fn handle_get_response(
                 }
             };
 
+            // The invitation's nickname prompt cannot see the room's members
+            // (the room is unknown until this GET), so the name-in-use
+            // notice for an invitation join is given here, once the join is
+            // going ahead: a toast, never a block (freenet/river#1213).
+            if let Some(notice) = crate::util::name_collision::join_notice(
+                &retrieved_state,
+                &owner_vk,
+                &invitation_secrets,
+                &preferred_nickname,
+                member_id,
+            ) {
+                crate::components::toast::show_toast(notice, None);
+            }
+
             // Rank this identity above every delegate generation IMMEDIATELY,
             // synchronously, before the deferred insert below (freenet/river#527).
             //

@@ -561,6 +561,18 @@ pub(super) fn label(s: impl Into<String>, style: TextStyle, color: Color) -> El 
     text(s.into()).font(style).color(color)
 }
 
+/// A member's ID tag after their name (`· 6TYP`), muted, with the web UI's tooltip saying
+/// what it is (freenet/river#1213); `name` is the member's own, which picks the tooltip. Never shrinks, so a long name truncates before it.
+pub(super) fn id_tag(key: String, name: &str, tag: &str, p: &Palette) -> El {
+    label(
+        format!("{}{tag}", super::name_tags::NAME_TAG_SEPARATOR.trim_start()),
+        st::SMALL,
+        p.text_muted,
+    )
+    .key(key)
+    .help(super::name_tags::tag_tooltip(name))
+}
+
 /// A control that is drawn but does nothing yet: dimmed, reported as disabled, no hover and no
 /// pointer cursor, with a tooltip that says so.
 pub(super) fn not_yet(e: El) -> El {
@@ -1059,7 +1071,7 @@ fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Pa
         || "No messages yet".into(),
         |m| {
             model::preview(
-                &format!("{}: {}", room.nickname(m.author), m.text),
+                &format!("{}: {}", room.shown_name(m.author), m.text),
                 preview_chars(width, unread),
             )
         },
@@ -1454,6 +1466,7 @@ fn build_member_row(chat: &Chat, room_key: &str, rows: &[usize], index: usize, d
     m.full_id.hash(&mut h);
     m.uid.hash(&mut h);
     m.nickname.hash(&mut h);
+    m.tag.hash(&mut h);
     (m.role as u8).hash(&mut h);
     m.deputy_tooltip().hash(&mut h);
     imitated.as_ref().map(|i| i.text).hash(&mut h);
@@ -1475,8 +1488,8 @@ fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette
         .role("button")
         // A screen reader reads the row's label, not its children, so the warning is in it.
         .label(match &imitated {
-            Some(i) => format!("Member info: {}, {}", m.nickname, i.label()),
-            None => format!("Member info: {}", m.nickname),
+            Some(i) => format!("Member info: {}, {}", m.shown_name(), i.label()),
+            None => format!("Member info: {}", m.shown_name()),
         })
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
@@ -1488,6 +1501,10 @@ fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette
                 .truncate()
                 .shrink(),
         );
+    // The member-ID tag when another member's name looks the same (freenet/river#1213).
+    if let Some(t) = &m.tag {
+        r = r.child(id_tag(format!("member-id-tag-{}", m.id), &m.nickname, t, p));
+    }
     // The web UI shows every member whose name is nothing but symbols as "Unnamed", the same
     // for each; the Member ID in their dialog is what tells them apart, so it is offered here.
     if m.nickname == visual_fold::UNNAMED {

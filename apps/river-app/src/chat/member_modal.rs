@@ -258,6 +258,22 @@ fn nickname_editor(room: &Room, m: &Member, chat: &Chat, p: &Palette, k: &Kit) -
                 .key("member-nickname-error"),
         );
     }
+    // Information, never a block or an accusation (one person may hold two identities): the
+    // typed name looks like another current member's (freenet/river#1213). Not for your own
+    // current name.
+    let typed = chat.nickname.text.trim();
+    if !typed.is_empty() && super::name_tags::name_taken(typed, Some(m.full_id), room) {
+        editor = editor.child(
+            label(
+                super::name_tags::NAME_TAKEN_WARNING,
+                st::SMALL,
+                p.text_muted,
+            )
+            .wrap()
+            .w_full()
+            .key("member-nickname-taken"),
+        );
+    }
     let block = room.send_block.as_ref().or(room.nickname_block.as_ref());
     if let Some(block) = block {
         editor = editor.child(
@@ -357,7 +373,7 @@ fn deputized_by_row(
         let text = match (a, target) {
             (Appointer::Owner, _) => "the room owner".to_owned(),
             (Appointer::You, _) => "you".to_owned(),
-            (_, Some(t)) => t.nickname.clone(),
+            (_, Some(t)) => t.shown_name(),
             (_, None) => "an unknown member".to_owned(),
         };
         let mut chip = row()
@@ -425,7 +441,7 @@ fn deputy_block(
     k: &Kit,
 ) -> El {
     let grant = offer == DeputyOffer::Deputize;
-    let name = m.nickname.clone();
+    let name = m.shown_name();
     let words = if grant {
         format!("Let {name} help moderate people you invited.")
     } else {
@@ -772,6 +788,31 @@ pub(super) fn member_modal(chat: &Chat, room: &Room, uid: &str, k: &Kit, layer: 
                     .key("member-name"),
             ),
     );
+    // The member-ID tag, and why it is there, when another member's name looks the same
+    // (freenet/river#1213): the web UI's `member-info-id-tag`.
+    if m.tag.is_some() {
+        body = body.child(
+            row()
+                .key("member-info-id-tag")
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .flex_wrap()
+                .child(label("Shown as", st::SMALL, p.text_muted))
+                .child(label(m.shown_name(), st::SMALL_STRONG, p.text))
+                .child(
+                    label(
+                        format!(
+                            "{} The tag is the start of the member ID.",
+                            super::name_tags::tag_reason(&m.nickname)
+                        ),
+                        st::SMALL,
+                        p.text_muted,
+                    )
+                    .wrap_anywhere(),
+                ),
+        );
+    }
     body = body.child(tags);
     if let Some(row) = deputized_by_row(room, m, &by_id, &p) {
         body = body.child(row);
@@ -791,7 +832,7 @@ pub(super) fn member_modal(chat: &Chat, room: &Room, uid: &str, k: &Kit, layer: 
                     .center_y()
                     .child(label("Resembles:", st::SMALL, p.text_muted))
                     .child(
-                        label(owner.nickname.clone(), st::SMALL_STRONG, p.text)
+                        label(owner.shown_name(), st::SMALL_STRONG, p.text)
                             .truncate()
                             .shrink()
                             .min_w(0.0)
@@ -830,14 +871,14 @@ pub(super) fn member_modal(chat: &Chat, room: &Room, uid: &str, k: &Kit, layer: 
             row()
                 .key("member-inviter")
                 .role("button")
-                .label(format!("Member info: {}", i.nickname))
+                .label(format!("Member info: {}", i.shown_name()))
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .shrink()
                 .min_w(0.0)
                 .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid))
                 .child(
-                    label(i.nickname.clone(), st::BODY, p.accent)
+                    label(i.shown_name(), st::BODY, p.accent)
                         .wrap_anywhere()
                         .shrink()
                         .min_w(0.0),

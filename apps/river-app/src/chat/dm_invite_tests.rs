@@ -149,6 +149,7 @@ fn work(room: &str, state: WorkState) -> Vec<WorkView> {
         id: 1,
         what: "Joining a room".into(),
         room: Some(room.to_owned()),
+        joined_existing: false,
         state,
     }]
 }
@@ -530,6 +531,7 @@ fn work_of(id: u64, room: Option<&str>, state: WorkState) -> WorkView {
         id,
         what: "Joining a room".into(),
         room: room.map(str::to_owned),
+        joined_existing: false,
         state,
     }
 }

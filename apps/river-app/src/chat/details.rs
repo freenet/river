@@ -197,6 +197,7 @@ impl Chat {
         self.drafts.remove(&key);
         // Where it was read up to is not kept: joined again, it counts unread afresh.
         self.read.remove(&key);
+        self.forget_join_name(&key);
         match self.source {
             Source::Node(_) => self.emit(key, Action::LeaveRoom),
             // Example rooms are only in memory: the room just goes.
@@ -1156,7 +1157,7 @@ fn owner_link(room: &Room, editable: bool, p: &Palette) -> El {
     row()
         .key("details-owner-open")
         .role("button")
-        .label(format!("Member info: {}", owner.nickname))
+        .label(format!("Member info: {}", owner.shown_name()))
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .hover(p.surface_hover)
@@ -1177,7 +1178,7 @@ fn owner_link(room: &Room, editable: bool, p: &Palette) -> El {
                 .shrink()
                 .min_w(0.0)
                 .child(
-                    label(owner.nickname.clone(), st::BODY, p.accent)
+                    label(owner.shown_name(), st::BODY, p.accent)
                         .truncate()
                         .shrink()
                         .min_w(0.0),

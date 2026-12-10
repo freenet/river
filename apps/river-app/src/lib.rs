@@ -2471,6 +2471,79 @@ pub const SCENES: &[Scene] = &[
             });
         });
     }),
+    // freenet/river#1213: one person with two identities under one name. Both author lines and
+    // both member rows carry a quiet member-ID tag; neither is marked as an impostor.
+    ("chat-same-name", |s| {
+        use chat::model::{Member, Message, Role};
+        connect(s);
+        s.chat.edit_rooms(|rooms| {
+            let room = &mut rooms[0];
+            let owner = room
+                .members
+                .iter()
+                .find(|m| m.role == Role::Owner)
+                .map(|m| m.id);
+            for (id, text) in [
+                (71, "Morning, this is me on my laptop."),
+                (72, "And this is me again, from my phone."),
+            ] {
+                let mut m = Member::new(id, "Moralchad", Role::Member);
+                m.invited_by = owner;
+                room.members.push(m);
+                let last = room.messages.last();
+                let (mid, time) = (last.map_or(0, |m| m.id) + 1, last.map_or(0, |m| m.time));
+                room.messages.push(Message {
+                    id: mid,
+                    key: format!("same-name-{mid}"),
+                    author: id,
+                    time,
+                    text: text.into(),
+                    source: String::new(),
+                    md: String::new(),
+                    reply_to: None,
+                    reply_gone: false,
+                    reactions: Vec::new(),
+                    edited: false,
+                    pending: None,
+                });
+            }
+            chat::name_tags::tag_members(&mut room.members);
+        });
+    }),
+    // freenet/river#1213: just joined under a name another member already uses. One quiet
+    // notice above the composer says so, with Dismiss; the two members carry their tags.
+    ("chat-join-name-taken", |s| {
+        use chat::model::Role;
+        connect(s);
+        let mut key = String::new();
+        s.chat.edit_rooms(|rooms| {
+            let room = &mut rooms[0];
+            key = room.key.clone();
+            let me = room.me;
+            // Another plain member's name (not a deputy's, which would add the "Similar name"
+            // warning), so the only thing to see is the tag.
+            let partner = room
+                .members
+                .iter()
+                .find(|m| m.id != me && m.role == Role::Member && m.named)
+                .map(|m| m.nickname.clone())
+                .unwrap_or_default();
+            if let Some(m) = room.members.iter_mut().find(|m| m.id == me) {
+                m.nickname = partner;
+                m.named = true;
+            }
+            chat::name_tags::tag_members(&mut room.members);
+        });
+        s.chat.show_work(vec![rooms::work::WorkView {
+            id: 1,
+            what: "Joining a room".into(),
+            room: Some(key.clone()),
+            joined_existing: false,
+            state: rooms::work::WorkState::Done { room: key },
+        }]);
+        // The card for the finished join is put away; the notice stays.
+        s.chat.show_work(Vec::new());
+    }),
     ("chat-members-search", |s| members_scene(s, Some("an"))),
     ("chat-members-search-none", |s| {
         members_scene(s, Some("zzz"))
@@ -2688,6 +2761,10 @@ pub const SCENES: &[Scene] = &[
     // nickname being typed, with one the room would refuse, on its way to the node, and after
     // the node refused it.
     ("chat-nickname-idle", |s| nickname_scene(s, |_, _| {})),
+    // Typing a name another member uses: an informational notice, not a block (#1213).
+    ("chat-nickname-taken", |s| {
+        nickname_scene(s, |chat, _| chat.nickname.replace_text("jonas"))
+    }),
     ("chat-nickname-editing", |s| {
         nickname_scene(s, |chat, _| chat.nickname.replace_text("Sam"))
     }),
@@ -6845,6 +6922,7 @@ mod tests {
                 id: 5,
                 what: "Creating “Book club”".into(),
                 room: None,
+                joined_existing: false,
                 state: rooms::work::WorkState::Done {
                     room: "not-yet-shown".into(),
                 },
@@ -6872,6 +6950,7 @@ mod tests {
                 id: 4,
                 what: "Creating “Book club”".into(),
                 room: None,
+                joined_existing: false,
                 state: rooms::work::WorkState::Failed {
                     why: "River's storage refused".into(),
                     retry: true,

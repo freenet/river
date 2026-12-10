@@ -268,10 +268,11 @@ pub fn displayed_text(m: &Message) -> String {
 
 /// The search over a whole room.
 pub fn search_room(query: &str, room: &Room) -> Results {
-    let mut nicknames: std::collections::HashMap<super::model::MemberId, &str> =
+    // Names as shown, with the member-ID tag when they collide (freenet/river#1213).
+    let mut nicknames: std::collections::HashMap<super::model::MemberId, String> =
         std::collections::HashMap::with_capacity(room.members.len());
     for m in &room.members {
-        nicknames.entry(m.id).or_insert(m.nickname.as_str());
+        nicknames.entry(m.id).or_insert_with(|| m.shown_name());
     }
     let texts: Vec<String> = room.messages.iter().map(displayed_text).collect();
     let items: Vec<Item> = room
@@ -280,7 +281,7 @@ pub fn search_room(query: &str, room: &Room) -> Results {
         .zip(&texts)
         .map(|(m, text)| Item {
             key: &m.key,
-            author: nicknames.get(&m.author).copied().unwrap_or("Unknown"),
+            author: nicknames.get(&m.author).map_or("Unknown", String::as_str),
             time: m.time,
             text,
         })
@@ -359,7 +360,7 @@ fn signature(query: &str, room: &Room) -> u64 {
         (&m.key, &m.text, &m.md, m.edited, m.author, m.time).hash(&mut h);
     }
     for m in &room.members {
-        (m.id, &m.nickname).hash(&mut h);
+        (m.id, &m.nickname, &m.tag).hash(&mut h);
     }
     h.finish()
 }

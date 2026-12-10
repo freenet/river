@@ -10021,3 +10021,675 @@ fn the_proof_of_a_first_join_is_said_as_joining() {
     assert!(!shows(&rt, "pushed yours out"));
     assert!(rt.find("rejoin-progress-text").is_some());
 }
+
+/// freenet/river#1213: one person with two identities (two devices, or two joins) under one
+/// name, as the reporter's "Moralchad" was. Both author lines and both member rows carry a
+/// quiet member-ID tag, the member dialog says why, and neither identity is marked as an
+/// impostor: the ⚠ is for a name that resembles the owner's or a deputy's.
+#[test]
+fn two_identities_under_one_name_are_tagged_neutrally() {
+    use super::model::{Member, Message, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let owner = room
+            .members
+            .iter()
+            .find(|m| m.role == Role::Owner)
+            .unwrap()
+            .id;
+        let mut time = room.messages.last().map_or(0, |m| m.time);
+        for (id, key) in [(91, "moral-laptop"), (92, "moral-phone")] {
+            let mut m = Member::new(id, "Moralchad", Role::Member);
+            m.invited_by = Some(owner);
+            room.members.push(m);
+            time += 10;
+            let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+            room.messages.push(Message {
+                id: mid,
+                key: key.into(),
+                author: id,
+                time,
+                text: "hi".into(),
+                source: String::new(),
+                md: String::new(),
+                reply_to: None,
+                reply_gone: false,
+                reactions: Vec::new(),
+                edited: false,
+                pending: None,
+            });
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let mut rt = render(state, WINDOW_SIZE);
+    let room = rt.state.chat.room().unwrap();
+    let tag = |id| room.member(id).unwrap().tag.clone().unwrap();
+    assert_ne!(tag(91), tag(92), "each identity has its own tag");
+    for (id, key) in [(91, "moral-laptop"), (92, "moral-phone")] {
+        assert!(
+            rt.find(&format!("author-id-tag-{key}")).is_some(),
+            "author line of {key}"
+        );
+        assert!(
+            rt.find(&format!("member-id-tag-{id}")).is_some(),
+            "member row {id}"
+        );
+        assert!(
+            rt.find(&format!("author-impersonation-{key}")).is_none(),
+            "{key} is not marked as an impostor"
+        );
+    }
+    for uid in ["91", "92"] {
+        rt.state.chat.open_member(uid);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("member-info-id-tag").is_some(), "dialog of {uid}");
+        assert!(
+            shows(&rt, "because another member's name looks the same."),
+            "the dialog of {uid} says why the tag is there"
+        );
+        assert!(rt.find("member-impersonation").is_none());
+        assert!(rt.find("member-tag-impersonation").is_none());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+    // A unique name gets no tag.
+    assert!(rt.find("member-info-id-tag").is_none());
+    let jonas = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.nickname == "Jonas")
+        .unwrap()
+        .id;
+    assert!(rt.find(&format!("member-id-tag-{jonas}")).is_none());
+}
+
+/// freenet/river#1213: the tag's tooltip says why it is there. A tag cut from a name that
+/// itself ends like a tag (forced, on a lone member) says so; a collision tag says what it is.
+#[test]
+fn the_tag_tooltip_follows_why_the_tag_is_shown() {
+    use super::model::{Member, Message, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        let owner = room
+            .members
+            .iter()
+            .find(|m| m.role == Role::Owner)
+            .unwrap()
+            .id;
+        let mut time = room.messages.last().map_or(0, |m| m.time);
+        for (id, name, key) in [
+            (91, "Moralchad", "moral-laptop"),
+            (92, "Moralchad", "moral-phone"),
+            (93, "Ravon \u{b7} Q7AB", "ravon-forced"),
+        ] {
+            let mut m = Member::new(id, name, Role::Member);
+            m.invited_by = Some(owner);
+            room.members.push(m);
+            time += 10;
+            let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+            room.messages.push(Message {
+                id: mid,
+                key: key.into(),
+                author: id,
+                time,
+                text: "hi".into(),
+                source: String::new(),
+                md: String::new(),
+                reply_to: None,
+                reply_gone: false,
+                reactions: Vec::new(),
+                edited: false,
+                pending: None,
+            });
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let rt = render(state, WINDOW_SIZE);
+    let collision = Some(super::name_tags::NAME_TAG_TOOLTIP.to_owned());
+    let forced = Some(super::name_tags::LOOKS_TAGGED_TOOLTIP.to_owned());
+    assert_ne!(collision, forced);
+    assert_eq!(help_of(&rt, "member-id-tag-91"), collision);
+    assert_eq!(help_of(&rt, "author-id-tag-moral-laptop"), collision);
+    assert_eq!(help_of(&rt, "member-id-tag-93"), forced);
+    assert_eq!(help_of(&rt, "author-id-tag-ravon-forced"), forced);
+}
+
+/// freenet/river#1213: the @mention popup tells two members with one name apart by the same
+/// tag every other surface shows.
+#[test]
+fn the_mention_popup_shows_the_tag_of_a_colliding_name() {
+    use super::model::{Member, Role};
+    let mut state = connected();
+    state.chat.edit_rooms(|rooms| {
+        let room = &mut rooms[0];
+        for id in [91, 92] {
+            room.members
+                .push(Member::new(id, "Moralchad", Role::Member));
+        }
+        super::name_tags::tag_members(&mut room.members);
+    });
+    let mut rt = render(state, WINDOW_SIZE);
+    type_text(&mut rt, "@Moral");
+    let popup = rt.state.chat.mention_popup().expect("the popup is open");
+    assert_eq!(popup.candidates.len(), 2);
+    assert!(popup.candidates.iter().all(|c| c.tag.is_some()));
+}
+
+/// freenet/river#1213: typing a name another current member uses shows an informational notice
+/// (not a warning colour, not a block); your own current name does not.
+#[test]
+fn renaming_to_a_name_in_use_shows_a_notice_and_still_saves() {
+    let mut rt = own_dialog(|_| {});
+    assert!(
+        rt.find("member-nickname-taken").is_none(),
+        "your own current name"
+    );
+    type_nickname(&mut rt, "jonas");
+    assert!(rt.find("member-nickname-taken").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_WARNING));
+    type_nickname(&mut rt, "Sam the Second");
+    assert!(rt.find("member-nickname-taken").is_none());
+    type_nickname(&mut rt, "J0nas");
+    assert!(
+        rt.find("member-nickname-taken").is_some(),
+        "a look-alike too"
+    );
+    press(&mut rt, "nickname-save");
+    assert_eq!(
+        sent(&mut rt),
+        [Action::SetNickname {
+            nickname: "J0nas".into()
+        }]
+    );
+}
+
+// The notice on join: the name joined with is already in use (freenet/river#1213) -----------------
+
+/// A join of the first example room that finished, where `edit` has set up its members. The
+/// window shows the joined room; the room list was refreshed once with the finished join.
+fn joined(edit: impl FnOnce(&mut Vec<super::Room>)) -> Runtime<RiverApp> {
+    let mut rt = node_rooms(edit);
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.invalidate();
+    settle(&mut rt);
+    rt
+}
+
+fn join_done(id: u64, room: &str) -> super::WorkView {
+    super::WorkView {
+        id,
+        what: "Joining a room".into(),
+        room: Some(room.into()),
+        joined_existing: false,
+        state: super::WorkState::Done { room: room.into() },
+    }
+}
+
+/// Rename the user's own member in `room`.
+fn own_name(room: &mut super::Room, name: &str) {
+    let me = room.me;
+    let m = room.members.iter_mut().find(|m| m.id == me).unwrap();
+    m.nickname = name.to_owned();
+    m.named = true;
+}
+
+#[test]
+fn a_join_under_a_name_in_use_shows_one_informational_notice() {
+    let rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    assert!(rt.find("join-name-notice").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+    assert!(rt.find("join-name-notice-dismiss").is_some());
+}
+
+#[test]
+fn a_join_under_a_unique_name_shows_no_notice() {
+    let rt = joined(|rooms| own_name(&mut rooms[0], "Sam the Second"));
+    assert!(rt.find("join-name-notice").is_none());
+    assert!(!shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+}
+
+/// The user's own entry is never "another member", and a member shown under a placeholder has
+/// no name to share.
+#[test]
+fn the_join_notice_ignores_your_own_entry_and_stand_ins() {
+    let rt = joined(|rooms| {
+        own_name(&mut rooms[0], "jonas");
+        for m in &mut rooms[0].members {
+            if m.nickname == "Jonas" {
+                m.named = false;
+            }
+        }
+    });
+    assert!(rt.find("join-name-notice").is_none());
+}
+
+/// A newcomer who has not written is a current member the tags count, so the notice does.
+#[test]
+fn the_join_notice_counts_a_silent_newcomer() {
+    let rt = joined(|rooms| {
+        own_name(&mut rooms[0], "Kit");
+        rooms[0].silent_names.push((777, "KIT".into()));
+    });
+    assert!(rt.find("join-name-notice").is_some());
+}
+
+/// A create finishes the same way a join does, but has no name to check.
+#[test]
+fn finishing_a_create_shows_no_join_notice() {
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut w = join_done(1, &key);
+    w.room = None;
+    rt.state.chat.show_work(vec![w]);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+}
+
+#[test]
+fn a_dismissed_join_notice_stays_dismissed_and_is_not_shown_again_on_a_sync() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    press(&mut rt, "join-name-notice-dismiss");
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+    // The next syncs: the same rooms again, and the same finished join reported again.
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    for _ in 0..2 {
+        rt.state
+            .chat
+            .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_000);
+        rt.state.chat.show_work(vec![join_done(1, &key)]);
+    }
+    rooms.clear();
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("join-name-notice").is_none());
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// Decided once, when the user's own record is in the room: a room whose own name has not
+/// arrived yet is checked when it does, and is not checked again after that.
+#[test]
+fn the_join_is_checked_once_the_own_record_arrives_and_only_then() {
+    let mut rt = node_rooms(|rooms| {
+        own_name(&mut rooms[0], "jonas");
+        let me = rooms[0].me;
+        rooms[0]
+            .members
+            .iter_mut()
+            .find(|m| m.id == me)
+            .unwrap()
+            .named = false;
+    });
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(
+        !rt.state.chat.join_name_notice(&key),
+        "own name not known yet"
+    );
+    // The record arrives.
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let me = rooms[0].me;
+    rooms[0]
+        .members
+        .iter_mut()
+        .find(|m| m.id == me)
+        .unwrap()
+        .named = true;
+    rt.state
+        .chat
+        .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_000);
+    assert!(rt.state.chat.join_name_notice(&key));
+    // It was decided: a later rename to a unique name does not take it back.
+    let mut renamed = rooms.clone();
+    own_name(&mut renamed[0], "Sam the Second");
+    rt.state
+        .chat
+        .show_node_rooms(renamed, None, super::LinkStatus::Live, 29_000_000);
+    assert!(rt.state.chat.join_name_notice(&key));
+    // And once dismissed, a later collision does not raise a second one.
+    rt.state.chat.dismiss_join_name_notice(&key);
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A member of the first example room other than the user, renamed to `name`.
+fn rename_other(rooms: &mut [super::Room], name: &str) {
+    let me = rooms[0].me;
+    let other = rooms[0].members.iter_mut().find(|m| m.id != me).unwrap();
+    other.nickname = name.to_owned();
+    other.named = true;
+}
+
+/// The user's own record in the first example room, not yet arrived.
+fn own_record_pending(rooms: &mut [super::Room], name: &str) {
+    own_name(&mut rooms[0], name);
+    let me = rooms[0].me;
+    rooms[0]
+        .members
+        .iter_mut()
+        .find(|m| m.id == me)
+        .unwrap()
+        .named = false;
+}
+
+/// The list as the node sends it, with the user's own record arrived (named) or not.
+fn own_record_arrives(rt: &mut Runtime<RiverApp>) {
+    rt.state.chat.edit_rooms(|rooms| {
+        let me = rooms[0].me;
+        rooms[0]
+            .members
+            .iter_mut()
+            .find(|m| m.id == me)
+            .unwrap()
+            .named = true;
+    });
+}
+
+fn live_list(rt: &mut Runtime<RiverApp>, rooms: Vec<super::Room>) {
+    rt.state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
+}
+
+/// Decided once, at the join: another member taking the name later is not a collision at join.
+#[test]
+fn a_member_taking_your_name_after_the_join_shows_no_notice() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "Sam the Second"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    rename_other(&mut rooms, "Sam the Second");
+    live_list(&mut rt, rooms);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A complete list without the room takes its notice and its pending mark; a finished join
+/// still in the work list keeps its mark while its room is on the way.
+#[test]
+fn a_full_list_without_the_room_ends_its_join_marks() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    assert!(rt.state.chat.join_name_notice(&key));
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    assert!(!rt.state.chat.join_name_notice(&key), "the notice goes");
+    // The room comes back (the same colliding name) with no new join: no notice.
+    live_list(&mut rt, all.clone());
+    assert!(!rt.state.chat.join_name_notice(&key));
+
+    // A finished join whose room is not in the list yet keeps its mark ...
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    live_list(&mut rt, without.clone());
+    live_list(&mut rt, all.clone());
+    assert!(rt.state.chat.join_name_notice(&key), "decided on arrival");
+
+    // ... and a finished join that was put away does not: its mark goes with the next full
+    // list, so the room arriving later is not judged.
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let all = rt.state.chat.rooms().to_vec();
+    let without: Vec<super::Room> = all.iter().filter(|r| r.key != key).cloned().collect();
+    live_list(&mut rt, without.clone());
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.state.chat.show_work(Vec::new());
+    live_list(&mut rt, without);
+    live_list(&mut rt, all);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// A join of a room that was joined before: the old banner does not stand for the new join.
+#[test]
+fn a_rejoin_does_not_show_the_old_notice() {
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    assert!(rt.state.chat.join_name_notice(&key));
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    own_name(&mut rooms[0], "Sam the Second");
+    live_list(&mut rt, rooms);
+    assert!(
+        rt.state.chat.join_name_notice(&key),
+        "decided at the first join"
+    );
+    rt.state.chat.show_work(vec![join_done(2, &key)]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// An invitation accepted by a member keeps the name the room held: this join chose none.
+#[test]
+fn a_join_that_found_you_already_a_member_shows_no_notice() {
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    let mut w = join_done(1, &key);
+    w.joined_existing = true;
+    rt.state.chat.show_work(vec![w]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    // The control: the same join that did add a member shows it.
+    let mut rt = node_rooms(|rooms| own_name(&mut rooms[0], "jonas"));
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(rt.state.chat.join_name_notice(&key));
+}
+
+/// Renaming in the room ends the check and the notice of the name joined with.
+#[test]
+fn renaming_in_the_room_ends_its_join_marks() {
+    // Pending: the own record has not arrived when the user renames.
+    let mut rt = own_dialog(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    type_nickname(&mut rt, "Sam the Second");
+    press(&mut rt, "nickname-save");
+    own_record_arrives(&mut rt);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    // Notice up.
+    let mut rt = own_dialog(|rooms| own_name(&mut rooms[0], "jonas"));
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(rt.state.chat.join_name_notice(&key));
+    type_nickname(&mut rt, "Sam the Second");
+    press(&mut rt, "nickname-save");
+    assert!(!rt.state.chat.join_name_notice(&key));
+}
+
+/// Leaving the room ends its marks too: it may come back under another join.
+#[test]
+fn leaving_the_room_ends_its_join_marks() {
+    let mut rt = node_rooms(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    rt.state.chat.open_details();
+    rt.state.chat.ask_leave();
+    rt.state.chat.confirm_leave();
+    own_record_arrives(&mut rt);
+    assert!(!rt.state.chat.join_name_notice(&key), "pending ended");
+
+    let mut rt = joined(|rooms| own_name(&mut rooms[0], "jonas"));
+    assert!(rt.state.chat.join_name_notice(&key));
+    rt.state.chat.open_details();
+    rt.state.chat.ask_leave();
+    rt.state.chat.confirm_leave();
+    assert!(!rt.state.chat.join_name_notice(&key), "notice ended");
+}
+
+/// Every way into the list decides a join, not only a node update: an in-place edit does.
+#[test]
+fn a_join_is_decided_by_an_edit_of_the_list_too() {
+    let mut rt = node_rooms(|rooms| own_record_pending(rooms, "jonas"));
+    let key = rt.state.chat.room().unwrap().key.clone();
+    rt.state.chat.show_work(vec![join_done(1, &key)]);
+    assert!(!rt.state.chat.join_name_notice(&key));
+    own_record_arrives(&mut rt);
+    assert!(rt.state.chat.join_name_notice(&key));
+}
+
+// Surfaces that show a tagged name (freenet/river#1213), checked as drawn -------------------------
+
+/// Two identities called Moralchad in the first example room, tagged, each with a message; the
+/// second message is also a reply to the first. Returns each one's tag.
+fn two_moralchads(room: &mut super::Room) -> (String, String) {
+    use super::model::{Member, Message, ReplyTo, Role};
+    let owner = room
+        .members
+        .iter()
+        .find(|m| m.role == Role::Owner)
+        .unwrap()
+        .id;
+    let mut time = room.messages.last().map_or(0, |m| m.time);
+    let mut first = 0;
+    for (n, (id, key)) in [(91, "moral-laptop"), (92, "moral-phone")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut m = Member::new(id, "Moralchad", Role::Member);
+        m.invited_by = Some(owner);
+        room.members.push(m);
+        time += 10;
+        let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+        if n == 0 {
+            first = mid;
+        }
+        room.messages.push(Message {
+            id: mid,
+            key: key.into(),
+            author: id,
+            time,
+            text: "hi there".into(),
+            source: String::new(),
+            md: String::new(),
+            reply_to: (n == 1).then(|| ReplyTo {
+                message: first,
+                author: 91,
+                preview: "quoted words".into(),
+            }),
+            reply_gone: false,
+            reactions: Vec::new(),
+            edited: false,
+            pending: None,
+        });
+    }
+    super::name_tags::tag_members(&mut room.members);
+    let tag = |id| room.member(id).unwrap().tag.clone().unwrap();
+    (tag(91), tag(92))
+}
+
+#[test]
+fn the_mention_popup_draws_each_candidates_own_tag() {
+    let mut tags = None;
+    let mut rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    assert_ne!(a, b, "the two candidates are told apart");
+    type_text(&mut rt, "@Moral");
+    let popup = rt.state.chat.mention_popup().expect("the popup is open");
+    assert_eq!(popup.candidates.len(), 2);
+    // Each candidate's own row draws that candidate's own tag.
+    let elements = rt.elements();
+    for c in &popup.candidates {
+        let key = format!("mention-popup-option-{}", c.uid);
+        let option = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("no row {key}"));
+        let own: Vec<&str> = elements
+            .iter()
+            .filter(|e| e.path.starts_with(&option.path) && e.path != option.path)
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        let tag = c.tag.as_deref().expect("a colliding name has a tag");
+        assert!(
+            [&a, &b].contains(&&tag.to_owned()),
+            "{tag} is one of the two"
+        );
+        assert!(own.contains(&tag), "row {key} draws {tag}: {own:?}");
+    }
+    let tags: Vec<_> = popup.candidates.iter().map(|c| c.tag.clone()).collect();
+    assert_ne!(tags[0], tags[1], "told apart, row by row");
+}
+
+#[test]
+fn a_reply_quote_draws_the_quoted_authors_tag() {
+    let mut tags = None;
+    let rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    assert!(
+        shows(&rt, &format!("Moralchad \u{b7} {a}  quoted words")),
+        "{:?}",
+        texts(&rt)
+    );
+    assert!(
+        !shows(&rt, &format!("Moralchad \u{b7} {b}  quoted words")),
+        "the quote names the quoted author, not the replier"
+    );
+}
+
+#[test]
+fn a_search_result_draws_the_authors_tag() {
+    let mut tags = None;
+    let mut rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    rt.update(|s, _| assert!(s.chat.search_chord()));
+    rt.state
+        .chat
+        .search
+        .as_mut()
+        .unwrap()
+        .query
+        .replace_text("hi there");
+    rt.invalidate();
+    settle(&mut rt);
+    // The rows' own labels: the same names are drawn in the conversation behind the panel.
+    let rows: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("search-row-"))
+        })
+        .filter_map(|e| e.label)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for tag in [&a, &b] {
+        let want = format!("Moralchad \u{b7} {tag}: hi there");
+        assert!(rows.contains(&want), "{want}: {rows:?}");
+    }
+}
+
+/// The rename notice counts a newcomer who has not written, as the tags do.
+#[test]
+fn renaming_to_a_silent_newcomers_name_shows_the_notice() {
+    let mut rt = own_dialog(|rooms| rooms[0].silent_names.push((777, "Quill".into())));
+    type_nickname(&mut rt, "quill");
+    assert!(rt.find("member-nickname-taken").is_some());
+    type_nickname(&mut rt, "Sam the Second");
+    assert!(rt.find("member-nickname-taken").is_none());
+}
+
+/// The screenshot scene for the join notice shows it.
+#[test]
+fn the_join_notice_scene_draws_the_notice() {
+    let apply = crate::SCENES
+        .iter()
+        .find(|(n, _)| *n == "chat-join-name-taken")
+        .expect("the scene")
+        .1;
+    let mut s = RiverApp::detached();
+    apply(&mut s);
+    let rt = render(s, WINDOW_SIZE);
+    assert!(rt.find("join-name-notice").is_some());
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_ON_JOIN));
+}

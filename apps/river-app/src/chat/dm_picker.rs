@@ -289,7 +289,7 @@ pub(super) fn dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
     let room = chat.rooms().iter().find(|r| r.key == open.room);
     let name = room
         .and_then(|r| r.member_by_peer_key(&open.peer))
-        .map(|m| super::dm_view::clean_name(&m.nickname))
+        .map(|m| super::dm_view::clean_name(&m.shown_name()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "this person".to_owned());
     let candidates = chat.invite_picker_rooms();

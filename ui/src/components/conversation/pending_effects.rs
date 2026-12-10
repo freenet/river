@@ -131,6 +131,7 @@ mod tests {
         vec![DisplayItem::Messages(MessageGroup {
             author_id: me(),
             author_name: "Me".to_string(),
+            author_tag: None,
             author_badge: None,
             author_impersonation: None,
             is_self: true,

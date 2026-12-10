@@ -423,7 +423,18 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
             let self_nickname = self_id
                 .and_then(|id| nicknames.get(&id).cloned())
                 .unwrap_or_else(|| "You".to_string());
+            // Member-ID tags for names that collide in the DM's room
+            // (freenet/river#1213), as the room's own surfaces show them.
+            let name_tags = crate::util::name_collision::name_tags_for_room(
+                &room_data.room_state,
+                &room,
+                &room_data.secrets,
+            );
+            let peer_tag = name_tags.get(peer).map(str::to_owned);
+            let self_tag = self_id.and_then(|id| name_tags.get(id)).map(str::to_owned);
             let view = ViewData {
+                peer_tag,
+                self_tag,
                 self_hue: self_id.and_then(hue_of),
                 peer_hue: hue_of(peer),
                 self_nickname,
@@ -571,6 +582,9 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
     // The avatars' colour salt for the DM's room (safe from render).
     crate::avatar_salt::ensure_avatar_salt(room.to_bytes());
     let peer_label = view_data.peer_nickname.clone();
+    let peer_tag = view_data.peer_tag.clone();
+    // The peer as plain text, tag included, for accessible labels.
+    let peer_label_text = crate::util::name_collision::tagged(&peer_label, peer_tag.as_deref());
     let peer_still_member = view_data.peer_still_member;
     let identity_known = view_data.identity_known;
     let can_send = view_data.can_send;
@@ -955,6 +969,9 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         class: "text-[16px] font-semibold text-text",
                         "Direct messages with "
                         span { class: "font-bold", "{peer_label}" }
+                        if let Some(tag) = peer_tag.as_deref() {
+                            {crate::components::members::member_id_tag("dm-thread-peer-id-tag", &peer_label, tag)}
+                        }
                     }
                     button {
                         r#type: "button",
@@ -1024,6 +1041,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                                                         message: m.clone(),
                                                         first: idx == 0,
                                                         author: if m.outgoing { view_data.self_nickname.clone() } else { view_data.peer_nickname.clone() },
+                                                        author_tag: if m.outgoing { view_data.self_tag.clone() } else { view_data.peer_tag.clone() },
                                                         hue: if m.outgoing { view_data.self_hue } else { view_data.peer_hue },
                                                     }
                                                 }
@@ -1116,7 +1134,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         "data-testid": "dm-composer-box",
                         class: "flex items-end gap-0.5 px-1.5 bg-surface border border-border rounded-xl focus-within:border-text-muted transition-colors",
                         textarea {
-                            "aria-label": format!("Direct message to {peer_label}"),
+                            "aria-label": format!("Direct message to {peer_label_text}"),
                             class: "flex-1 px-2 py-2.5 leading-6 bg-transparent border border-transparent text-[15px] text-text placeholder-text-muted focus:outline-hidden resize-none min-h-[44px] max-h-32",
                             placeholder: "Type a direct message...",
                             value: "{draft.read()}",
@@ -1164,7 +1182,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // should be revisited.
                         span { class: "text-[10px] text-text-muted",
                             "Only you and "
-                            span { class: "text-text-secondary font-semibold", "{peer_label}" }
+                            span { class: "text-text-secondary font-semibold", "{peer_label_text}" }
                             " can read these messages."
                         }
                         // Sharing an invite is a SECONDARY action here:
@@ -1227,7 +1245,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                             // collides with no Playwright selector: the specs
                             // match `/share an invite/i` and `/^send invite$/i`,
                             // and this is neither.
-                            "aria-label": "Share invite with {peer_label}",
+                            "aria-label": "Share invite with {peer_label_text}",
                             title: "Send them an invitation to one of your other rooms",
                             onclick: move |_| {
                                 // Writes INVITE_VIA_DM_PICKER behind `defer()`
@@ -1287,7 +1305,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                             id: "dm-confirm-delete-title",
                             class: "text-[16px] font-semibold text-text",
                             "Delete messages from "
-                            span { class: "font-bold", "{peer_label}" }
+                            span { class: "font-bold", "{peer_label_text}" }
                             "?"
                         }
                         p { class: "text-sm text-text-muted",
@@ -1319,6 +1337,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
 #[derive(Clone, PartialEq)]
 struct ViewData {
     peer_nickname: String,
+    /// The peer's member-ID tag when their name collides (freenet/river#1213).
+    peer_tag: Option<String>,
+    /// The local user's member-ID tag when their name collides.
+    self_tag: Option<String>,
     /// The local user's nickname in this room, for the own rows' header.
     self_nickname: String,
     /// Avatar hues under this viewer's salt for the DM's room, or `None`
@@ -1601,7 +1623,14 @@ fn dm_groups(
 /// (`.msg-row`): the avatar and a name + time header on a group's first row,
 /// the time in the gutter on hover after that, and your own rows tinted.
 #[component]
-fn DmRow(message: RenderedDm, first: bool, author: String, hue: Option<u16>) -> Element {
+fn DmRow(
+    message: RenderedDm,
+    first: bool,
+    author: String,
+    /// The author's member-ID tag when their name collides (freenet/river#1213).
+    author_tag: Option<String>,
+    hue: Option<u16>,
+) -> Element {
     // The full stamp on hover; the row shows the time of day, as a room does.
     // Both clamped like the grouping, so a far-future stamp never shows.
     let shown = shown_dm_secs(message.timestamp, unix_now_secs());
@@ -1694,7 +1723,11 @@ fn DmRow(message: RenderedDm, first: bool, author: String, hue: Option<u16>) -> 
             div { class: "min-w-0",
                 if first {
                     div { "data-testid": "dm-group-header", class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
-                        span { class: "text-[15px] font-bold [overflow-wrap:anywhere] {name_class}", "{author}" }
+                        span { class: "text-[15px] font-bold [overflow-wrap:anywhere] {name_class}", "{author}"
+                            if let Some(tag) = author_tag.as_deref() {
+                                {crate::components::members::member_id_tag("dm-author-id-tag", &author, tag)}
+                            }
+                        }
                         span { class: "text-xs text-text-muted tabular-nums", title: "{ts_full}", "{ts_label}" }
                     }
                 }

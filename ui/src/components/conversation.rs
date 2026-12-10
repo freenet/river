@@ -27,6 +27,7 @@ use crate::room_data::{NotificationMode, SendMessageError};
 use crate::util::confusable::{ImpersonationChecker, ImpersonationWarning};
 use crate::util::display_name::display_nickname;
 use crate::util::ecies::unseal_text_or_placeholder;
+use crate::util::name_collision::{tagged, NameTags};
 use crate::util::{
     date_separator_labels, format_utc_as_full_datetime, format_utc_as_local_time,
     get_current_system_time, local_message_date, local_today,
@@ -428,6 +429,9 @@ fn unsigned_message_at(
 pub(crate) struct ReplyContext {
     message_id: MessageId,
     author_name: String,
+    /// The author's member-ID tag when their name collides (freenet/river#1213).
+    /// Display only: the reply's wire snapshot carries `author_name` alone.
+    author_tag: Option<String>,
     content_preview: String,
 }
 
@@ -436,6 +440,11 @@ pub(crate) struct ReplyContext {
 struct MessageGroup {
     author_id: MemberId,
     author_name: String,
+    /// The short member-ID tag shown after the name when another current
+    /// member's name folds to the same one (freenet/river#1213), from
+    /// [`crate::util::name_collision::NameTags`]. Additive: the ⚠ below is
+    /// decided independently.
+    author_tag: Option<String>,
     /// The 🛡 shield to show next to this author's name, or `None` for none.
     /// See [`DeputyBadge`] for the predicate and why visibility and the
     /// "can ban you" wording are separate questions.
@@ -904,14 +913,31 @@ fn group_messages(
     // The room owner, so an author line can tell whether the member it is
     // flagging holds privilege themselves — see `privilege_in_view`.
     owner_id: MemberId,
+    // Member-ID tags for names that collide (freenet/river#1213), built once
+    // per render by `name_tags_for_room`.
+    name_tags: &NameTags<MemberId>,
     clock: MessageClock<'_>,
 ) -> Vec<DisplayItem> {
     let mut items: Vec<DisplayItem> = Vec::new();
     let group_threshold = Duration::from_secs(5 * 60); // 5 minutes
     let reaction_ranks = reaction_order::reaction_ranks_for(messages_state, secrets);
 
+    // Names as shown in mention chips and reply quotes: with their tag when
+    // they collide. The caller's `member_names` stays bare, because the
+    // composer writes names from it into the wire format.
+    let tagged_names: HashMap<MemberId, String>;
+    let member_names = if name_tags.is_empty() {
+        member_names
+    } else {
+        tagged_names = member_names
+            .iter()
+            .map(|(id, name)| (*id, tagged(name, name_tags.get(*id))))
+            .collect();
+        &tagged_names
+    };
     // Inputs to the per-message HTML cache (see MESSAGE_HTML_CACHE). The member
-    // fingerprint is computed once per render, not per message.
+    // fingerprint is computed once per render, not per message, over the
+    // tagged names, so a tag appearing or going re-renders the chips.
     let members_fp = member_names_fingerprint(member_names);
     let mut seen_message_ids: std::collections::HashSet<MessageId> =
         std::collections::HashSet::new();
@@ -941,14 +967,16 @@ fn group_messages(
                 if (message_time - s.last_time).to_std().unwrap_or(Duration::MAX) < event_group_threshold);
             if should_merge {
                 if let Some(DisplayItem::Event(ref mut summary)) = items.last_mut() {
-                    summary.names.push(author_name);
+                    summary
+                        .names
+                        .push(tagged(&author_name, name_tags.get(author_id)));
                     summary.last_time = message_time;
                     summary.last_sent_ms = sent_ms;
                     summary.last_message_id = message_id;
                 }
             } else {
                 items.push(DisplayItem::Event(EventSummary {
-                    names: vec![author_name],
+                    names: vec![tagged(&author_name, name_tags.get(author_id))],
                     id: msg_id_str,
                     last_time: message_time,
                     last_sent_ms: sent_ms,
@@ -987,13 +1015,14 @@ fn group_messages(
             reaction_order::order_reactions(&reactions, reaction_ranks.get(&message_id));
 
         // Resolve the reply quote (if any) against live room state.
-        let reply_strip = resolve_reply_strip(
+        let mut reply_strip = resolve_reply_strip(
             &message.message.content,
             messages_state,
             member_info,
             secrets,
             member_names,
         );
+        tag_reply_author(&mut reply_strip, messages_state, name_tags);
 
         // Look up propagation delay (send time → receive time)
         let receive_delay_secs = get_delay_secs_from(clock.receive_times, &message_id, sent_ms);
@@ -1049,6 +1078,7 @@ fn group_messages(
             items.push(DisplayItem::Messages(MessageGroup {
                 author_id,
                 author_name,
+                author_tag: name_tags.get(author_id).map(str::to_owned),
                 author_badge: deputy_badges.get(&author_id).cloned(),
                 author_impersonation,
                 is_self,
@@ -1065,6 +1095,32 @@ fn group_messages(
     prune_message_html_cache(&seen_message_ids);
 
     items
+}
+
+/// Add the quoted author's member-ID tag to a reply strip's attribution when
+/// their name collides (freenet/river#1213), the same tag their own author
+/// line carries.
+fn tag_reply_author(
+    strip: &mut ReplyStrip,
+    messages_state: &MessagesV1,
+    name_tags: &NameTags<MemberId>,
+) {
+    if name_tags.is_empty() {
+        return;
+    }
+    if let ReplyStrip::Quote {
+        author, target_id, ..
+    } = strip
+    {
+        let tag = messages_state
+            .messages
+            .iter()
+            .find(|m| m.id() == *target_id)
+            .and_then(|m| name_tags.get(m.message.author));
+        if tag.is_some() {
+            *author = tagged(author, tag);
+        }
+    }
 }
 
 /// What a message's time shows, wherever it shows: beside the author's name on
@@ -1341,8 +1397,8 @@ fn value_for_room<K: PartialEq, T: Clone>(cache: &Option<(K, T)>, room: &K) -> O
 }
 
 /// The `message_groups` memo's value: the room's display items, self's member
-/// id, the member names, the impersonation checker, the deputy badges and
-/// the owner's member id. Shared, so the contended-read
+/// id, the member names, the impersonation checker, the deputy badges, the
+/// owner's member id and the member-ID tags for colliding names. Shared, so the contended-read
 /// cache costs a pointer, not a copy of every rendered message.
 type MessageGroupsValue = Rc<(
     Vec<DisplayItem>,
@@ -1351,6 +1407,7 @@ type MessageGroupsValue = Rc<(
     ImpersonationChecker,
     HashMap<MemberId, DeputyBadge>,
     MemberId,
+    std::rc::Rc<NameTags<MemberId>>,
 )>;
 
 /// The two affordances the no-room screen must offer in EVERY load state
@@ -2255,6 +2312,13 @@ pub fn Conversation() -> Element {
                 // room with no displayable messages never reached that read
                 // and so did not subscribe; now it does. Harmless, and
                 // noted so the claim is not overstated.)
+                // Member-ID tags for colliding names (freenet/river#1213),
+                // once per pass like the badges.
+                let name_tags = crate::util::name_collision::name_tags_for_room(
+                    room_state,
+                    &key,
+                    &room_data.secrets,
+                );
                 let receive_times = crate::components::app::receive_times::RECEIVE_TIMES.read();
                 let mut groups = group_messages(
                     &room_state.recent_messages,
@@ -2265,6 +2329,7 @@ pub fn Conversation() -> Element {
                     &deputy_badges,
                     &impersonation,
                     owner_id,
+                    &name_tags,
                     MessageClock {
                         receive_times: &receive_times,
                         // One "now" for the whole pass. Only reached by
@@ -2315,6 +2380,7 @@ pub fn Conversation() -> Element {
                     impersonation,
                     deputy_badges,
                     owner_id,
+                    name_tags,
                 )));
             }
             None
@@ -2601,7 +2667,7 @@ pub fn Conversation() -> Element {
     let on_mobile_action = use_callback(
         move |(action, row, message): (MobileAction, String, MessageId)| {
             let groups = message_groups.peek();
-            let Some((items, _, member_names, _, _, _)) = groups.as_deref() else {
+            let Some((items, _, member_names, _, _, _, _)) = groups.as_deref() else {
                 return;
             };
             let Some((group, msg)) = items.iter().find_map(|item| match item {
@@ -2622,6 +2688,7 @@ pub fn Conversation() -> Element {
                             ReplyContext {
                                 message_id: msg.message_id.clone(),
                                 author_name: group.author_name.clone(),
+                                author_tag: group.author_tag.clone(),
                                 content_preview: reply_preview(&msg.content_text, member_names),
                             },
                         ));
@@ -2635,7 +2702,12 @@ pub fn Conversation() -> Element {
                 }
                 MobileAction::BanNewcomer if group.can_ban_newcomer => {
                     if let Some(room) = CURRENT_ROOM.peek().owner_key {
-                        newcomer_ban::request_ban(room, group.author_id, group.author_name.clone());
+                        // Tagged, so two newcomers sharing a name are told apart (#1213).
+                        newcomer_ban::request_ban(
+                            room,
+                            group.author_id,
+                            tagged(&group.author_name, group.author_tag.as_deref()),
+                        );
                     }
                 }
                 MobileAction::Edit | MobileAction::Delete | MobileAction::BanNewcomer => {}
@@ -3022,6 +3094,7 @@ pub fn Conversation() -> Element {
                                     impersonation,
                                     deputy_badges,
                                     owner_id,
+                                    name_tags,
                                 )) => {
                                     // Render only the tail the reader has asked
                                     // for. Slicing BEFORE the clone is the
@@ -3078,6 +3151,7 @@ pub fn Conversation() -> Element {
                                     let member_names = Rc::new(member_names.clone());
                                     let impersonation = impersonation.clone();
                                     let deputy_badges = deputy_badges.clone();
+                                    let name_tags = name_tags.clone();
                                     // This viewer's avatar hue for each author in the
                                     // rendered range, under the room's salt. No salt
                                     // (the viewer's seed not read yet, or unreadable)
@@ -3206,11 +3280,13 @@ pub fn Conversation() -> Element {
                                                 let member_names = member_names.clone();
                                                 let impersonation = impersonation.clone();
                                                 let deputy_badges = deputy_badges.clone();
+                                                let name_tags = name_tags.clone();
                                                 let author_hues = author_hues.clone();
                                                 move |row| {
                                                 let member_names = member_names.clone();
                                                 let impersonation = impersonation.clone();
                                                 let deputy_badges = deputy_badges.clone();
+                                                let name_tags = name_tags.clone();
                                                 match row {
                                                     DisplayRow::DateSeparator { key, label } => rsx! {
                                                         // A hairline with the label (`.msg-day`).
@@ -3298,6 +3374,7 @@ pub fn Conversation() -> Element {
                                                                 impersonation: impersonation,
                                                                 deputy_badges: deputy_badges,
                                                                 owner_id: owner_id,
+                                                                name_tags: name_tags,
                                                                 max_message_size: edit_max_size,
                                                                 is_private: edit_is_private,
                                                                 edit_trigger: edit_trigger,
@@ -3445,7 +3522,7 @@ pub fn Conversation() -> Element {
             {
                 // Find user's most recent message for up-arrow-to-edit
                 let request_edit_last = move |_| {
-                    if let Some((groups, _, _, _, _, _)) = message_groups.read().as_deref() {
+                    if let Some((groups, _, _, _, _, _, _)) = message_groups.read().as_deref() {
                         for item in groups.iter().rev() {
                             if let DisplayItem::Messages(group) = item {
                                 if group.is_self {
@@ -3582,6 +3659,13 @@ pub fn Conversation() -> Element {
                                     .collect();
                                 mention_members
                                     .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                                // Tags for the autocomplete rows whose names collide
+                                // (freenet/river#1213).
+                                let composer_name_tags = crate::util::name_collision::name_tags_for_room(
+                                    &room_data.room_state,
+                                    &room_data.owner_vk,
+                                    &room_data.secrets,
+                                );
                                 rsx! {
                                     // Only for a newcomer in an open room: what the
                                     // 2-message limit is, and which of their own
@@ -3596,6 +3680,7 @@ pub fn Conversation() -> Element {
                                         max_message_size: max_msg_size,
                                         is_private: room_is_private,
                                         members: mention_members,
+                                        name_tags: composer_name_tags,
                                     }
                                 }
                             },
@@ -4262,6 +4347,7 @@ fn reactions_by_emoji(
     impersonation: &ImpersonationChecker,
     owner_id: MemberId,
     deputy_badges: &HashMap<MemberId, DeputyBadge>,
+    name_tags: &NameTags<MemberId>,
 ) -> Vec<RowReaction> {
     order
         .iter()
@@ -4291,6 +4377,13 @@ fn reactions_by_emoji(
                             owner_id,
                             deputy_badges,
                         )
+                    };
+                    // The tag is added after the ⚠ check, which must see
+                    // the bare name.
+                    let name = if is_you {
+                        name
+                    } else {
+                        tagged(&name, name_tags.get(*reactor_id))
                     };
                     Reactor {
                         name,
@@ -4407,6 +4500,9 @@ fn MessageGroupComponent(
     impersonation: ImpersonationChecker,
     deputy_badges: HashMap<MemberId, DeputyBadge>,
     owner_id: MemberId,
+    /// Member-ID tags for colliding names (freenet/river#1213). Holds only the
+    /// tagged members, so it is small to clone and compare.
+    name_tags: std::rc::Rc<NameTags<MemberId>>,
     /// Room max message size in ENCODED content bytes — bounds the edit
     /// action body (`RoomMessageBody::measure_edit`), not the raw text.
     max_message_size: usize,
@@ -4632,6 +4728,7 @@ fn MessageGroupComponent(
                             &impersonation,
                             owner_id,
                             &deputy_badges,
+                            &name_tags,
                         );
                         // The reader's own reaction on it. No known identity
                         // means none is ours, so nothing is highlighted and
@@ -4726,6 +4823,21 @@ fn MessageGroupComponent(
                                                 title: "Member ID: {author_id}",
                                                 onclick: open_author_info,
                                                 "{group.author_name}"
+                                            }
+                                            // Member-ID tag when another member's name
+                                            // looks the same (freenet/river#1213). Beside
+                                            // the name, not in it, as in the member list.
+                                            // The wrapper is a fixed 20px line box at the
+                                            // top of the row, so the tag's smaller mono
+                                            // face keeps the name's baseline without
+                                            // growing the author line. Baseline-aligned,
+                                            // it grew the line by up to 3px; without the
+                                            // fixed height, a fallback mono font still
+                                            // grew it by 0.6px on Android.
+                                            if let Some(tag) = group.author_tag.as_deref() {
+                                                span { class: "self-start h-5 leading-5",
+                                                    {crate::components::members::member_id_tag("message-author-id-tag", &group.author_name, tag)}
+                                                }
                                             }
                                             // Role tags. The owner tag reads the room's
                                             // owner id, the same fact as the member
@@ -4910,6 +5022,7 @@ fn MessageGroupComponent(
                                                                     input_id: edit_id.clone(),
                                                                     listbox_id: edit_listbox_id.clone(),
                                                                     mention: edit_mention,
+                                                                    name_tags: name_tags.clone(),
                                                                     on_pick: move |i| mention::apply_mention_selection(
                                                                         pick_id.clone(),
                                                                         edit_text,
@@ -5206,15 +5319,20 @@ fn MessageGroupComponent(
                                         let reply_preview_source = msg.content_text.clone();
                                         let reply_preview_names = preview_names.clone();
                                         let reply_author_name = group.author_name.clone();
-                                        let ban_author_name = group.author_name.clone();
+                                        let reply_author_tag = group.author_tag.clone();
+                                        // The author's name with their member-ID tag, so
+                                        // a screen reader and the ban dialog tell two
+                                        // members sharing a name apart (#1213).
+                                        let shown_author =
+                                            tagged(&group.author_name, group.author_tag.as_deref());
+                                        let ban_author_name = shown_author.clone();
                                         let reply_aria_label = message_action_label(
                                             "Reply",
                                             "to",
-                                            &group.author_name,
+                                            &shown_author,
                                             &msg.accessible_snippet,
                                         );
-                                        let ban_aria_label =
-                                            ban_newcomer_label(&group.author_name);
+                                        let ban_aria_label = ban_newcomer_label(&shown_author);
                                         let edit_aria_label = own_message_action_label(
                                             "Edit message",
                                             &msg.accessible_snippet,
@@ -5544,6 +5662,7 @@ fn MessageGroupComponent(
                                                             let ctx = ReplyContext {
                                                                 message_id: msg_id_for_reply.clone(),
                                                                 author_name: reply_author_name.clone(),
+                                                                author_tag: reply_author_tag.clone(),
                                                                 content_preview: reply_preview(
                                                                     &reply_preview_source,
                                                                     &reply_preview_names,
@@ -7371,11 +7490,177 @@ mod group_messages_clock_tests {
             // about the clock, and an empty checker keeps them about only that.
             &ImpersonationChecker::default(),
             me,
+            &crate::util::name_collision::NameTags::default(),
             MessageClock {
                 receive_times,
                 fallback_now,
             },
         )
+    }
+
+    /// freenet/river#1213: two authors whose names fold together both get a
+    /// member-ID tag on their author line, a mention chip naming one of them
+    /// carries it, and the event summary does too. A third author with a
+    /// unique name gets none.
+    #[test]
+    fn colliding_author_names_carry_member_id_tags() {
+        use crate::util::name_collision::NameTags;
+        let owner = signing_key(70);
+        let owner_id = member_id_of(&owner);
+        let (a, b, c) = (signing_key(71), signing_key(72), signing_key(73));
+        let now = Utc::now();
+        let mut mention = message_at(owner_id, &b, now + chrono::Duration::minutes(10));
+        mention = AuthorizedMessageV1::new(
+            MessageV1 {
+                content: RoomMessageBody::public(format!(
+                    "hi {}",
+                    river_core::mention::encode_mention(member_id_of(&a), "Alice")
+                )),
+                ..mention.message
+            },
+            &b,
+        );
+        let messages = state(vec![
+            message_at(owner_id, &a, now),
+            mention,
+            message_at(owner_id, &c, now + chrono::Duration::minutes(20)),
+        ]);
+        let mut member_info = info(&a, "Alice");
+        member_info
+            .member_info
+            .extend(info(&b, "ALICE").member_info);
+        member_info
+            .member_info
+            .extend(info(&c, "Carol").member_info);
+        let names: HashMap<MemberId, String> = [
+            (member_id_of(&a), "Alice".to_string()),
+            (member_id_of(&b), "ALICE".to_string()),
+            (member_id_of(&c), "Carol".to_string()),
+        ]
+        .into();
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, Some(n.as_str()))),
+            |id: MemberId| crate::util::name_collision::member_id_text(id.0 .0),
+        );
+        let receive_times = ReceiveTimes::default();
+        let items = group_messages(
+            &messages,
+            &member_info,
+            Some(member_id_of(&c)),
+            &HashMap::new(),
+            &names,
+            &HashMap::new(),
+            &ImpersonationChecker::default(),
+            owner_id,
+            &tags,
+            MessageClock {
+                receive_times: &receive_times,
+                fallback_now: now,
+            },
+        );
+        let groups: Vec<&MessageGroup> = items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Messages(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        let tag_of = |sk: &SigningKey| {
+            groups
+                .iter()
+                .find(|g| g.author_id == member_id_of(sk))
+                .expect("a group per author")
+                .author_tag
+                .clone()
+        };
+        let (ta, tb) = (tag_of(&a), tag_of(&b));
+        assert!(
+            ta.is_some() && tb.is_some(),
+            "both colliding authors are tagged"
+        );
+        assert_ne!(ta, tb);
+        assert_eq!(tag_of(&c), None, "a unique name is not tagged");
+        let chip_html = &groups
+            .iter()
+            .find(|g| g.author_id == member_id_of(&b))
+            .unwrap()
+            .messages[0]
+            .content_html;
+        assert!(
+            chip_html.contains(&format!("Alice · {}", ta.unwrap())),
+            "the mention chip names Alice with her tag: {chip_html}"
+        );
+    }
+
+    /// freenet/river#1213: one person with two identities (two devices, or two
+    /// joins) under one name is a legitimate case, as the reporter's was. Both
+    /// author lines get a neutral member-ID tag and neither is marked as an
+    /// impostor: the ⚠ stays for a name that resembles the owner's or a
+    /// deputy's, which this one does not. The checker here protects the owner
+    /// for real, so a ⚠ could fire if the tag path raised one.
+    #[test]
+    fn one_person_with_two_identities_gets_neutral_tags_and_no_warning() {
+        use crate::util::confusable::{ProtectedName, ProtectedRole};
+        use crate::util::name_collision::NameTags;
+        let owner = signing_key(80);
+        let owner_id = member_id_of(&owner);
+        let (laptop, phone) = (signing_key(81), signing_key(82));
+        let now = Utc::now();
+        let messages = state(vec![
+            message_at(owner_id, &laptop, now),
+            message_at(owner_id, &phone, now + chrono::Duration::minutes(10)),
+        ]);
+        let mut member_info = info(&laptop, "Moralchad");
+        member_info
+            .member_info
+            .extend(info(&phone, "Moralchad").member_info);
+        let names: HashMap<MemberId, String> = [
+            (member_id_of(&laptop), "Moralchad".to_string()),
+            (member_id_of(&phone), "Moralchad".to_string()),
+            (owner_id, "Room Owner".to_string()),
+        ]
+        .into();
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, Some(n.as_str()))),
+            |id: MemberId| crate::util::name_collision::member_id_text(id.0 .0),
+        );
+        let checker = ImpersonationChecker::new(vec![ProtectedName::new(
+            ProtectedRole::Owner,
+            "Room Owner",
+            owner_id,
+        )]);
+        let receive_times = ReceiveTimes::default();
+        let items = group_messages(
+            &messages,
+            &member_info,
+            Some(owner_id),
+            &HashMap::new(),
+            &names,
+            &HashMap::new(),
+            &checker,
+            owner_id,
+            &tags,
+            MessageClock {
+                receive_times: &receive_times,
+                fallback_now: now,
+            },
+        );
+        let groups: Vec<&MessageGroup> = items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Messages(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups.len(), 2, "one group per identity");
+        for g in &groups {
+            assert!(g.author_tag.is_some(), "both identities are tagged");
+            assert!(
+                g.author_impersonation.is_none(),
+                "neither identity is marked as an impostor"
+            );
+        }
+        assert_ne!(groups[0].author_tag, groups[1].author_tag);
     }
 
     /// A room whose local identity is unknown must still render its history.
@@ -7413,6 +7698,7 @@ mod group_messages_clock_tests {
             &HashMap::new(),
             &ImpersonationChecker::default(),
             owner_id,
+            &crate::util::name_collision::NameTags::default(),
             MessageClock {
                 receive_times: &receive_times,
                 fallback_now: now,
@@ -7427,6 +7713,7 @@ mod group_messages_clock_tests {
             &HashMap::new(),
             &ImpersonationChecker::default(),
             owner_id,
+            &crate::util::name_collision::NameTags::default(),
             MessageClock {
                 receive_times: &receive_times,
                 fallback_now: now,
@@ -7977,6 +8264,7 @@ mod group_messages_clock_tests {
                 &HashMap::new(),
                 &ImpersonationChecker::default(),
                 owner_id,
+                &crate::util::name_collision::NameTags::default(),
                 MessageClock {
                     receive_times: &receive_times,
                     fallback_now: base,

@@ -35,6 +35,9 @@ pub struct Candidate {
     pub name: String,
     /// Another listed member has the same name (ignoring case), so the row shows the member id.
     pub duplicate: bool,
+    /// The member's ID tag when another current member's name looks the same
+    /// (freenet/river#1213): the row shows it, as every other name surface does.
+    pub tag: Option<String>,
 }
 
 /// If the caret sits in an `@query` (an `@` at the start of a word, no whitespace between it and
@@ -92,6 +95,7 @@ pub fn candidates(members: &[Member], me: u32, query: &str) -> Vec<Candidate> {
             uid: m.uid.clone(),
             id: m.id,
             duplicate: counts[&lower] > 1,
+            tag: m.tag.clone(),
             name: shown,
         })
         .collect()

@@ -228,6 +228,20 @@ fn tidy(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// [`tidy`] for a name that may end in its member-ID tag (`Ravon · 6TYP`, freenet/river#1213):
+/// the name is cut to `max` and the tag is kept whole after it, so a long name does not lose
+/// the part that tells it from another member's. A tagged name ends in its tag, so the last
+/// separator starts it. A name that holds the separator but has no tag (`Mr · Smith`) is cut
+/// at that separator instead, and its tail is left whole: it is still bounded by the nickname
+/// length limit.
+fn tidy_tagged(shown: &str, max: usize) -> String {
+    use crate::chat::name_tags::NAME_TAG_SEPARATOR;
+    match shown.rsplit_once(NAME_TAG_SEPARATOR) {
+        Some((name, tag)) => format!("{}{NAME_TAG_SEPARATOR}{tag}", tidy(name, max)),
+        None => tidy(shown, max),
+    }
+}
+
 /// The messages in `new` that were not in `old`, one [`Arrival`] per room.
 ///
 /// A message counts when its key is new in a room that was in `old`, it is not yours and not
@@ -284,7 +298,7 @@ pub fn arrivals(
             mention: shown.md.contains(&chip),
             for_me_count: fresh.iter().filter(|m| room.is_for_me(m)).count(),
             message_key: shown.key.clone(),
-            author: tidy(room.nickname(shown.author), AUTHOR_CHARS),
+            author: tidy_tagged(&room.shown_name(shown.author), AUTHOR_CHARS),
             text: tidy(&shown.text, BODY_CHARS),
             quiet: false,
         });
@@ -703,7 +717,7 @@ pub fn dm_arrival(d: &crate::chat::DmArrival, previews: bool) -> Arrival {
         for_me_count: d.count,
         message_key: d.key.clone(),
         author: if previews {
-            tidy(&d.peer_name, AUTHOR_CHARS)
+            tidy_tagged(&d.peer_name, AUTHOR_CHARS)
         } else {
             String::new()
         },
@@ -2378,5 +2392,53 @@ mod tests {
         assert_eq!(got[0].count, 2);
         assert_eq!(got[0].message_key, "fresh-1");
         assert_eq!(got[0].text, "fresh 1");
+    }
+
+    /// freenet/river#1213: a long author name is cut before its member-ID tag is added, so
+    /// the tag that tells it from another member's survives the length limit.
+    #[test]
+    fn a_long_name_keeps_its_tag_in_a_notification() {
+        let long = "Bartholomew-Alexander-Montgomery-Featherstonehaugh";
+        assert!(long.chars().count() > AUTHOR_CHARS);
+        let mut before = crate::chat::example::data().rooms;
+        let author = {
+            let r = &mut before[0];
+            let author = r.members.iter().find(|m| m.id != r.me).unwrap().id;
+            let m = r.members.iter_mut().find(|m| m.id == author).unwrap();
+            m.nickname = long.to_owned();
+            m.tag = Some("6TYP".to_owned());
+            author
+        };
+        let mut after = before.clone();
+        let mut m = after[0].messages.last().unwrap().clone();
+        m.key = "fresh".into();
+        m.id += 1;
+        m.author = author;
+        m.text = "hi".into();
+        m.md = "hi".into();
+        m.pending = None;
+        after[0].messages.push(m);
+        let got = arrivals(&before, &after, &|_| NotificationMode::All);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].author.ends_with(" · 6TYP"), "{}", got[0].author);
+        assert!(got[0].author.contains('…'), "the name itself was cut");
+        // A direct message's peer name arrives already tagged and is cut the same way.
+        let d = crate::chat::DmArrival {
+            room: "r".into(),
+            peer_key: "5".into(),
+            peer_name: format!("{long} · 6TYP"),
+            count: 1,
+            key: "k".into(),
+            preview: "hi".into(),
+        };
+        assert!(dm_arrival(&d, true).author.ends_with(" · 6TYP"));
+        assert!(tidy_tagged("Short", AUTHOR_CHARS) == "Short");
+        // A name that imitates a tag ("<long> · Q7AB") is cut as a whole: the real tag is the
+        // last one, so it is the one kept (a `split_once` would keep "Q7AB · 6TYP").
+        let forged = format!("{long} \u{b7} Q7AB");
+        assert_eq!(
+            tidy_tagged(&format!("{forged} \u{b7} 6TYP"), AUTHOR_CHARS),
+            format!("{} \u{b7} 6TYP", tidy(&forged, AUTHOR_CHARS)),
+        );
     }
 }

@@ -165,19 +165,22 @@ test.describe("Invite-via-DM picker (structured-Invite variant)", () => {
     // title still read member A's name here.
     const titleB = await openPickerAndReadTitle(page, nonSelf.nth(1));
 
-    // The picker title is the unsealed nickname; a member row's name span
-    // holds "<nickname>", so it always starts with that
-    // member's own title. These assertions pin each title to the member
-    // it was opened for — with the bug, titleB held member A's name and
-    // `textB.startsWith(titleB)` was false. (A row text can't
-    // start with a *different* member's nickname unless one nickname is a
-    // PREFIX of another. Since #494 the fixture deliberately contains two
-    // confusable names, but `confusable_variant` substitutes a character
-    // rather than appending, so they are the same length and neither is a
-    // prefix of the other — this still implicitly proves titleA ≠ titleB.)
+    // The picker title is the member's nickname, followed by their member-ID
+    // tag when another member's name looks the same (#1213); a member row's
+    // name span holds the bare nickname, so each title starts with its own
+    // member's row text. These assertions pin each title to the member it
+    // was opened for: with the bug, titleB held member A's name and
+    // `titleB.startsWith(textB)` was false. (A title can't start with a
+    // *different* member's nickname unless one nickname is a PREFIX of
+    // another. Since #494 the fixture deliberately contains two confusable
+    // names, but `confusable_variant` substitutes a character rather than
+    // appending, so they are the same length and neither is a prefix of the
+    // other; this still implicitly proves titleA != titleB.)
     expect(titleA.length).toBeGreaterThan(0);
-    expect(textA.startsWith(titleA)).toBeTruthy();
-    expect(textB.startsWith(titleB)).toBeTruthy();
+    expect(textA.length, "premise: member A's row has a name").toBeGreaterThan(0);
+    expect(textB.length, "premise: member B's row has a name").toBeGreaterThan(0);
+    expect(titleA.startsWith(textA)).toBeTruthy();
+    expect(titleB.startsWith(textB)).toBeTruthy();
   });
 
   // Regression test for the second half of the same fix: `candidates`
