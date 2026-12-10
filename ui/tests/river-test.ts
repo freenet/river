@@ -159,6 +159,10 @@ type RiverTestHooks = {
   // Production room setup. false lists first; true is Retry (register first).
   // This build has no node, so the outgoing send fails.
   reloadRooms(registerFirst: boolean): void;
+  // The identity-import dialog offers Retry after this long on "Loading your rooms" (default 30 s).
+  setImportLoadStallMs(ms: number): void;
+  // The current room-load attempt; Retry, setup and reconnect each begin a new one.
+  loadAttempt(): number;
   // The held load worker settles; the load state is left as it is.
   releaseHeldLoadWorker(): void;
   switchRoom(name: string): void;

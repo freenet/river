@@ -180,7 +180,7 @@ mod tests {
     const GUARDED_EFFECT_SITES: &[(&str, &str)] = &[
         ("app.rs", include_str!("../components/app.rs")),
         (
-            "members.rs ExportIdentityModal",
+            "members.rs ExportIdentityModal and ImportIdentityModal",
             include_str!("../components/members.rs"),
         ),
         (
@@ -330,8 +330,9 @@ mod tests {
 
     #[test]
     fn every_fallible_effect_anchors_before_its_first_try_read_and_nudges() {
-        // 14 effects across six files; app.rs has 5, dm_thread_modal.rs 2 (the
-        // DM_DRAFT merge and the DM read rule), members.rs 1, conversation.rs 4
+        // 15 effects across six files; app.rs has 5, dm_thread_modal.rs 2 (the
+        // DM_DRAFT merge and the DM read rule), members.rs 2 (ExportIdentityModal,
+        // and ImportIdentityModal's stall clock, freenet/river#1219), conversation.rs 4
         // (the room read rule's foreground re-check, the two description
         // overflow effects from freenet/river#718, and the member-panel
         // toggle's reading-row restore), toast.rs 1 (the banner-clearance
@@ -340,7 +341,7 @@ mod tests {
             GUARDED_EFFECT_SITES,
             "use_effect(",
             "freenet/river#559",
-            14,
+            15,
         );
     }
 

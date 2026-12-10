@@ -5691,6 +5691,28 @@ mod tests {
     /// treats an in-flight load worker (`PENDING_LOADS != 0`) AND a migration
     /// journal that is not open as "recovery in progress", so an import can't
     /// be decided while a recovery may still be restoring rooms.
+    /// freenet/river#1219: the interrupted-migration recovery re-run does not
+    /// announce `Migrating` for its own attempt, and the mark stays with that
+    /// attempt: the next one (a reconnect or Retry, which may run a real
+    /// first-load migration) announces it again.
+    #[test]
+    fn recovery_sweep_does_not_announce_migrating() {
+        // No recovery yet this session: every attempt may announce.
+        assert!(migration_may_announce_migrating_core(0, 0));
+        assert!(migration_may_announce_migrating_core(0, 5));
+        // Attempt 5 is the recovery re-run.
+        let latch = 5u32.wrapping_add(1);
+        assert!(!migration_may_announce_migrating_core(latch, 5));
+        assert!(migration_may_announce_migrating_core(latch, 6));
+        assert!(migration_may_announce_migrating_core(latch, 4));
+
+        // Through the real latch. Attempt numbers far from the ones other
+        // tests' load attempts reach, since the statics are process-wide.
+        mark_recovery_sweep(0x7000_0001);
+        assert!(!migration_may_announce_migrating(0x7000_0001));
+        assert!(migration_may_announce_migrating(0x7000_0002));
+    }
+
     #[test]
     fn rooms_recovery_in_progress_tracks_pending_loads_and_the_journal() {
         use crate::components::app::freenet_api::migration_journal::ImportGate;
@@ -11891,6 +11913,39 @@ pub(crate) fn arm_legacy_migration_recovery() -> bool {
     // An interrupted migration means data exists: the marker is wrong.
     super::legacy_sweep_marker::request_fresh_sweep();
     true
+}
+
+/// `attempt + 1` of the load attempt whose legacy sweep is the
+/// interrupted-migration recovery re-run; 0 when none is (freenet/river#1219).
+static RECOVERY_SWEEP_FOR_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+
+/// Record that load attempt `attempt`'s legacy sweep is the recovery re-run,
+/// started after the per-room load already resolved the load state. Called
+/// before the re-run fires, so every legacy answer it brings sees the mark.
+pub(crate) fn mark_recovery_sweep(attempt: u32) {
+    RECOVERY_SWEEP_FOR_ATTEMPT.store(attempt.wrapping_add(1), Ordering::Relaxed);
+}
+
+/// Whether a legacy migration on behalf of load attempt `attempt` may announce
+/// `Migrating`. Not during the recovery re-run (freenet/river#1219): that
+/// re-run starts after the per-room load resolved the state, and `Migrating`
+/// returns to `Loaded` only when the re-run merges a live room. One that
+/// merges none (every listed legacy slot empty, or every room tombstoned)
+/// would leave `Migrating` up, or the backstop would turn it into a
+/// `LoadFailed` with no recorded failure, and either keeps the identity-import
+/// dialog on "Loading your rooms" for the rest of the session.
+/// `migrate_current_blob_to_per_room(true)` already stays off the load state
+/// for the same reason; this covers the legacy answers the re-run triggers.
+pub(crate) fn migration_may_announce_migrating(attempt: u32) -> bool {
+    migration_may_announce_migrating_core(
+        RECOVERY_SWEEP_FOR_ATTEMPT.load(Ordering::Relaxed),
+        attempt,
+    )
+}
+
+/// The pure core of [`migration_may_announce_migrating`].
+pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u32, attempt: u32) -> bool {
+    recovery_latch != attempt.wrapping_add(1)
 }
 
 /// Fire requests to load rooms from all known legacy delegates, newest

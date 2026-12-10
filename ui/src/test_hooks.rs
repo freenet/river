@@ -2310,6 +2310,26 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // Shorten the identity-import dialog's stall clock (freenet/river#1219),
+    // after which "Loading your rooms" also offers Retry.
+    set_hook(
+        "setImportLoadStallMs",
+        Closure::<dyn FnMut(u32)>::new(move |ms: u32| {
+            crate::components::members::set_import_load_stall_ms_override(u64::from(ms));
+        })
+        .into_js_value(),
+    );
+
+    // The current room-load attempt; every load entry point (setup, reconnect,
+    // Retry) begins a new one.
+    set_hook(
+        "loadAttempt",
+        Closure::<dyn FnMut() -> u32>::new(
+            crate::components::app::chat_delegate::current_load_attempt,
+        )
+        .into_js_value(),
+    );
+
     set_hook(
         "showToast",
         Closure::<dyn FnMut(String, Option<String>)>::new(
