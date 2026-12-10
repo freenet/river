@@ -58,6 +58,14 @@ pub const MIN_TAG_LEN: usize = 4;
 pub const NAME_TAKEN_WARNING: &str = "Someone in this room already uses this name. \
      Others will see a short ID next to both names.";
 
+/// Shown once an invitation join goes ahead under a name that folds to one
+/// another current member already uses. The invitation's nickname prompt
+/// cannot warn, because the room's members are unknown until the room is
+/// fetched.
+pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses the name \
+     you joined with. Others will see a short ID next to both names. You can \
+     change your name in your member info.";
+
 /// The tooltip on a tag, saying what it is and why it is there.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";

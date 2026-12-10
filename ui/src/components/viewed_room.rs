@@ -319,14 +319,30 @@ struct Line {
     /// the window is full and an arrival replaces the oldest.
     id: String,
     author: String,
+    /// The author's member-ID tag when their name collides (freenet/river#1213).
+    author_tag: Option<String>,
     when: String,
     html: String,
+}
+
+/// The member-ID tags for a viewed room's colliding names (freenet/river#1213),
+/// as a member of the room would see them. None before the owner is known.
+fn viewed_name_tags(
+    state: &ChatRoomStateV1,
+    owner_vk: Option<&VerifyingKey>,
+) -> crate::util::name_collision::NameTags<MemberId> {
+    owner_vk
+        .map(|owner| crate::util::name_collision::name_tags_for_room(state, owner, &HashMap::new()))
+        .unwrap_or_default()
 }
 
 /// The shown messages, oldest first: public text only, as the room's actions
 /// (edits, deletions) leave it. Nicknames pass through the same sanitiser the
 /// member's own view uses.
-fn lines(state: &ChatRoomStateV1) -> Vec<Line> {
+fn lines(
+    state: &ChatRoomStateV1,
+    tags: &crate::util::name_collision::NameTags<MemberId>,
+) -> Vec<Line> {
     let no_secrets = HashMap::new();
     state
         .recent_messages
@@ -349,6 +365,7 @@ fn lines(state: &ChatRoomStateV1) -> Vec<Line> {
             Some(Line {
                 id: format!("{:?}:{ms}:{}", m.message.author, text.len()),
                 author,
+                author_tag: tags.get(m.message.author).map(str::to_owned),
                 when: crate::util::format_utc_as_full_datetime(ms),
                 html: crate::components::conversation::message_to_html(&text),
             })
@@ -364,26 +381,33 @@ fn short_id(id: MemberId) -> String {
 /// The people in the room as its member list shows them: the owner first, then
 /// the members, by nickname. Provisional (message-only) authors are not listed,
 /// as in a joined room's list.
-fn member_names(state: &ChatRoomStateV1, owner_vk: Option<&VerifyingKey>) -> Vec<String> {
+///
+/// Each name comes with its member-ID tag when it collides (freenet/river#1213).
+fn member_names(
+    state: &ChatRoomStateV1,
+    owner_vk: Option<&VerifyingKey>,
+) -> Vec<(String, Option<String>)> {
     let no_secrets = HashMap::new();
+    let tags = viewed_name_tags(state, owner_vk);
     let name_of = |id: MemberId| {
-        state
+        let name = state
             .member_info
             .canonical(id)
             .map(|mi| display_nickname(&mi.member_info.preferred_nickname, &no_secrets))
-            .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string())
+            .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string());
+        (name, tags.get(id).map(str::to_owned))
     };
     let mut names = Vec::new();
     if let Some(owner) = owner_vk {
         names.push(name_of(MemberId::from(*owner)));
     }
-    let mut rest: Vec<String> = state
+    let mut rest: Vec<(String, Option<String>)> = state
         .members
         .members
         .iter()
         .map(|m| name_of(m.member.id()))
         .collect();
-    rest.sort_by_key(|n| n.to_lowercase());
+    rest.sort_by_key(|(n, _)| n.to_lowercase());
     names.extend(rest);
     names
 }
@@ -442,7 +466,7 @@ pub fn ViewedMemberList() -> Element {
             ul {
                 "data-testid": "member-list",
                 class: "flex-1 px-2 py-2 space-y-0.5 overflow-y-auto min-h-0",
-                for (i, name) in names.into_iter().enumerate() {
+                for (i, (name, tag)) in names.into_iter().enumerate() {
                     li {
                         key: "{i}",
                         "data-testid": "viewed-room-member",
@@ -453,6 +477,9 @@ pub fn ViewedMemberList() -> Element {
                             "{crate::components::conversation::avatar::initials(&name)}"
                         }
                         span { class: "truncate min-w-0", "{name}" }
+                        if let Some(tag) = tag.as_deref() {
+                            span { class: "flex-shrink-0", {crate::components::members::member_id_tag("viewed-room-member-id-tag", tag)} }
+                        }
                     }
                 }
             }
@@ -632,7 +659,7 @@ fn PublicRoomView(
         .map(|d| d.to_string_lossy())
         .filter(|d| !d.is_empty());
     let note = composer_note(&state);
-    let rows = lines(&state);
+    let rows = lines(&state, &viewed_name_tags(&state, owner_vk.as_ref()));
     let can_join = offers_join(&state);
     let member_count = member_names(&state, owner_vk.as_ref()).len();
     crate::util::signal_guard::anchor();
@@ -757,7 +784,11 @@ fn PublicRoomView(
                         }
                         div { class: "msg-content relative min-w-0",
                             div { class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
-                                span { class: "text-[15px] font-bold text-text", "{line.author}" }
+                                span { class: "text-[15px] font-bold text-text", "{line.author}"
+                                    if let Some(tag) = line.author_tag.as_deref() {
+                                        {crate::components::members::member_id_tag("viewed-room-author-id-tag", tag)}
+                                    }
+                                }
                                 span { class: "text-xs text-text-muted", "{line.when}" }
                             }
                             div {
@@ -878,6 +909,38 @@ const NICKNAME_CONTINUE_ID: &str = "viewed-room-nickname-continue-button";
 const NICKNAME_CANCEL_ID: &str = "viewed-room-nickname-cancel-button";
 const NICKNAME_FIELD_ID: &str = "viewed-room-nickname-field";
 
+/// The names the room's current members chose, other than the reader's own:
+/// what the join prompt warns against (freenet/river#1213). Read from the
+/// viewed room's public state for a visitor, or from the reader's own copy of
+/// the room for a member being re-admitted. Empty when neither can be read
+/// for this render, which only drops the warning.
+fn names_in_use(owner_vk: &VerifyingKey) -> Vec<String> {
+    let collect =
+        |state: &ChatRoomStateV1, secrets: &HashMap<u32, [u8; 32]>, me: Option<MemberId>| {
+            crate::util::name_collision::current_member_names(state, owner_vk, secrets)
+                .into_iter()
+                .filter(|(id, _)| Some(*id) != me)
+                .filter_map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        };
+    if let Ok(rooms) = ROOMS.try_read() {
+        if let Some(room) = rooms.map.get(owner_vk) {
+            return collect(&room.room_state, &room.secrets, room.self_member_id());
+        }
+    }
+    match VIEWED_ROOM.try_read() {
+        Ok(viewed) => match viewed.as_ref() {
+            Some(ViewedRoom {
+                owner_vk: Some(o),
+                status: ViewedRoomStatus::Public(state),
+                ..
+            }) if o == owner_vk => collect(state, &HashMap::new(), None),
+            _ => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
 /// What a confirmed name means: the default itself, or nothing, is "no
 /// choice", so the join keeps whatever default its own key gives.
 fn name_choice(default: &str, typed: &str) -> Option<String> {
@@ -893,7 +956,15 @@ fn name_choice(default: &str, typed: &str) -> Option<String> {
 /// with the generated default. Continue or Enter keeps what is in the box;
 /// Escape keeps the default. It never holds up the proof of work.
 #[component]
-fn NicknamePrompt(default: String, on_done: EventHandler<NameAnswer>) -> Element {
+fn NicknamePrompt(
+    default: String,
+    on_done: EventHandler<NameAnswer>,
+    /// The names other current members of the room chose (`names_in_use`):
+    /// a name that folds to one of them gets a warning, never a block
+    /// (freenet/river#1213).
+    #[props(default)]
+    taken: Vec<String>,
+) -> Element {
     let mut nickname = use_signal({
         let default = default.clone();
         move || default
@@ -906,6 +977,11 @@ fn NicknamePrompt(default: String, on_done: EventHandler<NameAnswer>) -> Element
     let has_emoji = contains_hidden_chars(&nickname.read());
     let too_long = nickname.read().len() > river_core::room_state::member_info::NICKNAME_CEILING;
     let disabled = invitation_accept_disabled(&nickname.read(), None);
+    let name_taken = crate::util::name_collision::name_taken_by_another(
+        &nickname.read(),
+        None::<usize>,
+        taken.iter().enumerate().map(|(i, n)| (i, Some(n.as_str()))),
+    );
     rsx! {
         div {
             // The layer scrolls and the dialog centres with `m-auto`, which
@@ -1010,6 +1086,14 @@ fn NicknamePrompt(default: String, on_done: EventHandler<NameAnswer>) -> Element
                         if too_long {
                             p { class: "mt-1 text-xs text-danger", role: "alert",
                                 "That display name is too long."
+                            }
+                        }
+                        if name_taken {
+                            p {
+                                "data-testid": "viewed-room-nickname-taken-warning",
+                                class: "mt-1 text-xs text-warning-text",
+                                role: "status",
+                                "{crate::util::name_collision::NAME_TAKEN_WARNING}"
                             }
                         }
                         p { class: "mt-2 text-xs text-text-muted",
@@ -1305,7 +1389,7 @@ pub(crate) fn JoinComposer(
 
     rsx! {
         if let Some(default) = nick_prompt.read().clone() {
-            NicknamePrompt { default, on_done: on_nickname }
+            NicknamePrompt { default, on_done: on_nickname, taken: names_in_use(&owner_vk) }
         }
         div { class: "px-4 py-3 border-t border-border",
             for (i, text) in pending.into_iter().enumerate() {
