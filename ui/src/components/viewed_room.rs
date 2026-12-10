@@ -487,6 +487,27 @@ pub fn ViewedMemberList() -> Element {
     }
 }
 
+/// Whether [`ViewedRailRow`] is showing a row. The rail's "No rooms yet" panel
+/// counts saved rooms only, so it checks this to avoid contradicting a viewed
+/// room listed right below it. An unreadable signal reads as `false`.
+pub(crate) fn viewed_rail_row_shown() -> bool {
+    crate::util::signal_guard::anchor();
+    match VIEWED_ROOM.try_read() {
+        Ok(v) => matches!(
+            &*v,
+            Some(ViewedRoom {
+                owner_vk: Some(_),
+                status: ViewedRoomStatus::Public(_),
+                ..
+            })
+        ),
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            false
+        }
+    }
+}
+
 /// The viewed room's row in the room rail: shown while the room is open, never
 /// saved. The x closes it.
 #[component]

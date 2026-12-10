@@ -555,6 +555,9 @@ pub fn RoomList() -> Element {
                             span { class: "text-xs text-text-muted opacity-70", "(one-time step after an update)" }
                         }
                     },
+                    // A room opened from a link is listed below and is not a saved
+                    // room, so "No rooms yet" would contradict it.
+                    RoomListDisplay::Empty if crate::components::viewed_room::viewed_rail_row_shown() => rsx! {},
                     RoomListDisplay::Empty => rsx! {
                         li {
                             key: "{ROOM_LIST_STATE_KEY}",

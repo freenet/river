@@ -849,6 +849,13 @@ pub fn MemberInfoModal() -> Element {
                                             "Share invite"
                                         }
                                     }
+                                    if !share_button_enabled {
+                                        p {
+                                            "data-testid": "member-info-share-invite-hint",
+                                            class: "-mt-2 mb-4 text-xs text-text-muted",
+                                            "Share invite sends an invite to one of your other rooms. Join or create another room to use it."
+                                        }
+                                    }
                                 }
                             }
                         }
