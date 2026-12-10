@@ -67,6 +67,10 @@ type RiverTestHooks = {
   editCurrentRoomPolicyElsewhere(bits: number, epoch: number, close: boolean): boolean;
   // The current room's owner signs new newcomer limits (max_provisional, max_provisional_messages) into its open policy; nothing is cleaned up. False without an owner key or an open policy.
   setCurrentRoomNewcomerLimits(slots: number, messages: number): boolean;
+  // The open fixture room's owner signs this max_members into the current room's config (#1222). False without that key.
+  setCurrentRoomMaxMembers(max: number): boolean;
+  // Sponsorships this page has tried to sign (#1222).
+  sponsorAttempts(): number;
   // `count` newcomers join the current room, each with a message dated `aheadSecs` ahead of now. False if one is refused.
   addFutureNewcomers(count: number, aheadSecs: number): boolean;
   // `count` provisional bans of distinct keys, signed by the owner and dated `agoSecs` ago (negative: ahead), are held by the current room. False without an owner key.

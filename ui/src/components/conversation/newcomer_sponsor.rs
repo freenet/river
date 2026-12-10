@@ -228,7 +228,11 @@ fn refusal_text(why: &sponsor::SponsorRefusal) -> String {
     }
 }
 
+/// How many sponsorships this page has tried to sign (a test hook reads it).
+pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn execute(room: VerifyingKey, target: MemberId, name: String) {
+    ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut result: Result<(), String> = Err("That room is no longer open.".into());
     ROOMS.with_mut(|rooms| {
         if let Some(room_data) = rooms.map.get_mut(&room) {

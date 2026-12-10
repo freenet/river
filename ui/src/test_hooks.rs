@@ -749,6 +749,39 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The open fixture room's owner signs `max_members` into the current room's
+    // configuration (freenet/river#1222: the room "nearly full" for sponsoring).
+    // Nothing is cleaned up. False without the fixture owner key.
+    set_hook(
+        "setCurrentRoomMaxMembers",
+        Closure::<dyn FnMut(u32) -> bool>::new(move |max: u32| {
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = crate::example_data::fixture_owner_sk("open") else {
+                    return;
+                };
+                let mut config = room.room_state.configuration.configuration.clone();
+                config.max_members = max as usize;
+                config.configuration_version += 1;
+                room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // How many sponsorships this page has tried to sign (freenet/river#1222):
+    // a double click must count one.
+    set_hook(
+        "sponsorAttempts",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            crate::components::conversation::newcomer_sponsor::ATTEMPTS
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .into_js_value(),
+    );
+
     // `count` newcomers join the current room, each with a message dated
     // `ahead_secs` seconds AHEAD of now (a clock ahead of ours), through the join
     // path the UI uses. Messages newer than any a newcomer sends now are what makes
