@@ -2471,6 +2471,45 @@ pub const SCENES: &[Scene] = &[
             });
         });
     }),
+    // freenet/river#1213: one person with two identities under one name. Both author lines and
+    // both member rows carry a quiet member-ID tag; neither is marked as an impostor.
+    ("chat-same-name", |s| {
+        use chat::model::{Member, Message, Role};
+        connect(s);
+        s.chat.edit_rooms(|rooms| {
+            let room = &mut rooms[0];
+            let owner = room
+                .members
+                .iter()
+                .find(|m| m.role == Role::Owner)
+                .map(|m| m.id);
+            for (id, text) in [
+                (71, "Morning, this is me on my laptop."),
+                (72, "And this is me again, from my phone."),
+            ] {
+                let mut m = Member::new(id, "Moralchad", Role::Member);
+                m.invited_by = owner;
+                room.members.push(m);
+                let last = room.messages.last();
+                let (mid, time) = (last.map_or(0, |m| m.id) + 1, last.map_or(0, |m| m.time));
+                room.messages.push(Message {
+                    id: mid,
+                    key: format!("same-name-{mid}"),
+                    author: id,
+                    time,
+                    text: text.into(),
+                    source: String::new(),
+                    md: String::new(),
+                    reply_to: None,
+                    reply_gone: false,
+                    reactions: Vec::new(),
+                    edited: false,
+                    pending: None,
+                });
+            }
+            chat::name_tags::tag_members(&mut room.members);
+        });
+    }),
     ("chat-members-search", |s| members_scene(s, Some("an"))),
     ("chat-members-search-none", |s| {
         members_scene(s, Some("zzz"))
@@ -2688,6 +2727,10 @@ pub const SCENES: &[Scene] = &[
     // nickname being typed, with one the room would refuse, on its way to the node, and after
     // the node refused it.
     ("chat-nickname-idle", |s| nickname_scene(s, |_, _| {})),
+    // Typing a name another member uses: an informational notice, not a block (#1213).
+    ("chat-nickname-taken", |s| {
+        nickname_scene(s, |chat, _| chat.nickname.replace_text("jonas"))
+    }),
     ("chat-nickname-editing", |s| {
         nickname_scene(s, |chat, _| chat.nickname.replace_text("Sam"))
     }),
