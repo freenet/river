@@ -10300,3 +10300,122 @@ fn the_join_is_checked_once_the_own_record_arrives_and_only_then() {
         .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_000);
     assert!(!rt.state.chat.join_name_notice(&key));
 }
+
+// Surfaces that show a tagged name (freenet/river#1213), checked as drawn -------------------------
+
+/// Two identities called Moralchad in the first example room, tagged, each with a message; the
+/// second message is also a reply to the first. Returns each one's tag.
+fn two_moralchads(room: &mut super::Room) -> (String, String) {
+    use super::model::{Member, Message, ReplyTo, Role};
+    let owner = room
+        .members
+        .iter()
+        .find(|m| m.role == Role::Owner)
+        .unwrap()
+        .id;
+    let mut time = room.messages.last().map_or(0, |m| m.time);
+    let mut first = 0;
+    for (n, (id, key)) in [(91, "moral-laptop"), (92, "moral-phone")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut m = Member::new(id, "Moralchad", Role::Member);
+        m.invited_by = Some(owner);
+        room.members.push(m);
+        time += 10;
+        let mid = room.messages.last().map_or(0, |m| m.id) + 1;
+        if n == 0 {
+            first = mid;
+        }
+        room.messages.push(Message {
+            id: mid,
+            key: key.into(),
+            author: id,
+            time,
+            text: "hi there".into(),
+            source: String::new(),
+            md: String::new(),
+            reply_to: (n == 1).then(|| ReplyTo {
+                message: first,
+                author: 91,
+                preview: "quoted words".into(),
+            }),
+            reply_gone: false,
+            reactions: Vec::new(),
+            edited: false,
+            pending: None,
+        });
+    }
+    super::name_tags::tag_members(&mut room.members);
+    let tag = |id| room.member(id).unwrap().tag.clone().unwrap();
+    (tag(91), tag(92))
+}
+
+#[test]
+fn the_mention_popup_draws_each_candidates_own_tag() {
+    let mut tags = None;
+    let mut rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    assert_ne!(a, b, "the two candidates are told apart");
+    type_text(&mut rt, "@Moral");
+    let popup = rt.state.chat.mention_popup().expect("the popup is open");
+    assert_eq!(popup.candidates.len(), 2);
+    let drawn = texts(&rt);
+    for tag in [&a, &b] {
+        assert!(
+            drawn.iter().any(|t| t == tag),
+            "the popup draws {tag}: {drawn:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reply_quote_draws_the_quoted_authors_tag() {
+    let mut tags = None;
+    let rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    assert!(
+        shows(&rt, &format!("Moralchad \u{b7} {a}  quoted words")),
+        "{:?}",
+        texts(&rt)
+    );
+    assert!(
+        !shows(&rt, &format!("Moralchad \u{b7} {b}  quoted words")),
+        "the quote names the quoted author, not the replier"
+    );
+}
+
+#[test]
+fn a_search_result_draws_the_authors_tag() {
+    let mut tags = None;
+    let mut rt = node_rooms(|rooms| tags = Some(two_moralchads(&mut rooms[0])));
+    let (a, b) = tags.unwrap();
+    rt.update(|s, _| assert!(s.chat.search_chord()));
+    rt.state
+        .chat
+        .search
+        .as_mut()
+        .unwrap()
+        .query
+        .replace_text("hi there");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("search-row-0").is_some());
+    for tag in [&a, &b] {
+        assert!(
+            shows(&rt, &format!("Moralchad \u{b7} {tag}")),
+            "{tag}: {:?}",
+            texts(&rt)
+        );
+    }
+}
+
+/// The rename notice counts a newcomer who has not written, as the tags do.
+#[test]
+fn renaming_to_a_silent_newcomers_name_shows_the_notice() {
+    let mut rt = own_dialog(|rooms| rooms[0].silent_names.push((777, "Quill".into())));
+    type_nickname(&mut rt, "quill");
+    assert!(rt.find("member-nickname-taken").is_some());
+    type_nickname(&mut rt, "Sam the Second");
+    assert!(rt.find("member-nickname-taken").is_none());
+}
