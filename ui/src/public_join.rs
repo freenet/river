@@ -2150,6 +2150,20 @@ mod tests {
         (data, sk, entry)
     }
 
+    /// freenet/river#1218: a newcomer the room pushed out (their entry pruned,
+    /// #975) is still a newcomer to Export ID, so is told a sponsor is needed
+    /// rather than that the room does not list them.
+    #[test]
+    fn a_pruned_newcomer_is_told_export_waits_for_a_sponsor() {
+        use crate::components::members::{export_identity, ExportOutcome, ExportRefusal};
+        let (data, _, _) = pruned_member();
+        assert!(data.is_pruned_open_member() && !data.is_self_provisional());
+        assert_eq!(
+            export_identity(&data),
+            ExportOutcome::Refused(ExportRefusal::Newcomer)
+        );
+    }
+
     #[test]
     fn a_newcomer_ban_built_by_the_menu_is_kept_by_the_rooms_own_apply() {
         use crate::components::conversation::newcomer_ban::{

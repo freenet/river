@@ -141,10 +141,14 @@ fn an_export_is_refused_without_the_key_or_without_any_membership_record() {
     let mut room = new_room(&e, &w.state, w.key).unwrap();
     // No cached record, and the room state does not hold the member either.
     room.self_authorized_member = None;
-    assert_eq!(
-        export_token(&LiveRoom::new(work::stored(&room))).unwrap_err(),
-        EXPORT_NO_MEMBERSHIP
+    let refused = export_token(&LiveRoom::new(work::stored(&room))).unwrap_err();
+    assert_eq!(refused, EXPORT_NO_MEMBERSHIP);
+    // The words themselves, not only the constant (freenet/river#1218).
+    assert!(
+        refused.contains("does not list you as a member"),
+        "{refused}"
     );
+    assert!(!refused.contains("Try sending a message"), "{refused}");
     // A slot that keeps the key elsewhere has nothing to export.
     let mut keyless = work::stored(&new_room(&e, &w.state, w.key).unwrap());
     keyless.self_sk = None;
@@ -1020,6 +1024,8 @@ fn a_sentence_pasted_as_a_token_is_said_not_to_be_one() {
         "Cannot export: membership data not available. Try sending a message first.",
         "hello there",
         "Hello",
+        // All base58, but far shorter than any token (MIN_BARE_TOKEN_LEN).
+        "Thanks",
     ] {
         let err = parse_token(text).unwrap_err();
         assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
@@ -1046,8 +1052,9 @@ fn a_sentence_pasted_as_a_token_is_said_not_to_be_one() {
 /// The alphabet the check uses is the one the decoder takes, character for character.
 #[test]
 fn the_token_check_uses_the_decoders_alphabet() {
-    for c in (0x21u8..0x7f).map(char::from) {
-        let ours = could_be_identity_token(&c.to_string());
+    // '-' is left out: a line of dashes is read as an armor line, as the decoder reads it.
+    for c in (0x21u8..0x7f).map(char::from).filter(|&c| c != '-') {
+        let ours = could_be_identity_token(&c.to_string().repeat(MIN_BARE_TOKEN_LEN));
         let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
         assert_eq!(ours, theirs, "{c:?}");
     }

@@ -6600,10 +6600,10 @@ mod tests {
             rt.find("export-status").is_some(),
             "says it is preparing the token"
         );
-        assert!(
-            rt.find("export-warning").is_some(),
-            "the private-key warning shows at once"
-        );
+        // freenet/river#1218: nothing about a token, and no Copy, until there is one.
+        assert!(rt.find("export-warning").is_none());
+        assert!(rt.find("export-intro").is_none());
+        assert!(rt.find("export-copy").is_none());
         let (token, _) = identity_token(3, 70);
         let (room, shown) = (open.clone(), token.clone());
         rt.update(move |s, tx| {
@@ -6618,6 +6618,11 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("export-token").is_some());
         assert!(rt.find("export-status").is_none());
+        assert!(
+            rt.find("export-warning").is_some(),
+            "the warning shows with the token"
+        );
+        assert!(rt.find("export-intro").is_some());
         assert_eq!(board.text(), None, "nothing is copied until the user asks");
         press(&mut rt, "export-copy");
         assert_eq!(

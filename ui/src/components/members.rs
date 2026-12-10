@@ -2267,22 +2267,33 @@ pub fn MemberList() -> Element {
 }
 
 /// What Export ID can offer for a room: the token, or why there is none.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ExportOutcome {
+/// `Debug` never shows the token: it is the private key.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ExportOutcome {
     /// The armored identity token. It is the private key.
     Token(String),
     /// No token can be made. The dialog says why and offers nothing to copy.
     Refused(ExportRefusal),
 }
 
+impl std::fmt::Debug for ExportOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportOutcome::Token(_) => f.write_str("Token(<hidden>)"),
+            ExportOutcome::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+        }
+    }
+}
+
 /// Why Export ID has no token for a room (freenet/river#1218).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExportRefusal {
+pub(crate) enum ExportRefusal {
     /// The room's signing key is kept elsewhere, and the token is that key.
     NoSigningKey,
-    /// Joined an open room without an invitation and not yet sponsored. A
-    /// token carries a signed membership record, which a newcomer does not
-    /// have, so there is nothing to export until a member sponsors them.
+    /// Joined an open room without an invitation and not yet sponsored, or
+    /// pushed out of it since (`RoomData::is_self_newcomer`). A token carries
+    /// a signed membership record, which a newcomer does not have, so there is
+    /// nothing to export until a member sponsors them.
     Newcomer,
     /// No membership record for this identity can be found for the room.
     NoMembership,
@@ -2314,10 +2325,11 @@ impl ExportRefusal {
 /// 3. otherwise the record and a valid invite chain from the room state (an
 ///    export with a broken chain would fail validation on import).
 ///
-/// A newcomer (in `provisional`, not in `members`, no cached record) has none
-/// of these, and `IdentityExport` cannot carry a newcomer's admission, so that
-/// case gets its own refusal rather than the generic one.
-fn export_identity(room_data: &crate::room_data::RoomData) -> ExportOutcome {
+/// A newcomer (`RoomData::is_self_newcomer`: admitted by proof of work and not
+/// sponsored, whether the room still holds their entry or pushed it out) has
+/// none of these, and `IdentityExport` cannot carry a newcomer's admission, so
+/// that case gets its own refusal rather than the generic one.
+pub(crate) fn export_identity(room_data: &crate::room_data::RoomData) -> ExportOutcome {
     let owner_key = room_data.owner_vk;
     // An identity export IS the private key, so a room whose blob keeps the
     // key elsewhere has nothing to export.
@@ -2355,10 +2367,7 @@ fn export_identity(room_data: &crate::room_data::RoomData) -> ExportOutcome {
     };
 
     let Some((authorized_member, invite_chain)) = resolved else {
-        let newcomer = room_data.self_authorized_member.is_none()
-            && listed.is_none()
-            && room_data.is_self_provisional();
-        return ExportOutcome::Refused(if newcomer {
+        return ExportOutcome::Refused(if room_data.is_self_newcomer() {
             ExportRefusal::Newcomer
         } else {
             ExportRefusal::NoMembership
@@ -2523,7 +2532,7 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                         "Copy this token and import it in another River client (UI or riverctl) to use the same identity."
                     }
                     p { class: "text-[13px] text-text font-medium mb-3 px-3 py-2 rounded-lg bg-warning-bg border-l-[3px] border-warning",
-                        "⚠ This token contains your private key. Treat it like a password — do not share it publicly."
+                        "⚠ This token contains your private key. Treat it like a password and do not share it publicly."
                     }
                     textarea {
                         "data-testid": "export-identity-token",
@@ -2559,43 +2568,59 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
     }
 }
 
-/// The first line of every identity token (`IdentityExport::to_armored_string`).
-const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+// BEGIN identity token check (freenet/river#1218). Kept byte-identical in
+// ui/src/components/members.rs, apps/river-app/src/rooms/identity.rs and
+// cli/src/commands/identity.rs: river-ui's
+// `the_token_check_is_identical_in_the_web_ui_desktop_app_and_riverctl` test
+// compares the three. It is not in river-core because that crate is compiled
+// into the room contract and chat delegate, and riverctl pins its published
+// version.
 
-/// What Import ID says about pasted text that is not an identity token,
-/// instead of the decoder's Base58 error (freenet/river#1218).
-const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
+/// The first line of every identity token (`IdentityExport::to_armored_string`).
+pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What import says about pasted text that is not an identity token, instead
+/// of the decoder's Base58 error.
+pub const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
      A token starts with the line -----BEGIN RIVER IDENTITY-----.";
 
-/// Characters of the base58 alphabet `IdentityExport` encodes with
-/// (bs58's default, the Bitcoin alphabet).
-const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin
+/// alphabet).
+pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Whether pasted Import ID text could be an identity token, so is worth
-/// handing to the decoder.
+/// The fewest characters a token pasted without its armor lines may have. The
+/// smallest real token (an owner's, with no invite chain, name or nickname) is
+/// several hundred, so this only keeps a short word that happens to be all
+/// base58, such as "Thanks", from being taken for a token.
+pub const MIN_BARE_TOKEN_LEN: usize = 100;
+
+/// Whether pasted text could be an identity token, so is worth handing to the
+/// decoder.
 ///
 /// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
 /// text without it whose body (the lines the decoder keeps: trimmed, not
-/// empty, not a `-----` armor line) is all base58: the decoder accepts a bare
-/// token with the armor lines left off, and that must keep working. Anything
-/// else (a sentence, such as an old Export error copied by mistake) is not a
-/// token, and the dialog says so in plain words rather than showing the
-/// decoder's Base58 error. Empty text goes to the decoder, which says it is
-/// empty.
-fn could_be_identity_token(input: &str) -> bool {
-    if input
+/// empty, not a `-----` armor line) is all base58 and at least
+/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
+/// armor lines left off. Empty text also goes to the decoder, which says it is
+/// empty. Anything else (a sentence, such as an old Export error copied by
+/// mistake) is not a token.
+pub fn could_be_identity_token(pasted: &str) -> bool {
+    if pasted
         .lines()
         .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
     {
         return true;
     }
-    input
+    let body: String = pasted
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .flat_map(str::chars)
-        .all(|c| BASE58_ALPHABET.contains(c))
+        .collect();
+    body.is_empty()
+        || (body.chars().count() >= MIN_BARE_TOKEN_LEN
+            && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
 }
+// END identity token check
 
 /// Whether a room identity is already stored for `owner_key`.
 ///
@@ -9307,6 +9332,25 @@ mod tests {
             );
         }
 
+        /// The token is the private key, so `Debug` never prints it.
+        #[test]
+        fn debug_never_shows_the_token() {
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            let mut listed = room(&me);
+            listed.room_state.members.members.push(invited(&me));
+            let outcome = export_identity(&listed);
+            let ExportOutcome::Token(token) = &outcome else {
+                panic!("a token");
+            };
+            let printed = format!("{outcome:?}");
+            assert_eq!(printed, "Token(<hidden>)");
+            assert!(!printed.contains(&token[40..80]));
+            assert_eq!(
+                format!("{:?}", ExportOutcome::Refused(ExportRefusal::Newcomer)),
+                "Refused(Newcomer)"
+            );
+        }
+
         #[test]
         fn refusal_messages_are_plain() {
             for why in [
@@ -9354,7 +9398,9 @@ mod tests {
 
     /// freenet/river#1218: which pasted text Import ID hands to the decoder.
     mod import_text_classification {
-        use super::super::{could_be_identity_token, BASE58_ALPHABET, NOT_AN_IDENTITY_TOKEN};
+        use super::super::{
+            could_be_identity_token, BASE58_ALPHABET, MIN_BARE_TOKEN_LEN, NOT_AN_IDENTITY_TOKEN,
+        };
         use ed25519_dalek::SigningKey;
         use river_core::room_state::identity::IdentityExport;
         use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
@@ -9394,6 +9440,33 @@ mod tests {
             }
         }
 
+        /// A short word that happens to be all base58 is not taken for a bare
+        /// token: a bare token must be at least `MIN_BARE_TOKEN_LEN` long, far
+        /// below the shortest real token.
+        #[test]
+        fn a_short_base58_word_is_not_a_bare_token() {
+            for word in ["Thanks", "abc", "Yes", "ok", "Test123"] {
+                assert!(
+                    word.chars().all(|c| BASE58_ALPHABET.contains(c)),
+                    "{word} is all base58"
+                );
+                assert!(!could_be_identity_token(word), "{word:?}");
+            }
+            let just_short = "2".repeat(MIN_BARE_TOKEN_LEN - 1);
+            assert!(!could_be_identity_token(&just_short));
+            assert!(could_be_identity_token(&"2".repeat(MIN_BARE_TOKEN_LEN)));
+            // The shortest real token (an owner's, nothing optional) is far longer.
+            let body: String = real_token()
+                .lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect();
+            assert!(
+                body.len() > 3 * MIN_BARE_TOKEN_LEN,
+                "a real token's body is {} characters",
+                body.len()
+            );
+        }
+
         #[test]
         fn real_tokens_still_go_to_the_decoder() {
             let token = real_token();
@@ -9428,6 +9501,41 @@ mod tests {
                 let ours = BASE58_ALPHABET.contains(c);
                 let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
                 assert_eq!(ours, theirs, "{c:?}");
+            }
+        }
+
+        /// The same check is copied into the desktop app and riverctl (river-core
+        /// is compiled into the contract and delegate WASM, and riverctl pins its
+        /// published version, so it cannot live there). The three copies must
+        /// stay byte-identical.
+        #[test]
+        fn the_token_check_is_identical_in_the_web_ui_desktop_app_and_riverctl() {
+            fn block(name: &str, src: &str) -> String {
+                let start = src
+                    .find("// BEGIN identity token check")
+                    .unwrap_or_else(|| panic!("{name}: no BEGIN marker"));
+                let end = src[start..]
+                    .find("// END identity token check")
+                    .unwrap_or_else(|| panic!("{name}: no END marker"));
+                src[start..start + end].to_string()
+            }
+            let web = block("web UI", include_str!("members.rs"));
+            assert!(web.contains("pub fn could_be_identity_token("));
+            for (name, src) in [
+                (
+                    "desktop app",
+                    include_str!("../../../apps/river-app/src/rooms/identity.rs"),
+                ),
+                (
+                    "riverctl",
+                    include_str!("../../../cli/src/commands/identity.rs"),
+                ),
+            ] {
+                assert_eq!(
+                    block(name, src),
+                    web,
+                    "{name}'s copy differs from the web UI's"
+                );
             }
         }
 

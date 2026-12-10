@@ -86,21 +86,41 @@ fn plain(s: &str, max: usize) -> String {
     out
 }
 
-/// The first line of every identity token.
-const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+// BEGIN identity token check (freenet/river#1218). Kept byte-identical in
+// ui/src/components/members.rs, apps/river-app/src/rooms/identity.rs and
+// cli/src/commands/identity.rs: river-ui's
+// `the_token_check_is_identical_in_the_web_ui_desktop_app_and_riverctl` test
+// compares the three. It is not in river-core because that crate is compiled
+// into the room contract and chat delegate, and riverctl pins its published
+// version.
 
-/// What Import says about pasted text that is not an identity token, instead of the decoder's
-/// Base58 error (freenet/river#1218; the web UI's words).
+/// The first line of every identity token (`IdentityExport::to_armored_string`).
+pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+
+/// What import says about pasted text that is not an identity token, instead
+/// of the decoder's Base58 error.
 pub const NOT_AN_IDENTITY_TOKEN: &str = "This is not a River identity token. \
      A token starts with the line -----BEGIN RIVER IDENTITY-----.";
 
-/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin alphabet).
-const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/// The base58 alphabet the token is encoded with (bs58's default, the Bitcoin
+/// alphabet).
+pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Whether pasted text could be an identity token, as the web UI's `could_be_identity_token`
-/// decides: it has the `-----BEGIN RIVER IDENTITY-----` line, or the lines the decoder keeps
-/// (trimmed, not empty, not a `-----` armor line) are all base58, since the decoder takes a
-/// bare token with the armor left off. A sentence (such as an old Export error copied by
+/// The fewest characters a token pasted without its armor lines may have. The
+/// smallest real token (an owner's, with no invite chain, name or nickname) is
+/// several hundred, so this only keeps a short word that happens to be all
+/// base58, such as "Thanks", from being taken for a token.
+pub const MIN_BARE_TOKEN_LEN: usize = 100;
+
+/// Whether pasted text could be an identity token, so is worth handing to the
+/// decoder.
+///
+/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
+/// text without it whose body (the lines the decoder keeps: trimmed, not
+/// empty, not a `-----` armor line) is all base58 and at least
+/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
+/// armor lines left off. Empty text also goes to the decoder, which says it is
+/// empty. Anything else (a sentence, such as an old Export error copied by
 /// mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
     if pasted
@@ -109,16 +129,21 @@ pub fn could_be_identity_token(pasted: &str) -> bool {
     {
         return true;
     }
-    pasted
+    let body: String = pasted
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .flat_map(str::chars)
-        .all(|c| BASE58_ALPHABET.contains(c))
+        .collect();
+    body.is_empty()
+        || (body.chars().count() >= MIN_BARE_TOKEN_LEN
+            && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
 }
+// END identity token check
 
-/// Read and check a pasted token. The error is what the screen says (the web UI's
-/// "Invalid token: ..."), bounded and with nothing the token could use to draw on the screen.
+/// Read and check a pasted token. The error is what the screen says, in the web UI's words:
+/// "Paste an identity token." for an empty box, [`NOT_AN_IDENTITY_TOKEN`] for text that is not
+/// a token at all ([`could_be_identity_token`]), and otherwise "Invalid token: ...", bounded and
+/// with nothing the token could use to draw on the screen.
 ///
 /// river-core's decoder checks that the signing key is the member's and the signatures of the
 /// chain links whose inviter it can find, and skips the rest. That is not enough to replace a
@@ -327,21 +352,14 @@ pub fn export_token(room: &LiveRoom) -> Result<String, String> {
                 })
         };
     let Some((authorized_member, invite_chain)) = resolved else {
-        // A newcomer (joined an open room without an invitation, not yet sponsored) has no
-        // membership record a token could carry (freenet/river#1218).
-        let newcomer = stored.self_authorized_member.is_none()
-            && !stored
-                .room_state
-                .members
-                .members
-                .iter()
-                .any(|m| m.member.member_vk == vk)
-            && stored
-                .room_state
-                .provisional
-                .entries
-                .iter()
-                .any(|e| e.provisional.member_vk == vk);
+        // A newcomer (admitted by proof of work and not sponsored, whether the room still holds
+        // their entry or pushed it out) has no membership record a token could carry
+        // (freenet/river#1218). The same test the invitation dialog uses, the web UI's
+        // `RoomData::is_self_newcomer`.
+        let newcomer = matches!(
+            super::outbox::participation(room),
+            Err(super::outbox::Blocked::Newcomer | super::outbox::Blocked::Pruned { .. })
+        );
         return Err(if newcomer {
             EXPORT_NEWCOMER
         } else {

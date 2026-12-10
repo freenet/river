@@ -4980,6 +4980,25 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
     LiveRoom::new(stored)
 }
 
+/// freenet/river#1218: Export tells a newcomer that it waits for a sponsor, whether the room
+/// still holds their entry or pushed it out (#975), never that the room does not list them.
+#[test]
+fn export_tells_a_newcomer_held_or_pushed_out_that_it_waits_for_a_sponsor() {
+    let f = Fixture::new();
+    for held in [true, false] {
+        let room = open_room(&f, held);
+        assert!(matches!(
+            participation(&room),
+            Err(Blocked::Newcomer | Blocked::Pruned { .. })
+        ));
+        assert_eq!(
+            crate::rooms::identity::export_token(&room).unwrap_err(),
+            crate::rooms::identity::EXPORT_NEWCOMER,
+            "held: {held}"
+        );
+    }
+}
+
 /// The view tells a newcomer (held, not pushed out) what the room keeps of their messages; a
 /// member, a pushed-out newcomer (told to rejoin instead) and a room with no open admission
 /// say nothing.

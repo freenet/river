@@ -76,7 +76,7 @@ impl std::fmt::Debug for ReplaceConfirm {
 }
 
 /// The web UI's export warning, word for word.
-pub const EXPORT_WARNING: &str = "\u{26a0} This token contains your private key. Treat it like a password \u{2014} do not share it publicly.";
+pub const EXPORT_WARNING: &str = "\u{26a0} This token contains your private key. Treat it like a password and do not share it publicly.";
 /// The web UI's explanation above the token.
 pub const EXPORT_INTRO: &str = "Copy this token and import it in another River client (UI or riverctl) to use the same identity.";
 /// The web UI's import explanation.
@@ -257,9 +257,9 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .key("export-room"),
     );
-    // A refusal is said on its own: no "copy this token" and no warning about a token that
-    // there is not (freenet/river#1218).
-    if !matches!(dialog.state, ExportState::Failed(_)) {
+    // The intro and the private-key warning are about the token, so they show only once there
+    // is one: not while it is being made, and not beside a refusal (freenet/river#1218).
+    if matches!(dialog.state, ExportState::Ready(_)) {
         body = body
             .child(
                 label(EXPORT_INTRO, st::BODY, p.text_secondary)

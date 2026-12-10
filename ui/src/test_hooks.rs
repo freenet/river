@@ -2310,8 +2310,6 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
-    // Shorten the identity-import dialog's stall clock (freenet/river#1219),
-    // after which "Loading your rooms" also offers Retry.
     // The migration journal answers as finished with nothing pending, so the
     // Import ID gate opens once the rooms count as loaded (freenet/river#1218).
     set_hook(
@@ -2322,6 +2320,8 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // Shorten the identity-import dialog's stall clock (freenet/river#1219),
+    // after which "Loading your rooms" also offers Retry.
     set_hook(
         "setImportLoadStallMs",
         Closure::<dyn FnMut(u32)>::new(move |ms: u32| {
