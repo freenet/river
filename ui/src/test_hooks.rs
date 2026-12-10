@@ -2320,6 +2320,16 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // Shorten the identity-import dialog's ceiling (freenet/river#1219), after
+    // which it offers Retry whatever the load is doing.
+    set_hook(
+        "setImportLoadCeilingMs",
+        Closure::<dyn FnMut(u32)>::new(move |ms: u32| {
+            crate::components::members::set_import_load_ceiling_ms_override(u64::from(ms));
+        })
+        .into_js_value(),
+    );
+
     // What a contended read anywhere in the app does: bump the shared re-render
     // tick, which re-runs every anchored memo and effect (freenet/river#1219:
     // the import dialog's stall clock must survive it).

@@ -161,6 +161,8 @@ type RiverTestHooks = {
   reloadRooms(registerFirst: boolean): void;
   // The identity-import dialog offers Retry after this long on "Loading your rooms" (default 30 s).
   setImportLoadStallMs(ms: number): void;
+  // ...and offers it this long after opening whatever the load is doing (default 3 min).
+  setImportLoadCeilingMs(ms: number): void;
   // Bump the app-wide re-render tick a contended read bumps; re-runs every anchored memo and effect.
   scheduleNudge(): void;
   // The current room-load attempt; Retry, setup and reconnect each begin a new one.

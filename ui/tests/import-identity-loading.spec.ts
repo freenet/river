@@ -7,10 +7,11 @@ import { callRiverTest } from "./river-test";
 // Import disabled and nothing to press. That happens when the room load never
 // becomes authoritative and no fetch failure is recorded (a recovery pass that
 // left the load unresolved, or the 60 s backstop writing a failed state with
-// no failure behind it). After a while, once no load work is left in flight,
-// the dialog must offer Retry, and Retry must start a new load.
+// no failure behind it). After a while, once no load work is left in flight
+// (or after a longer ceiling, whatever is in flight), the dialog must offer
+// Retry, and Retry must start a new load.
 
-// The stall clock re-reads its wait on every tick, so a large value holds it
+// The stall clock re-reads its waits on every tick, so a large value holds it
 // (the dialog stays on plain "Loading" however slow the runner) and a small
 // one releases it.
 const HOLD_MS = 3_600_000;
@@ -91,21 +92,57 @@ test.describe("Import ID while the room load is stuck", () => {
     await page.evaluate((id) => window.clearInterval(id), nudging);
   });
 
-  test("a load still working is not offered Retry", async ({ page }) => {
+  test("a load still working is not offered Retry early", async ({ page }) => {
     await openStuck(page);
-    // A load worker in flight (a slow but working migration).
+    const dialog = await openDialog(page);
+    const stalled = dialog.getByTestId("import-identity-load-stalled");
+    const retry = dialog.getByTestId("import-identity-retry-load");
+    // The wait has run out and nothing is in flight: Retry.
+    await callRiverTest(page, "setImportLoadStallMs", RELEASE_MS);
+    await expect(stalled).toBeVisible({ timeout: 10_000 });
+
+    // A load worker starts (a slow but working migration): Retry goes away,
+    // though the wait has still run out.
+    await callRiverTest(page, "setRoomsLoadStateKeepingRooms", "migrating");
+    await expect(dialog.getByTestId("import-identity-loading-rooms")).toBeVisible();
+    await expect(retry).toHaveCount(0);
+    await page.waitForTimeout(1_000);
+    await expect(retry).toHaveCount(0);
+
+    // The worker finishes and the load is still not authoritative: Retry again.
+    await callRiverTest(page, "releaseHeldLoadWorker");
+    await expect(stalled).toBeVisible({ timeout: 10_000 });
+    await expect(retry).toBeVisible();
+  });
+
+  // The early offer needs a quiet load. A worker count that leaks, a walk
+  // that never ends, or a connection that keeps reconnecting is never quiet,
+  // so after a ceiling counted from the dialog opening Retry is offered
+  // whatever is in flight, and a new load attempt does not take it away.
+  test("Retry appears at the ceiling while a load worker never finishes", async ({ page }) => {
+    await openStuck(page);
+    await callRiverTest(page, "setImportLoadCeilingMs", HOLD_MS);
+    // A load worker held open for the rest of the test.
     await callRiverTest(page, "setRoomsLoadStateKeepingRooms", "migrating");
     const dialog = await openDialog(page);
-    await callRiverTest(page, "setImportLoadStallMs", 200);
-    // Well past the wait, still no Retry.
+    const stalled = dialog.getByTestId("import-identity-load-stalled");
+    const retry = dialog.getByTestId("import-identity-retry-load");
+    await callRiverTest(page, "setImportLoadStallMs", RELEASE_MS);
     await page.waitForTimeout(2_000);
     await expect(dialog.getByTestId("import-identity-loading-rooms")).toBeVisible();
-    await expect(dialog.getByTestId("import-identity-retry-load")).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
 
-    // The worker finishes and the load is still not authoritative: now Retry.
-    await callRiverTest(page, "releaseHeldLoadWorker");
-    await expect(dialog.getByTestId("import-identity-load-stalled")).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByTestId("import-identity-retry-load")).toBeVisible();
+    await callRiverTest(page, "setImportLoadCeilingMs", RELEASE_MS);
+    await expect(stalled).toBeVisible({ timeout: 10_000 });
+    await expect(retry).toBeVisible();
+
+    // A reconnect begins a new attempt; past the ceiling, Retry stays.
+    await callRiverTest(page, "setImportLoadStallMs", HOLD_MS);
+    await callRiverTest(page, "beginListedLoad");
+    for (let i = 0; i < 10; i++) {
+      await page.waitForTimeout(200);
+      await expect(retry).toBeVisible({ timeout: 0 });
+    }
   });
 
   test("a new load attempt, or reopening the dialog, restarts the wait", async ({ page }) => {
