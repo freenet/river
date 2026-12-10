@@ -537,4 +537,132 @@ mod tests {
             start.elapsed()
         );
     }
+
+    /// A source file with whitespace removed, so formatting cannot break a
+    /// needle. The needles are render lines, which no test in those files
+    /// spells out.
+    fn squashed(src: &str) -> String {
+        src.split_whitespace().collect()
+    }
+
+    /// Every web surface that names a member is wired to the tag, and both
+    /// prompts that pick a name are wired to the warning (freenet/river#1213).
+    /// Behaviour is tested where a surface has a pure seam
+    /// (`colliding_author_names_carry_member_id_tags`,
+    /// `newcomers_with_colliding_names_carry_member_id_tags`, the tests above);
+    /// this pins the render sites that have none. Each needle is the line that
+    /// puts the tag or the warning on screen, so deleting it fails here.
+    #[test]
+    fn the_tag_is_wired_into_every_name_surface() {
+        let files: &[(&str, &str, &[&str])] = &[
+            (
+                "conversation.rs",
+                include_str!("../components/conversation.rs"),
+                &[
+                    // author line
+                    "member_id_tag(\"message-author-id-tag\",tag)",
+                    // mention chips and reply quotes are rendered from the tagged names
+                    "tagged_names=member_names.iter().map(|(id,name)|(*id,tagged(name,name_tags.get(*id))))",
+                    "tag_reply_author(&mutreply_strip,messages_state,name_tags);",
+                    // join/leave event summaries
+                    "names:vec![tagged(&author_name,name_tags.get(author_id))]",
+                    ".push(tagged(&author_name,name_tags.get(author_id)));",
+                    // reactor list
+                    "tagged(&name,name_tags.get(*reactor_id))",
+                    // the reply banner gets the group's tag
+                    "author_tag:group.author_tag.clone(),",
+                    "author_tag:reply_author_tag.clone(),",
+                    // mention autocomplete, composer and edit form
+                    "name_tags:composer_name_tags,",
+                    "name_tags:name_tags.clone(),",
+                ],
+            ),
+            (
+                "conversation/message_input.rs",
+                include_str!("../components/conversation/message_input.rs"),
+                &["ctx.author_tag.as_deref()", "name_tags:name_tags.clone()"],
+            ),
+            (
+                "conversation/mention.rs",
+                include_str!("../components/conversation/mention.rs"),
+                &["\"data-testid\":\"mention-option-id-tag\""],
+            ),
+            (
+                "members.rs",
+                include_str!("../components/members.rs"),
+                &[
+                    "member_id_tag(\"member-list-id-tag\"",
+                    "member_id_tag(\"newcomer-id-tag\"",
+                    "Appointer::Member(name,id)=>{crate::util::name_collision::tagged(name,name_tags.get(*id))}",
+                ],
+            ),
+            (
+                "members/member_info_modal.rs",
+                include_str!("../components/members/member_info_modal.rs"),
+                &["badge.appointer_names(&name_tags)"],
+            ),
+            (
+                "members/member_info_modal/nickname_field.rs",
+                include_str!("../components/members/member_info_modal/nickname_field.rs"),
+                &[
+                    "\"data-testid\":\"nickname-taken-warning\"",
+                    "\"data-testid\":\"member-info-id-tag\"",
+                    "name_taken_in_room(",
+                ],
+            ),
+            (
+                "direct_messages/dm_thread_modal.rs",
+                include_str!("../components/direct_messages/dm_thread_modal.rs"),
+                &[
+                    "member_id_tag(\"dm-thread-peer-id-tag\"",
+                    "member_id_tag(\"dm-author-id-tag\"",
+                ],
+            ),
+            (
+                "direct_messages/invite_via_dm_picker_modal.rs",
+                include_str!("../components/direct_messages/invite_via_dm_picker_modal.rs"),
+                &["tags.get(target_peer)"],
+            ),
+            (
+                "room_list/dm_rail_section.rs",
+                include_str!("../components/room_list/dm_rail_section.rs"),
+                &[
+                    "member_id_tag(\"dm-rail-peer-id-tag\"",
+                    "member_id_tag(\"dm-archived-peer-id-tag\"",
+                    "peer_tag:name_tags.get(peer).map(str::to_owned),",
+                    "letpeer_tag=meta.and_then(|m|m.tags.get(*peer))",
+                ],
+            ),
+            (
+                "app/notifications.rs",
+                include_str!("../components/app/notifications.rs"),
+                &["letsender_name=crate::util::name_collision::tagged(&sender_name,sender_tag.as_deref());"],
+            ),
+            (
+                "viewed_room.rs",
+                include_str!("../components/viewed_room.rs"),
+                &[
+                    "member_id_tag(\"viewed-room-author-id-tag\"",
+                    "member_id_tag(\"viewed-room-member-id-tag\"",
+                    "\"data-testid\":\"viewed-room-nickname-taken-warning\"",
+                    "taken:names_in_use(&owner_vk)",
+                ],
+            ),
+            (
+                "get_response.rs",
+                include_str!("../components/app/freenet_api/response_handler/get_response.rs"),
+                &["crate::util::name_collision::NAME_TAKEN_ON_JOIN"],
+            ),
+        ];
+        for (name, src, needles) in files {
+            let code = squashed(src);
+            for needle in *needles {
+                let needle: String = needle.split_whitespace().collect();
+                assert!(
+                    code.contains(&needle),
+                    "{name}: the name-collision wiring `{needle}` is missing"
+                );
+            }
+        }
+    }
 }

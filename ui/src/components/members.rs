@@ -8327,6 +8327,37 @@ mod tests {
             });
         }
 
+        /// freenet/river#1213: two newcomers whose names fold together both carry
+        /// a member-ID tag, and so does a newcomer who takes the owner's name
+        /// (the owner's own row carries it in the member list). A newcomer with
+        /// a unique name, and one with no name at all, carries none.
+        #[test]
+        fn newcomers_with_colliding_names_carry_member_id_tags() {
+            in_runtime(|| {
+                let (mut r, owner) = room();
+                name(&mut r, 5, "Ravon");
+                name(&mut r, 6, "RAV0N");
+                let rows = newcomer_rows(&r, &owner);
+                let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
+                let (a, b) = (by_id(5), by_id(6));
+                assert!(a.id_tag.is_some() && b.id_tag.is_some(), "symmetric");
+                assert_ne!(a.id_tag, b.id_tag);
+                assert!(
+                    id(5).to_string().starts_with(a.id_tag.as_deref().unwrap()),
+                    "the tag is the start of the member ID"
+                );
+                assert_eq!(by_id(7).id_tag, None, "no name, no tag");
+
+                let (mut r, owner) = room();
+                name(&mut r, 5, "nick"); // the owner is "Nick"
+                name(&mut r, 6, "Somebody");
+                let rows = newcomer_rows(&r, &owner);
+                let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
+                assert!(by_id(5).id_tag.is_some(), "collides with the owner");
+                assert_eq!(by_id(6).id_tag, None);
+            });
+        }
+
         /// A newcomer named like the room owner is warned about, exactly as a member
         /// or a conversation author would be; an honest name is not.
         #[test]

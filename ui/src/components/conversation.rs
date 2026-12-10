@@ -922,11 +922,9 @@ fn group_messages(
     let group_threshold = Duration::from_secs(5 * 60); // 5 minutes
     let reaction_ranks = reaction_order::reaction_ranks_for(messages_state, secrets);
 
-    // Inputs to the per-message HTML cache (see MESSAGE_HTML_CACHE). The member
-    // fingerprint is computed once per render, not per message.
     // Names as shown in mention chips and reply quotes: with their tag when
-    // they collide. `member_names` itself stays bare, because the composer
-    // writes names from it into the wire format.
+    // they collide. The caller's `member_names` stays bare, because the
+    // composer writes names from it into the wire format.
     let tagged_names: HashMap<MemberId, String>;
     let member_names = if name_tags.is_empty() {
         member_names
@@ -937,6 +935,9 @@ fn group_messages(
             .collect();
         &tagged_names
     };
+    // Inputs to the per-message HTML cache (see MESSAGE_HTML_CACHE). The member
+    // fingerprint is computed once per render, not per message, over the
+    // tagged names, so a tag appearing or going re-renders the chips.
     let members_fp = member_names_fingerprint(member_names);
     let mut seen_message_ids: std::collections::HashSet<MessageId> =
         std::collections::HashSet::new();
@@ -7476,6 +7477,100 @@ mod group_messages_clock_tests {
                 fallback_now,
             },
         )
+    }
+
+    /// freenet/river#1213: two authors whose names fold together both get a
+    /// member-ID tag on their author line, a mention chip naming one of them
+    /// carries it, and the event summary does too. A third author with a
+    /// unique name gets none.
+    #[test]
+    fn colliding_author_names_carry_member_id_tags() {
+        use crate::util::name_collision::NameTags;
+        let owner = signing_key(70);
+        let owner_id = member_id_of(&owner);
+        let (a, b, c) = (signing_key(71), signing_key(72), signing_key(73));
+        let now = Utc::now();
+        let mut mention = message_at(owner_id, &b, now + chrono::Duration::minutes(10));
+        mention = AuthorizedMessageV1::new(
+            MessageV1 {
+                content: RoomMessageBody::public(format!(
+                    "hi {}",
+                    river_core::mention::encode_mention(member_id_of(&a), "Alice")
+                )),
+                ..mention.message
+            },
+            &b,
+        );
+        let messages = state(vec![
+            message_at(owner_id, &a, now),
+            mention,
+            message_at(owner_id, &c, now + chrono::Duration::minutes(20)),
+        ]);
+        let mut member_info = info(&a, "Alice");
+        member_info
+            .member_info
+            .extend(info(&b, "ALICE").member_info);
+        member_info
+            .member_info
+            .extend(info(&c, "Carol").member_info);
+        let names: HashMap<MemberId, String> = [
+            (member_id_of(&a), "Alice".to_string()),
+            (member_id_of(&b), "ALICE".to_string()),
+            (member_id_of(&c), "Carol".to_string()),
+        ]
+        .into();
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, Some(n.as_str()))),
+            |id: MemberId| crate::util::name_collision::member_id_text(id.0 .0),
+        );
+        let receive_times = ReceiveTimes::default();
+        let items = group_messages(
+            &messages,
+            &member_info,
+            Some(member_id_of(&c)),
+            &HashMap::new(),
+            &names,
+            &HashMap::new(),
+            &ImpersonationChecker::default(),
+            owner_id,
+            &tags,
+            MessageClock {
+                receive_times: &receive_times,
+                fallback_now: now,
+            },
+        );
+        let groups: Vec<&MessageGroup> = items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Messages(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        let tag_of = |sk: &SigningKey| {
+            groups
+                .iter()
+                .find(|g| g.author_id == member_id_of(sk))
+                .expect("a group per author")
+                .author_tag
+                .clone()
+        };
+        let (ta, tb) = (tag_of(&a), tag_of(&b));
+        assert!(
+            ta.is_some() && tb.is_some(),
+            "both colliding authors are tagged"
+        );
+        assert_ne!(ta, tb);
+        assert_eq!(tag_of(&c), None, "a unique name is not tagged");
+        let chip_html = &groups
+            .iter()
+            .find(|g| g.author_id == member_id_of(&b))
+            .unwrap()
+            .messages[0]
+            .content_html;
+        assert!(
+            chip_html.contains(&format!("Alice · {}", ta.unwrap())),
+            "the mention chip names Alice with her tag: {chip_html}"
+        );
     }
 
     /// A room whose local identity is unknown must still render its history.

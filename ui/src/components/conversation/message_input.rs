@@ -1212,6 +1212,19 @@ mod tests {
         assert!(measure_draft("hi", None, true) > measure_draft("hi", None, false));
     }
 
+    /// freenet/river#1213: replying to a member whose name collides, the
+    /// composer's announcement and placeholder name them with their tag.
+    #[test]
+    fn composer_reply_status_names_a_colliding_author_with_their_tag() {
+        let ctx = ReplyContext {
+            author_tag: Some("6TYP".to_string()),
+            ..reply_ctx()
+        };
+        let (status, placeholder) = composer_reply_status(Some(&ctx), false);
+        assert!(status.starts_with("Replying to Alice · 6TYP: "), "{status}");
+        assert_eq!(placeholder, "Reply to Alice · 6TYP");
+    }
+
     #[test]
     fn composer_reply_status_handles_active_empty_author_cancelled_and_idle() {
         assert_eq!(
