@@ -672,6 +672,8 @@ impl LiveRoom {
                 can_ban_you: badge.and_then(|b| b.can_ban_viewer),
                 my_deputy: my_deputies.contains(&id),
                 order: id.0.0,
+                named: self.claimed_nickname(id),
+                tag: None,
             });
         };
         let key_of = |vk: &ed25519_dalek::VerifyingKey| bs58::encode(vk.as_bytes()).into_string();
@@ -767,6 +769,9 @@ impl LiveRoom {
             });
         }
 
+        // The room's newcomers (provisional members), as the web UI's `newcomers_of` lists
+        // them: current members for the duplicate-name tag, though not listed as members.
+        let newcomers = self.newcomers();
         // Someone who reacted or wrote but is no longer a member still needs a name.
         for (river_id, id) in ids.extra(members.iter().map(|m| m.id)) {
             members.push(Member {
@@ -774,9 +779,19 @@ impl LiveRoom {
                 full_id: river_id.0.0,
                 claimed: false,
                 order: river_id.0.0,
+                named: newcomers.contains(&river_id) && self.claimed_nickname(river_id),
                 ..Member::new(id, self.nickname(river_id, me), Role::Member)
             });
         }
+        // Tags for names two current members share (freenet/river#1213). A newcomer who has
+        // not written is not in `members`, but their name still collides.
+        let silent_newcomers: Vec<(i64, String)> = newcomers
+            .iter()
+            .filter(|n| !members.iter().any(|m| m.full_id == n.0.0))
+            .filter(|n| self.claimed_nickname(**n))
+            .map(|n| (n.0.0, self.nickname(*n, me)))
+            .collect();
+        crate::chat::name_tags::tag_members(&mut members, &silent_newcomers);
 
         let me_id = match me {
             Some(me) => ids.of(me),
@@ -941,6 +956,27 @@ impl LiveRoom {
     /// Whether `id` has published a nickname this computer can read and that shows something:
     /// the web UI's `claimed_name`, which never protects a name the member did not choose
     /// ("Member <id>" here is the stand-in for its "Unknown", "UNNAMED" and "[Encrypted: ...]").
+    /// The room's newcomers: provisional members who are neither the owner, nor in the member
+    /// list, nor banned as newcomers. The web UI's `newcomer_ban::newcomers_of`.
+    fn newcomers(&self) -> std::collections::HashSet<RiverMemberId> {
+        let state = &self.stored.room_state;
+        let owner = RiverMemberId::from(&self.stored.owner_vk);
+        let members = state.members.members_by_member_id();
+        let banned: std::collections::HashSet<RiverMemberId> = state
+            .provisional
+            .bans
+            .iter()
+            .map(|b| b.ban.target)
+            .collect();
+        state
+            .provisional
+            .entries
+            .iter()
+            .map(|e| RiverMemberId::from(&e.provisional.member_vk))
+            .filter(|id| *id != owner && !members.contains_key(id) && !banned.contains(id))
+            .collect()
+    }
+
     fn claimed_nickname(&self, id: RiverMemberId) -> bool {
         self.stored
             .room_state

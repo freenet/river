@@ -48,6 +48,7 @@ pub mod member_list;
 mod member_modal;
 mod mention;
 pub mod model;
+pub(crate) mod name_tags;
 pub mod node_status;
 pub(crate) mod node_ui;
 mod notify_dialog;

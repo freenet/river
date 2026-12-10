@@ -365,6 +365,12 @@ impl HistoryPlan {
         self.member(room, id)
             .map_or("Unknown", |m| m.nickname.as_str())
     }
+
+    /// [`Member::shown_name`]: the name with its tag when it collides (freenet/river#1213).
+    fn shown_name(&self, room: &Room, id: model::MemberId) -> String {
+        self.member(room, id)
+            .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
+    }
 }
 
 impl Chat {
@@ -613,6 +619,7 @@ fn build_history_row(
             if let Some(a) = author_member {
                 true.hash(&mut h);
                 a.nickname.hash(&mut h);
+                a.tag.hash(&mut h);
                 a.full_id.hash(&mut h);
                 (a.role as u8).hash(&mut h);
                 a.deputy_tooltip().hash(&mut h);
@@ -640,7 +647,7 @@ fn build_history_row(
                     r.message.hash(&mut h);
                     r.author.hash(&mut h);
                     plan.present.contains(&r.message).hash(&mut h);
-                    plan.nickname(room, r.author).hash(&mut h);
+                    plan.shown_name(room, r.author).hash(&mut h);
                     r.preview.hash(&mut h);
                 } else {
                     false.hash(&mut h);
@@ -659,7 +666,7 @@ fn build_history_row(
                     r.by.len().hash(&mut h);
                     r.by.contains(&room.me).hash(&mut h);
                     for id in &r.by {
-                        plan.nickname(room, *id).hash(&mut h);
+                        plan.shown_name(room, *id).hash(&mut h);
                     }
                 }
                 (flashing == Some(m.key.as_str())).hash(&mut h);
@@ -864,11 +871,14 @@ fn group_el_body(
         // The avatar and the name open the author's dialog, as in the web UI.
         let author_uid = author.map(|m| m.full_id);
         let author_name = plan.nickname(room, author_id);
+        // The member-ID tag when another member's name looks the same (freenet/river#1213).
+        let author_tag = author.and_then(|m| m.tag.as_deref());
+        let author_label = super::name_tags::tagged(author_name, author_tag);
         if let Some(uid) = author_uid {
             face = face
                 .key(format!("author-avatar-{}", first.key))
                 .role("button")
-                .label(format!("Member info: {author_name}"))
+                .label(format!("Member info: {author_label}"))
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
         }
@@ -881,11 +891,18 @@ fn group_el_body(
             name = name
                 .key(format!("author-name-{}", first.key))
                 .role("button")
-                .label(format!("Member info: {author_name}"))
+                .label(format!("Member info: {author_label}"))
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid));
         }
         let mut name_row = row().gap(8.0).center_y().child(name);
+        if let Some(t) = author_tag {
+            name_row = name_row.child(super::view::id_tag(
+                format!("author-id-tag-{}", first.key),
+                t,
+                p,
+            ));
+        }
         if author.is_some_and(|m| m.role == Role::Owner) {
             name_row = name_row.child(tag("OWNER", p));
         } else if let Some(tooltip) = author.and_then(Member::deputy_tooltip) {
@@ -1212,7 +1229,7 @@ fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit
                 ),
         );
     } else if let Some(reply) = &m.reply_to {
-        let author = plan.nickname(room, reply.author).to_owned();
+        let author = plan.shown_name(room, reply.author);
         let target = reply.message;
         let line = format!("{author}  {}", reply.preview);
         let text = rune::rich(
@@ -1281,7 +1298,7 @@ fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit
             // Who reacted, as the web UI's chip tooltip.
             let names =
                 r.by.iter()
-                    .map(|id| plan.nickname(room, *id))
+                    .map(|id| plan.shown_name(room, *id))
                     .collect::<Vec<_>>()
                     .join(", ");
             let mut pill = row().help(if mine {
@@ -1850,7 +1867,7 @@ fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
         Mode::Write => None,
         Mode::Reply(key) => {
             let target = room.message_by_key(key);
-            let who = target.map_or("a message", |m| room.nickname(m.author));
+            let who = target.map_or_else(|| "a message".to_owned(), |m| room.shown_name(m.author));
             let what = target
                 .map(|m| model::preview(&m.text, 80))
                 .unwrap_or_default();

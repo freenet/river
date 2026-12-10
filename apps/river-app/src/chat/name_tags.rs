@@ -1,0 +1,309 @@
+//! A short member-ID tag next to names that two or more current members share
+//! (freenet/river#1213): `Ravon · 6TYP`. The rules are the web UI's
+//! (`ui/src/util/name_collision.rs`, whose header explains them): the same fold as the
+//! impersonation check, every member of a colliding group tagged, computed from the current
+//! members only, placeholder names never colliding, one linear pass.
+//!
+//! The block marked `//@@` is a VERBATIM copy of the web module's pure part, as
+//! `visual_fold.rs` copies its items; `tests::copies_match_the_web_ui` fails when it drifts.
+//! To update: re-copy the block. The desktop glue below it decides who is current and what a
+//! member's ID text is.
+
+#![allow(dead_code, clippy::all)]
+
+use super::model::Member;
+use super::visual_fold::comparison_folds;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+//@@ name_collision.rs
+/// Between a name and its tag: `Ravon · 6TYP`.
+pub const NAME_TAG_SEPARATOR: &str = " · ";
+
+/// The shortest tag shown. Lengthened for a group whose members share a prefix
+/// this long (see [`NameTags::new`]).
+pub const MIN_TAG_LEN: usize = 4;
+
+/// Shown under a nickname field when the name typed folds to one another
+/// current member of the room already uses. Information, never a block and
+/// never an accusation: one person with two identities (two devices, or two
+/// joins) legitimately uses one name twice.
+pub const NAME_TAKEN_WARNING: &str =
+    "Someone in this room already uses this name; others will see a short ID next to it.";
+
+/// Shown once an invitation join goes ahead under a name that folds to one
+/// another current member already uses. The invitation's nickname prompt
+/// cannot say it, because the room's members are unknown until the room is
+/// fetched. Informational, as [`NAME_TAKEN_WARNING`].
+pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses the name \
+     you joined with; others will see a short ID next to it. You can change your \
+     name in your member info.";
+
+/// The tooltip on a tag, saying what it is and why it is there.
+pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
+     another member's name looks the same.";
+
+/// The short member-ID tag each member whose name collides must show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NameTags<K: Eq + Hash> {
+    tags: HashMap<K, String>,
+}
+
+impl<K: Eq + Hash> Default for NameTags<K> {
+    fn default() -> Self {
+        NameTags {
+            tags: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash> NameTags<K> {
+    /// The tags for `members`: each current member's id and the name they chose,
+    /// or `None` for a member shown under a placeholder.
+    ///
+    /// `id_text` gives a member's full ID text; a tag is its first
+    /// [`MIN_TAG_LEN`] characters, lengthened for the whole group (never for one
+    /// member alone) until no two members of the group share a tag. It is called
+    /// only for members whose name collides.
+    pub fn new<'a>(
+        members: impl IntoIterator<Item = (K, Option<&'a str>)>,
+        id_text: impl Fn(K) -> String,
+    ) -> Self {
+        let mut ids: Vec<K> = Vec::new();
+        let mut parent: Vec<usize> = Vec::new();
+        let mut seen: HashSet<K> = HashSet::new();
+        // First member seen per fold; a later member with the same fold joins its group.
+        let mut first: [HashMap<String, usize>; 2] = [HashMap::new(), HashMap::new()];
+        for (id, name) in members {
+            let Some(name) = name else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            let folds = comparison_folds(name);
+            if folds[0].is_empty() {
+                // Folds to nothing: matches nothing, as in the impersonation check.
+                continue;
+            }
+            let at = ids.len();
+            ids.push(id);
+            parent.push(at);
+            for (by_fold, fold) in first.iter_mut().zip(folds) {
+                if fold.is_empty() {
+                    continue;
+                }
+                match by_fold.entry(fold) {
+                    Entry::Occupied(e) => union_groups(&mut parent, *e.get(), at),
+                    Entry::Vacant(e) => {
+                        e.insert(at);
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..ids.len() {
+            let root = group_of(&mut parent, i);
+            groups.entry(root).or_default().push(i);
+        }
+        let mut tags = HashMap::new();
+        for members in groups.values().filter(|g| g.len() > 1) {
+            let texts: Vec<Vec<char>> = members
+                .iter()
+                .map(|&i| id_text(ids[i]).chars().collect())
+                .collect();
+            let len = unique_prefix_len(&texts);
+            for (&i, text) in members.iter().zip(&texts) {
+                tags.insert(ids[i], text.iter().take(len).collect());
+            }
+        }
+        NameTags { tags }
+    }
+
+    /// The tag `id` must show next to their name, if their name collides.
+    pub fn get(&self, id: K) -> Option<&str> {
+        self.tags.get(&id).map(String::as_str)
+    }
+
+    /// Whether no member's name collides.
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+
+    /// How many members are tagged.
+    pub fn len(&self) -> usize {
+        self.tags.len()
+    }
+}
+
+/// The group `i` belongs to (union-find root), halving the path on the way.
+fn group_of(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+/// Join the groups of `a` and `b`. The lower index becomes the root.
+fn union_groups(parent: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (group_of(parent, a), group_of(parent, b));
+    if a != b {
+        parent[a.max(b)] = a.min(b);
+    }
+}
+
+/// The shortest prefix length, at least [`MIN_TAG_LEN`], at which no two of
+/// `texts` agree; the longest text's length when no prefix separates them.
+fn unique_prefix_len(texts: &[Vec<char>]) -> usize {
+    let longest = texts.iter().map(Vec::len).max().unwrap_or(0);
+    let mut len = MIN_TAG_LEN.min(longest);
+    while len < longest {
+        let mut prefixes = HashSet::new();
+        if texts
+            .iter()
+            .all(|t| prefixes.insert(&t[..len.min(t.len())]))
+        {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
+/// `name` with its tag, for places that show a name as plain text (tooltips,
+/// notifications, previews): `Ravon · 6TYP`, or `name` unchanged.
+pub fn tagged(name: &str, tag: Option<&str>) -> String {
+    match tag {
+        Some(tag) => format!("{name}{NAME_TAG_SEPARATOR}{tag}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Whether `candidate` folds to a name another current member already uses.
+///
+/// `me` is the member choosing the name: their own entry never counts, so
+/// keeping or re-typing one's own name does not warn. Members shown under a
+/// placeholder (`None`) never count either.
+pub fn name_taken_by_another<'a, K: Copy + Eq>(
+    candidate: &str,
+    me: Option<K>,
+    members: impl IntoIterator<Item = (K, Option<&'a str>)>,
+) -> bool {
+    let mine = comparison_folds(candidate);
+    if mine[0].is_empty() {
+        return false;
+    }
+    members.into_iter().any(|(id, name)| {
+        Some(id) != me
+            && name.is_some_and(|name| {
+                let theirs = comparison_folds(name);
+                !theirs[0].is_empty()
+                    && (theirs[0] == mine[0] || (!mine[1].is_empty() && theirs[1] == mine[1]))
+            })
+    })
+}
+
+/// A member's full ID text: the RFC 4648 base32 of the little-endian bytes of
+/// the 64-bit id, unpadded. Its first eight characters are the "Member ID" the
+/// UI shows; the rest separate two members whose shown IDs are the same.
+pub fn member_id_text(id: i64) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bytes = id.to_le_bytes();
+    let mut out = String::with_capacity(13);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for b in bytes {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[((acc >> bits) & 31) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(ALPHABET[((acc << (5 - bits)) & 31) as usize]));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Desktop glue.
+// ---------------------------------------------------------------------------
+
+/// The text a member's tag is cut from: River's member ID in base32 ([`member_id_text`]),
+/// whose first eight characters are the "Member ID" the member dialog shows (`uid`). A member
+/// whose `uid` is not that (example rooms number their members) is tagged from `uid`.
+fn id_text(m: &Member) -> String {
+    let full = member_id_text(m.full_id);
+    if full.starts_with(m.uid.as_str()) {
+        full
+    } else {
+        m.uid.clone()
+    }
+}
+
+/// Set every member's [`Member::tag`] from the names current members chose
+/// ([`Member::named`]). `others` are the chosen names of current members who are not in
+/// `members` at all (a newcomer who has not written), keyed by full id, so they still collide
+/// with the members shown.
+pub(crate) fn tag_members(members: &mut [Member], others: &[(i64, String)]) {
+    let names = members
+        .iter()
+        .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str())))
+        .chain(others.iter().map(|(id, n)| (*id, Some(n.as_str()))));
+    let texts: HashMap<i64, String> = members.iter().map(|m| (m.full_id, id_text(m))).collect();
+    let tags = NameTags::new(names, |id| {
+        texts
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| member_id_text(id))
+    });
+    for m in members.iter_mut() {
+        m.tag = tags.get(m.full_id).map(str::to_owned);
+    }
+}
+
+/// Whether `candidate`, typed by the member `me`, folds to a name another current member
+/// chose: the nickname fields' warning. A newcomer who has not written is not counted here
+/// (the desktop app does not keep their name), unlike in the tags.
+pub(crate) fn name_taken(candidate: &str, me: Option<i64>, members: &[Member]) -> bool {
+    name_taken_by_another(
+        candidate,
+        me,
+        members
+            .iter()
+            .map(|m| (m.full_id, m.named.then_some(m.nickname.as_str()))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `//@@` block is a verbatim copy of the web UI's; this fails when the web copy
+    /// changes or moves, so the two cannot drift apart silently.
+    #[test]
+    fn copies_match_the_web_ui() {
+        let unix = |s: &str| s.replace("\r\n", "\n");
+        let web = unix(include_str!("../../../../ui/src/util/name_collision.rs"));
+        let mine = unix(include_str!("name_tags.rs"));
+        let body = mine.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let mut checked = 0;
+        for chunk in body.split("//@@ ").skip(1) {
+            let (file, item) = chunk.split_once('\n').expect("a marker line");
+            assert_eq!(file.trim(), "name_collision.rs");
+            let item = item
+                .split("\n// ------------------------------------------------------------")
+                .next()
+                .unwrap()
+                .trim_end();
+            assert!(
+                web.contains(item),
+                "the copy of the web UI's name_collision.rs no longer matches it"
+            );
+            assert!(item.contains("pub fn name_taken_by_another"));
+            checked += 1;
+        }
+        assert_eq!(checked, 1);
+    }
+}
