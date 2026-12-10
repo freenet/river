@@ -2805,8 +2805,9 @@ fn rooms_load_is_authoritative(
 /// own work to finish (see [`import_wait`]).
 const IMPORT_LOAD_STALL_MS: u64 = 30_000;
 
-/// How long after the dialog opened it offers "Retry loading rooms" whatever
-/// the load is doing (freenet/river#1219). [`IMPORT_LOAD_STALL_MS`] is the
+/// How long the dialog waits for Import (from opening, or from the room set
+/// ceasing to be authoritative while open) before it offers "Retry loading
+/// rooms" whatever the load is doing (freenet/river#1219). [`IMPORT_LOAD_STALL_MS`] is the
 /// early offer and needs a quiet load; this ceiling covers the loads that are
 /// never quiet: a load-worker count that leaks (the load's 60 s backstop exists
 /// because one can), a journal walk that does not end, or a connection that
@@ -2868,7 +2869,7 @@ enum ImportWait {
     Loading,
     /// Still loading, and either [`IMPORT_LOAD_STALL_MS`] passed on this load
     /// attempt with no load work in flight, or [`IMPORT_LOAD_CEILING_MS`]
-    /// passed since the dialog opened: "Retry loading rooms", so the dialog
+    /// passed in the current wait for Import: "Retry loading rooms", so the dialog
     /// always has a way out (freenet/river#1219).
     LoadingStalled,
 }
@@ -2878,7 +2879,7 @@ enum ImportWait {
 /// `stalled`: the dialog has waited at least [`IMPORT_LOAD_STALL_MS`] on the
 /// current load attempt. `load_idle`: no load worker and no migration-journal
 /// `begin` or walk is in flight. `past_ceiling`: at least
-/// [`IMPORT_LOAD_CEILING_MS`] since the dialog opened ([`ImportStallClock`]).
+/// [`IMPORT_LOAD_CEILING_MS`] in the current wait for Import ([`ImportStallClock`]).
 ///
 /// A load that is still working is not offered Retry early: Retry begins a new
 /// attempt, which stops counting the old attempt's workers and re-fires the
@@ -2917,7 +2918,7 @@ fn import_wait(
 struct ImportStall {
     /// [`IMPORT_LOAD_STALL_MS`] has passed on the current load attempt.
     stalled: bool,
-    /// [`IMPORT_LOAD_CEILING_MS`] has passed since the dialog opened.
+    /// [`IMPORT_LOAD_CEILING_MS`] has passed in the current wait for Import.
     past_ceiling: bool,
 }
 
@@ -2932,9 +2933,12 @@ static IMPORT_RETRY_PRESSED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// The import dialog's waits, in wall-clock time (a throttled background tab
-/// wakes rarely, and must still see the real time waited when it does). Both
-/// count from the first tick that sees the current wait, never from an earlier
-/// time, so a jump in the clock (a wake from sleep) is not counted as waiting.
+/// wakes rarely, and must still see the real time waited when it does). Each
+/// wait starts at the first tick that sees it, so time before a wait began (a
+/// sleep while the dialog was at Ready) is not counted; time slept within a
+/// wait is, as intended. If the clock goes backwards, a recorded start later
+/// than now is moved back to now, so the offers are not hidden until real
+/// time catches up.
 /// The stall wait counts from the start of the current load attempt, so a
 /// fresh load (a reconnect, or Retry) is never shown as stalled because an
 /// earlier one was. The ceiling counts from the start of the current wait for
@@ -2974,6 +2978,17 @@ impl ImportStallClock {
     ) -> ImportStall {
         if retried {
             self.retried_at_ms = Some(now_ms);
+        }
+        // The clock went backwards: no start is later than now.
+        for at in [
+            Some(&mut self.attempt_since_ms),
+            self.waiting_since_ms.as_mut(),
+            self.retried_at_ms.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *at = at.min(now_ms);
         }
         if ready {
             self.attempt = attempt;
@@ -3292,7 +3307,8 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 
     // The stall clock (freenet/river#1219): `load_stalled` reports whether the
     // dialog has waited `IMPORT_LOAD_STALL_MS` on the current load attempt and
-    // whether `IMPORT_LOAD_CEILING_MS` has passed since it opened, and the
+    // whether `IMPORT_LOAD_CEILING_MS` has passed in the current wait for
+    // Import, and the
     // "Loading" message then offers Retry (see `import_wait`). Started when the dialog opens
     // and stopped when it closes, and ONLY then: the anchor below subscribes
     // this effect to the app-wide nudge tick, so it re-runs whenever a
@@ -3916,6 +3932,23 @@ mod tests {
         );
         assert_eq!(
             was_ready.observe(2, 400_000.0 + 180_000.0, false, false, 30_000, 180_000),
+            both
+        );
+        // The clock goes back an hour: each wait counts from then, so both
+        // offers come within their waits rather than an hour later.
+        let mut back = ImportStallClock::start(1, 10_000_000.0);
+        assert_eq!(
+            back.observe(1, 10_000_000.0, false, true, 30_000, 180_000),
+            quiet
+        );
+        let then = 10_000_000.0 - 3_600_000.0;
+        assert_eq!(back.observe(1, then, false, false, 30_000, 180_000), quiet);
+        assert_eq!(
+            back.observe(1, then + 30_000.0, false, false, 30_000, 180_000),
+            stalled
+        );
+        assert_eq!(
+            back.observe(1, then + 180_000.0, false, false, 30_000, 180_000),
             both
         );
         // The same without a new attempt: the early wait also starts then.

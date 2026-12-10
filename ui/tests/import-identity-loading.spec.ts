@@ -117,7 +117,8 @@ test.describe("Import ID while the room load is stuck", () => {
 
   // The early offer needs a quiet load. A worker count that leaks, a walk
   // that never ends, or a connection that keeps reconnecting is never quiet,
-  // so after a ceiling counted from the dialog opening Retry is offered
+  // so after a ceiling counted from the start of the wait for Import (here,
+  // the dialog opening) Retry is offered
   // whatever is in flight, and a new load attempt does not take it away.
   test("Retry appears at the ceiling while a load worker never finishes", async ({ page }) => {
     await openStuck(page);
@@ -166,8 +167,9 @@ test.describe("Import ID while the room load is stuck", () => {
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     const reopened = await openDialog(page);
-    await expect(reopened.getByTestId("import-identity-loading-rooms")).toBeVisible();
-    await expect(reopened.getByTestId("import-identity-retry-load")).toHaveCount(0);
+    // Well past 5 s since the first open, but not since this one.
+    await page.waitForTimeout(2_000);
+    await expect(reopened.getByTestId("import-identity-loading-rooms")).toBeVisible({ timeout: 0 });
     await expect(reopened.getByTestId("import-identity-load-stalled")).toBeVisible({ timeout: 10_000 });
   });
 
