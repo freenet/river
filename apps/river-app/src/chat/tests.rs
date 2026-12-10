@@ -10404,13 +10404,17 @@ fn a_search_result_draws_the_authors_tag() {
     let rows: Vec<String> = rt
         .elements()
         .into_iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("search-row-")))
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("search-row-"))
+        })
         .filter_map(|e| e.label)
         .collect();
     assert_eq!(rows.len(), 2, "{rows:?}");
     for tag in [&a, &b] {
         let want = format!("Moralchad \u{b7} {tag}: hi there");
-        assert!(rows.iter().any(|r| *r == want), "{want}: {rows:?}");
+        assert!(rows.contains(&want), "{want}: {rows:?}");
     }
 }
 
