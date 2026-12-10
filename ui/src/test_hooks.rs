@@ -1182,8 +1182,17 @@ pub fn install_test_hooks() {
 
     set_hook(
         "appendMessage",
-        Closure::<dyn FnMut(String)>::new(move |text: String| {
-            crate::util::defer(move || deliver([(text, Delivery::Append)]));
+        // Resolves once the message is in the room's state, so a spec that
+        // appends many in a row waits on the appends themselves, not on a
+        // wall-clock budget that a loaded machine overruns (#1215).
+        Closure::<dyn FnMut(String) -> js_sys::Promise>::new(move |text: String| {
+            js_sys::Promise::new(&mut |resolve, _reject| {
+                let text = text.clone();
+                crate::util::defer(move || {
+                    deliver([(text, Delivery::Append)]);
+                    let _ = resolve.call0(&JsValue::NULL);
+                });
+            })
         })
         .into_js_value(),
     );

@@ -4,7 +4,8 @@ export type RoomsLoadState = "loading" | "migrating" | "failed" | "loaded";
 
 // Mirrors the window.__riverTest hooks ui/src/test_hooks.rs installs.
 type RiverTestHooks = {
-  appendMessage(text: string): void;
+  // Resolves once the message is in the room's state (its row renders after).
+  appendMessage(text: string): Promise<void>;
   insertMessageBeforeLast(text: string): void;
   // A run from timed identity 0 or 1, appended at once. Offsets are seconds from
   // now: the sender's clock and this client's arrival time. Returns [sentMs, receivedMs] per message.

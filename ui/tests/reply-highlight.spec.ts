@@ -260,6 +260,8 @@ test.describe("Jumping to the original", () => {
     // room's 100-message cap so the original stays in the room. One at a
     // time, so each is its own item (a batch shares a timestamp, and its two
     // test authors interleave into shared groups).
+    // The hook resolves once the message is in the room's state, so the loop
+    // paces itself on the app, not on a render deadline (#1215).
     for (let i = 0; i < 62; i++) await callRiverTest(page, "appendMessage", `window filler ${i}`);
     await expect(committedRow(page, "window filler 61")).toHaveCount(1);
     await expect(await submitMessage(page, "reply to the unrendered target")).toHaveCount(1);
