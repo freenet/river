@@ -7573,6 +7573,77 @@ mod group_messages_clock_tests {
         );
     }
 
+    /// freenet/river#1213: one person with two identities (two devices, or two
+    /// joins) under one name is a legitimate case, as the reporter's was. Both
+    /// author lines get a neutral member-ID tag and neither is marked as an
+    /// impostor: the ⚠ stays for a name that resembles the owner's or a
+    /// deputy's, which this one does not. The checker here protects the owner
+    /// for real, so a ⚠ could fire if the tag path raised one.
+    #[test]
+    fn one_person_with_two_identities_gets_neutral_tags_and_no_warning() {
+        use crate::util::confusable::{ProtectedName, ProtectedRole};
+        use crate::util::name_collision::NameTags;
+        let owner = signing_key(80);
+        let owner_id = member_id_of(&owner);
+        let (laptop, phone) = (signing_key(81), signing_key(82));
+        let now = Utc::now();
+        let messages = state(vec![
+            message_at(owner_id, &laptop, now),
+            message_at(owner_id, &phone, now + chrono::Duration::minutes(10)),
+        ]);
+        let mut member_info = info(&laptop, "Moralchad");
+        member_info
+            .member_info
+            .extend(info(&phone, "Moralchad").member_info);
+        let names: HashMap<MemberId, String> = [
+            (member_id_of(&laptop), "Moralchad".to_string()),
+            (member_id_of(&phone), "Moralchad".to_string()),
+            (owner_id, "Room Owner".to_string()),
+        ]
+        .into();
+        let tags = NameTags::new(
+            names.iter().map(|(id, n)| (*id, Some(n.as_str()))),
+            |id: MemberId| crate::util::name_collision::member_id_text(id.0 .0),
+        );
+        let checker = ImpersonationChecker::new(vec![ProtectedName::new(
+            ProtectedRole::Owner,
+            "Room Owner",
+            owner_id,
+        )]);
+        let receive_times = ReceiveTimes::default();
+        let items = group_messages(
+            &messages,
+            &member_info,
+            Some(owner_id),
+            &HashMap::new(),
+            &names,
+            &HashMap::new(),
+            &checker,
+            owner_id,
+            &tags,
+            MessageClock {
+                receive_times: &receive_times,
+                fallback_now: now,
+            },
+        );
+        let groups: Vec<&MessageGroup> = items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Messages(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups.len(), 2, "one group per identity");
+        for g in &groups {
+            assert!(g.author_tag.is_some(), "both identities are tagged");
+            assert!(
+                g.author_impersonation.is_none(),
+                "neither identity is marked as an impostor"
+            );
+        }
+        assert_ne!(groups[0].author_tag, groups[1].author_tag);
+    }
+
     /// A room whose local identity is unknown must still render its history.
     ///
     /// The regression this pins is user-visible and severe: `message_groups`

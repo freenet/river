@@ -910,10 +910,10 @@ const NICKNAME_CANCEL_ID: &str = "viewed-room-nickname-cancel-button";
 const NICKNAME_FIELD_ID: &str = "viewed-room-nickname-field";
 
 /// The names the room's current members chose, other than the reader's own:
-/// what the join prompt warns against (freenet/river#1213). Read from the
+/// what the join prompt mentions (freenet/river#1213). Read from the
 /// viewed room's public state for a visitor, or from the reader's own copy of
 /// the room for a member being re-admitted. Empty when neither can be read
-/// for this render, which only drops the warning.
+/// for this render, which only drops the notice.
 fn names_in_use(owner_vk: &VerifyingKey) -> Vec<String> {
     let collect =
         |state: &ChatRoomStateV1, secrets: &HashMap<u32, [u8; 32]>, me: Option<MemberId>| {
@@ -960,7 +960,7 @@ fn NicknamePrompt(
     default: String,
     on_done: EventHandler<NameAnswer>,
     /// The names other current members of the room chose (`names_in_use`):
-    /// a name that folds to one of them gets a warning, never a block
+    /// a name that folds to one of them gets an informational notice, never a block
     /// (freenet/river#1213).
     #[props(default)]
     taken: Vec<String>,
@@ -1090,8 +1090,8 @@ fn NicknamePrompt(
                         }
                         if name_taken {
                             p {
-                                "data-testid": "viewed-room-nickname-taken-warning",
-                                class: "mt-1 text-xs text-warning-text",
+                                "data-testid": "viewed-room-nickname-taken-notice",
+                                class: "mt-1 text-xs text-text-muted",
                                 role: "status",
                                 "{crate::util::name_collision::NAME_TAKEN_WARNING}"
                             }

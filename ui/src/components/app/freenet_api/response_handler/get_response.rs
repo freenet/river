@@ -482,8 +482,8 @@ pub async fn handle_get_response(
             };
 
             // The invitation's nickname prompt cannot see the room's members
-            // (the room is unknown until this GET), so the duplicate-name
-            // warning for an invitation join is given here, once the join is
+            // (the room is unknown until this GET), so the name-in-use
+            // notice for an invitation join is given here, once the join is
             // going ahead: a toast, never a block (freenet/river#1213).
             if crate::util::name_collision::name_taken_in_room(
                 &preferred_nickname,

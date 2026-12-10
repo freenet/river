@@ -54,17 +54,19 @@ pub const NAME_TAG_SEPARATOR: &str = " · ";
 pub const MIN_TAG_LEN: usize = 4;
 
 /// Shown under a nickname field when the name typed folds to one another
-/// current member of the room already uses. A warning, never a block.
-pub const NAME_TAKEN_WARNING: &str = "Someone in this room already uses this name. \
-     Others will see a short ID next to both names.";
+/// current member of the room already uses. Information, never a block and
+/// never an accusation: one person with two identities (two devices, or two
+/// joins) legitimately uses one name twice.
+pub const NAME_TAKEN_WARNING: &str =
+    "Someone in this room already uses this name; others will see a short ID next to it.";
 
 /// Shown once an invitation join goes ahead under a name that folds to one
 /// another current member already uses. The invitation's nickname prompt
-/// cannot warn, because the room's members are unknown until the room is
-/// fetched.
+/// cannot say it, because the room's members are unknown until the room is
+/// fetched. Informational, as [`NAME_TAKEN_WARNING`].
 pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses the name \
-     you joined with. Others will see a short ID next to both names. You can \
-     change your name in your member info.";
+     you joined with; others will see a short ID next to it. You can change your \
+     name in your member info.";
 
 /// The tooltip on a tag, saying what it is and why it is there.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
@@ -546,12 +548,12 @@ mod tests {
     }
 
     /// Every web surface that names a member is wired to the tag, and both
-    /// prompts that pick a name are wired to the warning (freenet/river#1213).
+    /// prompts that pick a name are wired to the name-in-use notice (freenet/river#1213).
     /// Behaviour is tested where a surface has a pure seam
     /// (`colliding_author_names_carry_member_id_tags`,
     /// `newcomers_with_colliding_names_carry_member_id_tags`, the tests above);
     /// this pins the render sites that have none. Each needle is the line that
-    /// puts the tag or the warning on screen, so deleting it fails here.
+    /// puts the tag or the notice on screen, so deleting it fails here.
     #[test]
     fn the_tag_is_wired_into_every_name_surface() {
         let files: &[(&str, &str, &[&str])] = &[
@@ -605,7 +607,7 @@ mod tests {
                 "members/member_info_modal/nickname_field.rs",
                 include_str!("../components/members/member_info_modal/nickname_field.rs"),
                 &[
-                    "\"data-testid\":\"nickname-taken-warning\"",
+                    "\"data-testid\":\"nickname-taken-notice\"",
                     "\"data-testid\":\"member-info-id-tag\"",
                     "name_taken_in_room(",
                 ],
@@ -644,7 +646,7 @@ mod tests {
                 &[
                     "member_id_tag(\"viewed-room-author-id-tag\"",
                     "member_id_tag(\"viewed-room-member-id-tag\"",
-                    "\"data-testid\":\"viewed-room-nickname-taken-warning\"",
+                    "\"data-testid\":\"viewed-room-nickname-taken-notice\"",
                     "taken:names_in_use(&owner_vk)",
                 ],
             ),

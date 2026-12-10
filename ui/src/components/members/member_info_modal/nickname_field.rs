@@ -328,7 +328,7 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     // freenet/river#1213: this member's member-ID tag when their name collides
     // with another current member's, and, while editing one's own name,
     // whether the name typed folds to one another current member already uses.
-    // A warning, never a block. A contended read shows neither for this render.
+    // Information, never a block or an accusation. A contended read shows neither for this render.
     let (id_tag, name_taken) = name_collision_hints(member_id, is_self, &temp_nickname());
 
     rsx! {
@@ -381,8 +381,8 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
             }
             if name_taken {
                 p {
-                    "data-testid": "nickname-taken-warning",
-                    class: "mt-1 text-xs text-warning-text",
+                    "data-testid": "nickname-taken-notice",
+                    class: "mt-1 text-xs text-text-muted",
                     role: "status",
                     "{crate::util::name_collision::NAME_TAKEN_WARNING}"
                 }
