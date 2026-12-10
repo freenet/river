@@ -2313,8 +2313,11 @@ pub fn Conversation() -> Element {
                 // noted so the claim is not overstated.)
                 // Member-ID tags for colliding names (freenet/river#1213),
                 // once per pass like the badges.
-                let name_tags =
-                    crate::util::name_collision::name_tags_for_room(room_state, &room_data.secrets);
+                let name_tags = crate::util::name_collision::name_tags_for_room(
+                    room_state,
+                    &key,
+                    &room_data.secrets,
+                );
                 let receive_times = crate::components::app::receive_times::RECEIVE_TIMES.read();
                 let mut groups = group_messages(
                     &room_state.recent_messages,
@@ -3654,6 +3657,7 @@ pub fn Conversation() -> Element {
                                 // (freenet/river#1213).
                                 let composer_name_tags = crate::util::name_collision::name_tags_for_room(
                                     &room_data.room_state,
+                                    &room_data.owner_vk,
                                     &room_data.secrets,
                                 );
                                 rsx! {

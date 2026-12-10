@@ -238,6 +238,9 @@ impl std::fmt::Debug for Invitation {
 
 struct MemberDisplay {
     nickname: String,
+    /// The short member-ID tag shown after the name when another current
+    /// member's name folds to the same one (freenet/river#1213).
+    id_tag: Option<String>,
     _member_id: MemberId,
     is_owner: bool,
     is_self: bool,
@@ -309,6 +312,8 @@ fn did_you_invite_member(member_id: MemberId, members: &MembersV1, self_id: Memb
 #[derive(Clone, PartialEq)]
 struct MemberDisplayParts {
     nickname: String,
+    /// See [`MemberDisplay::id_tag`].
+    id_tag: Option<String>,
     tags: Vec<MemberTag>,
     /// The avatar's text (`conversation::avatar::initials`).
     initials: String,
@@ -432,6 +437,7 @@ fn member_display_parts(member: &MemberDisplay) -> MemberDisplayParts {
 
     MemberDisplayParts {
         nickname: member.nickname.clone(),
+        id_tag: member.id_tag.clone(),
         tags,
         initials: crate::components::conversation::avatar::initials(&member.nickname),
         avatar_hue: None,
@@ -817,8 +823,9 @@ pub(crate) enum Appointer {
     /// Any other member, named by their decrypted `preferred_nickname`.
     ///
     /// **Attacker-controlled.** Never interpolate this into a flat sentence
-    /// alongside a role label.
-    Member(String),
+    /// alongside a role label. The id is theirs, so a surface can add their
+    /// member-ID tag when the name collides (freenet/river#1213).
+    Member(String, MemberId),
 }
 
 /// `target`'s deputizers that are RELEVANT to the viewer, in the order the
@@ -854,6 +861,7 @@ pub(crate) fn relevant_appointers(
                 .canonical(id)
                 .map(|mi| display_nickname(&mi.member_info.preferred_nickname, room_secrets))
                 .unwrap_or_else(|| "an unknown member".to_string()),
+            id,
         )
     };
     relevant_deputizers(
@@ -1069,7 +1077,7 @@ impl DeputyBadge {
         let others = self
             .deputized_by
             .iter()
-            .filter(|a| matches!(a, Appointer::Member(_)))
+            .filter(|a| matches!(a, Appointer::Member(..)))
             .count();
 
         let mut parts: Vec<String> = Vec::new();
@@ -1116,13 +1124,22 @@ impl DeputyBadge {
     /// Do NOT join these into one string — that reintroduces exactly the
     /// forgery [`Self::appointer_phrase`] exists to prevent. The only caller is
     /// the member-info modal, which emits one node per entry.
-    pub fn appointer_names(&self) -> Vec<String> {
+    ///
+    /// A member whose name collides with another current member's carries
+    /// their member-ID tag, as their name does everywhere else
+    /// (freenet/river#1213).
+    pub fn appointer_names(
+        &self,
+        name_tags: &crate::util::name_collision::NameTags<MemberId>,
+    ) -> Vec<String> {
         self.deputized_by
             .iter()
             .map(|a| match a {
                 Appointer::Owner => "the room owner".to_string(),
                 Appointer::You => "you".to_string(),
-                Appointer::Member(name) => name.clone(),
+                Appointer::Member(name, id) => {
+                    crate::util::name_collision::tagged(name, name_tags.get(*id))
+                }
             })
             .collect()
     }
@@ -1553,6 +1570,9 @@ struct NewcomerRow {
     initials: String,
     hue: Option<u16>,
     is_self: bool,
+    /// The member-ID tag when the newcomer's name collides with another current
+    /// member's (freenet/river#1213).
+    id_tag: Option<String>,
     /// The ⚠ impersonation warning, from the same check member rows and the
     /// conversation's authors use: a newcomer may take any name.
     warning: Option<ImpersonationWarning>,
@@ -1601,6 +1621,9 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
         owner_id,
         &deputy_badges,
     );
+    // The member-ID tags, built ONCE before the rows like the checker.
+    let name_tags =
+        crate::util::name_collision::name_tags_for_room(state, owner, &room_data.secrets);
     let mut rows: Vec<NewcomerRow> = newcomers
         .into_iter()
         .map(|n| {
@@ -1622,6 +1645,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                     .as_ref()
                     .map(|s| avatar::display_hue(s, &n.vk.to_bytes())),
                 is_self: Some(n.id) == me,
+                id_tag: name_tags.get(n.id).map(str::to_owned),
                 warning,
                 can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
                 name,
@@ -1742,6 +1766,12 @@ pub fn MemberList() -> Element {
         let impersonation =
             impersonation_checker_for_viewer(member_info, room_secrets, owner_id, &deputy_badges);
 
+        // The member-ID tags for names that collide (freenet/river#1213), built
+        // ONCE here for the same reason as the checker: one O(members) pass, not
+        // one per row.
+        let name_tags =
+            crate::util::name_collision::name_tags_for_room(&room_state, &room_owner, room_secrets);
+
         // Order the list as a DISPLAY tree, VIEWER-SCOPED: a member renders under
         // a deputizer only if that deputizer is viewer-relevant — so a global mod
         // rises to the top for everyone (including the owner's own view), a
@@ -1777,6 +1807,7 @@ pub fn MemberList() -> Element {
             );
 
             let member_display = MemberDisplay {
+                id_tag: name_tags.get(member_id).map(str::to_owned),
                 nickname,
                 _member_id: member_id,
                 is_owner,
@@ -2062,6 +2093,11 @@ pub fn MemberList() -> Element {
                             // bytes from `MemberInfoV1.preferred_nickname` MUST NOT be
                             // routed through `dangerous_inner_html` (freenet/river#227).
                             span { "data-testid": "member-name", class: "truncate min-w-0", "{parts.nickname}" }
+                            // Outside the truncating name, so a long name never
+                            // clips the tag (freenet/river#1213).
+                            if let Some(tag) = parts.id_tag.as_deref() {
+                                span { class: "flex-shrink-0", {member_id_tag("member-list-id-tag", tag)} }
+                            }
                             span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
                             for tag in parts.tags {
                                 span {
@@ -2113,6 +2149,9 @@ pub fn MemberList() -> Element {
                             "{row.initials}"
                         }
                         span { "data-testid": "newcomer-name", class: "truncate min-w-0", "{row.name}" }
+                        if let Some(tag) = row.id_tag.as_deref() {
+                            span { class: "flex-shrink-0", {member_id_tag("newcomer-id-tag", tag)} }
+                        }
                         span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
                             if let Some(warning) = row.warning.as_ref() {
                                 span {
@@ -4085,6 +4124,7 @@ mod tests {
     fn make_member_display(nickname: &str) -> MemberDisplay {
         MemberDisplay {
             nickname: nickname.to_string(),
+            id_tag: None,
             _member_id: MemberId(freenet_scaffold::util::FastHash(0)),
             is_owner: false,
             is_self: false,
@@ -4707,7 +4747,7 @@ mod tests {
             // The names are still available — as SEPARATE elements, where a
             // comma inside one cannot span two of them.
             assert_eq!(
-                badge.appointer_names(),
+                badge.appointer_names(&crate::util::name_collision::NameTags::default()),
                 vec![payload.to_string()],
                 "the modal must still be able to show who appointed them"
             );
@@ -4726,7 +4766,9 @@ mod tests {
             }
             .tooltip()
         };
-        let member = |n: &str| Appointer::Member(n.to_string());
+        let member = |n: &str| {
+            Appointer::Member(n.to_string(), MemberId(freenet_scaffold::util::FastHash(0)))
+        };
 
         assert_eq!(
             phrase(vec![Appointer::Owner]),
@@ -5305,7 +5347,7 @@ mod tests {
         // trusted role labels, so it cannot masquerade as either.
         assert_eq!(
             by_alpha.deputized_by,
-            vec![Appointer::Member("Alpha".to_string())]
+            vec![Appointer::Member("Alpha".to_string(), id(&alpha_sk))]
         );
         assert_eq!(by_alpha.can_ban_viewer, Some(true));
 
@@ -5717,7 +5759,7 @@ mod tests {
         let badge = badges.get(&id(&deputy_sk)).expect("shield expected");
         assert_eq!(
             badge.deputized_by,
-            vec![Appointer::Member("Eve".to_string())]
+            vec![Appointer::Member("Eve".to_string(), id(&appointer_sk))]
         );
         assert!(!badge.tooltip().contains('🛡'));
 
@@ -5740,7 +5782,10 @@ mod tests {
         let badge = liar.get(&id(&deputy_sk)).expect("shield expected");
         assert_eq!(
             badge.deputized_by,
-            vec![Appointer::Member("room owner".to_string())],
+            vec![Appointer::Member(
+                "room owner".to_string(),
+                id(&appointer_sk)
+            )],
             "a nickname of `room owner` must classify as a MEMBER, never as the \
              trusted `Appointer::Owner` label"
         );

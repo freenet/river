@@ -311,6 +311,20 @@ pub fn MemberInfoModal() -> Element {
             member_id, is_owner, is_downstream, can_ban
         );
 
+        // Member-ID tags for names that collide (freenet/river#1213): the
+        // inviter's and the appointers' names below carry them, as they do
+        // everywhere else. The target's own tag is shown by `NicknameField`.
+        let name_tags = owner_key_signal
+            .as_ref()
+            .map(|owner| {
+                crate::util::name_collision::name_tags_for_room(
+                    &room_state.room_state,
+                    &owner,
+                    &room_state.secrets,
+                )
+            })
+            .unwrap_or_default();
+
         // Get the inviter's nickname and ID
         let (invited_by, inviter_id) = match (member, is_owner) {
             (_, true) => ("N/A (Room Owner)".to_string(), None),
@@ -322,6 +336,8 @@ pub fn MemberInfoModal() -> Element {
                         display_nickname(&mi.member_info.preferred_nickname, &room_state.secrets)
                     })
                     .unwrap_or_else(|| "Unknown".to_string());
+                let nickname =
+                    crate::util::name_collision::tagged(&nickname, name_tags.get(inviter_id));
                 (nickname, Some(inviter_id))
             }
             _ => ("Unknown".to_string(), None),
@@ -703,7 +719,7 @@ pub fn MemberInfoModal() -> Element {
                                 "data-testid": "member-info-deputy-appointers",
                                 class: "mb-4 text-[13px] text-text-muted",
                                 span { class: "mr-1", "Deputized by:" }
-                                for name in badge.appointer_names() {
+                                for name in badge.appointer_names(&name_tags) {
                                     span {
                                         class: "inline-block px-2 py-0.5 mr-1 mb-1 rounded bg-surface border border-border text-text",
                                         "{name}"
@@ -1119,13 +1135,15 @@ mod ban_gate_tests {
             .expect("member_info_modal.rs should have a #[cfg(test)] block")];
 
         assert!(
-            prod.contains("for name in badge.appointer_names()"),
+            prod.contains("for name in badge.appointer_names(&name_tags)"),
             "the appointer names must be iterated into one element each; a \
              single interpolated string reintroduces the role-label forgery"
         );
         for joiner in [
             "appointer_names().join",
             "appointer_names().concat",
+            "appointer_names(&name_tags).join",
+            "appointer_names(&name_tags).concat",
             "deputized_by.join",
         ] {
             assert!(

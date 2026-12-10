@@ -1390,6 +1390,16 @@ pub fn notify_new_messages(
             )
         })
         .unwrap_or_else(|| "Someone".to_string());
+    // With the sender's member-ID tag when their name collides with another
+    // current member's (freenet/river#1213). Fallible like the room name above,
+    // and as cosmetic: an unavailable read sends the bare name.
+    let sender_tag = ROOMS.try_read().ok().and_then(|rooms| {
+        let rd = rooms.map.get(room_key)?;
+        crate::util::name_collision::name_tags_for_room(&rd.room_state, room_key, room_secrets)
+            .get(msg.message.author)
+            .map(str::to_owned)
+    });
+    let sender_name = crate::util::name_collision::tagged(&sender_name, sender_tag.as_deref());
 
     // Get message preview (decrypt if needed)
     let preview = get_message_preview(&msg.message.content, room_secrets);

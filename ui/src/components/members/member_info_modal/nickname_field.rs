@@ -325,6 +325,12 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     let too_long = length_refusal(&room_config, &temp_nickname());
     let invalid = has_emoji || too_long.is_some();
 
+    // freenet/river#1213: this member's member-ID tag when their name collides
+    // with another current member's, and, while editing one's own name,
+    // whether the name typed folds to one another current member already uses.
+    // A warning, never a block. A contended read shows neither for this render.
+    let (id_tag, name_taken) = name_collision_hints(member_id, is_self, &temp_nickname());
+
     rsx! {
         div {
             class: "mb-4",
@@ -373,8 +379,53 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     "{reason}"
                 }
             }
+            if name_taken {
+                p {
+                    "data-testid": "nickname-taken-warning",
+                    class: "mt-1 text-xs text-warning-text",
+                    role: "status",
+                    "{crate::util::name_collision::NAME_TAKEN_WARNING}"
+                }
+            }
+            if let Some(tag) = id_tag {
+                p {
+                    "data-testid": "member-info-id-tag",
+                    class: "mt-1 text-xs text-text-muted",
+                    "Shown as "
+                    span { class: "text-text", "{initial_nickname_for_revert}" }
+                    {crate::components::members::member_id_tag("member-info-id-tag-value", &tag)}
+                    ", because another member's name looks the same. The tag is the start of the member ID."
+                }
+            }
         }
     }
+}
+
+/// The member-ID tag `member_id` shows in the open room, and whether
+/// `typed` (only checked when `is_self`) folds to a name another current
+/// member uses (freenet/river#1213). `(None, false)` when the room cannot be
+/// read for this render.
+fn name_collision_hints(member_id: MemberId, is_self: bool, typed: &str) -> (Option<String>, bool) {
+    let Some(owner) = CURRENT_ROOM.try_read().ok().and_then(|r| r.owner_key) else {
+        return (None, false);
+    };
+    let Ok(rooms) = ROOMS.try_read() else {
+        return (None, false);
+    };
+    let Some(room) = rooms.map.get(&owner) else {
+        return (None, false);
+    };
+    let tags =
+        crate::util::name_collision::name_tags_for_room(&room.room_state, &owner, &room.secrets);
+    let taken = is_self
+        && crate::util::name_collision::name_taken_in_room(
+            typed,
+            Some(member_id),
+            &room.room_state,
+            &owner,
+            &room.secrets,
+        );
+    (tags.get(member_id).map(str::to_owned), taken)
 }
 
 /// Why `nickname` must not be signed in a room with `config`, if it must

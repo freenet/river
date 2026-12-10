@@ -186,6 +186,9 @@ fn DmRailRow(entry: DmRailEntry) -> Element {
                     div { class: "flex-1 min-w-0",
                         div { class: "truncate text-sm",
                             "{entry.peer_nickname}"
+                            if let Some(tag) = entry.peer_tag.as_deref() {
+                                {crate::components::members::member_id_tag("dm-rail-peer-id-tag", tag)}
+                            }
                         }
                         div { class: "truncate text-[10px] text-text-muted",
                             "in {entry.room_name}"
@@ -365,7 +368,11 @@ fn ArchivedThreadRow(entry: ArchivedEntry) -> Element {
         li {
             div { class: "flex items-center justify-between gap-2 text-xs px-2 py-1 rounded hover:bg-surface",
                 div { class: "min-w-0 flex-1",
-                    div { class: "truncate text-text", "{entry.peer_nickname}" }
+                    div { class: "truncate text-text", "{entry.peer_nickname}"
+                        if let Some(tag) = entry.peer_tag.as_deref() {
+                            {crate::components::members::member_id_tag("dm-archived-peer-id-tag", tag)}
+                        }
+                    }
                     div { class: "truncate text-[10px] text-text-muted", "in {entry.room_name}" }
                 }
                 button {
@@ -383,6 +390,9 @@ pub(crate) struct DmRailEntry {
     pub(crate) room: VerifyingKey,
     pub(crate) peer: MemberId,
     pub(crate) peer_nickname: String,
+    /// The peer's member-ID tag when their name collides with another current
+    /// member's in the DM's room (freenet/river#1213).
+    pub(crate) peer_tag: Option<String>,
     pub(crate) room_name: String,
     pub(crate) last_any_ts: u64,
     /// Newest INBOUND timestamp — what the archive filter compares against.
@@ -395,6 +405,8 @@ struct ArchivedEntry {
     room: VerifyingKey,
     peer: MemberId,
     peer_nickname: String,
+    /// See [`DmRailEntry::peer_tag`].
+    peer_tag: Option<String>,
     room_name: String,
 }
 
@@ -708,10 +720,12 @@ fn build_archived_rows(
             let peer_nickname = meta
                 .and_then(|m| m.nicknames.get(peer).cloned())
                 .unwrap_or_else(|| short_member_id(peer));
+            let peer_tag = meta.and_then(|m| m.tags.get(*peer)).map(str::to_owned);
             ArchivedEntry {
                 room: *room,
                 peer: *peer,
                 peer_nickname,
+                peer_tag,
                 room_name,
             }
         })
@@ -747,6 +761,8 @@ fn count_currently_archived(
 struct ArchivedRoomMeta {
     room_name: String,
     nicknames: HashMap<MemberId, String>,
+    /// Member-ID tags for colliding names (freenet/river#1213).
+    tags: crate::util::name_collision::NameTags<MemberId>,
 }
 
 fn build_archived_view() -> Option<Vec<ArchivedEntry>> {
@@ -805,11 +821,17 @@ fn build_archived_view() -> Option<Vec<ArchivedEntry>> {
                 )
             })
             .collect();
+        let tags = crate::util::name_collision::name_tags_for_room(
+            &room_data.room_state,
+            owner_vk,
+            &room_data.secrets,
+        );
         room_meta.insert(
             *owner_vk,
             ArchivedRoomMeta {
                 room_name,
                 nicknames,
+                tags,
             },
         );
 
@@ -941,6 +963,12 @@ fn build_view() -> Vec<DmRailEntry> {
         // Decrypted room name for display.
         let room_name = room_data.display_name_for_text();
 
+        // Member-ID tags for colliding names (freenet/river#1213), once per room.
+        let name_tags = crate::util::name_collision::name_tags_for_room(
+            &room_data.room_state,
+            owner_vk,
+            &room_data.secrets,
+        );
         // Nickname lookup per member id.
         let nicknames: HashMap<MemberId, String> = room_data
             .room_state
@@ -983,6 +1011,7 @@ fn build_view() -> Vec<DmRailEntry> {
                     .get(&peer)
                     .cloned()
                     .unwrap_or_else(|| short_member_id(&peer)),
+                peer_tag: name_tags.get(peer).map(str::to_owned),
                 room_name: room_name.clone(),
                 last_any_ts: activity.last_any_ts,
                 last_inbound_ts: activity.last_inbound_ts,
@@ -1331,6 +1360,7 @@ mod tests {
             room,
             peer: MemberId(FastHash(peer_seed)),
             peer_nickname: format!("peer-{peer_seed}"),
+            peer_tag: None,
             room_name: "room".into(),
             last_any_ts,
             // Default fixture: treat the whole thread as inbound, which is
@@ -1532,6 +1562,7 @@ mod tests {
             ArchivedRoomMeta {
                 room_name: "A-Room".into(),
                 nicknames: nicknames_a,
+                tags: Default::default(),
             },
         );
         room_meta.insert(
@@ -1539,6 +1570,7 @@ mod tests {
             ArchivedRoomMeta {
                 room_name: "B-Room".into(),
                 nicknames: nicknames_b,
+                tags: Default::default(),
             },
         );
 
@@ -1594,6 +1626,7 @@ mod tests {
             ArchivedRoomMeta {
                 room_name: "Room".into(),
                 nicknames: HashMap::new(),
+                tags: Default::default(),
             },
         );
         // Last message at 1500 — strictly later than `hidden_at_ts =

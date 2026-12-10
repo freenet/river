@@ -267,14 +267,17 @@ pub(crate) fn chosen_name(
     Some(crate::util::display_name::sanitize_display_name(&raw))
 }
 
-/// The current members' chosen names: the owner and everyone in the members
-/// list, each with [`chosen_name`]. Members kept only as ban evidence are left
-/// out, as the @mention pickers leave them out.
+/// The current members' chosen names, each with [`chosen_name`]: the owner,
+/// everyone in the members list, and the room's newcomers (provisional
+/// members, who post under a name like anyone else). Members kept only as ban
+/// evidence are left out, as the @mention pickers leave them out.
 pub(crate) fn current_member_names(
     state: &river_core::room_state::ChatRoomStateV1,
+    owner_vk: &ed25519_dalek::VerifyingKey,
     secrets: &HashMap<u32, [u8; 32]>,
 ) -> Vec<(MemberId, Option<String>)> {
-    let owner = state.configuration.configuration.owner_member_id;
+    let owner = MemberId::from(owner_vk);
+    let newcomers = crate::components::conversation::newcomer_ban::newcomers_of(state, owner_vk);
     std::iter::once(owner)
         .chain(
             state
@@ -284,6 +287,7 @@ pub(crate) fn current_member_names(
                 .map(|m| m.member.id())
                 .filter(|id| *id != owner),
         )
+        .chain(newcomers.into_iter().map(|n| n.id))
         .map(|id| (id, chosen_name(&state.member_info, id, secrets)))
         .collect()
 }
@@ -292,9 +296,10 @@ pub(crate) fn current_member_names(
 /// surface, outside any per-member or per-message loop.
 pub(crate) fn name_tags_for_room(
     state: &river_core::room_state::ChatRoomStateV1,
+    owner_vk: &ed25519_dalek::VerifyingKey,
     secrets: &HashMap<u32, [u8; 32]>,
 ) -> NameTags<MemberId> {
-    let names = current_member_names(state, secrets);
+    let names = current_member_names(state, owner_vk, secrets);
     NameTags::new(
         names.iter().map(|(id, name)| (*id, name.as_deref())),
         |id: MemberId| member_id_text(id.0 .0),
@@ -307,9 +312,10 @@ pub(crate) fn name_taken_in_room(
     candidate: &str,
     me: Option<MemberId>,
     state: &river_core::room_state::ChatRoomStateV1,
+    owner_vk: &ed25519_dalek::VerifyingKey,
     secrets: &HashMap<u32, [u8; 32]>,
 ) -> bool {
-    let names = current_member_names(state, secrets);
+    let names = current_member_names(state, owner_vk, secrets);
     name_taken_by_another(
         candidate,
         me,

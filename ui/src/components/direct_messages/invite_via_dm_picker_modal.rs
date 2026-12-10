@@ -189,14 +189,24 @@ pub fn InviteViaDmPickerModal() -> Element {
             .and_then(|r| r.map.get(&current_room))
             .and_then(|room_data| {
                 let secrets = &room_data.secrets;
+                // With the member-ID tag when the name collides
+                // (freenet/river#1213).
+                let tags = crate::util::name_collision::name_tags_for_room(
+                    &room_data.room_state,
+                    &current_room,
+                    secrets,
+                );
                 room_data
                     .room_state
                     .member_info
                     .canonical(target_peer)
                     .map(|mi| {
-                        crate::util::display_name::display_nickname(
-                            &mi.member_info.preferred_nickname,
-                            secrets,
+                        crate::util::name_collision::tagged(
+                            &crate::util::display_name::display_nickname(
+                                &mi.member_info.preferred_nickname,
+                                secrets,
+                            ),
+                            tags.get(target_peer),
                         )
                     })
             });
