@@ -1441,7 +1441,9 @@ pub(crate) fn member_id_tag(test_id: &str, tag: &str) -> Element {
     rsx! {
         span {
             "data-testid": "{test_id}",
-            class: "member-id-tag font-normal font-mono text-[0.85em] text-text-muted whitespace-nowrap",
+            // `leading-none`: in running text the mono face at 0.85em would
+            // otherwise make a line taller only when a collision exists.
+            class: "member-id-tag font-normal font-mono text-[0.85em] leading-none text-text-muted whitespace-nowrap",
             title: crate::util::name_collision::NAME_TAG_TOOLTIP,
             "{sep}{tag}"
         }
