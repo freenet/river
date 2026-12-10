@@ -10085,6 +10085,10 @@ fn two_identities_under_one_name_are_tagged_neutrally() {
         rt.invalidate();
         settle(&mut rt);
         assert!(rt.find("member-info-id-tag").is_some(), "dialog of {uid}");
+        assert!(
+            shows(&rt, "because another member's name looks the same."),
+            "the dialog of {uid} says why the tag is there"
+        );
         assert!(rt.find("member-impersonation").is_none());
         assert!(rt.find("member-tag-impersonation").is_none());
         key(&mut rt, Key::Escape);

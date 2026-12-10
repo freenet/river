@@ -800,11 +800,17 @@ pub(super) fn member_modal(chat: &Chat, room: &Room, uid: &str, k: &Kit, layer: 
                 .flex_wrap()
                 .child(label("Shown as", st::SMALL, p.text_muted))
                 .child(label(m.shown_name(), st::SMALL_STRONG, p.text))
-                .child(label(
-                    "because another member's name looks the same. The tag is the start of the member ID.",
-                    st::SMALL,
-                    p.text_muted,
-                ).wrap_anywhere()),
+                .child(
+                    label(
+                        format!(
+                            "{} The tag is the start of the member ID.",
+                            super::name_tags::tag_reason(&m.nickname)
+                        ),
+                        st::SMALL,
+                        p.text_muted,
+                    )
+                    .wrap_anywhere(),
+                ),
         );
     }
     body = body.child(tags);

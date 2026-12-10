@@ -230,8 +230,10 @@ fn tidy(text: &str, max: usize) -> String {
 
 /// [`tidy`] for a name that may end in its member-ID tag (`Ravon · 6TYP`, freenet/river#1213):
 /// the name is cut to `max` and the tag is kept whole after it, so a long name does not lose
-/// the part that tells it from another member's. A name holding the separator always has a tag
-/// (the tag rules tag any name that looks tagged), so the last separator starts the tag.
+/// the part that tells it from another member's. A tagged name ends in its tag, so the last
+/// separator starts it. A name that holds the separator but has no tag (`Mr · Smith`) is cut
+/// at that separator instead, and its tail is left whole: it is still bounded by the nickname
+/// length limit.
 fn tidy_tagged(shown: &str, max: usize) -> String {
     use crate::chat::name_tags::NAME_TAG_SEPARATOR;
     match shown.rsplit_once(NAME_TAG_SEPARATOR) {

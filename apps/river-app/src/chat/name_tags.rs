@@ -32,23 +32,59 @@ use std::hash::Hash;
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
 
-/// Whether `name` ends like a tagged name: a run of characters that are not
-/// letters with case or digits, holding at least one that is not a space (the
-/// separator), then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] capital letters or digits
-/// of any script (the tag). Such a name is always tagged, so a tag typed into a
-/// nickname cannot pass for a real one (see the module documentation).
+/// Whether `name` ends like a tagged name: a separator holding at least one
+/// character that is neither a letter of any script, an ASCII digit nor a
+/// space, then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] tag characters (ASCII capitals
+/// and digits, or capital letters of other scripts). Such a name is always
+/// tagged, so a tag typed into a nickname cannot pass for a real one (see the
+/// module documentation). Joiners, combining marks and format characters
+/// ([`is_invisible_in_tag`]) are ignored, so one placed after or inside the tag
+/// does not hide it.
 ///
 /// A shape rather than a list of dot characters, which can never be complete:
-/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB` and `Ravon : Q7AB` all match.
-/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, and neither
-/// does a dot between letters (`Col·lectiu`).
+/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB`, `Ravon : Q7AB` and a digit
+/// that renders as a dot (`Ravon ٠ Q7AB`, ARABIC-INDIC DIGIT ZERO) all match.
+/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, nor does a
+/// dot between letters (`Col·lectiu`) or a name in a script without case
+/// (`李雷 2024`, `小明ABCD`). Best effort: a dot that is itself a letter
+/// (U+1427, U+A78F) is not a separator, and only the common combining-mark
+/// blocks are ignored.
 pub fn looks_tagged(name: &str) -> bool {
+    let name: String = name.chars().filter(|&c| !is_invisible_in_tag(c)).collect();
     let name = name.trim_end();
-    let body = name.trim_end_matches(|c: char| c.is_uppercase() || c.is_numeric());
+    let tag_char = |c: char| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || (!c.is_ascii() && c.is_uppercase())
+    };
+    let body = name.trim_end_matches(tag_char);
     let tag_len = name[body.len()..].chars().count();
-    let cased_or_digit = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_numeric();
-    let separator = &body[body.trim_end_matches(|c: char| !cased_or_digit(c)).len()..];
-    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len) && separator.chars().any(|c| !c.is_whitespace())
+    let name_char = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_ascii_digit();
+    let separator = &body[body.trim_end_matches(|c: char| !name_char(c)).len()..];
+    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len)
+        && separator
+            .chars()
+            .any(|c| !c.is_alphabetic() && !c.is_ascii_digit() && !c.is_whitespace())
+}
+
+/// Joiners, format characters and combining marks: they draw nothing of their
+/// own, so [`looks_tagged`] reads a name without them.
+fn is_invisible_in_tag(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD | 0x034F | 0x061C | 0x180E
+        | 0x200B..=0x200F // zero-width space, ZWNJ, ZWJ, direction marks
+        | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0x0300..=0x036F | 0x0483..=0x0489 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF
+    )
+}
+
+/// Why the tag next to `name` is shown, as the end of a sentence: the
+/// member dialog's "Shown as" line. The same choice as [`tag_tooltip`].
+pub fn tag_reason(name: &str) -> &'static str {
+    if looks_tagged(name) {
+        "because this name ends in something that looks like an ID."
+    } else {
+        "because another member's name looks the same."
+    }
 }
 
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
@@ -561,7 +597,10 @@ mod tests {
             " \u{2024} ",
             " \u{2e33} ",
             " \u{25cf} ",
-            " \u{1427} ",
+            " \u{0660} ",
+            "\u{0660}",
+            " \u{06f0} ",
+            "_",
             " \u{ff0e} ",
             " | ",
             " : ",
@@ -571,12 +610,23 @@ mod tests {
             let name = format!("Ravon{sep}Q7AB");
             assert!(tagged(&name), "{name:?} reads as tagged");
         }
+        // A joiner, a combining mark or a space after the tag does not hide it.
+        for name in [
+            "Ravon \u{b7} Q7\u{0410}\u{0412}\u{200d}",
+            "Ravon \u{b7} Q7AB\u{0301}",
+            "Ravon \u{b7} Q7AB ",
+        ] {
+            assert!(tagged(name), "{name:?} reads as tagged");
+        }
         for name in [
             "Ravon Q7AB",
             "Col\u{b7}lectiu",
             "\u{30de}\u{30ea}\u{30aa}\u{30fb}\u{30eb}\u{30a4}\u{30fc}\u{30b8}",
             "Ravon \u{b7} Q7A",
             "Ravon \u{b7} q7ab",
+            "\u{674e}\u{96f7} 2024",
+            "\u{0645}\u{062d}\u{0645}\u{062f} 2024",
+            "\u{5c0f}\u{660e}ABCD",
         ] {
             assert!(!tagged(name), "{name:?} does not read as tagged");
         }
@@ -840,8 +890,9 @@ mod tests {
             ("member_list.rs", 2),
             // 91-109 the impersonation check on bare names; 164 a hash; 228-264 the nickname
             // editor (`chat.nickname`); 586 the ban confirmation, which names the member by
-            // their ID as well; 783 the dialog title, with its `member-info-id-tag` beside it.
-            ("member_modal.rs", 11),
+            // their ID as well; 783 the dialog title, with its `member-info-id-tag` beside it;
+            // the "Shown as" line's reason, picked by the bare name (`tag_reason`).
+            ("member_modal.rs", 12),
             // 78-79 the bare name the mention is written with, which carries no tag (a mention
             // is a wire value); the popup shows the tag as the candidate's description.
             ("mention.rs", 2),

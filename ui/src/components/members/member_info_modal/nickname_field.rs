@@ -395,7 +395,7 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     "Shown as "
                     span { class: "text-text", "{initial_nickname_for_revert}" }
                     {crate::components::members::member_id_tag("member-info-id-tag-value", &initial_nickname_for_revert, &tag)}
-                    ", because another member's name looks the same. The tag is the start of the member ID."
+                    ", {crate::util::name_collision::tag_reason(&initial_nickname_for_revert)} The tag is the start of the member ID."
                 }
             }
         }

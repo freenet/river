@@ -24,11 +24,12 @@
 //! character wherever names render as plain text. So a name that ENDS like a
 //! tagged name is always tagged: it renders as `Ravon · Q7AB · XXXX`. "Ends
 //! like a tagged name" is a shape, not a list of dots ([`looks_tagged`]): a
-//! separator holding a character that is not a letter, a digit or a space
-//! (`·`, `•`, `|`, `:`, `-`, any dot), then 4 to 13 capital letters or digits
-//! in any script. An innocent name of that shape (`Bob-2024`) is tagged too,
-//! with a tooltip saying why ([`tag_tooltip`]); a name with a dot inside it
-//! (`Col·lectiu`, `ジョン・スミス`) is not. A former member's old messages are
+//! separator holding a character that is not a letter, an ASCII digit or a
+//! space (`·`, `•`, `|`, `:`, `-`, `_`, any dot), then 4 to 13 capital letters
+//! or digits. An innocent name of that shape (`Bob-2024`, `name_2024`) is
+//! tagged too, with a tooltip saying why ([`tag_tooltip`]); a name with a dot
+//! inside it (`Col·lectiu`, `ジョン・スミス`) is not. Detecting a forgery by its
+//! shape is best effort. A former member's old messages are
 //! not tagged at all (see "From the current member set only" below), so a
 //! departed member's `Ravon · Q7AB` still renders bare on their old messages.
 //!
@@ -87,23 +88,59 @@ use std::rc::Rc;
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
 
-/// Whether `name` ends like a tagged name: a run of characters that are not
-/// letters with case or digits, holding at least one that is not a space (the
-/// separator), then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] capital letters or digits
-/// of any script (the tag). Such a name is always tagged, so a tag typed into a
-/// nickname cannot pass for a real one (see the module documentation).
+/// Whether `name` ends like a tagged name: a separator holding at least one
+/// character that is neither a letter of any script, an ASCII digit nor a
+/// space, then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] tag characters (ASCII capitals
+/// and digits, or capital letters of other scripts). Such a name is always
+/// tagged, so a tag typed into a nickname cannot pass for a real one (see the
+/// module documentation). Joiners, combining marks and format characters
+/// ([`is_invisible_in_tag`]) are ignored, so one placed after or inside the tag
+/// does not hide it.
 ///
 /// A shape rather than a list of dot characters, which can never be complete:
-/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB` and `Ravon : Q7AB` all match.
-/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, and neither
-/// does a dot between letters (`Col·lectiu`).
+/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB`, `Ravon : Q7AB` and a digit
+/// that renders as a dot (`Ravon ٠ Q7AB`, ARABIC-INDIC DIGIT ZERO) all match.
+/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, nor does a
+/// dot between letters (`Col·lectiu`) or a name in a script without case
+/// (`李雷 2024`, `小明ABCD`). Best effort: a dot that is itself a letter
+/// (U+1427, U+A78F) is not a separator, and only the common combining-mark
+/// blocks are ignored.
 pub fn looks_tagged(name: &str) -> bool {
+    let name: String = name.chars().filter(|&c| !is_invisible_in_tag(c)).collect();
     let name = name.trim_end();
-    let body = name.trim_end_matches(|c: char| c.is_uppercase() || c.is_numeric());
+    let tag_char = |c: char| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || (!c.is_ascii() && c.is_uppercase())
+    };
+    let body = name.trim_end_matches(tag_char);
     let tag_len = name[body.len()..].chars().count();
-    let cased_or_digit = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_numeric();
-    let separator = &body[body.trim_end_matches(|c: char| !cased_or_digit(c)).len()..];
-    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len) && separator.chars().any(|c| !c.is_whitespace())
+    let name_char = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_ascii_digit();
+    let separator = &body[body.trim_end_matches(|c: char| !name_char(c)).len()..];
+    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len)
+        && separator
+            .chars()
+            .any(|c| !c.is_alphabetic() && !c.is_ascii_digit() && !c.is_whitespace())
+}
+
+/// Joiners, format characters and combining marks: they draw nothing of their
+/// own, so [`looks_tagged`] reads a name without them.
+fn is_invisible_in_tag(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD | 0x034F | 0x061C | 0x180E
+        | 0x200B..=0x200F // zero-width space, ZWNJ, ZWJ, direction marks
+        | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0x0300..=0x036F | 0x0483..=0x0489 | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF
+    )
+}
+
+/// Why the tag next to `name` is shown, as the end of a sentence: the
+/// member dialog's "Shown as" line. The same choice as [`tag_tooltip`].
+pub fn tag_reason(name: &str) -> &'static str {
+    if looks_tagged(name) {
+        "because this name ends in something that looks like an ID."
+    } else {
+        "because another member's name looks the same."
+    }
 }
 
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
@@ -922,8 +959,10 @@ mod tests {
             " \u{2E33} ", // RAISED DOT
             " \u{25CF} ", // BLACK CIRCLE
             " \u{2218} ", // RING OPERATOR
-            " \u{1427} ", // CANADIAN SYLLABICS FINAL MIDDLE DOT, a letter
-            " \u{A78F} ", // LATIN LETTER SINOLOGICAL DOT, a letter
+            " \u{0660} ", // ARABIC-INDIC DIGIT ZERO, a digit that renders as a dot
+            "\u{0660}",
+            " \u{06F0} ", // EXTENDED ARABIC-INDIC DIGIT ZERO
+            "_",          // a gamer-style handle, `name_2024`, is tagged too
             "\u{FF0E}",   // FULLWIDTH FULL STOP
             " | ",
             " : ",
@@ -936,6 +975,12 @@ mod tests {
         assert!(alone("Ravon · Q7\u{0410}\u{0412}"), "Cyrillic capitals");
         assert!(alone("Ravon · 6TYPQ7ABCDEFG"), "a whole 13-character ID");
         assert!(alone("· Q7AB"), "a tag alone");
+        // What draws nothing does not hide the tag: a joiner (kept by the
+        // sanitiser after a non-ASCII letter), a combining mark, a space.
+        assert!(alone("Ravon · Q7\u{0410}\u{0412}\u{200D}"), "trailing ZWJ");
+        assert!(alone("Ravon · Q7\u{0410}\u{0412}\u{200C}"), "trailing ZWNJ");
+        assert!(alone("Ravon · Q7AB\u{0301}"), "trailing combining mark");
+        assert!(alone("Ravon · Q7AB "), "trailing space");
         for innocent in [
             "Ravon Q7AB",             // a space alone is not a separator
             "Bob 2024",               //
@@ -946,6 +991,11 @@ mod tests {
             "Col\u{00B7}lectiu",      // a dot inside a word
             "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}", // ジョン・スミス
             "Ravon · Q7AB!",          // ends in something else
+            // Scripts without case: a letter is not a separator.
+            "\u{674E}\u{96F7} 2024",                 // 李雷 2024
+            "\u{674E}\u{96F7}2024",                  // 李雷2024
+            "\u{0645}\u{062D}\u{0645}\u{062F} 2024", // محمد 2024
+            "\u{5C0F}\u{660E}ABCD",                  // 小明ABCD
         ] {
             assert!(!alone(innocent), "{innocent:?}");
         }
@@ -958,6 +1008,14 @@ mod tests {
         assert_eq!(tag_tooltip("Ravon · Q7AB"), LOOKS_TAGGED_TOOLTIP);
         assert_eq!(tag_tooltip("Ravon"), NAME_TAG_TOOLTIP);
         assert_ne!(LOOKS_TAGGED_TOOLTIP, NAME_TAG_TOOLTIP);
+        assert_eq!(
+            tag_reason("Ravon · Q7AB"),
+            "because this name ends in something that looks like an ID."
+        );
+        assert_eq!(
+            tag_reason("Ravon"),
+            "because another member's name looks the same."
+        );
     }
 
     /// The web glue against a real room state: who counts as a current member
@@ -1486,6 +1544,7 @@ mod tests {
                 &[
                     ("\"data-testid\":\"nickname-taken-notice\"", 1),
                     ("\"data-testid\":\"member-info-id-tag\"", 1),
+                    ("tag_reason(&initial_nickname_for_revert)", 1),
                     ("nickname_notice(&names,typed,Some(member_id))", 1),
                 ],
             ),
