@@ -21,9 +21,16 @@
 //! A member can also type something that looks like a tag into their own
 //! nickname (`Ravon · Q7AB`). Such a name does not fold onto `Ravon`, so it
 //! would otherwise show untagged and match a real tagged `Ravon` character for
-//! character wherever names render as plain text. So any name containing the
-//! separator's dot, or a character that looks like it ([`TAG_LOOKALIKE_DOTS`]),
-//! is always tagged: it renders as `Ravon · Q7AB · XXXX`.
+//! character wherever names render as plain text. So a name that ENDS like a
+//! tagged name is always tagged: it renders as `Ravon · Q7AB · XXXX`. "Ends
+//! like a tagged name" is a shape, not a list of dots ([`looks_tagged`]): a
+//! separator holding a character that is not a letter, a digit or a space
+//! (`·`, `•`, `|`, `:`, `-`, any dot), then 4 to 13 capital letters or digits
+//! in any script. An innocent name of that shape (`Bob-2024`) is tagged too,
+//! with a tooltip saying why ([`tag_tooltip`]); a name with a dot inside it
+//! (`Col·lectiu`, `ジョン・スミス`) is not. A former member's old messages are
+//! not tagged at all (see "From the current member set only" below), so a
+//! departed member's `Ravon · Q7AB` still renders bare on their old messages.
 //!
 //! ## Rules
 //!
@@ -80,31 +87,31 @@ use std::rc::Rc;
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
 
-/// The separator's dot and the characters that look like it. A name holding
-/// any of them is always tagged, so a tag typed into a nickname cannot pass for
-/// a real one (see the module documentation).
-pub const TAG_LOOKALIKE_DOTS: &[char] = &[
-    '\u{00B7}', // MIDDLE DOT, the separator's
-    '\u{0387}', // GREEK ANO TELEIA
-    '\u{16EB}', // RUNIC SINGLE PUNCTUATION
-    '\u{2022}', // BULLET
-    '\u{2027}', // HYPHENATION POINT
-    '\u{2219}', // BULLET OPERATOR
-    '\u{22C5}', // DOT OPERATOR
-    '\u{2E31}', // WORD SEPARATOR MIDDLE DOT
-    '\u{30FB}', // KATAKANA MIDDLE DOT
-    '\u{A78F}', // LATIN LETTER SINOLOGICAL DOT
-    '\u{FF65}', // HALFWIDTH KATAKANA MIDDLE DOT
-];
-
-/// Whether `name` holds a character from [`TAG_LOOKALIKE_DOTS`].
+/// Whether `name` ends like a tagged name: a run of characters that are not
+/// letters with case or digits, holding at least one that is not a space (the
+/// separator), then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] capital letters or digits
+/// of any script (the tag). Such a name is always tagged, so a tag typed into a
+/// nickname cannot pass for a real one (see the module documentation).
+///
+/// A shape rather than a list of dot characters, which can never be complete:
+/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB` and `Ravon : Q7AB` all match.
+/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, and neither
+/// does a dot between letters (`Col·lectiu`).
 pub fn looks_tagged(name: &str) -> bool {
-    name.contains(TAG_LOOKALIKE_DOTS)
+    let name = name.trim_end();
+    let body = name.trim_end_matches(|c: char| c.is_uppercase() || c.is_numeric());
+    let tag_len = name[body.len()..].chars().count();
+    let cased_or_digit = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_numeric();
+    let separator = &body[body.trim_end_matches(|c: char| !cased_or_digit(c)).len()..];
+    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len) && separator.chars().any(|c| !c.is_whitespace())
 }
 
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
 /// this long (see [`NameTags::new`]).
 pub const MIN_TAG_LEN: usize = 4;
+
+/// The longest tag: a whole member ID ([`member_id_text`]).
+pub const MAX_TAG_LEN: usize = 13;
 
 /// Shown under a nickname field when the name typed folds to one another
 /// current member of the room already uses. Information, never a block and
@@ -121,9 +128,23 @@ pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your nam
      others will see a short ID next to it. You can change your name in your \
      member info.";
 
-/// The tooltip on a tag, saying what it is and why it is there.
+/// The tooltip on a tag shown because another member's name looks the same.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";
+
+/// The tooltip on a tag shown because the name itself ends like one
+/// ([`looks_tagged`]), with or without another member using it.
+pub const LOOKS_TAGGED_TOOLTIP: &str = "Start of this member's ID. Shown because \
+     this name ends in something that looks like an ID.";
+
+/// The tooltip for the tag shown next to `name`: why it is there.
+pub fn tag_tooltip(name: &str) -> &'static str {
+    if looks_tagged(name) {
+        LOOKS_TAGGED_TOOLTIP
+    } else {
+        NAME_TAG_TOOLTIP
+    }
+}
 
 /// The short member-ID tag each member whose name collides must show.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,9 +517,13 @@ fn current_member_ids(state: &ChatRoomStateV1, owner_vk: &VerifyingKey) -> Vec<M
         .collect()
 }
 
-/// How many rooms' [`RoomNames`] are kept. A render touches the current room,
-/// the DM rail's rooms and a notification's room.
-const ROOM_NAMES_KEPT: usize = 8;
+/// How many rooms' [`RoomNames`] are kept. One render can touch every room the
+/// user is in (the DM rail lists each room with direct messages), plus a
+/// viewed room and a notification's room, and the oldest build is dropped
+/// first: a bound below the room count would rebuild every room on every
+/// render. Far above any real room count; a build is a few hundred bytes per
+/// member, and only one build per room state is kept.
+const ROOM_NAMES_KEPT: usize = 256;
 
 thread_local! {
     /// Recently built [`RoomNames`], newest last, keyed by what they depend on.
@@ -579,17 +604,33 @@ pub(crate) fn join_notice(
         .then_some(NAME_TAKEN_ON_JOIN)
 }
 
-/// Mark the rendering component for another render. For a render that read a
-/// signal with `try_read` and found it busy: a failed `try_read` does not
-/// subscribe, so without this the component could keep its empty fallback
-/// until some unrelated signal changed. Does nothing outside a render.
+/// Mark the rendering component for another render, a moment from now. For a
+/// render that read a signal with `try_read` and found it busy: a failed
+/// `try_read` does not subscribe, so without this the component could keep its
+/// empty fallback until some unrelated signal changed. Does nothing outside a
+/// render.
+///
+/// The render is asked for after [`BUSY_READ_RETRY`], not at once: the guard
+/// may be held by an async task across an `await`, and that task can only
+/// release it when the event loop gets to run it. Each busy render schedules at
+/// most one more, so a guard held for a long time costs one render per
+/// [`BUSY_READ_RETRY`], never a render loop. The retry goes with the component
+/// if it unmounts first.
 pub(crate) fn render_again_after_busy_read() {
-    if let Some(rt) = dioxus::dioxus_core::Runtime::try_current() {
-        if let Some(scope) = rt.try_current_scope_id() {
-            rt.needs_update(scope);
-        }
-    }
+    let Some(rt) = dioxus::dioxus_core::Runtime::try_current() else {
+        return;
+    };
+    let Some(scope) = rt.try_current_scope_id() else {
+        return;
+    };
+    dioxus::prelude::spawn(async move {
+        crate::util::sleep(BUSY_READ_RETRY).await;
+        dioxus::dioxus_core::needs_update_any(scope);
+    });
 }
+
+/// How long [`render_again_after_busy_read`] waits before the next render.
+const BUSY_READ_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The notice under a nickname field, if any: shown while the typed name folds
 /// to one another current member uses, and never for the member's own name.
@@ -872,11 +913,51 @@ mod tests {
         );
         assert!(t.get(1).is_some() && t.get(2).is_some());
         assert_eq!(t.get(4), None);
-        for dot in TAG_LOOKALIKE_DOTS {
-            let name = format!("Ravon {dot} Q7AB");
-            assert_eq!(tags(&[(1, Some(name.as_str()))]).len(), 1, "{dot:?} alone");
+        let alone = |name: &str| tags(&[(1, Some(name))]).get(1).is_some();
+        // Written out here rather than taken from the rule, so a narrower rule fails.
+        for separator in [
+            " \u{00B7} ", // MIDDLE DOT, the real separator
+            " \u{2022} ", // BULLET
+            " \u{2024} ", // ONE DOT LEADER
+            " \u{2E33} ", // RAISED DOT
+            " \u{25CF} ", // BLACK CIRCLE
+            " \u{2218} ", // RING OPERATOR
+            " \u{1427} ", // CANADIAN SYLLABICS FINAL MIDDLE DOT, a letter
+            " \u{A78F} ", // LATIN LETTER SINOLOGICAL DOT, a letter
+            "\u{FF0E}",   // FULLWIDTH FULL STOP
+            " | ",
+            " : ",
+            " / ",
+            "-",
+            "\u{00B7}",
+        ] {
+            assert!(alone(&format!("Ravon{separator}Q7AB")), "{separator:?}");
         }
-        assert!(tags(&[(1, Some("Ravon - Q7AB"))]).is_empty());
+        assert!(alone("Ravon · Q7\u{0410}\u{0412}"), "Cyrillic capitals");
+        assert!(alone("Ravon · 6TYPQ7ABCDEFG"), "a whole 13-character ID");
+        assert!(alone("· Q7AB"), "a tag alone");
+        for innocent in [
+            "Ravon Q7AB",             // a space alone is not a separator
+            "Bob 2024",               //
+            "Ravon · Q7A",            // too short to be a tag
+            "Ravon · 6TYPQ7ABCDEFGH", // longer than any ID
+            "Ravon · q7ab",           // tags are capitals
+            "Q7AB",                   // nothing before it
+            "Col\u{00B7}lectiu",      // a dot inside a word
+            "\u{30B8}\u{30E7}\u{30F3}\u{30FB}\u{30B9}\u{30DF}\u{30B9}", // ジョン・スミス
+            "Ravon · Q7AB!",          // ends in something else
+        ] {
+            assert!(!alone(innocent), "{innocent:?}");
+        }
+    }
+
+    /// The tooltip says why a tag is there: a name that ends like a tag, or
+    /// another member whose name looks the same.
+    #[test]
+    fn the_tooltip_says_why_the_tag_is_shown() {
+        assert_eq!(tag_tooltip("Ravon · Q7AB"), LOOKS_TAGGED_TOOLTIP);
+        assert_eq!(tag_tooltip("Ravon"), NAME_TAG_TOOLTIP);
+        assert_ne!(LOOKS_TAGGED_TOOLTIP, NAME_TAG_TOOLTIP);
     }
 
     /// The web glue against a real room state: who counts as a current member
@@ -902,8 +983,8 @@ mod tests {
 
         /// Owner 1 is "Ravon". Members: 2 "ravon", 3 "Ravon" sealed under the
         /// room secret, 4 typed "Unknown", 5 with no record, 6 a name of
-        /// spaces, 7 "Alice". 8 "Ravon" is held only as ban evidence. Newcomer
-        /// 10 is "RAVON".
+        /// spaces, 7 "Alice", 11 "Ravon · Q7AB" (a name that ends like a tag).
+        /// 8 "Ravon" is held only as ban evidence. Newcomer 10 is "RAVON".
         fn state() -> (ChatRoomStateV1, VerifyingKey) {
             let owner = key(1);
             let owner_id = id(1);
@@ -919,7 +1000,7 @@ mod tests {
                     &owner,
                 )
             };
-            for n in [2, 3, 4, 5, 6, 7] {
+            for n in [2, 3, 4, 5, 6, 7, 11] {
                 state.members.members.push(record(n));
             }
             state.ban_evidence.members.push(record(8));
@@ -938,6 +1019,7 @@ mod tests {
                 (7, "Alice"),
                 (8, "Ravon"),
                 (10, "RAVON"),
+                (11, "Ravon \u{00B7} Q7AB"),
             ] {
                 name(&mut state, n, text);
             }
@@ -965,7 +1047,7 @@ mod tests {
         }
 
         fn tagged_ids(tags: &NameTags<MemberId>) -> Vec<u8> {
-            (1..=10).filter(|&n| tags.get(id(n)).is_some()).collect()
+            (1..=11).filter(|&n| tags.get(id(n)).is_some()).collect()
         }
 
         #[test]
@@ -974,7 +1056,7 @@ mod tests {
             let names = room_names(&state, &owner, &HashMap::new());
             assert_eq!(
                 names.names().map(|(m, _)| m).collect::<Vec<_>>(),
-                [1, 2, 3, 4, 5, 6, 7, 10].map(id),
+                [1, 2, 3, 4, 5, 6, 7, 11, 10].map(id),
                 "owner, members, newcomers; not ban evidence"
             );
             let name_of = |n: u8| names.names().find(|(m, _)| *m == id(n)).unwrap().1;
@@ -982,14 +1064,20 @@ mod tests {
             assert_eq!(name_of(4), Some("Unknown"), "a typed Unknown is a name");
             assert_eq!(name_of(5), None, "no record");
             assert_eq!(name_of(6), None, "folds to nothing");
-            assert_eq!(names.len(), 8);
+            assert_eq!(names.len(), 9);
             // The owner, a member and a newcomer collide; the sealed Ravon cannot
-            // be read, and the ban-evidence Ravon is not in the room.
-            assert_eq!(tagged_ids(&names.tags()), [1, 2, 10]);
+            // be read, and the ban-evidence Ravon is not in the room. Member 11's
+            // name collides with nobody's but ends like a tag, so it is tagged
+            // alone.
+            assert_eq!(tagged_ids(&names.tags()), [1, 2, 10, 11]);
 
             let secrets = HashMap::from([(1u32, SECRET)]);
             let tags = name_tags_for_room(&state, &owner, &secrets);
-            assert_eq!(tagged_ids(&tags), [1, 2, 3, 10], "readable with the secret");
+            assert_eq!(
+                tagged_ids(&tags),
+                [1, 2, 3, 10, 11],
+                "readable with the secret"
+            );
         }
 
         #[test]
@@ -1018,13 +1106,81 @@ mod tests {
             name(&mut state, 10, "Carol");
             let c = room_names(&state, &owner, &HashMap::new());
             assert!(!Rc::ptr_eq(&a, &c));
-            assert!(c.tags().is_empty(), "the collision ended with the renames");
+            assert_eq!(
+                tagged_ids(&c.tags()),
+                [11],
+                "the collision ended with the renames"
+            );
             let with_secret = room_names(&state, &owner, &HashMap::from([(1u32, SECRET)]));
             assert!(
                 !Rc::ptr_eq(&c, &with_secret),
                 "the secrets are part of the key"
             );
-            assert_eq!(tagged_ids(&with_secret.tags()), [1, 3]);
+            assert_eq!(tagged_ids(&with_secret.tags()), [1, 3, 11]);
+        }
+
+        /// Every change to who is current makes a new build: a newcomer with
+        /// no record arriving, a member leaving, and one placeholder member
+        /// swapped for another, which only the member ids tell apart.
+        #[test]
+        fn a_build_follows_who_is_current() {
+            let (mut state, owner) = state();
+            let none = HashMap::new();
+            let before = room_names(&state, &owner, &none);
+
+            state.provisional.entries.push(AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: key(12).verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: key(12).sign(b"test"),
+            });
+            let arrived = room_names(&state, &owner, &none);
+            assert!(!Rc::ptr_eq(&before, &arrived), "a newcomer arrived");
+            assert_eq!(arrived.len(), before.len() + 1);
+            state.provisional.entries.pop();
+
+            let at = |state: &ChatRoomStateV1, n: u8| {
+                state
+                    .members
+                    .members
+                    .iter()
+                    .position(|m| m.member.id() == id(n))
+                    .unwrap()
+            };
+            let mut left = state.clone();
+            left.members.members.remove(at(&left, 2));
+            let left = room_names(&left, &owner, &none);
+            assert!(!Rc::ptr_eq(&before, &left), "a member left");
+            assert_eq!(left.tags().get(id(2)), None);
+
+            // Member 5 has no record; 12, also without one, takes their place.
+            let mut swapped = state.clone();
+            let five = at(&swapped, 5);
+            swapped.members.members[five].member.member_vk = key(12).verifying_key();
+            let swapped = room_names(&swapped, &owner, &none);
+            assert!(!Rc::ptr_eq(&before, &swapped), "a placeholder was swapped");
+            assert!(swapped
+                .names()
+                .any(|(m, name)| m == id(12) && name.is_none()));
+            assert!(!swapped.names().any(|(m, _)| m == id(5)));
+        }
+
+        /// The DM rail reads every room with direct messages in one render, so
+        /// the cache keeps more rooms than a user has: a second pass over many
+        /// rooms rebuilds none of them.
+        #[test]
+        fn many_rooms_are_each_built_once() {
+            let (state, _) = state();
+            let none = HashMap::new();
+            let owners: Vec<VerifyingKey> = (20..60).map(|n| key(n).verifying_key()).collect();
+            let first: Vec<Rc<RoomNames>> = owners
+                .iter()
+                .map(|o| room_names(&state, o, &none))
+                .collect();
+            for (o, built) in owners.iter().zip(&first) {
+                assert!(Rc::ptr_eq(built, &room_names(&state, o, &none)));
+            }
         }
 
         /// The nickname field's notice: shown for a name another member uses,
@@ -1051,6 +1207,21 @@ mod tests {
             assert_eq!(nickname_notice(&names, "Unknown", Some(id(4))), None);
             assert_eq!(nickname_notice(&names, "   ", Some(id(4))), None, "empty");
             assert_eq!(nickname_notice(&names, "Zed", Some(id(4))), None);
+            // A name that ends like a tag is only tagged: it is not taken by,
+            // and does not take, the name it starts with.
+            assert_eq!(
+                nickname_notice(&names, "Ravon \u{00B7} Q7AB", Some(id(11))),
+                None
+            );
+            assert_eq!(
+                nickname_notice(&names, "Ravon \u{00B7} Q7AB", Some(id(4))),
+                Some(NAME_TAKEN_WARNING)
+            );
+            assert_eq!(
+                nickname_notice(&names, "Ravon", Some(id(11))),
+                Some(NAME_TAKEN_WARNING),
+                "others use Ravon"
+            );
         }
 
         /// The toast after an invitation join: the joiner's own entry never
@@ -1065,7 +1236,11 @@ mod tests {
             );
             assert_eq!(join_notice(&state, &owner, &secrets, "Alice", id(7)), None);
             assert_eq!(join_notice(&state, &owner, &secrets, "Zed", id(9)), None);
-            // The placeholder of member 5 is not a name anyone uses.
+            assert_eq!(
+                join_notice(&state, &owner, &secrets, "Ravon \u{00B7} Q7AB", id(11)),
+                None
+            );
+            // Member 4's own typed Unknown does not count against them.
             assert_eq!(
                 join_notice(&state, &owner, &secrets, "Unknown", id(4)),
                 None
@@ -1085,7 +1260,7 @@ mod tests {
                     &key(7),
                 ));
             let records = CanonicalRecords::new(&state.member_info);
-            for n in 1..=10 {
+            for n in 1..=11 {
                 assert_eq!(
                     records.get(id(n)).map(|r| r.signature),
                     state.member_info.canonical(id(n)).map(|r| r.signature),
@@ -1221,7 +1396,7 @@ mod tests {
                 "conversation.rs",
                 &[
                     // author line
-                    ("member_id_tag(\"message-author-id-tag\",tag)", 1),
+                    ("member_id_tag(\"message-author-id-tag\",&group.author_name,tag)", 1),
                     // mention chips and reply quotes are rendered from the tagged names
                     ("tagged_names=member_names.iter().map(|(id,name)|(*id,tagged(name,name_tags.get(*id))))", 1),
                     ("tag_reply_author(&mutreply_strip,messages_state,name_tags);", 1),
@@ -1248,7 +1423,7 @@ mod tests {
             ),
             (
                 "conversation/mention.rs",
-                &[("member_id_tag(\"mention-option-id-tag\",tag)", 1)],
+                &[("member_id_tag(\"mention-option-id-tag\",&name,tag)", 1)],
             ),
             (
                 "members.rs",
@@ -1329,13 +1504,14 @@ mod tests {
         }
     }
 
-    /// The places that read a member's bare nickname, per file. A new one
-    /// fails here, so whoever adds it decides whether it renders a name and
-    /// needs the tag (#1213). Avatar initials, sorting, search and the
-    /// tag-free inputs to tagging are the expected bare reads.
+    /// The places that read a member's bare nickname, per file, across every
+    /// component file. A new one, in a listed file or a new one, fails here, so
+    /// whoever adds it decides whether it renders a name and needs the tag
+    /// (#1213). Avatar initials, sorting, search and the tag-free inputs to
+    /// tagging are the expected bare reads.
     #[test]
     fn bare_nickname_reads_are_accounted_for() {
-        let allowed: &[(&str, usize)] = &[
+        let allowed: HashMap<&str, usize> = HashMap::from([
             ("conversation.rs", 3),
             ("members.rs", 4),
             ("members/member_info_modal.rs", 2),
@@ -1345,19 +1521,35 @@ mod tests {
             ("room_list/dm_rail_section.rs", 2),
             ("app/notifications.rs", 1),
             ("viewed_room.rs", 2),
-            ("conversation/message_input.rs", 0),
-            ("conversation/mention.rs", 0),
-            ("get_response.rs", 0),
-        ];
-        let sources = sources();
-        for (file, want) in allowed {
-            let src = sources.iter().find(|(f, _)| f == file).expect(file).1;
-            let code = production_code(src);
-            assert_eq!(
-                count(&code, "display_nickname(") - count(&code, "fndisplay_nickname("),
-                *want,
-                "{file}: bare nickname reads changed; does the new one render a name?"
-            );
+        ]);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/components");
+        let mut dirs = vec![root.clone()];
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let file = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let code = production_code(&std::fs::read_to_string(&path).unwrap());
+                let reads = count(&code, "display_nickname(") - count(&code, "fndisplay_nickname(");
+                assert_eq!(
+                    reads,
+                    allowed.get(file.as_str()).copied().unwrap_or(0),
+                    "{file}: bare nickname reads changed; does the new one render a name?"
+                );
+                seen += usize::from(allowed.contains_key(file.as_str()));
+            }
         }
+        assert_eq!(seen, allowed.len(), "every listed file was read");
     }
 }

@@ -431,7 +431,7 @@ pub fn MentionDropdown(
                     // Shown as everywhere else: ` · 6TYP`.
                     if let Some(tag) = name_tags.get(id) {
                         span { class: "shrink-0",
-                            {crate::components::members::member_id_tag("mention-option-id-tag", tag)}
+                            {crate::components::members::member_id_tag("mention-option-id-tag", &name, tag)}
                         }
                     } else if dups.contains(&name.to_lowercase()) {
                         // Show the member id when another shown candidate shares

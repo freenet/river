@@ -1428,23 +1428,25 @@ pub(crate) fn impersonation_warning_for_display(
     })
 }
 
-/// The short member-ID tag rendered after a member's name when another current
-/// member's name folds to the same one (freenet/river#1213): `Ravon · 6TYP`.
+/// The short member-ID tag rendered after `name` when another current member's
+/// name folds to the same one, or `name` ends like a tag itself
+/// (freenet/river#1213): `Ravon · 6TYP`. Its tooltip says which.
 ///
 /// One rendering for every surface that shows a name as markup, so the tag
 /// reads the same in the conversation, the member list and the dialogs. The
 /// separator is part of the text, so a copied name keeps it. Plain-text
 /// surfaces (tooltips, notifications) use
 /// [`crate::util::name_collision::tagged`] instead.
-pub(crate) fn member_id_tag(test_id: &str, tag: &str) -> Element {
+pub(crate) fn member_id_tag(test_id: &str, name: &str, tag: &str) -> Element {
     let sep = crate::util::name_collision::NAME_TAG_SEPARATOR;
+    let why = crate::util::name_collision::tag_tooltip(name);
     rsx! {
         span {
             "data-testid": "{test_id}",
             // `leading-none`: in running text the mono face at 0.85em would
             // otherwise make a line taller only when a collision exists.
             class: "member-id-tag font-normal font-mono text-[0.85em] leading-none text-text-muted whitespace-nowrap",
-            title: crate::util::name_collision::NAME_TAG_TOOLTIP,
+            title: why,
             "{sep}{tag}"
         }
     }
@@ -2098,7 +2100,7 @@ pub fn MemberList() -> Element {
                             // Outside the truncating name, so a long name never
                             // clips the tag (freenet/river#1213).
                             if let Some(tag) = parts.id_tag.as_deref() {
-                                span { class: "flex-shrink-0", {member_id_tag("member-list-id-tag", tag)} }
+                                span { class: "flex-shrink-0", {member_id_tag("member-list-id-tag", &parts.nickname, tag)} }
                             }
                             span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
                             for tag in parts.tags {
@@ -2152,7 +2154,7 @@ pub fn MemberList() -> Element {
                         }
                         span { "data-testid": "newcomer-name", class: "truncate min-w-0", "{row.name}" }
                         if let Some(tag) = row.id_tag.as_deref() {
-                            span { class: "flex-shrink-0", {member_id_tag("newcomer-id-tag", tag)} }
+                            span { class: "flex-shrink-0", {member_id_tag("newcomer-id-tag", &row.name, tag)} }
                         }
                         span { class: "inline-flex items-center gap-1.5 flex-shrink-0",
                             if let Some(warning) = row.warning.as_ref() {

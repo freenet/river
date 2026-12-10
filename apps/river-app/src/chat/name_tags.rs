@@ -31,31 +31,31 @@ use std::hash::Hash;
 /// Between a name and its tag: `Ravon · 6TYP`.
 pub const NAME_TAG_SEPARATOR: &str = " · ";
 
-/// The separator's dot and the characters that look like it. A name holding
-/// any of them is always tagged, so a tag typed into a nickname cannot pass for
-/// a real one (see the module documentation).
-pub const TAG_LOOKALIKE_DOTS: &[char] = &[
-    '\u{00B7}', // MIDDLE DOT, the separator's
-    '\u{0387}', // GREEK ANO TELEIA
-    '\u{16EB}', // RUNIC SINGLE PUNCTUATION
-    '\u{2022}', // BULLET
-    '\u{2027}', // HYPHENATION POINT
-    '\u{2219}', // BULLET OPERATOR
-    '\u{22C5}', // DOT OPERATOR
-    '\u{2E31}', // WORD SEPARATOR MIDDLE DOT
-    '\u{30FB}', // KATAKANA MIDDLE DOT
-    '\u{A78F}', // LATIN LETTER SINOLOGICAL DOT
-    '\u{FF65}', // HALFWIDTH KATAKANA MIDDLE DOT
-];
-
-/// Whether `name` holds a character from [`TAG_LOOKALIKE_DOTS`].
+/// Whether `name` ends like a tagged name: a run of characters that are not
+/// letters with case or digits, holding at least one that is not a space (the
+/// separator), then [`MIN_TAG_LEN`] to [`MAX_TAG_LEN`] capital letters or digits
+/// of any script (the tag). Such a name is always tagged, so a tag typed into a
+/// nickname cannot pass for a real one (see the module documentation).
+///
+/// A shape rather than a list of dot characters, which can never be complete:
+/// `Ravon ․ Q7AB` (ONE DOT LEADER), `Ravon | Q7AB` and `Ravon : Q7AB` all match.
+/// A separator of spaces alone (`Bob 2024`, `John SMITH`) does not, and neither
+/// does a dot between letters (`Col·lectiu`).
 pub fn looks_tagged(name: &str) -> bool {
-    name.contains(TAG_LOOKALIKE_DOTS)
+    let name = name.trim_end();
+    let body = name.trim_end_matches(|c: char| c.is_uppercase() || c.is_numeric());
+    let tag_len = name[body.len()..].chars().count();
+    let cased_or_digit = |c: char| c.is_uppercase() || c.is_lowercase() || c.is_numeric();
+    let separator = &body[body.trim_end_matches(|c: char| !cased_or_digit(c)).len()..];
+    (MIN_TAG_LEN..=MAX_TAG_LEN).contains(&tag_len) && separator.chars().any(|c| !c.is_whitespace())
 }
 
 /// The shortest tag shown. Lengthened for a group whose members share a prefix
 /// this long (see [`NameTags::new`]).
 pub const MIN_TAG_LEN: usize = 4;
+
+/// The longest tag: a whole member ID ([`member_id_text`]).
+pub const MAX_TAG_LEN: usize = 13;
 
 /// Shown under a nickname field when the name typed folds to one another
 /// current member of the room already uses. Information, never a block and
@@ -72,9 +72,23 @@ pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your nam
      others will see a short ID next to it. You can change your name in your \
      member info.";
 
-/// The tooltip on a tag, saying what it is and why it is there.
+/// The tooltip on a tag shown because another member's name looks the same.
 pub const NAME_TAG_TOOLTIP: &str = "Start of this member's ID. Shown because \
      another member's name looks the same.";
+
+/// The tooltip on a tag shown because the name itself ends like one
+/// ([`looks_tagged`]), with or without another member using it.
+pub const LOOKS_TAGGED_TOOLTIP: &str = "Start of this member's ID. Shown because \
+     this name ends in something that looks like an ID.";
+
+/// The tooltip for the tag shown next to `name`: why it is there.
+pub fn tag_tooltip(name: &str) -> &'static str {
+    if looks_tagged(name) {
+        LOOKS_TAGGED_TOOLTIP
+    } else {
+        NAME_TAG_TOOLTIP
+    }
+}
 
 /// The short member-ID tag each member whose name collides must show.
 #[derive(Clone, Debug, PartialEq, Eq)]

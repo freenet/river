@@ -191,7 +191,7 @@ fn DmRailRow(entry: DmRailEntry) -> Element {
                             span { class: "truncate", "{entry.peer_nickname}" }
                             if let Some(tag) = entry.peer_tag.as_deref() {
                                 span { class: "flex-shrink-0",
-                                    {crate::components::members::member_id_tag("dm-rail-peer-id-tag", tag)}
+                                    {crate::components::members::member_id_tag("dm-rail-peer-id-tag", &entry.peer_nickname, tag)}
                                 }
                             }
                         }
@@ -377,7 +377,7 @@ fn ArchivedThreadRow(entry: ArchivedEntry) -> Element {
                         span { class: "truncate", "{entry.peer_nickname}" }
                         if let Some(tag) = entry.peer_tag.as_deref() {
                             span { class: "flex-shrink-0",
-                                {crate::components::members::member_id_tag("dm-archived-peer-id-tag", tag)}
+                                {crate::components::members::member_id_tag("dm-archived-peer-id-tag", &entry.peer_nickname, tag)}
                             }
                         }
                     }

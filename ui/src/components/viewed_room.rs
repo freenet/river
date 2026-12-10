@@ -478,7 +478,7 @@ pub fn ViewedMemberList() -> Element {
                         }
                         span { class: "truncate min-w-0", "{name}" }
                         if let Some(tag) = tag.as_deref() {
-                            span { class: "flex-shrink-0", {crate::components::members::member_id_tag("viewed-room-member-id-tag", tag)} }
+                            span { class: "flex-shrink-0", {crate::components::members::member_id_tag("viewed-room-member-id-tag", &name, tag)} }
                         }
                     }
                 }
@@ -787,7 +787,7 @@ fn PublicRoomView(
                             div { class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
                                 span { class: "text-[15px] font-bold text-text", "{line.author}"
                                     if let Some(tag) = line.author_tag.as_deref() {
-                                        {crate::components::members::member_id_tag("viewed-room-author-id-tag", tag)}
+                                        {crate::components::members::member_id_tag("viewed-room-author-id-tag", &line.author, tag)}
                                     }
                                 }
                                 span { class: "text-xs text-text-muted", "{line.when}" }

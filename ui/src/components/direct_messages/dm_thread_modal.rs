@@ -970,7 +970,7 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         "Direct messages with "
                         span { class: "font-bold", "{peer_label}" }
                         if let Some(tag) = peer_tag.as_deref() {
-                            {crate::components::members::member_id_tag("dm-thread-peer-id-tag", tag)}
+                            {crate::components::members::member_id_tag("dm-thread-peer-id-tag", &peer_label, tag)}
                         }
                     }
                     button {
@@ -1725,7 +1725,7 @@ fn DmRow(
                     div { "data-testid": "dm-group-header", class: "flex flex-wrap items-baseline gap-x-2 mb-0.5 leading-5",
                         span { class: "text-[15px] font-bold [overflow-wrap:anywhere] {name_class}", "{author}"
                             if let Some(tag) = author_tag.as_deref() {
-                                {crate::components::members::member_id_tag("dm-author-id-tag", tag)}
+                                {crate::components::members::member_id_tag("dm-author-id-tag", &author, tag)}
                             }
                         }
                         span { class: "text-xs text-text-muted tabular-nums", title: "{ts_full}", "{ts_label}" }

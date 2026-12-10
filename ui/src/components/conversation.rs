@@ -4836,7 +4836,7 @@ fn MessageGroupComponent(
                                             // grew it by 0.6px on Android.
                                             if let Some(tag) = group.author_tag.as_deref() {
                                                 span { class: "self-start h-5 leading-5",
-                                                    {crate::components::members::member_id_tag("message-author-id-tag", tag)}
+                                                    {crate::components::members::member_id_tag("message-author-id-tag", &group.author_name, tag)}
                                                 }
                                             }
                                             // Role tags. The owner tag reads the room's
