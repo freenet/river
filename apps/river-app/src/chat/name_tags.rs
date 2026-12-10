@@ -713,7 +713,10 @@ mod tests {
                 "view.rs",
                 include_str!("view.rs"),
                 &[
-                    ("id_tag(format!(\"member-id-tag-{}\",m.id),t,p)", 1),
+                    (
+                        "id_tag(format!(\"member-id-tag-{}\",m.id),&m.nickname,t,p)",
+                        1,
+                    ),
                     ("room.shown_name(m.author)", 1),
                     ("m.tag.hash(&muth);", 1),
                 ],
