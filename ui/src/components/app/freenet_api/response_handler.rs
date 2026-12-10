@@ -1154,9 +1154,12 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             // completion. Resolve via the pure `per_room_terminal`: rooms present →
             // `Loaded` (List); empty with a known-rooms fetch failure → `LoadFailed`
             // (never a false "no rooms yet"); a genuine empty (nothing listed, or
-            // every slot a clean `value: None`/tombstone) → `Loaded` (Empty). Set
-            // BEFORE the recovery re-run below so a recovery that finds stranded
-            // rooms and sets `Migrating` wins over this terminal.
+            // every slot a clean `value: None`/tombstone) → `Loaded` (Empty). This
+            // is this attempt's final load-state write: the recovery re-run
+            // below leaves the state alone (freenet/river#1219), so if it finds
+            // stranded rooms they fill the list as they merge, without a
+            // `Migrating` notice; with an empty map the rail shows "no rooms yet"
+            // until the first one lands.
             worker.set_load_state(per_room_terminal(
                 loaded_map_empty,
                 listed_count,

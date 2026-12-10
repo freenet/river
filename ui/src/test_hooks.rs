@@ -2320,6 +2320,14 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // What a contended read anywhere in the app does: bump the shared re-render
+    // tick, which re-runs every anchored memo and effect (freenet/river#1219:
+    // the import dialog's stall clock must survive it).
+    set_hook(
+        "scheduleNudge",
+        Closure::<dyn FnMut()>::new(crate::util::signal_guard::schedule_nudge).into_js_value(),
+    );
+
     // The current room-load attempt; every load entry point (setup, reconnect,
     // Retry) begins a new one.
     set_hook(

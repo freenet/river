@@ -5687,10 +5687,6 @@ mod tests {
         ));
     }
 
-    /// freenet/river#414 (Codex round-9 P1), #763: the identity-import gate
-    /// treats an in-flight load worker (`PENDING_LOADS != 0`) AND a migration
-    /// journal that is not open as "recovery in progress", so an import can't
-    /// be decided while a recovery may still be restoring rooms.
     /// freenet/river#1219: the interrupted-migration recovery re-run does not
     /// announce `Migrating` for its own attempt, and the mark stays with that
     /// attempt: the next one (a reconnect or Retry, which may run a real
@@ -5701,10 +5697,17 @@ mod tests {
         assert!(migration_may_announce_migrating_core(0, 0));
         assert!(migration_may_announce_migrating_core(0, 5));
         // Attempt 5 is the recovery re-run.
-        let latch = 5u32.wrapping_add(1);
+        let latch = 6u64;
         assert!(!migration_may_announce_migrating_core(latch, 5));
         assert!(migration_may_announce_migrating_core(latch, 6));
         assert!(migration_may_announce_migrating_core(latch, 4));
+        // The latch is wider than the attempt, so the last attempt number does
+        // not alias "no recovery".
+        assert!(migration_may_announce_migrating_core(0, u32::MAX));
+        assert!(!migration_may_announce_migrating_core(
+            u64::from(u32::MAX) + 1,
+            u32::MAX
+        ));
 
         // Through the real latch. Attempt numbers far from the ones other
         // tests' load attempts reach, since the statics are process-wide.
@@ -5713,6 +5716,10 @@ mod tests {
         assert!(migration_may_announce_migrating(0x7000_0002));
     }
 
+    /// freenet/river#414 (Codex round-9 P1), #763: the identity-import gate
+    /// treats an in-flight load worker (`PENDING_LOADS != 0`) AND a migration
+    /// journal that is not open as "recovery in progress", so an import can't
+    /// be decided while a recovery may still be restoring rooms.
     #[test]
     fn rooms_recovery_in_progress_tracks_pending_loads_and_the_journal() {
         use crate::components::app::freenet_api::migration_journal::ImportGate;
@@ -11915,15 +11922,16 @@ pub(crate) fn arm_legacy_migration_recovery() -> bool {
     true
 }
 
-/// `attempt + 1` of the load attempt whose legacy sweep is the
-/// interrupted-migration recovery re-run; 0 when none is (freenet/river#1219).
-static RECOVERY_SWEEP_FOR_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+/// `attempt + 1` (widened, so it cannot wrap to 0) of the load attempt whose
+/// legacy sweep is the interrupted-migration recovery re-run; 0 when none is
+/// (freenet/river#1219).
+static RECOVERY_SWEEP_FOR_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Record that load attempt `attempt`'s legacy sweep is the recovery re-run,
 /// started after the per-room load already resolved the load state. Called
 /// before the re-run fires, so every legacy answer it brings sees the mark.
 pub(crate) fn mark_recovery_sweep(attempt: u32) {
-    RECOVERY_SWEEP_FOR_ATTEMPT.store(attempt.wrapping_add(1), Ordering::Relaxed);
+    RECOVERY_SWEEP_FOR_ATTEMPT.store(u64::from(attempt) + 1, Ordering::Relaxed);
 }
 
 /// Whether a legacy migration on behalf of load attempt `attempt` may announce
@@ -11944,8 +11952,8 @@ pub(crate) fn migration_may_announce_migrating(attempt: u32) -> bool {
 }
 
 /// The pure core of [`migration_may_announce_migrating`].
-pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u32, attempt: u32) -> bool {
-    recovery_latch != attempt.wrapping_add(1)
+pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt: u32) -> bool {
+    recovery_latch != u64::from(attempt) + 1
 }
 
 /// Fire requests to load rooms from all known legacy delegates, newest

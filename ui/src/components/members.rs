@@ -2800,14 +2800,16 @@ fn rooms_load_is_authoritative(
 /// never answered, a recovery pass that ends without merging a room), so
 /// without this the dialog waits for the rest of the session with no way out.
 /// A normal load, even the first after an upgrade, enables Import in about
-/// 0-12 s.
+/// 0-12 s; one on a busy node has been measured at 26 s (#809), and the offer
+/// also waits for the load's own work to finish (see [`import_wait`]).
 const IMPORT_LOAD_STALL_MS: u64 = 30_000;
 
 #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
 thread_local! {
     /// Test-only override of [`IMPORT_LOAD_STALL_MS`], set by the
     /// `setImportLoadStallMs` hook in `test_hooks.rs`, so a spec need not
-    /// wait 30 s.
+    /// wait 30 s. Read on every tick, so a spec can hold the clock with a large
+    /// value and release it with a small one.
     static IMPORT_LOAD_STALL_OVERRIDE_MS: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
@@ -2817,12 +2819,12 @@ pub(crate) fn set_import_load_stall_ms_override(ms: u64) {
     IMPORT_LOAD_STALL_OVERRIDE_MS.with(|wait| wait.set(Some(ms)));
 }
 
-fn import_load_stall_wait() -> std::time::Duration {
+fn import_load_stall_ms() -> u64 {
     #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
     if let Some(ms) = IMPORT_LOAD_STALL_OVERRIDE_MS.with(|wait| wait.get()) {
-        return std::time::Duration::from_millis(ms);
+        return ms;
     }
-    std::time::Duration::from_millis(IMPORT_LOAD_STALL_MS)
+    IMPORT_LOAD_STALL_MS
 }
 
 /// What the identity-import dialog shows in place of an enabled Import button.
@@ -2836,21 +2838,32 @@ enum ImportWait {
     MigrationIncomplete,
     /// An earlier River version has not answered: "Import anyway".
     MigrationUnresolved,
-    /// Still loading, within [`IMPORT_LOAD_STALL_MS`]: a message, no action.
+    /// Still loading: a message, no action.
     Loading,
-    /// Still loading after [`IMPORT_LOAD_STALL_MS`]: "Retry loading rooms",
-    /// so the dialog always has a way out (freenet/river#1219).
+    /// Still loading after [`IMPORT_LOAD_STALL_MS`] with no load work left in
+    /// flight: "Retry loading rooms", so the dialog always has a way out
+    /// (freenet/river#1219).
     LoadingStalled,
 }
 
-/// Pick what the identity-import dialog shows. `stalled`: the dialog has been
-/// waiting for at least [`IMPORT_LOAD_STALL_MS`] since it opened or since the
-/// user last pressed Retry.
+/// Pick what the identity-import dialog shows.
+///
+/// `stalled`: the dialog has waited at least [`IMPORT_LOAD_STALL_MS`] on the
+/// current load attempt ([`ImportStallClock`]). `load_idle`: no load worker
+/// and no migration-journal `begin` or walk is in flight. A load that is still
+/// working is not offered Retry: Retry begins a new attempt, which stops
+/// counting the old attempt's workers and re-fires the legacy sweep into the
+/// node queue that may be what makes the load slow. Each of the three ways the
+/// dialog used to get stuck ends with nothing in flight, and every delegate
+/// round trip under those workers, `begin` and the walk times out after 10 s
+/// (`chat_delegate::await_delegate_response_outcome`), so an idle state is
+/// always reached.
 fn import_wait(
     rooms_hydrated: bool,
     saw_fetch_failure: bool,
     journal_gate: crate::components::app::freenet_api::migration_journal::ImportGate,
     stalled: bool,
+    load_idle: bool,
 ) -> ImportWait {
     use crate::components::app::freenet_api::migration_journal::ImportGate;
     if rooms_hydrated {
@@ -2861,38 +2874,83 @@ fn import_wait(
         ImportWait::MigrationIncomplete
     } else if journal_gate == ImportGate::Unresolved {
         ImportWait::MigrationUnresolved
-    } else if stalled {
+    } else if stalled && load_idle {
         ImportWait::LoadingStalled
     } else {
         ImportWait::Loading
     }
 }
 
-/// Restart the import dialog's stall clock: clear `stalled` and, if `running`,
-/// set it again after [`import_load_stall_wait`] unless the clock was restarted
-/// or stopped meanwhile (`generation` moved). Every write is deferred, so this
-/// is safe from an effect, an event handler or a task.
-fn restart_import_stall_clock(generation: Signal<u64>, stalled: Signal<bool>, running: bool) {
-    crate::util::defer(move || {
-        let Ok(current) = generation.try_peek().map(|g| g.wrapping_add(1)) else {
-            return;
-        };
-        if !crate::util::try_set(generation, current) {
-            return;
+/// How long the import dialog has waited on the current load attempt. A new
+/// attempt (a reconnect, or Retry) starts the count again, so a fresh load is
+/// never shown as stalled because an earlier one was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImportStallClock {
+    attempt: u32,
+    waited_ms: u64,
+}
+
+impl ImportStallClock {
+    fn start(attempt: u32) -> Self {
+        Self {
+            attempt,
+            waited_ms: 0,
         }
-        crate::util::try_set(stalled, false);
-        if !running {
-            return;
+    }
+
+    /// Advance by `tick_ms` with `attempt` now current. Returns whether the
+    /// wait on this attempt has reached `stall_ms`.
+    fn tick(&mut self, attempt: u32, tick_ms: u64, stall_ms: u64) -> bool {
+        if attempt != self.attempt {
+            *self = Self::start(attempt);
+            return false;
         }
-        let wait = import_load_stall_wait();
-        crate::util::safe_spawn_local(async move {
-            crate::util::sleep(wait).await;
-            crate::util::defer(move || {
-                if generation.try_peek().is_ok_and(|g| *g == current) {
-                    crate::util::try_set(stalled, true);
-                }
-            });
+        self.waited_ms = self.waited_ms.saturating_add(tick_ms);
+        self.waited_ms >= stall_ms
+    }
+}
+
+/// The clock's tick for a `stall_ms` wait: a sixth of it, between 50 ms and
+/// one second.
+fn import_stall_tick_ms(stall_ms: u64) -> u64 {
+    (stall_ms / 6).clamp(50, 1_000)
+}
+
+/// Start (`running`) or stop the import dialog's stall clock. Bumping
+/// `generation`, the dialog's own counter, stops the clock of an earlier open.
+/// The task reads no signal and writes `stalled` only inside `defer`, and only
+/// when the value changes.
+fn restart_import_stall_clock(
+    generation: std::rc::Rc<std::cell::Cell<u64>>,
+    stalled: Signal<bool>,
+    running: bool,
+) {
+    let mine = generation.get().wrapping_add(1);
+    generation.set(mine);
+    let set_stalled = move |value: bool| {
+        crate::util::defer(move || {
+            if stalled.try_peek().is_ok_and(|s| *s != value) {
+                crate::util::try_set(stalled, value);
+            }
         });
+    };
+    set_stalled(false);
+    if !running {
+        return;
+    }
+    crate::util::safe_spawn_local(async move {
+        let mut clock =
+            ImportStallClock::start(crate::components::app::chat_delegate::current_load_attempt());
+        loop {
+            let stall_ms = import_load_stall_ms();
+            let tick_ms = import_stall_tick_ms(stall_ms);
+            crate::util::sleep(crate::util::millis(tick_ms)).await;
+            if generation.get() != mine {
+                return;
+            }
+            let attempt = crate::components::app::chat_delegate::current_load_attempt();
+            set_stalled(clock.tick(attempt, tick_ms, stall_ms));
+        }
     });
 }
 
@@ -3140,13 +3198,15 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     });
 
     // The stall clock (freenet/river#1219): `load_stalled` turns on once the
-    // dialog has waited `IMPORT_LOAD_STALL_MS` since it opened (or since the
-    // user pressed Retry), and the "Loading" message then offers Retry.
-    // Restarted on every open and stopped on every close; `stall_generation`
-    // invalidates the timer of an earlier open. The clock's writes are all
-    // deferred inside `restart_import_stall_clock`, and none of them is a
-    // signal this effect reads.
-    let stall_generation = use_signal(|| 0u64);
+    // dialog has waited `IMPORT_LOAD_STALL_MS` on the current load attempt, and
+    // the "Loading" message then offers Retry. Started when the dialog opens
+    // and stopped when it closes, and ONLY then: the anchor below subscribes
+    // this effect to the app-wide nudge tick, so it re-runs whenever a
+    // contended read anywhere nudges, and restarting on every run would keep
+    // resetting the wait and hide Retry for good. `last_open` (not a signal)
+    // tells a real open or close from such a re-run.
+    let stall_generation = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let last_open = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(None::<bool>)));
     let load_stalled = use_signal(|| false);
     use_effect(move || {
         crate::util::signal_guard::anchor();
@@ -3157,7 +3217,10 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                 return;
             }
         };
-        restart_import_stall_clock(stall_generation, load_stalled, open);
+        if last_open.replace(Some(open)) == Some(open) {
+            return;
+        }
+        restart_import_stall_clock(stall_generation.clone(), load_stalled, open);
     });
 
     if !*is_active.read() {
@@ -3221,13 +3284,25 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
             false
         }
     };
-    let wait = import_wait(rooms_hydrated, saw_fetch_failure, journal_gate, stalled);
-    // Retry, from either branch that offers it: a fresh load attempt (which
-    // also lists the rooms again, so the journal `begin` runs if it has not),
-    // and a fresh stall clock so the dialog goes back to "Loading".
+    let load_idle = crate::components::app::chat_delegate::pending_load_workers() == 0
+        && !crate::components::app::freenet_api::migration_journal::current_journal_work_in_flight(
+        );
+    let wait = import_wait(
+        rooms_hydrated,
+        saw_fetch_failure,
+        journal_gate,
+        stalled,
+        load_idle,
+    );
+    // Retry, from either branch that offers it: a fresh load attempt, which
+    // lists the rooms again (so the journal `begin` runs if it has not) and
+    // starts the stall clock's count again. Clear `stalled` now rather than at
+    // the clock's next tick.
     let retry_load = move |_| {
         crate::components::app::chat_delegate::retry_rooms_load();
-        restart_import_stall_clock(stall_generation, load_stalled, true);
+        crate::util::defer(move || {
+            crate::util::try_set(load_stalled, false);
+        });
     };
 
     // Reset-and-close, matching the deferred pattern in `join_with_code_modal`
@@ -3505,15 +3580,15 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                             }
                         } else if wait == ImportWait::LoadingStalled {
                             // Still loading well past a normal load, with no
-                            // recorded failure (freenet/river#1219): the room
-                            // list may never have been answered, or a recovery
-                            // pass left the load unresolved. Offer the same
-                            // retry as a failed load, so the dialog always has
-                            // a way out.
+                            // recorded failure and nothing left in flight
+                            // (freenet/river#1219): the room list may never
+                            // have been answered, or a recovery pass left the
+                            // load unresolved. Offer the same retry as a failed
+                            // load, so the dialog always has a way out.
                             div {
                                 "data-testid": "import-identity-load-stalled",
                                 class: "mt-3 text-sm text-warning-text",
-                                "Loading your rooms is taking longer than it should. Retry loading your rooms to continue."
+                                "Still loading your rooms. If this doesn't finish, you can retry loading them."
                             }
                             div { class: "flex justify-end mt-2",
                                 button {
@@ -3555,9 +3630,10 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 mod tests {
 
     /// freenet/river#1219: what the identity-import dialog shows for each
-    /// combination of load, journal and stall clock. The rule that matters:
-    /// every state that disables Import either clears by itself or offers an
-    /// action, and "Loading" offers Retry once the stall clock has run out.
+    /// combination of load, journal, stall clock and in-flight load work. The
+    /// rule that matters: every state that disables Import either clears by
+    /// itself or offers an action, and "Loading" offers Retry once the clock
+    /// has run out AND nothing is left in flight.
     #[test]
     fn import_wait_per_state() {
         use super::{import_wait, ImportWait};
@@ -3571,46 +3647,108 @@ mod tests {
         for gate in gates {
             for failure in [false, true] {
                 for stalled in [false, true] {
-                    // Authoritative: Import is enabled whatever else holds
-                    // (`rooms_hydrated` already requires no failure and an
-                    // open gate).
-                    assert_eq!(import_wait(true, failure, gate, stalled), ImportWait::Ready);
-                    // A recorded failure always offers Retry.
-                    if failure {
+                    for idle in [false, true] {
+                        // Authoritative: Import is enabled whatever else holds
+                        // (`rooms_hydrated` already requires no failure and an
+                        // open gate).
                         assert_eq!(
-                            import_wait(false, true, gate, stalled),
-                            ImportWait::LoadFailed
+                            import_wait(true, failure, gate, stalled, idle),
+                            ImportWait::Ready
                         );
+                        // Not authoritative: never Ready.
+                        assert_ne!(
+                            import_wait(false, failure, gate, stalled, idle),
+                            ImportWait::Ready
+                        );
+                        // A recorded failure always offers Retry.
+                        if failure {
+                            assert_eq!(
+                                import_wait(false, true, gate, stalled, idle),
+                                ImportWait::LoadFailed
+                            );
+                        }
                     }
                 }
             }
         }
         for stalled in [false, true] {
-            assert_eq!(
-                import_wait(false, false, ImportGate::Blocked, stalled),
-                ImportWait::MigrationIncomplete
-            );
-            assert_eq!(
-                import_wait(false, false, ImportGate::Unresolved, stalled),
-                ImportWait::MigrationUnresolved
-            );
+            for idle in [false, true] {
+                assert_eq!(
+                    import_wait(false, false, ImportGate::Blocked, stalled, idle),
+                    ImportWait::MigrationIncomplete
+                );
+                assert_eq!(
+                    import_wait(false, false, ImportGate::Unresolved, stalled, idle),
+                    ImportWait::MigrationUnresolved
+                );
+            }
         }
         // The #1219 states: the journal never began (Pending), or the load
         // never became authoritative with the gate Open (a recovery pass left
         // `Migrating`, or the backstop wrote `LoadFailed` with no failure).
         for gate in [ImportGate::Pending, ImportGate::Open] {
-            assert_eq!(import_wait(false, false, gate, false), ImportWait::Loading);
             assert_eq!(
-                import_wait(false, false, gate, true),
+                import_wait(false, false, gate, false, true),
+                ImportWait::Loading
+            );
+            assert_eq!(
+                import_wait(false, false, gate, true, true),
                 ImportWait::LoadingStalled
+            );
+            // A load still working is not offered Retry, however long it takes.
+            assert_eq!(
+                import_wait(false, false, gate, true, false),
+                ImportWait::Loading
+            );
+            assert_eq!(
+                import_wait(false, false, gate, false, false),
+                ImportWait::Loading
             );
         }
     }
 
+    /// freenet/river#1219: the stall clock counts the wait on ONE load
+    /// attempt. A new attempt (a reconnect, or Retry) starts it again, so a
+    /// fresh load is not shown as stalled because an earlier one was.
+    #[test]
+    fn import_stall_clock_counts_per_load_attempt() {
+        use super::ImportStallClock;
+        let mut clock = ImportStallClock::start(7);
+        assert!(!clock.tick(7, 100, 300));
+        assert!(!clock.tick(7, 100, 300));
+        assert!(clock.tick(7, 100, 300), "300 ms waited on attempt 7");
+        assert!(clock.tick(7, 100, 300), "stays stalled");
+        // A new attempt: the wait starts over.
+        assert!(!clock.tick(8, 100, 300));
+        assert_eq!(clock, ImportStallClock::start(8));
+        assert!(!clock.tick(8, 100, 300));
+        assert!(!clock.tick(8, 100, 300));
+        assert!(clock.tick(8, 100, 300));
+        // A larger wait read on a later tick (the test hook's hold) applies to
+        // the time already waited.
+        let mut held = ImportStallClock::start(1);
+        assert!(!held.tick(1, 1_000, u64::MAX));
+        assert!(!held.tick(1, 1_000, u64::MAX));
+        assert!(held.tick(1, 50, 1_500));
+        // No overflow at the top of the range.
+        let mut long = ImportStallClock {
+            attempt: 1,
+            waited_ms: u64::MAX - 1,
+        };
+        assert!(long.tick(1, 1_000, u64::MAX));
+        assert_eq!(super::import_stall_tick_ms(30_000), 1_000);
+        assert_eq!(super::import_stall_tick_ms(1_500), 250);
+        assert_eq!(super::import_stall_tick_ms(60), 50);
+    }
+
     /// freenet/river#1219: the dialog's wiring, which the native tests cannot
-    /// render. Its stalled branch offers the same Retry as a failed load, that
-    /// Retry restarts the load and the stall clock, the clock is (re)started
-    /// on open, and the dialog re-renders when a load worker finishes (#802).
+    /// render. Its stalled branch offers the same Retry as a failed load, the
+    /// clock starts and stops only on a real open or close (an anchored effect
+    /// re-runs on every app-wide nudge, and a restart there would keep
+    /// resetting the wait), Retry restarts the load, Retry is held back while
+    /// load work is in flight, and the dialog re-renders when a load worker
+    /// finishes (#802). The open/close and Retry behaviour also runs in the
+    /// browser (`import-identity-loading.spec.ts`).
     #[test]
     fn import_dialog_always_offers_a_way_out() {
         let raw = include_str!("members.rs");
@@ -3630,17 +3768,31 @@ mod tests {
         );
         assert!(
             squeezed.contains(&squeeze(
-                "let retry_load = move |_| {\n\
-                 crate::components::app::chat_delegate::retry_rooms_load();\n\
-                 restart_import_stall_clock(stall_generation, load_stalled, true);\n};"
+                "if last_open.replace(Some(open)) == Some(open) {\n\
+                 return;\n\
+                 }\n\
+                 restart_import_stall_clock(stall_generation.clone(), load_stalled, open);"
             )),
-            "Retry must restart the load and the stall clock"
+            "the clock must restart only when the dialog opens or closes"
+        );
+        assert_eq!(
+            modal.matches("restart_import_stall_clock(").count(),
+            1,
+            "only the open/close transition restarts the clock"
         );
         assert!(
             squeezed.contains(&squeeze(
-                "restart_import_stall_clock(stall_generation, load_stalled, open);"
+                "let retry_load = move |_| {\n\
+                 crate::components::app::chat_delegate::retry_rooms_load();"
             )),
-            "opening or closing the dialog must restart or stop the stall clock"
+            "Retry must restart the load"
+        );
+        assert!(
+            squeezed.contains(&squeeze(
+                "let load_idle = crate::components::app::chat_delegate::pending_load_workers() == 0\n\
+                 && !crate::components::app::freenet_api::migration_journal::current_journal_work_in_flight();"
+            )),
+            "Retry must wait for in-flight load workers and journal work"
         );
         let stalled = modal
             .find("wait == ImportWait::LoadingStalled")
@@ -6351,10 +6503,9 @@ mod tests {
             prod.contains("disabled: wait != ImportWait::Ready"),
             "the Import button must be disabled until the room set is fully loaded (#414 redesign)"
         );
+        let squeezed: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            prod.contains(
-                "let wait = import_wait(rooms_hydrated, saw_fetch_failure, journal_gate, stalled);"
-            ),
+            squeezed.contains("letwait=import_wait(rooms_hydrated,saw_fetch_failure,journal_gate,stalled,load_idle,);"),
             "the dialog's state must derive from the hydration gate (#414 redesign)"
         );
     }

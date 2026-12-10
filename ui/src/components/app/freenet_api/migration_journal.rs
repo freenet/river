@@ -289,6 +289,23 @@ pub(crate) fn import_gate(s: &JournalSession, override_on: bool) -> ImportGate {
     }
 }
 
+/// Whether journal work that may still change the import gate is in flight:
+/// a walk requested or running, or this load's `begin` armed and not yet
+/// answered (`load_armed` is [`LOAD_ARMED`]). The identity-import dialog does
+/// not offer its stalled-load Retry while this holds (freenet/river#1219): the
+/// work ends by itself, since every delegate round trip under `begin` and the
+/// walk times out after 10 s. A journal never begun (the room list was never
+/// answered, so `begin` was never armed) is not in flight.
+pub(crate) fn journal_work_in_flight(s: &JournalSession, load_armed: bool) -> bool {
+    s.walk_in_flight || (load_armed && s.status.is_none() && !s.begin_failed)
+}
+
+/// [`journal_work_in_flight`] as it stands now. Callers that render it read
+/// [`JOURNAL_GATE_VERSION`] first, so they re-render when it changes.
+pub(crate) fn current_journal_work_in_flight() -> bool {
+    journal_work_in_flight(&session(), LOAD_ARMED.load(Ordering::Relaxed))
+}
+
 /// The gate as it stands now.
 pub(crate) fn current_import_gate() -> ImportGate {
     import_gate(&session(), GATE_OVERRIDE.load(Ordering::Relaxed))
@@ -545,6 +562,8 @@ pub(crate) fn start_journal_load() {
     if LOAD_ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
+    // `begin` is now in flight (`current_journal_work_in_flight`).
+    bump_gate_version();
     crate::util::safe_spawn_local(async {
         let Some(status) = begin_locked().await else {
             // Retry on the next load attempt (reconnect / Retry button).
@@ -1104,6 +1123,30 @@ mod tests {
         let mut interrupted = known(interrupted_status());
         interrupted.walk_in_flight = true;
         assert!(walk_may_restore_rooms(&interrupted));
+    }
+
+    /// freenet/river#1219: journal work counts as in flight while a walk runs
+    /// or this load's `begin` is armed and unanswered, and not when `begin`
+    /// was never armed, answered, or failed.
+    #[test]
+    fn journal_work_in_flight_tracks_begin_and_the_walk() {
+        let never_begun = JournalSession::default();
+        assert!(!journal_work_in_flight(&never_begun, false));
+        assert!(journal_work_in_flight(&never_begun, true));
+
+        let mut failed = JournalSession::default();
+        failed.on_begin_err();
+        assert!(!journal_work_in_flight(&failed, true));
+        assert!(!journal_work_in_flight(&failed, false));
+
+        let answered = known(fresh_status());
+        assert!(!journal_work_in_flight(&answered, true));
+        assert!(!journal_work_in_flight(&answered, false));
+
+        let mut walking = known(fresh_status());
+        walking.walk_in_flight = true;
+        assert!(journal_work_in_flight(&walking, false));
+        assert!(journal_work_in_flight(&walking, true));
     }
 
     #[test]
