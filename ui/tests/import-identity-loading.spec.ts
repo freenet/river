@@ -141,8 +141,34 @@ test.describe("Import ID while the room load is stuck", () => {
     await callRiverTest(page, "beginListedLoad");
     for (let i = 0; i < 10; i++) {
       await page.waitForTimeout(200);
-      await expect(retry).toBeVisible({ timeout: 0 });
+      await expect(stalled).toBeVisible({ timeout: 0 });
     }
+
+    // Retry hides the offer until the new attempt has had the stall wait, so
+    // it cannot be pressed again at once. This build has no node, so the
+    // retry's own attempt records a failure; a reconnect then clears it.
+    await retry.click();
+    await expect(dialog.getByTestId("import-identity-load-failed")).toBeVisible();
+    await callRiverTest(page, "beginListedLoad");
+    await expect(dialog.getByTestId("import-identity-loading-rooms")).toBeVisible();
+    for (let i = 0; i < 5; i++) {
+      await page.waitForTimeout(200);
+      await expect(stalled).toHaveCount(0);
+      await expect(retry).toHaveCount(0);
+    }
+    // Once that wait has passed, it is offered again.
+    await callRiverTest(page, "setImportLoadStallMs", RELEASE_MS);
+    await expect(stalled).toBeVisible({ timeout: 10_000 });
+
+    // Closing and reopening starts the ceiling's wait again.
+    await callRiverTest(page, "setImportLoadStallMs", HOLD_MS);
+    await callRiverTest(page, "setImportLoadCeilingMs", 5_000);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+    const reopened = await openDialog(page);
+    await expect(reopened.getByTestId("import-identity-loading-rooms")).toBeVisible();
+    await expect(reopened.getByTestId("import-identity-retry-load")).toHaveCount(0);
+    await expect(reopened.getByTestId("import-identity-load-stalled")).toBeVisible({ timeout: 10_000 });
   });
 
   test("a new load attempt, or reopening the dialog, restarts the wait", async ({ page }) => {

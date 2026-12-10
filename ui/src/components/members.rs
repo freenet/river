@@ -2921,43 +2921,77 @@ struct ImportStall {
     past_ceiling: bool,
 }
 
+/// Whether the import dialog's last render found the room set authoritative
+/// (Import enabled). Written by the render, read by the stall clock's task,
+/// which reads no signal.
+static IMPORT_DIALOG_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the dialog's Retry; the stall clock takes it on its next tick.
+static IMPORT_RETRY_PRESSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The import dialog's waits, in wall-clock time (a throttled background tab
-/// wakes rarely, and must still see the real time waited when it does). The
-/// stall wait counts from the start of the current load attempt, so a fresh
-/// load (a reconnect, or Retry) is never shown as stalled because an earlier
-/// one was. The ceiling counts from the dialog opening and nothing resets it.
+/// wakes rarely, and must still see the real time waited when it does). Both
+/// count from the first tick that sees the current wait, never from an earlier
+/// time, so a jump in the clock (a wake from sleep) is not counted as waiting.
+/// The stall wait counts from the start of the current load attempt, so a
+/// fresh load (a reconnect, or Retry) is never shown as stalled because an
+/// earlier one was. The ceiling counts from the start of the current wait for
+/// Import (the dialog opening, or the room set ceasing to be authoritative);
+/// new load attempts do not reset it. After a Retry the ceiling offers Retry
+/// again only once the stall wait has passed, so Retry cannot be pressed
+/// again at once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ImportStallClock {
-    opened_ms: f64,
     attempt: u32,
     attempt_since_ms: f64,
+    /// `None` while the room set is authoritative.
+    waiting_since_ms: Option<f64>,
+    retried_at_ms: Option<f64>,
 }
 
 impl ImportStallClock {
     fn start(attempt: u32, now_ms: f64) -> Self {
         Self {
-            opened_ms: now_ms,
             attempt,
             attempt_since_ms: now_ms,
+            waiting_since_ms: Some(now_ms),
+            retried_at_ms: None,
         }
     }
 
-    /// The waits at `now_ms` with `attempt` current.
+    /// The waits at `now_ms` with `attempt` current. `ready`: the room set is
+    /// authoritative. `retried`: Retry was pressed since the last tick.
     fn observe(
         &mut self,
         attempt: u32,
         now_ms: f64,
+        ready: bool,
+        retried: bool,
         stall_ms: u64,
         ceiling_ms: u64,
     ) -> ImportStall {
-        if attempt != self.attempt {
+        if retried {
+            self.retried_at_ms = Some(now_ms);
+        }
+        if ready {
+            self.attempt = attempt;
+            self.waiting_since_ms = None;
+            return ImportStall::default();
+        }
+        // A new attempt, or the first tick of a new wait for Import.
+        if attempt != self.attempt || self.waiting_since_ms.is_none() {
             self.attempt = attempt;
             self.attempt_since_ms = now_ms;
         }
+        let waiting_since = *self.waiting_since_ms.get_or_insert(now_ms);
         // `u64 as f64` rounds a huge hold value but never makes it small.
+        let waited = |since: f64, wait_ms: u64| now_ms - since >= wait_ms as f64;
         ImportStall {
-            stalled: now_ms - self.attempt_since_ms >= stall_ms as f64,
-            past_ceiling: now_ms - self.opened_ms >= ceiling_ms as f64,
+            stalled: waited(self.attempt_since_ms, stall_ms),
+            past_ceiling: waited(waiting_since, ceiling_ms)
+                && self.retried_at_ms.is_none_or(|at| waited(at, stall_ms)),
         }
     }
 }
@@ -2991,6 +3025,7 @@ fn restart_import_stall_clock(
         return;
     }
     let now = crate::components::app::sync_info::now_ms;
+    IMPORT_RETRY_PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::util::safe_spawn_local(async move {
         let mut clock = ImportStallClock::start(
             crate::components::app::chat_delegate::current_load_attempt(),
@@ -3005,7 +3040,9 @@ fn restart_import_stall_clock(
                 return;
             }
             let attempt = crate::components::app::chat_delegate::current_load_attempt();
-            set_stall(clock.observe(attempt, now(), stall_ms, ceiling_ms));
+            let ready = IMPORT_DIALOG_READY.load(std::sync::atomic::Ordering::Relaxed);
+            let retried = IMPORT_RETRY_PRESSED.swap(false, std::sync::atomic::Ordering::Relaxed);
+            set_stall(clock.observe(attempt, now(), ready, retried, stall_ms, ceiling_ms));
         }
     });
 }
@@ -3357,23 +3394,17 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
         load_idle,
         stall.past_ceiling,
     );
+    IMPORT_DIALOG_READY.store(rooms_hydrated, std::sync::atomic::Ordering::Relaxed);
     // Retry, from either branch that offers it: a fresh load attempt, which
     // lists the rooms again (so the journal `begin` runs if it has not) and
-    // starts the stall clock's per-attempt count again. Clear `stalled` now
-    // rather than at the clock's next tick; the ceiling, once passed, stays.
+    // starts the stall clock's per-attempt count again. The stalled Retry
+    // hides now and returns only after the stall wait (the clock takes
+    // `IMPORT_RETRY_PRESSED`), so it cannot be pressed again at once.
     let retry_load = move |_| {
+        IMPORT_RETRY_PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
         crate::components::app::chat_delegate::retry_rooms_load();
         crate::util::defer(move || {
-            let Ok(current) = load_stalled.try_peek().map(|s| *s) else {
-                return;
-            };
-            crate::util::try_set(
-                load_stalled,
-                ImportStall {
-                    stalled: false,
-                    ..current
-                },
-            );
+            crate::util::try_set(load_stalled, ImportStall::default());
         });
     };
 
@@ -3798,9 +3829,10 @@ mod tests {
 
     /// freenet/river#1219: the stall clock, in wall-clock time. The early wait
     /// counts from the start of the current load attempt, so a new attempt (a
-    /// reconnect, or Retry) starts it again; the ceiling counts from the
-    /// dialog opening and nothing resets it. A clock that wakes rarely (a
-    /// throttled background tab) sees the real time waited.
+    /// reconnect, or Retry) starts it again; the ceiling counts from the start
+    /// of the current wait for Import and new attempts do not reset it. A
+    /// clock that wakes rarely (a throttled background tab) sees the real time
+    /// waited.
     #[test]
     fn import_stall_clock_counts_wall_time() {
         use super::{ImportStall, ImportStallClock};
@@ -3809,38 +3841,93 @@ mod tests {
             stalled: true,
             past_ceiling: false,
         };
+        let both = ImportStall {
+            stalled: true,
+            past_ceiling: true,
+        };
         let mut clock = ImportStallClock::start(7, 1_000.0);
-        assert_eq!(clock.observe(7, 1_100.0, 300, 10_000), quiet);
-        assert_eq!(clock.observe(7, 1_300.0, 300, 10_000), stalled);
+        assert_eq!(clock.observe(7, 1_100.0, false, false, 300, 10_000), quiet);
+        assert_eq!(
+            clock.observe(7, 1_300.0, false, false, 300, 10_000),
+            stalled
+        );
         // A new attempt: the early wait starts over.
-        assert_eq!(clock.observe(8, 1_400.0, 300, 10_000), quiet);
-        assert_eq!(clock.observe(8, 1_699.0, 300, 10_000), quiet);
-        assert_eq!(clock.observe(8, 1_700.0, 300, 10_000), stalled);
+        assert_eq!(clock.observe(8, 1_400.0, false, false, 300, 10_000), quiet);
+        assert_eq!(clock.observe(8, 1_699.0, false, false, 300, 10_000), quiet);
+        assert_eq!(
+            clock.observe(8, 1_700.0, false, false, 300, 10_000),
+            stalled
+        );
         // One wake-up after a long sleep sees the whole wait.
         let mut asleep = ImportStallClock::start(1, 0.0);
         assert_eq!(
-            asleep.observe(1, 200_000.0, 30_000, 180_000),
-            ImportStall {
-                stalled: true,
-                past_ceiling: true
-            }
+            asleep.observe(1, 200_000.0, false, false, 30_000, 180_000),
+            both
         );
         // A larger wait read later (the test hook's hold) holds; a smaller one
         // applies to the time already waited.
         let mut held = ImportStallClock::start(1, 0.0);
-        assert_eq!(held.observe(1, 5_000.0, u64::MAX, u64::MAX), quiet);
-        assert_eq!(held.observe(1, 5_000.0, 1_500, u64::MAX), stalled);
+        assert_eq!(
+            held.observe(1, 5_000.0, false, false, u64::MAX, u64::MAX),
+            quiet
+        );
+        assert_eq!(
+            held.observe(1, 5_000.0, false, false, 1_500, u64::MAX),
+            stalled
+        );
         // The ceiling: attempts that never stay long enough to stall (a
         // connection reconnecting every 20 s) still reach it.
         let mut flapping = ImportStallClock::start(0, 0.0);
         let mut at = 0.0;
         for attempt in 1..=9u32 {
             at += 20_000.0;
-            let seen = flapping.observe(attempt, at, 30_000, 180_000);
+            let seen = flapping.observe(attempt, at, false, false, 30_000, 180_000);
             assert!(!seen.stalled, "attempt {attempt} never waited 30 s");
             assert_eq!(seen.past_ceiling, at >= 180_000.0, "at {at} ms");
         }
-        assert!(flapping.observe(10, at + 1.0, 30_000, 180_000).past_ceiling);
+        // Retry past the ceiling: not offered again until the stall wait has
+        // passed, and the ceiling itself is not reset.
+        assert_eq!(
+            flapping.observe(10, at + 1.0, false, true, 30_000, 180_000),
+            quiet
+        );
+        assert!(
+            !flapping
+                .observe(10, at + 29_000.0, false, false, 30_000, 180_000)
+                .past_ceiling
+        );
+        assert!(
+            flapping
+                .observe(11, at + 30_001.0, false, false, 30_000, 180_000)
+                .past_ceiling,
+            "a new attempt after the Retry wait is still past the ceiling"
+        );
+        // Ready for longer than the ceiling, then a new attempt (a reconnect,
+        // or a wake from sleep with the clock jumped forward): the wait starts
+        // then, so neither offer shows at once.
+        let mut was_ready = ImportStallClock::start(1, 0.0);
+        assert_eq!(
+            was_ready.observe(1, 1_000.0, true, false, 30_000, 180_000),
+            quiet
+        );
+        assert_eq!(
+            was_ready.observe(2, 400_000.0, false, false, 30_000, 180_000),
+            quiet
+        );
+        assert_eq!(
+            was_ready.observe(2, 400_000.0 + 180_000.0, false, false, 30_000, 180_000),
+            both
+        );
+        // The same without a new attempt: the early wait also starts then.
+        let mut same = ImportStallClock::start(1, 0.0);
+        assert_eq!(
+            same.observe(1, 1_000.0, true, false, 30_000, 180_000),
+            quiet
+        );
+        assert_eq!(
+            same.observe(1, 400_000.0, false, false, 30_000, 180_000),
+            quiet
+        );
         assert_eq!(super::import_stall_tick_ms(30_000), 1_000);
         assert_eq!(super::import_stall_tick_ms(1_500), 250);
         assert_eq!(super::import_stall_tick_ms(60), 50);
@@ -3888,9 +3975,16 @@ mod tests {
         assert!(
             squeezed.contains(&squeeze(
                 "let retry_load = move |_| {\n\
+                 IMPORT_RETRY_PRESSED.store(true, std::sync::atomic::Ordering::Relaxed);\n\
                  crate::components::app::chat_delegate::retry_rooms_load();"
             )),
-            "Retry must restart the load"
+            "Retry must restart the load, and tell the clock, which holds the next offer back"
+        );
+        assert!(
+            squeezed.contains(&squeeze(
+                "IMPORT_DIALOG_READY.store(rooms_hydrated, std::sync::atomic::Ordering::Relaxed);"
+            )),
+            "the render must tell the clock when Import is enabled, which ends the wait"
         );
         assert!(
             squeezed.contains(&squeeze(
