@@ -21,13 +21,14 @@ use crate::components::app::chat_delegate::{
     enqueue_delegate_request_to, fire_legacy_migration_request, hydrate_hidden_dm_threads,
     hydrate_outbound_dms_cache, is_legacy_delegate_key, legacy_scoped_correlation,
     load_state_after_probe_legacy, mark_fetch_failure_if_current, mark_outbound_dms_hydrated,
-    mark_room_set_complete, note_current_list_response, note_delegate_response_for_register_ack,
-    parse_room_storage_key, per_room_terminal, prune_outbound_dms_for_purges,
-    request_outbound_dms_once, response_correlation_base, room_storage_key,
-    save_outbound_dms_to_delegate, save_rooms_to_delegate, seed_saved_slots_from_load,
-    send_delegate_request, send_delegate_request_to, set_load_state_if_current,
-    source_rank_for_delegate_key, LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest,
-    RoomsLoadState, OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
+    mark_recovery_sweep, mark_room_set_complete, migration_may_announce_migrating,
+    note_current_list_response, note_delegate_response_for_register_ack, parse_room_storage_key,
+    per_room_terminal, prune_outbound_dms_for_purges, request_outbound_dms_once,
+    response_correlation_base, room_storage_key, save_outbound_dms_to_delegate,
+    save_rooms_to_delegate, seed_saved_slots_from_load, send_delegate_request,
+    send_delegate_request_to, set_load_state_if_current, source_rank_for_delegate_key,
+    LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest, RoomsLoadState,
+    OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
 };
 use crate::components::app::notifications::mark_initial_sync_complete;
 use crate::components::app::sync_info::SYNC_INFO;
@@ -1153,9 +1154,12 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             // completion. Resolve via the pure `per_room_terminal`: rooms present →
             // `Loaded` (List); empty with a known-rooms fetch failure → `LoadFailed`
             // (never a false "no rooms yet"); a genuine empty (nothing listed, or
-            // every slot a clean `value: None`/tombstone) → `Loaded` (Empty). Set
-            // BEFORE the recovery re-run below so a recovery that finds stranded
-            // rooms and sets `Migrating` wins over this terminal.
+            // every slot a clean `value: None`/tombstone) → `Loaded` (Empty). This
+            // is this attempt's final load-state write: the recovery re-run
+            // below leaves the state alone (freenet/river#1219), so if it finds
+            // stranded rooms they fill the list as they merge, without a
+            // `Migrating` notice; with an empty map the rail shows "no rooms yet"
+            // until the first one lands.
             worker.set_load_state(per_room_terminal(
                 loaded_map_empty,
                 listed_count,
@@ -1213,6 +1217,10 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             //   spam loop.
             if action.recover && arm_legacy_migration_recovery() {
                 info!("Prior migration was interrupted — re-running to recover any stranded rooms");
+                // Mark the attempt before anything fires, so the legacy answers
+                // the re-run brings stay off the load state too
+                // (`migration_may_announce_migrating`, freenet/river#1219).
+                mark_recovery_sweep(worker.attempt());
                 // Background re-fill: the initial per-room load already resolved
                 // the display state to `Loaded` above, so recovery must NOT write
                 // the load state (recovery = true) — see freenet/river#397 review.
@@ -1494,7 +1502,13 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
     // probes may hold rooms); the universal backstop owns that terminal, and any
     // failed legacy fetch below sets `SAW_FETCH_FAILURE` so the backstop resolves
     // to `LoadFailed` rather than a false Empty.
-    worker.set_load_state(RoomsLoadState::Migrating);
+    //
+    // Not under the interrupted-migration recovery re-run, which runs after
+    // the per-room load resolved the state and must leave it alone
+    // (freenet/river#1219).
+    if migration_may_announce_migrating(worker.attempt()) {
+        worker.set_load_state(RoomsLoadState::Migrating);
+    }
 
     info!(
         "Migrating {} per-room slot(s) from legacy delegate",
@@ -1856,7 +1870,10 @@ fn hydrate_loaded_rooms_with_authority(
     // AFTER awaited fetches (and the re-save below is a SPAWNED closure), so gate
     // every load-state write on still-current so a reconnect/retry that superseded
     // the caller isn't polluted.
-    if is_legacy_delegate {
+    //
+    // Not for the interrupted-migration recovery re-run, which leaves the
+    // resolved load state alone (freenet/river#1219).
+    if is_legacy_delegate && migration_may_announce_migrating(attempt) {
         set_load_state_if_current(attempt, RoomsLoadState::Migrating);
     }
 
@@ -3637,7 +3654,7 @@ mod tests {
         let recover_idx = production
             .find("if action.recover")
             .expect("per-room load must have an `if action.recover` recovery branch");
-        let recover_block = &production[recover_idx..(recover_idx + 700).min(production.len())];
+        let recover_block: String = production[recover_idx..].chars().take(1000).collect();
         assert!(
             recover_block.contains("migrate_current_blob_to_per_room(true).await;"),
             "the recovery branch must re-run the migration (as a background re-fill, \
@@ -3647,6 +3664,77 @@ mod tests {
             recover_block.contains("arm_legacy_migration_recovery()"),
             "recovery must be armed once-per-session (clears the attempt guard so \
              same-session recovery isn't a no-op — codex review of #352)"
+        );
+    }
+
+    /// freenet/river#1219: the interrupted-migration recovery re-run runs after
+    /// the per-room load resolved the load state, so it must not write it. Its
+    /// own blob path already passes `recovery = true`; the legacy answers it
+    /// triggers (`migrate_legacy_per_room`, and hydrate's legacy branch) are
+    /// told by the attempt-scoped recovery mark. Without it they announced
+    /// `Migrating`, which returns to `Loaded` only when a live room is merged,
+    /// so a re-run that merged none kept the identity-import dialog on
+    /// "Loading your rooms" for the session.
+    ///
+    /// A source pin because those writes run only after real delegate
+    /// round-trips, which native tests cannot drive; the decision itself is
+    /// tested in chat_delegate.rs (`recovery_sweep_does_not_announce_migrating`).
+    #[test]
+    fn recovery_rerun_leaves_the_load_state_alone() {
+        let src = include_str!("response_handler.rs");
+        let production = src
+            .split("mod tests {")
+            .next()
+            .expect("production code before `mod tests`");
+        let squeeze = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+        let fn_body = |signature: &str| -> &str {
+            let start = production
+                .find(signature)
+                .unwrap_or_else(|| panic!("`{signature}` must exist"));
+            let rest = &production[start..];
+            &rest[..rest.find("\n}\n").expect("function must end")]
+        };
+
+        // (1) The recovery branch marks the attempt BEFORE the re-run fires.
+        let recover_idx = production
+            .find("if action.recover && arm_legacy_migration_recovery()")
+            .expect("the recovery branch");
+        let recover = &production[recover_idx..];
+        let mark = recover
+            .find("mark_recovery_sweep(worker.attempt());")
+            .expect("the recovery branch must mark its attempt as the recovery sweep");
+        let rerun = recover
+            .find("migrate_current_blob_to_per_room(true).await;")
+            .expect("the recovery re-run");
+        assert!(
+            mark < rerun,
+            "the mark must precede the re-run it describes"
+        );
+
+        // (2) Every `Migrating` write is gated on the mark. These are the only
+        //     two places the legacy sweep announces it (the blob path's own
+        //     write is `!recovery`-gated, pinned elsewhere).
+        let legacy = fn_body("async fn migrate_legacy_per_room(");
+        assert!(
+            squeeze(legacy).contains(&squeeze(
+                "if migration_may_announce_migrating(worker.attempt()) {\n\
+                 worker.set_load_state(RoomsLoadState::Migrating);\n}"
+            )),
+            "migrate_legacy_per_room must not announce Migrating during the recovery re-run"
+        );
+        let hydrate = fn_body("fn hydrate_loaded_rooms_with_authority(");
+        assert!(
+            squeeze(hydrate).contains(&squeeze(
+                "if is_legacy_delegate && migration_may_announce_migrating(attempt) {\n\
+                 set_load_state_if_current(attempt, RoomsLoadState::Migrating);\n}"
+            )),
+            "hydrate's legacy branch must not announce Migrating during the recovery re-run"
+        );
+        assert_eq!(
+            production.matches("RoomsLoadState::Migrating)").count(),
+            3,
+            "a new Migrating write: decide whether the recovery re-run may reach it \
+             (freenet/river#1219)"
         );
     }
 

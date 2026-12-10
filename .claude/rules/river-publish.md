@@ -581,6 +581,11 @@ pending predecessor that has not been found "not installed" (silent, or
 refused) reads `Unresolved` and waits, because an identity imported then would
 outrank the newer one it brings later. Blocked and Unresolved both offer a
 user override ("Import anyway") that ignores, never resolves, the answer.
+A wait with no recorded failure gets no override: after 30 s on one load
+attempt, once no load worker, `begin` or walk is in flight, or 3 min after the
+dialog opened whatever is in flight, it offers "Retry loading rooms" instead
+(#1219), since importing over a room set that
+never became authoritative is the #414 data loss.
 
 **The chat delegate's key-value writes are crash-safe** (#768 round 2). The
 empty index is created before any value is ever written, so a stored key never
