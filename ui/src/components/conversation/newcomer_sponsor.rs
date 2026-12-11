@@ -34,9 +34,12 @@
 //! the next reply or at the cap, which is acceptable.
 //!
 //! After an error or the cap the marker stays a "new · retry" control until it
-//! is retried, succeeds, or the person is no longer a newcomer, so a later toast
-//! cannot hide the failure; the toast offers Retry too. Several outcomes close
-//! together are one toast.
+//! is retried, the retry succeeds, or the reader leaves the room, so a later
+//! toast cannot hide the failure; the toast offers Retry too. The page cannot
+//! tell from the room that the person stopped being a newcomer (our own local
+//! apply already made them a member), so a Retry for someone banned since is
+//! refused by the preflight, says why, and clears the marker. Several outcomes
+//! close together are one toast.
 //!
 //! Retry is a second action, not a continuation of the first: when the room
 //! still holds the record it sends that record again at once, with no Undo
@@ -1291,6 +1294,33 @@ mod tests {
         s.take(&r, WaitEnd::Failed);
         s.start(r, id(5), "Ann".into(), 4);
         assert_eq!(s.state(&r, id(5)), Some(EntryState::Sending));
+    }
+
+    /// A Retry the room refuses (the person was banned since, say) clears the
+    /// Retry marker and releases the claim, and says why.
+    #[test]
+    fn a_refused_retry_clears_the_retry_marker() {
+        let r = room(12);
+        let mut s = Sponsorings::default();
+        s.start(r, id(6), "Bea".into(), 1);
+        s.mark_sent(&r, Carried::Snapshot(2));
+        s.take(&r, WaitEnd::Failed);
+        assert_eq!(s.state(&r, id(6)), Some(EntryState::Retry));
+        assert!(claim(r, id(6)), "a Retry press claims it");
+        let why = conclude_attempt(
+            &mut s,
+            r,
+            id(6),
+            "Bea".into(),
+            Err("They are banned.".into()),
+            3,
+        );
+        assert_eq!(
+            why.as_deref(),
+            Some("Could not sponsor Bea. They are banned.")
+        );
+        assert!(!s.contains(&r, id(6)), "no marker lingers");
+        assert!(!is_in_flight(&r, id(6)), "the claim is released");
     }
 
     /// Every way a sponsorship ends releases both its entry and its claim.
