@@ -615,6 +615,10 @@ enum PreviousKeyDisposition {
     /// The key's state was not read (miss, timeout, or only an older generation
     /// answered): keep it and count one miss.
     KeepMissed,
+    /// The probe was skipped (a miss was counted moments ago): the key was
+    /// never fetched this run, so nothing is learned and nothing is counted,
+    /// even if the run outlives the spacing window.
+    KeepSuppressed,
 }
 
 /// Whether the stored previous key was already counted as missed within the
@@ -662,6 +666,7 @@ fn apply_previous_key_disposition(
             room_info.previous_key_misses.reset();
         }
         PreviousKeyDisposition::KeepRead => room_info.previous_key_misses.reset(),
+        PreviousKeyDisposition::KeepSuppressed => {}
         PreviousKeyDisposition::KeepMissed => {
             if room_info.previous_key_misses.record_miss(now_unix) {
                 info!(
@@ -4944,7 +4949,7 @@ impl ApiClient {
             // The stored key was counted as missed within the spacing window:
             // skip every GET and migrate the local cache; the key is kept.
             info!("Skipping the previous-generation probe this run (retry window)");
-            return Ok((local_state.clone(), PreviousKeyDisposition::KeepMissed));
+            return Ok((local_state.clone(), PreviousKeyDisposition::KeepSuppressed));
         }
         // Candidates newest-first: the stored previous_contract_key first, then
         // the legacy registry — the same fast-path-then-deep-path order the
@@ -5049,7 +5054,9 @@ impl ApiClient {
     /// Apply a [`PreviousKeyDisposition`] to storage in one locked
     /// load, mutate, save, against the `probed_key` snapshot (see
     /// `apply_previous_key_disposition`). If the clock cannot be read a miss is
-    /// not counted (counting with a made-up time could exhaust the retries).
+    /// not counted (counting with a made-up time could exhaust the retries), so
+    /// with an unreadable clock the key is kept and re-probed on every run:
+    /// safe, it only costs time.
     fn settle_previous_contract_key(
         &self,
         owner_vk: &VerifyingKey,
@@ -10214,6 +10221,7 @@ mod migration_recovery_tests {
             PreviousKeyDisposition::Clear,
             PreviousKeyDisposition::KeepMissed,
             PreviousKeyDisposition::KeepRead,
+            PreviousKeyDisposition::KeepSuppressed,
         ] {
             let mut info = room_with_previous(Some("newer-prev"));
             info.previous_key_misses.count = 2;
@@ -10297,6 +10305,36 @@ mod migration_recovery_tests {
                 );
             }
         }
+    }
+
+    /// A suppressed run never fetched the key, so it must not count a miss
+    /// even when it finishes after the spacing window has closed.
+    #[test]
+    fn suppressed_run_never_counts_a_miss() {
+        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+        let mut info = room_with_previous(Some("prev"));
+        let probed = some("prev");
+        let t = 4_000_000;
+        for k in 0..2 {
+            apply_previous_key_disposition(
+                &mut info,
+                &probed,
+                PreviousKeyDisposition::KeepMissed,
+                t + k * GAP,
+            );
+        }
+        let before = info.previous_key_misses;
+        // Started inside the window, settles long after it closed.
+        for late in [GAP * 2 - 1, GAP * 3, GAP * 50] {
+            apply_previous_key_disposition(
+                &mut info,
+                &probed,
+                PreviousKeyDisposition::KeepSuppressed,
+                t + GAP + late,
+            );
+        }
+        assert_eq!(info.previous_key_misses, before);
+        assert_eq!(info.previous_contract_key, probed);
     }
 
     /// Within the spacing window after a counted miss the probe is skipped; a
@@ -10385,7 +10423,12 @@ mod migration_recovery_tests {
         use super::authorize_send_tests::{method_body, production_source, strip_comment_lines};
         let production = production_source(include_str!("api.rs"));
         assert!(production.problems.is_empty(), "{:?}", production.problems);
-        let code = strip_comment_lines(&production.source);
+        // Drop trailing `//` comments too, so a comment cannot satisfy a pin.
+        let code: String = strip_comment_lines(&production.source)
+            .lines()
+            .map(|l| l.split(" // ").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             !code.contains("clear_previous_contract_key"),
             "production code must not clear previous_contract_key directly"
@@ -10408,13 +10451,12 @@ mod migration_recovery_tests {
             "both probe paths take the disposition from get_migration_state"
         );
         // Exits that deliberately do NOT settle: transport errors on the new
-        // contract check, a `?` failure of the migrating PUT or of the probe
-        // (key untouched, retried next run), and the suppressed-probe return.
+        // contract check and a `?` failure of the migrating PUT or of the probe
+        // (key untouched, retried next run).
         for exit in [
             "Failed to check new contract",
             "Failed to receive response",
             ".get_migration_state(",
-            "if suppress_probe {",
         ] {
             assert!(body.contains(exit), "expected deliberate exit: {exit}");
         }
@@ -10422,10 +10464,30 @@ mod migration_recovery_tests {
             body.matches(".await?;").count() >= 4,
             "the `?` exits (probe and migrating PUT, twice) skip settling by design"
         );
+        // Suppressed GetResponse branch: returns without settling (no count),
+        // and the old-contract fetch comes AFTER the suppression check.
+        let sup = body
+            .find("if suppress_probe {")
+            .expect("suppressed branch in the GetResponse path");
+        let sup_end = sup + body[sup..].find("return Ok(expected_key);").unwrap();
+        assert!(
+            !body[sup..sup_end].contains("settle_previous_contract_key("),
+            "a suppressed run must not settle (and so never counts a miss)"
+        );
+        assert!(
+            sup < body.find("self.get_state_from_contract(").unwrap(),
+            "the old-contract fetch must come after the suppression check"
+        );
         let gms = method_body(&code, "async fn get_migration_state(")
             .expect("get_migration_state must exist");
         assert!(gms.contains("probe_previous_key_disposition("));
-        let early = gms.find("if suppress_probe").expect("early return");
+        let early = gms.find("if suppress_probe {").expect("early return");
+        let early_end = early + gms[early..].find("return Ok((").unwrap();
+        let ret = &gms[early_end..early_end + gms[early_end..].find(");").unwrap()];
+        assert!(
+            ret.contains("PreviousKeyDisposition::KeepSuppressed") && !ret.contains("KeepMissed"),
+            "a suppressed probe must return the non-counting disposition: {ret}"
+        );
         assert!(
             early < gms.find("migration_candidate_ids(").unwrap(),
             "a suppressed run must return before any candidate is probed"

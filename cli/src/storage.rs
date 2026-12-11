@@ -120,15 +120,17 @@ impl PreviousKeyMisses {
     /// Record a failed read at `now_unix`. Returns true when the key should now
     /// be given up on. A miss within the spacing window of the last counted one
     /// is ignored (neither counted nor allowed to push the window forward). A
-    /// miss earlier than the last counted one (clock went backwards) counts.
+    /// miss earlier than the last counted one (the clock went backwards) is not
+    /// counted either: it restarts the budget at `now` (count 0), so a clock
+    /// that flaps between two times can never accumulate three counted misses.
+    /// Only forward misses at least the spacing apart count.
     pub fn record_miss(&mut self, now_unix: u64) -> bool {
-        // `now < last` (the clock went backwards, or a run was future-dated)
-        // is NOT inside the window: it counts and moves `last` back to `now`,
-        // so one bad timestamp cannot freeze counting forever.
-        if self.count > 0
-            && now_unix >= self.last_miss_unix
-            && now_unix - self.last_miss_unix < PREVIOUS_KEY_MISS_SPACING_SECS
-        {
+        if self.count > 0 && now_unix < self.last_miss_unix {
+            self.count = 0;
+            self.last_miss_unix = now_unix;
+            return false;
+        }
+        if self.count > 0 && now_unix - self.last_miss_unix < PREVIOUS_KEY_MISS_SPACING_SECS {
             return false;
         }
         self.count += 1;
@@ -4523,19 +4525,27 @@ mod tests {
         assert_eq!(back.previous_key_misses, PreviousKeyMisses::default());
     }
     #[test]
-    fn previous_key_clock_going_backwards_still_counts() {
+    fn previous_key_clock_going_backwards_does_not_count() {
         let mut m = PreviousKeyMisses::default();
         // A future-dated run counted a miss.
         assert!(!m.record_miss(9_000_000));
-        // The clock is now far earlier: counted, and `last` moves back so
-        // counting cannot freeze.
+        // The clock is now far earlier: not counted, the budget restarts at
+        // `now` so counting cannot freeze.
         assert!(!m.record_miss(1_000));
-        assert_eq!((m.count, m.last_miss_unix), (2, 1_000));
-        assert!(
-            !m.record_miss(1_001),
-            "now inside the window of the new last"
-        );
-        assert!(m.record_miss(1_000 + PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert_eq!((m.count, m.last_miss_unix), (0, 1_000));
+        // From there only spaced forward misses count.
+        assert!(!m.record_miss(1_001)); // counts as the first
+        assert!(!m.record_miss(1_001 + PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert!(m.record_miss(1_001 + 2 * PREVIOUS_KEY_MISS_SPACING_SECS));
+    }
+
+    #[test]
+    fn previous_key_flapping_clock_never_gives_up() {
+        let mut m = PreviousKeyMisses::default();
+        for i in 0..50 {
+            let now = if i % 2 == 0 { 9_000_000 } else { 1_000 };
+            assert!(!m.record_miss(now), "flap {i} must not clear the key");
+        }
     }
 
     #[test]
