@@ -117,3 +117,12 @@ test("a private room without the secret shows only the fallback", async ({ page 
   await expect(accept(page)).toBeEnabled();
   await acceptJoins(page);
 });
+
+test("once the user accepts, the dialog's lookup no longer takes the room's answer", async ({ page }) => {
+  await openDialog(page, "public");
+  await expect(detailOf(page)).toHaveText(LOADING);
+  await acceptJoins(page);
+  // The join's own response must reach the join, not the preview.
+  expect(await callRiverTest(page, "deliverInvitePreview")).toBe(false);
+  expect(await callRiverTest(page, "failInvitePreview")).toBe(false);
+});
