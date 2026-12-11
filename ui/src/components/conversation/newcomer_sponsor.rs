@@ -17,26 +17,26 @@
 //! every surface that shows the marker, one per held sponsorship, so any number
 //! of sponsorships in the window can each be undone. A toast "Sponsoring
 //! NAME…" with an Undo button is shown as well, but it is an extra: the toast
-//! host has one slot, and a later toast replaces it. A press on the Undo
-//! marker in its first [`UNDO_ARM_MS`] is ignored, so the second click of a
-//! double click on Sponsor does not undo the first.
+//! host has one slot, and a later toast replaces it. The second click of a
+//! double click on Sponsor (a click whose `detail` is above 1) is ignored by
+//! the Undo marker, so it does not undo the first; a repeated Enter keydown
+//! is ignored too.
 //!
 //! When the window ends the record is applied to the local room, as every other
 //! room change is, and synced in the background. The marker then shows
-//! "sponsoring" until a UPDATE reply or error for the room answers the UPDATE
-//! that carried the record, or [`SPONSOR_CAP_MS`], whichever comes first, and a
-//! toast says which (the toast host is a polite live region). A reply names a
-//! contract, not a request, so it cannot be matched to an UPDATE exactly. This
-//! module counts, per room, the UPDATEs the synchronizer sent and the replies
-//! that came back, and takes the reply that brings the count of replies up to
-//! the sequence number of the UPDATE that carried the record as the answer.
-//! That assumes replies come in the order of the UPDATEs and that every UPDATE
-//! sent through the tracked paths is answered: a reply to an UPDATE the module
-//! does not count (a member-info heal) can finish a sponsorship early, and an
-//! UPDATE that is never answered leaves the marker pending until the cap. And
-//! the contract may still have skipped the record: the toast says "Sponsored
-//! X." and no more. After an error or the cap the toast offers Retry, which
-//! sends the record again. Several outcomes close together are one toast.
+//! "sending…". A sponsorship's wait may end only after the UPDATE carrying its
+//! record went out (the entry is marked "sent"); from then on any UPDATE reply
+//! or error for the room, leaving the room, or [`SPONSOR_CAP_MS`] ends it. A
+//! reply names a contract, not a request, so it is not an acknowledgment of
+//! this record (it may answer another UPDATE of the room, and the contract may
+//! have skipped the record): the toast says "Sponsored X." and no more. If the
+//! mark arrives after the reply (a contended read delays it), the entry ends at
+//! the next reply or at the cap, which is acceptable.
+//!
+//! After an error or the cap the marker stays a "new · retry" control until it
+//! is retried, succeeds, or the person is no longer a newcomer, so a later toast
+//! cannot hide the failure; the toast offers Retry too. Several outcomes close
+//! together are one toast.
 //!
 //! Retry is a second action, not a continuation of the first: when the room
 //! still holds the record it sends that record again at once, with no Undo
@@ -169,6 +169,18 @@ impl SponsorContext {
 /// How long a sponsorship shows "sponsoring" without an answer.
 pub(crate) const SPONSOR_CAP_MS: u64 = 20_000;
 
+/// Where a sponsorship is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// In its Undo window: nothing signed or applied yet.
+    Held,
+    /// Applied, waiting for an answer; `sent` once the UPDATE carrying the
+    /// record went out.
+    Waiting { sent: bool },
+    /// Ended in an error or at the cap: the marker offers Retry.
+    Retry,
+}
+
 /// A sponsorship applied here and not finished.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pending {
@@ -177,12 +189,7 @@ pub(crate) struct Pending {
     /// Which attempt this is ([`next_token`]), so an older attempt's timer
     /// cannot end a newer one.
     token: u64,
-    /// The sequence number ([`record_sent`]) of the UPDATE that carried the
-    /// record, once it went out.
-    sent: Option<u64>,
-    /// Still in its Undo window: nothing signed or applied yet. The time (ms)
-    /// the click was held at.
-    held: Option<u64>,
+    phase: Phase,
 }
 
 /// Which UPDATE carried a record.
@@ -198,10 +205,12 @@ pub(crate) enum Carried {
 /// What a newcomer's entry in [`Sponsorings`] is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryState {
-    /// In its Undo window: the attempt's token and the time it was held.
-    Held { token: u64, at: u64 },
+    /// In its Undo window, for this attempt.
+    Held { token: u64 },
     /// Applied, waiting for an answer.
     Sending,
+    /// Failed or unconfirmed: the marker is the Retry control.
+    Retry,
 }
 
 /// Sponsorships applied here and waiting for an answer, by room and
@@ -212,36 +221,25 @@ pub(crate) struct Sponsorings {
 }
 
 impl Sponsorings {
+    fn insert(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64, phase: Phase) {
+        self.map.insert((room, id), Pending { name, token, phase });
+    }
+
     fn start(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64) {
-        self.map.insert(
-            (room, id),
-            Pending {
-                name,
-                token,
-                sent: None,
-                held: None,
-            },
-        );
+        self.insert(room, id, name, token, Phase::Waiting { sent: false });
     }
 
     /// A click, held for its Undo window: nothing is signed yet.
-    fn hold(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64, at: u64) {
-        self.map.insert(
-            (room, id),
-            Pending {
-                name,
-                token,
-                sent: None,
-                held: Some(at),
-            },
-        );
+    fn hold(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64) {
+        self.insert(room, id, name, token, Phase::Held);
     }
 
     /// What `id`'s entry in `room` is doing, if it has one.
     fn state(&self, room: &VerifyingKey, id: MemberId) -> Option<EntryState> {
-        self.map.get(&(*room, id)).map(|p| match p.held {
-            Some(at) => EntryState::Held { token: p.token, at },
-            None => EntryState::Sending,
+        self.map.get(&(*room, id)).map(|p| match p.phase {
+            Phase::Held => EntryState::Held { token: p.token },
+            Phase::Waiting { .. } => EntryState::Sending,
+            Phase::Retry => EntryState::Retry,
         })
     }
 
@@ -249,74 +247,76 @@ impl Sponsorings {
     /// ended): removed, with its name, if it is still that held attempt.
     fn take_held(&mut self, room: &VerifyingKey, id: MemberId, token: u64) -> Option<String> {
         match self.map.get(&(*room, id)) {
-            Some(p) if p.held.is_some() && p.token == token => {
+            Some(p) if p.phase == Phase::Held && p.token == token => {
                 self.map.remove(&(*room, id)).map(|p| p.name)
             }
             _ => None,
         }
     }
 
-    /// Whether `carried` covers a sponsorship of `room` not yet marked sent.
-    fn unsent_in(&self, room: &VerifyingKey, carried: Carried) -> bool {
-        self.map
-            .iter()
-            .any(|((r, id), p)| r == room && Self::covers(carried, *id, p) && p.sent.is_none())
-    }
-
+    /// Whether `carried` covers this entry: applied, not yet marked sent.
     fn covers(carried: Carried, id: MemberId, p: &Pending) -> bool {
-        p.held.is_none()
+        p.phase == (Phase::Waiting { sent: false })
             && match carried {
                 Carried::Snapshot(mark) => p.token < mark,
                 Carried::Record(rid, token) => rid == id && p.token == token,
             }
     }
 
-    /// UPDATE number `seq` of `room`, which carried `carried`, went out: the
-    /// sponsorships it covers are on their way in it. A retry covers only its
-    /// own record, so it marks no other sponsorship.
-    fn mark_sent(&mut self, room: &VerifyingKey, carried: Carried, seq: u64) {
+    /// Whether `carried` covers a sponsorship of `room` not yet marked sent.
+    fn unsent_in(&self, room: &VerifyingKey, carried: Carried) -> bool {
+        self.map
+            .iter()
+            .any(|((r, id), p)| r == room && Self::covers(carried, *id, p))
+    }
+
+    /// An UPDATE of `room` which carried `carried` went out: the sponsorships
+    /// it covers are on their way in it. A retry covers only its own record.
+    fn mark_sent(&mut self, room: &VerifyingKey, carried: Carried) {
         for ((r, id), p) in self.map.iter_mut() {
-            if r == room && Self::covers(carried, *id, p) && p.sent.is_none() {
-                p.sent = Some(seq);
+            if r == room && Self::covers(carried, *id, p) {
+                p.phase = Phase::Waiting { sent: true };
             }
         }
     }
 
-    /// The sponsorships `end` finishes in `room`, removed. An error finishes
-    /// those already sent (it names no UPDATE we can match). A reply finishes
-    /// a sponsorship only when `answered`, the number of the room's UPDATEs
-    /// answered so far ([`record_answer`]), has reached the UPDATE that
-    /// carried it: a reply to an earlier UPDATE says nothing about a record
-    /// that went out in a later one. Leaving and the cap finish them all.
-    fn take(
-        &mut self,
-        room: &VerifyingKey,
-        end: WaitEnd,
-        answered: u64,
-    ) -> Vec<(MemberId, String)> {
+    /// The sponsorships `end` finishes in `room`. A reply finishes those
+    /// already sent (it is no acknowledgment of the record, only the room's
+    /// UPDATE answered) and removes them. An error finishes those already sent
+    /// and leaves them as Retry. Leaving finishes them all, Retry included, and
+    /// removes them.
+    fn take(&mut self, room: &VerifyingKey, end: WaitEnd) -> Vec<(MemberId, String)> {
         let finishes = |p: &Pending| match end {
-            WaitEnd::Reply => p.sent.is_some_and(|seq| seq <= answered),
-            WaitEnd::Failed => p.sent.is_some(),
-            WaitEnd::Expired | WaitEnd::Left => true,
+            WaitEnd::Reply | WaitEnd::Failed => p.phase == (Phase::Waiting { sent: true }),
+            WaitEnd::Expired => matches!(p.phase, Phase::Waiting { .. }),
+            WaitEnd::Left => true,
         };
-        let mut done: Vec<(MemberId, String)> = self
-            .map
-            .iter()
-            .filter(|((r, _), p)| r == room && finishes(p))
-            .map(|((_, id), p)| (*id, p.name.clone()))
-            .collect();
-        for (id, _) in &done {
-            self.map.remove(&(*room, *id));
+        let mut done: Vec<(MemberId, String)> = Vec::new();
+        for ((r, id), p) in self.map.iter_mut() {
+            if r == room && finishes(p) {
+                done.push((*id, p.name.clone()));
+                if matches!(end, WaitEnd::Failed | WaitEnd::Expired) {
+                    p.phase = Phase::Retry;
+                }
+            }
+        }
+        if matches!(end, WaitEnd::Reply | WaitEnd::Left) {
+            for (id, _) in &done {
+                self.map.remove(&(*room, *id));
+            }
         }
         done.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         done
     }
 
-    /// Attempt `token` of `id` reached its cap: removed, with its name, if it is
-    /// still the attempt waiting.
+    /// Attempt `token` of `id` reached its cap: left as Retry, with its name, if
+    /// it is still the attempt waiting.
     fn take_expired(&mut self, room: &VerifyingKey, id: MemberId, token: u64) -> Option<String> {
-        match self.map.get(&(*room, id)) {
-            Some(p) if p.token == token => self.map.remove(&(*room, id)).map(|p| p.name),
+        match self.map.get_mut(&(*room, id)) {
+            Some(p) if p.token == token && matches!(p.phase, Phase::Waiting { .. }) => {
+                p.phase = Phase::Retry;
+                Some(p.name.clone())
+            }
             _ => None,
         }
     }
@@ -325,6 +325,11 @@ impl Sponsorings {
         self.map.contains_key(&(*room, id))
     }
 
+    fn any_in(&self, room: &VerifyingKey) -> bool {
+        self.map.keys().any(|(r, _)| r == room)
+    }
+
+    /// The names held, being sent or waiting for Retry in `room`.
     fn names_in(&self, room: &VerifyingKey) -> Vec<(MemberId, String)> {
         let mut v: Vec<(MemberId, String)> = self
             .map
@@ -349,10 +354,6 @@ thread_local! {
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
     /// A test's Undo window in place of [`sponsor::SPONSOR_UNDO_WINDOW_MS`].
     static UNDO_WINDOW_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
-    /// Per room: how many UPDATEs the synchronizer has sent, and how many of
-    /// them have been answered. Plain thread-local state, not a signal: it is
-    /// written on every UPDATE, whether or not a sponsorship is waiting.
-    static UPDATE_SEQ: RefCell<HashMap<VerifyingKey, (u64, u64)>> = RefCell::new(HashMap::new());
     /// How the last few Undo windows ended, for what Undo says when it comes
     /// too late.
     static HOLD_ENDS: RefCell<VecDeque<((VerifyingKey, MemberId, u64), HoldEnd, String)>> =
@@ -360,32 +361,6 @@ thread_local! {
     /// Outcomes waiting to be shown as one toast.
     static REPORTS: RefCell<Vec<Report>> = const { RefCell::new(Vec::new()) };
     static REPORT_ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// An UPDATE of `room` went out: its sequence number.
-fn record_sent(room: VerifyingKey) -> u64 {
-    UPDATE_SEQ.with(|m| {
-        let mut m = m.borrow_mut();
-        let e = m.entry(room).or_insert((0, 0));
-        e.0 += 1;
-        e.0
-    })
-}
-
-/// `end` answered `room`'s UPDATEs: how many are answered now. A reply answers
-/// the oldest one outstanding (never more than were sent); an error, leaving
-/// the room or the cap abandons every one outstanding, since replies to them
-/// can no longer be matched.
-fn record_answer(room: VerifyingKey, end: WaitEnd) -> u64 {
-    UPDATE_SEQ.with(|m| {
-        let mut m = m.borrow_mut();
-        let e = m.entry(room).or_insert((0, 0));
-        match end {
-            WaitEnd::Reply => e.1 = (e.1 + 1).min(e.0),
-            _ => e.1 = e.0,
-        }
-        e.1
-    })
 }
 
 /// How an Undo window ended other than by Undo being found in time.
@@ -504,8 +479,7 @@ pub(crate) fn request_sponsor(room: VerifyingKey, target: MemberId, name: String
 /// an action that cannot be taken back.
 fn hold(room: VerifyingKey, target: MemberId, name: String, window: u64) {
     let token = next_token();
-    let at = now_ms();
-    SPONSORING.with_mut(|s| s.hold(room, target, name.clone(), token, at));
+    SPONSORING.with_mut(|s| s.hold(room, target, name.clone(), token));
     // The marker is the Undo control, one per hold. This toast is an extra: a
     // later toast replaces it.
     let undo = ToastAction::new("Undo", move || {
@@ -518,24 +492,21 @@ fn hold(room: VerifyingKey, target: MemberId, name: String, window: u64) {
     });
 }
 
-fn now_ms() -> u64 {
-    crate::util::get_current_system_time()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// How long after a click its Undo marker ignores presses, so the second click
-/// of a double click on Sponsor does not take the first back.
-pub(crate) const UNDO_ARM_MS: u64 = 400;
-
-/// A press on a held marker, which is the Undo control, from a click handler.
-/// `at` is when the click was held.
-fn request_undo(room: VerifyingKey, target: MemberId, token: u64, at: u64) {
-    if now_ms().saturating_sub(at) < UNDO_ARM_MS {
-        return;
+/// Whether `e` is the second or later click of a double (or triple) click: the
+/// second click of a double click on Sponsor must not take the first back.
+fn is_repeat_click(e: &MouseEvent) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return e
+            .data()
+            .downcast::<web_sys::MouseEvent>()
+            .is_some_and(|mouse| mouse.detail() > 1);
     }
-    crate::util::defer(move || undo(room, target, token));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 /// Undo pressed: cancel attempt `token` if it is still held, else say what
@@ -643,6 +614,8 @@ fn conclude_attempt(
             None
         }
         Err(why) => {
+            // A refused Retry is over: the toast says why, and nothing lingers.
+            s.map.remove(&(room, target));
             release(&room, target);
             Some(format!("Could not sponsor {name}. {why}"))
         }
@@ -809,21 +782,17 @@ fn group_text(names: &[String], end: WaitEnd) -> Option<String> {
     }
 }
 
-/// Finish what `end` finishes in `room`: removed from `s` and released.
-fn settle(
-    s: &mut Sponsorings,
-    room: &VerifyingKey,
-    end: WaitEnd,
-    answered: u64,
-) -> Vec<(MemberId, String)> {
-    let done = s.take(room, end, answered);
+/// Finish what `end` finishes in `room`: released, and removed unless it is
+/// left to Retry.
+fn settle(s: &mut Sponsorings, room: &VerifyingKey, end: WaitEnd) -> Vec<(MemberId, String)> {
+    let done = s.take(room, end);
     for (id, _) in &done {
         release(room, *id);
     }
     done
 }
 
-/// Finish attempt `token` of `id` at its cap: removed from `s` and released.
+/// Finish attempt `token` of `id` at its cap: left to Retry, and released.
 fn settle_expired(
     s: &mut Sponsorings,
     room: &VerifyingKey,
@@ -914,42 +883,35 @@ fn combine_reports(reports: &[Report]) -> Option<(String, Vec<(VerifyingKey, Mem
 }
 
 /// An UPDATE of `room` carrying `carried` went out. From anywhere: the write
-/// is deferred. Every UPDATE of the room the synchronizer sends is counted
-/// here, sponsorship or not, so a reply can be matched to the UPDATE that
-/// carried a record (see the module doc); the count is taken now, in send
-/// order, and the marking is deferred.
+/// is deferred. A delay past the reply is acceptable (see the module doc).
 pub(crate) fn note_update_sent(room: VerifyingKey, carried: Carried) {
-    let seq = record_sent(room);
-    crate::util::defer(move || mark_sent_now(room, carried, seq, 0));
+    crate::util::defer(move || mark_sent_now(room, carried, 0));
 }
 
-fn mark_sent_now(room: VerifyingKey, carried: Carried, seq: u64, tries: u32) {
+fn mark_sent_now(room: VerifyingKey, carried: Carried, tries: u32) {
     match SPONSORING.try_peek() {
         Ok(s) if !s.unsent_in(&room, carried) => return,
         Ok(_) => {}
         Err(_) => {
-            retry_contended(tries, move |t| mark_sent_now(room, carried, seq, t));
+            retry_contended(tries, move |t| mark_sent_now(room, carried, t));
             return;
         }
     }
-    SPONSORING.with_mut(|s| s.mark_sent(&room, carried, seq));
+    SPONSORING.with_mut(|s| s.mark_sent(&room, carried));
 }
 
 /// `room`'s wait ended: finish its sponsorships that this ends, and say how.
 /// From a deferred closure only. A contended read is tried again later, not
 /// dropped.
 pub(crate) fn note_wait_end(room: &VerifyingKey, end: WaitEnd) {
-    // Counted once, here, whether or not anything is waiting: a reply to an
-    // UPDATE sent before a record went out is one reply fewer owed to it.
-    let answered = record_answer(*room, end);
-    wait_end_now(*room, end, answered, 0);
+    wait_end_now(*room, end, 0);
 }
 
-fn wait_end_now(room: VerifyingKey, end: WaitEnd, answered: u64, tries: u32) {
+fn wait_end_now(room: VerifyingKey, end: WaitEnd, tries: u32) {
     let any = match SPONSORING.try_peek() {
-        Ok(s) => !s.names_in(&room).is_empty(),
+        Ok(s) => s.any_in(&room),
         Err(_) => {
-            retry_contended(tries, move |t| wait_end_now(room, end, answered, t));
+            retry_contended(tries, move |t| wait_end_now(room, end, t));
             return;
         }
     };
@@ -957,7 +919,7 @@ fn wait_end_now(room: VerifyingKey, end: WaitEnd, answered: u64, tries: u32) {
         return;
     }
     let mut done = Vec::new();
-    SPONSORING.with_mut(|s| done = settle(s, &room, end, answered));
+    SPONSORING.with_mut(|s| done = settle(s, &room, end));
     for (id, name) in done {
         report(room, id, name, end);
     }
@@ -1030,6 +992,8 @@ pub(crate) fn NewcomerMarker(
         }
     });
     let state = marker_state(room, id);
+    // Held, sending or waiting for Retry: all of them show even once the room
+    // holds the record (the newcomer is a member here by then).
     let is_pending = state.is_some();
     if !shown && !is_pending {
         return rsx! {};
@@ -1043,11 +1007,14 @@ pub(crate) fn NewcomerMarker(
             // focus; a click then does nothing (the claim is held).
             let sending = state == Some(EntryState::Sending);
             let held = match state {
-                Some(EntryState::Held { token, at }) => Some((token, at)),
+                Some(EntryState::Held { token }) => Some(token),
                 _ => None,
             };
+            let retry = state == Some(EntryState::Retry);
             let label = if held.is_some() {
                 undo_label(&name)
+            } else if retry {
+                format!("Retry sponsoring {name}")
             } else {
                 aria_label(mode, &name, is_pending)
             };
@@ -1056,6 +1023,13 @@ pub(crate) fn NewcomerMarker(
                     "undo",
                     "Nothing is signed until the countdown ends: click to take it back".to_string(),
                     "new · undo",
+                    SPONSOR_LOOK,
+                )
+            } else if retry {
+                (
+                    "retry",
+                    "Sponsoring was not confirmed: click to send it again".to_string(),
+                    "new · retry",
                     SPONSOR_LOOK,
                 )
             } else if sending {
@@ -1078,13 +1052,22 @@ pub(crate) fn NewcomerMarker(
                     "aria-label": "{label}",
                     title: "{title}",
                     class: "{CHIP} {HIT_AREA} {look}",
+                    // Enter held down repeats the click on a button: only the first
+                    // press acts.
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.is_auto_repeating() {
+                            e.prevent_default();
+                        }
+                    },
                     onclick: {
                         let name = name.clone();
                         move |e: MouseEvent| {
                             // Inside a clickable row, the click is the marker's only.
                             e.stop_propagation();
                             match held {
-                                Some((token, at)) => request_undo(room, id, token, at),
+                                Some(_) if is_repeat_click(&e) => {}
+                                Some(token) => crate::util::defer(move || undo(room, id, token)),
+                                None if retry => request_retry(room, id, name.clone()),
                                 None => request_sponsor(room, id, name.clone()),
                             }
                         }
@@ -1210,64 +1193,54 @@ mod tests {
         key(n).verifying_key()
     }
 
-    /// A reply or an error ends only a sponsorship already sent: one for an
-    /// UPDATE built before the record was applied says nothing about it.
+    /// A reply or an error ends only a sponsorship whose record already went
+    /// out. A reply before it did, or an UPDATE built before the record was
+    /// applied, ends nothing.
     #[test]
-    fn only_a_reply_after_the_record_went_out_ends_it() {
+    fn a_reply_before_the_record_was_sent_does_not_end_the_wait_and_one_after_does() {
         let mut s = Sponsorings::default();
         let r = room(1);
-        // The sync snapshot was taken before attempt 7 was applied.
+        // The sync snapshot was taken before attempt 7 was applied: it does not
+        // carry it.
         s.start(r, id(5), "Ann".into(), 7);
         assert!(!s.unsent_in(&r, Carried::Snapshot(7)));
-        let seq = record_sent(r);
-        s.mark_sent(&r, Carried::Snapshot(7), seq);
+        s.mark_sent(&r, Carried::Snapshot(7));
         assert!(
-            s.take(&r, WaitEnd::Failed, 0).is_empty(),
-            "an unsent one is not ended by an error"
+            s.take(&r, WaitEnd::Reply).is_empty(),
+            "a reply before it went out"
+        );
+        assert!(
+            s.take(&r, WaitEnd::Failed).is_empty(),
+            "an error before it went out"
         );
         // The next snapshot carries it.
         assert!(s.unsent_in(&r, Carried::Snapshot(8)));
-        let seq = record_sent(r);
-        s.mark_sent(&r, Carried::Snapshot(8), seq);
+        s.mark_sent(&r, Carried::Snapshot(8));
+        assert!(!s.unsent_in(&r, Carried::Snapshot(8)), "marked once");
         // Another room's reply ends nothing here.
-        assert!(s.take(&room(2), WaitEnd::Reply, 9).is_empty());
-        // The reply to the first UPDATE (which did not carry it) is not it.
-        let answered = record_answer(r, WaitEnd::Reply);
-        assert!(s.take(&r, WaitEnd::Reply, answered).is_empty());
-        let answered = record_answer(r, WaitEnd::Reply);
-        assert_eq!(
-            s.take(&r, WaitEnd::Reply, answered),
-            vec![(id(5), "Ann".to_string())]
-        );
+        assert!(s.take(&room(2), WaitEnd::Reply).is_empty());
+        assert_eq!(s.take(&r, WaitEnd::Reply), vec![(id(5), "Ann".to_string())]);
         assert_eq!(s, Sponsorings::default());
     }
 
-    /// A is applied and an UPDATE goes out without it (it was built first),
-    /// then B's carries it: the reply to the first UPDATE must not end B.
+    /// The Codex P2 scenario: an expiry, then Retry, then a reply must end the
+    /// retry's wait, whatever came before.
     #[test]
-    fn a_reply_to_an_earlier_update_does_not_end_a_later_record() {
+    fn a_retry_after_an_expiry_is_not_stuck() {
         let mut s = Sponsorings::default();
-        let r = room(5);
-        // UPDATE 1, built before the sponsorship, goes out.
-        let first = record_sent(r);
-        assert_eq!(first, 1);
-        // The sponsorship is applied; UPDATE 2 carries it.
+        let r = room(3);
         s.start(r, id(5), "Ann".into(), 3);
-        let second = record_sent(r);
-        s.mark_sent(&r, Carried::Snapshot(4), second);
-        // The reply to UPDATE 1 arrives first.
-        let answered = record_answer(r, WaitEnd::Reply);
-        assert!(s.take(&r, WaitEnd::Reply, answered).is_empty());
-        assert!(s.contains(&r, id(5)));
-        // Then the reply to UPDATE 2.
-        let answered = record_answer(r, WaitEnd::Reply);
-        assert_eq!(s.take(&r, WaitEnd::Reply, answered).len(), 1);
-        // A reply nobody sent an UPDATE for counts as no answer.
-        assert_eq!(record_answer(room(6), WaitEnd::Reply), 0);
-        // An error abandons every UPDATE outstanding.
-        record_sent(r);
-        record_sent(r);
-        assert_eq!(record_answer(r, WaitEnd::Failed), record_sent(r) - 1);
+        s.mark_sent(&r, Carried::Snapshot(4));
+        assert_eq!(s.take_expired(&r, id(5), 3), Some("Ann".to_string()));
+        assert_eq!(s.state(&r, id(5)), Some(EntryState::Retry));
+        // Retry: a new attempt, then its UPDATE goes out.
+        s.start(r, id(5), "Ann".into(), 6);
+        assert_eq!(s.state(&r, id(5)), Some(EntryState::Sending));
+        s.mark_sent(&r, Carried::Record(id(5), 6));
+        assert_eq!(s.take(&r, WaitEnd::Reply), vec![(id(5), "Ann".to_string())]);
+        assert!(!s.contains(&r, id(5)));
+        // The old attempt's timer finds nothing.
+        assert_eq!(s.take_expired(&r, id(5), 3), None);
     }
 
     /// Retry sends one record: it marks that attempt sent and nothing else.
@@ -1277,18 +1250,47 @@ mod tests {
         let r = room(7);
         s.start(r, id(5), "Ann".into(), 3); // A, being retried
         s.start(r, id(6), "Bo".into(), 5); // B, applied later, not sent
-        let seq = record_sent(r);
-        s.mark_sent(&r, Carried::Record(id(5), 3), seq);
-        // A reply to the retry's UPDATE finishes A only.
-        let answered = record_answer(r, WaitEnd::Reply);
-        assert_eq!(
-            s.take(&r, WaitEnd::Reply, answered),
-            vec![(id(5), "Ann".to_string())]
-        );
+        s.mark_sent(&r, Carried::Record(id(5), 3));
+        // A reply finishes A only.
+        assert_eq!(s.take(&r, WaitEnd::Reply), vec![(id(5), "Ann".to_string())]);
         assert!(s.contains(&r, id(6)), "B was not in the retry's UPDATE");
         // A stale retry (another attempt's token) marks nothing.
         assert!(!s.unsent_in(&r, Carried::Record(id(6), 4)));
         assert!(s.unsent_in(&r, Carried::Record(id(6), 5)));
+    }
+
+    /// An error or the cap leaves the entry as Retry (released, so a click
+    /// retries); a later reply or error does not touch it; leaving removes it;
+    /// a new attempt replaces it.
+    #[test]
+    fn a_failed_sponsorship_stays_a_retry_control_until_retried_or_left() {
+        let r = room(11);
+        for end in [WaitEnd::Failed, WaitEnd::Expired] {
+            let mut s = Sponsorings::default();
+            assert!(claim(r, id(5)));
+            s.start(r, id(5), "Ann".into(), 1);
+            s.mark_sent(&r, Carried::Snapshot(2));
+            assert_eq!(settle(&mut s, &r, end).len(), 1, "{end:?}");
+            assert_eq!(s.state(&r, id(5)), Some(EntryState::Retry), "{end:?}");
+            assert!(!is_in_flight(&r, id(5)), "{end:?}: Retry can be clicked");
+            assert_eq!(s.names_in(&r).len(), 1, "still listed, for the prompt");
+            // Nothing else ends it, or reports it again.
+            for later in [WaitEnd::Reply, WaitEnd::Failed, WaitEnd::Expired] {
+                assert!(s.take(&r, later).is_empty(), "{later:?}");
+            }
+            assert_eq!(s.take_expired(&r, id(5), 1), None);
+            assert_eq!(s.state(&r, id(5)), Some(EntryState::Retry));
+            // Leaving the room drops it.
+            assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
+            assert!(!s.contains(&r, id(5)));
+        }
+        // Retrying replaces it.
+        let mut s = Sponsorings::default();
+        s.start(r, id(5), "Ann".into(), 1);
+        s.mark_sent(&r, Carried::Snapshot(2));
+        s.take(&r, WaitEnd::Failed);
+        s.start(r, id(5), "Ann".into(), 4);
+        assert_eq!(s.state(&r, id(5)), Some(EntryState::Sending));
     }
 
     /// Every way a sponsorship ends releases both its entry and its claim.
@@ -1299,16 +1301,15 @@ mod tests {
             let mut s = Sponsorings::default();
             assert!(claim(r, id(5)));
             s.start(r, id(5), "Ann".into(), 1);
-            s.mark_sent(&r, Carried::Snapshot(2), 1);
-            assert_eq!(settle(&mut s, &r, end, 1).len(), 1, "{end:?}");
-            assert!(!s.contains(&r, id(5)), "{end:?}");
+            s.mark_sent(&r, Carried::Snapshot(2));
+            assert_eq!(settle(&mut s, &r, end).len(), 1, "{end:?}");
             assert!(!is_in_flight(&r, id(5)), "{end:?}");
         }
         // Leaving ends one never sent too.
         let mut s = Sponsorings::default();
         assert!(claim(r, id(5)));
         s.start(r, id(5), "Ann".into(), 1);
-        assert_eq!(settle(&mut s, &r, WaitEnd::Left, 0).len(), 1);
+        assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
         assert!(!is_in_flight(&r, id(5)));
         // The cap ends its own attempt, sent or not, and never a newer one.
         let mut s = Sponsorings::default();
@@ -1321,10 +1322,14 @@ mod tests {
             settle_expired(&mut s, &r, id(5), 2),
             Some("Ann".to_string())
         );
-        assert!(!s.contains(&r, id(5)));
+        assert_eq!(s.state(&r, id(5)), Some(EntryState::Retry));
         assert!(!is_in_flight(&r, id(5)));
-        // A refused attempt leaves no entry and releases the claim.
+        // A refused attempt leaves no entry (a Retry entry included) and
+        // releases the claim.
         let mut s = Sponsorings::default();
+        s.start(r, id(6), "Bo".into(), 2);
+        s.take(&r, WaitEnd::Expired);
+        assert_eq!(s.state(&r, id(6)), Some(EntryState::Retry));
         assert!(claim(r, id(6)));
         let toast = conclude_attempt(
             &mut s,
@@ -1359,22 +1364,16 @@ mod tests {
         // Undo in the window.
         let mut s = Sponsorings::default();
         assert!(claim(r, id(5)));
-        s.hold(r, id(5), "Ann".into(), 10, 1_000);
-        assert_eq!(
-            s.state(&r, id(5)),
-            Some(EntryState::Held {
-                token: 10,
-                at: 1_000
-            })
-        );
+        s.hold(r, id(5), "Ann".into(), 10);
+        assert_eq!(s.state(&r, id(5)), Some(EntryState::Held { token: 10 }));
         assert!(
             !claim(r, id(5)),
             "a second click in the window does nothing"
         );
         // A sync in the window carries nothing of it.
         assert!(!s.unsent_in(&r, Carried::Snapshot(11)));
-        s.mark_sent(&r, Carried::Snapshot(11), 1);
-        assert!(s.take(&r, WaitEnd::Reply, 1).is_empty());
+        s.mark_sent(&r, Carried::Snapshot(11));
+        assert!(s.take(&r, WaitEnd::Reply).is_empty());
         assert_eq!(settle_held(&mut s, &r, id(5), 10), Some("Ann".to_string()));
         assert!(!is_in_flight(&r, id(5)));
         assert_eq!(s, Sponsorings::default());
@@ -1382,18 +1381,18 @@ mod tests {
         assert_eq!(s.take_held(&r, id(5), 10), None);
         // The window ends first: taken once, and Undo after it is too late.
         assert!(claim(r, id(5)));
-        s.hold(r, id(5), "Ann".into(), 12, 0);
+        s.hold(r, id(5), "Ann".into(), 12);
         assert_eq!(s.take_held(&r, id(5), 12), Some("Ann".to_string()));
         assert_eq!(s.take_held(&r, id(5), 12), None, "sent once");
         assert_eq!(settle_held(&mut s, &r, id(5), 12), None);
         assert!(is_in_flight(&r, id(5)), "still claimed until it concludes");
         release(&r, id(5));
         // An older attempt's timer does not take a newer hold.
-        s.hold(r, id(5), "Ann".into(), 14, 0);
+        s.hold(r, id(5), "Ann".into(), 14);
         assert_eq!(s.take_held(&r, id(5), 13), None);
         // Leaving the room in the window cancels it.
         assert!(claim(r, id(5)));
-        assert_eq!(settle(&mut s, &r, WaitEnd::Left, 0).len(), 1);
+        assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
         assert!(!is_in_flight(&r, id(5)));
     }
 
@@ -1404,8 +1403,8 @@ mod tests {
         let r = room(8);
         let mut s = Sponsorings::default();
         assert!(claim(r, id(5)) && claim(r, id(6)));
-        s.hold(r, id(5), "Ann".into(), 20, 0);
-        s.hold(r, id(6), "Bo".into(), 21, 0);
+        s.hold(r, id(5), "Ann".into(), 20);
+        s.hold(r, id(6), "Bo".into(), 21);
         assert_eq!(
             s.names_in(&r),
             vec![(id(5), "Ann".to_string()), (id(6), "Bo".to_string())]
@@ -1415,7 +1414,7 @@ mod tests {
         assert_eq!(settle_held(&mut s, &r, id(5), 20), Some("Ann".into()));
         assert!(matches!(
             s.state(&r, id(6)),
-            Some(EntryState::Held { token: 21, .. })
+            Some(EntryState::Held { token: 21 })
         ));
         assert_eq!(settle_held(&mut s, &r, id(6), 21), Some("Bo".into()));
         assert_eq!(s, Sponsorings::default());

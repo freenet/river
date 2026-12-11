@@ -189,11 +189,9 @@ fn outbound_summary(
 }
 
 /// Send `record`, a member record the room holds, again as a members-only
-/// UPDATE: a sponsorship's Retry (`newcomer_sponsor`), after an error or no
-/// answer. The ordinary sync sends only what differs from the last state it
-/// sent, which already has the record. Re-sending a signed record is harmless.
-/// Once it is out, `note_update_sent` marks only that newcomer's attempt
-/// `token` as sent, not any other sponsorship of the room.
+/// UPDATE: a sponsorship's Retry (`newcomer_sponsor`). The ordinary sync sends
+/// only what differs from the last state it sent, which already has the record.
+/// Re-sending a signed record is harmless.
 pub(crate) fn send_sponsor_record_update(
     owner_vk: VerifyingKey,
     record: river_core::room_state::member::AuthorizedMember,
@@ -1279,8 +1277,7 @@ impl RoomSynchronizer {
 
         info!("Checking for rooms to update");
 
-        // Taken just before the snapshot: a sponsorship applied before it is
-        // in the state sent (`newcomer_sponsor::sync_mark`).
+        // Before the snapshot: sponsorships applied earlier are in it.
         let sponsor_mark = crate::components::conversation::newcomer_sponsor::sync_mark();
         // Only check for rooms needing updates if WebAPI is available
         let rooms_to_sync = if web_api_available {
