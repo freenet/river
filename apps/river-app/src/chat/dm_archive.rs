@@ -362,6 +362,17 @@ impl Chat {
         }
         false
     }
+
+    /// Keep the Undo line up for an hour past its time, without reading a clock. A test that
+    /// archives with a key press gets an Undo stamped with the real time, and the window's poll
+    /// takes it away on the real time; a test that then walks to Undo by keyboard would fail
+    /// whenever the machine was slow enough for that walk to outlast [`UNDO_FOR`]
+    /// (freenet/river#1228). How long the line lasts is the clock-driven test's to check.
+    #[cfg(test)]
+    pub(super) fn dm_hold_undo(&mut self) {
+        let u = self.dm.archive.undo.as_mut().expect("an Undo line to hold");
+        u.until += Duration::from_secs(3600);
+    }
 }
 
 impl DmUi {

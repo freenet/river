@@ -76,6 +76,12 @@ fn tab_to(rt: &mut Runtime<RiverApp>, key: &str) {
     panic!("Tab never reached {key}; focused: {f:?}");
 }
 
+/// See [`Chat::dm_hold_undo`]: call it right after an archive whose Undo line the test goes on
+/// to use, so that a slow machine cannot expire it mid-test.
+fn hold_undo(rt: &mut Runtime<RiverApp>) {
+    rt.update(|s, _| s.chat.dm_hold_undo());
+}
+
 fn space(rt: &mut Runtime<RiverApp>) {
     rt.key(KeyEvent {
         key: Key::Text(" ".into()),
@@ -105,6 +111,7 @@ fn the_row_has_an_archive_button_that_takes_the_thread_off_the_rail_without_open
     );
 
     press(&mut rt, &archive_key());
+    hold_undo(&mut rt);
 
     assert!(!on_rail(&rt), "off the rail");
     assert!(
@@ -188,6 +195,7 @@ fn the_undo_line_lasts_as_long_as_the_clock_passed_in_says_and_undo_takes_it_bac
     let key = peer_key();
     let t1 = Instant::now();
     rt.update(move |s, _| assert!(s.chat.dm_archive_at(ROOM, &key, t1)));
+    hold_undo(&mut rt);
     rt.frame(0.1);
     press(&mut rt, "dm-undo");
     assert!(on_rail(&rt));
@@ -442,6 +450,7 @@ fn every_archive_control_is_reached_with_tab_and_pressed_with_enter() {
     assert!(focusable(&rt, &archive_key()));
     tab_to(&mut rt, &archive_key());
     enter(&mut rt);
+    hold_undo(&mut rt);
     assert!(!on_rail(&rt));
     assert!(
         rt.find("dm-thread").is_none(),
@@ -461,6 +470,7 @@ fn every_archive_control_is_reached_with_tab_and_pressed_with_enter() {
 
     // And Undo.
     press(&mut rt, &archive_key());
+    hold_undo(&mut rt);
     tab_to(&mut rt, "dm-undo");
     enter(&mut rt);
     assert!(on_rail(&rt), "Undo by keyboard");
@@ -617,6 +627,7 @@ fn space_presses_the_undo_line_and_the_headers_action_too() {
     rt.frame(0.1);
     tab_to(&mut rt, "dm-archive");
     space(&mut rt);
+    hold_undo(&mut rt);
     assert!(!on_rail(&rt), "Space archived it from the header");
     // The Undo line.
     tab_to(&mut rt, "dm-undo");
