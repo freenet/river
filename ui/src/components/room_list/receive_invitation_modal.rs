@@ -819,6 +819,35 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
     // When get_response.rs sets status to Subscribed, this component
     // re-renders via render_invitation_content reading PENDING_INVITES.
 
+    // Look the room up while the dialog is open, so it can name the room and
+    // the inviter. Never gates Accept: see `crate::invite_preview`.
+    use_effect(move || {
+        crate::util::signal_guard::anchor();
+        let connected = match crate::components::app::SYNC_STATUS.try_read() {
+            Ok(s) => matches!(
+                &*s,
+                crate::components::app::freenet_api::freenet_synchronizer::SynchronizerStatus::Connected
+            ),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+        };
+        let current = match invitation.try_read() {
+            Ok(i) => i.clone(),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+        };
+        match current {
+            Some(inv) => {
+                crate::invite_preview::ensure(&inv, connected || cfg!(feature = "no-sync"))
+            }
+            None => crate::invite_preview::end(),
+        }
+    });
+
     // Don't render anything if there's no invitation
     let inv_data = invitation.read().as_ref().cloned();
     if inv_data.is_none() {
@@ -1220,7 +1249,32 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
     let accept_disabled = invitation_accept_disabled(&nickname.read(), refusal.as_ref());
 
     rsx! {
-        p { class: "text-[15px] text-text mb-2", "You have been invited to join a new room." }
+        {
+            let preview = crate::invite_preview::preview_for(&inv.room);
+            let title = crate::invite_preview::title_text(&preview);
+            let detail = crate::invite_preview::detail_text(&preview);
+            rsx! {
+                // Both lines keep their height in every state, so the buttons
+                // below do not move when the details arrive.
+                p {
+                    "data-testid": "receive-invitation-title",
+                    "aria-live": "polite",
+                    title: "{title}",
+                    class: "text-[15px] text-text mb-1 min-h-[2.75rem] leading-snug line-clamp-2 break-words",
+                    "{title}"
+                }
+                p {
+                    "data-testid": "receive-invitation-detail",
+                    class: "text-[13px] text-text-muted mb-3 min-h-[1.25rem]",
+                    "{detail}"
+                }
+            }
+        }
+        p {
+            "data-testid": "receive-invitation-visibility-note",
+            class: "text-[13px] text-text-muted mb-2",
+            "{crate::invite_preview::VISIBILITY_NOTE}"
+        }
         p { class: "text-[13px] text-text-muted mb-4",
             "Choose "
             span { class: "text-text font-medium", "your own display name" }

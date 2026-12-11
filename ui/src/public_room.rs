@@ -557,7 +557,7 @@ pub fn route(
 
 /// Whether the contract is one of the user's own rooms, or about to be. A
 /// contended signal counts as "ours": not claiming is the safe error.
-fn is_ours(owner_vk: &VerifyingKey, id: &ContractInstanceId) -> bool {
+pub(crate) fn is_ours(owner_vk: &VerifyingKey, id: &ContractInstanceId) -> bool {
     use crate::components::app::sync_info::SYNC_INFO;
     use crate::components::app::{PENDING_INVITES, ROOMS};
     let Ok(rooms) = ROOMS.try_read() else {
@@ -1005,7 +1005,7 @@ pub fn deliver_error(error_text: &str) {
 }
 
 #[cfg(not(feature = "no-sync"))]
-fn send_lookup_get(owner_vk: VerifyingKey) {
+pub(crate) fn send_lookup_get(owner_vk: VerifyingKey) {
     use crate::components::app::WEB_API;
     use freenet_stdlib::client_api::{ClientRequest, ContractRequest};
     crate::util::safe_spawn_local(async move {
@@ -1024,7 +1024,7 @@ fn send_lookup_get(owner_vk: VerifyingKey) {
 }
 
 #[cfg(feature = "no-sync")]
-fn send_lookup_get(_owner_vk: VerifyingKey) {}
+pub(crate) fn send_lookup_get(_owner_vk: VerifyingKey) {}
 
 /// Ask the network for the room (not subscribed: it may be private), retry
 /// once if nothing has answered after `LOOKUP_RETRY_AFTER`, and start the

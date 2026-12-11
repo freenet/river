@@ -60,6 +60,12 @@ pub async fn handle_get_response(
         return Ok(());
     }
 
+    // The room an open invitation dialog names: looked up for its name only,
+    // never one of the user's rooms.
+    if crate::invite_preview::deliver_state(key.id(), &state) {
+        return Ok(());
+    }
+
     // Atlas's room index or its pointer, read for Discover Rooms
     // (freenet/river#975): not a room.
     if crate::discover_index::deliver_state(key.id(), &state) {
@@ -1508,6 +1514,9 @@ pub async fn handle_get_not_found(instance_id: ContractInstanceId) {
         return;
     }
     if crate::public_room::deliver_not_found(&instance_id) {
+        return;
+    }
+    if crate::invite_preview::deliver_not_found(&instance_id) {
         return;
     }
     if crate::discover_index::deliver_not_found(&instance_id) {

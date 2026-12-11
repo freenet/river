@@ -413,7 +413,7 @@ fn member_names(
 }
 
 /// The label of the member count in the header and the list.
-fn member_count_label(count: usize) -> String {
+pub(crate) fn member_count_label(count: usize) -> String {
     if count == 1 {
         "1 member".to_string()
     } else {

@@ -857,6 +857,7 @@ impl FreenetSynchronizer {
                                 error!("Received error in API response: {}", e);
                                 crate::public_room::deliver_error(&e.to_string());
                                 crate::short_resolve::deliver_error(&e.to_string());
+                                crate::invite_preview::deliver_error(&e.to_string());
                                 crate::components::app::chat_delegate::note_sweep_error(
                                     &e.to_string(),
                                 );
