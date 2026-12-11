@@ -592,6 +592,15 @@ fn resolve_migration_state_outcome(
     }
 }
 
+/// Local retry-spacing clock; nothing here is signed. `None` if unreadable.
+#[allow(clippy::disallowed_methods)]
+fn unix_now_secs() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// What to do with the stored `previous_contract_key` once a migration attempt
 /// has finished. The key is forgotten ONLY when that exact key's state was read
 /// and merged into what was PUT forward; otherwise it is kept so a later run
@@ -608,14 +617,45 @@ enum PreviousKeyDisposition {
     KeepMissed,
 }
 
-/// Apply a disposition to one room's stored record. A miss is counted at most
-/// once per `PREVIOUS_KEY_MISS_SPACING_SECS`; the key is given up on after
-/// `PREVIOUS_KEY_MAX_MISSES` counted misses. Pure so it is unit-testable.
+/// Whether the stored previous key was already counted as missed within the
+/// last `PREVIOUS_KEY_MISS_SPACING_SECS`. While it was, a migration attempt
+/// skips probing the stored key (and the whole generation probe) and migrates
+/// the local or new-contract state as the path allows, keeping the key. A miss
+/// inside that window would not be counted anyway, so probing would only cost
+/// up to ~31 x 8 s plus a PUT on every command of a looping script. A clock
+/// that went backwards (`now < last`) or an unreadable clock (`None`) never
+/// suppresses. Pure and I/O-free.
+fn previous_key_probe_suppressed(
+    misses: &crate::storage::PreviousKeyMisses,
+    now_unix: Option<u64>,
+) -> bool {
+    let Some(now) = now_unix else { return false };
+    misses.count > 0
+        && now >= misses.last_miss_unix
+        && now - misses.last_miss_unix < crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS
+}
+
+/// Apply a disposition to one room's stored record, but only if the stored
+/// `previous_contract_key` is still the `probed_key` snapshot the migration
+/// attempt used. A concurrent riverctl may have re-keyed the room between the
+/// load and the settle; the disposition says nothing about the NEW previous key,
+/// so it is then ignored. A miss is counted at most once per
+/// `PREVIOUS_KEY_MISS_SPACING_SECS`; the key is given up on after
+/// `PREVIOUS_KEY_MAX_MISSES` counted misses.
+///
+/// `KeepRead` (the key's state was read but the merge PUT failed) keeps the key
+/// and resets the miss count, deliberately: the key is readable, so it is not a
+/// garbage-collected contract, and a persistently failing PUT is retried on
+/// every run like any other failing PUT.
 fn apply_previous_key_disposition(
     room_info: &mut crate::storage::StoredRoomInfo,
+    probed_key: &Option<String>,
     disposition: PreviousKeyDisposition,
     now_unix: u64,
 ) {
+    if room_info.previous_contract_key != *probed_key {
+        return;
+    }
     match disposition {
         PreviousKeyDisposition::Clear => {
             room_info.previous_contract_key = None;
@@ -4648,6 +4688,10 @@ impl ApiClient {
             .resolve_signing_key(&room_info.signing_key_bytes);
         let room_state = room_info.state.clone();
         let previous_contract_key_str = room_info.previous_contract_key.clone();
+        // A key already counted as missed within the spacing window is not
+        // probed again this run (see `previous_key_probe_suppressed`).
+        let suppress_probe =
+            previous_key_probe_suppressed(&room_info.previous_key_misses, unix_now_secs());
 
         // Check if migration is needed. load_rooms() already regenerates the
         // contract_key to match the current WASM and saves the old key in
@@ -4692,6 +4736,7 @@ impl ApiClient {
                             room_owner_key,
                             &room_state,
                             &previous_contract_key_str,
+                            suppress_probe,
                         )
                         .await?;
                     let result = self
@@ -4710,7 +4755,11 @@ impl ApiClient {
                         &result,
                     )
                     .await;
-                    self.settle_previous_contract_key(room_owner_key, disposition)?;
+                    self.settle_previous_contract_key(
+                        room_owner_key,
+                        &previous_contract_key_str,
+                        disposition,
+                    )?;
                     return Ok(result);
                 }
             };
@@ -4726,24 +4775,37 @@ impl ApiClient {
                 info!("New contract already exists, merging old contract state");
                 drop(web_api);
 
+                if suppress_probe {
+                    info!(
+                        "Previous contract was unreadable moments ago; not fetching it again \
+                         this run (it stays recorded for a later run)"
+                    );
+                    self.storage
+                        .update_contract_key(room_owner_key, &expected_key)?;
+                    return Ok(expected_key);
+                }
+
                 if let Some(prev_key_str) = &previous_contract_key_str {
                     match self.get_state_from_contract(prev_key_str).await {
                         Ok(old_state) => {
                             info!("Got old contract state, PUTting into new contract");
-                            match self
+                            let put = self
                                 .migrate_room_to_new_contract(
                                     room_owner_key,
                                     &signing_key,
                                     &old_state,
                                     expected_key,
                                 )
-                                .await
-                            {
+                                .await;
+                            let disposition =
+                                existing_contract_previous_key_disposition(true, put.is_ok());
+                            match put {
                                 Ok(key) => {
                                     self.storage.update_contract_key(room_owner_key, &key)?;
                                     self.settle_previous_contract_key(
                                         room_owner_key,
-                                        existing_contract_previous_key_disposition(true, true),
+                                        &previous_contract_key_str,
+                                        disposition,
                                     )?;
                                     // Upgrade pointer not sent here: the contract already
                                     // exists, so another migrator likely already sent it.
@@ -4752,14 +4814,15 @@ impl ApiClient {
                                     return Ok(key);
                                 }
                                 Err(e) => {
-                                    // Don't clear previous_contract_key on failure —
-                                    // preserving it allows retry on next run.
+                                    // Keep previous_contract_key on failure so the
+                                    // next run retries the merge.
                                     warn!("Failed to merge old state into new contract: {}", e);
                                     self.storage
                                         .update_contract_key(room_owner_key, &expected_key)?;
                                     self.settle_previous_contract_key(
                                         room_owner_key,
-                                        existing_contract_previous_key_disposition(true, false),
+                                        &previous_contract_key_str,
+                                        disposition,
                                     )?;
                                     return Ok(expected_key);
                                 }
@@ -4778,6 +4841,7 @@ impl ApiClient {
                                 .update_contract_key(room_owner_key, &expected_key)?;
                             self.settle_previous_contract_key(
                                 room_owner_key,
+                                &previous_contract_key_str,
                                 existing_contract_previous_key_disposition(false, false),
                             )?;
                             return Ok(expected_key);
@@ -4793,7 +4857,12 @@ impl ApiClient {
                 // Contract doesn't exist, try to get state from old contract and migrate
                 drop(web_api);
                 let (state_to_migrate, disposition) = self
-                    .get_migration_state(room_owner_key, &room_state, &previous_contract_key_str)
+                    .get_migration_state(
+                        room_owner_key,
+                        &room_state,
+                        &previous_contract_key_str,
+                        suppress_probe,
+                    )
                     .await?;
                 let result = self
                     .migrate_room_to_new_contract(
@@ -4811,7 +4880,11 @@ impl ApiClient {
                     &result,
                 )
                 .await;
-                self.settle_previous_contract_key(room_owner_key, disposition)?;
+                self.settle_previous_contract_key(
+                    room_owner_key,
+                    &previous_contract_key_str,
+                    disposition,
+                )?;
                 Ok(result)
             }
         }
@@ -4857,13 +4930,22 @@ impl ApiClient {
     /// Also returns whether the stored `previous_contract_key` may be forgotten
     /// afterwards: only when the probe recovered THAT key's state. Recovering an
     /// older generation (or nothing) still migrates what was found, but keeps the
-    /// key so a later run retries it.
+    /// key so a later run retries it. With `suppress_probe` (a miss was already
+    /// counted within the spacing window) nothing is probed: the local cache is
+    /// migrated and the key kept.
     async fn get_migration_state(
         &self,
         room_owner_key: &VerifyingKey,
         local_state: &ChatRoomStateV1,
         previous_contract_key_str: &Option<String>,
+        suppress_probe: bool,
     ) -> Result<(ChatRoomStateV1, PreviousKeyDisposition)> {
+        if suppress_probe {
+            // The stored key was counted as missed within the spacing window:
+            // skip every GET and migrate the local cache; the key is kept.
+            info!("Skipping the previous-generation probe this run (retry window)");
+            return Ok((local_state.clone(), PreviousKeyDisposition::KeepMissed));
+        }
         // Candidates newest-first: the stored previous_contract_key first, then
         // the legacy registry — the same fast-path-then-deep-path order the
         // pre-driver search used. The stored key appears once; a miss on it is
@@ -4965,26 +5047,31 @@ impl ApiClient {
     }
 
     /// Apply a [`PreviousKeyDisposition`] to storage in one locked
-    /// load, mutate, save. A miss is counted at most once per
-    /// `PREVIOUS_KEY_MISS_SPACING_SECS`; the key is given up on after
-    /// `PREVIOUS_KEY_MAX_MISSES` counted misses.
-    // Local retry-spacing clock; nothing here is signed.
-    #[allow(clippy::disallowed_methods)]
+    /// load, mutate, save, against the `probed_key` snapshot (see
+    /// `apply_previous_key_disposition`). If the clock cannot be read a miss is
+    /// not counted (counting with a made-up time could exhaust the retries).
     fn settle_previous_contract_key(
         &self,
         owner_vk: &VerifyingKey,
+        probed_key: &Option<String>,
         disposition: PreviousKeyDisposition,
     ) -> Result<()> {
         let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_unix = unix_now_secs();
+        if now_unix.is_none() && disposition == PreviousKeyDisposition::KeepMissed {
+            warn!("System clock is unreadable; not counting a missed previous-contract read");
+            return Ok(());
+        }
         self.storage.mutate_rooms(|storage| {
             let Some(room_info) = storage.rooms.get_mut(&owner_key_str) else {
                 return Ok(());
             };
-            apply_previous_key_disposition(room_info, disposition, now_unix);
+            apply_previous_key_disposition(
+                room_info,
+                probed_key,
+                disposition,
+                now_unix.unwrap_or(0),
+            );
             Ok(())
         })
     }
@@ -9956,13 +10043,15 @@ mod migration_recovery_tests {
             "a stored key that is also a registry generation must not be listed twice"
         );
         // A stored key in the middle of the registry moves to the front, once.
-        if legacy.len() > 2 {
-            let mid = legacy[2];
-            let with_mid = migration_candidate_ids(&Some(mid.to_string()), &owner);
-            assert_eq!(with_mid.len(), legacy.len());
-            assert_eq!(with_mid[0], mid);
-            assert_eq!(with_mid.iter().filter(|&&id| id == mid).count(), 1);
-        }
+        assert!(
+            legacy.len() > 2,
+            "precondition: the registry has a middle generation"
+        );
+        let mid = legacy[2];
+        let with_mid = migration_candidate_ids(&Some(mid.to_string()), &owner);
+        assert_eq!(with_mid.len(), legacy.len());
+        assert_eq!(with_mid[0], mid);
+        assert_eq!(with_mid.iter().filter(|&&id| id == mid).count(), 1);
 
         // No stored key, or an unparseable one → just the registry.
         assert_eq!(migration_candidate_ids(&None, &owner), legacy);
@@ -10030,59 +10119,205 @@ mod migration_recovery_tests {
         );
     }
 
-    /// Applying dispositions to a stored record: misses must be spaced, a hit
-    /// resets, and only the third spaced miss forgets the key.
-    #[test]
-    fn dispositions_apply_with_bounded_retries() {
-        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+    fn room_with_previous(prev: Option<&str>) -> crate::storage::StoredRoomInfo {
         let sk = SigningKey::from_bytes(&[98u8; 32]);
-        let mut info = crate::storage::StoredRoomInfo {
+        crate::storage::StoredRoomInfo {
             signing_key_bytes: sk.to_bytes(),
             state: owner_state_with_messages(&sk, &["x"]),
             contract_key: "new".into(),
             self_authorized_member: None,
             invite_chain: vec![],
-            previous_contract_key: Some("prev".into()),
+            previous_contract_key: prev.map(str::to_string),
             invitation_secrets: Default::default(),
             self_nickname: None,
             own_purges: Default::default(),
             previous_key_misses: Default::default(),
-        };
-        let t = 5_000_000;
-        apply_previous_key_disposition(&mut info, PreviousKeyDisposition::KeepMissed, t);
-        // A burst of misses inside the window does not count.
-        for k in 1..10 {
-            apply_previous_key_disposition(&mut info, PreviousKeyDisposition::KeepMissed, t + k);
         }
-        assert_eq!(info.previous_key_misses.count, 1);
-        apply_previous_key_disposition(&mut info, PreviousKeyDisposition::KeepMissed, t + GAP);
+    }
+
+    fn some(k: &str) -> Option<String> {
+        Some(k.to_string())
+    }
+
+    /// Applying dispositions to a stored record: misses must be spaced, a read
+    /// resets, and only the third spaced miss forgets the key.
+    #[test]
+    fn dispositions_apply_with_bounded_retries() {
+        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+        let mut info = room_with_previous(Some("prev"));
+        let probed = some("prev");
+        let miss = PreviousKeyDisposition::KeepMissed;
+        let t = 5_000_000;
+        apply_previous_key_disposition(&mut info, &probed, miss, t);
+        for k in 1..10 {
+            apply_previous_key_disposition(&mut info, &probed, miss, t + k);
+        }
+        assert_eq!(info.previous_key_misses.count, 1, "a burst counts once");
+        apply_previous_key_disposition(&mut info, &probed, miss, t + GAP);
         assert!(
             info.previous_contract_key.is_some(),
             "two misses keep the key"
         );
         // A read (failed PUT) resets the count and keeps the key.
-        apply_previous_key_disposition(&mut info, PreviousKeyDisposition::KeepRead, t + 2 * GAP);
+        apply_previous_key_disposition(
+            &mut info,
+            &probed,
+            PreviousKeyDisposition::KeepRead,
+            t + 2 * GAP,
+        );
         assert_eq!(info.previous_key_misses.count, 0);
         assert!(info.previous_contract_key.is_some());
         for k in 3..5 {
-            apply_previous_key_disposition(
-                &mut info,
-                PreviousKeyDisposition::KeepMissed,
-                t + k * GAP,
-            );
+            apply_previous_key_disposition(&mut info, &probed, miss, t + k * GAP);
             assert!(info.previous_contract_key.is_some());
         }
-        apply_previous_key_disposition(&mut info, PreviousKeyDisposition::KeepMissed, t + 5 * GAP);
+        apply_previous_key_disposition(&mut info, &probed, miss, t + 5 * GAP);
         assert_eq!(
             info.previous_contract_key, None,
             "third spaced miss gives up"
         );
-        // Clear forgets the key and the count.
-        info.previous_contract_key = Some("prev".into());
-        info.previous_key_misses.count = 2;
-        apply_previous_key_disposition(&mut info, PreviousKeyDisposition::Clear, t);
+    }
+
+    /// A hit after two spaced misses, on the real apply path: the key is
+    /// forgotten and the count is back to zero.
+    #[test]
+    fn hit_after_two_misses_clears_key_and_count() {
+        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+        let mut info = room_with_previous(Some("prev"));
+        let probed = some("prev");
+        let t = 7_000_000;
+        for k in 0..2 {
+            apply_previous_key_disposition(
+                &mut info,
+                &probed,
+                PreviousKeyDisposition::KeepMissed,
+                t + k * GAP,
+            );
+        }
+        assert_eq!(info.previous_key_misses.count, 2);
+        apply_previous_key_disposition(
+            &mut info,
+            &probed,
+            PreviousKeyDisposition::Clear,
+            t + 2 * GAP,
+        );
         assert_eq!(info.previous_contract_key, None);
         assert_eq!(info.previous_key_misses.count, 0);
+    }
+
+    /// A concurrent riverctl re-keyed the room between our load and our settle:
+    /// the disposition was about the OLD previous key, so neither Clear nor a
+    /// miss may touch the NEW one.
+    #[test]
+    fn disposition_for_a_changed_previous_key_is_a_no_op() {
+        for d in [
+            PreviousKeyDisposition::Clear,
+            PreviousKeyDisposition::KeepMissed,
+            PreviousKeyDisposition::KeepRead,
+        ] {
+            let mut info = room_with_previous(Some("newer-prev"));
+            info.previous_key_misses.count = 2;
+            info.previous_key_misses.last_miss_unix = 100;
+            let before = info.previous_key_misses;
+            apply_previous_key_disposition(&mut info, &some("old-prev"), d, 9_000_000);
+            assert_eq!(info.previous_contract_key, some("newer-prev"), "{d:?}");
+            assert_eq!(info.previous_key_misses, before, "{d:?}");
+        }
+        // The key was already cleared by someone else: also a no-op.
+        let mut info = room_with_previous(None);
+        apply_previous_key_disposition(
+            &mut info,
+            &some("old-prev"),
+            PreviousKeyDisposition::KeepMissed,
+            9_000_000,
+        );
+        assert_eq!(info.previous_key_misses.count, 0);
+    }
+
+    /// The stranding scenario end to end: the newest key (the stored one)
+    /// misses, an OLDER generation hits. Its state is migrated, but the stored
+    /// key survives the first two such runs and is dropped on the third.
+    #[test]
+    fn stranding_scenario_keeps_newest_key_for_two_runs() {
+        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+        let owner_sk = SigningKey::from_bytes(&[97u8; 32]);
+        let stored = cli_id(9).to_string();
+        for prior_misses in 0..3u64 {
+            let mut driver = new_probe_driver(
+                RiverCliMigrationProbeOps {
+                    inner: RiverCliProbeOps {
+                        owner_vk: owner_sk.verifying_key(),
+                    },
+                },
+                owner_state_with_messages(&owner_sk, &["local"]),
+                vec![cli_id(9), cli_id(5)],
+            );
+            let Step::Get(first) = driver.next_action() else {
+                panic!()
+            };
+            driver.on_unknown(first);
+            let Step::Get(older) = driver.next_action() else {
+                panic!()
+            };
+            driver.on_response(
+                older,
+                &encode_state(&owner_state_with_messages(&owner_sk, &["older"])),
+            );
+            let outcome = driver.take_outcome();
+            let disposition = probe_previous_key_disposition(&outcome, &some(&stored));
+
+            let mut info = room_with_previous(Some(&stored));
+            // Earlier runs, spaced apart, each already counted a miss.
+            let t0 = 3_000_000;
+            for k in 0..prior_misses {
+                apply_previous_key_disposition(
+                    &mut info,
+                    &some(&stored),
+                    PreviousKeyDisposition::KeepMissed,
+                    t0 + k * GAP,
+                );
+            }
+            apply_previous_key_disposition(
+                &mut info,
+                &some(&stored),
+                disposition,
+                t0 + prior_misses * GAP,
+            );
+            if prior_misses < 2 {
+                assert_eq!(
+                    info.previous_contract_key,
+                    some(&stored),
+                    "run {}: the skipped newest key must survive",
+                    prior_misses + 1
+                );
+            } else {
+                assert_eq!(
+                    info.previous_contract_key, None,
+                    "third spaced miss drops it"
+                );
+            }
+        }
+    }
+
+    /// Within the spacing window after a counted miss the probe is skipped; a
+    /// miss outside it, a backwards clock, or an unreadable clock never skips.
+    #[test]
+    fn probe_is_suppressed_only_inside_the_spacing_window() {
+        use crate::storage::{PreviousKeyMisses, PREVIOUS_KEY_MISS_SPACING_SECS as GAP};
+        let none = PreviousKeyMisses::default();
+        let one = PreviousKeyMisses {
+            count: 1,
+            last_miss_unix: 1_000,
+        };
+        assert!(!previous_key_probe_suppressed(&none, Some(1_000)));
+        assert!(previous_key_probe_suppressed(&one, Some(1_000)));
+        assert!(previous_key_probe_suppressed(&one, Some(1_000 + GAP - 1)));
+        assert!(!previous_key_probe_suppressed(&one, Some(1_000 + GAP)));
+        assert!(
+            !previous_key_probe_suppressed(&one, Some(500)),
+            "a clock that went backwards must not suppress"
+        );
+        assert!(!previous_key_probe_suppressed(&one, None));
     }
 
     /// The new-contract-exists path: a failed fetch of the old contract keeps
@@ -10141,35 +10376,62 @@ mod migration_recovery_tests {
         );
     }
 
-    /// Source pins: the migration paths must settle the key through the
-    /// disposition, never clear it directly, and a failed old-contract fetch
-    /// must not fall through to a clear.
+    /// Source pins on the wiring, over comment-stripped production code: the
+    /// migration paths settle through the dispositions with the REAL results,
+    /// never clear the key directly, and the exits that skip settling are the
+    /// ones listed here.
     #[test]
-    fn migration_never_clears_previous_key_outside_settle() {
-        let full = include_str!("api.rs");
-        let prod = full
-            .split("\n#[cfg(test)]\nmod ")
-            .next()
-            .expect("api.rs has production code before its tests");
+    fn migration_wires_dispositions_from_real_results() {
+        use super::authorize_send_tests::{method_body, production_source, strip_comment_lines};
+        let production = production_source(include_str!("api.rs"));
+        assert!(production.problems.is_empty(), "{:?}", production.problems);
+        let code = strip_comment_lines(&production.source);
         assert!(
-            !prod.contains("clear_previous_contract_key"),
+            !code.contains("clear_previous_contract_key"),
             "production code must not clear previous_contract_key directly"
         );
-        let start = prod.find("pub async fn ensure_room_migrated").unwrap();
-        let end = prod.find("async fn get_state_from_contract").unwrap();
-        let body = &prod[start..end];
+        let body = method_body(&code, "pub async fn ensure_room_migrated(")
+            .expect("ensure_room_migrated must exist");
         assert_eq!(
-            body.matches("settle_previous_contract_key(").count(),
+            body.matches("self.settle_previous_contract_key(").count(),
             5,
-            "each of the five outcomes of ensure_room_migrated settles via disposition"
+            "timeout path, GetResponse put-ok / put-failed / fetch-failed, and the \
+             contract-missing path each settle exactly once"
         );
+        // Dispositions come from the real results, not literals, where there is one.
+        assert!(body.contains("existing_contract_previous_key_disposition(true, put.is_ok())"));
+        assert!(body.contains("existing_contract_previous_key_disposition(false, false)"));
+        assert_eq!(
+            body.matches("let (state_to_migrate, disposition) = self")
+                .count(),
+            2,
+            "both probe paths take the disposition from get_migration_state"
+        );
+        // Exits that deliberately do NOT settle: transport errors on the new
+        // contract check, a `?` failure of the migrating PUT or of the probe
+        // (key untouched, retried next run), and the suppressed-probe return.
+        for exit in [
+            "Failed to check new contract",
+            "Failed to receive response",
+            ".get_migration_state(",
+            "if suppress_probe {",
+        ] {
+            assert!(body.contains(exit), "expected deliberate exit: {exit}");
+        }
         assert!(
-            body.contains("existing_contract_previous_key_disposition(false, false)"),
-            "a failed old-contract fetch must be settled as a miss"
+            body.matches(".await?;").count() >= 4,
+            "the `?` exits (probe and migrating PUT, twice) skip settling by design"
         );
-        let gms = prod.find("async fn get_migration_state").unwrap();
-        let gms_body = &prod[gms..prod.find("async fn probe_migration_bytes").unwrap()];
-        assert!(gms_body.contains("probe_previous_key_disposition("));
+        let gms = method_body(&code, "async fn get_migration_state(")
+            .expect("get_migration_state must exist");
+        assert!(gms.contains("probe_previous_key_disposition("));
+        let early = gms.find("if suppress_probe").expect("early return");
+        assert!(
+            early < gms.find("migration_candidate_ids(").unwrap(),
+            "a suppressed run must return before any candidate is probed"
+        );
+        let settle = method_body(&code, "fn settle_previous_contract_key(").unwrap();
+        assert!(settle.contains("probed_key"));
     }
 
     /// End-to-end at the driver level: `RiverCliMigrationProbeOps` + a real

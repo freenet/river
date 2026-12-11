@@ -119,10 +119,15 @@ pub struct PreviousKeyMisses {
 impl PreviousKeyMisses {
     /// Record a failed read at `now_unix`. Returns true when the key should now
     /// be given up on. A miss within the spacing window of the last counted one
-    /// is ignored (neither counted nor allowed to push the window forward).
+    /// is ignored (neither counted nor allowed to push the window forward). A
+    /// miss earlier than the last counted one (clock went backwards) counts.
     pub fn record_miss(&mut self, now_unix: u64) -> bool {
+        // `now < last` (the clock went backwards, or a run was future-dated)
+        // is NOT inside the window: it counts and moves `last` back to `now`,
+        // so one bad timestamp cannot freeze counting forever.
         if self.count > 0
-            && now_unix.saturating_sub(self.last_miss_unix) < PREVIOUS_KEY_MISS_SPACING_SECS
+            && now_unix >= self.last_miss_unix
+            && now_unix - self.last_miss_unix < PREVIOUS_KEY_MISS_SPACING_SECS
         {
             return false;
         }
@@ -4516,5 +4521,63 @@ mod tests {
             .is_some());
         let back: StoredRoomInfo = serde_json::from_value(value).unwrap();
         assert_eq!(back.previous_key_misses, PreviousKeyMisses::default());
+    }
+    #[test]
+    fn previous_key_clock_going_backwards_still_counts() {
+        let mut m = PreviousKeyMisses::default();
+        // A future-dated run counted a miss.
+        assert!(!m.record_miss(9_000_000));
+        // The clock is now far earlier: counted, and `last` moves back so
+        // counting cannot freeze.
+        assert!(!m.record_miss(1_000));
+        assert_eq!((m.count, m.last_miss_unix), (2, 1_000));
+        assert!(
+            !m.record_miss(1_001),
+            "now inside the window of the new last"
+        );
+        assert!(m.record_miss(1_000 + PREVIOUS_KEY_MISS_SPACING_SECS));
+    }
+
+    #[test]
+    fn rekey_resets_previous_key_misses() {
+        let (storage, _temp_dir) = create_test_storage();
+        storage.set_room_code_hash(crate::api::bundled_room_code_hash());
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        let fake = |b: u8| {
+            let code = freenet_stdlib::prelude::ContractCode::from(vec![b; 100]);
+            let params = freenet_stdlib::prelude::Parameters::from(vec![b]);
+            ContractKey::from_params_and_code(params, &code)
+        };
+        storage
+            .add_room(&owner_vk, &owner_sk, create_test_state(&owner_sk), &fake(1))
+            .unwrap();
+        let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+        // First re-key, then two counted misses against that previous key.
+        storage.load_rooms().unwrap();
+        let second_old = fake(2);
+        storage
+            .mutate_rooms(|s| {
+                let info = s.rooms.get_mut(&owner_key_str).unwrap();
+                info.previous_key_misses.record_miss(1_000);
+                info.previous_key_misses
+                    .record_miss(1_000 + PREVIOUS_KEY_MISS_SPACING_SECS);
+                assert_eq!(info.previous_key_misses.count, 2);
+                // Simulate the next generation's key being the stored one.
+                info.contract_key = second_old.id().to_string();
+                Ok(())
+            })
+            .unwrap();
+        let loaded = storage.load_rooms().unwrap();
+        let info = &loaded.rooms[&owner_key_str];
+        assert_eq!(
+            info.previous_contract_key.as_deref(),
+            Some(second_old.id().to_string().as_str()),
+            "the re-key records the new previous key"
+        );
+        assert_eq!(
+            info.previous_key_misses.count, 0,
+            "and starts a clean budget"
+        );
     }
 }
