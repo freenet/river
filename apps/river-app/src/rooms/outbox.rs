@@ -4890,6 +4890,10 @@ impl Outbox {
         let mut basis: Option<LiveRoom> = None;
         // The viewer's own records as the room will hold them once what is on its way lands:
         // the overlay applies a pending send as if sent, so it counts toward the warning.
+        // A failed text row is counted too, deliberately: the overlay keeps it on screen with
+        // Retry, and retrying sends it. The web client skips failed entries because it drops
+        // them from view; the difference only shows while a send has failed and not been
+        // retried or discarded.
         let mut own: Option<Vec<bool>> = None;
         let mut view = if self.entries.iter().any(|e| e.room == room.stored.owner_vk) {
             let (shown, rows, notices, own_nickname, config_pending, deputy_changes, rotation) =

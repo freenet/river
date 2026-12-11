@@ -293,7 +293,12 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
                 // sees them before the next send.
                 let pending = match (OUTBOX.try_read(), r.self_verifying_key()) {
                     (Ok(outbox), Some(author)) => outbox.pending_records(&room, &author),
-                    _ => Vec::new(),
+                    (Err(_), _) => {
+                        // Contended: render without them and come back.
+                        crate::util::signal_guard::schedule_nudge();
+                        Vec::new()
+                    }
+                    (Ok(_), None) => Vec::new(),
                 };
                 let would_drop = match (allowance_now, r.self_member_id()) {
                     (Some(allowance), Some(me)) => {
