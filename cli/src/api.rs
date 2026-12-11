@@ -700,6 +700,18 @@ fn probe_previous_key_disposition<S>(
     }
 }
 
+/// The disposition to settle when the migrating PUT FAILED after a probe. A
+/// probe that read the stored key's state (`Clear`) becomes `KeepRead`: the key
+/// is readable, so it is kept and its miss budget reset, and the next run
+/// retries the merge. Every other disposition is unchanged (the key was not
+/// read, so a real miss still counts and a suppressed run still does not).
+fn disposition_after_failed_put(d: PreviousKeyDisposition) -> PreviousKeyDisposition {
+    match d {
+        PreviousKeyDisposition::Clear => PreviousKeyDisposition::KeepRead,
+        other => other,
+    }
+}
+
 /// Disposition when the NEW contract already exists and the old contract is
 /// fetched and PUT into it directly. Pure and I/O-free.
 fn existing_contract_previous_key_disposition(
@@ -4745,11 +4757,13 @@ impl ApiClient {
                         )
                         .await?;
                     let result = self
-                        .migrate_room_to_new_contract(
+                        .migrate_probed_state(
                             room_owner_key,
                             &signing_key,
                             &state_to_migrate,
                             expected_key,
+                            &previous_contract_key_str,
+                            disposition,
                         )
                         .await?;
                     // Send upgrade pointer on old contract
@@ -4870,11 +4884,13 @@ impl ApiClient {
                     )
                     .await?;
                 let result = self
-                    .migrate_room_to_new_contract(
+                    .migrate_probed_state(
                         room_owner_key,
                         &signing_key,
                         &state_to_migrate,
                         expected_key,
+                        &previous_contract_key_str,
+                        disposition,
                     )
                     .await?;
                 // Send upgrade pointer on old contract
@@ -5081,6 +5097,35 @@ impl ApiClient {
             );
             Ok(())
         })
+    }
+
+    /// PUT the probed state into the new contract. If the PUT fails, settle
+    /// `disposition_after_failed_put(disposition)` BEFORE returning the error: a
+    /// readable previous key whose merge failed keeps the key and resets the
+    /// miss budget, exactly like the new-contract-exists PUT failure.
+    async fn migrate_probed_state(
+        &self,
+        room_owner_key: &VerifyingKey,
+        signing_key: &SigningKey,
+        state: &ChatRoomStateV1,
+        expected_key: ContractKey,
+        probed_key: &Option<String>,
+        disposition: PreviousKeyDisposition,
+    ) -> Result<ContractKey> {
+        match self
+            .migrate_room_to_new_contract(room_owner_key, signing_key, state, expected_key)
+            .await
+        {
+            Ok(key) => Ok(key),
+            Err(e) => {
+                self.settle_previous_contract_key(
+                    room_owner_key,
+                    probed_key,
+                    disposition_after_failed_put(disposition),
+                )?;
+                Err(e)
+            }
+        }
     }
 
     /// Migrate a room to a new contract by PUTting the state
@@ -10307,6 +10352,53 @@ mod migration_recovery_tests {
         }
     }
 
+    /// A probe read the stored key but the migrating PUT failed: with 2 prior
+    /// misses the key is kept and the budget reset, so one later miss cannot
+    /// drop a key that was readable.
+    #[test]
+    fn failed_put_after_a_read_resets_the_miss_budget() {
+        use crate::storage::PREVIOUS_KEY_MISS_SPACING_SECS as GAP;
+        assert_eq!(
+            disposition_after_failed_put(PreviousKeyDisposition::Clear),
+            PreviousKeyDisposition::KeepRead
+        );
+        assert_eq!(
+            disposition_after_failed_put(PreviousKeyDisposition::KeepMissed),
+            PreviousKeyDisposition::KeepMissed
+        );
+        assert_eq!(
+            disposition_after_failed_put(PreviousKeyDisposition::KeepSuppressed),
+            PreviousKeyDisposition::KeepSuppressed
+        );
+        let mut info = room_with_previous(Some("prev"));
+        let probed = some("prev");
+        let t = 6_000_000;
+        for k in 0..2 {
+            apply_previous_key_disposition(
+                &mut info,
+                &probed,
+                PreviousKeyDisposition::KeepMissed,
+                t + k * GAP,
+            );
+        }
+        // The probe's disposition for a read of the stored key, then the PUT fails.
+        apply_previous_key_disposition(
+            &mut info,
+            &probed,
+            disposition_after_failed_put(PreviousKeyDisposition::Clear),
+            t + 2 * GAP,
+        );
+        assert_eq!(info.previous_key_misses.count, 0);
+        // One later miss does not drop the key.
+        apply_previous_key_disposition(
+            &mut info,
+            &probed,
+            PreviousKeyDisposition::KeepMissed,
+            t + 3 * GAP,
+        );
+        assert_eq!(info.previous_contract_key, probed);
+    }
+
     /// A suppressed run never fetched the key, so it must not count a miss
     /// even when it finishes after the spacing window has closed.
     #[test]
@@ -10445,14 +10537,32 @@ mod migration_recovery_tests {
         assert!(body.contains("existing_contract_previous_key_disposition(true, put.is_ok())"));
         assert!(body.contains("existing_contract_previous_key_disposition(false, false)"));
         assert_eq!(
+            body.matches(".migrate_probed_state(").count(),
+            2,
+            "both probe paths PUT through the helper that settles on a failed PUT"
+        );
+        assert_eq!(
+            body.matches("migrate_room_to_new_contract(").count(),
+            1,
+            "the only direct PUT left in ensure_room_migrated is the new-contract-exists path"
+        );
+        let helper = method_body(&code, "async fn migrate_probed_state(")
+            .expect("migrate_probed_state must exist");
+        assert!(
+            helper.contains("disposition_after_failed_put(disposition)")
+                && helper.contains("settle_previous_contract_key("),
+            "a failed probe-path PUT must settle before returning the error"
+        );
+        assert_eq!(
             body.matches("let (state_to_migrate, disposition) = self")
                 .count(),
             2,
             "both probe paths take the disposition from get_migration_state"
         );
         // Exits that deliberately do NOT settle: transport errors on the new
-        // contract check and a `?` failure of the migrating PUT or of the probe
-        // (key untouched, retried next run).
+        // contract check and a `?` failure of the probe itself (key untouched,
+        // retried next run). A failed migrating PUT is NOT among them: it
+        // settles inside `migrate_probed_state`.
         for exit in [
             "Failed to check new contract",
             "Failed to receive response",
@@ -10462,7 +10572,7 @@ mod migration_recovery_tests {
         }
         assert!(
             body.matches(".await?;").count() >= 4,
-            "the `?` exits (probe and migrating PUT, twice) skip settling by design"
+            "the `?` exits (the probe and the helper PUT, twice) are deliberate"
         );
         // Suppressed GetResponse branch: returns without settling (no count),
         // and the old-contract fetch comes AFTER the suppression check.
