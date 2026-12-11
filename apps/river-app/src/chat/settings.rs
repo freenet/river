@@ -388,7 +388,7 @@ fn section_content(section: Section, chat: &super::Chat, p: &Palette, k: &Kit) -
 
 /// The Identity section: move your identity to another device. Import opens the existing
 /// "Import identity" dialog; Export lists the rooms, because an export belongs to one room, and
-/// a room's button opens the existing "Export identity" dialog for it. Both dialogs and the
+/// a room's button opens the existing "Back up identity" dialog for it. Both dialogs and the
 /// identity code behind them are unchanged: this is only where they are reached from.
 fn identity_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
     let can = chat.can_change_rooms();
@@ -430,11 +430,11 @@ fn identity_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
         .key("settings-export-group")
         .w_full()
         .gap(12.0)
-        .child(label("Export identity", st::ROOM_STRONG, p.text))
+        .child(label("Back up identity", st::ROOM_STRONG, p.text))
         .child(
             label(
-                "An identity belongs to one room. Choose the room whose identity to export; \
-                 the token holds your private key, so treat it like a password.",
+                "An identity belongs to one room. Choose the room whose identity to back up; \
+                 the token holds your private key, so keep it safe.",
                 st::SMALL,
                 p.text_muted,
             )
@@ -465,7 +465,7 @@ fn identity_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
                     .wrap()
                     .w_full(),
                     None,
-                    Button::new("Export")
+                    Button::new("Back up")
                         .variant(ButtonVariant::Outline)
                         .disabled(!can)
                         .on_press(move |s: &mut RiverApp| {

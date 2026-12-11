@@ -4888,12 +4888,16 @@ impl Outbox {
             .filter(|(vk, _)| *vk == room.stored.owner_vk)
             .map(|(_, t)| *t);
         let mut basis: Option<LiveRoom> = None;
+        // The viewer's own records as the room will hold them once what is on its way lands:
+        // the overlay applies a pending send as if sent, so it counts toward the warning.
+        let mut own: Option<Vec<bool>> = None;
         let mut view = if self.entries.iter().any(|e| e.room == room.stored.owner_vk) {
             let (shown, rows, notices, own_nickname, config_pending, deputy_changes, rotation) =
                 self.overlay(room);
             if asked.is_some() {
                 basis = Some(shown.clone());
             }
+            own = Some(own_records(&shown));
             let mut view = shown.view(minutes);
             for m in &mut view.messages {
                 m.pending = rows.get(&m.key).cloned();
@@ -4987,6 +4991,14 @@ impl Outbox {
         view.newcomer_note = (participation(room) == Err(Blocked::Newcomer))
             .then(|| newcomer_note(&room.stored.room_state.configuration.configuration))
             .flatten();
+        view.newcomer_send_warning = view.newcomer_note.as_ref().and_then(|_| {
+            let records = own.unwrap_or_else(|| own_records(room));
+            newcomer_send_warning(
+                &room.stored.room_state.configuration.configuration,
+                &records,
+            )
+        });
+        view.newcomer_cannot_invite = cannot_invite_as_newcomer(room);
         // A change to your deputies is a change to your record: the room must take it, and it
         // must have a nickname to carry over.
         view.deputy_block = view.send_block.clone().or_else(|| {
@@ -5067,6 +5079,72 @@ pub fn newcomer_note(
         1 => "Newcomers keep their latest message until a member sponsors them.".to_owned(),
         n => format!("Newcomers keep their {n} latest messages until a member sponsors them."),
     })
+}
+
+/// What sponsoring is, for the newcomer: who can do it, how, and what changes. Word for word the
+/// web UI's `newcomer_limit::SPONSOR_EXPLAINER`, shown under the note.
+pub const SPONSOR_EXPLAINER: &str = "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
+
+/// What a newcomer is told above the composer when their next message would make the room drop
+/// a message they can see. Word for word the web UI's `newcomer_limit::SEND_WARNING`.
+pub const SEND_WARNING: &str = "Sending this will remove your oldest message.";
+
+/// The viewer's own records in `room`, oldest first by the room's order, each `true` for a
+/// visible text message and `false` for any other record (a reaction, an edit, a delete, a
+/// message already deleted). The room counts every record toward a newcomer's allowance.
+pub fn own_records(room: &LiveRoom) -> Vec<bool> {
+    let Some(vk) = room.stored.self_verifying_key() else {
+        return Vec::new();
+    };
+    let me = MemberId::from(&vk);
+    let messages = &room.stored.room_state.recent_messages;
+    let mut mine: Vec<_> = messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .collect();
+    mine.sort_by_key(|m| m.order_key());
+    mine.into_iter()
+        .map(|m| !m.message.content.is_action() && !messages.is_deleted(&m.id()))
+        .collect()
+}
+
+/// Whether a newcomer's next record would make the room drop a message they can see. The room
+/// trims an author to the allowance after each record it applies, dropping their OLDEST
+/// (`ProvisionalScan::take` keeps the newest by `(time, id)`), so one more evicts the oldest
+/// `records.len() + 1 - allowance`. Shared with the web UI through
+/// `ui/src/components/conversation/newcomer-warning-vectors.json`, which both run.
+pub fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
+    if allowance == 0 {
+        return false;
+    }
+    let evicted = (records.len() + 1).saturating_sub(allowance);
+    records[..evicted.min(records.len())].iter().any(|v| *v)
+}
+
+/// The warning above the composer, for a newcomer whose `records` (see [`own_records`]) are
+/// held under `config`. `None` when the next send drops nothing they can see, or the room has
+/// no open admission.
+pub fn newcomer_send_warning(
+    config: &river_core::room_state::configuration::Configuration,
+    records: &[bool],
+) -> Option<String> {
+    let allowance = config.public_admission.as_ref().map(|p| {
+        p.quota(config.max_recent_messages)
+            .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR)
+    })?;
+    send_would_drop(allowance, records).then(|| SEND_WARNING.to_owned())
+}
+
+/// Whether the room would refuse an invitation from the viewer because they are a newcomer
+/// (held, or pushed out), which is also when the Invite someone button is dimmed. One test for
+/// both, so a button that looks usable is never refused. The web UI's
+/// `RoomData::is_self_newcomer`.
+pub fn cannot_invite_as_newcomer(room: &LiveRoom) -> bool {
+    matches!(
+        participation(room),
+        Err(Blocked::Newcomer | Blocked::Pruned { .. })
+    )
 }
 
 /// `room` with what is on its way applied, the pending message rows, the notices, the pending

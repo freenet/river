@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { waitForApp, selectRoom } from "./example-room";
 
-// Regression test for the Export Identity "Copy to Clipboard" button. Before
+// Regression test for the Back up identity "Copy to Clipboard" button. Before
 // the fix, clicking the button copied the token but gave no visual feedback,
 // leaving the user unsure whether anything had happened (Matrix bug report
 // from Ivvor, 2026-04-30).
@@ -13,7 +13,7 @@ import { waitForApp, selectRoom } from "./example-room";
 // sentence (freenet/river#1218).
 const ROOM_NAME = "Team Chat Room";
 
-test.describe("Export Identity copy feedback", { tag: "@chromium-only" }, () => {
+test.describe("Back up identity copy feedback", { tag: "@chromium-only" }, () => {
   test.use({ viewport: { width: 1280, height: 800 } });
 
   test("dismissing via the backdrop also resets the button text", async ({ page }) => {
@@ -21,7 +21,7 @@ test.describe("Export Identity copy feedback", { tag: "@chromium-only" }, () => 
     await waitForApp(page);
     await selectRoom(page, ROOM_NAME);
 
-    const exportButton = page.getByRole("button", { name: "Export ID" });
+    const exportButton = page.getByRole("button", { name: "Back up identity", exact: true });
     await exportButton.click();
 
     const copyButton = page.getByRole("button", { name: "Copy to Clipboard" });
@@ -46,7 +46,7 @@ test.describe("Export Identity copy feedback", { tag: "@chromium-only" }, () => 
     await waitForApp(page);
     await selectRoom(page, ROOM_NAME);
 
-    const exportButton = page.getByRole("button", { name: "Export ID" });
+    const exportButton = page.getByRole("button", { name: "Back up identity", exact: true });
     await exportButton.click();
 
     const copyButton = page.getByRole("button", { name: "Copy to Clipboard" });

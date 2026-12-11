@@ -27,6 +27,7 @@
 //! same for an author at or under the allowance; that is accepted. A message
 //! dropped before this session, or by an apply on another device, is not shown.
 
+use super::outbox::OUTBOX;
 use crate::components::app::ROOMS;
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -66,6 +67,50 @@ pub(crate) fn newcomer_note(allowance: usize) -> String {
         "Newcomers keep their {} until a member sponsors them.",
         messages_phrase(allowance)
     )
+}
+
+/// What sponsoring is, for the newcomer: who can do it, how, and what changes.
+/// Shown under the note. The desktop app says the same
+/// (`apps/river-app/src/rooms/outbox.rs`, `SPONSOR_EXPLAINER`).
+pub(crate) const SPONSOR_EXPLAINER: &str = "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
+
+/// The line above the composer when the next send would drop a message.
+pub(crate) const SEND_WARNING: &str = "Sending this will remove your oldest message.";
+
+/// Whether the newcomer's next send would make the room drop a message they can
+/// see. `records` are the author's records the room holds or is about to hold
+/// (sent, not yet applied), oldest first, each `true` when it is a visible text
+/// message and `false` for any other record: a reaction, an edit, a delete, a
+/// message already deleted. The room counts every record toward the allowance
+/// and trims the author's OLDEST ones (`ProvisionalScan::take`, which keeps the
+/// newest by `(time, id)`), so one more record evicts the oldest
+/// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
+/// newcomers, so there is no oldest message to name. The desktop app runs the
+/// same cases (`newcomer-warning-vectors.json`).
+pub(crate) fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
+    if allowance == 0 {
+        return false;
+    }
+    let evicted = (records.len() + 1).saturating_sub(allowance);
+    records[..evicted.min(records.len())].iter().any(|v| *v)
+}
+
+/// `me`'s records in `messages`, oldest first by the room's own order, each
+/// `true` when it is a visible text message, then `pending` (records signed or
+/// being signed here that the room does not hold yet, in the order made).
+pub(crate) fn own_records(messages: &MessagesV1, me: MemberId, pending: &[bool]) -> Vec<bool> {
+    let mut held: Vec<_> = messages
+        .messages
+        .iter()
+        .filter(|m| m.message.author == me)
+        .collect();
+    held.sort_by_key(|m| m.order_key());
+    let mut records: Vec<bool> = held
+        .into_iter()
+        .map(|m| !m.message.content.is_action() && !messages.is_deleted(&m.id()))
+        .collect();
+    records.extend_from_slice(pending);
+    records
 }
 
 /// Shown beside a message of the reader's own that the room no longer keeps.
@@ -239,18 +284,34 @@ pub(crate) fn marker_count(room: &VerifyingKey) -> usize {
 #[component]
 pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
     crate::util::signal_guard::anchor();
-    let (allowance_now, held) = match ROOMS.try_read() {
+    let (allowance_now, held, would_drop) = match ROOMS.try_read() {
         Ok(rooms) => match rooms.map.get(&room) {
-            Some(r) if r.is_self_provisional() => (
-                allowance(&r.room_state.configuration.configuration),
-                r.room_state
-                    .recent_messages
-                    .messages
-                    .iter()
-                    .map(|m| m.id())
-                    .collect::<HashSet<_>>(),
-            ),
-            _ => (None, HashSet::new()),
+            Some(r) if r.is_self_provisional() => {
+                let allowance_now = allowance(&r.room_state.configuration.configuration);
+                let messages = &r.room_state.recent_messages;
+                // Records signed here but not applied yet count too: the room
+                // sees them before the next send.
+                let pending = match (OUTBOX.try_read(), r.self_verifying_key()) {
+                    (Ok(outbox), Some(author)) => outbox.pending_records(&room, &author),
+                    _ => Vec::new(),
+                };
+                let would_drop = match (allowance_now, r.self_member_id()) {
+                    (Some(allowance), Some(me)) => {
+                        send_would_drop(allowance, &own_records(messages, me, &pending))
+                    }
+                    _ => false,
+                };
+                (
+                    allowance_now,
+                    messages
+                        .messages
+                        .iter()
+                        .map(|m| m.id())
+                        .collect::<HashSet<_>>(),
+                    would_drop,
+                )
+            }
+            _ => (None, HashSet::new(), false),
         },
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
@@ -286,6 +347,7 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
         .collect();
     let note = newcomer_note(allowance_now);
     let line = dropped_line(allowance_now);
+    let warning = would_drop.then_some(SEND_WARNING);
     rsx! {
         div { class: "px-4 pb-1 text-xs text-text-muted",
             "data-testid": "newcomer-limit-section",
@@ -298,7 +360,15 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
                     " \u{201C}{text}\u{201D}"
                 }
             }
+            if let Some(warning) = warning {
+                p {
+                    class: "mb-1 font-medium text-warning-text",
+                    "data-testid": "newcomer-send-warning",
+                    "{warning}"
+                }
+            }
             p { "data-testid": "newcomer-limit-note", "{note}" }
+            p { "data-testid": "newcomer-sponsor-explainer", "{SPONSOR_EXPLAINER}" }
         }
     }
 }
@@ -481,6 +551,218 @@ mod tests {
         assert_eq!(edits.get(&id(2)).map(String::as_str), Some("new"));
         let (d, e) = deletes_and_edits(&[]);
         assert!(d.is_empty() && e.is_empty());
+    }
+
+    /// The cases both clients run (`newcomer-warning-vectors.json`, read by the
+    /// desktop app too): the warning's words and the explanation, and for each
+    /// list of an author's records (`t` a visible text message, `x` any other
+    /// record, oldest first) whether the next send would evict a visible message.
+    const VECTORS: &str = include_str!("newcomer-warning-vectors.json");
+
+    #[test]
+    fn the_shared_vectors_hold_here() {
+        let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+        assert_eq!(v["warning"], SEND_WARNING);
+        assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10, "the vectors went vacuous");
+        for c in cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records: Vec<bool> = c["records"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .map(|ch| ch == 't')
+                .collect();
+            assert_eq!(
+                send_would_drop(allowance, &records),
+                c["warn"].as_bool().unwrap(),
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wording_is_in_plain_words() {
+        for text in [SEND_WARNING, SPONSOR_EXPLAINER] {
+            assert!(!text.contains('\u{2014}'), "{text}: no em-dash");
+        }
+    }
+
+    /// The warning agrees with what the room does: the next record evicts the
+    /// author's oldest, and the warning shows exactly when that is a visible message.
+    #[test]
+    fn the_warning_matches_the_drop_the_room_makes() {
+        for allowance in 1..=2usize {
+            for held_n in 0..=3usize {
+                let before: Vec<OwnMessage> = (1..=held_n as i64)
+                    .map(|n| (id(n), format!("m{n}")))
+                    .collect();
+                // One more record, then the room trims the author to the allowance.
+                let mut after: Vec<i64> = (1..=held_n as i64 + 1).collect();
+                while after.len() > allowance {
+                    after.remove(0);
+                }
+                let dropped =
+                    !tracked_drops(true, Some(allowance), &before, &held_ids(&after)).is_empty();
+                let records = vec![true; held_n];
+                assert_eq!(
+                    send_would_drop(allowance, &records),
+                    dropped,
+                    "allowance {allowance}, held {held_n}"
+                );
+            }
+        }
+    }
+
+    fn held_ids(ids: &[i64]) -> HashSet<MessageId> {
+        held(ids)
+    }
+
+    /// Read from real room messages. An older reaction followed by a newer text
+    /// does not warn, since the send evicts only the reaction; the reverse does.
+    #[test]
+    fn the_warning_reads_the_records_the_room_holds() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let mut messages = MessagesV1 {
+            messages: vec![message(&sk, me, 1, "one")],
+            ..Default::default()
+        };
+        let would =
+            |m: &MessagesV1, pending: &[bool]| send_would_drop(2, &own_records(m, me, pending));
+        assert!(!would(&messages, &[]), "one held message");
+        messages.messages.push(message(&sk, me, 2, "two"));
+        assert!(would(&messages, &[]), "two held messages");
+        // Another member's messages do not count.
+        let other = MemberId(FastHash(77));
+        let mut theirs = MessagesV1 {
+            messages: vec![message(&sk, other, 1, "a"), message(&sk, other, 2, "b")],
+            ..Default::default()
+        };
+        theirs.messages.push(message(&sk, me, 3, "mine"));
+        assert!(!would(&theirs, &[]));
+
+        // An older reaction, then a newer text: the send would evict the reaction.
+        let target = messages.messages[0].id();
+        let mut mixed = MessagesV1 {
+            messages: vec![
+                message_with(
+                    &sk,
+                    me,
+                    1,
+                    RoomMessageBody::reaction(target.clone(), "x".into()),
+                ),
+                message(&sk, me, 2, "text"),
+            ],
+            ..Default::default()
+        };
+        // Held newest first: the order is the room's `(time, id)`, not the vector's.
+        mixed.messages.reverse();
+        assert_eq!(own_records(&mixed, me, &[]), vec![false, true]);
+        assert!(!would(&mixed, &[]), "the oldest record is a reaction");
+        // The other way round: a text, then a newer reaction.
+        mixed.messages = vec![
+            message(&sk, me, 1, "text"),
+            message_with(&sk, me, 2, RoomMessageBody::reaction(target, "x".into())),
+        ];
+        assert!(would(&mixed, &[]));
+        // A held message the author deleted is not visible: nothing to lose.
+        let mut deleted = MessagesV1 {
+            messages: vec![message(&sk, me, 1, "gone"), message(&sk, me, 2, "kept")],
+            ..Default::default()
+        };
+        deleted
+            .actions_state
+            .deleted
+            .insert(deleted.messages[0].id());
+        assert_eq!(own_records(&deleted, me, &[]), vec![false, true]);
+        assert!(!would(&deleted, &[]));
+    }
+
+    /// A send signed here and not applied yet is already one of the author's
+    /// records, so it counts toward the next send.
+    #[test]
+    fn a_pending_send_counts_toward_the_warning() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let messages = MessagesV1 {
+            messages: vec![message(&sk, me, 1, "held")],
+            ..Default::default()
+        };
+        let would = |pending: &[bool]| send_would_drop(2, &own_records(&messages, me, pending));
+        assert!(!would(&[]), "one held, nothing pending");
+        assert!(
+            would(&[true]),
+            "one held and one pending: the next evicts the held one"
+        );
+        // A pending reaction is a record too: it still evicts the visible older message.
+        assert!(would(&[false]));
+    }
+
+    /// The component feeds the outbox's pending records to the warning.
+    #[test]
+    fn the_notice_counts_records_still_in_the_outbox() {
+        let code = crate::util::strip_comments(include_str!("newcomer_limit.rs"));
+        let prod: String = code
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(prod.contains("outbox.pending_records(&room,&author)"));
+        assert!(prod.contains("own_records(messages,me,&pending)"));
+    }
+
+    /// The outbox reports a signing entry's records, and only the author's.
+    #[test]
+    fn the_outbox_reports_pending_records() {
+        use super::super::outbox::{Outbox, PendingKind};
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let other_sk = SigningKey::from_bytes(&[6u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let room_vk = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let mk = |body: RoomMessageBody| {
+            let m = MessageV1 {
+                room_owner: MemberId(FastHash(1)),
+                author: me,
+                time: river_core::SignedTime::new(5, 0).unwrap(),
+                content: body,
+            };
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&m, &mut bytes).unwrap();
+            (m, bytes)
+        };
+        let mut outbox = Outbox::default();
+        outbox.enqueue(
+            room_vk,
+            PendingKind::Send {
+                text: "a".into(),
+                reply: None,
+            },
+            sk.verifying_key(),
+            vec![mk(RoomMessageBody::public("a".into()))],
+        );
+        outbox.enqueue(
+            room_vk,
+            PendingKind::Action {
+                label: "react",
+                effects: vec![],
+            },
+            sk.verifying_key(),
+            vec![mk(RoomMessageBody::reaction(
+                MessageId(FastHash(3)),
+                "x".into(),
+            ))],
+        );
+        assert_eq!(
+            outbox.pending_records(&room_vk, &sk.verifying_key()),
+            vec![true, false]
+        );
+        assert!(outbox
+            .pending_records(&room_vk, &other_sk.verifying_key())
+            .is_empty());
     }
 
     #[test]

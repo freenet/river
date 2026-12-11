@@ -320,7 +320,7 @@ fn the_arrows_do_not_scroll_behind_a_dialog() {
         ("Settings", |s| {
             s.chat.open_settings();
         }),
-        ("Export identity", |s| s.chat.open_export()),
+        ("Back up identity", |s| s.chat.open_export()),
         ("Room details", |s| s.chat.open_details()),
     ];
     for (title, open) in dialogs {

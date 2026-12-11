@@ -450,6 +450,21 @@ impl Outbox {
         self.rooms.get(room)?.iter().find(|e| e.id == id)
     }
 
+    /// The records `author` has in `room`'s queue that the room does not hold
+    /// yet, in the order made, each `true` for a text message and `false` for
+    /// an action (a reaction, an edit, a delete). A failed entry is not
+    /// counted: the composer took it back (or the action was dropped).
+    pub fn pending_records(&self, room: &VerifyingKey, author: &VerifyingKey) -> Vec<bool> {
+        self.rooms
+            .get(room)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.author_vk == *author && matches!(e.state, PendingState::Signing))
+            .flat_map(|e| e.messages.iter())
+            .map(|m| !m.message.content.is_action())
+            .collect()
+    }
+
     /// Whether anything waits in `room`.
     pub fn has_room(&self, room: &VerifyingKey) -> bool {
         self.rooms.contains_key(room)

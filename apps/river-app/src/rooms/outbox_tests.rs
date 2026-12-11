@@ -5056,6 +5056,167 @@ fn a_newcomer_is_told_what_the_room_keeps_of_their_messages() {
     assert!(outbox().view(&member, &minutes).newcomer_note.is_none());
 }
 
+/// The warning's words and cases are the web UI's: both read `newcomer-warning-vectors.json`
+/// and run their own code on it, so neither can drift from the other.
+#[test]
+fn the_warning_follows_the_vectors_the_web_ui_runs() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../ui/src/components/conversation/newcomer-warning-vectors.json"
+    ))
+    .unwrap();
+    assert_eq!(v["warning"], SEND_WARNING);
+    assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 10, "the vectors went vacuous");
+    for c in cases {
+        let records: Vec<bool> = c["records"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .map(|ch| ch == 't')
+            .collect();
+        assert_eq!(
+            send_would_drop(c["allowance"].as_u64().unwrap() as usize, &records),
+            c["warn"].as_bool().unwrap(),
+            "{c}"
+        );
+    }
+}
+
+/// A newcomer is warned above the composer exactly when their next message would make the room
+/// drop a message they can see: not while they hold one message under an allowance of 2, yes
+/// at two. A member, and a newcomer the room pushed out, are not warned.
+#[test]
+fn a_newcomer_is_warned_only_before_the_send_that_would_drop_a_message() {
+    let f = Fixture::new();
+    let mut held = open_room(&f, true);
+    let config = &held.stored.room_state.configuration.configuration;
+    let allowance = config
+        .public_admission
+        .as_ref()
+        .unwrap()
+        .quota(config.max_recent_messages)
+        .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR);
+    assert_eq!(allowance, 2, "the premise: a newcomer keeps two");
+    let warning = |room: &LiveRoom| outbox().view(room, &minutes).newcomer_send_warning;
+    // One held message: the next send drops nothing.
+    assert_eq!(own_records(&held), vec![true]);
+    assert_eq!(warning(&held), None);
+    // Two held: the next send drops the oldest.
+    held.stored
+        .room_state
+        .recent_messages
+        .messages
+        .push(f.message(&f.me, BASE - 30, RoomMessageBody::public("second".into())));
+    assert_eq!(warning(&held).as_deref(), Some(SEND_WARNING));
+    // Not for a member, however many messages they hold.
+    let member = LiveRoom::new(f.stored(f.private_state()));
+    assert_eq!(warning(&member), None);
+    // A newcomer the room pushed out is told to rejoin instead.
+    assert_eq!(warning(&open_room(&f, false)), None);
+}
+
+/// The record the next send evicts is the OLDEST, so an older reaction followed by a newer
+/// text does not warn (the send evicts only the reaction), and a deleted message is not
+/// something to lose.
+#[test]
+fn the_warning_names_the_record_the_room_would_evict() {
+    let f = Fixture::new();
+    let mut held = open_room(&f, true);
+    let target = held.stored.room_state.recent_messages.messages[0].id();
+    // The newcomer's records: an older reaction, then a newer text.
+    let messages = &mut held.stored.room_state.recent_messages.messages;
+    messages.retain(|m| m.message.author != f.me_id());
+    // Pushed newest first: the order is the room's `(time, id)`, not the vector's.
+    messages.push(f.message(&f.me, BASE - 40, RoomMessageBody::public("text".into())));
+    messages.push(f.message(
+        &f.me,
+        BASE - 50,
+        RoomMessageBody::reaction(target.clone(), "x".into()),
+    ));
+    assert_eq!(own_records(&held), vec![false, true]);
+    assert_eq!(outbox().view(&held, &minutes).newcomer_send_warning, None);
+    // The other way round: a text, then a newer reaction.
+    let messages = &mut held.stored.room_state.recent_messages.messages;
+    messages.retain(|m| m.message.author != f.me_id());
+    messages.push(f.message(&f.me, BASE - 50, RoomMessageBody::public("text".into())));
+    messages.push(f.message(
+        &f.me,
+        BASE - 40,
+        RoomMessageBody::reaction(target, "x".into()),
+    ));
+    assert_eq!(own_records(&held), vec![true, false]);
+    assert_eq!(
+        outbox()
+            .view(&held, &minutes)
+            .newcomer_send_warning
+            .as_deref(),
+        Some(SEND_WARNING)
+    );
+}
+
+/// A send that is on its way (the room does not hold it yet) already counts: one held message
+/// plus one pending is two records, so the next send warns.
+#[test]
+fn a_pending_send_counts_toward_the_warning() {
+    let f = Fixture::new();
+    let held = open_room(&f, true);
+    let mut ob = outbox();
+    assert_eq!(ob.view(&held, &minutes).newcomer_send_warning, None);
+    assert!(ob.command(&held, say("on its way")));
+    assert_eq!(
+        ob.view(&held, &minutes).newcomer_send_warning.as_deref(),
+        Some(SEND_WARNING)
+    );
+}
+
+/// Invite someone is dimmed exactly when the room would refuse the viewer's invitation: a
+/// held newcomer and one the room pushed out, and nobody else, so a button that looks usable
+/// is never refused. Whatever the room does with a banned or closed-room newcomer, the view
+/// agrees with the refusal.
+#[test]
+fn invite_someone_is_dimmed_exactly_when_the_invitation_is_refused() {
+    use crate::rooms::create::{NEWCOMER_CANNOT_INVITE, mint_invitation};
+    let f = Fixture::new();
+    let refused =
+        |room: &LiveRoom| mint_invitation(room).err().as_deref() == Some(NEWCOMER_CANNOT_INVITE);
+    let dimmed = |room: &LiveRoom| outbox().view(room, &minutes).newcomer_cannot_invite;
+
+    let held = open_room(&f, true);
+    assert!(dimmed(&held) && refused(&held), "a held newcomer");
+    let pushed = open_room(&f, false);
+    assert!(dimmed(&pushed) && refused(&pushed), "a pushed-out newcomer");
+    let member = LiveRoom::new(f.stored(f.private_state()));
+    assert!(!dimmed(&member) && !refused(&member), "a member");
+
+    // A banned newcomer, held or pushed out.
+    for entry_held in [true, false] {
+        let mut room = open_room(&f, entry_held);
+        room.stored.room_state.provisional.bans.push(
+            river_core::room_state::provisional::AuthorizedProvisionalBan::new(
+                &f.owner.verifying_key(),
+                river_core::room_state::provisional::ProvisionalBan {
+                    banned_by: MemberId::from(&f.owner.verifying_key()),
+                    banned_at: river_core::SignedTime::new(1_700_000_000, 0).unwrap(),
+                    target: f.me_id(),
+                },
+                &f.owner,
+            ),
+        );
+        assert_eq!(dimmed(&room), refused(&room), "banned, held: {entry_held}");
+    }
+    // A room that has since closed public admission, with the newcomer still in it.
+    for entry_held in [true, false] {
+        let mut room = open_room(&f, entry_held);
+        room.stored
+            .room_state
+            .configuration
+            .configuration
+            .public_admission = None;
+        assert_eq!(dimmed(&room), refused(&room), "closed, held: {entry_held}");
+    }
+}
+
 /// Word for word the web UI's `newcomer_limit::newcomer_note`, for every allowance it can say:
 /// the web source holds each piece the native note is built from.
 #[test]

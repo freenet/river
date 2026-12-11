@@ -9,6 +9,18 @@ use river_core::room_state::member::{AuthorizedMember, Member};
 pub(crate) const NEWCOMER_CANNOT_INVITE: &str =
     "Newcomers can't invite people yet. Once a member sponsors you, you can.";
 
+/// What the dimmed Invite someone button says to a newcomer. The desktop app
+/// says the same (`apps/river-app/src/chat/view.rs`).
+pub(crate) const INVITE_AFTER_SPONSOR: &str = "Invite someone once a member sponsors you.";
+
+/// Whether the Invite someone button is dimmed for the reader: a newcomer's
+/// invitation would be signed by a key the room does not list as a member, so
+/// the room would never accept the person who uses it. The same test refuses
+/// the invitation itself ([`create_invitation`]).
+pub(crate) fn invite_disabled(room: &RoomData) -> bool {
+    room.is_self_newcomer()
+}
+
 pub(crate) async fn create_invitation(room: &RoomData) -> Result<Invitation, String> {
     let Some(inviter) = room.signing_key() else {
         return Err(
@@ -18,7 +30,7 @@ pub(crate) async fn create_invitation(room: &RoomData) -> Result<Invitation, Str
     };
     // A newcomer's invitation would be signed by a key the room does not list
     // as a member, so the room would never accept the person who uses it.
-    if room.is_self_newcomer() {
+    if invite_disabled(room) {
         return Err(NEWCOMER_CANNOT_INVITE.into());
     }
     let invitee_signing_key = SigningKey::generate(&mut rand::thread_rng());
@@ -173,6 +185,57 @@ mod tests {
             desktop.contains(&format!("\"{NEWCOMER_CANNOT_INVITE}\"")),
             "apps/river-app/src/rooms/create.rs no longer says {NEWCOMER_CANNOT_INVITE:?}"
         );
+    }
+
+    #[test]
+    fn the_desktop_app_says_the_same_on_its_dimmed_invite_button() {
+        let desktop = include_str!("../../../../apps/river-app/src/chat/view.rs");
+        assert!(
+            desktop.contains(&format!("\"{INVITE_AFTER_SPONSOR}\"")),
+            "apps/river-app/src/chat/view.rs no longer says {INVITE_AFTER_SPONSOR:?}"
+        );
+        assert_eq!(
+            INVITE_AFTER_SPONSOR,
+            "Invite someone once a member sponsors you."
+        );
+    }
+
+    /// The button is dimmed for a newcomer and for nobody else, and exactly
+    /// when the invitation itself would be refused.
+    #[test]
+    fn the_invite_button_is_dimmed_for_a_newcomer_only() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let owner = SigningKey::from_bytes(&OWNER);
+        let is_refused = |r: &RoomData| mint(r).err().as_deref() == Some(NEWCOMER_CANNOT_INVITE);
+
+        // Invited member: enabled.
+        let member = room(&key, false);
+        assert!(!invite_disabled(&member));
+        assert!(!is_refused(&member));
+
+        // The owner: enabled.
+        let mut as_owner = room(&owner, false);
+        as_owner.self_authorized_member = None;
+        assert!(!invite_disabled(&as_owner));
+        assert!(!is_refused(&as_owner));
+
+        // Newcomer: no member record, a provisional entry.
+        let mut newcomer = room(&key, false);
+        newcomer.self_authorized_member = None;
+        newcomer
+            .room_state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &newcomer.owner_vk,
+                ProvisionalMember {
+                    member_vk: key.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 1 },
+                },
+                &key,
+            ));
+        assert!(invite_disabled(&newcomer));
+        assert!(is_refused(&newcomer));
     }
 
     #[test]

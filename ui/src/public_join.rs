@@ -2151,7 +2151,7 @@ mod tests {
     }
 
     /// freenet/river#1218: a newcomer the room pushed out (their entry pruned,
-    /// #975) is still a newcomer to Export ID. Members cannot see them, so they
+    /// #975) is still a newcomer to Back up identity. Members cannot see them, so they
     /// are told to send a message first, then wait for a sponsor.
     #[test]
     fn a_pruned_newcomer_is_told_export_waits_for_a_sponsor() {
