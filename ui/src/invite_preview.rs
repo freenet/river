@@ -63,6 +63,9 @@ pub const FALLBACK_TITLE: &str = "You have been invited to a room.";
 /// Said under the title in every state.
 pub const VISIBILITY_NOTE: &str = "Your name will be visible to all members of this room.";
 
+/// Label for the room's short ID, in the invitation dialog and Room Details.
+pub const ROOM_ID_LABEL: &str = "Room ID:";
+
 /// What the lookup has learned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview {
@@ -580,6 +583,8 @@ mod tests {
     use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
     use river_core::room_state::privacy::{RoomDisplayMetadata, SealedBytes};
 
+    const ROOM_ID_GOLDEN_FOR_FIXTURE_OWNER: &str = "UDHHM9oAfskcy9br96yPDi";
+
     fn details(inviter: Option<&str>) -> Details {
         Details {
             room_name: "Freenet Official".into(),
@@ -590,6 +595,21 @@ mod tests {
 
     fn ready() -> Preview {
         Preview::Ready(details(Some("Alice")))
+    }
+
+    #[test]
+    fn the_room_id_is_the_short_handle_derivation() {
+        // The owner key of the invitation fixture, and its handle worked out
+        // outside this code (b3sum of "freenet-shortkey/v1" || key, first 16
+        // bytes, base58); `short_handle` pins the derivation's own vectors.
+        let vk = SigningKey::from_bytes(&[0x5c; 32]).verifying_key();
+        let shown = crate::short_resolve::room_id_text(&vk);
+        assert_eq!(
+            shown,
+            crate::short_handle::ShortHandle::derive(vk.as_bytes()).to_base58()
+        );
+        assert_eq!(shown, ROOM_ID_GOLDEN_FOR_FIXTURE_OWNER);
+        assert!(shown.len() == 21 || shown.len() == 22);
     }
 
     #[test]

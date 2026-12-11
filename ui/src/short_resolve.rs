@@ -465,6 +465,13 @@ pub fn handle_of(owner: &VerifyingKey) -> ShortHandle {
     ShortHandle::derive(owner.as_bytes())
 }
 
+/// The room's short ID as shown to people: the handle in base58 (21 or 22
+/// characters), the same text a `?room=` short link carries. Derived from the
+/// owner key alone, so it needs no lookup.
+pub fn room_id_text(owner: &VerifyingKey) -> String {
+    handle_of(owner).to_base58()
+}
+
 /// The room's short link, `https://freenet.org/open#<River>/?room=<handle>`.
 pub fn short_link(owner: &VerifyingKey) -> String {
     crate::public_room::link_for(&handle_of(owner).to_base58())
