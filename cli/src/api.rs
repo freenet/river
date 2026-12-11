@@ -7729,7 +7729,17 @@ fn provisional_ban_delta(
 
 /// Every check `member sponsor` makes before it signs, and the target it
 /// resolves: the provisional entry's id and key. Pure, so it is tested without a
-/// node. Refuses when the signer is not the owner or a present member (the
+/// node.
+///
+/// This and [`sponsor_delta`] are riverctl's own copy of
+/// `river_core::room_state::admission::sponsor`, which the web UI and the
+/// desktop app call. riverctl pins river-core with `=`, and the published
+/// river-core does not have that module yet; bumping river-core's version
+/// re-keys the room contract and the chat delegate. So the copy stays until
+/// the next river-core release that re-keys anyway, which should replace both
+/// functions with the shared ones. Until then
+/// `provisional_ban_tests::the_cli_copy_agrees_with_the_shared_sponsor_rule`
+/// fails when the two disagree. Refuses when the signer is not the owner or a present member (the
 /// contract would drop the record), when the target is not a present
 /// provisional entry, when it is banned in either list, or when the room is at
 /// or above 90% of `max_members`.
@@ -16537,5 +16547,171 @@ mod provisional_ban_tests {
             BanSafety::default()
         )
         .is_ok());
+    }
+
+    /// riverctl keeps its own copy of the sponsor rule (see `sponsor_preflight`).
+    /// It must accept and refuse exactly what the shared rule does, for the
+    /// same reason, and sign the same bytes.
+    #[test]
+    fn the_cli_copy_agrees_with_the_shared_sponsor_rule() {
+        use river_core::room_state::admission::sponsor::{self, SponsorRefusal};
+
+        // What each side concluded: the target key, or the kind of refusal.
+        fn shared(r: Result<VerifyingKey, SponsorRefusal>) -> Result<VerifyingKey, &'static str> {
+            r.map_err(|e| match e {
+                SponsorRefusal::NotASponsor => "not a sponsor",
+                SponsorRefusal::NotANewcomer(_) => "not a newcomer",
+                SponsorRefusal::Banned(_) => "banned",
+                SponsorRefusal::NoSingleKey(_) => "no single key",
+                SponsorRefusal::KeyMismatch(_) => "key mismatch",
+                SponsorRefusal::RoomNearlyFull { .. } => "nearly full",
+            })
+        }
+        fn cli(r: Result<(MemberId, VerifyingKey)>) -> Result<VerifyingKey, &'static str> {
+            r.map(|(_, vk)| vk).map_err(|e| {
+                let e = e.to_string();
+                [
+                    ("owner or a present member", "not a sponsor"),
+                    ("not a provisional member", "not a newcomer"),
+                    ("is banned", "banned"),
+                    ("no single provisional key", "no single key"),
+                    ("does not match the provisional entry", "key mismatch"),
+                    ("90% or more", "nearly full"),
+                ]
+                .into_iter()
+                .find(|(text, _)| e.contains(text))
+                .map(|(_, kind)| kind)
+                .unwrap_or_else(|| panic!("unclassified refusal: {e}"))
+            })
+        }
+        // Both sides on one state: `signer` sponsors the entry `target_key`
+        // names, typed as a short id, or as a full key when `typed` is given.
+        let both = |state: &ChatRoomStateV1,
+                    owner: &VerifyingKey,
+                    signer: &VerifyingKey,
+                    target: MemberId,
+                    typed: Option<VerifyingKey>| {
+            let input = match typed {
+                Some(k) => bs58::encode(k.as_bytes()).into_string(),
+                None => target.to_string(),
+            };
+            let c = cli(sponsor_preflight(
+                state,
+                signer.into(),
+                owner.into(),
+                &input,
+            ));
+            let s = shared(sponsor::sponsor_preflight(
+                state,
+                owner,
+                signer,
+                target,
+                typed.as_ref(),
+            ));
+            assert_eq!(c, s, "cli and shared rule disagree on {input}");
+            c
+        };
+        let set_max = |f: &mut Fixture, max: usize| {
+            let mut config = f.state.configuration.configuration.clone();
+            config.max_members = max;
+            f.state.configuration = AuthorizedConfigurationV1::new(config, &f.owner);
+        };
+
+        let f = fixture();
+        let owner = f.params.owner;
+        let a = id(&f.a);
+        // Accepted, by the owner and by a member, by short id and by full key.
+        for signer in [owner, f.m.verifying_key()] {
+            assert_eq!(
+                both(&f.state, &owner, &signer, a, None),
+                Ok(f.a.verifying_key())
+            );
+            assert_eq!(
+                both(&f.state, &owner, &signer, a, Some(f.a.verifying_key())),
+                Ok(f.a.verifying_key())
+            );
+        }
+        // A newcomer, or a stranger, cannot sponsor.
+        assert_eq!(
+            both(&f.state, &owner, &f.a.verifying_key(), a, None),
+            Err("not a sponsor")
+        );
+        assert_eq!(
+            both(&f.state, &owner, &sk(77).verifying_key(), a, None),
+            Err("not a sponsor")
+        );
+        // A member, and an id with no entry, are not newcomers.
+        assert_eq!(
+            both(&f.state, &owner, &owner, id(&f.m), None),
+            Err("not a newcomer")
+        );
+        assert_eq!(
+            both(&f.state, &owner, &owner, id(&sk(77)), None),
+            Err("not a newcomer")
+        );
+        // Banned as a newcomer, and banned as a member.
+        let mut banned = f.state.clone();
+        banned.provisional.bans = provisional_ban_delta(&owner, id(&f.owner), &f.owner, a, at(9))
+            .provisional
+            .unwrap()
+            .bans;
+        assert_eq!(both(&banned, &owner, &owner, a, None), Err("banned"));
+        let mut banned = f.state.clone();
+        banned.bans.0 = user_ban_delta(id(&f.owner), id(&f.owner), &f.owner, a, at(9))
+            .bans
+            .unwrap();
+        assert_eq!(both(&banned, &owner, &owner, a, None), Err("banned"));
+        // Two entries for one id.
+        let mut two = f.state.clone();
+        let dup = two.provisional.entries[0].clone();
+        two.provisional.entries.push(dup);
+        assert_eq!(both(&two, &owner, &owner, a, None), Err("no single key"));
+        // A full key that hashes to the entry's id but is another key.
+        // `MemberId` is a base-31 polynomial hash, so raising one byte by 1
+        // and lowering the next by 31 keeps it.
+        let bytes = f.a.verifying_key().to_bytes();
+        let other = (0..31)
+            .filter(|i| bytes[*i] < 255 && bytes[i + 1] >= 31)
+            .find_map(|i| {
+                let mut b = bytes;
+                b[i] += 1;
+                b[i + 1] -= 31;
+                VerifyingKey::from_bytes(&b).ok()
+            })
+            .expect("a colliding key");
+        assert_ne!(other, f.a.verifying_key());
+        assert_eq!(MemberId::from(&other), a);
+        assert_eq!(
+            both(&f.state, &owner, &owner, a, Some(other)),
+            Err("key mismatch")
+        );
+        // The 90% boundary: 9 members held (2 + a chain of 7).
+        let mut f = fixture();
+        push_chain(&mut f, &[60, 61, 62, 63, 64, 65, 66]);
+        assert_eq!(f.state.members.members.len(), 9);
+        for (max, expected) in [
+            (2, Err("nearly full")),
+            (10, Err("nearly full")),
+            (11, Ok(f.a.verifying_key())),
+            (20, Ok(f.a.verifying_key())),
+        ] {
+            set_max(&mut f, max);
+            assert_eq!(
+                both(&f.state, &owner, &owner, a, None),
+                expected,
+                "max {max}"
+            );
+        }
+        // The signed delta, byte for byte, for the owner and for a member.
+        for key in [f.owner.clone(), f.m.clone()] {
+            let encode = |d: &ChatRoomStateV1Delta| {
+                let mut buf = Vec::new();
+                ciborium::ser::into_writer(d, &mut buf).unwrap();
+                buf
+            };
+            let ours = sponsor_delta(id(&f.owner), id(&key), &key, f.a.verifying_key());
+            let theirs = sponsor::sponsor_delta(&owner, &key, f.a.verifying_key());
+            assert_eq!(encode(&ours), encode(&theirs));
+        }
     }
 }

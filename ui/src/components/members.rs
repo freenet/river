@@ -47,6 +47,7 @@ fn focus_member_search_toggle() {
 pub(crate) mod invitation_builder;
 pub mod invite_member_modal;
 pub mod member_info_modal;
+mod newcomer_prompt;
 use self::invite_member_modal::InviteMemberModal;
 
 /// Pill-shaped indicator showing the live WebSocket connection state to
@@ -1583,6 +1584,9 @@ struct NewcomerRow {
     /// Offer the Ban button: the reader is the owner or an owner deputy, this
     /// device can sign the ban, and the contract would take it (`BanContext`).
     can_ban: bool,
+    /// What the row's "new" marker does for this reader: a label, or the
+    /// one-click Sponsor control (freenet/river#1222).
+    sponsor_mode: crate::components::conversation::newcomer_sponsor::MarkerMode,
 }
 
 /// The rows whose name contains the search text (already lowercased); all of
@@ -1606,6 +1610,9 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
     let me = room_data.self_member_id();
     // The same rule as the message menu: the owner or a deputy, with a key to sign.
     let ban = newcomer_ban::ban_context_for(room_data, owner);
+    let sponsor = crate::components::conversation::newcomer_sponsor::SponsorContext::for_room(
+        room_data, owner,
+    );
     let salt = crate::avatar_salt::salt_for_render(&owner.to_bytes());
     // The ⚠ checker, built ONCE before the rows, exactly as `MemberList` builds it.
     let owner_id = MemberId::from(owner);
@@ -1652,6 +1659,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                 id_tag: name_tags.get(n.id).map(str::to_owned),
                 warning,
                 can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
+                sponsor_mode: sponsor.mode(n.id),
                 name,
             }
         })
@@ -1896,6 +1904,8 @@ pub fn MemberList() -> Element {
         Some((room, rows)) => (Some(room), rows),
         None => (None, Vec::new()),
     };
+    // The "N newcomers waiting" prompt lists every newcomer, whatever the search.
+    let waiting = newcomer_prompt::waiting_rows(&newcomer_list);
     let newcomer_list = filter_newcomer_rows(newcomer_list, &needle);
     let members: Vec<_> = members
         .into_iter()
@@ -2053,6 +2063,12 @@ pub fn MemberList() -> Element {
                 if no_match { "No matching members" }
             }
 
+            // Newcomers waiting for a sponsor, for a reader who can sponsor
+            // (freenet/river#1222). Above the list, so it is seen first.
+            if let Some(room) = newcomer_room {
+                newcomer_prompt::NewcomerPrompt { room, rows: waiting }
+            }
+
             // Member list - scrollable independently
             ul {
                 "data-testid": "member-list",
@@ -2167,13 +2183,14 @@ pub fn MemberList() -> Element {
                                     {member_marker(crate::util::confusable::WARNING_GLYPH)}
                                 }
                             }
-                            span {
-                                "data-testid": "newcomer-badge",
-                                role: "img",
-                                class: "self-center inline-flex items-center px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] text-text-secondary border border-border-hover rounded cursor-default",
-                                title: "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
-                                "aria-label": "{crate::components::conversation::NEWCOMER_BADGE_TOOLTIP}",
-                                "new"
+                            // The "new" marker; for a reader who can sponsor, the
+                            // one-click Sponsor control (freenet/river#1222).
+                            crate::components::conversation::newcomer_sponsor::NewcomerMarker {
+                                testid: "newcomer-badge",
+                                room: newcomer_room,
+                                id: row.id,
+                                name: crate::util::name_collision::tagged(&row.name, row.id_tag.as_deref()),
+                                mode: row.sponsor_mode,
                             }
                             if row.is_self {
                                 span { class: "text-[12.5px] text-text-muted", "you" }

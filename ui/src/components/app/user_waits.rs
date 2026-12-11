@@ -28,6 +28,7 @@
 //! where the synchronizer handles it, which does not yet carry its socket's
 //! attempt (freenet/river#852).
 
+use crate::components::conversation::newcomer_sponsor::{self, WaitEnd};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use freenet_stdlib::client_api::{ClientError, ContractError, ErrorKind, RequestError};
@@ -54,6 +55,11 @@ impl UserWaits {
     /// Marks `room` as waiting since `now_ms`; a later action restamps it.
     fn mark(&mut self, room: VerifyingKey, now_ms: u64) {
         self.rooms.insert(room, now_ms);
+    }
+
+    /// The rooms waiting now.
+    fn waiting_rooms(&self) -> Vec<VerifyingKey> {
+        self.rooms.keys().copied().collect()
     }
 
     pub fn is_waiting(&self, room: &VerifyingKey) -> bool {
@@ -134,33 +140,49 @@ fn now_ms() -> u64 {
 /// (`outbox_commit::commit_ready_now`); only this feedback is deferred.
 pub(crate) fn mark_user_change(room: VerifyingKey) {
     let now = now_ms();
-    crate::util::defer(move || {
-        // Re-check room presence so a room left between commit and this defer
-        // is never re-inserted into `USER_WAITS`.
-        if !crate::components::app::ROOMS
-            .try_peek()
-            .is_ok_and(|rooms| rooms.map.contains_key(&room))
-        {
+    crate::util::defer(move || mark_now(room, now, 0));
+}
+
+/// How often a contended read of `ROOMS` in [`mark_user_change`] is tried
+/// again (one `defer` later each) before the mark is given up.
+const MARK_TRIES: u32 = 20;
+
+fn mark_now(room: VerifyingKey, now: u64, tries: u32) {
+    // Re-check room presence so a room left between commit and this defer
+    // is never re-inserted into `USER_WAITS`. A contended read is not an
+    // absence: try again rather than lose the mark.
+    match crate::components::app::ROOMS.try_peek() {
+        Ok(rooms) if rooms.map.contains_key(&room) => {}
+        Ok(_) => return,
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            if tries < MARK_TRIES {
+                crate::util::defer(move || mark_now(room, now, tries + 1));
+            }
             return;
         }
-        USER_WAITS.with_mut(|w| w.mark(room, now));
-        arm_sweep();
-    });
+    }
+    USER_WAITS.with_mut(|w| w.mark(room, now));
+    arm_sweep();
 }
 
 /// A reply to an UPDATE of `key` arrived: end its room's feedback.
 pub(crate) fn note_update_response(key: ContractKey) {
-    crate::util::defer(move || end_for_contract(*key.id()));
+    crate::util::defer(move || end_for_contract(*key.id(), WaitEnd::Reply));
 }
 
 /// The current connection reported an UPDATE failure.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn note_update_failure(failure: UpdateFailure) {
     crate::util::defer(move || match failure {
-        UpdateFailure::Keyed(id) => end_for_contract(id),
+        UpdateFailure::Keyed(id) => end_for_contract(id, WaitEnd::Failed),
         UpdateFailure::Unkeyed => {
             if !USER_WAITS.peek().is_empty() {
+                let rooms = USER_WAITS.peek().waiting_rooms();
                 USER_WAITS.with_mut(|w| w.complete_all());
+                for room in rooms {
+                    newcomer_sponsor::note_wait_end(&room, WaitEnd::Failed);
+                }
             }
         }
     });
@@ -172,10 +194,11 @@ pub(crate) fn clear_room_now(room: &VerifyingKey) {
     if USER_WAITS.peek().is_waiting(room) {
         USER_WAITS.with_mut(|w| w.complete(room));
     }
+    newcomer_sponsor::note_wait_end(room, WaitEnd::Left);
 }
 
 /// From a deferred closure only.
-fn end_for_contract(id: ContractInstanceId) {
+fn end_for_contract(id: ContractInstanceId, end: WaitEnd) {
     let room = crate::components::app::ROOMS
         .peek()
         .map
@@ -187,6 +210,8 @@ fn end_for_contract(id: ContractInstanceId) {
         if USER_WAITS.peek().is_waiting(&room) {
             USER_WAITS.with_mut(|w| w.complete(&room));
         }
+        // A sponsorship already sent ends with the reply or error.
+        newcomer_sponsor::note_wait_end(&room, end);
     }
 }
 
@@ -216,6 +241,8 @@ fn arm_sweep() {
                 let waits = USER_WAITS.peek();
                 waits.next_deadline().is_some_and(|d| d <= now)
             };
+            // A sponsorship has its own cap (`newcomer_sponsor::SPONSOR_CAP_MS`),
+            // so the dots' expiry ends nothing there.
             if expired {
                 USER_WAITS.with_mut(|w| w.sweep(now));
             }

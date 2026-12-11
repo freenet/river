@@ -1225,6 +1225,11 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     };
     let dark = st::is_dark();
     let mut list = col().key("member-list");
+    // Newcomers waiting for a sponsor, at the top, for a viewer who can sponsor them; kept while
+    // the member search is open, as the web UI keeps it.
+    if let Some(prompt) = super::newcomer_sponsor::prompt(room, p) {
+        list = list.child(prompt);
+    }
     if rows.is_empty() {
         if searching && !query.trim().is_empty() {
             list = list.px(8.0).pt(8.0).child(
@@ -1470,6 +1475,7 @@ fn build_member_row(chat: &Chat, room_key: &str, rows: &[usize], index: usize, d
     (m.role as u8).hash(&mut h);
     m.deputy_tooltip().hash(&mut h);
     imitated.as_ref().map(|i| i.text).hash(&mut h);
+    format!("{:?}", room.newcomer(m.full_id)).hash(&mut h);
     rune::memo(format!("member-{}", m.id), h.finish(), || {
         member_row_body(room, m, &imitations, &p)
     })
@@ -1504,6 +1510,10 @@ fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette
     // The member-ID tag when another member's name looks the same (freenet/river#1213).
     if let Some(t) = &m.tag {
         r = r.child(id_tag(format!("member-id-tag-{}", m.id), &m.nickname, t, p));
+    }
+    // A newcomer's NEW marker, which sponsors them for a viewer who can (freenet/river#1222).
+    if let Some(mark) = super::newcomer_sponsor::marker(room, m.full_id, "member", p) {
+        r = r.child(mark);
     }
     // The web UI shows every member whose name is nothing but symbols as "Unnamed", the same
     // for each; the Member ID in their dialog is what tells them apart, so it is offered here.

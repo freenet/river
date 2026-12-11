@@ -1505,8 +1505,8 @@ mod tests {
                     // mention autocomplete, composer and edit form
                     ("name_tags:composer_name_tags,", 1),
                     ("name_tags:name_tags.clone(),", 1),
-                    // newcomer ban (mobile sheet and footer) and the aria labels
-                    ("tagged(&group.author_name,group.author_tag.as_deref())", 2),
+                    // newcomer ban (mobile sheet and footer), the sponsor marker and the aria labels
+                    ("tagged(&group.author_name,group.author_tag.as_deref())", 3),
                     ("ban_newcomer_label(&shown_author)", 1),
                     ("message_action_label(\"Reply\",\"to\",&shown_author,", 1),
                 ],
@@ -1528,7 +1528,7 @@ mod tests {
                     ("title:why,", 1),
                     ("member_id_tag(\"newcomer-id-tag\"", 1),
                     ("Appointer::Member(name,id)=>{crate::util::name_collision::tagged(name,name_tags.get(*id))}", 1),
-                    ("tagged(&row.name,row.id_tag.as_deref())", 2),
+                    ("tagged(&row.name,row.id_tag.as_deref())", 3),
                 ],
             ),
             (

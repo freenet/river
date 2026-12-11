@@ -623,6 +623,7 @@ fn build_history_row(
                 a.full_id.hash(&mut h);
                 (a.role as u8).hash(&mut h);
                 a.deputy_tooltip().hash(&mut h);
+                format!("{:?}", room.newcomer(a.full_id)).hash(&mut h);
             } else {
                 false.hash(&mut h);
             }
@@ -908,6 +909,13 @@ fn group_el_body(
             name_row = name_row.child(tag("OWNER", p));
         } else if let Some(tooltip) = author.and_then(Member::deputy_tooltip) {
             name_row = name_row.child(deputy_tag(tooltip, p));
+        }
+        // A newcomer's NEW marker, which sponsors them for a viewer who can
+        // (freenet/river#1222).
+        if let Some(mark) = author.and_then(|m| {
+            super::newcomer_sponsor::marker(room, m.full_id, &format!("message-{}", first.key), p)
+        }) {
+            name_row = name_row.child(mark);
         }
         // The web UI's `message-author-impersonation-warning`: after the role tags (a deputy's name
         // can collide with another's, so both can show), the sign and "Similar name", the tooltip
@@ -1543,6 +1551,11 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     for n in &room.notices {
         column = column.child(notice(n, p));
     }
+    // Sponsorships in their Undo window (freenet/river#1222).
+    // Every room's holds, so switching rooms in the window does not hide the Undo.
+    for h in chat.sponsor_holds_all() {
+        column = column.child(super::newcomer_sponsor::undo_notice(&room.key, &h, p));
+    }
     // Told once after a join under a name another member already uses; information, so muted
     // (freenet/river#1213).
     if chat.join_name_notice(&room.key) {
@@ -1843,9 +1856,36 @@ pub(super) fn mention_overlay(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// A failed edit, deletion or reaction, with Retry (when it can be sent again) and Dismiss.
+/// A failed edit, deletion or reaction, with Retry (when it can be sent again) and Dismiss. An
+/// information notice ("Sponsored NAME.") is one muted line with Dismiss beside it.
 fn notice(n: &Notice, p: &Palette) -> El {
     let entry = n.entry;
+    let dismiss = || {
+        text_button(
+            format!("dismiss-{entry}"),
+            "Dismiss",
+            p.text_secondary,
+            move |s| s.chat.discard(entry),
+        )
+    };
+    if n.info {
+        return row()
+            .key(format!("notice-{entry}"))
+            .w_full()
+            .gap(12.0)
+            .px(12.0)
+            .py(6.0)
+            .radius(8.0)
+            .center_y()
+            .border(1.0, p.line_strong)
+            .child(
+                label(n.text.clone(), st::SMALL, p.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(dismiss());
+    }
     let mut choices = row().gap(12.0);
     if n.retry {
         choices = choices.child(text_button(
@@ -1855,12 +1895,7 @@ fn notice(n: &Notice, p: &Palette) -> El {
             move |s| s.chat.retry(entry),
         ));
     }
-    choices = choices.child(text_button(
-        format!("dismiss-{entry}"),
-        "Dismiss",
-        p.text_secondary,
-        move |s| s.chat.discard(entry),
-    ));
+    choices = choices.child(dismiss());
     col()
         .key(format!("notice-{entry}"))
         .w_full()

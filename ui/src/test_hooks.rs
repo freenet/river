@@ -755,6 +755,52 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The open fixture room's owner signs `max_members` into the current room's
+    // configuration (freenet/river#1222: the room "nearly full" for sponsoring).
+    // Nothing is cleaned up. False without the fixture owner key.
+    set_hook(
+        "setCurrentRoomMaxMembers",
+        Closure::<dyn FnMut(u32) -> bool>::new(move |max: u32| {
+            let mut done = false;
+            with_current_room_mut(|room, _| {
+                let Some(sk) = crate::example_data::fixture_owner_sk("open") else {
+                    return;
+                };
+                let mut config = room.room_state.configuration.configuration.clone();
+                config.max_members = max as usize;
+                config.configuration_version += 1;
+                room.room_state.configuration = AuthorizedConfigurationV1::new(config, &sk);
+                done = true;
+            });
+            done
+        })
+        .into_js_value(),
+    );
+
+    // The sponsoring Undo window in ms, in place of the shared
+    // SPONSOR_UNDO_WINDOW_MS (freenet/river#1222); a negative value restores
+    // the shared one. 0 sends at once.
+    set_hook(
+        "setSponsorUndoWindow",
+        Closure::<dyn FnMut(f64)>::new(move |ms: f64| {
+            crate::components::conversation::newcomer_sponsor::set_undo_window_ms(
+                (ms >= 0.0).then_some(ms as u64),
+            );
+        })
+        .into_js_value(),
+    );
+
+    // How many sponsorships this page has tried to sign (freenet/river#1222):
+    // a double click must count one.
+    set_hook(
+        "sponsorAttempts",
+        Closure::<dyn FnMut() -> u32>::new(move || {
+            crate::components::conversation::newcomer_sponsor::ATTEMPTS
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .into_js_value(),
+    );
+
     // `count` newcomers join the current room, each with a message dated
     // `ahead_secs` seconds AHEAD of now (a clock ahead of ours), through the join
     // path the UI uses. Messages newer than any a newcomer sends now are what makes
@@ -1551,6 +1597,23 @@ pub fn install_test_hooks() {
                 wasm_bindgen::throw_str("deliverUpdateResponse: the room is not loaded");
             };
             crate::components::app::user_waits::note_update_response(key);
+        })
+        .into_js_value(),
+    );
+    // An UPDATE of the current room, built from the rooms as they are now,
+    // went out (no-sync builds send nothing): what a sponsorship waits for
+    // before a reply can end it (freenet/river#1222).
+    set_hook(
+        "deliverUpdateSent",
+        Closure::<dyn FnMut()>::new(move || {
+            let Some(room) = CURRENT_ROOM.peek().owner_key else {
+                wasm_bindgen::throw_str("deliverUpdateSent: no room is open");
+            };
+            use crate::components::conversation::newcomer_sponsor;
+            newcomer_sponsor::note_update_sent(
+                room,
+                newcomer_sponsor::Carried::Snapshot(newcomer_sponsor::sync_mark()),
+            );
         })
         .into_js_value(),
     );

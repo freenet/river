@@ -128,7 +128,9 @@ use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 
 use super::readmit::Readmit;
 use super::room::{LiveRoom, message_key};
-use crate::chat::model::{DeputyChange, Notice, Pending, ReplyWrap, Room};
+use crate::chat::model::{
+    DeputyChange, Member, Newcomer, NewcomerMark, Notice, Pending, ReplyWrap, Room,
+};
 
 /// Something the user did in a room, sent from the chat screen to the background work.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +185,11 @@ pub enum Action {
     /// private room the rotated secret in the same update ([`super::bans`]).
     Ban {
         target: String,
+    },
+    /// Sponsor the newcomer `target` (River's full member id, `Newcomer::full_id`): an
+    /// ordinary member record for their key, invited by you ([`super::sponsor`]).
+    Sponsor {
+        target: i64,
     },
     /// Ask what banning `target` (`Member::uid`) would do to the room's other bans: the next
     /// view says, for that member alone. Sends nothing.
@@ -343,6 +350,9 @@ impl std::fmt::Debug for Action {
                 .field("grant", grant)
                 .finish(),
             Action::Ban { target } => f.debug_struct("Ban").field("target", target).finish(),
+            Action::Sponsor { target } => {
+                f.debug_struct("Sponsor").field("target", target).finish()
+            }
             Action::RotateSecret => f.write_str("RotateSecret"),
             Action::PreviewBan { target } => f
                 .debug_struct("PreviewBan")
@@ -1568,6 +1578,10 @@ pub(super) type Clock = Box<dyn Fn() -> SystemTime + Send>;
 /// What an entry labels itself as when it is about the room's details.
 const CONFIG_LABEL: &str = "Your change to the room's details";
 const BAN_LABEL: &str = "Your ban";
+const SPONSOR_LABEL: &str = "Your sponsorship";
+/// The label of the one-line notice that a sponsorship the node took is kept; its text is the
+/// whole notice ("Sponsored NAME."), shown as information, not as a trouble.
+const SPONSORED_LABEL: &str = "Sponsored";
 const ROTATE_LABEL: &str = "Your secret rotation";
 const DM_LABEL: &str = "Your direct message";
 const PURGE_LABEL: &str = "Your deletion of their messages";
@@ -1842,6 +1856,8 @@ enum Intent {
     Ban(MemberId),
     /// A rotation of the room's secret.
     Rotate,
+    /// A sponsorship of one newcomer. The signed member record is in the entry's `sponsor`.
+    Sponsor(MemberId),
     /// A direct message to this member. The signed message is in the entry's `dm`.
     Dm(MemberId),
     /// A deletion of the messages this member sent the user. The signed envelope is in the
@@ -1872,6 +1888,7 @@ impl std::fmt::Debug for Intent {
             Intent::Config(edit) => f.debug_tuple("Config").field(edit).finish(),
             Intent::Ban(target) => f.debug_tuple("Ban").field(target).finish(),
             Intent::Rotate => f.write_str("Rotate"),
+            Intent::Sponsor(target) => f.debug_tuple("Sponsor").field(target).finish(),
             Intent::Dm(peer) => f.debug_tuple("Dm").field(peer).finish(),
             Intent::Purge(peer) => f.debug_tuple("Purge").field(peer).finish(),
             Intent::KemKey => f.write_str("KemKey"),
@@ -1889,6 +1906,7 @@ impl Intent {
             Intent::Config(_) => CONFIG_LABEL,
             Intent::Ban(_) => BAN_LABEL,
             Intent::Rotate => ROTATE_LABEL,
+            Intent::Sponsor(_) => SPONSOR_LABEL,
             Intent::Dm(_) => DM_LABEL,
             Intent::Purge(_) => PURGE_LABEL,
             Intent::KemKey => KEM_LABEL,
@@ -1926,6 +1944,8 @@ impl Intent {
             Intent::Config(_) => Vec::new(),
             // Not a message: built by `bans::build`.
             Intent::Ban(_) | Intent::Rotate => Vec::new(),
+            // Not a message: built by `sponsor::build`.
+            Intent::Sponsor(_) => Vec::new(),
             // Not a room message: composed once, by `dm_send::prepare`.
             Intent::Dm(_) => Vec::new(),
             // Not a room message: built by `dm_purge::prepare`.
@@ -2119,6 +2139,8 @@ struct Entry {
     /// deputy through the web UI, banned them): the name of the banned member, so what is said
     /// of it can mention the ban.
     after_ban: Option<String>,
+    /// For a sponsorship: the signed member record to publish (and `messages` is empty).
+    sponsor: Option<river_core::room_state::member::AuthorizedMember>,
     /// For a direct message: the signed message to publish (and `messages` is empty). It is
     /// composed once and only ever sent as it is: a new one would be sealed with new randomness,
     /// so the node, which may hold the first, would show both.
@@ -2199,6 +2221,9 @@ impl Entry {
         if let Some(ban) = &self.ban {
             return ban.delta();
         }
+        if let Some(record) = &self.sponsor {
+            return super::sponsor::delta(record);
+        }
         if let Some(dm) = &self.dm {
             return super::dm_send::delta(room, dm);
         }
@@ -2220,6 +2245,9 @@ impl Entry {
         if let Some(work) = &self.purge {
             return super::dm_purge::applied(room, &work.envelope, &work.tokens)
                 .map_err(|r| r.text());
+        }
+        if let Some(record) = &self.sponsor {
+            return super::sponsor::applied(room, record);
         }
         if let Some(ban) = &self.ban {
             let mut next = room.clone();
@@ -2262,6 +2290,10 @@ impl Entry {
         // Deleted is deleted, whoever's envelope lists the tokens.
         if let Some(work) = &self.purge {
             return super::dm_purge::covers(room, work.envelope.recipient_id, &work.tokens);
+        }
+        // Another member's sponsorship of the same key settles it too.
+        if let Some(record) = &self.sponsor {
+            return super::sponsor::held_in(room, record);
         }
         // A nickname the room replaced is settled too: there is nothing more to send.
         held(room, &self.messages)
@@ -2306,6 +2338,7 @@ impl Entry {
             || self.info.is_some()
             || self.config.is_some()
             || self.ban.is_some()
+            || self.sponsor.is_some()
             || self.dm.is_some()
             || self.purge.is_some()
     }
@@ -2610,6 +2643,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: None,
             dm_text: None,
             purge: None,
@@ -2620,6 +2654,72 @@ impl Outbox {
             forced: 0,
         };
         self.entries.push(entry);
+    }
+
+    /// The one-line notice that the room keeps the member record of a sponsorship of `target`
+    /// the node took: "Sponsored NAME.", as the web UI's toast. Only that: the record may be
+    /// another member's of the same key, so it claims nothing about whose it is.
+    fn sponsored_note(&mut self, room: &LiveRoom, target: MemberId) -> Entry {
+        let me = room
+            .stored
+            .self_verifying_key()
+            .map(|vk| MemberId::from(&vk));
+        self.next += 1;
+        Entry {
+            id: self.next,
+            room: room.stored.owner_vk,
+            intent: None,
+            label: SPONSORED_LABEL,
+            author: room.stored.self_verifying_key(),
+            time: self.now(),
+            messages: Vec::new(),
+            info: None,
+            config: None,
+            ban: None,
+            after_ban: None,
+            sponsor: None,
+            dm: None,
+            dm_text: None,
+            purge: None,
+            no_retry: false,
+            admit: None,
+            status: Status::Unconfirmed(format!("Sponsored {}.", room.nickname(target, me))),
+            sent: false,
+            forced: 0,
+        }
+    }
+
+    /// Drop each sponsorship (not one awaiting the node's answer) whose newcomer has nothing
+    /// left to sponsor: a member now, by our record or another member's, or banned. A failed
+    /// one would otherwise keep offering "SPONSOR AGAIN" for someone who is no newcomer. One
+    /// the node took is said to be kept.
+    fn settle_sponsors(&mut self, room: &LiveRoom, changed: &mut bool) {
+        let vk = room.stored.owner_vk;
+        let done: Vec<(u64, MemberId, bool)> = self
+            .entries
+            .iter()
+            .filter(|e| e.room == vk && !matches!(e.status, Status::InFlight { .. }))
+            .filter_map(|e| match &e.intent {
+                Some(Intent::Sponsor(t)) if super::sponsor::settled(room, *t) => Some((
+                    e.id,
+                    *t,
+                    // The record the room holds is this one: it went out and was kept, even
+                    // if the answer said otherwise.
+                    e.sponsor
+                        .as_ref()
+                        .is_some_and(|r| super::sponsor::ours_in(room, r)),
+                )),
+                _ => None,
+            })
+            .collect();
+        for (id, target, kept) in done {
+            *changed = true;
+            self.entries.retain(|e| e.id != id);
+            if kept {
+                let note = self.sponsored_note(room, target);
+                self.entries.push(note);
+            }
+        }
     }
 
     /// Say, as a trouble to discard, that part of a deputy change was lost.
@@ -2637,6 +2737,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: None,
             dm_text: None,
             purge: None,
@@ -2856,6 +2957,15 @@ impl Outbox {
                     && !matches!(e.status, Status::InFlight { .. }))
             });
         }
+        if let Some(Intent::Sponsor(target)) = &intent {
+            // A refused one of the same newcomer is replaced, as a ban's is.
+            let target = *target;
+            self.entries.retain(|e| {
+                !(e.room == room.stored.owner_vk
+                    && matches!(&e.intent, Some(Intent::Sponsor(t)) if *t == target)
+                    && !matches!(e.status, Status::InFlight { .. }))
+            });
+        }
         if matches!(intent, Some(Intent::Rotate)) {
             // A newer rotation replaces every older one that is not on its way: each is built
             // again at the version above the room's when it goes out, so two would only move
@@ -2927,6 +3037,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: None,
             dm_text: None,
             purge: None,
@@ -2988,6 +3099,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: Some(message),
             dm_text: Some(super::dm_cache::Plaintext::new(text.to_owned())),
             purge: None,
@@ -3037,6 +3149,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: Some(message),
             dm_text: Some(super::dm_cache::Plaintext::new(summary.clone())),
             purge: None,
@@ -3242,6 +3355,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: None,
             dm_text: None,
             purge: None,
@@ -3279,6 +3393,7 @@ impl Outbox {
             config: None,
             ban: None,
             after_ban: None,
+            sponsor: None,
             dm: None,
             dm_text: None,
             purge: Some(work),
@@ -3315,6 +3430,9 @@ impl Outbox {
     pub fn command(&mut self, room: &LiveRoom, action: Action) -> bool {
         let intent = match action {
             Action::Retry { entry } => return self.retry(entry, room),
+            // A second press while one is on its way (or done) does nothing: the marker is
+            // already pending, and the room needs one record.
+            Action::Sponsor { target } if self.sponsoring(room, target) => return false,
             Action::PreviewBan { target } => {
                 let found = room
                     .stored
@@ -3388,6 +3506,15 @@ impl Outbox {
             }
         }
         true
+    }
+
+    /// Whether a sponsorship of `target` (a full member id) is waiting or on its way here.
+    fn sponsoring(&self, room: &LiveRoom, target: i64) -> bool {
+        self.entries.iter().any(|e| {
+            e.room == room.stored.owner_vk
+                && matches!(&e.intent, Some(Intent::Sponsor(t)) if t.0.0 == target)
+                && e.trouble().is_none()
+        })
     }
 
     /// What an action builds, against the room as shown (with what is still on its way).
@@ -3479,6 +3606,32 @@ impl Outbox {
                 Some(crate::chat::model::BanOffer::Withheld(why)) => Err((label, why)),
                 None => Err((label, "You can't ban this member.".to_owned())),
             };
+        }
+        if let Action::Sponsor { target } = &action {
+            let label = SPONSOR_LABEL;
+            if let Err(
+                b @ (Blocked::Pruned { .. }
+                | Blocked::Newcomer
+                | Blocked::NotMember
+                | Blocked::LinkClosed
+                | Blocked::Banned
+                | Blocked::NoKey),
+            ) = participation(room)
+            {
+                return Err((label, b.reason().to_owned()));
+            }
+            let target = room
+                .stored
+                .room_state
+                .provisional
+                .entries
+                .iter()
+                .map(|e| e.member_id())
+                .find(|id| id.0.0 == *target)
+                .ok_or((label, "They are no longer a newcomer.".to_owned()))?;
+            return super::sponsor::build(room, target)
+                .map(|_| Intent::Sponsor(target))
+                .map_err(|why| (label, why));
         }
         if let Action::SetNickname { nickname } = &action {
             let nickname = nickname.trim().to_owned();
@@ -3608,6 +3761,7 @@ impl Outbox {
             | Action::SetNickname { .. }
             | Action::SetDeputy { .. }
             | Action::Ban { .. }
+            | Action::Sponsor { .. }
             | Action::RotateSecret
             | Action::PreviewBan { .. }
             | Action::SetRoomDetails { .. }
@@ -3705,6 +3859,7 @@ impl Outbox {
                 // Likewise a refused configuration: a fresh version, never one it had.
                 // A refused ban is signed again, stamped now, against the room as it is.
                 entry.ban = None;
+                entry.sponsor = None;
                 let had_config = entry.config.is_some();
                 let above_old_config = entry
                     .config
@@ -3747,6 +3902,9 @@ impl Outbox {
         }
         self.settle_deputy_changes(room, changed);
         self.settle_bans(room, changed);
+        // A newcomer the room already has as a member (another member sponsored them first) or
+        // has banned: a sponsorship of them is done, with nothing to send.
+        self.settle_sponsors(room, changed);
         let send_time = self.stamp_for_send(room, changed);
         let current = room.current_secret().map(|(_, v)| v);
         let me = room.stored.self_verifying_key();
@@ -3789,8 +3947,10 @@ impl Outbox {
             // goes out: who remains to get the new secret, the secret version to move to and
             // whether the room is private are read from the room now, and the ban may no longer
             // be one this member can make.
-            if !entry.sent && entry.ban.is_some() {
+            // Likewise a sponsorship: they may be a member already, or the room nearly full.
+            if !entry.sent && (entry.ban.is_some() || entry.sponsor.is_some()) {
                 entry.ban = None;
+                entry.sponsor = None;
                 rebuild(entry, room, fresh, ctx);
                 *changed = true;
                 if entry.status != Status::Queued {
@@ -4126,6 +4286,14 @@ impl Outbox {
                             room.stored.self_member_info = Some(info.clone());
                         }
                         let removed = self.entries.remove(i);
+                        // A sponsorship taken and kept says so, in one line.
+                        if let (Some(record), Some(Intent::Sponsor(target))) =
+                            (&removed.sponsor, &removed.intent)
+                            && super::sponsor::ours_in(room, record)
+                        {
+                            let note = self.sponsored_note(room, *target);
+                            self.entries.push(note);
+                        }
                         // A ban that made the room drop others' bans (it keeps a fixed number)
                         // says so, as a notice to discard.
                         if let Some(b) = &removed.ban
@@ -4166,6 +4334,8 @@ impl Outbox {
                             "Freenet took it, but the room here doesn't show it. {}",
                             if entry.ban.is_some() {
                                 super::bans::NOT_KEPT.to_owned()
+                            } else if entry.sponsor.is_some() {
+                                super::sponsor::NOT_KEPT.to_owned()
                             } else if entry.dm.is_some() {
                                 super::dm_send::NOT_KEPT.to_owned()
                             } else if entry.purge.is_some() {
@@ -4393,6 +4563,8 @@ impl Outbox {
         }
         room.joined_by_link = linked.contains(&room.stored.owner_vk);
         let mut changed = false;
+        // A sponsorship whose newcomer is a member now or banned: done.
+        self.settle_sponsors(room, &mut changed);
         let mut cache = None;
         let vk = room.stored.owner_vk;
         let mut keep = Vec::with_capacity(self.entries.len());
@@ -4468,7 +4640,19 @@ impl Outbox {
                     }
                     changed = true;
                 }
-                _ if e.held_in(room) => changed = true,
+                _ if e.held_in(room) => {
+                    // A sponsorship the node took, kept by the room: said in one line.
+                    if let (true, Some(Intent::Sponsor(target))) = (
+                        e.sent
+                            && e.sponsor
+                                .as_ref()
+                                .is_some_and(|r| super::sponsor::ours_in(room, r)),
+                        &e.intent,
+                    ) {
+                        keep.push(self.sponsored_note(room, *target));
+                    }
+                    changed = true;
+                }
                 _ => keep.push(e),
             }
         }
@@ -4615,7 +4799,7 @@ impl Outbox {
                 // A ban says whom: two can be waiting. The name is the room's own (a ban not
                 // taken is not applied to `room`, so the member is still listed there).
                 let what = match (&e.intent, &e.after_ban) {
-                    (Some(Intent::Ban(target)), _) => {
+                    (Some(Intent::Ban(target) | Intent::Sponsor(target)), _) => {
                         format!("{} of {}", e.label, room.nickname(*target, None))
                     }
                     (_, Some(name)) => format!("{} after the ban of {name}", e.label),
@@ -4629,8 +4813,18 @@ impl Outbox {
                     ),
                     None => reason,
                 };
+                if e.label == SPONSORED_LABEL {
+                    notices.push(Notice {
+                        entry: e.id,
+                        text: reason,
+                        retry: false,
+                        info: true,
+                    });
+                    continue;
+                }
                 notices.push(Notice {
                     entry: e.id,
+                    info: false,
                     text: match e.status {
                         // Taken by the node, so not "couldn't be sent".
                         Status::Unconfirmed(_) => format!("{what}: {reason}"),
@@ -4716,6 +4910,42 @@ impl Outbox {
         // Ban is offered by the room as it is, not as it will be: a member already being banned
         // is no longer listed.
         view.ban_offers = super::bans::offers(room);
+        // A newcomer being sponsored is a member in the view (the record is applied as if
+        // taken), still marked, as the web UI's prompt keeps them until the node answers.
+        let me = room
+            .stored
+            .self_verifying_key()
+            .map(|vk| MemberId::from(&vk));
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| e.room == room.stored.owner_vk)
+        {
+            let Some(Intent::Sponsor(target)) = &e.intent else {
+                continue;
+            };
+            // No chip for someone who is no newcomer any more (a member now, or banned): there
+            // is nobody to sponsor again, whatever this entry says.
+            if !super::sponsor::still_newcomer(room, *target) {
+                continue;
+            }
+            let full_id = target.0.0;
+            view.newcomers.retain(|n| n.full_id != full_id);
+            view.newcomers.push(Newcomer {
+                uid: target.to_string(),
+                full_id,
+                // Applied as if taken, so the view lists them, with their tag.
+                name: view
+                    .member_by_full_id(full_id)
+                    .map(Member::shown_name)
+                    .unwrap_or_else(|| room.nickname(*target, me)),
+                mark: NewcomerMark::Sponsoring(Pending {
+                    entry: e.id,
+                    failed: e.trouble().map(str::to_owned),
+                    retry: e.retryable(),
+                }),
+            });
+        }
         // What banning the member the viewer asked about does to the other bans, as it will be
         // when sent: with the bans still on their way applied. For that member only, and kept
         // until what it depends on changes, since working it out applies the room's ban cap.
@@ -4929,6 +5159,26 @@ fn rebuild(entry: &mut Entry, room: &LiveRoom, fresh_version: Option<u32>, ctx: 
                 }
                 entry.author = author;
                 entry.config = Some(config);
+                if let Err(e) = entry.applied(room) {
+                    entry.status = Status::Failed(e);
+                }
+            }
+            Err(e) => entry.status = Status::Failed(e),
+        }
+        return;
+    }
+    if let Intent::Sponsor(target) = intent {
+        // Signed against the room as it is now: whether they are still a newcomer, and whether
+        // the room has room, are asked again each time it is built.
+        match super::sponsor::build(room, *target) {
+            Ok(record) => {
+                let author = room.stored.self_verifying_key();
+                if entry.author.is_some() && entry.author != author {
+                    entry.status = Status::Failed(IDENTITY_CHANGED.into());
+                    return;
+                }
+                entry.author = author;
+                entry.sponsor = Some(record);
                 if let Err(e) = entry.applied(room) {
                     entry.status = Status::Failed(e);
                 }

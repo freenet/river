@@ -62,6 +62,7 @@ mod mobile_message_sheet;
 mod mobile_sheet_drag;
 mod mobile_surface;
 pub(crate) mod newcomer_ban;
+pub(crate) mod newcomer_sponsor;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::message_input::has_unsent_draft as composer_has_unsent_draft;
 #[cfg(target_arch = "wasm32")]
@@ -470,6 +471,9 @@ struct MessageGroup {
     /// The author is a newcomer (a provisional member): shown with a "new"
     /// badge, the same one the members panel's Newcomers group carries.
     is_newcomer: bool,
+    /// What the newcomer marker does for this reader: a label, or the one-click
+    /// Sponsor control (`newcomer_sponsor`, freenet/river#1222).
+    sponsor_mode: newcomer_sponsor::MarkerMode,
     /// The first message's time, for the day separators. The header's time is
     /// NOT this: it describes the first message still rendered, which a
     /// pending delete can change (see [`header_time_labels`]).
@@ -1084,6 +1088,7 @@ fn group_messages(
                 is_self,
                 can_ban_newcomer: false,
                 is_newcomer: false,
+                sponsor_mode: newcomer_sponsor::MarkerMode::Inert,
                 first_time: message_time,
                 messages: vec![grouped_message],
             }));
@@ -2344,9 +2349,15 @@ pub fn Conversation() -> Element {
                         .map(|n| n.id)
                         .collect();
                 if !newcomer_ids.is_empty() {
+                    // Whether the marker is the Sponsor control: one context
+                    // per pass, from the shared rule (`newcomer_sponsor`).
+                    let sponsor = newcomer_sponsor::SponsorContext::for_room(room_data, &key);
                     for item in groups.iter_mut() {
                         if let DisplayItem::Messages(group) = item {
                             group.is_newcomer = newcomer_ids.contains(&group.author_id);
+                            if group.is_newcomer {
+                                group.sponsor_mode = sponsor.mode(group.author_id);
+                            }
                         }
                     }
                 }
@@ -2737,6 +2748,16 @@ pub fn Conversation() -> Element {
                     // Members in the room: the owner plus every member record,
                     // the same set the member panel lists.
                     let member_count = header_room.room_state.members.members.len() + 1;
+                    // Newcomers one tap would sponsor, for the phone's Members
+                    // button. Zero for a reader who cannot sponsor.
+                    let newcomers_waiting = room_key
+                        .map(|k| newcomer_sponsor::SponsorContext::for_room(header_room, &k).waiting())
+                        .unwrap_or(0);
+                    let phone_members_label = match newcomers_waiting {
+                        0 => format!("Members, {member_count}"),
+                        1 => format!("Members, {member_count}, 1 newcomer waiting for a sponsor"),
+                        n => format!("Members, {member_count}, {n} newcomers waiting for a sponsor"),
+                    };
                     // What is shown: the stored choice, else automatic by width.
                     let members_open = crate::components::app::members_panel_shown(
                         *MEMBERS_PANEL_OPEN.read(),
@@ -3034,7 +3055,7 @@ pub fn Conversation() -> Element {
                                         "data-testid": "header-members-button",
                                         class: "md:hidden inline-flex items-center gap-1 h-9 px-2 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors flex-shrink-0",
                                         title: "Members",
-                                        "aria-label": "Members, {member_count}",
+                                        "aria-label": "{phone_members_label}",
                                         onclick: {
                                             let reader_position = reader_position.clone();
                                             move |_| {
@@ -3044,6 +3065,16 @@ pub fn Conversation() -> Element {
                                         },
                                         {line_icon(PEOPLE_ICON_PATH, 19)}
                                         span { class: "text-[12.5px] font-bold tabular-nums", "{member_count}" }
+                                        if newcomers_waiting > 0 {
+                                            // Newcomers waiting for a sponsor (#1222):
+                                            // the panel's prompt is a tap away.
+                                            span {
+                                                "data-testid": "header-newcomers-badge",
+                                                "aria-hidden": "true",
+                                                class: "ml-0.5 px-1 rounded border border-[var(--color-link)] text-[var(--color-link)] text-[10.5px] font-bold uppercase leading-4",
+                                                "{newcomers_waiting} new"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4263,10 +4294,6 @@ fn name_icon_mark(testid: &'static str, tooltip: String, icon_path: &'static str
     }
 }
 
-/// What the "new" badge says it is, on hover and to a screen reader.
-pub(crate) const NEWCOMER_BADGE_TOOLTIP: &str =
-    "New: joined without an invitation, limited until a member sponsors them";
-
 /// A role tag after an author's name ("OWNER", "DEPUTY"): small outlined
 /// caps, an optional line icon, its tooltip also its accessible label.
 fn name_tag(
@@ -4854,9 +4881,18 @@ fn MessageGroupComponent(
                                             // `crate::util::display_name`.
                                             {group.author_badge.as_ref().map(|badge| name_tag("message-author-deputy-badge", badge.tooltip(), Some(SHIELD_ICON_PATH), "Deputy"))}
                                             // Newcomer tag: joined without an invitation, so
-                                            // limited until a member sponsors them.
-                                            if group.is_newcomer {
-                                                {name_tag("message-newcomer-badge", NEWCOMER_BADGE_TOOLTIP.to_string(), None, "new")}
+                                            // limited until a member sponsors them. For a reader
+                                            // who can sponsor it is the one-click Sponsor control;
+                                            // it stays mounted for every author so a pending
+                                            // sponsorship keeps showing after the record lands
+                                            // (freenet/river#1222).
+                                            newcomer_sponsor::NewcomerMarker {
+                                                testid: "message-newcomer-badge",
+                                                room: None,
+                                                id: group.author_id,
+                                                name: crate::util::name_collision::tagged(&group.author_name, group.author_tag.as_deref()),
+                                                mode: group.sponsor_mode,
+                                                shown: group.is_newcomer,
                                             }
                                             // Impersonation warning, after the tags.
                                             // The tag and the warning are NOT mutually

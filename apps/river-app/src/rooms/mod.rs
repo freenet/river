@@ -89,6 +89,7 @@ pub mod room;
 mod room_tests;
 mod session;
 pub mod socket;
+pub mod sponsor;
 pub mod token;
 pub mod work;
 
