@@ -4968,6 +4968,8 @@ impl ApiClient {
     /// load, mutate, save. A miss is counted at most once per
     /// `PREVIOUS_KEY_MISS_SPACING_SECS`; the key is given up on after
     /// `PREVIOUS_KEY_MAX_MISSES` counted misses.
+    // Local retry-spacing clock; nothing here is signed.
+    #[allow(clippy::disallowed_methods)]
     fn settle_previous_contract_key(
         &self,
         owner_vk: &VerifyingKey,
