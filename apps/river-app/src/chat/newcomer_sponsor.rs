@@ -9,6 +9,13 @@
 //! [`Action::Sponsor`] goes out (the outbox signs it as it sends). Undo, leaving the room, or
 //! quitting the app in the window cancels it with nothing signed or sent: the hold lives only
 //! in [`Chat`]'s memory, which is the safer side for an act that cannot be taken back.
+//!
+//! The Undo line is shown above the composer of whichever room is open, for every sponsorship
+//! held in any room (a line for another room's hold names that room), so switching rooms in the
+//! window does not hide the only way to take it back. The hold is not cancelled by a switch.
+//! While the room list is partial (reconnecting, catching up) a hold whose window ended and
+//! whose room is not listed yet is kept and looked at again every [`RECHECK`], and goes out once
+//! the room is listed; a full list without the room means it was left, and drops it.
 
 use std::time::{Duration, Instant};
 
@@ -213,6 +220,9 @@ pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
 /// How long a press waits for Undo before it is sent: the window every client uses.
 pub const UNDO_WINDOW: Duration = Duration::from_millis(SPONSOR_UNDO_WINDOW_MS);
 
+/// How long a hold whose room is not listed yet (a partial list) waits before it is looked at again.
+pub const RECHECK: Duration = Duration::from_secs(1);
+
 /// A sponsorship pressed and not sent yet.
 #[derive(Clone, Debug)]
 pub struct Hold {
@@ -222,7 +232,8 @@ pub struct Hold {
     name: String,
     /// When it goes out.
     due: Instant,
-    /// The marker before the press, put back on Undo.
+    /// The marker the room's latest view gave this newcomer, put back on Undo (the room view
+    /// is the current one, not the one at the press).
     was: NewcomerMark,
 }
 
@@ -320,12 +331,17 @@ impl Chat {
             .into_iter()
             .partition(|h| h.due <= now);
         self.sponsor_holds = wait;
-        let sent = !due.is_empty();
-        for h in due {
-            // A room no longer listed was left: nothing goes out.
+        let mut sent = false;
+        for mut h in due {
             if self.rooms.iter().any(|r| r.key == h.room) {
+                sent = true;
                 self.emit(h.room, Action::Sponsor { target: h.full_id });
+            } else if !self.full_list {
+                // A partial list lacks rooms still there: keep it until the room is listed.
+                h.due = now + RECHECK;
+                self.sponsor_holds.push(h);
             }
+            // Else a full list without the room: it was left, and nothing goes out.
         }
         let next = self
             .sponsor_holds
@@ -343,13 +359,17 @@ impl Chat {
         }
         let full = self.full_list;
         let rooms = &mut self.rooms;
-        self.sponsor_holds.retain(|h| {
+        self.sponsor_holds.retain_mut(|h| {
             let Some(room) = rooms.iter_mut().find(|r| r.key == h.room) else {
                 // A partial list while catching up lacks rooms still there.
                 return !full;
             };
             match room.newcomers.iter_mut().find(|n| n.full_id == h.full_id) {
                 Some(n) => {
+                    // What the view says now is what Undo puts back.
+                    if n.mark != on_its_way() {
+                        h.was = n.mark.clone();
+                    }
                     n.mark = on_its_way();
                     true
                 }
@@ -366,13 +386,53 @@ impl Chat {
             .map(|h| (h.full_id, h.name.clone()))
             .collect()
     }
+
+    /// Every held sponsorship, in every room, for the Undo lines.
+    pub fn sponsor_holds_all(&self) -> Vec<HeldSponsorship> {
+        self.sponsor_holds
+            .iter()
+            .map(|h| HeldSponsorship {
+                room: h.room.clone(),
+                room_name: self
+                    .rooms
+                    .iter()
+                    .find(|r| r.key == h.room)
+                    .map(|r| r.name.clone()),
+                full_id: h.full_id,
+                name: h.name.clone(),
+            })
+            .collect()
+    }
 }
 
-/// The line above the composer for a held sponsorship: "Sponsoring NAME…" and Undo.
-pub fn undo_notice(room: &str, full_id: i64, name: &str, p: &Palette) -> El {
-    let room = room.to_owned();
+/// A held sponsorship, for its Undo line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldSponsorship {
+    /// The room's key.
+    pub room: String,
+    /// The room's name, when it is listed.
+    pub room_name: Option<String>,
+    pub full_id: i64,
+    pub name: String,
+}
+
+/// The line above the composer for a held sponsorship: "Sponsoring NAME…" and Undo, with the
+/// room's name when it is not the open one. Keyed by the member's id for the open room, and
+/// also by the room for another (the same person can be held in two rooms).
+pub fn undo_notice(open_room: &str, h: &HeldSponsorship, p: &Palette) -> El {
+    let (room, full_id) = (h.room.clone(), h.full_id);
+    let here = h.room == open_room;
+    let id_key = if here {
+        format!("{full_id}")
+    } else {
+        format!("{}-{full_id}", h.room)
+    };
+    let text = match (&h.room_name, here) {
+        (Some(room_name), false) => format!("Sponsoring {} in {room_name}…", h.name),
+        _ => format!("Sponsoring {}…", h.name),
+    };
     row()
-        .key(format!("sponsor-hold-{full_id}"))
+        .key(format!("sponsor-hold-{id_key}"))
         .w_full()
         .gap(12.0)
         .px(12.0)
@@ -381,13 +441,13 @@ pub fn undo_notice(room: &str, full_id: i64, name: &str, p: &Palette) -> El {
         .center_y()
         .border(1.0, p.line_strong)
         .child(
-            label(format!("Sponsoring {name}…"), st::SMALL, p.text_secondary)
+            label(text, st::SMALL, p.text_secondary)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         )
         .child(super::conversation::text_button(
-            format!("sponsor-undo-{full_id}"),
+            format!("sponsor-undo-{id_key}"),
             "Undo",
             p.accent,
             move |s| s.chat.undo_sponsor(&room, full_id),
