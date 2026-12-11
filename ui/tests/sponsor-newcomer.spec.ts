@@ -318,6 +318,23 @@ test("Enter held down on the Undo marker does not undo", async ({ page }) => {
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
 });
 
+test("the second click of a double click on the Undo marker does not undo", async ({ page }) => {
+  await joinOpenRoom(page, "Second click", 4_000);
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  await openMembers(page);
+  const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
+  await marker.click();
+  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
+  // A click whose detail is 2: the second of a double click, on the Undo marker.
+  await marker.click({ clickCount: 2 });
+  await page.waitForTimeout(300);
+  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
+  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
+  // A single click, at once, undoes.
+  await marker.click();
+  await expect(marker).toHaveAttribute("data-sponsor-state", "sponsor");
+});
+
 test("a newcomer sees a plain marker and no prompt", async ({ page }) => {
   await joinOpenRoom(page, "Just me");
   // No newcomers-waiting badge for a reader who cannot sponsor.
