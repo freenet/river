@@ -173,7 +173,9 @@ fn the_fold_out_lists_archived_threads_and_unarchive_brings_one_back() {
 #[test]
 fn the_undo_line_lasts_as_long_as_the_clock_passed_in_says_and_undo_takes_it_back() {
     let (mut rt, _f) = node_app();
-    let t0 = Instant::now();
+    // An hour ahead, so the window's own poll (on the real time) cannot expire the line
+    // between the steps below however slow the machine is: only the clocks passed in decide.
+    let t0 = Instant::now() + Duration::from_secs(3600);
     let key = peer_key();
     rt.update(move |s, _| assert!(s.chat.dm_archive_at(ROOM, &key, t0)));
     rt.frame(0.1);
