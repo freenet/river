@@ -1281,23 +1281,23 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                 }
             }
         }
+        p {
+            "data-testid": "receive-invitation-visibility-note",
+            class: "text-[13px] font-medium text-text mb-3",
+            "{crate::invite_preview::VISIBILITY_NOTE}"
+        }
         // The short ID comes from the invitation's own room key, so it shows
         // while the lookup runs and when it fails. Anyone can name a room
         // "Freenet Official"; the ID tells two rooms of one name apart.
         p {
             "data-testid": "receive-invitation-room-id",
-            class: "text-[13px] text-text-muted mb-2 break-all",
+            class: "text-[13px] text-text-muted mb-3 break-all",
             "{crate::invite_preview::ROOM_ID_LABEL} "
             span {
                 "data-testid": "receive-invitation-room-id-text",
                 class: "font-mono text-[12px] text-text select-text",
                 "{crate::short_resolve::room_id_text(&inv.room)}"
             }
-        }
-        p {
-            "data-testid": "receive-invitation-visibility-note",
-            class: "text-[13px] font-medium text-text mb-3",
-            "{crate::invite_preview::VISIBILITY_NOTE}"
         }
         p { class: "text-[13px] text-text-muted mb-4",
             "Choose "
