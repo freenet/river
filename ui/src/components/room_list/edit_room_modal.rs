@@ -365,7 +365,7 @@ pub fn EditRoomModal() -> Element {
                                 "data-testid": "room-id",
                                 div {
                                     class: "block text-sm font-medium text-text-muted mb-1",
-                                    title: "A short ID for this room. Two rooms can share a name, but not an ID.",
+                                    title: "A short ID for this room. Two rooms can share a name, but their IDs differ.",
                                     "Room ID"
                                 }
                                 div {
