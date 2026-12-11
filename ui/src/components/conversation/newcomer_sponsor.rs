@@ -8,18 +8,21 @@
 //! key and applies it, with no dialog. For anyone else it stays a plain label.
 //!
 //! Who may sponsor whom, and the delta, come from
-//! `river_core::room_state::admission::sponsor`, the same code riverctl's
-//! `member sponsor` and the desktop app call.
+//! `river_core::room_state::admission::sponsor`, the same code the desktop
+//! app calls (riverctl's `member sponsor` has a copy pinned to it by a test).
 //!
 //! The record is applied to the local room at once, as every other room change
 //! is, and synced in the background. The marker then shows "sponsoring" until
-//! the room's next UPDATE reply, an UPDATE error, or the 20 s cap of
-//! `user_waits`, whichever comes first, and a toast says which. That reply is
-//! not an acknowledgment of this record (see `user_waits`): it is the same
-//! best-effort feedback the room's wait dots give.
+//! the first UPDATE reply or UPDATE error for the room after an UPDATE that
+//! carried the record went out, or [`SPONSOR_CAP_MS`], whichever comes first,
+//! and a toast says which (the toast host is a polite live region). A reply
+//! names a contract, not a request, so it is not an acknowledgment of this
+//! record (see `user_waits`), and the contract may still have skipped it: the
+//! toast says "Sponsored X." and no more. After an error or the cap the toast
+//! offers Retry, which sends the record again.
 
 use crate::components::app::{mark_needs_sync, CURRENT_ROOM, ROOMS};
-use crate::components::toast::show_toast;
+use crate::components::toast::{show_toast, ToastAction};
 use dioxus::logger::tracing::{info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -27,7 +30,7 @@ use freenet_scaffold::ComposableState;
 use river_core::room_state::admission::sponsor::{self, SponsorOffer};
 use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomParametersV1;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// What a newcomer's marker is for this reader.
@@ -53,9 +56,7 @@ pub(crate) const SPONSOR_TOOLTIP: &str = "New: click to sponsor them as a full m
 
 /// The tooltip of a marker the room is too full to act on.
 pub(crate) fn nearly_full_tooltip(held: usize, max: usize) -> String {
-    format!(
-        "New. The room is nearly full ({held} of {max} members), so new members can't be sponsored."
-    )
+    format!("New. {}", sponsor::nearly_full_text(held, max))
 }
 
 /// The marker's tooltip (`title`) for `mode`.
@@ -73,7 +74,7 @@ pub(crate) fn aria_label(mode: MarkerMode, name: &str, pending: bool) -> String 
         return format!("Sponsoring {name}");
     }
     match mode {
-        MarkerMode::Sponsor => format!("Sponsor {name}. {INERT_TOOLTIP}"),
+        MarkerMode::Sponsor => format!("Sponsor {name} as a full member"),
         other => tooltip(other),
     }
 }
@@ -118,6 +119,12 @@ impl SponsorContext {
         }
     }
 
+    /// How many newcomers one click would sponsor: the count the phone's
+    /// Members button shows. Zero for a reader who cannot sponsor.
+    pub(crate) fn waiting(&self) -> usize {
+        self.sponsorable.len()
+    }
+
     /// The marker for newcomer `id`.
     pub(crate) fn mode(&self, id: MemberId) -> MarkerMode {
         if self.sponsorable.contains(&id) {
@@ -130,16 +137,141 @@ impl SponsorContext {
     }
 }
 
-/// Sponsorships applied here and waiting for the room's next UPDATE reply, by
-/// room and newcomer, with the name the toast uses. Local UI state only.
-pub(crate) static SPONSORING: GlobalSignal<HashMap<(VerifyingKey, MemberId), String>> =
-    Global::new(HashMap::new);
+/// How long a sponsorship shows "sponsoring" without an answer.
+pub(crate) const SPONSOR_CAP_MS: u64 = 20_000;
+
+/// A sponsorship applied here and not finished.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pending {
+    /// The name the toast uses.
+    name: String,
+    /// Which attempt this is ([`next_token`]), so an older attempt's timer
+    /// cannot end a newer one.
+    token: u64,
+    /// An UPDATE carrying the record has gone out since it was applied.
+    sent: bool,
+    /// Still in its Undo window: nothing signed or applied yet.
+    held: bool,
+}
+
+/// Sponsorships applied here and waiting for an answer, by room and
+/// newcomer. Local UI state only, never a contract summary.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Sponsorings {
+    map: HashMap<(VerifyingKey, MemberId), Pending>,
+}
+
+impl Sponsorings {
+    fn start(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64) {
+        self.map.insert(
+            (room, id),
+            Pending {
+                name,
+                token,
+                sent: false,
+                held: false,
+            },
+        );
+    }
+
+    /// A click, held for its Undo window: nothing is signed yet.
+    fn hold(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64) {
+        self.map.insert(
+            (room, id),
+            Pending {
+                name,
+                token,
+                sent: false,
+                held: true,
+            },
+        );
+    }
+
+    /// Attempt `token` of `id` leaves its Undo window (Undo, or the window
+    /// ended): removed, with its name, if it is still that held attempt.
+    fn take_held(&mut self, room: &VerifyingKey, id: MemberId, token: u64) -> Option<String> {
+        match self.map.get(&(*room, id)) {
+            Some(p) if p.held && p.token == token => self.map.remove(&(*room, id)).map(|p| p.name),
+            _ => None,
+        }
+    }
+
+    /// Whether an UPDATE built from a snapshot taken at `mark` carries a
+    /// sponsorship of `room` not yet marked sent.
+    fn unsent_before(&self, room: &VerifyingKey, mark: u64) -> bool {
+        self.map
+            .iter()
+            .any(|((r, _), p)| r == room && !p.held && !p.sent && p.token < mark)
+    }
+
+    /// An UPDATE of `room` built from a snapshot taken at `mark` went out: the
+    /// sponsorships applied before it are on their way.
+    fn mark_sent(&mut self, room: &VerifyingKey, mark: u64) {
+        for ((r, _), p) in self.map.iter_mut() {
+            if r == room && !p.held && p.token < mark {
+                p.sent = true;
+            }
+        }
+    }
+
+    /// The sponsorships `end` finishes in `room`, removed. A reply or an error
+    /// finishes only those already sent (one for an earlier UPDATE says
+    /// nothing about a record not yet out); leaving finishes them all.
+    fn take(&mut self, room: &VerifyingKey, end: WaitEnd) -> Vec<(MemberId, String)> {
+        let finishes = |p: &Pending| match end {
+            WaitEnd::Reply | WaitEnd::Failed => p.sent,
+            WaitEnd::Expired | WaitEnd::Left => true,
+        };
+        let mut done: Vec<(MemberId, String)> = self
+            .map
+            .iter()
+            .filter(|((r, _), p)| r == room && finishes(p))
+            .map(|((_, id), p)| (*id, p.name.clone()))
+            .collect();
+        for (id, _) in &done {
+            self.map.remove(&(*room, *id));
+        }
+        done.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        done
+    }
+
+    /// Attempt `token` of `id` reached its cap: removed, with its name, if it is
+    /// still the attempt waiting.
+    fn take_expired(&mut self, room: &VerifyingKey, id: MemberId, token: u64) -> Option<String> {
+        match self.map.get(&(*room, id)) {
+            Some(p) if p.token == token => self.map.remove(&(*room, id)).map(|p| p.name),
+            _ => None,
+        }
+    }
+
+    fn contains(&self, room: &VerifyingKey, id: MemberId) -> bool {
+        self.map.contains_key(&(*room, id))
+    }
+
+    fn names_in(&self, room: &VerifyingKey) -> Vec<(MemberId, String)> {
+        let mut v: Vec<(MemberId, String)> = self
+            .map
+            .iter()
+            .filter(|((r, _), _)| r == room)
+            .map(|((_, id), p)| (*id, p.name.clone()))
+            .collect();
+        v.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        v
+    }
+}
+
+/// The sponsorships waiting, for rendering.
+pub(crate) static SPONSORING: GlobalSignal<Sponsorings> = Global::new(Sponsorings::default);
 
 thread_local! {
     /// Sponsorships clicked and not finished, checked synchronously in the
     /// click handler, so a double click (two clicks before the first deferred
-    /// closure runs) sends one record.
+    /// closure runs) sends one record. Every end of a sponsorship releases it.
     static IN_FLIGHT: RefCell<HashSet<(VerifyingKey, MemberId)>> = RefCell::new(HashSet::new());
+    /// The next attempt's token. Tokens only grow.
+    static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
+    /// A test's Undo window in place of [`sponsor::SPONSOR_UNDO_WINDOW_MS`].
+    static UNDO_WINDOW_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Whether `id` in `room` is being sponsored from this device.
@@ -159,17 +291,106 @@ fn release(room: &VerifyingKey, id: MemberId) {
     });
 }
 
+fn next_token() -> u64 {
+    NEXT_TOKEN.with(|t| {
+        let token = t.get();
+        t.set(token + 1);
+        token
+    })
+}
+
+/// Taken by the room synchronizer just before it snapshots the rooms it
+/// sends: every sponsorship applied before then has a lower token.
+pub(crate) fn sync_mark() -> u64 {
+    NEXT_TOKEN.with(Cell::get)
+}
+
+/// The Undo window: [`sponsor::SPONSOR_UNDO_WINDOW_MS`], shared with the
+/// desktop app, unless a test set another.
+pub(crate) fn undo_window_ms() -> u64 {
+    UNDO_WINDOW_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or(sponsor::SPONSOR_UNDO_WINDOW_MS)
+}
+
+/// A test's Undo window (`None`: the shared one).
+#[cfg_attr(
+    not(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync")),
+    allow(dead_code)
+)]
+pub(crate) fn set_undo_window_ms(ms: Option<u64>) {
+    UNDO_WINDOW_OVERRIDE.with(|w| w.set(ms));
+}
+
 /// Sponsor `target` in `room`, from a click or key handler. No dialog: the
 /// marker is offered only where the shared preflight allows it, and the action
-/// checks again before it signs.
+/// checks again before it signs. With an Undo window, the click is held and a
+/// toast offers Undo; nothing is signed until the window ends (`send_held`).
 pub(crate) fn request_sponsor(room: VerifyingKey, target: MemberId, name: String) {
     if !claim(room, target) {
         return;
     }
-    crate::util::defer(move || execute(room, target, name));
+    match undo_window_ms() {
+        0 => crate::util::defer(move || execute(room, target, name)),
+        window => crate::util::defer(move || hold(room, target, name, window)),
+    }
 }
 
-/// Sign and apply the sponsorship to `room_data`. `Err` is the reason shown.
+/// Hold a click for its Undo window. Leaving the room in the window cancels it
+/// (`note_wait_end` with [`WaitEnd::Left`]), and so does closing the page:
+/// nothing was signed, so nothing can go out later. That is the safer side for
+/// an action that cannot be taken back.
+fn hold(room: VerifyingKey, target: MemberId, name: String, window: u64) {
+    let token = next_token();
+    SPONSORING.with_mut(|s| s.hold(room, target, name.clone(), token));
+    let undo = ToastAction::new("Undo", move || {
+        crate::util::defer(move || undo(room, target, token));
+    });
+    show_toast(format!("Sponsoring {name}…"), Some(undo));
+    crate::util::safe_spawn_local(async move {
+        crate::util::sleep(std::time::Duration::from_millis(window)).await;
+        crate::util::defer(move || send_held(room, target, token));
+    });
+}
+
+/// Undo pressed: cancel attempt `token` if it is still held.
+fn undo(room: VerifyingKey, target: MemberId, token: u64) {
+    let mut name = None;
+    SPONSORING.with_mut(|s| name = settle_held(s, &room, target, token));
+    match name {
+        Some(name) => show_toast(format!("Not sponsored: {name}."), None),
+        None => show_toast(
+            "Too late to undo: the sponsorship was already signed.",
+            None,
+        ),
+    }
+}
+
+/// The window ended: sign and apply attempt `token`, unless Undo or leaving
+/// the room took it back first.
+fn send_held(room: VerifyingKey, target: MemberId, token: u64) {
+    let mut name = None;
+    SPONSORING.with_mut(|s| name = s.take_held(&room, target, token));
+    // Still claimed: `execute` concludes or releases it.
+    if let Some(name) = name {
+        execute(room, target, name);
+    }
+}
+
+/// Undo of attempt `token`: removed from `s` and released, if still held.
+fn settle_held(
+    s: &mut Sponsorings,
+    room: &VerifyingKey,
+    id: MemberId,
+    token: u64,
+) -> Option<String> {
+    let name = s.take_held(room, id, token)?;
+    release(room, id);
+    Some(name)
+}
+
+/// Sign and apply the sponsorship to `room_data`. `Err` is the reason shown;
+/// the room is then as it was.
 pub(crate) fn sponsor_in(
     room_data: &mut crate::room_data::RoomData,
     room: &VerifyingKey,
@@ -185,53 +406,61 @@ pub(crate) fn sponsor_in(
         target,
         None,
     )
-    .map_err(|why| refusal_text(&why))?;
+    .map_err(|why| why.to_string())?;
     let delta = sponsor::sponsor_delta(room, &sk, target_vk);
-    let before = room_data.room_state.clone();
-    room_data
-        .room_state
-        .apply_delta(
-            &before,
-            &ChatRoomParametersV1 { owner: *room },
-            &Some(delta),
-        )
-        .map_err(|e| {
-            warn!("The room did not take the sponsorship: {e}");
-            "The room did not accept it.".to_string()
-        })?;
+    // Applied to a copy, which replaces the room only once it holds the new
+    // member: on every refusal the room is untouched, whatever `apply_delta`
+    // changed before it failed.
+    let mut next = room_data.room_state.clone();
+    if let Err(e) = next.apply_delta(
+        &room_data.room_state,
+        &ChatRoomParametersV1 { owner: *room },
+        &Some(delta),
+    ) {
+        warn!("The room did not take the sponsorship: {e}");
+        return Err("The room did not accept it.".to_string());
+    }
     // The room keeps the record unless something removed it on the way in.
-    if room_data
-        .room_state
+    if !next
         .members
         .members_by_member_id()
         .get(&target)
         .is_some_and(|m| m.member.member_vk == target_vk)
     {
-        Ok(())
-    } else {
-        room_data.room_state = before;
-        Err("The room did not keep the new member.".into())
+        return Err("The room did not keep the new member.".into());
     }
-}
-
-/// The reason shown for a refusal, in the UI's words.
-fn refusal_text(why: &sponsor::SponsorRefusal) -> String {
-    use sponsor::SponsorRefusal::*;
-    match why {
-        NotASponsor => "Only the room owner or a member can sponsor a newcomer.".into(),
-        NotANewcomer(_) => "They are no longer a newcomer.".into(),
-        Banned(_) => "They are banned.".into(),
-        NoSingleKey(_) | KeyMismatch(_) => "Their newcomer entry is ambiguous.".into(),
-        RoomNearlyFull { held, max } => format!(
-            "The room is nearly full ({held} of {max} members), so new members can't be sponsored."
-        ),
-    }
+    room_data.room_state = next;
+    Ok(())
 }
 
 /// How many sponsorships this page has tried to sign (a test hook reads it).
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
 pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// What an attempt to apply a sponsorship leaves behind: a waiting entry, or a
+/// released claim and the refusal to show.
+fn conclude_attempt(
+    s: &mut Sponsorings,
+    room: VerifyingKey,
+    target: MemberId,
+    name: String,
+    result: Result<(), String>,
+    token: u64,
+) -> Option<String> {
+    match result {
+        Ok(()) => {
+            s.start(room, target, name, token);
+            None
+        }
+        Err(why) => {
+            release(&room, target);
+            Some(format!("Could not sponsor {name}. {why}"))
+        }
+    }
+}
+
 fn execute(room: VerifyingKey, target: MemberId, name: String) {
+    #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
     ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut result: Result<(), String> = Err("That room is no longer open.".into());
     ROOMS.with_mut(|rooms| {
@@ -239,19 +468,108 @@ fn execute(room: VerifyingKey, target: MemberId, name: String) {
             result = sponsor_in(room_data, &room, target);
         }
     });
-    match result {
-        Ok(()) => {
-            info!("Sponsored newcomer {target:?}");
-            SPONSORING.with_mut(|s| {
-                s.insert((room, target), name);
-            });
-            mark_needs_sync(room);
-            crate::components::app::user_waits::mark_user_change(room);
+    // Taken after the record is in the room, so a sync snapshot taken later
+    // carries it (`sync_mark`).
+    let token = next_token();
+    let ok = result.is_ok();
+    let mut refusal = None;
+    SPONSORING.with_mut(|s| refusal = conclude_attempt(s, room, target, name, result, token));
+    if ok {
+        info!("Sponsored newcomer {target:?}");
+        mark_needs_sync(room);
+        crate::components::app::user_waits::mark_user_change(room);
+        arm_cap(room, target, token);
+    } else if let Some(text) = refusal {
+        show_toast(text, None);
+    }
+}
+
+/// Retry after an error or the cap: send the record again when the room still
+/// holds it, else sponsor again from the start (which says why not, when the
+/// newcomer is gone).
+fn request_retry(room: VerifyingKey, target: MemberId, name: String) {
+    if !claim(room, target) {
+        return;
+    }
+    crate::util::defer(move || retry_now(room, target, name, 0));
+}
+
+/// Retry, from a deferred closure, with the claim held. A contended read of
+/// [`ROOMS`] is tried again, not taken as "the room has no record".
+fn retry_now(room: VerifyingKey, target: MemberId, name: String, tries: u32) {
+    let record = match ROOMS.try_peek() {
+        Ok(rooms) => rooms.map.get(&room).and_then(|r| {
+            r.room_state
+                .members
+                .members_by_member_id()
+                .get(&target)
+                .map(|m| (*m).clone())
+        }),
+        Err(_) => {
+            retry_contended(tries, move |t| retry_now(room, target, name, t));
+            return;
         }
-        Err(why) => {
-            release(&room, target);
-            show_toast(format!("Could not sponsor {name}. {why}"), None);
+    };
+    let Some(record) = record else {
+        execute(room, target, name);
+        return;
+    };
+    let token = next_token();
+    SPONSORING.with_mut(|s| s.start(room, target, name, token));
+    crate::components::app::user_waits::mark_user_change(room);
+    arm_cap(room, target, token);
+    crate::components::app::freenet_api::room_synchronizer::send_sponsor_record_update(
+        room,
+        record,
+        token + 1,
+    );
+}
+
+/// End attempt `token` of `target` at [`SPONSOR_CAP_MS`] if nothing ended it
+/// first. Its own timer, so it ends whatever happens to the room's wait dots.
+fn arm_cap(room: VerifyingKey, target: MemberId, token: u64) {
+    crate::util::safe_spawn_local(async move {
+        crate::util::sleep(std::time::Duration::from_millis(SPONSOR_CAP_MS)).await;
+        crate::util::defer(move || expire(room, target, token, 0));
+    });
+}
+
+/// How often a contended read of [`SPONSORING`] is tried again at once (one
+/// `defer` later each) before the tries slow to one per [`CONTENDED_BACKOFF_MS`].
+/// The event is never dropped: a dropped end would leave the marker pending and
+/// the newcomer claimed for good.
+const CONTENDED_TRIES: u32 = 20;
+const CONTENDED_BACKOFF_MS: u64 = 250;
+
+/// Run `f` with `tries + 1` again later, after a contended read: soon for the
+/// first [`CONTENDED_TRIES`], then every [`CONTENDED_BACKOFF_MS`].
+fn retry_contended(tries: u32, f: impl FnOnce(u32) + 'static) {
+    crate::util::signal_guard::schedule_nudge();
+    if tries < CONTENDED_TRIES {
+        crate::util::defer(move || f(tries + 1));
+    } else {
+        crate::util::safe_spawn_local(async move {
+            crate::util::sleep(std::time::Duration::from_millis(CONTENDED_BACKOFF_MS)).await;
+            crate::util::defer(move || f(tries + 1));
+        });
+    }
+}
+
+fn expire(room: VerifyingKey, target: MemberId, token: u64, tries: u32) {
+    let waiting = match SPONSORING.try_peek() {
+        Ok(s) => s.contains(&room, target),
+        Err(_) => {
+            retry_contended(tries, move |t| expire(room, target, token, t));
+            return;
         }
+    };
+    if !waiting {
+        return;
+    }
+    let mut done = None;
+    SPONSORING.with_mut(|s| done = settle_expired(s, &room, target, token));
+    if let Some(name) = done {
+        report(room, target, name, WaitEnd::Expired);
     }
 }
 
@@ -268,10 +586,10 @@ pub(crate) enum WaitEnd {
     Left,
 }
 
-/// The toast for a sponsorship whose room's wait ended this way, if any.
+/// The toast for a sponsorship that ended this way, if any.
 pub(crate) fn outcome_text(name: &str, end: WaitEnd) -> Option<String> {
     match end {
-        WaitEnd::Reply => Some(format!("Sponsored {name}. They are now a member.")),
+        WaitEnd::Reply => Some(format!("Sponsored {name}.")),
         WaitEnd::Failed => Some(format!(
             "Freenet reported an error while sending the sponsorship of {name}. Your copy of \
              the room has them as a member; the network may not yet."
@@ -283,26 +601,76 @@ pub(crate) fn outcome_text(name: &str, end: WaitEnd) -> Option<String> {
     }
 }
 
-/// `room`'s wait ended: finish its sponsorships and say how. From a deferred
-/// closure only.
-pub(crate) fn note_wait_end(room: &VerifyingKey, end: WaitEnd) {
-    let done: Vec<(MemberId, String)> = match SPONSORING.try_peek() {
-        Ok(s) => s
-            .iter()
-            .filter(|((r, _), _)| r == room)
-            .map(|((_, id), name)| (*id, name.clone()))
-            .collect(),
-        Err(_) => return,
+/// Finish what `end` finishes in `room`: removed from `s` and released.
+fn settle(s: &mut Sponsorings, room: &VerifyingKey, end: WaitEnd) -> Vec<(MemberId, String)> {
+    let done = s.take(room, end);
+    for (id, _) in &done {
+        release(room, *id);
+    }
+    done
+}
+
+/// Finish attempt `token` of `id` at its cap: removed from `s` and released.
+fn settle_expired(
+    s: &mut Sponsorings,
+    room: &VerifyingKey,
+    id: MemberId,
+    token: u64,
+) -> Option<String> {
+    let name = s.take_expired(room, id, token)?;
+    release(room, id);
+    Some(name)
+}
+
+fn report(room: VerifyingKey, id: MemberId, name: String, end: WaitEnd) {
+    let Some(text) = outcome_text(&name, end) else {
+        return;
     };
-    if done.is_empty() {
+    let retry = matches!(end, WaitEnd::Failed | WaitEnd::Expired)
+        .then(|| ToastAction::new("Retry", move || request_retry(room, id, name)));
+    show_toast(text, retry);
+}
+
+/// An UPDATE of `room`, built from a snapshot taken at `mark` ([`sync_mark`]),
+/// went out. From anywhere: the write is deferred.
+pub(crate) fn note_update_sent(room: VerifyingKey, mark: u64) {
+    crate::util::defer(move || mark_sent_now(room, mark, 0));
+}
+
+fn mark_sent_now(room: VerifyingKey, mark: u64, tries: u32) {
+    match SPONSORING.try_peek() {
+        Ok(s) if !s.unsent_before(&room, mark) => return,
+        Ok(_) => {}
+        Err(_) => {
+            retry_contended(tries, move |t| mark_sent_now(room, mark, t));
+            return;
+        }
+    }
+    SPONSORING.with_mut(|s| s.mark_sent(&room, mark));
+}
+
+/// `room`'s wait ended: finish its sponsorships that this ends, and say how.
+/// From a deferred closure only. A contended read is tried again later, not
+/// dropped.
+pub(crate) fn note_wait_end(room: &VerifyingKey, end: WaitEnd) {
+    wait_end_now(*room, end, 0);
+}
+
+fn wait_end_now(room: VerifyingKey, end: WaitEnd, tries: u32) {
+    let any = match SPONSORING.try_peek() {
+        Ok(s) => !s.names_in(&room).is_empty(),
+        Err(_) => {
+            retry_contended(tries, move |t| wait_end_now(room, end, t));
+            return;
+        }
+    };
+    if !any {
         return;
     }
-    SPONSORING.with_mut(|s| s.retain(|(r, _), _| r != room));
+    let mut done = Vec::new();
+    SPONSORING.with_mut(|s| done = settle(s, &room, end));
     for (id, name) in done {
-        release(room, id);
-        if let Some(text) = outcome_text(&name, end) {
-            show_toast(text, None);
-        }
+        report(room, id, name, end);
     }
 }
 
@@ -315,7 +683,7 @@ fn pending(room: Option<VerifyingKey>, id: MemberId) -> bool {
     };
     crate::util::signal_guard::anchor();
     match SPONSORING.try_read() {
-        Ok(s) => s.contains_key(&(room, id)) || is_in_flight(&room, id),
+        Ok(s) => s.contains(&room, id) || is_in_flight(&room, id),
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
             is_in_flight(&room, id)
@@ -327,15 +695,7 @@ fn pending(room: Option<VerifyingKey>, id: MemberId) -> bool {
 pub(crate) fn sponsoring_in(room: &VerifyingKey) -> Vec<(MemberId, String)> {
     crate::util::signal_guard::anchor();
     match SPONSORING.try_read() {
-        Ok(s) => {
-            let mut v: Vec<(MemberId, String)> = s
-                .iter()
-                .filter(|((r, _), _)| r == room)
-                .map(|((_, id), name)| (*id, name.clone()))
-                .collect();
-            v.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-            v
-        }
+        Ok(s) => s.names_in(room),
         Err(_) => {
             crate::util::signal_guard::schedule_nudge();
             Vec::new()
@@ -343,7 +703,16 @@ pub(crate) fn sponsoring_in(room: &VerifyingKey) -> Vec<(MemberId, String)> {
     }
 }
 
-const CHIP: &str = "self-center inline-flex items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] rounded border";
+const CHIP: &str = "self-center inline-flex shrink-0 whitespace-nowrap items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] rounded border";
+
+/// On a touch screen, an invisible hit area 44 px tall (the chip is 18; the
+/// inset counts from inside its 1 px border) and a little wider, centred on
+/// the chip, so a finger can take it; the chip itself does not grow.
+const HIT_AREA: &str = "relative pointer-coarse:before:absolute pointer-coarse:before:content-[''] pointer-coarse:before:-inset-y-[14px] pointer-coarse:before:-inset-x-1.5";
+
+const SPONSOR_LOOK: &str = "border-[var(--color-link)] text-[var(--color-link)] cursor-pointer underline decoration-dotted underline-offset-2 hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-link)]";
+
+const PENDING_LOOK: &str = "border-border-hover text-text-muted cursor-progress focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-link)]";
 
 /// The newcomer marker: a label, or the Sponsor control.
 ///
@@ -360,40 +729,49 @@ pub(crate) fn NewcomerMarker(
     mode: MarkerMode,
     #[props(default = true)] shown: bool,
 ) -> Element {
-    let room = room.or_else(|| CURRENT_ROOM.try_read().ok().and_then(|c| c.owner_key));
+    // Anchor before the fallible read, and nudge when it fails, so a
+    // contended read cannot leave the marker without its room for good
+    // (freenet/river#555).
+    crate::util::signal_guard::anchor();
+    let room = room.or_else(|| match CURRENT_ROOM.try_read() {
+        Ok(c) => c.owner_key,
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            None
+        }
+    });
     let is_pending = pending(room, id);
     if !shown && !is_pending {
         return rsx! {};
     }
-    if is_pending {
-        let label = aria_label(mode, &name, true);
-        return rsx! {
-            button {
-                "data-testid": testid,
-                "data-sponsor-state": "pending",
-                r#type: "button",
-                disabled: true,
-                "aria-busy": "true",
-                "aria-label": "{label}",
-                title: "{label}",
-                class: "{CHIP} border-border-hover text-text-muted cursor-progress",
-                "new · sponsoring…"
-            }
-        };
-    }
     match (mode, room) {
-        (MarkerMode::Sponsor, Some(room)) => {
-            let label = aria_label(mode, &name, false);
+        (_, Some(room)) if is_pending || mode == MarkerMode::Sponsor => {
+            // One element for both states, so a keyboard user's focus stays on
+            // it while it is sending. A native button: Enter and Space fire its
+            // click, and a tap is a click, so no key or touch handler. While
+            // sending it is `aria-disabled`, not `disabled`, which would drop
+            // focus; a click then does nothing (the claim is held).
+            let label = aria_label(mode, &name, is_pending);
+            let (state, title, text, look) = if is_pending {
+                ("pending", label.clone(), "new · sending…", PENDING_LOOK)
+            } else {
+                (
+                    "sponsor",
+                    SPONSOR_TOOLTIP.to_string(),
+                    "new · sponsor",
+                    SPONSOR_LOOK,
+                )
+            };
             rsx! {
-                // A native button: Enter and Space fire its click, and a tap is
-                // a click, so no key or touch handler.
                 button {
                     "data-testid": testid,
-                    "data-sponsor-state": "sponsor",
+                    "data-sponsor-state": state,
                     r#type: "button",
+                    "aria-disabled": if is_pending { "true" } else { "false" },
+                    "aria-busy": if is_pending { "true" } else { "false" },
                     "aria-label": "{label}",
-                    title: "{SPONSOR_TOOLTIP}",
-                    class: "{CHIP} border-[var(--color-link)] text-[var(--color-link)] cursor-pointer underline decoration-dotted underline-offset-2 hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-link)]",
+                    title: "{title}",
+                    class: "{CHIP} {HIT_AREA} {look}",
                     onclick: {
                         let name = name.clone();
                         move |e: MouseEvent| {
@@ -402,7 +780,7 @@ pub(crate) fn NewcomerMarker(
                             request_sponsor(room, id, name.clone());
                         }
                     },
-                    "new · sponsor"
+                    "{text}"
                 }
             }
         }
@@ -469,7 +847,12 @@ mod tests {
     fn the_labels_say_what_the_marker_does() {
         assert_eq!(
             aria_label(MarkerMode::Sponsor, "Ann", false),
-            format!("Sponsor Ann. {INERT_TOOLTIP}")
+            "Sponsor Ann as a full member"
+        );
+        // A full room's reason is in the label as well as the tooltip.
+        assert_eq!(
+            aria_label(MarkerMode::NearlyFull { held: 9, max: 10 }, "Ann", false),
+            nearly_full_tooltip(9, 10)
         );
         assert_eq!(aria_label(MarkerMode::Inert, "Ann", false), INERT_TOOLTIP);
         assert_eq!(
@@ -488,9 +871,11 @@ mod tests {
 
     #[test]
     fn every_end_but_leaving_is_reported() {
-        assert!(outcome_text("Ann", WaitEnd::Reply)
-            .unwrap()
-            .contains("now a member"));
+        // The contract can still skip the record: no more than "Sponsored".
+        assert_eq!(
+            outcome_text("Ann", WaitEnd::Reply).unwrap(),
+            "Sponsored Ann."
+        );
         assert!(outcome_text("Ann", WaitEnd::Failed)
             .unwrap()
             .contains("error"));
@@ -510,6 +895,182 @@ mod tests {
         assert!(claim(room, id(5)), "a finished one can be clicked again");
         release(&room, id(5));
         release(&room, id(6));
+    }
+
+    fn room(n: u8) -> VerifyingKey {
+        key(n).verifying_key()
+    }
+
+    /// A reply or an error ends only a sponsorship already sent: one for an
+    /// UPDATE built before the record was applied says nothing about it.
+    #[test]
+    fn only_a_reply_after_the_record_went_out_ends_it() {
+        let mut s = Sponsorings::default();
+        let r = room(1);
+        // The sync snapshot was taken before attempt 7 was applied.
+        let mark_before = 7;
+        s.start(r, id(5), "Ann".into(), 7);
+        assert!(!s.unsent_before(&r, mark_before));
+        s.mark_sent(&r, mark_before);
+        assert!(
+            s.take(&r, WaitEnd::Reply).is_empty(),
+            "an earlier UPDATE's reply"
+        );
+        assert!(
+            s.take(&r, WaitEnd::Failed).is_empty(),
+            "an earlier UPDATE's error"
+        );
+        assert!(s.contains(&r, id(5)));
+        // The next snapshot carries it.
+        assert!(s.unsent_before(&r, 8));
+        s.mark_sent(&r, 8);
+        // Another room's reply ends nothing here.
+        assert!(s.take(&room(2), WaitEnd::Reply).is_empty());
+        assert_eq!(s.take(&r, WaitEnd::Reply), vec![(id(5), "Ann".to_string())]);
+        assert_eq!(s, Sponsorings::default());
+    }
+
+    /// Every way a sponsorship ends releases both its entry and its claim.
+    #[test]
+    fn every_end_releases_the_entry_and_the_claim() {
+        let r = room(3);
+        for end in [WaitEnd::Reply, WaitEnd::Failed, WaitEnd::Left] {
+            let mut s = Sponsorings::default();
+            assert!(claim(r, id(5)));
+            s.start(r, id(5), "Ann".into(), 1);
+            s.mark_sent(&r, 2);
+            assert_eq!(settle(&mut s, &r, end).len(), 1, "{end:?}");
+            assert!(!s.contains(&r, id(5)), "{end:?}");
+            assert!(!is_in_flight(&r, id(5)), "{end:?}");
+        }
+        // Leaving ends one never sent too.
+        let mut s = Sponsorings::default();
+        assert!(claim(r, id(5)));
+        s.start(r, id(5), "Ann".into(), 1);
+        assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
+        assert!(!is_in_flight(&r, id(5)));
+        // The cap ends its own attempt, sent or not, and never a newer one.
+        let mut s = Sponsorings::default();
+        assert!(claim(r, id(5)));
+        s.start(r, id(5), "Ann".into(), 1);
+        s.start(r, id(5), "Ann".into(), 2);
+        assert_eq!(settle_expired(&mut s, &r, id(5), 1), None, "an older timer");
+        assert!(is_in_flight(&r, id(5)));
+        assert_eq!(
+            settle_expired(&mut s, &r, id(5), 2),
+            Some("Ann".to_string())
+        );
+        assert!(!s.contains(&r, id(5)));
+        assert!(!is_in_flight(&r, id(5)));
+        // A refused attempt leaves no entry and releases the claim.
+        let mut s = Sponsorings::default();
+        assert!(claim(r, id(6)));
+        let toast = conclude_attempt(
+            &mut s,
+            r,
+            id(6),
+            "Bo".into(),
+            Err("They are banned.".into()),
+            3,
+        );
+        assert_eq!(
+            toast.as_deref(),
+            Some("Could not sponsor Bo. They are banned.")
+        );
+        assert!(!s.contains(&r, id(6)));
+        assert!(!is_in_flight(&r, id(6)));
+        // An applied one waits, still claimed, so a second click does nothing.
+        assert!(claim(r, id(6)));
+        assert_eq!(
+            conclude_attempt(&mut s, r, id(6), "Bo".into(), Ok(()), 4),
+            None
+        );
+        assert!(s.contains(&r, id(6)));
+        assert!(!claim(r, id(6)));
+        release(&r, id(6));
+    }
+
+    /// A held click: Undo takes it back with nothing signed, the window's end
+    /// takes it once, and a stale timer or a second Undo does nothing.
+    #[test]
+    fn a_held_sponsorship_is_undone_or_sent_once() {
+        let r = room(4);
+        // Undo in the window.
+        let mut s = Sponsorings::default();
+        assert!(claim(r, id(5)));
+        s.hold(r, id(5), "Ann".into(), 10);
+        assert!(
+            !claim(r, id(5)),
+            "a second click in the window does nothing"
+        );
+        // A sync in the window carries nothing of it.
+        assert!(!s.unsent_before(&r, 11));
+        s.mark_sent(&r, 11);
+        assert!(s.take(&r, WaitEnd::Reply).is_empty());
+        assert_eq!(settle_held(&mut s, &r, id(5), 10), Some("Ann".to_string()));
+        assert!(!is_in_flight(&r, id(5)));
+        assert_eq!(s, Sponsorings::default());
+        // The window's end then finds nothing to send.
+        assert_eq!(s.take_held(&r, id(5), 10), None);
+        // The window ends first: taken once, and Undo after it is too late.
+        assert!(claim(r, id(5)));
+        s.hold(r, id(5), "Ann".into(), 12);
+        assert_eq!(s.take_held(&r, id(5), 12), Some("Ann".to_string()));
+        assert_eq!(s.take_held(&r, id(5), 12), None, "sent once");
+        assert_eq!(settle_held(&mut s, &r, id(5), 12), None);
+        assert!(is_in_flight(&r, id(5)), "still claimed until it concludes");
+        release(&r, id(5));
+        // An older attempt's timer does not take a newer hold.
+        s.hold(r, id(5), "Ann".into(), 14);
+        assert_eq!(s.take_held(&r, id(5), 13), None);
+        // Leaving the room in the window cancels it.
+        assert!(claim(r, id(5)));
+        assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
+        assert!(!is_in_flight(&r, id(5)));
+    }
+
+    /// One shared window, 0 meaning "send at once", and a test can set it.
+    #[test]
+    fn the_undo_window_is_the_shared_one_unless_a_test_sets_it() {
+        assert_eq!(undo_window_ms(), sponsor::SPONSOR_UNDO_WINDOW_MS);
+        set_undo_window_ms(Some(0));
+        assert_eq!(undo_window_ms(), 0);
+        set_undo_window_ms(None);
+        assert_eq!(undo_window_ms(), sponsor::SPONSOR_UNDO_WINDOW_MS);
+    }
+
+    /// The marker's room comes from a fallible read of `CURRENT_ROOM`: the
+    /// anchor must come first and the failure must nudge, or one contended
+    /// read leaves the marker without its room (freenet/river#555).
+    #[test]
+    fn the_marker_anchors_before_its_fallible_read_and_nudges() {
+        let src = include_str!("newcomer_sponsor.rs");
+        let body = src
+            .split("pub(crate) fn NewcomerMarker(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#[cfg(test)]").next())
+            .expect("the component body");
+        let anchor = body.find("signal_guard::anchor()").expect("anchor");
+        let read = body.find(".try_read()").expect("a fallible read");
+        assert!(anchor < read, "anchor before the first try_read");
+        assert!(
+            body.matches("schedule_nudge()").count() >= body.matches(".try_read()").count(),
+            "every fallible read nudges"
+        );
+    }
+
+    /// The toast text for a refusal is the shared wording.
+    #[test]
+    fn a_refusal_uses_the_shared_words() {
+        use river_core::room_state::admission::sponsor::SponsorRefusal;
+        assert_eq!(
+            SponsorRefusal::NoSingleKey(id(5)).to_string(),
+            "Could not tell which newcomer they are."
+        );
+        assert_eq!(
+            nearly_full_tooltip(9, 10),
+            format!("New. {}", sponsor::nearly_full_text(9, 10))
+        );
     }
 
     /// A public room owned by key 200 with full member 1 and newcomer 10, read

@@ -771,6 +771,19 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The sponsoring Undo window in ms, in place of the shared
+    // SPONSOR_UNDO_WINDOW_MS (freenet/river#1222); a negative value restores
+    // the shared one. 0 sends at once.
+    set_hook(
+        "setSponsorUndoWindow",
+        Closure::<dyn FnMut(f64)>::new(move |ms: f64| {
+            crate::components::conversation::newcomer_sponsor::set_undo_window_ms(
+                (ms >= 0.0).then_some(ms as u64),
+            );
+        })
+        .into_js_value(),
+    );
+
     // How many sponsorships this page has tried to sign (freenet/river#1222):
     // a double click must count one.
     set_hook(
@@ -1526,6 +1539,20 @@ pub fn install_test_hooks() {
                 wasm_bindgen::throw_str("deliverUpdateResponse: the room is not loaded");
             };
             crate::components::app::user_waits::note_update_response(key);
+        })
+        .into_js_value(),
+    );
+    // An UPDATE of the current room, built from the rooms as they are now,
+    // went out (no-sync builds send nothing): what a sponsorship waits for
+    // before a reply can end it (freenet/river#1222).
+    set_hook(
+        "deliverUpdateSent",
+        Closure::<dyn FnMut()>::new(move || {
+            let Some(room) = CURRENT_ROOM.peek().owner_key else {
+                wasm_bindgen::throw_str("deliverUpdateSent: no room is open");
+            };
+            use crate::components::conversation::newcomer_sponsor;
+            newcomer_sponsor::note_update_sent(room, newcomer_sponsor::sync_mark());
         })
         .into_js_value(),
     );

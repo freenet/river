@@ -47,14 +47,22 @@ pub(super) fn heading(waiting: usize) -> String {
 #[component]
 pub(super) fn NewcomerPrompt(room: VerifyingKey, rows: Vec<WaitingRow>) -> Element {
     // Sponsorships from this device still going out: the newcomer has left the
-    // list (they are a member now), so they keep a "sponsoring" row here.
-    let pending: Vec<(MemberId, String)> = newcomer_sponsor::sponsoring_in(&room)
+    // list (they are a member now), so they keep a "sponsoring" row here. One
+    // keyed list, so the row (and the focus on its marker) stays put.
+    let pending: Vec<WaitingRow> = newcomer_sponsor::sponsoring_in(&room)
         .into_iter()
         .filter(|(id, _)| !rows.iter().any(|r| r.id == *id))
+        .map(|(id, name)| WaitingRow {
+            id,
+            name,
+            mode: MarkerMode::Sponsor,
+        })
         .collect();
     if rows.is_empty() && pending.is_empty() {
         return rsx! {};
     }
+    let waiting = rows.len();
+    let shown: Vec<WaitingRow> = rows.iter().cloned().chain(pending).collect();
     let full = rows.iter().find_map(|r| match r.mode {
         MarkerMode::NearlyFull { held, max } => Some((held, max)),
         _ => None,
@@ -64,18 +72,18 @@ pub(super) fn NewcomerPrompt(room: VerifyingKey, rows: Vec<WaitingRow>) -> Eleme
             "data-testid": "newcomers-waiting",
             "aria-labelledby": "newcomers-waiting-heading",
             class: "mx-2 mt-2 px-3 py-2 rounded-lg border border-border bg-surface flex-shrink-0",
-            if !rows.is_empty() {
+            if waiting > 0 {
                 h3 {
                     id: "newcomers-waiting-heading",
                     "data-testid": "newcomers-waiting-heading",
                     class: "text-[13px] font-semibold text-text",
-                    "{heading(rows.len())}"
+                    "{heading(waiting)}"
                 }
                 if let Some((held, max)) = full {
                     p {
                         "data-testid": "newcomers-waiting-full",
                         class: "text-[12px] text-text-muted mt-0.5",
-                        "The room is nearly full ({held} of {max} members), so new members can't be sponsored."
+                        "{river_core::room_state::admission::sponsor::nearly_full_text(held, max)}"
                     }
                 } else {
                     p { class: "text-[12px] text-text-muted mt-0.5",
@@ -91,11 +99,13 @@ pub(super) fn NewcomerPrompt(room: VerifyingKey, rows: Vec<WaitingRow>) -> Eleme
                 }
             }
             ul { class: "mt-1.5 space-y-1 max-h-40 overflow-y-auto",
-                for row in rows {
+                for row in shown {
                     li {
                         key: "waiting-{row.id}",
                         "data-testid": "newcomer-waiting-{row.id}",
-                        class: "flex items-center gap-2 min-w-0 text-[13.5px] text-text-secondary",
+                        // Taller rows on a touch screen, so the marker's hit
+                        // area has the row to itself.
+                        class: "flex items-center gap-2 min-w-0 pointer-coarse:min-h-11 text-[13.5px] text-text-secondary",
                         span { class: "truncate min-w-0", "{row.name}" }
                         NewcomerMarker {
                             testid: "newcomer-waiting-sponsor",
@@ -103,21 +113,6 @@ pub(super) fn NewcomerPrompt(room: VerifyingKey, rows: Vec<WaitingRow>) -> Eleme
                             id: row.id,
                             name: row.name.clone(),
                             mode: row.mode,
-                        }
-                    }
-                }
-                for (id, name) in pending {
-                    li {
-                        key: "sponsoring-{id}",
-                        "data-testid": "newcomer-waiting-{id}",
-                        class: "flex items-center gap-2 min-w-0 text-[13.5px] text-text-secondary",
-                        span { class: "truncate min-w-0", "{name}" }
-                        NewcomerMarker {
-                            testid: "newcomer-waiting-sponsor",
-                            room: Some(room),
-                            id,
-                            name: name.clone(),
-                            mode: MarkerMode::Sponsor,
                         }
                     }
                 }

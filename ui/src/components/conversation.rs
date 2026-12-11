@@ -2748,6 +2748,16 @@ pub fn Conversation() -> Element {
                     // Members in the room: the owner plus every member record,
                     // the same set the member panel lists.
                     let member_count = header_room.room_state.members.members.len() + 1;
+                    // Newcomers one tap would sponsor, for the phone's Members
+                    // button. Zero for a reader who cannot sponsor.
+                    let newcomers_waiting = room_key
+                        .map(|k| newcomer_sponsor::SponsorContext::for_room(header_room, &k).waiting())
+                        .unwrap_or(0);
+                    let phone_members_label = match newcomers_waiting {
+                        0 => format!("Members, {member_count}"),
+                        1 => format!("Members, {member_count}, 1 newcomer waiting for a sponsor"),
+                        n => format!("Members, {member_count}, {n} newcomers waiting for a sponsor"),
+                    };
                     // What is shown: the stored choice, else automatic by width.
                     let members_open = crate::components::app::members_panel_shown(
                         *MEMBERS_PANEL_OPEN.read(),
@@ -3045,7 +3055,7 @@ pub fn Conversation() -> Element {
                                         "data-testid": "header-members-button",
                                         class: "md:hidden inline-flex items-center gap-1 h-9 px-2 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors flex-shrink-0",
                                         title: "Members",
-                                        "aria-label": "Members, {member_count}",
+                                        "aria-label": "{phone_members_label}",
                                         onclick: {
                                             let reader_position = reader_position.clone();
                                             move |_| {
@@ -3055,6 +3065,16 @@ pub fn Conversation() -> Element {
                                         },
                                         {line_icon(PEOPLE_ICON_PATH, 19)}
                                         span { class: "text-[12.5px] font-bold tabular-nums", "{member_count}" }
+                                        if newcomers_waiting > 0 {
+                                            // Newcomers waiting for a sponsor (#1222):
+                                            // the panel's prompt is a tap away.
+                                            span {
+                                                "data-testid": "header-newcomers-badge",
+                                                "aria-hidden": "true",
+                                                class: "ml-0.5 px-1 rounded border border-[var(--color-link)] text-[var(--color-link)] text-[10.5px] font-bold uppercase leading-4",
+                                                "{newcomers_waiting} new"
+                                            }
+                                        }
                                     }
                                 }
                             }

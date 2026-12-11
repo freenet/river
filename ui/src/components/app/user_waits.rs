@@ -140,18 +140,30 @@ fn now_ms() -> u64 {
 /// (`outbox_commit::commit_ready_now`); only this feedback is deferred.
 pub(crate) fn mark_user_change(room: VerifyingKey) {
     let now = now_ms();
-    crate::util::defer(move || {
-        // Re-check room presence so a room left between commit and this defer
-        // is never re-inserted into `USER_WAITS`.
-        if !crate::components::app::ROOMS
-            .try_peek()
-            .is_ok_and(|rooms| rooms.map.contains_key(&room))
-        {
+    crate::util::defer(move || mark_now(room, now, 0));
+}
+
+/// How often a contended read of `ROOMS` in [`mark_user_change`] is tried
+/// again (one `defer` later each) before the mark is given up.
+const MARK_TRIES: u32 = 20;
+
+fn mark_now(room: VerifyingKey, now: u64, tries: u32) {
+    // Re-check room presence so a room left between commit and this defer
+    // is never re-inserted into `USER_WAITS`. A contended read is not an
+    // absence: try again rather than lose the mark.
+    match crate::components::app::ROOMS.try_peek() {
+        Ok(rooms) if rooms.map.contains_key(&room) => {}
+        Ok(_) => return,
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            if tries < MARK_TRIES {
+                crate::util::defer(move || mark_now(room, now, tries + 1));
+            }
             return;
         }
-        USER_WAITS.with_mut(|w| w.mark(room, now));
-        arm_sweep();
-    });
+    }
+    USER_WAITS.with_mut(|w| w.mark(room, now));
+    arm_sweep();
 }
 
 /// A reply to an UPDATE of `key` arrived: end its room's feedback.
@@ -198,7 +210,7 @@ fn end_for_contract(id: ContractInstanceId, end: WaitEnd) {
         if USER_WAITS.peek().is_waiting(&room) {
             USER_WAITS.with_mut(|w| w.complete(&room));
         }
-        // A sponsorship's "sponsoring" state ends with its room's wait.
+        // A sponsorship already sent ends with the reply or error.
         newcomer_sponsor::note_wait_end(&room, end);
     }
 }
@@ -229,14 +241,10 @@ fn arm_sweep() {
                 let waits = USER_WAITS.peek();
                 waits.next_deadline().is_some_and(|d| d <= now)
             };
+            // A sponsorship has its own cap (`newcomer_sponsor::SPONSOR_CAP_MS`),
+            // so the dots' expiry ends nothing there.
             if expired {
-                let before = USER_WAITS.peek().waiting_rooms();
                 USER_WAITS.with_mut(|w| w.sweep(now));
-                for room in before {
-                    if !USER_WAITS.peek().is_waiting(&room) {
-                        newcomer_sponsor::note_wait_end(&room, WaitEnd::Expired);
-                    }
-                }
             }
             arm_sweep();
         });

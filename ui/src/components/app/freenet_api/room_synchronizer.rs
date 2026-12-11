@@ -188,6 +188,53 @@ fn outbound_summary(
         .without_retention_horizons()
 }
 
+/// Send `record`, a member record the room holds, again as a members-only
+/// UPDATE: a sponsorship's Retry (`newcomer_sponsor`), after an error or no
+/// answer. The ordinary sync sends only what differs from the last state it
+/// sent, which already has the record. Re-sending a signed record is harmless.
+/// `sponsor_mark` is passed to `note_update_sent` once it is out.
+pub(crate) fn send_sponsor_record_update(
+    owner_vk: VerifyingKey,
+    record: river_core::room_state::member::AuthorizedMember,
+    sponsor_mark: u64,
+) {
+    let key = owner_vk_to_contract_key(&owner_vk);
+    let delta = ChatRoomStateV1Delta {
+        members: Some(river_core::room_state::member::MembersDelta::new(vec![
+            record,
+        ])),
+        ..Default::default()
+    };
+    let update_request = ContractRequest::Update {
+        key,
+        data: UpdateData::Delta(to_cbor_vec(&delta).into()),
+    };
+    crate::util::safe_spawn_local(async move {
+        if let Some(web_api) = WEB_API.write().as_mut() {
+            match web_api
+                .send(ClientRequest::ContractOp(update_request))
+                .await
+            {
+                Ok(_) => {
+                    info!(
+                        "Sent a sponsorship again for room {:?}",
+                        MemberId::from(owner_vk)
+                    );
+                    crate::components::conversation::newcomer_sponsor::note_update_sent(
+                        owner_vk,
+                        sponsor_mark,
+                    );
+                }
+                Err(e) => warn!(
+                    "Failed to send a sponsorship again for room {:?}: {}",
+                    MemberId::from(owner_vk),
+                    e
+                ),
+            }
+        }
+    });
+}
+
 /// Send a member-info self-heal as a standalone, member_info-only UPDATE.
 ///
 /// This is the UPDATE-path counterpart to the GET-path self-heal in
@@ -1228,6 +1275,9 @@ impl RoomSynchronizer {
 
         info!("Checking for rooms to update");
 
+        // Taken just before the snapshot: a sponsorship applied before it is
+        // in the state sent (`newcomer_sponsor::sync_mark`).
+        let sponsor_mark = crate::components::conversation::newcomer_sponsor::sync_mark();
         // Only check for rooms needing updates if WebAPI is available
         let rooms_to_sync = if web_api_available {
             SYNC_INFO.with_mut(|sync_info| sync_info.needs_to_send_update())
@@ -1375,6 +1425,10 @@ impl RoomSynchronizer {
                         SYNC_INFO.with_mut(|sync_info| {
                             sync_info.state_updated(&room_vk, state.clone());
                         });
+                        crate::components::conversation::newcomer_sponsor::note_update_sent(
+                            room_vk,
+                            sponsor_mark,
+                        );
                     }
                     Err(e) => {
                         crate::util::debug_log(&format!("[sync] UPDATE FAILED: {}", e));
