@@ -86,6 +86,62 @@ pub struct StoredRoomInfo {
     /// purges recorded until then are then no longer re-published.
     #[serde(default)]
     pub own_purges: river_core::own_purges::OwnPurges,
+    /// Runs on which the stored `previous_contract_key` could not be read, so a
+    /// previous contract that was really garbage-collected is eventually given
+    /// up on. Room-scoped, like `previous_contract_key`; see [`PreviousKeyMisses`].
+    /// `#[serde(default)]` keeps old `rooms.json` files readable.
+    #[serde(default)]
+    pub previous_key_misses: PreviousKeyMisses,
+}
+
+/// Maximum counted misses before `previous_contract_key` is given up on.
+pub const PREVIOUS_KEY_MAX_MISSES: u32 = 3;
+/// A miss within this many seconds of the last counted one does not count, so a
+/// burst of commands during one outage cannot exhaust the retries.
+pub const PREVIOUS_KEY_MISS_SPACING_SECS: u64 = 600;
+
+/// Counted failures to read the stored `previous_contract_key` during migration.
+///
+/// `previous_contract_key` is forgotten only once its state has been read and
+/// merged forward, or after [`PREVIOUS_KEY_MAX_MISSES`] misses on separate runs
+/// at least [`PREVIOUS_KEY_MISS_SPACING_SECS`] apart. The bound stops a
+/// genuinely garbage-collected previous contract from costing a probe on every
+/// command forever.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousKeyMisses {
+    #[serde(default)]
+    pub count: u32,
+    /// Unix seconds of the last counted miss.
+    #[serde(default)]
+    pub last_miss_unix: u64,
+}
+
+impl PreviousKeyMisses {
+    /// Record a failed read at `now_unix`. Returns true when the key should now
+    /// be given up on. A miss within the spacing window of the last counted one
+    /// is ignored (neither counted nor allowed to push the window forward). A
+    /// miss earlier than the last counted one (the clock went backwards) is not
+    /// counted either: it restarts the budget at `now` (count 0), so a clock
+    /// that flaps between two times can never accumulate three counted misses.
+    /// Only forward misses at least the spacing apart count.
+    pub fn record_miss(&mut self, now_unix: u64) -> bool {
+        if self.count > 0 && now_unix < self.last_miss_unix {
+            self.count = 0;
+            self.last_miss_unix = now_unix;
+            return false;
+        }
+        if self.count > 0 && now_unix - self.last_miss_unix < PREVIOUS_KEY_MISS_SPACING_SECS {
+            return false;
+        }
+        self.count += 1;
+        self.last_miss_unix = now_unix;
+        self.count >= PREVIOUS_KEY_MAX_MISSES
+    }
+
+    /// The key's state was read: forget the misses.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -735,6 +791,8 @@ impl Storage {
                 );
                 // Save old key for migration fallback before overwriting
                 room_info.previous_contract_key = Some(room_info.contract_key.clone());
+                // A new previous key starts with a clean retry budget.
+                room_info.previous_key_misses.reset();
                 room_info.contract_key = new_key_str;
                 updated = true;
             }
@@ -897,6 +955,7 @@ impl Storage {
                 invitation_secrets,
                 self_nickname: None,
                 own_purges: Default::default(),
+                previous_key_misses: Default::default(),
             };
 
             storage.rooms.insert(owner_key_str, room_info);
@@ -926,6 +985,7 @@ impl Storage {
     /// invitation_secrets     MERGE-same-key (union, existing wins) / REPLACE-diff
     /// self_nickname          MERGE-same-key (keep-if-absent) / REPLACE-different
     /// own_purges             KEEP    (keyed by the recipient id each purge was signed as)
+    /// previous_key_misses    KEEP    (room-scoped, pairs with previous_contract_key)
     /// ```
     #[allow(dead_code)]
     fn _stored_room_info_overwrite_classification(r: StoredRoomInfo) {
@@ -939,6 +999,7 @@ impl Storage {
             invitation_secrets: _,
             self_nickname: _,
             own_purges: _,
+            previous_key_misses: _,
         } = r;
     }
 
@@ -1086,6 +1147,7 @@ impl Storage {
                         invitation_secrets,
                         self_nickname,
                         own_purges: Default::default(),
+                        previous_key_misses: Default::default(),
                     },
                 );
             }
@@ -1492,6 +1554,7 @@ mod tests {
             invitation_secrets: HashMap::new(),
             self_nickname: None,
             own_purges: Default::default(),
+            previous_key_misses: Default::default(),
         }
     }
 
@@ -2754,6 +2817,7 @@ mod tests {
             invitation_secrets: HashMap::new(),
             self_nickname: Some("Alice".to_string()),
             own_purges: Default::default(),
+            previous_key_misses: Default::default(),
         };
         let mut value = serde_json::to_value(&info).unwrap();
         value
@@ -4396,6 +4460,134 @@ mod tests {
             info.previous_contract_key.as_deref(),
             Some(stored_key.as_str()),
             "the superseded key must be kept as the migration fallback"
+        );
+    }
+
+    // --- previous_contract_key miss accounting ---
+
+    #[test]
+    fn previous_key_three_spaced_misses_give_up() {
+        let mut m = PreviousKeyMisses::default();
+        let t0 = 1_000_000;
+        assert!(!m.record_miss(t0));
+        assert!(!m.record_miss(t0 + PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert!(
+            m.record_miss(t0 + 2 * PREVIOUS_KEY_MISS_SPACING_SECS),
+            "the third spaced miss gives up on the key"
+        );
+    }
+
+    #[test]
+    fn previous_key_misses_within_spacing_do_not_count() {
+        let mut m = PreviousKeyMisses::default();
+        let t0 = 1_000_000;
+        m.record_miss(t0);
+        for k in 1..20 {
+            assert!(
+                !m.record_miss(t0 + k * 10),
+                "a burst inside the spacing window never gives up"
+            );
+        }
+        assert_eq!(m.count, 1, "only the first miss counted");
+        assert_eq!(
+            m.last_miss_unix, t0,
+            "ignored misses do not move the window"
+        );
+        // The window is measured from the last COUNTED miss.
+        assert!(!m.record_miss(t0 + PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert_eq!(m.count, 2);
+    }
+
+    #[test]
+    fn previous_key_hit_resets_misses() {
+        let mut m = PreviousKeyMisses::default();
+        let t0 = 1_000_000;
+        m.record_miss(t0);
+        m.record_miss(t0 + PREVIOUS_KEY_MISS_SPACING_SECS);
+        m.reset();
+        assert_eq!(m, PreviousKeyMisses::default());
+        assert!(!m.record_miss(t0 + 3 * PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert!(!m.record_miss(t0 + 4 * PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert!(m.record_miss(t0 + 5 * PREVIOUS_KEY_MISS_SPACING_SECS));
+    }
+
+    #[test]
+    fn old_rooms_json_without_miss_field_loads() {
+        let owner_sk = create_test_signing_key();
+        let info = stored_room_info(create_test_state(&owner_sk), &owner_sk);
+        let mut value = serde_json::to_value(&info).unwrap();
+        assert!(value
+            .as_object_mut()
+            .unwrap()
+            .remove("previous_key_misses")
+            .is_some());
+        let back: StoredRoomInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(back.previous_key_misses, PreviousKeyMisses::default());
+    }
+    #[test]
+    fn previous_key_clock_going_backwards_does_not_count() {
+        let mut m = PreviousKeyMisses::default();
+        // A future-dated run counted a miss.
+        assert!(!m.record_miss(9_000_000));
+        // The clock is now far earlier: not counted, the budget restarts at
+        // `now` so counting cannot freeze.
+        assert!(!m.record_miss(1_000));
+        assert_eq!((m.count, m.last_miss_unix), (0, 1_000));
+        // From there only spaced forward misses count.
+        assert!(!m.record_miss(1_001)); // counts as the first
+        assert!(!m.record_miss(1_001 + PREVIOUS_KEY_MISS_SPACING_SECS));
+        assert!(m.record_miss(1_001 + 2 * PREVIOUS_KEY_MISS_SPACING_SECS));
+    }
+
+    #[test]
+    fn previous_key_flapping_clock_never_gives_up() {
+        let mut m = PreviousKeyMisses::default();
+        for i in 0..50 {
+            let now = if i % 2 == 0 { 9_000_000 } else { 1_000 };
+            assert!(!m.record_miss(now), "flap {i} must not clear the key");
+        }
+    }
+
+    #[test]
+    fn rekey_resets_previous_key_misses() {
+        let (storage, _temp_dir) = create_test_storage();
+        storage.set_room_code_hash(crate::api::bundled_room_code_hash());
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        let fake = |b: u8| {
+            let code = freenet_stdlib::prelude::ContractCode::from(vec![b; 100]);
+            let params = freenet_stdlib::prelude::Parameters::from(vec![b]);
+            ContractKey::from_params_and_code(params, &code)
+        };
+        storage
+            .add_room(&owner_vk, &owner_sk, create_test_state(&owner_sk), &fake(1))
+            .unwrap();
+        let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+        // First re-key, then two counted misses against that previous key.
+        storage.load_rooms().unwrap();
+        let second_old = fake(2);
+        storage
+            .mutate_rooms(|s| {
+                let info = s.rooms.get_mut(&owner_key_str).unwrap();
+                info.previous_key_misses.record_miss(1_000);
+                info.previous_key_misses
+                    .record_miss(1_000 + PREVIOUS_KEY_MISS_SPACING_SECS);
+                assert_eq!(info.previous_key_misses.count, 2);
+                // Simulate the next generation's key being the stored one.
+                info.contract_key = second_old.id().to_string();
+                Ok(())
+            })
+            .unwrap();
+        let loaded = storage.load_rooms().unwrap();
+        let info = &loaded.rooms[&owner_key_str];
+        assert_eq!(
+            info.previous_contract_key.as_deref(),
+            Some(second_old.id().to_string().as_str()),
+            "the re-key records the new previous key"
+        );
+        assert_eq!(
+            info.previous_key_misses.count, 0,
+            "and starts a clean budget"
         );
     }
 }
