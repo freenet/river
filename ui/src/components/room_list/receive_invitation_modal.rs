@@ -819,6 +819,35 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
     // When get_response.rs sets status to Subscribed, this component
     // re-renders via render_invitation_content reading PENDING_INVITES.
 
+    // Look the room up while the dialog is open, so it can name the room and
+    // the inviter. Never gates Accept: see `crate::invite_preview`.
+    use_effect(move || {
+        crate::util::signal_guard::anchor();
+        let connected = match crate::components::app::SYNC_STATUS.try_read() {
+            Ok(s) => matches!(
+                &*s,
+                crate::components::app::freenet_api::freenet_synchronizer::SynchronizerStatus::Connected
+            ),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+        };
+        let current = match invitation.try_read() {
+            Ok(i) => i.clone(),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            }
+        };
+        match current {
+            Some(inv) => {
+                crate::invite_preview::ensure(&inv, connected || cfg!(feature = "no-sync"))
+            }
+            None => crate::invite_preview::end(),
+        }
+    });
+
     // Don't render anything if there's no invitation
     let inv_data = invitation.read().as_ref().cloned();
     if inv_data.is_none() {
@@ -1220,7 +1249,43 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
     let accept_disabled = invitation_accept_disabled(&nickname.read(), refusal.as_ref());
 
     rsx! {
-        p { class: "text-[15px] text-text mb-2", "You have been invited to join a new room." }
+        {
+            let preview = crate::invite_preview::preview_for(&inv);
+            let title = crate::invite_preview::title_text(&preview);
+            let detail = crate::invite_preview::detail_text(&preview);
+            rsx! {
+                // One grid cell holds the live text and an invisible copy of the
+                // longest fallback, so the block is as tall as its tallest state
+                // at any width and the buttons below never move.
+                div { class: "grid mb-2",
+                    div {
+                        "aria-hidden": "true",
+                        class: "invisible col-start-1 row-start-1 pointer-events-none",
+                        p { class: "text-[15px] leading-snug mb-1", "{crate::invite_preview::FALLBACK_TITLE}" }
+                        p { class: "text-[13px]", "{crate::invite_preview::UNAVAILABLE_TEXT}" }
+                    }
+                    div { class: "col-start-1 row-start-1",
+                        p {
+                            "data-testid": "receive-invitation-title",
+                            "aria-live": "polite",
+                            title: "{title}",
+                            class: "text-[15px] text-text mb-1 leading-snug line-clamp-2 break-words",
+                            "{title}"
+                        }
+                        p {
+                            "data-testid": "receive-invitation-detail",
+                            class: "text-[13px] text-text-muted",
+                            "{detail}"
+                        }
+                    }
+                }
+            }
+        }
+        p {
+            "data-testid": "receive-invitation-visibility-note",
+            class: "text-[13px] font-medium text-text mb-3",
+            "{crate::invite_preview::VISIBILITY_NOTE}"
+        }
         p { class: "text-[13px] text-text-muted mb-4",
             "Choose "
             span { class: "text-text font-medium", "your own display name" }

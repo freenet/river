@@ -391,6 +391,133 @@ pub fn fixture_owner_sk(kind: &str) -> Option<SigningKey> {
     Some(SigningKey::from_bytes(&[seed; 32]))
 }
 
+/// The room, state and wording of an invitation fixture (see
+/// [`invite_preview_fixture`]).
+pub struct InviteFixture {
+    pub invitation: crate::components::members::Invitation,
+    pub state: ChatRoomStateV1,
+    /// The dialog title once the room has been read.
+    pub title: String,
+}
+
+/// An invitation to a 78-member room whose inviter is called Alice, and the
+/// room's state, for the invitation dialog's tests. `kind`: `public`;
+/// `private` (the room name and nicknames are sealed, and the invitation
+/// carries the secret); `private-nosecret` (the same room, no secret);
+/// `forged-inviter` (the owner signed the invitation, which claims Alice sent
+/// it); `long-inviter` (Alice's nickname is 80 characters).
+pub fn invite_preview_fixture(kind: &str) -> InviteFixture {
+    use river_core::room_state::privacy::PrivacyMode;
+    let private = kind == "private" || kind == "private-nosecret";
+    let secret = [0x77u8; 32];
+    let seal = |text: &str| {
+        if private {
+            crate::util::ecies::seal_bytes(text.as_bytes(), &secret, 1)
+        } else {
+            SealedBytes::public(text.as_bytes().to_vec())
+        }
+    };
+    let owner_sk = SigningKey::from_bytes(&[0x5c; 32]);
+    let owner_vk = owner_sk.verifying_key();
+    let owner_id = MemberId::from(&owner_vk);
+    let room_name = if private {
+        "Quiet Corner"
+    } else {
+        "Freenet Official"
+    };
+    let mut state = ChatRoomStateV1::default();
+    let mut config = Configuration::default();
+    config.display = RoomDisplayMetadata {
+        name: seal(room_name),
+        description: None,
+    };
+    config.owner_member_id = owner_id;
+    if private {
+        config.privacy_mode = PrivacyMode::Private;
+    }
+    state.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+    let named = |sk: &SigningKey, name: &str| {
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: MemberId::from(&sk.verifying_key()),
+                version: 0,
+                preferred_nickname: seal(name),
+                deputies: Vec::new(),
+                kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
+            },
+            sk,
+        )
+    };
+    state
+        .member_info
+        .member_info
+        .push(named(&owner_sk, "Olive"));
+    let alice_sk = SigningKey::from_bytes(&[0x5d; 32]);
+    let alice_id = MemberId::from(&alice_sk.verifying_key());
+    // 77 members besides the owner: 78 in all, as the Official room has.
+    for i in 0..77u8 {
+        let sk = if i == 0 {
+            alice_sk.clone()
+        } else {
+            SigningKey::from_bytes(&[i.wrapping_add(0x80); 32])
+        };
+        state.members.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_id,
+                invited_by: owner_id,
+                member_vk: sk.verifying_key(),
+            },
+            &owner_sk,
+        ));
+    }
+    let alice_name = if kind == "long-inviter" {
+        "Alexandria ".repeat(8)
+    } else {
+        "Alice".to_string()
+    };
+    state
+        .member_info
+        .member_info
+        .push(named(&alice_sk, alice_name.trim()));
+    let invitee_sk =
+        SigningKey::from_bytes(&[if kind == "forged-inviter" { 0x5f } else { 0x5e }; 32]);
+    // The forged invitation is signed by the owner, then edited to claim
+    // Alice (`AuthorizedMember::new` refuses a claim that is not the signer's).
+    let forged = kind == "forged-inviter";
+    let mut invitee = AuthorizedMember::new(
+        Member {
+            owner_member_id: owner_id,
+            invited_by: if forged { owner_id } else { alice_id },
+            member_vk: invitee_sk.verifying_key(),
+        },
+        if forged { &owner_sk } else { &alice_sk },
+    );
+    if forged {
+        invitee.member.invited_by = alice_id;
+    }
+    InviteFixture {
+        invitation: crate::components::members::Invitation {
+            room: owner_vk,
+            invitee_signing_key: invitee_sk,
+            invitee,
+            room_secrets: if kind == "private" {
+                vec![(1, secret)]
+            } else {
+                Vec::new()
+            },
+        },
+        state,
+        title: match kind {
+            "forged-inviter" => format!("You have been invited to {room_name} (78\u{a0}members)"),
+            "long-inviter" => format!(
+                "{}\u{2026} invited you to {room_name} (78\u{a0}members)",
+                alice_name.trim().chars().take(23).collect::<String>()
+            ),
+            _ => format!("Alice invited you to {room_name} (78\u{a0}members)"),
+        },
+    }
+}
+
 /// The handle the no-sync fixture resolver answers with another room's key.
 #[cfg(feature = "no-sync")]
 pub const MISMATCH_HANDLE: [u8; 16] = [0xEE; 16];

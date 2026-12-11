@@ -149,8 +149,11 @@ test.describe("Invitation flow under gateway-style sandboxed iframe (#217)", () 
     // 1. First load: the modal must appear for the fresh invite.
     await expect(modalHeading(frame)).toBeVisible({ timeout: 15_000 });
     await expect(
-      frame.getByText("You have been invited to join a new room.")
-    ).toBeVisible();
+      frame.getByTestId("receive-invitation-title")
+    ).toHaveText(
+      // The fallback until the room is read, or the named form after.
+      /^(You have been invited to a room\.|.+ invited you to .+|You have been invited to .+ \(.+\))$/
+    );
 
     // The top-level hash starts clean — nothing processed yet.
     expect(await page.evaluate(() => window.__shellHash)).toBe("");

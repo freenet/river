@@ -43,6 +43,12 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsValue;
 
 thread_local! {
+    /// The fixture room the invitation dialog's lookup is answered with.
+    static INVITE_FIXTURE: std::cell::RefCell<Option<(freenet_stdlib::prelude::ContractInstanceId, river_core::room_state::ChatRoomStateV1)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
     /// Message group renders since `takeMessageGroupRenders` last read them.
     static MESSAGE_GROUP_RENDERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FORGE_NEXT_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1045,6 +1051,58 @@ pub fn install_test_hooks() {
         "resolverLookups",
         Closure::<dyn FnMut() -> u32>::new(move || crate::short_resolve::lookups_sent())
             .into_js_value(),
+    );
+
+    // The invitation dialog's room lookup, without a network. `presentInviteFixture`
+    // opens the dialog on an invitation to a fixture room ("public", "private",
+    // "private-nosecret") and returns the title it shows once the room is read;
+    // the lookup then waits until a test answers it.
+    set_hook(
+        "presentInviteFixture",
+        Closure::<dyn FnMut(String) -> String>::new(move |kind: String| {
+            let fixture = crate::example_data::invite_preview_fixture(&kind);
+            let title = fixture.title.clone();
+            let invitation = fixture.invitation;
+            let id = *crate::util::owner_vk_to_contract_key(&invitation.room).id();
+            INVITE_FIXTURE.with(|s| *s.borrow_mut() = Some((id, fixture.state)));
+            crate::util::defer(move || {
+                *crate::components::room_list::receive_invitation_modal::PRESENT_INVITATION_REQUEST
+                    .write() = Some(invitation);
+            });
+            title
+        })
+        .into_js_value(),
+    );
+    // The network answers the dialog's lookup with the fixture room.
+    set_hook(
+        "deliverInvitePreview",
+        Closure::<dyn FnMut() -> bool>::new(move || {
+            let Some((id, state)) = INVITE_FIXTURE.with(|s| s.borrow().clone()) else {
+                return false;
+            };
+            let bytes = crate::util::to_cbor_vec(&state);
+            crate::invite_preview::deliver_state(&id, &bytes)
+        })
+        .into_js_value(),
+    );
+    // The network has no such room.
+    set_hook(
+        "failInvitePreview",
+        Closure::<dyn FnMut() -> bool>::new(move || {
+            let Some((id, _)) = INVITE_FIXTURE.with(|s| s.borrow().clone()) else {
+                return false;
+            };
+            crate::invite_preview::deliver_not_found(&id)
+        })
+        .into_js_value(),
+    );
+    // The lookup times out.
+    set_hook(
+        "expireInvitePreview",
+        Closure::<dyn FnMut() -> bool>::new(move || {
+            crate::invite_preview::expire_current_for_test()
+        })
+        .into_js_value(),
     );
 
     // Follow a short link (base58 handle) inside the page, without closing the current viewer.

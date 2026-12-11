@@ -14,6 +14,7 @@ mod discover_view;
 #[cfg(feature = "example-data")]
 mod example_data;
 mod fonts;
+mod invite_preview;
 mod invite_qr;
 mod invites;
 mod modal_a11y;
