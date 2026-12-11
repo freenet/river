@@ -102,7 +102,8 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   // No dialog. With no Undo window, signed at once (no Undo offered), then
   // "sponsoring" until the network answers.
   await expect(page.getByTestId("toast-action")).toHaveCount(0);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
+  // The attempt runs in a deferred task after the click, so poll for it.
+  await expect.poll(() => callRiverTest(page, "sponsorAttempts")).toBe(1);
   await expect(page.locator('[role="dialog"]')).toHaveCount(0);
   await expectSponsored(page, id);
   const pending = prompt(page).getByTestId("newcomer-waiting-sponsor");
@@ -232,7 +233,7 @@ test("on a touch screen a tap on the marker, or just above it, sponsors and open
   await expect(marker).toHaveAttribute("data-sponsor-state", "pending");
   await expect(page.getByTestId("mobile-message-sheet")).toBeHidden();
   await expect(page.locator('[role="dialog"]:visible')).toHaveCount(0);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
+  await expect.poll(() => callRiverTest(page, "sponsorAttempts")).toBe(1);
   await expect(badge).toHaveCount(0);
 });
 
@@ -323,10 +324,9 @@ test("the second click of a double click on the Undo marker does not undo", asyn
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   await openMembers(page);
   const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
-  await marker.click();
-  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
-  // A click whose detail is 2: the second of a double click, on the Undo marker.
-  await marker.click({ clickCount: 2 });
+  // A double click on Sponsor: the first click (detail 1) sponsors and turns
+  // the marker into Undo; the second (detail 2) lands on Undo and is ignored.
+  await marker.dblclick();
   await page.waitForTimeout(300);
   await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
   await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
