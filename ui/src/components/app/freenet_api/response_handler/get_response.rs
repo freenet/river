@@ -54,15 +54,13 @@ pub async fn handle_get_response(
         return Ok(());
     }
 
-    // A public room opened by `?room=` link (freenet/river#513): viewed
-    // read-only, never one of the user's rooms.
-    if crate::public_room::deliver_state(key.id(), &state) {
-        return Ok(());
-    }
-
-    // The room an open invitation dialog names: looked up for its name only,
-    // never one of the user's rooms.
-    if crate::invite_preview::deliver_state(key.id(), &state) {
+    // The room an open invitation dialog names (it only reads the answer),
+    // and a public room opened by `?room=` link (freenet/river#513), viewed
+    // read-only: neither is one of the user's rooms. Both are offered the
+    // answer, because the viewer may be showing the very room the dialog is
+    // about; stopping at the first claim would starve the other.
+    let preview_took = crate::invite_preview::deliver_state(key.id(), &state);
+    if crate::public_room::deliver_state(key.id(), &state) || preview_took {
         return Ok(());
     }
 
@@ -1513,10 +1511,10 @@ pub async fn handle_get_not_found(instance_id: ContractInstanceId) {
     if crate::short_resolve::deliver_not_found(&instance_id) {
         return;
     }
-    if crate::public_room::deliver_not_found(&instance_id) {
-        return;
-    }
-    if crate::invite_preview::deliver_not_found(&instance_id) {
+    // Offered to the dialog's lookup and the read-only viewer alike (see
+    // `handle_get_response`).
+    let preview_took = crate::invite_preview::deliver_not_found(&instance_id);
+    if crate::public_room::deliver_not_found(&instance_id) || preview_took {
         return;
     }
     if crate::discover_index::deliver_not_found(&instance_id) {

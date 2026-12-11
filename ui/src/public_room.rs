@@ -555,29 +555,47 @@ pub fn route(
     }
 }
 
-/// Whether the contract is one of the user's own rooms, or about to be. A
-/// contended signal counts as "ours": not claiming is the safe error.
-pub(crate) fn is_ours(owner_vk: &VerifyingKey, id: &ContractInstanceId) -> bool {
+/// Whether a contract is one of the user's own rooms, or about to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OursState {
+    Yes,
+    No,
+    /// A signal could not be read (contended): not known either way.
+    Busy,
+}
+
+/// [`OursState`] of the contract: in `ROOMS`, `PENDING_INVITES` or `SYNC_INFO`.
+pub(crate) fn ours_state(owner_vk: &VerifyingKey, id: &ContractInstanceId) -> OursState {
     use crate::components::app::sync_info::SYNC_INFO;
     use crate::components::app::{PENDING_INVITES, ROOMS};
     let Ok(rooms) = ROOMS.try_read() else {
-        return true;
+        return OursState::Busy;
     };
     if rooms.map.contains_key(owner_vk) {
-        return true;
+        return OursState::Yes;
     }
     drop(rooms);
     let Ok(pending) = PENDING_INVITES.try_read() else {
-        return true;
+        return OursState::Busy;
     };
     if pending.map.contains_key(owner_vk) {
-        return true;
+        return OursState::Yes;
     }
     drop(pending);
     let Ok(sync) = SYNC_INFO.try_read() else {
-        return true;
+        return OursState::Busy;
     };
-    sync.get_owner_vk_for_instance_id(id).is_some()
+    if sync.get_owner_vk_for_instance_id(id).is_some() {
+        OursState::Yes
+    } else {
+        OursState::No
+    }
+}
+
+/// Whether the contract is one of the user's own rooms, or about to be. A
+/// contended signal counts as "ours": not claiming is the safe error.
+pub(crate) fn is_ours(owner_vk: &VerifyingKey, id: &ContractInstanceId) -> bool {
+    ours_state(owner_vk, id) != OursState::No
 }
 
 /// Record a new status: the mirror at once, the signal in a deferred write.

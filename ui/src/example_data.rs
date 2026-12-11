@@ -403,10 +403,12 @@ pub struct InviteFixture {
 /// An invitation to a 78-member room whose inviter is called Alice, and the
 /// room's state, for the invitation dialog's tests. `kind`: `public`;
 /// `private` (the room name and nicknames are sealed, and the invitation
-/// carries the secret); `private-nosecret` (the same room, no secret).
+/// carries the secret); `private-nosecret` (the same room, no secret);
+/// `forged-inviter` (the owner signed the invitation, which claims Alice sent
+/// it); `long-inviter` (Alice's nickname is 80 characters).
 pub fn invite_preview_fixture(kind: &str) -> InviteFixture {
     use river_core::room_state::privacy::PrivacyMode;
-    let private = kind != "public";
+    let private = kind == "private" || kind == "private-nosecret";
     let secret = [0x77u8; 32];
     let seal = |text: &str| {
         if private {
@@ -468,19 +470,31 @@ pub fn invite_preview_fixture(kind: &str) -> InviteFixture {
             &owner_sk,
         ));
     }
+    let alice_name = if kind == "long-inviter" {
+        "Alexandria ".repeat(8)
+    } else {
+        "Alice".to_string()
+    };
     state
         .member_info
         .member_info
-        .push(named(&alice_sk, "Alice"));
-    let invitee_sk = SigningKey::from_bytes(&[0x5e; 32]);
-    let invitee = AuthorizedMember::new(
+        .push(named(&alice_sk, alice_name.trim()));
+    let invitee_sk =
+        SigningKey::from_bytes(&[if kind == "forged-inviter" { 0x5f } else { 0x5e }; 32]);
+    // The forged invitation is signed by the owner, then edited to claim
+    // Alice (`AuthorizedMember::new` refuses a claim that is not the signer's).
+    let forged = kind == "forged-inviter";
+    let mut invitee = AuthorizedMember::new(
         Member {
             owner_member_id: owner_id,
-            invited_by: alice_id,
+            invited_by: if forged { owner_id } else { alice_id },
             member_vk: invitee_sk.verifying_key(),
         },
-        &alice_sk,
+        if forged { &owner_sk } else { &alice_sk },
     );
+    if forged {
+        invitee.member.invited_by = alice_id;
+    }
     InviteFixture {
         invitation: crate::components::members::Invitation {
             room: owner_vk,
@@ -493,7 +507,14 @@ pub fn invite_preview_fixture(kind: &str) -> InviteFixture {
             },
         },
         state,
-        title: format!("Alice invited you to {room_name} (78 members)"),
+        title: match kind {
+            "forged-inviter" => format!("You have been invited to {room_name} (78\u{a0}members)"),
+            "long-inviter" => format!(
+                "{}\u{2026} invited you to {room_name} (78\u{a0}members)",
+                alice_name.trim().chars().take(23).collect::<String>()
+            ),
+            _ => format!("Alice invited you to {room_name} (78\u{a0}members)"),
+        },
     }
 }
 

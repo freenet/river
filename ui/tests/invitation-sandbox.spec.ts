@@ -150,7 +150,10 @@ test.describe("Invitation flow under gateway-style sandboxed iframe (#217)", () 
     await expect(modalHeading(frame)).toBeVisible({ timeout: 15_000 });
     await expect(
       frame.getByTestId("receive-invitation-title")
-    ).toBeVisible();
+    ).toHaveText(
+      // The fallback until the room is read, or the named form after.
+      /^(You have been invited to a room\.|.+ invited you to .+|You have been invited to .+ \(.+\))$/
+    );
 
     // The top-level hash starts clean — nothing processed yet.
     expect(await page.evaluate(() => window.__shellHash)).toBe("");

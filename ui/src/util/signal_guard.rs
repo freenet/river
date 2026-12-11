@@ -199,6 +199,10 @@ mod tests {
             "message_input.rs failed send taken back",
             include_str!("../components/conversation/message_input.rs"),
         ),
+        (
+            "receive_invitation_modal.rs room lookup",
+            include_str!("../components/room_list/receive_invitation_modal.rs"),
+        ),
     ];
 
     /// Body of each `<prefix>(...)` call (e.g. `use_memo(` or `use_effect(`),
@@ -330,18 +334,19 @@ mod tests {
 
     #[test]
     fn every_fallible_effect_anchors_before_its_first_try_read_and_nudges() {
-        // 15 effects across six files; app.rs has 5, dm_thread_modal.rs 2 (the
+        // 16 effects across seven files; app.rs has 5, dm_thread_modal.rs 2 (the
         // DM_DRAFT merge and the DM read rule), members.rs 2 (ExportIdentityModal,
         // and ImportIdentityModal's stall clock, freenet/river#1219), conversation.rs 4
         // (the room read rule's foreground re-check, the two description
         // overflow effects from freenet/river#718, and the member-panel
         // toggle's reading-row restore), toast.rs 1 (the banner-clearance
-        // effect), message_input.rs 1 (a failed send taken back as the draft).
+        // effect), message_input.rs 1 (a failed send taken back as the draft),
+        // receive_invitation_modal.rs 1 (the invitation dialog's room lookup).
         assert_fallible_hooks_are_guarded(
             GUARDED_EFFECT_SITES,
             "use_effect(",
             "freenet/river#559",
-            15,
+            16,
         );
     }
 

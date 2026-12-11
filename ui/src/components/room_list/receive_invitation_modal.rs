@@ -1250,29 +1250,40 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
 
     rsx! {
         {
-            let preview = crate::invite_preview::preview_for(&inv.room);
+            let preview = crate::invite_preview::preview_for(&inv);
             let title = crate::invite_preview::title_text(&preview);
             let detail = crate::invite_preview::detail_text(&preview);
             rsx! {
-                // Both lines keep their height in every state, so the buttons
-                // below do not move when the details arrive.
-                p {
-                    "data-testid": "receive-invitation-title",
-                    "aria-live": "polite",
-                    title: "{title}",
-                    class: "text-[15px] text-text mb-1 min-h-[2.75rem] leading-snug line-clamp-2 break-words",
-                    "{title}"
-                }
-                p {
-                    "data-testid": "receive-invitation-detail",
-                    class: "text-[13px] text-text-muted mb-3 min-h-[1.25rem]",
-                    "{detail}"
+                // One grid cell holds the live text and an invisible copy of the
+                // longest fallback, so the block is as tall as its tallest state
+                // at any width and the buttons below never move.
+                div { class: "grid mb-2",
+                    div {
+                        "aria-hidden": "true",
+                        class: "invisible col-start-1 row-start-1 pointer-events-none",
+                        p { class: "text-[15px] leading-snug mb-1", "{crate::invite_preview::FALLBACK_TITLE}" }
+                        p { class: "text-[13px]", "{crate::invite_preview::UNAVAILABLE_TEXT}" }
+                    }
+                    div { class: "col-start-1 row-start-1",
+                        p {
+                            "data-testid": "receive-invitation-title",
+                            "aria-live": "polite",
+                            title: "{title}",
+                            class: "text-[15px] text-text mb-1 leading-snug line-clamp-2 break-words",
+                            "{title}"
+                        }
+                        p {
+                            "data-testid": "receive-invitation-detail",
+                            class: "text-[13px] text-text-muted",
+                            "{detail}"
+                        }
+                    }
                 }
             }
         }
         p {
             "data-testid": "receive-invitation-visibility-note",
-            class: "text-[13px] text-text-muted mb-2",
+            class: "text-[13px] font-medium text-text mb-3",
             "{crate::invite_preview::VISIBILITY_NOTE}"
         }
         p { class: "text-[13px] text-text-muted mb-4",

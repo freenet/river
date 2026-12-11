@@ -58,7 +58,7 @@ type RiverTestHooks = {
   // Follow a short link (base58 handle) inside the page, as a link followed in place would, without closing the viewer.
   viewShortLink(handle: string): void;
   // Opens the invitation dialog on an invitation to a fixture room ("public", "private" with the secret in the invitation, "private-nosecret"), and returns the title the dialog shows once the room is read. The room lookup then waits for deliverInvitePreview, failInvitePreview or expireInvitePreview.
-  presentInviteFixture(kind: "public" | "private" | "private-nosecret"): string;
+  presentInviteFixture(kind: "public" | "private" | "private-nosecret" | "forged-inviter" | "long-inviter"): string;
   // The network answers the dialog's lookup with the fixture room; false if nothing was waiting.
   deliverInvitePreview(): boolean;
   // The network has no such room; false if nothing was waiting.
