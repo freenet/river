@@ -1225,8 +1225,9 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     };
     let dark = st::is_dark();
     let mut list = col().key("member-list");
-    // Newcomers waiting for a sponsor, at the top, for a viewer who can sponsor them.
-    if !searching && let Some(prompt) = super::newcomer_sponsor::prompt(room, p) {
+    // Newcomers waiting for a sponsor, at the top, for a viewer who can sponsor them; kept while
+    // the member search is open, as the web UI keeps it.
+    if let Some(prompt) = super::newcomer_sponsor::prompt(room, p) {
         list = list.child(prompt);
     }
     if rows.is_empty() {

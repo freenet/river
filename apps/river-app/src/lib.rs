@@ -881,6 +881,11 @@ impl RiverApp {
             return popup_dismissed;
         }
         let now = std::time::Instant::now();
+        // A sponsorship whose Undo window ended goes out now; wake for the next one.
+        let (sponsored, wait) = self.chat.sponsor_tick(now);
+        if let Some(wait) = wait {
+            tx.wake_after(wait);
+        }
         self.flush_held(now);
         if let Some(wait) = self.limiter.next_due(now) {
             tx.wake_after(wait);
@@ -895,7 +900,7 @@ impl RiverApp {
             self.reported_unread = Some(unread);
             self.notifier.set_unread(unread);
         }
-        popup_dismissed
+        popup_dismissed || sponsored
     }
 
     /// What the tray menu lists besides the connection and the total: rows that add up to the
@@ -2814,6 +2819,32 @@ pub const SCENES: &[Scene] = &[
     ("chat-sponsor-inert", |s| {
         sponsor_scene(s, || chat::model::NewcomerMark::Inert)
     }),
+    // A press in its Undo window: the marker on its way, and "Sponsoring NAME…" with Undo
+    // above the composer. Nothing is signed or sent yet.
+    ("chat-sponsor-undo", |s| {
+        sponsor_scene(s, || chat::model::NewcomerMark::Sponsor);
+        let first = s
+            .chat
+            .room()
+            .and_then(|r| r.newcomers.first())
+            .map(|n| n.full_id);
+        if let Some(id) = first {
+            s.chat.sponsor(id);
+        }
+    }),
+    // A sponsorship the node took and the room kept: one muted line above the composer.
+    ("chat-sponsored", |s| {
+        sponsor_scene(s, || chat::model::NewcomerMark::Sponsor);
+        s.chat.edit_rooms(|rooms| {
+            rooms[0].newcomers.retain(|n| n.name != "Quill");
+            rooms[0].notices.push(chat::model::Notice {
+                entry: 1,
+                text: "Sponsored Quill.".into(),
+                retry: false,
+                info: true,
+            });
+        });
+    }),
     // A deputy's info dialog: the Deputy tag and who appointed them. In the example room Jonas
     // is the owner's deputy, so the author line and the members list show him too.
     ("chat-deputy", |s| {
@@ -2966,6 +2997,7 @@ pub const SCENES: &[Scene] = &[
                            contract rejected the update."
                         .into(),
                     retry: true,
+                    info: false,
                 });
             },
             |c| c.close_member(),

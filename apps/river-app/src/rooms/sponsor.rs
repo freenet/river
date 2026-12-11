@@ -6,36 +6,42 @@
 //! member, holding their key here) the marker is the Sponsor control: one press signs an
 //! ordinary member record for the newcomer's key, invited by the viewer, and the outbox sends
 //! it ([`super::outbox::Action::Sponsor`]). Who may sponsor whom and the delta are
-//! `river_core::room_state::admission::sponsor`, the code riverctl and the web UI call.
+//! `river_core::room_state::admission::sponsor`, the code the web UI calls.
 
 use super::room::LiveRoom;
 use crate::chat::model::{Newcomer, NewcomerMark};
 use river_core::room_state::ChatRoomStateV1Delta;
-use river_core::room_state::admission::sponsor::{self, SponsorOffer, SponsorRefusal};
+use river_core::room_state::admission::sponsor::{self, SponsorOffer};
 use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
+use std::collections::HashSet;
 
 /// The room's newcomers in its order, each with what its marker does for this viewer.
 /// `name` gives each one's shown name.
+///
+/// Listed as the web UI's `newcomers_of` lists them (not the owner, not a member, not banned
+/// as a newcomer). Who gets a Sponsor marker is river-core's shared `sponsor_offer` and
+/// `sponsorable_newcomers`, the rule the web UI applies: a newcomer it does not offer (banned
+/// as a member, or two entries under one id) keeps a plain marker, and a full room makes the
+/// marker say why only for those it would otherwise offer.
 pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newcomer> {
     let state = &room.stored.room_state;
     let owner = &room.stored.owner_vk;
     // A viewer without the private half of their key here cannot sign one.
     let reader = room.stored.self_sk.as_ref().map(|sk| sk.verifying_key());
     let offer = sponsor::sponsor_offer(state, owner, reader.as_ref());
-    let (sponsorable, full): (Vec<MemberId>, Option<(usize, usize)>) = match &offer {
-        SponsorOffer::Sponsor(n) => (n.iter().map(|n| n.id).collect(), None),
-        SponsorOffer::RoomNearlyFull { held, max } => (Vec::new(), Some((*held, *max))),
-        SponsorOffer::NotASponsor => (Vec::new(), None),
-    };
+    let eligible: HashSet<MemberId> = sponsor::sponsorable_newcomers(state, owner)
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
     let owner_id = MemberId::from(owner);
     let members = state.members.members_by_member_id();
-    let banned: std::collections::HashSet<MemberId> = state
+    let banned: HashSet<MemberId> = state
         .provisional
         .bans
         .iter()
         .map(|b| b.ban.target)
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     state
         .provisional
         .entries
@@ -48,35 +54,39 @@ pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newc
             uid: id.to_string(),
             full_id: id.0.0,
             name: name(id),
-            mark: if sponsorable.contains(&id) {
-                NewcomerMark::Sponsor
-            } else if let Some((held, max)) = full {
-                NewcomerMark::NearlyFull { held, max }
-            } else {
-                NewcomerMark::Inert
+            mark: match &offer {
+                SponsorOffer::Sponsor(_) if eligible.contains(&id) => NewcomerMark::Sponsor,
+                SponsorOffer::RoomNearlyFull { held, max } if eligible.contains(&id) => {
+                    NewcomerMark::NearlyFull {
+                        held: *held,
+                        max: *max,
+                    }
+                }
+                _ => NewcomerMark::Inert,
             },
         })
         .collect()
 }
 
-/// Why a sponsorship is not sent, in the app's words.
-pub fn refusal_text(why: &SponsorRefusal) -> String {
-    match why {
-        SponsorRefusal::NotASponsor => {
-            "Only the room's owner or a member can sponsor a newcomer.".into()
-        }
-        SponsorRefusal::NotANewcomer(_) => "They are no longer a newcomer.".into(),
-        SponsorRefusal::Banned(_) => "They are banned.".into(),
-        SponsorRefusal::NoSingleKey(_) | SponsorRefusal::KeyMismatch(_) => {
-            "Their newcomer entry is ambiguous.".into()
-        }
-        SponsorRefusal::RoomNearlyFull { held, max } => nearly_full(*held, *max),
-    }
+/// Whether `target` is still a newcomer here that a sponsorship could be about: a provisional
+/// entry with no member record, not the owner and banned in neither list.
+pub fn still_newcomer(room: &LiveRoom, target: MemberId) -> bool {
+    let state = &room.stored.room_state;
+    target != MemberId::from(&room.stored.owner_vk)
+        && !state.members.members_by_member_id().contains_key(&target)
+        && !sponsor::is_banned(state, target)
+        && state
+            .provisional
+            .entries
+            .iter()
+            .any(|e| e.member_id() == target)
 }
 
-/// Why nobody can be sponsored in a room this full.
-pub fn nearly_full(held: usize, max: usize) -> String {
-    format!("The room is nearly full ({held} of {max} members), so new members can't be sponsored.")
+/// Whether a sponsorship of `target` has nothing left to do: they are a member now (by our
+/// record or another member's) or banned.
+pub fn settled(room: &LiveRoom, target: MemberId) -> bool {
+    let state = &room.stored.room_state;
+    state.members.members_by_member_id().contains_key(&target) || sponsor::is_banned(state, target)
 }
 
 /// The signed member record sponsoring `target`, against the room as it is now.
@@ -94,7 +104,7 @@ pub fn build(room: &LiveRoom, target: MemberId) -> Result<AuthorizedMember, Stri
         target,
         None,
     )
-    .map_err(|why| refusal_text(&why))?;
+    .map_err(|why| why.to_string())?;
     let delta = sponsor::sponsor_delta(owner, sk, vk);
     delta
         .members
@@ -120,6 +130,17 @@ pub fn held_in(room: &LiveRoom, record: &AuthorizedMember) -> bool {
         .members_by_member_id()
         .get(&record.member.id())
         .is_some_and(|m| m.member.member_vk == record.member.member_vk)
+}
+
+/// Whether `room` holds `record` itself as the newcomer's member record: our sponsorship, not
+/// another member's of the same key.
+pub fn ours_in(room: &LiveRoom, record: &AuthorizedMember) -> bool {
+    room.stored
+        .room_state
+        .members
+        .members_by_member_id()
+        .get(&record.member.id())
+        .is_some_and(|m| *m == record)
 }
 
 /// `room` with `record` applied, or why the room would not take it.

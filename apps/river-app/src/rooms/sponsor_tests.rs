@@ -163,7 +163,20 @@ fn one_press_sends_one_member_record_the_contract_takes() {
     );
     assert!(next(&mut o, &room).is_none(), "one at a time");
     assert!(o.answered(&mut room, Ok(())));
-    assert!(o.is_empty(), "taken and held: done");
+    // Taken and held: done, and said in one line of information, nothing to retry.
+    let view = o.view(&room, &minutes);
+    assert_eq!(view.notices.len(), 1, "{:?}", view.notices);
+    assert_eq!(view.notices[0].text, "Sponsored Nell.");
+    assert!(view.notices[0].info);
+    assert!(!view.notices[0].retry);
+    assert!(next(&mut o, &room).is_none(), "the notice sends nothing");
+    assert!(o.command(
+        &room,
+        Action::Discard {
+            entry: view.notices[0].entry
+        }
+    ));
+    assert!(o.is_empty(), "dismissed");
     let view = o.view(&room, &minutes);
     assert!(view.newcomers.is_empty(), "a member now, not a newcomer");
     assert!(view.members.iter().any(|m| m.nickname == "Nell"));
@@ -251,4 +264,161 @@ fn a_newcomer_cannot_sponsor() {
     let view = o.view(&room, &minutes);
     assert_eq!(view.notices.len(), 1, "{:?}", view.notices);
     assert!(view.notices[0].text.starts_with("Your sponsorship"));
+}
+
+/// A ban of `who` by the owner, in the room's member `bans` (not the newcomer bans).
+fn ban_in_room_bans(w: &World, room: &mut LiveRoom, who: &SigningKey) {
+    room.stored
+        .room_state
+        .bans
+        .0
+        .push(river_core::room_state::ban::AuthorizedUserBan::new(
+            river_core::room_state::ban::UserBan {
+                owner_member_id: id(w.owner()),
+                banned_at: at(TIME).into(),
+                banned_user: id(who),
+            },
+            id(w.owner()),
+            w.owner(),
+        ));
+}
+
+/// Ann's sponsorship of the newcomer's key, reaching the room before ours.
+fn sponsored_by_ann(w: &World, room: &mut LiveRoom) {
+    let theirs = AuthorizedMember::new(
+        Member {
+            owner_member_id: id(w.owner()),
+            invited_by: id(&w.ann),
+            member_vk: newcomer().verifying_key(),
+        },
+        &w.ann,
+    );
+    room.apply_delta(super::delta(&theirs)).unwrap();
+}
+
+#[test]
+fn a_newcomer_banned_in_the_rooms_bans_is_not_offered_sponsor() {
+    let w = World::new();
+    let mut o = outbox();
+    for viewer in [w.owner(), &w.ann] {
+        let mut room = w.room(open_state(&w, 200), viewer);
+        assert_eq!(
+            mark(&o, &room),
+            Some(NewcomerMark::Sponsor),
+            "before the ban"
+        );
+        ban_in_room_bans(&w, &mut room, &newcomer());
+        // Still listed as the web UI lists newcomers, but the marker does nothing.
+        assert_eq!(mark(&o, &room), Some(NewcomerMark::Inert));
+        assert!(o.command(&room, sponsor(&newcomer())));
+        assert!(next(&mut o, &room).is_none(), "nothing goes out");
+    }
+    // A room nearly full does not say "nearly full" about someone it would never offer.
+    let mut room = w.room(open_state(&w, 5), w.owner());
+    ban_in_room_bans(&w, &mut room, &newcomer());
+    assert_eq!(mark(&o, &room), Some(NewcomerMark::Inert));
+}
+
+/// A refused sponsorship whose newcomer is no newcomer any more by the time it is looked at
+/// again: no "SPONSOR AGAIN" chip, and the entry is settled once the room shows it.
+fn a_failed_sponsorship_is_dropped_once(change: fn(&World, &mut LiveRoom)) {
+    let w = World::new();
+    let mut room = w.room(open_state(&w, 200), w.owner());
+    let mut o = outbox();
+    o.command(&room, sponsor(&newcomer()));
+    next(&mut o, &room).unwrap();
+    o.answered(&mut room, Err("no".into()));
+    assert!(matches!(
+        mark(&o, &room),
+        Some(NewcomerMark::Sponsoring(p)) if p.failed.is_some()
+    ));
+    change(&w, &mut room);
+    // Shown at once: no chip, whatever the entry says (a banned newcomer keeps a plain one).
+    let plain =
+        |o: &Outbox, room: &LiveRoom| matches!(mark(o, room), None | Some(NewcomerMark::Inert));
+    assert!(plain(&o, &room), "no SPONSOR AGAIN for a non-newcomer");
+    // A Retry builds it again into a refusal, and the room's next look settles it.
+    let entry = o.view(&room, &minutes).notices[0].entry;
+    o.command(&room, Action::Retry { entry });
+    assert!(plain(&o, &room));
+    let mut changed = false;
+    assert!(o.next_update(&room, Instant::now(), &mut changed).is_none());
+    assert!(changed);
+    assert!(o.is_empty(), "settled, not a failure to retry");
+    assert!(o.view(&room, &minutes).notices.is_empty());
+    // And reconcile settles one that is only refused.
+    let mut room = w.room(open_state(&w, 200), w.owner());
+    let mut o = outbox();
+    o.command(&room, sponsor(&newcomer()));
+    next(&mut o, &room).unwrap();
+    o.answered(&mut room, Err("no".into()));
+    change(&w, &mut room);
+    assert!(o.reconcile(&mut room));
+    assert!(o.is_empty(), "settled by reconcile");
+}
+
+#[test]
+fn a_failed_sponsorship_of_someone_banned_since_is_dropped() {
+    a_failed_sponsorship_is_dropped_once(|w, room| ban_in_room_bans(w, room, &newcomer()));
+}
+
+#[test]
+fn a_failed_sponsorship_of_someone_another_member_sponsored_is_dropped() {
+    a_failed_sponsorship_is_dropped_once(sponsored_by_ann);
+}
+
+#[test]
+fn our_sponsorship_the_network_brings_in_before_the_answer_says_so_once() {
+    let w = World::new();
+    let mut room = w.room(open_state(&w, 200), w.owner());
+    let mut o = outbox();
+    o.command(&room, sponsor(&newcomer()));
+    let delta = next(&mut o, &room).unwrap();
+    // Our record reaches the room through the network before the node's answer.
+    room.apply_delta(delta).unwrap();
+    assert!(o.reconcile(&mut room));
+    let notices = o.view(&room, &minutes).notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, "Sponsored Nell.");
+    assert!(notices[0].info);
+    // The answer that follows says nothing twice.
+    o.answered(&mut room, Ok(()));
+    assert_eq!(o.view(&room, &minutes).notices.len(), 1);
+}
+
+#[test]
+fn a_sponsorship_taken_after_another_members_landed_does_not_claim_it() {
+    // Ours goes out; Ann's record of the same key reaches the room first; then the node takes
+    // ours. The room keeps Ann's, so "Sponsored Nell." is not said: it is said only for ours.
+    let w = World::new();
+    let mut room = w.room(open_state(&w, 200), w.owner());
+    let mut o = outbox();
+    o.command(&room, sponsor(&newcomer()));
+    next(&mut o, &room).unwrap();
+    sponsored_by_ann(&w, &mut room);
+    let anns = room
+        .stored
+        .room_state
+        .members
+        .members
+        .iter()
+        .find(|m| m.member.member_vk == newcomer().verifying_key())
+        .cloned()
+        .unwrap();
+    assert!(o.answered(&mut room, Ok(())));
+    let kept = room
+        .stored
+        .room_state
+        .members
+        .members
+        .iter()
+        .find(|m| m.member.member_vk == newcomer().verifying_key())
+        .cloned()
+        .unwrap();
+    // The room keeps the record it had (the contract does not replace a member's record).
+    assert!(kept == anns, "Ann's record is the room's");
+    let notices = o.view(&room, &minutes).notices;
+    assert!(notices.is_empty(), "nothing claims it: {notices:?}");
+    assert!(o.is_empty());
+    assert!(o.view(&room, &minutes).newcomers.is_empty());
 }

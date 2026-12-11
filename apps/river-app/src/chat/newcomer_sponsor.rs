@@ -2,13 +2,25 @@
 //! sponsor them, and the "newcomers waiting" prompt at the top of the members panel
 //! (freenet/river#1222). The web UI's `conversation/newcomer_sponsor.rs` and
 //! `members/newcomer_prompt.rs`, in the same words.
+//!
+//! A press is held for river-core's `SPONSOR_UNDO_WINDOW_MS` (5 s) with Undo, as the web UI
+//! holds it: the marker shows it on its way and a line above the composer says "Sponsoring
+//! NAME…" with Undo. Nothing is signed or handed to the outbox until the window ends, when one
+//! [`Action::Sponsor`] goes out (the outbox signs it as it sends). Undo, leaving the room, or
+//! quitting the app in the window cancels it with nothing signed or sent: the hold lives only
+//! in [`Chat`]'s memory, which is the safer side for an act that cannot be taken back.
 
+use std::time::{Duration, Instant};
+
+use river_core::room_state::admission::sponsor::{SPONSOR_UNDO_WINDOW_MS, nearly_full_text};
 use rune::{El, col, row};
 
-use super::model::{Newcomer, NewcomerMark, Room};
+use super::model::{Newcomer, NewcomerMark, Pending, Room};
 use super::style::{self as st, Palette};
 use super::view::label;
+use super::{Chat, Source};
 use crate::RiverApp;
+use crate::rooms::Action;
 
 /// What a plain marker says.
 pub const INERT_TOOLTIP: &str =
@@ -16,12 +28,13 @@ pub const INERT_TOOLTIP: &str =
 /// What the marker says when a press sponsors them.
 pub const SPONSOR_TOOLTIP: &str = "New: click to sponsor them as a full member";
 
+/// What the marker shows while a sponsorship is on its way: short, so the name beside it keeps
+/// its width.
+pub const SENDING: &str = "NEW · SENDING…";
+
 /// What a marker says when the room is too full to sponsor anyone.
 pub fn nearly_full_tooltip(held: usize, max: usize) -> String {
-    format!(
-        "New. The room is nearly full ({held} of {max} members), so new members can't be \
-         sponsored."
-    )
+    format!("New. {}", nearly_full_text(held, max))
 }
 
 /// What a marker says, as a tooltip and to assistive technology.
@@ -34,7 +47,7 @@ fn words(n: &Newcomer) -> (String, String) {
         }
         NewcomerMark::Sponsor => (
             SPONSOR_TOOLTIP.into(),
-            format!("Sponsor {}. {INERT_TOOLTIP}", n.name),
+            format!("Sponsor {} as a full member", n.name),
         ),
         NewcomerMark::Sponsoring(p) => match &p.failed {
             None => (
@@ -102,11 +115,10 @@ pub fn marker(room: &Room, full_id: i64, place: &str, p: &Palette) -> Option<El>
                     p.accent,
                 ))
         }
-        NewcomerMark::Sponsoring(_) => base.border(1.0, p.line_strong).child(label(
-            "NEW · SPONSORING…".to_owned(),
-            st::TAG,
-            p.text_muted,
-        )),
+        NewcomerMark::Sponsoring(_) => {
+            base.border(1.0, p.line_strong)
+                .child(label(SENDING.to_owned(), st::TAG, p.text_muted))
+        }
         _ => base.border(1.0, p.line_strong).child(label(
             "NEW".to_owned(),
             st::TAG,
@@ -170,10 +182,7 @@ pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
             .key("newcomers-waiting-heading"),
         );
     let help = match full {
-        Some((held, max)) => format!(
-            "The room is nearly full ({held} of {max} members), so new members can't be \
-             sponsored."
-        ),
+        Some((held, max)) => nearly_full_text(held, max),
         None => HELP.to_owned(),
     };
     c = c.child(
@@ -199,4 +208,188 @@ pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
         c = c.child(r);
     }
     Some(c)
+}
+
+/// How long a press waits for Undo before it is sent: the window every client uses.
+pub const UNDO_WINDOW: Duration = Duration::from_millis(SPONSOR_UNDO_WINDOW_MS);
+
+/// A sponsorship pressed and not sent yet.
+#[derive(Clone, Debug)]
+pub struct Hold {
+    /// The room's key.
+    room: String,
+    full_id: i64,
+    name: String,
+    /// When it goes out.
+    due: Instant,
+    /// The marker before the press, put back on Undo.
+    was: NewcomerMark,
+}
+
+/// What the marker shows while a sponsorship is held or on its way.
+fn on_its_way() -> NewcomerMark {
+    NewcomerMark::Sponsoring(Pending {
+        entry: 0,
+        failed: None,
+        retry: false,
+    })
+}
+
+impl Chat {
+    /// [`Chat::sponsor`] at `now`.
+    pub fn sponsor_at(&mut self, full_id: i64, now: Instant) {
+        let Some(room) = self.room() else {
+            return;
+        };
+        let Some(n) = room.newcomer(full_id) else {
+            return;
+        };
+        let offered = match &n.mark {
+            NewcomerMark::Sponsor => true,
+            NewcomerMark::Sponsoring(p) => p.failed.is_some(),
+            _ => false,
+        };
+        let key = room.key.clone();
+        let held = self
+            .sponsor_holds
+            .iter()
+            .any(|h| h.room == key && h.full_id == full_id);
+        if !offered || held {
+            return;
+        }
+        let (name, was) = (n.name.clone(), n.mark.clone());
+        match self.source {
+            Source::Example => {
+                if let Some(r) = self.room_mut() {
+                    r.newcomers.retain(|n| n.full_id != full_id);
+                }
+            }
+            Source::Node(_) => {
+                if self.sponsor_window.is_zero() {
+                    self.emit(key, Action::Sponsor { target: full_id });
+                } else {
+                    self.sponsor_holds.push(Hold {
+                        room: key,
+                        full_id,
+                        name,
+                        due: now + self.sponsor_window,
+                        was,
+                    });
+                }
+                // Shown as on its way at once, before the background answers with a view.
+                if let Some(n) = self
+                    .room_mut()
+                    .and_then(|r| r.newcomers.iter_mut().find(|n| n.full_id == full_id))
+                {
+                    n.mark = on_its_way();
+                }
+            }
+        }
+    }
+
+    /// Take back the held sponsorship of `full_id` in the room keyed `room`: nothing is sent.
+    pub fn undo_sponsor(&mut self, room: &str, full_id: i64) {
+        let Some(i) = self
+            .sponsor_holds
+            .iter()
+            .position(|h| h.room == room && h.full_id == full_id)
+        else {
+            return;
+        };
+        let hold = self.sponsor_holds.remove(i);
+        if let Some(n) = self
+            .rooms
+            .iter_mut()
+            .find(|r| r.key == room)
+            .and_then(|r| r.newcomers.iter_mut().find(|n| n.full_id == full_id))
+        {
+            n.mark = hold.was;
+        }
+        self.bump_rooms_rev();
+    }
+
+    /// Cancel every sponsorship held in the room keyed `room` (it is being left).
+    pub(super) fn cancel_sponsor_holds(&mut self, room: &str) {
+        self.sponsor_holds.retain(|h| h.room != room);
+    }
+
+    /// Send each held sponsorship whose window has ended at `now`, once. True when one went;
+    /// and how long until the next is due.
+    pub fn sponsor_tick(&mut self, now: Instant) -> (bool, Option<Duration>) {
+        let (due, wait): (Vec<Hold>, Vec<Hold>) = std::mem::take(&mut self.sponsor_holds)
+            .into_iter()
+            .partition(|h| h.due <= now);
+        self.sponsor_holds = wait;
+        let sent = !due.is_empty();
+        for h in due {
+            // A room no longer listed was left: nothing goes out.
+            if self.rooms.iter().any(|r| r.key == h.room) {
+                self.emit(h.room, Action::Sponsor { target: h.full_id });
+            }
+        }
+        let next = self
+            .sponsor_holds
+            .iter()
+            .map(|h| h.due.saturating_duration_since(now))
+            .min();
+        (sent, next)
+    }
+
+    /// After the rooms changed: a held sponsorship keeps its marker on its way, and one whose
+    /// room left the whole list, or whose newcomer is no newcomer any more, is dropped unsent.
+    pub(super) fn settle_sponsor_holds(&mut self) {
+        if self.sponsor_holds.is_empty() {
+            return;
+        }
+        let full = self.full_list;
+        let rooms = &mut self.rooms;
+        self.sponsor_holds.retain(|h| {
+            let Some(room) = rooms.iter_mut().find(|r| r.key == h.room) else {
+                // A partial list while catching up lacks rooms still there.
+                return !full;
+            };
+            match room.newcomers.iter_mut().find(|n| n.full_id == h.full_id) {
+                Some(n) => {
+                    n.mark = on_its_way();
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+
+    /// The sponsorships held in the room keyed `room`, as (full id, name).
+    pub fn sponsor_holds_in(&self, room: &str) -> Vec<(i64, String)> {
+        self.sponsor_holds
+            .iter()
+            .filter(|h| h.room == room)
+            .map(|h| (h.full_id, h.name.clone()))
+            .collect()
+    }
+}
+
+/// The line above the composer for a held sponsorship: "Sponsoring NAME…" and Undo.
+pub fn undo_notice(room: &str, full_id: i64, name: &str, p: &Palette) -> El {
+    let room = room.to_owned();
+    row()
+        .key(format!("sponsor-hold-{full_id}"))
+        .w_full()
+        .gap(12.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(8.0)
+        .center_y()
+        .border(1.0, p.line_strong)
+        .child(
+            label(format!("Sponsoring {name}…"), st::SMALL, p.text_secondary)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(super::conversation::text_button(
+            format!("sponsor-undo-{full_id}"),
+            "Undo",
+            p.accent,
+            move |s| s.chat.undo_sponsor(&room, full_id),
+        ))
 }

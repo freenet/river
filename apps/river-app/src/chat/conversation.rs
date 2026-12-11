@@ -1551,6 +1551,12 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     for n in &room.notices {
         column = column.child(notice(n, p));
     }
+    // A sponsorship in its Undo window (freenet/river#1222).
+    for (id, name) in chat.sponsor_holds_in(&room.key) {
+        column = column.child(super::newcomer_sponsor::undo_notice(
+            &room.key, id, &name, p,
+        ));
+    }
     // Told once after a join under a name another member already uses; information, so muted
     // (freenet/river#1213).
     if chat.join_name_notice(&room.key) {
@@ -1851,9 +1857,36 @@ pub(super) fn mention_overlay(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// A failed edit, deletion or reaction, with Retry (when it can be sent again) and Dismiss.
+/// A failed edit, deletion or reaction, with Retry (when it can be sent again) and Dismiss. An
+/// information notice ("Sponsored NAME.") is one muted line with Dismiss beside it.
 fn notice(n: &Notice, p: &Palette) -> El {
     let entry = n.entry;
+    let dismiss = || {
+        text_button(
+            format!("dismiss-{entry}"),
+            "Dismiss",
+            p.text_secondary,
+            move |s| s.chat.discard(entry),
+        )
+    };
+    if n.info {
+        return row()
+            .key(format!("notice-{entry}"))
+            .w_full()
+            .gap(12.0)
+            .px(12.0)
+            .py(6.0)
+            .radius(8.0)
+            .center_y()
+            .border(1.0, p.line_strong)
+            .child(
+                label(n.text.clone(), st::SMALL, p.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(dismiss());
+    }
     let mut choices = row().gap(12.0);
     if n.retry {
         choices = choices.child(text_button(
@@ -1863,12 +1896,7 @@ fn notice(n: &Notice, p: &Palette) -> El {
             move |s| s.chat.retry(entry),
         ));
     }
-    choices = choices.child(text_button(
-        format!("dismiss-{entry}"),
-        "Dismiss",
-        p.text_secondary,
-        move |s| s.chat.discard(entry),
-    ));
+    choices = choices.child(dismiss());
     col()
         .key(format!("notice-{entry}"))
         .w_full()

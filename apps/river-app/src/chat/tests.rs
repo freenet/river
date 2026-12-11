@@ -806,6 +806,7 @@ fn a_message_on_its_way_and_one_that_failed_say_so() {
             entry: 9,
             text: "Your reaction couldn't be sent. Freenet refused it: no".into(),
             retry: true,
+            info: false,
         }];
     });
     assert!(shows(&rt, "Sending…"));
@@ -10699,6 +10700,14 @@ fn the_join_notice_scene_draws_the_notice() {
 /// The author of the open room's newest message from someone else (on screen), as a newcomer
 /// whose marker does `mark` for the viewer.
 fn with_newcomer(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
+    let (mut rt, id) = with_newcomer_held(mark);
+    // Sent at the press: the Undo window has tests of its own.
+    rt.state.chat.sponsor_window = std::time::Duration::ZERO;
+    (rt, id)
+}
+
+/// [`with_newcomer`] with the Undo window every client uses.
+fn with_newcomer_held(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
     let mut rt = node_rooms(|_| {});
     let room = rt.state.chat.room().unwrap();
     let author = room
@@ -10766,7 +10775,7 @@ fn a_newcomers_marker_sponsors_them_with_one_press_and_only_once() {
         // No dialog: one command, and the marker is on its way at once.
         assert!(rt.state.chat.member_modal.is_none(), "{place}");
         assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }], "{place}");
-        assert!(shows(&rt, "NEW · SPONSORING…"), "{place}");
+        assert!(shows(&rt, super::newcomer_sponsor::SENDING), "{place}");
         assert!(shows(&rt, "Sponsoring"), "{place}");
         // A second press sends nothing.
         if rt.find(&key).is_some() {
@@ -10838,5 +10847,275 @@ fn a_refused_sponsorship_offers_to_sponsor_again() {
     ));
     assert!(shows(&rt, "NEW · SPONSOR AGAIN"));
     press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+}
+
+/// The accessibility node keyed `key` in `tree`, with the names of the nodes above it.
+fn a11y_node<'a>(
+    tree: &'a serde_json::Value,
+    key: &str,
+    above: &mut Vec<String>,
+) -> Option<&'a serde_json::Value> {
+    if tree["key"].as_str() == Some(key) {
+        return Some(tree);
+    }
+    let name = tree["name"].as_str().unwrap_or_default().to_owned();
+    for c in tree["children"].as_array().into_iter().flatten() {
+        above.push(name.clone());
+        if let Some(n) = a11y_node(c, key, above) {
+            return Some(n);
+        }
+        above.pop();
+    }
+    None
+}
+
+#[test]
+fn pressing_the_marker_in_a_member_row_sponsors_and_does_not_open_the_dialog() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let key = format!("newcomer-mark-member-{id}");
+    // The marker sits inside the row, which is itself a button opening the member dialog.
+    let mark = element(&rt, &key);
+    let row = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "button")
+        .filter(|e| {
+            e.label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Member info: "))
+        })
+        .find(|e| mark.path.starts_with(&format!("{}/", e.path)))
+        .expect("the marker is inside a member row");
+    press(&mut rt, &key);
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+    assert!(
+        rt.state.chat.member_modal.is_none(),
+        "a press on the marker only sponsors"
+    );
+    // The rest of the row still opens the dialog (so the check above can fail).
+    let (x, y) = (row.rect[0] + 20.0, row.rect[1] + row.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    rt.frame(0.2);
+    assert!(rt.state.chat.member_modal.is_some(), "the row opens it");
+}
+
+#[test]
+fn a_screen_reader_finds_the_sponsor_marker_inside_the_member_row() {
+    let (rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let tree = rt.accessibility_json();
+    let mut above = Vec::new();
+    let key = format!("newcomer-mark-member-{id}");
+    let node = a11y_node(&tree, &key, &mut above)
+        .unwrap_or_else(|| panic!("the marker is not in the accessibility tree: {tree}"));
+    assert_eq!(node["role"], "button", "{node}");
+    assert!(
+        node["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("Sponsor ")),
+        "{node}"
+    );
+    assert!(
+        above.iter().any(|n| n.starts_with("Member info: ")),
+        "the row is still there around it: {above:?}"
+    );
+}
+
+#[test]
+fn space_on_a_focused_marker_sponsors() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let want = format!("newcomer-mark-member-{id}");
+    let mut reached = false;
+    for _ in 0..120 {
+        key(&mut rt, Key::Tab);
+        if rt
+            .elements()
+            .into_iter()
+            .any(|e| e.focused && e.key.as_deref() == Some(want.as_str()))
+        {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {want}");
+    key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+    assert!(rt.state.chat.member_modal.is_none(), "Space only sponsors");
+}
+
+#[test]
+fn the_newcomers_prompt_stays_while_the_member_search_is_open() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    assert!(rt.find("newcomers-waiting").is_some());
+    rt.update(|s, _| s.chat.toggle_member_search());
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(rt.state.chat.member_search.open);
+    assert!(
+        rt.find("newcomers-waiting").is_some(),
+        "kept, as on the web"
+    );
+    let key = format!("newcomer-mark-waiting-{id}");
+    press(&mut rt, &key);
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+}
+
+#[test]
+fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
+    let apply = crate::SCENES
+        .iter()
+        .find(|(n, _)| *n == "chat-sponsored")
+        .expect("the scene")
+        .1;
+    let mut s = RiverApp::detached();
+    apply(&mut s);
+    let rt = render(s, WINDOW_SIZE);
+    assert!(shows(&rt, "Sponsored Quill."));
+    assert!(rt.find("notice-1").is_some());
+    assert!(rt.find("retry-1").is_none(), "nothing to retry");
+    let notice = element(&rt, "notice-1");
+    let dismiss = element(&rt, "dismiss-1");
+    // One line: Dismiss beside the text, not under it.
+    assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
+    assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
+}
+
+// The Undo window on a sponsorship ------------------------------------------------------------
+
+/// Past the end of the Undo window of a press made just now.
+fn after_window() -> std::time::Instant {
+    std::time::Instant::now()
+        + super::newcomer_sponsor::UNDO_WINDOW
+        + std::time::Duration::from_millis(50)
+}
+
+#[test]
+fn the_undo_window_is_the_shared_one() {
+    let (rt, _) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    assert_eq!(
+        rt.state.chat.sponsor_window.as_millis() as u64,
+        river_core::room_state::admission::sponsor::SPONSOR_UNDO_WINDOW_MS
+    );
+}
+
+#[test]
+fn a_held_sponsorship_sends_nothing_until_its_window_ends_then_once() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    assert!(sent(&mut rt).is_empty(), "held, not sent");
+    // A tick inside the window sends nothing and says when to wake.
+    let (went, next) = rt.state.chat.sponsor_tick(std::time::Instant::now());
+    assert!(!went, "nothing is due inside the window");
+    assert!(next.is_some_and(|d| d > std::time::Duration::from_millis(
+        super::newcomer_sponsor::UNDO_WINDOW.as_millis() as u64 / 2
+    )));
+    assert!(
+        sent(&mut rt).is_empty(),
+        "still held after a tick in the window"
+    );
+    assert!(
+        shows(&rt, super::newcomer_sponsor::SENDING),
+        "the marker is on its way"
+    );
+    assert!(rt.find(&format!("sponsor-undo-{id}")).is_some());
+    assert!(rt.find(&format!("sponsor-hold-{id}")).is_some());
+    let name = rt
+        .state
+        .chat
+        .room()
+        .unwrap()
+        .newcomer(id)
+        .unwrap()
+        .name
+        .clone();
+    assert!(shows(&rt, &format!("Sponsoring {name}…")));
+    let (went, _) = rt.state.chat.sponsor_tick(after_window());
+    assert!(went);
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+    let (went, next) = rt.state.chat.sponsor_tick(after_window());
+    assert!(!went && next.is_none());
+    assert!(sent(&mut rt).is_empty(), "once");
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(
+        rt.find(&format!("sponsor-undo-{id}")).is_none(),
+        "Undo goes with it"
+    );
+}
+
+#[test]
+fn undo_takes_a_held_sponsorship_back_with_nothing_sent() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    press(&mut rt, &format!("sponsor-undo-{id}"));
+    assert!(rt.find(&format!("sponsor-undo-{id}")).is_none());
+    assert!(shows(&rt, "NEW · SPONSOR"), "offered again");
+    rt.state.chat.sponsor_tick(after_window());
+    assert!(sent(&mut rt).is_empty(), "nothing sent");
+}
+
+#[test]
+fn a_second_press_in_the_window_sends_once() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    let key = format!("newcomer-mark-member-{id}");
+    press(&mut rt, &key);
+    press(&mut rt, &key);
+    rt.state.chat.sponsor(id);
+    press(&mut rt, &format!("newcomer-mark-waiting-{id}"));
+    assert_eq!(
+        rt.state
+            .chat
+            .sponsor_holds_in(&rt.state.chat.room().unwrap().key.clone())
+            .len(),
+        1
+    );
+    rt.state.chat.sponsor_tick(after_window());
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+}
+
+#[test]
+fn a_window_of_zero_sends_at_the_press() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    rt.state.chat.sponsor_window = std::time::Duration::ZERO;
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+    assert!(rt.find(&format!("sponsor-undo-{id}")).is_none());
+}
+
+#[test]
+fn leaving_the_room_in_the_window_cancels_the_sponsorship() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    let room = rt.state.chat.room().unwrap().key.clone();
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    rt.state.chat.open_details();
+    rt.state.chat.ask_leave();
+    rt.state.chat.confirm_leave();
+    rt.state.chat.sponsor_tick(after_window());
+    let sent = sent(&mut rt);
+    assert!(
+        !sent.iter().any(|a| matches!(a, Action::Sponsor { .. })),
+        "{sent:?}"
+    );
+    assert!(rt.state.chat.sponsor_holds_in(&room).is_empty());
+}
+
+#[test]
+fn a_held_sponsorship_survives_a_new_view_of_the_room() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    // The background sends the room again, still offering Sponsor: the marker stays on its
+    // way and a press still does nothing.
+    rt.state.chat.edit_rooms(|r| {
+        for n in &mut r[0].newcomers {
+            n.mark = super::model::NewcomerMark::Sponsor;
+        }
+    });
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(&rt, super::newcomer_sponsor::SENDING));
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    rt.state.chat.sponsor_tick(after_window());
     assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
 }
