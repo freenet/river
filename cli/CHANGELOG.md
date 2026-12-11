@@ -4,6 +4,23 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.36] - Unreleased
+
+### Fixed
+- A re-key migration no longer forgets the previous room-contract key until it has
+  read that key's state and carried it forward (freenet/river#1231). Before, one
+  failed or timed-out read could make riverctl drop the key, and could fall back
+  to an older generation, leaving messages that existed only on the previous key
+  behind. A key that stays unreadable is given up after 3 misses on runs at least
+  10 minutes apart; runs inside that window do not probe it.
+
+### Changed
+- Sponsoring a newcomer follows the same rule as the web UI and desktop app,
+  including its refusals (freenet/river#1224).
+- `identity export` explains why a newcomer cannot back up their identity yet,
+  and `identity import` recognises input that is not a token
+  (freenet/river#1223, #1227).
+
 ## [0.2.35] - 2026-12-07
 
 ### Changed
