@@ -774,7 +774,7 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
                 "aria-modal": "true",
                 "aria-labelledby": "damaged-invitation-title",
                 "aria-describedby": "damaged-invitation-text",
-                class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border outline-none",
+                class: "relative z-10 w-full max-w-md mx-4 max-h-[90dvh] overflow-y-auto bg-panel rounded-xl shadow-xl border border-border outline-none",
                 // Focusable, so a click on the text keeps focus in the dialog
                 // and DialogA11yGuard handles Escape/Tab trapping and stack order.
                 tabindex: "-1",
@@ -874,7 +874,7 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
                 "aria-modal": "true",
                 "aria-labelledby": "receive-invitation-modal-title",
                 tabindex: "-1",
-                class: "relative z-10 w-full max-w-md mx-4 bg-panel rounded-xl shadow-xl border border-border",
+                class: "relative z-10 w-full max-w-md mx-4 max-h-[90dvh] overflow-y-auto bg-panel rounded-xl shadow-xl border border-border",
                 div {
                     class: "p-6",
                     h1 {

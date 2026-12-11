@@ -197,3 +197,23 @@ function expectSameBox(
     expect(Math.abs(a![k] - b![k]), k).toBeLessThanOrEqual(2);
   }
 }
+
+// A short screen (a phone in landscape, or with the on-screen keyboard open)
+// must still reach Accept: the card scrolls inside the screen (#1233).
+test("on a short screen the dialog scrolls and Accept is reachable", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 400 });
+  const expected = await openDialog(page, "public");
+  await deliver(page, "deliverInvitePreview");
+  await expect(titleOf(page)).toHaveText(expected);
+  const modal = await page.getByTestId("receive-invitation-modal").boundingBox();
+  expect(modal!.y).toBeGreaterThanOrEqual(0);
+  expect(modal!.y + modal!.height).toBeLessThanOrEqual(400);
+  await accept(page).scrollIntoViewIfNeeded();
+  const box = await accept(page).boundingBox();
+  expect(box!.y).toBeGreaterThanOrEqual(0);
+  expect(box!.y + box!.height).toBeLessThanOrEqual(400);
+  if (process.env.RIVER_SHOT_DIR) {
+    await page.screenshot({ path: `${process.env.RIVER_SHOT_DIR}/${test.info().project.name}-short.png` });
+  }
+  await acceptJoins(page);
+});
