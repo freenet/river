@@ -359,6 +359,30 @@ pub fn EditRoomModal() -> Element {
                                 }
                             }
 
+                            // Room ID: the short handle, to tell rooms of one name apart.
+                            div {
+                                class: "mt-4",
+                                "data-testid": "room-id",
+                                div {
+                                    class: "block text-sm font-medium text-text-muted mb-1",
+                                    title: "A short ID for this room. Two rooms can share a name, but their IDs differ.",
+                                    "Room ID"
+                                }
+                                div {
+                                    class: "flex items-center gap-2",
+                                    span {
+                                        "data-testid": "room-id-text",
+                                        class: "flex-1 min-w-0 px-3 py-2 bg-surface border border-border rounded-xl text-text-muted text-[13px] font-mono break-all select-text",
+                                        "{crate::short_resolve::room_id_text(&room_data.owner_vk)}"
+                                    }
+                                    CopyButton {
+                                        value: crate::short_resolve::room_id_text(&room_data.owner_vk),
+                                        testid: "room-id-copy-button",
+                                        label: "Copy room ID",
+                                    }
+                                }
+                            }
+
                             // Secret Version (only for private rooms)
                             {
                                 let is_private = room_data.room_state.configuration.configuration.privacy_mode == PrivacyMode::Private;
