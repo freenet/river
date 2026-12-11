@@ -329,6 +329,27 @@ enum Plan {
     },
 }
 
+/// One pass's step plus the `was_connected` and `requested` flags to keep.
+/// A pass that has to wait for a busy read keeps the old `was_connected`, so
+/// the retried pass still sees a reconnect that arrived during the wait.
+fn pass(
+    requested: bool,
+    was_connected: bool,
+    connected: bool,
+    ours: OursState,
+    preview: &Preview,
+) -> (Plan, bool, bool) {
+    let just_connected = connected && !was_connected;
+    let step = plan(requested, just_connected, connected, ours, preview);
+    let was_connected = if step == Plan::WaitBusy {
+        was_connected
+    } else {
+        connected
+    };
+    let requested = requested || matches!(step, Plan::Send { .. });
+    (step, was_connected, requested)
+}
+
 /// Decide a pass. Pure, so every case is unit-tested.
 fn plan(
     requested: bool,
@@ -376,12 +397,10 @@ pub fn ensure(inv: &Invitation, connected: bool) {
     let id = *crate::util::owner_vk_to_contract_key(&owner_vk).id();
     let ours = ours_state(&owner_vk, &id);
     let step = with_active(|a| {
-        let just_connected = connected && !a.was_connected;
-        a.was_connected = connected;
-        let step = plan(a.requested, just_connected, connected, ours, &a.preview);
-        if matches!(step, Plan::Send { .. }) {
-            a.requested = true;
-        }
+        let (step, was_connected, requested) =
+            pass(a.requested, a.was_connected, connected, ours, &a.preview);
+        a.was_connected = was_connected;
+        a.requested = requested;
         step
     });
     match step {
@@ -948,6 +967,20 @@ mod tests {
 
     /// After a reconnect the node has lost the request: ask again, with a
     /// fresh wait, also when the earlier wait already gave up.
+    /// A reconnect seen while a read is busy is still acted on by the
+    /// retried pass, not lost because the busy pass recorded "connected".
+    #[test]
+    fn a_reconnect_during_a_busy_read_still_asks_again() {
+        use OursState::*;
+        let loading = Preview::Loading;
+        // Requested earlier, then the socket dropped (was_connected false).
+        let (step, was, req) = pass(true, false, true, Busy, &loading);
+        assert_eq!(step, Plan::WaitBusy);
+        assert!(!was, "a busy pass must not record the reconnect as seen");
+        let (step, _, _) = pass(req, was, true, No, &loading);
+        assert_eq!(step, Plan::Send { restart: true });
+    }
+
     #[test]
     fn a_reconnect_asks_again() {
         use OursState::*;
