@@ -1,7 +1,8 @@
 //! Sponsoring a newcomer (freenet/river#1222): the check every client makes
-//! before it signs, and the delta it sends. riverctl (`member sponsor`), the web
-//! UI and the desktop app all call this module, so who may sponsor whom cannot
-//! drift between them.
+//! before it signs, and the delta it sends. The web UI and the desktop app call
+//! this module, so who may sponsor whom cannot drift between them. riverctl
+//! (`member sponsor`) keeps its own copy until river-core's next release, and a
+//! test there fails when the copy and this module disagree.
 //!
 //! A newcomer is a provisional member: a key admitted by proof of work, with a
 //! provisional entry and no member record. Sponsoring signs an ordinary member
@@ -18,6 +19,12 @@ use crate::room_state::member::{AuthorizedMember, Member, MemberId, MembersDelta
 use crate::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::fmt;
+
+/// How long a click on Sponsor waits before anything is signed or sent, so the
+/// sponsor can take it back (Undo). Every client uses this one value; 0 sends
+/// at once. Nothing is signed during the window, so leaving the room or
+/// closing the app in it cancels the sponsorship rather than sending it.
+pub const SPONSOR_UNDO_WINDOW_MS: u64 = 5_000;
 
 /// Why a sponsorship is not offered or not sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,30 +47,26 @@ pub enum SponsorRefusal {
     RoomNearlyFull { held: usize, max: usize },
 }
 
+/// Why nobody can be sponsored in a room this full, in the words every client
+/// shows.
+pub fn nearly_full_text(held: usize, max: usize) -> String {
+    format!("The room is nearly full ({held} of {max} members), so new members can't be sponsored.")
+}
+
+/// The reason, in the words the web UI and the desktop app show: the one place
+/// they are written.
 impl fmt::Display for SponsorRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotASponsor => write!(
-                f,
-                "Only the room owner or a present member can sponsor a provisional member."
-            ),
-            Self::NotANewcomer(id) => {
-                write!(f, "'{id}' is not a provisional member of this room.")
+            Self::NotASponsor => {
+                f.write_str("Only the room's owner or a member can sponsor a newcomer.")
             }
-            Self::Banned(id) => write!(f, "Member '{id}' is banned; not sponsoring."),
-            Self::NoSingleKey(id) => {
-                write!(f, "Member '{id}' has no single provisional key to sponsor.")
+            Self::NotANewcomer(_) => f.write_str("They are no longer a newcomer."),
+            Self::Banned(_) => f.write_str("They are banned."),
+            Self::NoSingleKey(_) | Self::KeyMismatch(_) => {
+                f.write_str("Could not tell which newcomer they are.")
             }
-            Self::KeyMismatch(id) => write!(
-                f,
-                "The key given does not match the provisional entry's key for '{id}'; not \
-                 sponsoring."
-            ),
-            Self::RoomNearlyFull { held, max } => write!(
-                f,
-                "The room is at {held} of {max} members (90% or more); not sponsoring, so \
-                 room for invited members is kept."
-            ),
+            Self::RoomNearlyFull { held, max } => f.write_str(&nearly_full_text(*held, *max)),
         }
     }
 }
@@ -509,6 +512,32 @@ mod tests {
                     vk: f.b.verifying_key()
                 }])
             );
+        }
+    }
+
+    #[test]
+    fn every_refusal_has_one_wording_for_every_client() {
+        let a = MemberId::from(&SigningKey::from_bytes(&[3; 32]).verifying_key());
+        assert_eq!(
+            SponsorRefusal::NoSingleKey(a).to_string(),
+            "Could not tell which newcomer they are."
+        );
+        assert_eq!(
+            SponsorRefusal::KeyMismatch(a).to_string(),
+            SponsorRefusal::NoSingleKey(a).to_string()
+        );
+        assert_eq!(
+            SponsorRefusal::RoomNearlyFull { held: 9, max: 10 }.to_string(),
+            nearly_full_text(9, 10)
+        );
+        assert!(nearly_full_text(9, 10).contains("(9 of 10 members)"));
+        for why in [
+            SponsorRefusal::NotASponsor,
+            SponsorRefusal::NotANewcomer(a),
+            SponsorRefusal::Banned(a),
+        ] {
+            let text = why.to_string();
+            assert!(text.ends_with('.') && !text.contains('\u{2014}'), "{text}");
         }
     }
 
