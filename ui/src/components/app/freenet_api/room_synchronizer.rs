@@ -192,11 +192,13 @@ fn outbound_summary(
 /// UPDATE: a sponsorship's Retry (`newcomer_sponsor`), after an error or no
 /// answer. The ordinary sync sends only what differs from the last state it
 /// sent, which already has the record. Re-sending a signed record is harmless.
-/// `sponsor_mark` is passed to `note_update_sent` once it is out.
+/// Once it is out, `note_update_sent` marks only that newcomer's attempt
+/// `token` as sent, not any other sponsorship of the room.
 pub(crate) fn send_sponsor_record_update(
     owner_vk: VerifyingKey,
     record: river_core::room_state::member::AuthorizedMember,
-    sponsor_mark: u64,
+    newcomer: MemberId,
+    token: u64,
 ) {
     let key = owner_vk_to_contract_key(&owner_vk);
     let delta = ChatRoomStateV1Delta {
@@ -222,7 +224,9 @@ pub(crate) fn send_sponsor_record_update(
                     );
                     crate::components::conversation::newcomer_sponsor::note_update_sent(
                         owner_vk,
-                        sponsor_mark,
+                        crate::components::conversation::newcomer_sponsor::Carried::Record(
+                            newcomer, token,
+                        ),
                     );
                 }
                 Err(e) => warn!(
@@ -1427,7 +1431,9 @@ impl RoomSynchronizer {
                         });
                         crate::components::conversation::newcomer_sponsor::note_update_sent(
                             room_vk,
-                            sponsor_mark,
+                            crate::components::conversation::newcomer_sponsor::Carried::Snapshot(
+                                sponsor_mark,
+                            ),
                         );
                     }
                     Err(e) => {

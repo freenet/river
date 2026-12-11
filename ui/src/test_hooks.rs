@@ -1552,7 +1552,10 @@ pub fn install_test_hooks() {
                 wasm_bindgen::throw_str("deliverUpdateSent: no room is open");
             };
             use crate::components::conversation::newcomer_sponsor;
-            newcomer_sponsor::note_update_sent(room, newcomer_sponsor::sync_mark());
+            newcomer_sponsor::note_update_sent(
+                room,
+                newcomer_sponsor::Carried::Snapshot(newcomer_sponsor::sync_mark()),
+            );
         })
         .into_js_value(),
     );
