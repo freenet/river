@@ -2808,6 +2808,34 @@ pub const SCENES: &[Scene] = &[
             })
         })
     }),
+    // A newcomer's own view: the note, how sponsoring works and the warning above the composer,
+    // and Invite someone dimmed with its reason in the members panel.
+    ("chat-newcomer-self", |s| {
+        connect(s);
+        s.chat.edit_rooms(|rooms| {
+            for r in rooms {
+                r.newcomer_note = rooms::outbox::newcomer_note(
+                    &river_core::room_state::configuration::Configuration {
+                        public_admission: Some(
+                            river_core::room_state::provisional::PublicRoomPolicy {
+                                listed: false,
+                                max_provisional: 4,
+                                max_provisional_messages: 8,
+                                max_provisional_bans: 0,
+                                pow: None,
+                            },
+                        ),
+                        ..Default::default()
+                    },
+                );
+                r.newcomer_send_warning = Some(rooms::outbox::SEND_WARNING.to_owned());
+                r.newcomer_cannot_invite = true;
+            }
+        });
+        if !s.chat.members_open {
+            s.chat.toggle_members(false);
+        }
+    }),
     // A room at 90% of its member limit: the markers are plain, and the prompt says why.
     ("chat-sponsor-full", |s| {
         sponsor_scene(s, || chat::model::NewcomerMark::NearlyFull {
@@ -3088,7 +3116,7 @@ pub const SCENES: &[Scene] = &[
         s.chat
             .set_mode("rust-help", rooms::modes::NotificationMode::Muted);
     }),
-    // Export ID and Import ID: the token ready to copy, being made, refused; the import box
+    // Back up identity and Import ID: the token ready to copy, being made, refused; the import box
     // empty, with a token that does not check, and asking before it replaces an identity.
     ("chat-export-id", |s| {
         identity_scene(s, |c| {

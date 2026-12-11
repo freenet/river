@@ -105,30 +105,95 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
   await expect.poll(() => callRiverTest(page, "newcomerMarkerCount")).toBe(0);
 });
 
+const EXPLAINER =
+  'A member can sponsor you by clicking the "new" tag next to your name. ' +
+  "Once sponsored, you can post freely, invite people and back up your identity.";
+const WARNING = "Sending this will remove your oldest message.";
+
+test("a newcomer is told who can sponsor them, how, and what changes", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Hello from a newcomer");
+  await expect(page.getByTestId("newcomer-sponsor-explainer")).toHaveText(EXPLAINER);
+  // The tag on their own message is a plain label for them (they cannot sponsor).
+  const tag = page.getByTestId("message-newcomer-badge").first();
+  await expect(tag).toHaveAttribute(
+    "title",
+    "New member: joined without an invitation, so they're limited until a member sponsors them.",
+  );
+  // Sponsored: the explanation goes with the note.
+  await callRiverTest(page, "sponsorSelf");
+  await expect(page.getByTestId("newcomer-sponsor-explainer")).toHaveCount(0);
+  expect(panics).toEqual([]);
+});
+
+test("the warning shows before the send that would drop a message, and not before", async ({ page }) => {
+  const panics = panicsOf(page);
+  const warning = page.getByTestId("newcomer-send-warning");
+  await joinOpenRoom(page, "First of mine"); // one held: the next send drops nothing
+  await expect(page.getByTestId("newcomer-limit-note")).toBeVisible(); // the notice is rendered
+  await expect(warning).toHaveCount(0);
+  await send(page, "Second of mine"); // two held: the next send drops the oldest
+  await expect(warning).toHaveText(WARNING);
+  // It is a line, not a gate: the third send goes through, dropping the first.
+  await send(page, "Third of mine");
+  await expect.poll(() => callRiverTest(page, "roomMessageCount", "First of mine")).toBe(0);
+  await expect(warning).toHaveText(WARNING); // two held again: the fourth would drop the second
+  // Sponsored: no limit, so no warning.
+  await callRiverTest(page, "sponsorSelf");
+  await expect(warning).toHaveCount(0);
+  expect(panics).toEqual([]);
+});
+
 // An invitation from a newcomer is signed by a key the room does not list as a
-// member, so the room would never accept the person who uses it: the dialog
-// says why instead of handing out one that cannot work, until a sponsor.
-// Desktop width, where the members rail (and its Invite button) is on screen.
-test.describe("a newcomer and invitations", { tag: "@chromium-only" }, () => {
-  test.use({ viewport: { width: 1280, height: 800 } });
+// member, so the room would never accept the person who uses it. The control is
+// dimmed with the reason beside it until a sponsor. The members panel is beside
+// the chat on a wide screen and a view of its own on a phone.
+async function openMembers(page: Page) {
+  const rail = page.getByTestId("members-rail");
+  const button = page.getByTestId("header-members-button");
+  await expect(rail.or(button).filter({ visible: true }).first()).toBeVisible();
+  if (!(await rail.isVisible())) await button.click();
+  await expect(rail).toBeVisible();
+  await expect(page.getByTestId("invite-member-button")).toBeVisible();
+}
 
-  test("a newcomer is told they cannot invite yet, and can once sponsored", async ({ page }) => {
-    const panics = panicsOf(page);
-    await joinOpenRoom(page, "Hello from a newcomer");
-    await page.getByTestId("invite-member-button").click();
-    await expect(page.getByTestId("invite-member-newcomer")).toHaveText(
-      "Newcomers can't invite people yet. Once a member sponsors you, you can.",
-    );
-    await expect(page.getByTestId("invite-link-input")).toHaveCount(0);
-    await page.getByTestId("invite-member-close-button").click();
+test("a newcomer's Invite someone is disabled with the reason, and works once sponsored", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Hello from a newcomer");
+  await openMembers(page);
+  const invite = page.getByTestId("invite-member-button");
+  await expect(invite).toBeDisabled();
+  await expect(invite).toHaveText(/Invite someone/);
+  await expect(page.getByTestId("invite-member-newcomer-hint")).toHaveText(
+    "Invite someone once a member sponsors you.",
+  );
+  await expect(invite).toHaveAttribute("title", "Invite someone once a member sponsors you.");
+  await expect(invite).toHaveAttribute("aria-describedby", "invite-newcomer-hint");
+  // The backup control says when it will work, too.
+  await expect(page.getByTestId("backup-identity-hint")).toHaveText(
+    "You can back up your identity once a member sponsors you.",
+  );
+  // Nothing opens: a forced click is not an invitation.
+  await invite.click({ force: true });
+  await expect(page.getByTestId("invite-member-newcomer")).toHaveCount(0);
+  await expect(page.getByTestId("invite-link-input")).toHaveCount(0);
 
-    await callRiverTest(page, "sponsorSelf");
-    await expect(page.getByTestId("newcomer-limit-section")).toHaveCount(0);
-    await page.getByTestId("invite-member-button").click();
-    await expect(page.getByTestId("invite-member-newcomer")).toHaveCount(0);
-    await expect(page.getByTestId("invite-link-input")).toHaveValue(/\?invitation=/);
-    expect(panics).toEqual([]);
-  });
+  await callRiverTest(page, "sponsorSelf");
+  await expect(page.getByTestId("invite-member-newcomer-hint")).toHaveCount(0);
+  await expect(invite).toBeEnabled();
+  await expect(invite).not.toHaveAttribute("title", /.+/);
+  await invite.click();
+  await expect(page.getByTestId("invite-link-input")).toHaveValue(/\?invitation=/);
+  expect(panics).toEqual([]);
+});
+
+test("a member the room invited has Invite someone enabled and no newcomer hint", async ({ page }) => {
+  await page.goto("/");
+  await waitForApp(page);
+  await selectRoom(page, "Team Chat Room");
+  await openMembers(page);
+  await expect(page.getByTestId("invite-member-button")).toBeEnabled();
+  await expect(page.getByTestId("invite-member-newcomer-hint")).toHaveCount(0);
 });
 
 test("sending in a browser without the Notifications API raises no page error", async ({ page }) => {

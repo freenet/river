@@ -1,0 +1,19 @@
+{
+  "warning": "Sending this will remove your oldest message.",
+  "explainer": "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.",
+  "cases": [
+    { "allowance": 2, "records": "", "warn": false },
+    { "allowance": 2, "records": "t", "warn": false },
+    { "allowance": 2, "records": "tt", "warn": true },
+    { "allowance": 2, "records": "ttt", "warn": true },
+    { "allowance": 2, "records": "xt", "warn": false },
+    { "allowance": 2, "records": "tx", "warn": true },
+    { "allowance": 2, "records": "xx", "warn": false },
+    { "allowance": 2, "records": "xtt", "warn": true },
+    { "allowance": 2, "records": "xxt", "warn": false },
+    { "allowance": 1, "records": "", "warn": false },
+    { "allowance": 1, "records": "t", "warn": true },
+    { "allowance": 1, "records": "x", "warn": false },
+    { "allowance": 0, "records": "tt", "warn": false }
+  ]
+}

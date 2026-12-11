@@ -77,9 +77,9 @@ pub(crate) enum MarkerMode {
 
 /// What the "new" marker says when it is a plain label.
 pub(crate) const INERT_TOOLTIP: &str =
-    "New: joined without an invitation, limited until a member sponsors them";
+    "New member: joined without an invitation, so they're limited until a member sponsors them.";
 /// What it says when one click sponsors.
-pub(crate) const SPONSOR_TOOLTIP: &str = "New: click to sponsor them as a full member";
+pub(crate) const SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click this tag to sponsor them.";
 
 /// The tooltip of a marker the room is too full to act on.
 pub(crate) fn nearly_full_tooltip(held: usize, max: usize) -> String {

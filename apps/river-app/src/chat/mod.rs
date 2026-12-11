@@ -427,7 +427,7 @@ pub struct Chat {
     open_when_shown: Option<String>,
     /// The invitation asked for, by the room it was asked for in.
     pub invite: Option<(String, InviteState)>,
-    /// The "Export identity" dialog, when open ([`identity`]).
+    /// The "Back up identity" dialog, when open ([`identity`]).
     pub export: Option<identity::ExportDialog>,
     /// "Background and startup", when the shell offers it ([`background`]).
     pub background: Option<background::BackgroundUi>,

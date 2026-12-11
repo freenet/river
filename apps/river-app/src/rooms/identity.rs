@@ -1,4 +1,4 @@
-//! Exporting and importing your identity in a room (the web UI's "Export ID" and "Import ID").
+//! Exporting and importing your identity in a room (the web UI's "Back up identity" and "Import ID").
 //!
 //! An identity export is river-core's [`IdentityExport`] in its armored text form
 //! (`-----BEGIN RIVER IDENTITY-----`, base58 of CBOR, 64 characters a line). The web UI
@@ -317,12 +317,12 @@ pub fn room_key(owner: &VerifyingKey) -> String {
 /// Why a newcomer the room still holds gets no export token (the web UI's words,
 /// freenet/river#1218).
 pub const EXPORT_NEWCOMER: &str = "You joined this room without an invitation, so you are a \
-     newcomer here. You can export your identity once a member sponsors you.";
+     newcomer here. You can back up your identity once a member sponsors you.";
 
 /// Why a newcomer the room pushed out (#975) gets no export token: members cannot see them to
 /// sponsor them until they send a message (the web UI's words).
 pub const EXPORT_PRUNED_NEWCOMER: &str = "You joined this room without an invitation. Send a \
-     message so members can see you; once a member sponsors you, you can export your identity.";
+     message so members can see you; once a member sponsors you, you can back up your identity.";
 
 /// Why someone the room does not list as a member gets no export token (the web UI's words).
 pub const EXPORT_NO_MEMBERSHIP: &str =

@@ -646,6 +646,38 @@ fn a_newcomer_is_told_the_limit_above_the_composer() {
     assert!(members.find("newcomer-note").is_none());
 }
 
+/// The newcomer's composer also says how sponsoring works, and warns before the send that
+/// would drop a message; both only for a newcomer.
+#[test]
+fn a_newcomer_is_told_how_sponsoring_works_and_warned_before_a_drop() {
+    let note = "Newcomers keep their 2 latest messages until a member sponsors them.";
+    let warning = crate::rooms::outbox::SEND_WARNING;
+    let mut rt = node_rooms(|rooms| {
+        for r in rooms {
+            r.newcomer_note = Some(note.into());
+        }
+    });
+    assert!(rt.find("newcomer-sponsor-explainer").is_some());
+    assert!(shows(&rt, crate::rooms::outbox::SPONSOR_EXPLAINER));
+    assert!(
+        rt.find("newcomer-send-warning").is_none(),
+        "nothing to warn of yet"
+    );
+    for r in &mut rt.state.chat.rooms {
+        r.newcomer_send_warning = Some(warning.into());
+    }
+    rt.invalidate();
+    for i in 0..10 {
+        rt.frame(1.0 + f64::from(i) * 0.1);
+    }
+    assert!(rt.find("newcomer-send-warning").is_some());
+    assert!(shows(&rt, warning));
+    // A member sees none of it.
+    let members = node_rooms(|_| {});
+    assert!(members.find("newcomer-sponsor-explainer").is_none());
+    assert!(members.find("newcomer-send-warning").is_none());
+}
+
 #[test]
 fn reply_edit_delete_and_react_become_commands() {
     let mut rt = node_rooms(|_| {});
@@ -10751,6 +10783,41 @@ fn element(rt: &Runtime<RiverApp>, key: &str) -> rune::ElementInfo {
         .into_iter()
         .find(|e| e.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+/// The members panel's Invite someone is dimmed for a newcomer, with the reason beside it,
+/// and left alone for a member (the web UI's disabled button).
+#[test]
+fn invite_someone_is_dimmed_for_a_newcomer_with_the_reason() {
+    let why = super::view::INVITE_AFTER_SPONSOR;
+    let open = |newcomer: bool| {
+        let mut rt = node_rooms(|rooms| {
+            for r in rooms {
+                if newcomer {
+                    // Only the invite flag, not the note: the button follows the flag.
+                    r.newcomer_cannot_invite = true;
+                }
+            }
+        });
+        if !rt.state.chat.members_open {
+            rt.state.chat.toggle_members(false);
+        }
+        redraw_now(&mut rt);
+        settle(&mut rt);
+        rt
+    };
+    let rt = open(true);
+    let invite = element(&rt, "invite");
+    assert!(
+        invite.opacity < 0.9,
+        "drawn dimmed: a newcomer's invitation would never be accepted"
+    );
+    assert_eq!(invite.help.as_deref(), Some(why));
+    assert!(shows(&rt, why));
+    assert!(rt.find("invite-newcomer-hint").is_some());
+    let rt = open(false);
+    assert!(rt.find("invite-newcomer-hint").is_none());
+    assert_ne!(element(&rt, "invite").help.as_deref(), Some(why));
 }
 
 #[test]

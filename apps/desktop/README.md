@@ -108,7 +108,7 @@ a VPN, and point River at the local end of the tunnel.
    button in the app. It opens a page in your browser on your node's own address, not on River.
    Choose Allow there. Your node must be Freenet 0.2.156 or newer.
 3. **Identity and rooms.** River keeps your rooms and identity in your Freenet node. To bring an
-   identity over from the web UI, use **Export ID** there, then **Settings > Identity > Import identity** in the
+   identity over from the web UI, use **Back up identity** there, then **Settings > Identity > Import identity** in the
    app (or **Import it** in the Join dialog), and paste the token.
 4. **Join a room.** Choose **Enter invite code**, paste an invite code or link, and press Join room.
    You can also create a room with the plus button.

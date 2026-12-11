@@ -1626,12 +1626,33 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     // A newcomer is told what the room keeps of their messages before it drops one, as the web
     // UI tells them above its composer.
     if can_send && let Some(note) = &room.newcomer_note {
+        // Before the note: the next send would drop their oldest message.
+        if let Some(warning) = &room.newcomer_send_warning {
+            column = column.child(
+                label(warning.clone(), st::SMALL, p.warning_text)
+                    .key("newcomer-send-warning")
+                    .wrap()
+                    .w_full()
+                    .px(4.0),
+            );
+        }
         column = column.child(
             label(note.clone(), st::SMALL, p.text_muted)
                 .key("newcomer-note")
                 .wrap()
                 .w_full()
                 .px(4.0),
+        );
+        column = column.child(
+            label(
+                crate::rooms::outbox::SPONSOR_EXPLAINER,
+                st::SMALL,
+                p.text_muted,
+            )
+            .key("newcomer-sponsor-explainer")
+            .wrap()
+            .w_full()
+            .px(4.0),
         );
     }
     if chat.emoji_open && can_send {

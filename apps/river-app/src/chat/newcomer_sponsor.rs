@@ -33,9 +33,9 @@ use crate::rooms::Action;
 
 /// What a plain marker says.
 pub const INERT_TOOLTIP: &str =
-    "New: joined without an invitation, limited until a member sponsors them";
+    "New member: joined without an invitation, so they're limited until a member sponsors them.";
 /// What the marker says when a press sponsors them.
-pub const SPONSOR_TOOLTIP: &str = "New: click to sponsor them as a full member";
+pub const SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click this tag to sponsor them.";
 
 /// What the marker shows while a sponsorship is on its way: short, so the name beside it keeps
 /// its width.

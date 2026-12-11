@@ -1891,7 +1891,12 @@ pub fn MemberList() -> Element {
             return None;
         };
         let room_data = rooms_read.map.get(&room_owner)?;
-        Some((room_owner, newcomer_rows(room_data, &room_owner)))
+        Some((
+            room_owner,
+            newcomer_rows(room_data, &room_owner),
+            invitation_builder::invite_disabled(room_data),
+            backup_hint_for(room_data),
+        ))
     })();
     // `None` while the room's state is still loading (or a read was
     // contended). "No matching members" must not show then.
@@ -1900,9 +1905,18 @@ pub fn MemberList() -> Element {
     let members_total = members.len();
 
     let needle = member_query.read().trim().to_lowercase();
-    let (newcomer_room, newcomer_list): (Option<VerifyingKey>, Vec<NewcomerRow>) = match newcomers {
-        Some((room, rows)) => (Some(room), rows),
-        None => (None, Vec::new()),
+    // `self_newcomer`: the reader is a newcomer here, so the room would refuse
+    // an invitation of theirs (the Invite button is dimmed and says when it works).
+    // `backup_hint`: the line under Back up identity, from what an export of
+    // this room would do (`None` when the dialog's refusal says it all).
+    let (newcomer_room, newcomer_list, self_newcomer, backup_hint): (
+        Option<VerifyingKey>,
+        Vec<NewcomerRow>,
+        bool,
+        Option<&'static str>,
+    ) = match newcomers {
+        Some((room, rows, me, hint)) => (Some(room), rows, me, hint),
+        None => (None, Vec::new(), false, None),
     };
     // The "N newcomers waiting" prompt lists every newcomer, whatever the search.
     let waiting = newcomer_prompt::waiting_rows(&newcomer_list);
@@ -2233,9 +2247,21 @@ pub fn MemberList() -> Element {
                 // your own name, links and counts.
                 button {
                     "data-testid": "invite-member-button",
-                    class: "w-full h-[38px] flex items-center justify-center gap-2 px-3 bg-transparent hover:bg-surface text-text text-[14px] font-medium rounded-xl border border-border-hover transition-colors",
+                    class: if self_newcomer {
+                        "w-full h-[38px] flex items-center justify-center gap-2 px-3 bg-transparent text-text-muted text-[14px] font-medium rounded-xl border border-border opacity-60 cursor-not-allowed"
+                    } else {
+                        "w-full h-[38px] flex items-center justify-center gap-2 px-3 bg-transparent hover:bg-surface text-text text-[14px] font-medium rounded-xl border border-border-hover transition-colors"
+                    },
+                    // A newcomer's invitation would never be accepted, so the
+                    // button is disabled and the hint below says when it works.
+                    disabled: self_newcomer,
+                    title: if self_newcomer { Some(invitation_builder::INVITE_AFTER_SPONSOR) } else { None },
+                    "aria-describedby": if self_newcomer { Some("invite-newcomer-hint") } else { None },
                     // Deferred: wait-dot hosts read this shared LocalModals signal too.
                     onclick: move |_| {
+                        if self_newcomer {
+                            return;
+                        }
                         crate::util::defer(move || {
                             if let Ok(mut v) = invite_modal_active.try_write() {
                                 *v = true;
@@ -2245,6 +2271,14 @@ pub fn MemberList() -> Element {
                     {line_icon(INVITE_ICON_PATH, 18)}
                     span { "Invite someone" }
                 }
+                if self_newcomer {
+                    p {
+                        id: "invite-newcomer-hint",
+                        "data-testid": "invite-member-newcomer-hint",
+                        class: "px-2 text-center text-xs text-text-muted",
+                        "{invitation_builder::INVITE_AFTER_SPONSOR}"
+                    }
+                }
                 // The "Direct Messages" button used to live here, but
                 // zorolin (#244 feedback, 2026-05-16) and Ian agreed it
                 // belonged in the left rail next to Rooms — that's where
@@ -2253,6 +2287,7 @@ pub fn MemberList() -> Element {
                 // Quiet and secondary, below the invite.
                 button {
                     "data-testid": "export-id-button",
+                    title: BACKUP_IDENTITY_TOOLTIP,
                     class: "w-full flex items-center justify-center gap-1.5 px-2 py-1 text-text-muted hover:text-text text-xs font-medium rounded-lg transition-colors",
                     // Deferred: wait-dot hosts read this shared LocalModals signal too.
                     onclick: move |_| {
@@ -2263,7 +2298,14 @@ pub fn MemberList() -> Element {
                         })
                     },
                     {line_icon(EXPORT_ICON_PATH, 13)}
-                    span { "Export ID" }
+                    span { "Back up identity" }
+                }
+                if let Some(hint) = backup_hint {
+                    p {
+                        "data-testid": "backup-identity-hint",
+                        class: "px-2 text-center text-xs text-text-muted",
+                        "{hint}"
+                    }
                 }
             }
 
@@ -2283,7 +2325,37 @@ pub fn MemberList() -> Element {
     }
 }
 
-/// What Export ID can offer for a room: the token, or why there is none.
+/// The tooltip of the Back up identity button.
+const BACKUP_IDENTITY_TOOLTIP: &str =
+    "Save a backup of your identity for this room. It contains your private key, so keep it safe.";
+
+/// Under Back up identity, for a member whose identity can be exported.
+pub(crate) const BACKUP_HINT_MEMBER: &str = "Your identity for this room is kept in your Freenet node. Back it up to keep posting as yourself on a new device.";
+
+/// Under Back up identity, for a newcomer (an export is refused until a member
+/// sponsors them).
+pub(crate) const BACKUP_HINT_NEWCOMER: &str =
+    "You can back up your identity once a member sponsors you.";
+
+/// What the dialog says above the token: what the backup is for, what happens
+/// without it, and that making it changes nothing.
+pub(crate) const BACKUP_EXPLAINER: &str = "This backup is for this room only. Copy the token and import it in another River client (UI or riverctl) to keep posting as the same member, on a new device or if your node's data is lost. Without it you would join again as a new member, and your earlier messages may show under your old identity, as a different member. Making a backup does not sign you out.";
+
+/// The hint under the Back up identity button for `room_data`, from what an
+/// export of it would do: a token gets the member hint, a newcomer's refusal
+/// gets the newcomer hint, any other refusal (banned, no key stored) gets
+/// nothing, since the dialog gives the reason.
+pub(crate) fn backup_hint_for(room_data: &crate::room_data::RoomData) -> Option<&'static str> {
+    match export_identity(room_data) {
+        ExportOutcome::Token(_) => Some(BACKUP_HINT_MEMBER),
+        ExportOutcome::Refused(ExportRefusal::Newcomer | ExportRefusal::PrunedNewcomer) => {
+            Some(BACKUP_HINT_NEWCOMER)
+        }
+        ExportOutcome::Refused(_) => None,
+    }
+}
+
+/// What Back up identity can offer for a room: the token, or why there is none.
 /// `Debug` never shows the token: it is the private key.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ExportOutcome {
@@ -2302,7 +2374,7 @@ impl std::fmt::Debug for ExportOutcome {
     }
 }
 
-/// Why Export ID has no token for a room (freenet/river#1218).
+/// Why Back up identity has no token for a room (freenet/river#1218).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportRefusal {
     /// The room's signing key is kept elsewhere, and the token is that key.
@@ -2327,11 +2399,11 @@ impl ExportRefusal {
             }
             ExportRefusal::Newcomer => {
                 "You joined this room without an invitation, so you are a newcomer here. \
-                 You can export your identity once a member sponsors you."
+                 You can back up your identity once a member sponsors you."
             }
             ExportRefusal::PrunedNewcomer => {
                 "You joined this room without an invitation. Send a message so members \
-                 can see you; once a member sponsors you, you can export your identity."
+                 can see you; once a member sponsors you, you can back up your identity."
             }
             ExportRefusal::NoMembership => {
                 "Cannot export: this room does not list you as a member right now."
@@ -2340,7 +2412,7 @@ impl ExportRefusal {
     }
 }
 
-/// Build the Export ID token for `room_data`, or say why there is none.
+/// Build the Back up identity token for `room_data`, or say why there is none.
 ///
 /// Pure (no signal access) so the decision is unit-testable. The exportable
 /// membership record is resolved in this order:
@@ -2563,11 +2635,13 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                 h3 {
                     id: "export-identity-modal-title",
                     class: "text-[16px] font-semibold text-text mb-4",
-                    "Export Identity"
+                    "Back up identity"
                 }
                 if let Some(token_text) = token_text {
-                    p { class: "text-[13px] text-text-muted mb-3",
-                        "Copy this token and import it in another River client (UI or riverctl) to use the same identity."
+                    p {
+                        "data-testid": "export-identity-explainer",
+                        class: "text-[13px] text-text-muted mb-3",
+                        "{BACKUP_EXPLAINER}"
                     }
                     p { class: "text-[13px] text-text font-medium mb-3 px-3 py-2 rounded-lg bg-warning-bg border-l-[3px] border-warning",
                         "⚠ This token contains your private key. Treat it like a password and do not share it publicly."
@@ -9244,7 +9318,7 @@ mod tests {
         }
     }
 
-    /// freenet/river#1218: what Export ID offers for each kind of identity.
+    /// freenet/river#1218: what Back up identity offers for each kind of identity.
     mod export_identity_decision {
         use super::super::{export_identity, ExportOutcome, ExportRefusal};
         use ed25519_dalek::{Signer, SigningKey};
@@ -9310,6 +9384,48 @@ mod tests {
             );
             let text = ExportRefusal::Newcomer.message();
             assert!(text.contains("once a member sponsors you"), "{text}");
+        }
+
+        /// The line under Back up identity says what the backup is for to someone who
+        /// can make one, when it becomes possible to a newcomer, and nothing when the
+        /// dialog's refusal already says why not.
+        #[test]
+        fn the_hint_under_the_button_follows_what_a_backup_would_do() {
+            use super::super::{backup_hint_for, BACKUP_HINT_MEMBER, BACKUP_HINT_NEWCOMER};
+            let me = SigningKey::from_bytes(&[3u8; 32]);
+            // A member the room lists: a token is possible.
+            let mut member = room(&me);
+            member.self_authorized_member = Some(invited(&me));
+            assert!(matches!(export_identity(&member), ExportOutcome::Token(_)));
+            assert_eq!(backup_hint_for(&member), Some(BACKUP_HINT_MEMBER));
+            // A newcomer: not yet.
+            let mut newcomer = room(&me);
+            newcomer
+                .room_state
+                .provisional
+                .entries
+                .push(newcomer_entry(&me));
+            assert_eq!(backup_hint_for(&newcomer), Some(BACKUP_HINT_NEWCOMER));
+            // Neither listed nor a newcomer, or no key here: no hint.
+            assert_eq!(backup_hint_for(&room(&me)), None);
+            let mut keyless = newcomer.clone();
+            keyless.self_sk = None;
+            keyless.self_vk = Some(me.verifying_key());
+            assert_eq!(backup_hint_for(&keyless), None);
+        }
+
+        #[test]
+        fn the_wording_is_plain() {
+            use super::super::{BACKUP_EXPLAINER, BACKUP_HINT_MEMBER, BACKUP_HINT_NEWCOMER};
+            for text in [BACKUP_EXPLAINER, BACKUP_HINT_MEMBER, BACKUP_HINT_NEWCOMER] {
+                assert!(!text.contains('\u{2014}'), "{text}: no em-dash");
+            }
+            // What the explanation has to say.
+            assert!(BACKUP_EXPLAINER.contains("this room only"));
+            assert!(BACKUP_EXPLAINER.contains("does not sign you out"));
+            // A reinstall or upgrade keeps the node's data, so it is not named as a cause.
+            assert!(!BACKUP_EXPLAINER.to_lowercase().contains("reinstall"));
+            assert!(BACKUP_EXPLAINER.contains("if your node's data is lost"));
         }
 
         #[test]

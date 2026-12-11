@@ -5312,7 +5312,7 @@ fn an_invitation_for_a_room_gone_is_said_to_have_failed() {
     assert!(!shown.contains("SECRETCODE"), "{shown}");
 }
 
-// Export ID and Import ID -----------------------------------------------------------------------
+// Back up identity and Import ID -----------------------------------------------------------------------
 
 fn exports(session: &Running) -> Vec<(String, Result<String, String>)> {
     session

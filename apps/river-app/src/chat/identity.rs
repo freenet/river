@@ -1,9 +1,9 @@
-//! Export ID and Import ID, as the web UI has them (`ExportIdentityModal` and
-//! `ImportIdentityModal` in `ui/src/components/members.rs`).
+//! Back up identity and Import ID, as the web UI has them (`ExportIdentityModal`
+//! and `ImportIdentityModal` in `ui/src/components/members.rs`).
 //!
 //! **Export** is in Settings > Identity, one button per room (an export belongs to one room). It
-//! opens "Export identity" for that room: the token in a box, the web UI's warning that it holds your private key,
-//! Close and "Copy to clipboard" (which reads "Copied!" after). Nothing is copied until the
+//! opens "Back up identity" for that room: the token in a box, the web UI's warning that it
+//! holds your private key, Close and "Copy to clipboard" (which reads "Copied!" after). Nothing is copied until the
 //! user presses it. The token is made by the background work ([`crate::rooms::identity`]) and
 //! lives only in the open dialog: closing it drops it.
 //!
@@ -50,7 +50,7 @@ pub enum ExportState {
     Failed(String),
 }
 
-/// The open "Export identity" dialog.
+/// The open "Back up identity" dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportDialog {
     /// The room's key.
@@ -78,7 +78,7 @@ impl std::fmt::Debug for ReplaceConfirm {
 /// The web UI's export warning, word for word.
 pub const EXPORT_WARNING: &str = "\u{26a0} This token contains your private key. Treat it like a password and do not share it publicly.";
 /// The web UI's explanation above the token.
-pub const EXPORT_INTRO: &str = "Copy this token and import it in another River client (UI or riverctl) to use the same identity.";
+pub const EXPORT_INTRO: &str = "This backup is for this room only. Copy the token and import it in another River client (UI or riverctl) to keep posting as the same member, on a new device or if your node's data is lost. Without it you would join again as a new member, and your earlier messages may show under your old identity, as a different member. Making a backup does not sign you out.";
 /// The web UI's import explanation.
 pub const IMPORT_INTRO: &str = "Paste a River identity token exported from another client.";
 /// The web UI's first replace warning.
@@ -117,7 +117,7 @@ pub fn room_label(rooms: &[super::Room], key: &str) -> String {
 }
 
 impl Chat {
-    /// Open "Export identity" for the open room, and ask for its token.
+    /// Open "Back up identity" for the open room, and ask for its token.
     pub fn open_export(&mut self) {
         let Some(key) = self.room().map(|r| r.key.clone()) else {
             return;
@@ -125,7 +125,7 @@ impl Chat {
         self.open_export_for(&key);
     }
 
-    /// Open "Export identity" for the room keyed `key` (Settings > Identity lists the rooms),
+    /// Open "Back up identity" for the room keyed `key` (Settings > Identity lists the rooms),
     /// and ask for its token.
     pub fn open_export_for(&mut self, key: &str) {
         if !self.can_change_rooms() || !self.rooms.iter().any(|r| r.key == key) {
@@ -162,7 +162,7 @@ impl Chat {
         }
     }
 
-    /// Close "Export identity", dropping the token.
+    /// Close "Back up identity", dropping the token.
     pub fn close_export(&mut self) {
         self.export = None;
     }
@@ -236,13 +236,13 @@ impl Chat {
     }
 }
 
-/// "Export identity", when open.
+/// "Back up identity", when open.
 pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
     let Some(dialog) = &chat.export else {
         return;
     };
     let p = st::palette();
-    let mut body = DialogSpec::new("export-identity", "Export identity", |s: &mut RiverApp| {
+    let mut body = DialogSpec::new("export-identity", "Back up identity", |s: &mut RiverApp| {
         s.chat.close_export()
     })
     .body_key("export-body")

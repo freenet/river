@@ -489,6 +489,12 @@ pub struct Room {
     /// their messages and until when, in the web UI's words (`newcomer_limit.rs`), shown above
     /// the composer. `None` for everyone else.
     pub newcomer_note: Option<String>,
+    /// For a newcomer whose next message would make the room drop their oldest one: the line
+    /// that says so, above the composer (the web UI's `newcomer_limit::send_warning`).
+    pub newcomer_send_warning: Option<String>,
+    /// Whether the room would refuse the viewer's invitations because they are a newcomer (held
+    /// or pushed out), so Invite someone is dimmed and says when it works.
+    pub newcomer_cannot_invite: bool,
     pub details: Details,
     /// For rooms read from the node: each message's reply wrapper, by key, exactly as sending
     /// builds it. A key missing from it is a message the node no longer shows, which a reply
@@ -1027,6 +1033,8 @@ mod tests {
             ban_preview: Default::default(),
             deputies_full: false,
             newcomer_note: None,
+            newcomer_send_warning: None,
+            newcomer_cannot_invite: false,
             wraps: None,
             silent_names: Vec::new(),
             newcomers: Vec::new(),

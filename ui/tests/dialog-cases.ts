@@ -64,7 +64,7 @@ export const DIALOG_CASES: DialogCase[] = [
     name: "export ID",
     room: "Your Private Room",
     open: (p) => p.getByTestId("export-id-button").click(),
-    title: (p) => p.getByRole("heading", { name: "Export Identity", exact: true }),
+    title: (p) => p.getByRole("heading", { name: "Back up identity", exact: true }),
     primary: (p) => p.getByRole("button", { name: "Copy to Clipboard" }),
   },
   {

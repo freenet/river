@@ -4,13 +4,13 @@ import { callRiverTest } from "./river-test";
 
 // freenet/river#1218: a newcomer (joined an "Anyone can join" room, not yet
 // sponsored into the members) has no membership record a token can carry, so
-// Export ID has nothing to export. It used to say "Try sending a message
+// Back up identity has nothing to export. It used to say "Try sending a message
 // first" and still offer Copy, which copied that sentence; pasting it into
 // Import ID then gave a Base58 decode error.
 
 const NEWCOMER_TEXT =
   "You joined this room without an invitation, so you are a newcomer here. " +
-  "You can export your identity once a member sponsors you.";
+  "You can back up your identity once a member sponsors you.";
 const NOT_A_TOKEN_TEXT =
   "This is not a River identity token. A token starts with the line -----BEGIN RIVER IDENTITY-----.";
 
@@ -30,9 +30,40 @@ async function joinOpenRoom(page: Page) {
   await expect(page.getByTestId("send-message-button")).toBeVisible();
 }
 
-// Desktop width, where the members rail (and its Export ID button) is on screen.
-test.describe("newcomer Export ID and Import ID", () => {
+// Desktop width, where the members rail (and its Back up identity button) is on screen.
+test.describe("newcomer Back up identity and Import ID", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
+
+  test("the control says what it does, per room, and that it does not sign you out", async ({ page }) => {
+    const panics = panicsOf(page);
+    await joinOpenRoom(page);
+    const button = page.getByTestId("export-id-button");
+    await expect(button).toHaveText("Back up identity");
+    await expect(button).not.toContainText("Export ID");
+    await expect(button).toHaveAttribute(
+      "title",
+      "Save a backup of your identity for this room. It contains your private key, so keep it safe.",
+    );
+    // A newcomer cannot back up yet, and the hint says when they can.
+    await expect(page.getByTestId("backup-identity-hint")).toHaveText(
+      "You can back up your identity once a member sponsors you.",
+    );
+    await callRiverTest(page, "sponsorSelf");
+    await expect(page.getByTestId("backup-identity-hint")).toHaveText(
+      "Your identity for this room is kept in your Freenet node. Back it up to keep posting as yourself on a new device.",
+    );
+    await button.click();
+    const dialog = page.locator("#export-identity-modal");
+    await expect(dialog.getByTestId("export-identity-explainer")).toHaveText(
+      "This backup is for this room only. Copy the token and import it in another River client (UI or riverctl) " +
+        "to keep posting as the same member, on a new device or if your node's data is lost. " +
+        "Without it you would join again as a new member, and your earlier messages may show under your old identity, as a different member. " +
+        "Making a backup does not sign you out.",
+    );
+    await expect(dialog).toContainText("This token contains your private key.");
+    await expect(dialog).not.toContainText("reinstall");
+    expect(panics).toEqual([]);
+  });
 
   test("a newcomer's Export says a sponsor is needed and offers nothing to copy", async ({ page }) => {
     const panics = panicsOf(page);

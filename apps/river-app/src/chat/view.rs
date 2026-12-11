@@ -33,6 +33,9 @@ pub(super) const HEADER_H: f32 = 64.0;
 /// The tooltip on controls that are drawn but do nothing yet.
 pub(super) const NOT_YET: &str = "Not available yet";
 
+/// Why Invite someone is dimmed for a newcomer, word for word the web UI's hint.
+pub(super) const INVITE_AFTER_SPONSOR: &str = "Invite someone once a member sponsors you.";
+
 pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let p = st::palette();
     let k = Kit::neutral(st::is_dark());
@@ -1312,7 +1315,15 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     }
     let invite = outlined("invite", "Invite someone", &icons::INVITE, 38.0, p);
     let mut footer = col().key("members-footer").padding(12.0).gap(8.0);
-    footer = footer.child(if chat.can_change_rooms() {
+    // A newcomer's invitation would never be accepted by the room, so the button is dimmed and
+    // says when it will work (the web UI's disabled Invite someone).
+    let newcomer = room.newcomer_cannot_invite;
+    footer = footer.child(if newcomer {
+        invite
+            .disabled(true)
+            .opacity(0.45)
+            .help(INVITE_AFTER_SPONSOR)
+    } else if chat.can_change_rooms() {
         invite
             .hover(p.surface_hover)
             .cursor(rune::Cursor::Pointer)
@@ -1320,6 +1331,14 @@ fn members(chat: &Chat, room: &Room, overlay: bool, p: &Palette, k: &Kit) -> El 
     } else {
         not_yet(invite)
     });
+    if newcomer {
+        footer = footer.child(
+            label(INVITE_AFTER_SPONSOR, st::SMALL, p.text_muted)
+                .key("invite-newcomer-hint")
+                .wrap()
+                .w_full(),
+        );
+    }
     match chat.open_invite() {
         None => {}
         Some(InviteState::Making) => {

@@ -69,7 +69,7 @@ async function newcomerId(page: Page): Promise<string> {
 async function expectSponsorControl(marker: Locator) {
   await expect(marker).toHaveAttribute("data-sponsor-state", "sponsor");
   await expect(marker).toHaveJSProperty("tagName", "BUTTON");
-  await expect(marker).toHaveAttribute("title", "New: click to sponsor them as a full member");
+  await expect(marker).toHaveAttribute("title", "New member: joined without an invitation, so they're limited until a member sponsors them. Click this tag to sponsor them.");
   await expect(marker).toHaveAccessibleName(/^Sponsor .+ as a full member$/);
   await expect(marker).toHaveCSS("cursor", "pointer");
 }

@@ -918,6 +918,8 @@ impl LiveRoom {
             ban_preview: Default::default(),
             deputies_full: my_deputies.len() >= river_core::room_state::member_info::MAX_DEPUTIES,
             newcomer_note: None,
+            newcomer_send_warning: None,
+            newcomer_cannot_invite: false,
             details: self.details(),
             wraps: Some(wraps),
             silent_names,

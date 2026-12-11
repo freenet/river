@@ -261,8 +261,8 @@ test.describe("Labels, dialog ARIA/focus traps, landmarks, combobox, mention chi
     await exportBtn.focus();
     await expect(exportBtn).toBeFocused();
     await page.keyboard.press("Enter");
-    const exportDialog = page.getByRole("dialog", { name: "Export Identity" });
-    await expectDialogSemantics(exportDialog, "Export Identity");
+    const exportDialog = page.getByRole("dialog", { name: "Back up identity" });
+    await expectDialogSemantics(exportDialog, "Back up identity");
     await expect(exportDialog.getByRole("textbox", { name: /identity token/i })).toBeVisible();
     await expectFocusTrappedInDialog(page, exportDialog);
     await page.keyboard.press("Escape");
