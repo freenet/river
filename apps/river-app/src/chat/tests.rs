@@ -11174,6 +11174,45 @@ fn a_hold_whose_window_ends_while_the_list_is_partial_waits_for_its_room() {
 }
 
 #[test]
+fn a_hold_kept_through_a_partial_list_is_dropped_two_minutes_after_its_window() {
+    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
+    press(&mut rt, &format!("newcomer-mark-member-{id}"));
+    let held_room = rt.state.chat.room().unwrap().key.clone();
+    let room_name = rt.state.chat.room().unwrap().name.clone();
+    // The list shrinks while the node catches up: the room is unlisted, the hold stays.
+    rt.state
+        .chat
+        .show_node_rooms(vec![], None, super::LinkStatus::Loading, 29_000_000);
+    assert!(!rt.state.chat.full_list);
+    // Its Undo line still names the room, as last known.
+    let held = rt.state.chat.sponsor_holds_all();
+    assert_eq!(held[0].room_name.as_deref(), Some(room_name.as_str()));
+    assert!(held[0].room_name.is_some());
+    // Within the bound it is kept, however many times it is looked at again.
+    let mut at = after_window();
+    let bound = super::newcomer_sponsor::PARTIAL_HOLD_MAX;
+    for _ in 0..3 {
+        at += super::newcomer_sponsor::RECHECK;
+        rt.state.chat.sponsor_tick(at);
+    }
+    assert_eq!(rt.state.chat.sponsor_holds_all().len(), 1);
+    assert!(rt.state.chat.reply_notices(&held_room).is_empty());
+    // Past it, it is dropped with a notice, and nothing goes out.
+    let (went, next) = rt.state.chat.sponsor_tick(after_window() + bound);
+    assert!(!went);
+    assert_eq!(next, None);
+    assert!(rt.state.chat.sponsor_holds_all().is_empty());
+    assert!(sent(&mut rt).is_empty());
+    let notices = rt.state.chat.reply_notices(&held_room);
+    assert_eq!(
+        notices.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+        [format!(
+            "Not sponsored: {room_name} was not reachable. Nothing was signed."
+        )]
+    );
+}
+
+#[test]
 fn undo_puts_back_the_marker_the_room_has_now_not_the_one_at_the_press() {
     let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
     press(&mut rt, &format!("newcomer-mark-member-{id}"));

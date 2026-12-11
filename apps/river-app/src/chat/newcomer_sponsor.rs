@@ -15,7 +15,9 @@
 //! window does not hide the only way to take it back. The hold is not cancelled by a switch.
 //! While the room list is partial (reconnecting, catching up) a hold whose window ended and
 //! whose room is not listed yet is kept and looked at again every [`RECHECK`], and goes out once
-//! the room is listed; a full list without the room means it was left, and drops it.
+//! the room is listed; a full list without the room means it was left, and drops it. A room
+//! that stays unlisted for [`PARTIAL_HOLD_MAX`] after the window ended drops it too, with a
+//! notice that nothing was signed.
 
 use std::time::{Duration, Instant};
 
@@ -223,6 +225,14 @@ pub const UNDO_WINDOW: Duration = Duration::from_millis(SPONSOR_UNDO_WINDOW_MS);
 /// How long a hold whose room is not listed yet (a partial list) waits before it is looked at again.
 pub const RECHECK: Duration = Duration::from_secs(1);
 
+/// How long after its window ended a hold waits for a room the partial list does not show,
+/// before it is dropped with a notice.
+pub const PARTIAL_HOLD_MAX: Duration = Duration::from_secs(120);
+
+/// The key of the notice for dropped holds, among the lines above the composer
+/// ([`Chat::reply_notices`]).
+pub(super) const DROPPED_NOTICE: &str = "sponsor-dropped";
+
 /// A sponsorship pressed and not sent yet.
 #[derive(Clone, Debug)]
 pub struct Hold {
@@ -230,7 +240,11 @@ pub struct Hold {
     room: String,
     full_id: i64,
     name: String,
-    /// When it goes out.
+    /// The room's name as last listed.
+    room_name: String,
+    /// When the window ends.
+    ends: Instant,
+    /// When it goes out, or is looked at again.
     due: Instant,
     /// The marker the room's latest view gave this newcomer, put back on Undo (the room view
     /// is the current one, not the one at the press).
@@ -269,6 +283,7 @@ impl Chat {
             return;
         }
         let (name, was) = (n.name.clone(), n.mark.clone());
+        let room_name = room.name.clone();
         match self.source {
             Source::Example => {
                 if let Some(r) = self.room_mut() {
@@ -283,6 +298,8 @@ impl Chat {
                         room: key,
                         full_id,
                         name,
+                        room_name,
+                        ends: now + self.sponsor_window,
                         due: now + self.sponsor_window,
                         was,
                     });
@@ -337,9 +354,14 @@ impl Chat {
                 sent = true;
                 self.emit(h.room, Action::Sponsor { target: h.full_id });
             } else if !self.full_list {
-                // A partial list lacks rooms still there: keep it until the room is listed.
-                h.due = now + RECHECK;
-                self.sponsor_holds.push(h);
+                // A partial list lacks rooms still there: keep it until the room is
+                // listed, within a bound.
+                if now >= h.ends + PARTIAL_HOLD_MAX {
+                    self.note_dropped(&h);
+                } else {
+                    h.due = now + RECHECK;
+                    self.sponsor_holds.push(h);
+                }
             }
             // Else a full list without the room: it was left, and nothing goes out.
         }
@@ -349,6 +371,24 @@ impl Chat {
             .map(|h| h.due.saturating_duration_since(now))
             .min();
         (sent, next)
+    }
+
+    /// Say that a hold was dropped unsent because its room stayed out of reach.
+    fn note_dropped(&mut self, h: &Hold) {
+        let room = if h.room_name.is_empty() {
+            "another room"
+        } else {
+            &h.room_name
+        };
+        let line = format!("Not sponsored: {room} was not reachable. Nothing was signed.");
+        let said = self
+            .reply_notices
+            .entry(DROPPED_NOTICE.to_owned())
+            .or_default();
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said.push_str(&line);
     }
 
     /// After the rooms changed: a held sponsorship keeps its marker on its way, and one whose
@@ -364,6 +404,7 @@ impl Chat {
                 // A partial list while catching up lacks rooms still there.
                 return !full;
             };
+            h.room_name.clone_from(&room.name);
             match room.newcomers.iter_mut().find(|n| n.full_id == h.full_id) {
                 Some(n) => {
                     // What the view says now is what Undo puts back.
@@ -397,7 +438,8 @@ impl Chat {
                     .rooms
                     .iter()
                     .find(|r| r.key == h.room)
-                    .map(|r| r.name.clone()),
+                    .map(|r| r.name.clone())
+                    .or_else(|| (!h.room_name.is_empty()).then(|| h.room_name.clone())),
                 full_id: h.full_id,
                 name: h.name.clone(),
             })
@@ -410,7 +452,7 @@ impl Chat {
 pub struct HeldSponsorship {
     /// The room's key.
     pub room: String,
-    /// The room's name, when it is listed.
+    /// The room's name: as listed, else as last known.
     pub room_name: Option<String>,
     pub full_id: i64,
     pub name: String,
@@ -428,8 +470,9 @@ pub fn undo_notice(open_room: &str, h: &HeldSponsorship, p: &Palette) -> El {
         format!("{}-{full_id}", h.room)
     };
     let text = match (&h.room_name, here) {
+        (_, true) => format!("Sponsoring {}…", h.name),
         (Some(room_name), false) => format!("Sponsoring {} in {room_name}…", h.name),
-        _ => format!("Sponsoring {}…", h.name),
+        (None, false) => format!("Sponsoring {} in another room…", h.name),
     };
     row()
         .key(format!("sponsor-hold-{id_key}"))

@@ -148,10 +148,11 @@ impl Chat {
     }
 
     /// The lines saying a reply from a notification was not sent that belong in the room keyed
-    /// `room`: its own, and the one for a room that was gone. Each is a key to dismiss it by
+    /// `room`: its own, and the one for a room that was gone; and the one for sponsorships
+    /// dropped because their room was out of reach. Each is a key to dismiss it by
     /// and the text.
     pub fn reply_notices(&self, room: &str) -> Vec<(&str, &str)> {
-        [room, NO_ROOM]
+        [room, NO_ROOM, super::newcomer_sponsor::DROPPED_NOTICE]
             .into_iter()
             .filter_map(|k| self.reply_notices.get_key_value(k))
             .map(|(k, v)| (k.as_str(), v.as_str()))
