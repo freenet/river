@@ -777,19 +777,6 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
-    // The sponsoring Undo window in ms, in place of the shared
-    // SPONSOR_UNDO_WINDOW_MS (freenet/river#1222); a negative value restores
-    // the shared one. 0 sends at once.
-    set_hook(
-        "setSponsorUndoWindow",
-        Closure::<dyn FnMut(f64)>::new(move |ms: f64| {
-            crate::components::conversation::newcomer_sponsor::set_undo_window_ms(
-                (ms >= 0.0).then_some(ms as u64),
-            );
-        })
-        .into_js_value(),
-    );
-
     // How many sponsorships this page has tried to sign (freenet/river#1222):
     // a double click must count one.
     set_hook(
