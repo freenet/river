@@ -10732,14 +10732,6 @@ fn the_join_notice_scene_draws_the_notice() {
 /// The author of the open room's newest message from someone else (on screen), as a newcomer
 /// whose marker does `mark` for the viewer.
 fn with_newcomer(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
-    let (mut rt, id) = with_newcomer_held(mark);
-    // Sent at the press: the Undo window has tests of its own.
-    rt.state.chat.sponsor_window = std::time::Duration::ZERO;
-    (rt, id)
-}
-
-/// [`with_newcomer`] with the Undo window every client uses.
-fn with_newcomer_held(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
     let mut rt = node_rooms(|_| {});
     let room = rt.state.chat.room().unwrap();
     let author = room
@@ -10851,6 +10843,21 @@ fn a_newcomers_marker_sponsors_them_with_one_press_and_only_once() {
         rt.state.chat.sponsor(id);
         assert!(sent(&mut rt).is_empty(), "{place}");
     }
+}
+
+/// One press sends one sponsorship at once: nothing is held, and no Undo is offered anywhere.
+#[test]
+fn one_press_sponsors_at_once_with_no_undo() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let key = mark_key(&rt, "member", id);
+    press(&mut rt, &key);
+    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
+    assert!(shows(&rt, super::newcomer_sponsor::SENDING));
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(!shows(&rt, "Undo"), "no Undo is offered");
+    assert!(rt.find(&format!("sponsor-undo-{id}")).is_none());
+    assert!(rt.find(&format!("sponsor-hold-{id}")).is_none());
 }
 
 #[test]
@@ -11047,283 +11054,4 @@ fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
     // One line: Dismiss beside the text, not under it.
     assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
     assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
-}
-
-// The Undo window on a sponsorship ------------------------------------------------------------
-
-/// Past the end of the Undo window of a press made just now.
-fn after_window() -> std::time::Instant {
-    std::time::Instant::now()
-        + super::newcomer_sponsor::UNDO_WINDOW
-        + std::time::Duration::from_millis(50)
-}
-
-#[test]
-fn the_undo_window_is_the_shared_one() {
-    let (rt, _) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    assert_eq!(
-        rt.state.chat.sponsor_window.as_millis() as u64,
-        river_core::room_state::admission::sponsor::SPONSOR_UNDO_WINDOW_MS
-    );
-}
-
-#[test]
-fn a_held_sponsorship_sends_nothing_until_its_window_ends_then_once() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    assert!(sent(&mut rt).is_empty(), "held, not sent");
-    // A tick inside the window sends nothing and says when to wake.
-    let (went, next) = rt.state.chat.sponsor_tick(std::time::Instant::now());
-    assert!(!went, "nothing is due inside the window");
-    assert!(next.is_some_and(|d| d > std::time::Duration::from_millis(
-        super::newcomer_sponsor::UNDO_WINDOW.as_millis() as u64 / 2
-    )));
-    assert!(
-        sent(&mut rt).is_empty(),
-        "still held after a tick in the window"
-    );
-    assert!(
-        shows(&rt, super::newcomer_sponsor::SENDING),
-        "the marker is on its way"
-    );
-    assert!(rt.find(&format!("sponsor-undo-{id}")).is_some());
-    assert!(rt.find(&format!("sponsor-hold-{id}")).is_some());
-    let name = rt
-        .state
-        .chat
-        .room()
-        .unwrap()
-        .newcomer(id)
-        .unwrap()
-        .name
-        .clone();
-    assert!(shows(&rt, &format!("Sponsoring {name}…")));
-    let (went, _) = rt.state.chat.sponsor_tick(after_window());
-    assert!(went);
-    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-    let (went, next) = rt.state.chat.sponsor_tick(after_window());
-    assert!(!went && next.is_none());
-    assert!(sent(&mut rt).is_empty(), "once");
-    redraw_now(&mut rt);
-    settle(&mut rt);
-    assert!(
-        rt.find(&format!("sponsor-undo-{id}")).is_none(),
-        "Undo goes with it"
-    );
-}
-
-#[test]
-fn undo_takes_a_held_sponsorship_back_with_nothing_sent() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    press(&mut rt, &format!("sponsor-undo-{id}"));
-    assert!(rt.find(&format!("sponsor-undo-{id}")).is_none());
-    assert!(shows(&rt, "NEW · SPONSOR"), "offered again");
-    rt.state.chat.sponsor_tick(after_window());
-    assert!(sent(&mut rt).is_empty(), "nothing sent");
-}
-
-#[test]
-fn a_second_press_in_the_window_sends_once() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    let key = format!("newcomer-mark-member-{id}");
-    press(&mut rt, &key);
-    press(&mut rt, &key);
-    rt.state.chat.sponsor(id);
-    press(&mut rt, &format!("newcomer-mark-waiting-{id}"));
-    assert_eq!(
-        rt.state
-            .chat
-            .sponsor_holds_in(&rt.state.chat.room().unwrap().key.clone())
-            .len(),
-        1
-    );
-    rt.state.chat.sponsor_tick(after_window());
-    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-}
-
-#[test]
-fn a_window_of_zero_sends_at_the_press() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    rt.state.chat.sponsor_window = std::time::Duration::ZERO;
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-    assert!(rt.find(&format!("sponsor-undo-{id}")).is_none());
-}
-
-#[test]
-fn leaving_the_room_in_the_window_cancels_the_sponsorship() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    let room = rt.state.chat.room().unwrap().key.clone();
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    rt.state.chat.open_details();
-    rt.state.chat.ask_leave();
-    rt.state.chat.confirm_leave();
-    rt.state.chat.sponsor_tick(after_window());
-    let sent = sent(&mut rt);
-    assert!(
-        !sent.iter().any(|a| matches!(a, Action::Sponsor { .. })),
-        "{sent:?}"
-    );
-    assert!(rt.state.chat.sponsor_holds_in(&room).is_empty());
-}
-
-#[test]
-fn a_held_sponsorship_survives_a_new_view_of_the_room() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    // The background sends the room again, still offering Sponsor: the marker stays on its
-    // way and a press still does nothing.
-    rt.state.chat.edit_rooms(|r| {
-        for n in &mut r[0].newcomers {
-            n.mark = super::model::NewcomerMark::Sponsor;
-        }
-    });
-    redraw_now(&mut rt);
-    settle(&mut rt);
-    assert!(shows(&rt, super::newcomer_sponsor::SENDING));
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    rt.state.chat.sponsor_tick(after_window());
-    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-}
-
-#[test]
-fn a_hold_whose_window_ends_while_the_list_is_partial_waits_for_its_room() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    let mut rooms = rt.state.chat.rooms.clone();
-    for n in &mut rooms[0].newcomers {
-        n.mark = super::model::NewcomerMark::Sponsor;
-    }
-    // The list shrinks while the node catches up (not a full list): the hold stays.
-    rt.state
-        .chat
-        .show_node_rooms(vec![], None, super::LinkStatus::Loading, 29_000_000);
-    assert!(!rt.state.chat.full_list);
-    assert_eq!(rt.state.chat.sponsor_holds_all().len(), 1);
-    // Its window ends with the room still unlisted: nothing goes out, nothing is dropped, and
-    // the tick says when to look again.
-    let (went, next) = rt.state.chat.sponsor_tick(after_window());
-    assert!(!went);
-    assert!(sent(&mut rt).is_empty());
-    assert_eq!(
-        rt.state.chat.sponsor_holds_all().len(),
-        1,
-        "kept, not dropped"
-    );
-    assert_eq!(next, Some(super::newcomer_sponsor::RECHECK));
-    // The room is listed again: the hold goes out once.
-    rt.state
-        .chat
-        .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, 29_000_001);
-    let (went, _) = rt
-        .state
-        .chat
-        .sponsor_tick(after_window() + super::newcomer_sponsor::RECHECK * 2);
-    assert!(went);
-    assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-    // A full list without the room says it was left: dropped, nothing goes out.
-    let key = rooms[0].key.clone();
-    rt.state.chat.select(&key);
-    // The background's next view offers Sponsor again.
-    rt.state.chat.edit_rooms(|r| {
-        for n in &mut r[0].newcomers {
-            n.mark = super::model::NewcomerMark::Sponsor;
-        }
-    });
-    rt.state.chat.sponsor(id);
-    assert_eq!(rt.state.chat.sponsor_holds_all().len(), 1);
-    rt.state
-        .chat
-        .show_node_rooms(vec![], None, super::LinkStatus::Live, 29_000_002);
-    assert!(rt.state.chat.full_list);
-    assert!(rt.state.chat.sponsor_holds_all().is_empty());
-}
-
-#[test]
-fn a_hold_kept_through_a_partial_list_is_dropped_two_minutes_after_its_window() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    let held_room = rt.state.chat.room().unwrap().key.clone();
-    let room_name = rt.state.chat.room().unwrap().name.clone();
-    // The list shrinks while the node catches up: the room is unlisted, the hold stays.
-    rt.state
-        .chat
-        .show_node_rooms(vec![], None, super::LinkStatus::Loading, 29_000_000);
-    assert!(!rt.state.chat.full_list);
-    // Its Undo line still names the room, as last known.
-    let held = rt.state.chat.sponsor_holds_all();
-    assert_eq!(held[0].room_name.as_deref(), Some(room_name.as_str()));
-    assert!(held[0].room_name.is_some());
-    // Within the bound it is kept, however many times it is looked at again.
-    let mut at = after_window();
-    let bound = super::newcomer_sponsor::PARTIAL_HOLD_MAX;
-    for _ in 0..3 {
-        at += super::newcomer_sponsor::RECHECK;
-        rt.state.chat.sponsor_tick(at);
-    }
-    assert_eq!(rt.state.chat.sponsor_holds_all().len(), 1);
-    assert!(rt.state.chat.reply_notices(&held_room).is_empty());
-    // Past it, it is dropped with a notice, and nothing goes out.
-    let (went, next) = rt.state.chat.sponsor_tick(after_window() + bound);
-    assert!(!went);
-    assert_eq!(next, None);
-    assert!(rt.state.chat.sponsor_holds_all().is_empty());
-    assert!(sent(&mut rt).is_empty());
-    let notices = rt.state.chat.reply_notices(&held_room);
-    assert_eq!(
-        notices.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
-        [format!(
-            "Not sponsored: {room_name} was not reachable. Nothing was signed."
-        )]
-    );
-}
-
-#[test]
-fn undo_puts_back_the_marker_the_room_has_now_not_the_one_at_the_press() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    let room = rt.state.chat.room().unwrap().key.clone();
-    // The room fills up in the window: its next view says so.
-    let mut rooms = rt.state.chat.rooms.clone();
-    for n in &mut rooms[0].newcomers {
-        n.mark = super::model::NewcomerMark::NearlyFull { held: 9, max: 10 };
-    }
-    rt.state
-        .chat
-        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_001);
-    assert!(rt.state.chat.room().unwrap().newcomers[0].mark != super::model::NewcomerMark::Sponsor);
-    rt.state.chat.undo_sponsor(&room, id);
-    assert_eq!(
-        rt.state.chat.room().unwrap().newcomers[0].mark,
-        super::model::NewcomerMark::NearlyFull { held: 9, max: 10 },
-        "not the Sponsor the press saw"
-    );
-}
-
-#[test]
-fn a_hold_in_another_room_keeps_its_undo_line_in_the_open_room() {
-    let (mut rt, id) = with_newcomer_held(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &format!("newcomer-mark-member-{id}"));
-    let held_room = rt.state.chat.room().unwrap().key.clone();
-    let other = rt
-        .state
-        .chat
-        .rooms
-        .iter()
-        .find(|r| r.key != held_room)
-        .expect("a second room")
-        .key
-        .clone();
-    rt.state.chat.select(&other);
-    redraw_now(&mut rt);
-    settle(&mut rt);
-    // The hold is still there, and its line (named for its room) is above this composer.
-    assert_eq!(rt.state.chat.sponsor_holds_all().len(), 1);
-    let line = format!("sponsor-undo-{held_room}-{id}");
-    assert!(rt.find(&line).is_some(), "Undo is offered in the open room");
-    press(&mut rt, &line);
-    assert!(rt.state.chat.sponsor_holds_all().is_empty());
-    rt.state.chat.sponsor_tick(after_window());
-    assert!(sent(&mut rt).is_empty(), "nothing sent");
 }

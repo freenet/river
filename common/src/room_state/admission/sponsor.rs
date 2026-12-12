@@ -20,12 +20,6 @@ use crate::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::fmt;
 
-/// How long a click on Sponsor waits before anything is signed or sent, so the
-/// sponsor can take it back (Undo). Every client uses this one value; 0 sends
-/// at once. Nothing is signed during the window, so leaving the room or
-/// closing the app in it cancels the sponsorship rather than sending it.
-pub const SPONSOR_UNDO_WINDOW_MS: u64 = 5_000;
-
 /// Why a sponsorship is not offered or not sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SponsorRefusal {

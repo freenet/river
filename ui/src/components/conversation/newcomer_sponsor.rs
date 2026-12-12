@@ -11,19 +11,13 @@
 //! `river_core::room_state::admission::sponsor`, the same code the desktop
 //! app calls (riverctl's `member sponsor` has a copy pinned to it by a test).
 //!
-//! A click is held for an Undo window ([`sponsor::SPONSOR_UNDO_WINDOW_MS`])
-//! before anything is signed. While it is held the marker itself becomes the
-//! Undo control ("new · undo", accessible name "Undo sponsoring NAME"), on
-//! every surface that shows the marker, one per held sponsorship, so any number
-//! of sponsorships in the window can each be undone. A toast "Sponsoring
-//! NAME…" with an Undo button is shown as well, but it is an extra: the toast
-//! host has one slot, and a later toast replaces it. The second click of a
-//! double click on Sponsor (a click whose `detail` is above 1) is ignored by
-//! the Undo marker, so it does not undo the first; a repeated Enter keydown
-//! is ignored too.
+//! A click signs and applies the record at once, with no Undo: Ian decided the
+//! old 5 s Undo window was over-cautious. A toast "Sponsoring NAME..." shows
+//! while the click is taken; a second click or a repeated Enter on the marker
+//! while the first is under way does nothing (`claim`).
 //!
-//! When the window ends the record is applied to the local room, as every other
-//! room change is, and synced in the background. The marker then shows
+//! The record is applied to the local room, as every other room change is, and
+//! synced in the background. The marker then shows
 //! "sending…". A sponsorship's wait may end only after the UPDATE carrying its
 //! record went out (the entry is marked "sent"); from then on any UPDATE reply
 //! or error for the room, leaving the room, or [`SPONSOR_CAP_MS`] ends it. A
@@ -42,11 +36,8 @@
 //! close together are one toast.
 //!
 //! Retry is a second action, not a continuation of the first: when the room
-//! still holds the record it sends that record again at once, with no Undo
-//! window (the sponsorship was already signed and applied, and there is
-//! nothing to undo); when the room no longer holds it, Retry sponsors again
-//! from the start and signs at once, also with no window, because the reader
-//! has just asked for exactly that.
+//! still holds the record it sends that record again at once; when the room no
+//! longer holds it, Retry sponsors again from the start and signs at once.
 
 use crate::components::app::{mark_needs_sync, CURRENT_ROOM, ROOMS};
 use crate::components::toast::{show_toast, ToastAction};
@@ -58,7 +49,7 @@ use river_core::room_state::admission::sponsor::{self, SponsorOffer};
 use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomParametersV1;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// What a newcomer's marker is for this reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -104,11 +95,6 @@ pub(crate) fn aria_label(mode: MarkerMode, name: &str, pending: bool) -> String 
         MarkerMode::Sponsor => format!("Sponsor {name} as a full member"),
         other => tooltip(other),
     }
-}
-
-/// The accessible name of a held marker, which takes the click back.
-pub(crate) fn undo_label(name: &str) -> String {
-    format!("Undo sponsoring {name}")
 }
 
 /// What the reader is offered in one room. Built once per pass, so the member
@@ -175,8 +161,6 @@ pub(crate) const SPONSOR_CAP_MS: u64 = 20_000;
 /// Where a sponsorship is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// In its Undo window: nothing signed or applied yet.
-    Held,
     /// Applied, waiting for an answer; `sent` once the UPDATE carrying the
     /// record went out.
     Waiting { sent: bool },
@@ -208,8 +192,6 @@ pub(crate) enum Carried {
 /// What a newcomer's entry in [`Sponsorings`] is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryState {
-    /// In its Undo window, for this attempt.
-    Held { token: u64 },
     /// Applied, waiting for an answer.
     Sending,
     /// Failed or unconfirmed: the marker is the Retry control.
@@ -232,29 +214,12 @@ impl Sponsorings {
         self.insert(room, id, name, token, Phase::Waiting { sent: false });
     }
 
-    /// A click, held for its Undo window: nothing is signed yet.
-    fn hold(&mut self, room: VerifyingKey, id: MemberId, name: String, token: u64) {
-        self.insert(room, id, name, token, Phase::Held);
-    }
-
     /// What `id`'s entry in `room` is doing, if it has one.
     fn state(&self, room: &VerifyingKey, id: MemberId) -> Option<EntryState> {
         self.map.get(&(*room, id)).map(|p| match p.phase {
-            Phase::Held => EntryState::Held { token: p.token },
             Phase::Waiting { .. } => EntryState::Sending,
             Phase::Retry => EntryState::Retry,
         })
-    }
-
-    /// Attempt `token` of `id` leaves its Undo window (Undo, or the window
-    /// ended): removed, with its name, if it is still that held attempt.
-    fn take_held(&mut self, room: &VerifyingKey, id: MemberId, token: u64) -> Option<String> {
-        match self.map.get(&(*room, id)) {
-            Some(p) if p.phase == Phase::Held && p.token == token => {
-                self.map.remove(&(*room, id)).map(|p| p.name)
-            }
-            _ => None,
-        }
     }
 
     /// Whether `carried` covers this entry: applied, not yet marked sent.
@@ -355,61 +320,9 @@ thread_local! {
     static IN_FLIGHT: RefCell<HashSet<(VerifyingKey, MemberId)>> = RefCell::new(HashSet::new());
     /// The next attempt's token. Tokens only grow.
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
-    /// A test's Undo window in place of [`sponsor::SPONSOR_UNDO_WINDOW_MS`].
-    static UNDO_WINDOW_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
-    /// How the last few Undo windows ended, for what Undo says when it comes
-    /// too late.
-    static HOLD_ENDS: RefCell<VecDeque<((VerifyingKey, MemberId, u64), HoldEnd, String)>> =
-        const { RefCell::new(VecDeque::new()) };
     /// Outcomes waiting to be shown as one toast.
     static REPORTS: RefCell<Vec<Report>> = const { RefCell::new(Vec::new()) };
     static REPORT_ARMED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// How an Undo window ended other than by Undo being found in time.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HoldEnd {
-    /// Undone (by either control).
-    Undone,
-    /// The window ended and the record was signed and applied.
-    Signed,
-    /// The window ended and the room refused it, with the reason.
-    Refused(String),
-}
-
-fn note_hold_end(room: VerifyingKey, id: MemberId, token: u64, end: HoldEnd, name: String) {
-    HOLD_ENDS.with(|h| {
-        let mut h = h.borrow_mut();
-        if h.len() >= 16 {
-            h.pop_front();
-        }
-        h.push_back(((room, id, token), end, name));
-    });
-}
-
-fn hold_end(room: VerifyingKey, id: MemberId, token: u64) -> Option<(HoldEnd, String)> {
-    HOLD_ENDS.with(|h| {
-        h.borrow()
-            .iter()
-            .find(|(k, _, _)| *k == (room, id, token))
-            .map(|(_, e, n)| (e.clone(), n.clone()))
-    })
-}
-
-/// What Undo says when attempt had no hold left to take back.
-fn too_late_text(end: Option<(HoldEnd, String)>) -> String {
-    match end {
-        Some((HoldEnd::Undone, name)) => {
-            format!("{name} was already taken back: nothing was sponsored.")
-        }
-        Some((HoldEnd::Signed, name)) => {
-            format!("Too late to undo: {name} was already sponsored here.")
-        }
-        Some((HoldEnd::Refused(why), name)) => {
-            format!("Too late to undo, but nothing was signed: could not sponsor {name}. {why}")
-        }
-        None => "There is nothing left to undo.".to_string(),
-    }
 }
 
 /// Whether `id` in `room` is being sponsored from this device.
@@ -443,114 +356,17 @@ pub(crate) fn sync_mark() -> u64 {
     NEXT_TOKEN.with(Cell::get)
 }
 
-/// The Undo window: [`sponsor::SPONSOR_UNDO_WINDOW_MS`], shared with the
-/// desktop app, unless a test set another.
-pub(crate) fn undo_window_ms() -> u64 {
-    UNDO_WINDOW_OVERRIDE
-        .with(Cell::get)
-        .unwrap_or(sponsor::SPONSOR_UNDO_WINDOW_MS)
-}
-
-/// A test's Undo window (`None`: the shared one).
-#[cfg_attr(
-    not(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync")),
-    allow(dead_code)
-)]
-pub(crate) fn set_undo_window_ms(ms: Option<u64>) {
-    UNDO_WINDOW_OVERRIDE.with(|w| w.set(ms));
-}
-
-/// Sponsor `target` in `room`, from a click or key handler. No dialog: the
-/// marker is offered only where the shared preflight allows it, and the action
-/// checks again before it signs. With an Undo window, the click is held and a
-/// toast offers Undo; nothing is signed until the window ends (`send_held`).
+/// Sponsor `target` in `room`, from a click or key handler. No dialog and no
+/// Undo: the marker is offered only where the shared preflight allows it, and
+/// `execute` checks again before it signs. The toast says what is under way.
 pub(crate) fn request_sponsor(room: VerifyingKey, target: MemberId, name: String) {
     if !claim(room, target) {
         return;
     }
-    match undo_window_ms() {
-        0 => crate::util::defer(move || {
-            let _ = execute(room, target, name);
-        }),
-        window => crate::util::defer(move || hold(room, target, name, window)),
-    }
-}
-
-/// Hold a click for its Undo window. Leaving the room in the window cancels it
-/// (`note_wait_end` with [`WaitEnd::Left`]), and so does closing the page:
-/// nothing was signed, so nothing can go out later. That is the safer side for
-/// an action that cannot be taken back.
-fn hold(room: VerifyingKey, target: MemberId, name: String, window: u64) {
-    let token = next_token();
-    SPONSORING.with_mut(|s| s.hold(room, target, name.clone(), token));
-    // The marker is the Undo control, one per hold. This toast is an extra: a
-    // later toast replaces it.
-    let undo = ToastAction::new("Undo", move || {
-        crate::util::defer(move || undo(room, target, token));
+    show_toast(format!("Sponsoring {name}…"), None);
+    crate::util::defer(move || {
+        let _ = execute(room, target, name);
     });
-    show_toast(format!("Sponsoring {name}…"), Some(undo));
-    crate::util::safe_spawn_local(async move {
-        crate::util::sleep(std::time::Duration::from_millis(window)).await;
-        crate::util::defer(move || send_held(room, target, token));
-    });
-}
-
-/// Whether `e` is the second or later click of a double (or triple) click: the
-/// second click of a double click on Sponsor must not take the first back.
-fn is_repeat_click(e: &MouseEvent) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return e
-            .data()
-            .downcast::<web_sys::MouseEvent>()
-            .is_some_and(|mouse| mouse.detail() > 1);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = e;
-        false
-    }
-}
-
-/// Undo pressed: cancel attempt `token` if it is still held, else say what
-/// became of it.
-fn undo(room: VerifyingKey, target: MemberId, token: u64) {
-    let mut name = None;
-    SPONSORING.with_mut(|s| name = settle_held(s, &room, target, token));
-    match name {
-        Some(name) => {
-            note_hold_end(room, target, token, HoldEnd::Undone, name.clone());
-            show_toast(format!("Not sponsored: {name}."), None)
-        }
-        None => show_toast(too_late_text(hold_end(room, target, token)), None),
-    }
-}
-
-/// The window ended: sign and apply attempt `token`, unless Undo or leaving
-/// the room took it back first.
-fn send_held(room: VerifyingKey, target: MemberId, token: u64) {
-    let mut name = None;
-    SPONSORING.with_mut(|s| name = s.take_held(&room, target, token));
-    // Still claimed: `execute` concludes or releases it.
-    if let Some(name) = name {
-        let end = match execute(room, target, name.clone()) {
-            Ok(()) => HoldEnd::Signed,
-            Err(why) => HoldEnd::Refused(why),
-        };
-        note_hold_end(room, target, token, end, name);
-    }
-}
-
-/// Undo of attempt `token`: removed from `s` and released, if still held.
-fn settle_held(
-    s: &mut Sponsorings,
-    room: &VerifyingKey,
-    id: MemberId,
-    token: u64,
-) -> Option<String> {
-    let name = s.take_held(room, id, token)?;
-    release(room, id);
-    Some(name)
 }
 
 /// Sign and apply the sponsorship to `room_data`. `Err` is the reason shown;
@@ -680,7 +496,6 @@ fn retry_now(room: VerifyingKey, target: MemberId, name: String, tries: u32) {
         }
     };
     let Some(record) = record else {
-        // The second action, with no Undo window (see the module doc).
         let _ = execute(room, target, name);
         return;
     };
@@ -995,7 +810,7 @@ pub(crate) fn NewcomerMarker(
         }
     });
     let state = marker_state(room, id);
-    // Held, sending or waiting for Retry: all of them show even once the room
+    // Sending or waiting for Retry: all of them show even once the room
     // holds the record (the newcomer is a member here by then).
     let is_pending = state.is_some();
     if !shown && !is_pending {
@@ -1009,26 +824,13 @@ pub(crate) fn NewcomerMarker(
             // sending it is `aria-disabled`, not `disabled`, which would drop
             // focus; a click then does nothing (the claim is held).
             let sending = state == Some(EntryState::Sending);
-            let held = match state {
-                Some(EntryState::Held { token }) => Some(token),
-                _ => None,
-            };
             let retry = state == Some(EntryState::Retry);
-            let label = if held.is_some() {
-                undo_label(&name)
-            } else if retry {
+            let label = if retry {
                 format!("Retry sponsoring {name}")
             } else {
                 aria_label(mode, &name, is_pending)
             };
-            let (data_state, title, text, look) = if held.is_some() {
-                (
-                    "undo",
-                    "Nothing is signed until the countdown ends: click to take it back".to_string(),
-                    "new · undo",
-                    SPONSOR_LOOK,
-                )
-            } else if retry {
+            let (data_state, title, text, look) = if retry {
                 (
                     "retry",
                     "Sponsoring was not confirmed: click to send it again".to_string(),
@@ -1055,23 +857,15 @@ pub(crate) fn NewcomerMarker(
                     "aria-label": "{label}",
                     title: "{title}",
                     class: "{CHIP} {HIT_AREA} {look}",
-                    // Enter held down repeats the click on a button: only the first
-                    // press acts.
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.is_auto_repeating() {
-                            e.prevent_default();
-                        }
-                    },
                     onclick: {
                         let name = name.clone();
                         move |e: MouseEvent| {
                             // Inside a clickable row, the click is the marker's only.
                             e.stop_propagation();
-                            match held {
-                                Some(_) if is_repeat_click(&e) => {}
-                                Some(token) => crate::util::defer(move || undo(room, id, token)),
-                                None if retry => request_retry(room, id, name.clone()),
-                                None => request_sponsor(room, id, name.clone()),
+                            if retry {
+                                request_retry(room, id, name.clone());
+                            } else {
+                                request_sponsor(room, id, name.clone());
                             }
                         }
                     },
@@ -1386,103 +1180,6 @@ mod tests {
         release(&r, id(6));
     }
 
-    /// A held click: Undo takes it back with nothing signed, the window's end
-    /// takes it once, and a stale timer or a second Undo does nothing.
-    #[test]
-    fn a_held_sponsorship_is_undone_or_sent_once() {
-        let r = room(4);
-        // Undo in the window.
-        let mut s = Sponsorings::default();
-        assert!(claim(r, id(5)));
-        s.hold(r, id(5), "Ann".into(), 10);
-        assert_eq!(s.state(&r, id(5)), Some(EntryState::Held { token: 10 }));
-        assert!(
-            !claim(r, id(5)),
-            "a second click in the window does nothing"
-        );
-        // A sync in the window carries nothing of it.
-        assert!(!s.unsent_in(&r, Carried::Snapshot(11)));
-        s.mark_sent(&r, Carried::Snapshot(11));
-        assert!(s.take(&r, WaitEnd::Reply).is_empty());
-        assert_eq!(settle_held(&mut s, &r, id(5), 10), Some("Ann".to_string()));
-        assert!(!is_in_flight(&r, id(5)));
-        assert_eq!(s, Sponsorings::default());
-        // The window's end then finds nothing to send.
-        assert_eq!(s.take_held(&r, id(5), 10), None);
-        // The window ends first: taken once, and Undo after it is too late.
-        assert!(claim(r, id(5)));
-        s.hold(r, id(5), "Ann".into(), 12);
-        assert_eq!(s.take_held(&r, id(5), 12), Some("Ann".to_string()));
-        assert_eq!(s.take_held(&r, id(5), 12), None, "sent once");
-        assert_eq!(settle_held(&mut s, &r, id(5), 12), None);
-        assert!(is_in_flight(&r, id(5)), "still claimed until it concludes");
-        release(&r, id(5));
-        // An older attempt's timer does not take a newer hold.
-        s.hold(r, id(5), "Ann".into(), 14);
-        assert_eq!(s.take_held(&r, id(5), 13), None);
-        // Leaving the room in the window cancels it.
-        assert!(claim(r, id(5)));
-        assert_eq!(settle(&mut s, &r, WaitEnd::Left).len(), 1);
-        assert!(!is_in_flight(&r, id(5)));
-    }
-
-    /// Several holds at once: each has its own Undo, and taking one back (or
-    /// the window of another ending) touches none of the others.
-    #[test]
-    fn two_holds_can_each_be_undone() {
-        let r = room(8);
-        let mut s = Sponsorings::default();
-        assert!(claim(r, id(5)) && claim(r, id(6)));
-        s.hold(r, id(5), "Ann".into(), 20);
-        s.hold(r, id(6), "Bo".into(), 21);
-        assert_eq!(
-            s.names_in(&r),
-            vec![(id(5), "Ann".to_string()), (id(6), "Bo".to_string())]
-        );
-        // Each Undo takes back its own, by its own token.
-        assert_eq!(settle_held(&mut s, &r, id(5), 21), None, "not Ann's token");
-        assert_eq!(settle_held(&mut s, &r, id(5), 20), Some("Ann".into()));
-        assert!(matches!(
-            s.state(&r, id(6)),
-            Some(EntryState::Held { token: 21 })
-        ));
-        assert_eq!(settle_held(&mut s, &r, id(6), 21), Some("Bo".into()));
-        assert_eq!(s, Sponsorings::default());
-        assert!(!is_in_flight(&r, id(5)) && !is_in_flight(&r, id(6)));
-    }
-
-    /// What Undo says when it is too late depends on what became of the hold.
-    #[test]
-    fn too_late_says_what_became_of_the_hold() {
-        let r = room(9);
-        note_hold_end(r, id(5), 1, HoldEnd::Signed, "Ann".into());
-        note_hold_end(
-            r,
-            id(6),
-            2,
-            HoldEnd::Refused("They are banned.".into()),
-            "Bo".into(),
-        );
-        note_hold_end(r, id(7), 3, HoldEnd::Undone, "Cy".into());
-        assert_eq!(
-            too_late_text(hold_end(r, id(5), 1)),
-            "Too late to undo: Ann was already sponsored here."
-        );
-        let refused = too_late_text(hold_end(r, id(6), 2));
-        assert!(refused.contains("nothing was signed"), "{refused}");
-        assert!(!refused.contains("already signed"), "{refused}");
-        assert!(too_late_text(hold_end(r, id(7), 3)).contains("already taken back"));
-        assert_eq!(
-            too_late_text(hold_end(r, id(8), 4)),
-            "There is nothing left to undo."
-        );
-        // Only the last few are kept.
-        for t in 10..40 {
-            note_hold_end(r, id(5), t, HoldEnd::Signed, "Ann".into());
-        }
-        assert!(hold_end(r, id(5), 1).is_none());
-    }
-
     /// Several outcomes close together are one toast, and Retry sends again
     /// every one that needs it.
     #[test]
@@ -1518,17 +1215,6 @@ mod tests {
         assert!(text.ends_with("Sponsored Ann here, but the network has not confirmed it yet."));
         assert_eq!(retry.len(), 3);
         assert!(combine_reports(&[]).is_none());
-        assert_eq!(undo_label("Ann"), "Undo sponsoring Ann");
-    }
-
-    /// One shared window, 0 meaning "send at once", and a test can set it.
-    #[test]
-    fn the_undo_window_is_the_shared_one_unless_a_test_sets_it() {
-        assert_eq!(undo_window_ms(), sponsor::SPONSOR_UNDO_WINDOW_MS);
-        set_undo_window_ms(Some(0));
-        assert_eq!(undo_window_ms(), 0);
-        set_undo_window_ms(None);
-        assert_eq!(undo_window_ms(), sponsor::SPONSOR_UNDO_WINDOW_MS);
     }
 
     /// The marker's room comes from a fallible read of `CURRENT_ROOM`: the

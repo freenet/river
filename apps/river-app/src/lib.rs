@@ -881,11 +881,6 @@ impl RiverApp {
             return popup_dismissed;
         }
         let now = std::time::Instant::now();
-        // A sponsorship whose Undo window ended goes out now; wake for the next one.
-        let (sponsored, wait) = self.chat.sponsor_tick(now);
-        if let Some(wait) = wait {
-            tx.wake_after(wait);
-        }
         self.flush_held(now);
         if let Some(wait) = self.limiter.next_due(now) {
             tx.wake_after(wait);
@@ -900,7 +895,7 @@ impl RiverApp {
             self.reported_unread = Some(unread);
             self.notifier.set_unread(unread);
         }
-        popup_dismissed || sponsored
+        popup_dismissed
     }
 
     /// What the tray menu lists besides the connection and the total: rows that add up to the
@@ -2846,19 +2841,6 @@ pub const SCENES: &[Scene] = &[
     // What a newcomer (or anyone who can't sponsor) sees: plain markers, no prompt.
     ("chat-sponsor-inert", |s| {
         sponsor_scene(s, || chat::model::NewcomerMark::Inert)
-    }),
-    // A press in its Undo window: the marker on its way, and "Sponsoring NAME…" with Undo
-    // above the composer. Nothing is signed or sent yet.
-    ("chat-sponsor-undo", |s| {
-        sponsor_scene(s, || chat::model::NewcomerMark::Sponsor);
-        let first = s
-            .chat
-            .room()
-            .and_then(|r| r.newcomers.first())
-            .map(|n| n.full_id);
-        if let Some(id) = first {
-            s.chat.sponsor(id);
-        }
     }),
     // A sponsorship the node took and the room kept: one muted line above the composer.
     ("chat-sponsored", |s| {

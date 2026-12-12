@@ -12,10 +12,9 @@ import { callRiverTest } from "./river-test";
 // becomes its newcomer, then a hook makes the reader the room's owner or an
 // invited member. Network replies are delivered by hooks too.
 //
-// A click is held for an Undo window (SPONSOR_UNDO_WINDOW_MS) before anything is
-// signed. Most tests set it to 0, which sends at once; the Undo tests use it.
+// A click signs and sends the sponsorship at once: there is no Undo.
 
-async function joinOpenRoom(page: Page, firstMessage: string, undoWindowMs = 0) {
+async function joinOpenRoom(page: Page, firstMessage: string) {
   await page.goto("/");
   await waitForApp(page);
   await page.waitForFunction(() => typeof (window as any).__riverTest?.viewableRoomKey === "function");
@@ -27,8 +26,6 @@ async function joinOpenRoom(page: Page, firstMessage: string, undoWindowMs = 0) 
   await page.getByTestId("viewed-room-nickname-continue").click();
   await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
   await expect(page.getByTestId("send-message-button")).toBeVisible();
-  // A negative value keeps the shared window.
-  await callRiverTest(page, "setSponsorUndoWindow", undoWindowMs);
 }
 
 async function openMembers(page: Page) {
@@ -99,8 +96,9 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
 
   await marker.click();
-  // No dialog. With no Undo window, signed at once (no Undo offered), then
-  // "sponsoring" until the network answers.
+  // No dialog. Signed at once with no Undo offered, then "sponsoring" until the
+  // network answers.
+  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
   await expect(page.getByTestId("toast-action")).toHaveCount(0);
   // The attempt runs in a deferred task after the click, so poll for it.
   await expect.poll(() => callRiverTest(page, "sponsorAttempts")).toBe(1);
@@ -126,7 +124,7 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   // A reply to an UPDATE that went out before the record says nothing about it.
   await callRiverTest(page, "deliverUpdateResponse");
   await expect(pending).toHaveAttribute("data-sponsor-state", "pending");
-  await expect(page.getByTestId("toast-message")).toHaveCount(0);
+  await expect(page.getByTestId("toast-message")).not.toHaveText(/^Sponsored /);
   // The record goes out; the next reply ends it.
   await callRiverTest(page, "deliverUpdateSent");
   await callRiverTest(page, "deliverUpdateResponse");
@@ -169,7 +167,7 @@ test("a double click sends one sponsorship", async ({ page }) => {
   await expectSponsored(page, id);
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
   // The second click did not run into "already a member".
-  await expect(page.getByTestId("toast-message")).toHaveCount(0);
+  await expect(page.getByTestId("toast-message")).not.toContainText("Could not sponsor");
 });
 
 test("an UPDATE error is reported, ends the pending state, and Retry sends again", async ({ page }) => {
@@ -251,88 +249,24 @@ test("on a touch screen a tap on the prompt's marker sponsors", async ({ page })
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
 });
 
-test("Undo in the window takes the sponsorship back, with nothing signed", async ({ page }) => {
-  await joinOpenRoom(page, "Undo me", 3_000);
+test("one click sends one sponsorship at once, with no Undo offered", async ({ page }) => {
+  await joinOpenRoom(page, "Sponsor me now");
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   await openMembers(page);
   const id = await newcomerId(page);
   await rowMarker(page).click();
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
-  // The marker is the Undo control while the click is held.
-  const held = prompt(page).getByTestId("newcomer-waiting-sponsor");
-  await expect(held).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(held).toHaveText("new · undo");
-  await expect(held).toHaveAccessibleName(/^Undo sponsoring .+$/);
-  await page.getByTestId("toast-action").click();
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Not sponsored: .+\.$/);
-  // Still a newcomer, and the control is back.
-  await expect(page.getByTestId(`newcomer-item-${id}`)).toBeVisible();
-  await expectSponsorControl(rowMarker(page));
-  // Past the window: still nothing signed.
-  await page.waitForTimeout(3_500);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
-  await expect(page.getByTestId(`newcomer-item-${id}`)).toBeVisible();
-});
-
-test("the shared Undo window ends and the sponsorship is signed once, double click or not", async ({
-  page,
-}) => {
-  // -1: the shared SPONSOR_UNDO_WINDOW_MS (5 s), not a test value.
-  await joinOpenRoom(page, "Wait for it", -1);
-  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
-  await openMembers(page);
-  const id = await newcomerId(page);
-  await rowMarker(page).dblclick();
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
-  // The second click of the double click did not undo the first.
-  await expect(prompt(page).getByTestId("newcomer-waiting-sponsor")).toHaveAttribute("data-sponsor-state", "undo");
-  // Held: nothing signed, still a newcomer.
-  await page.waitForTimeout(1_000);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
-  await expect(page.getByTestId(`newcomer-item-${id}`)).toBeVisible();
-  await expect(page.getByTestId(`member-item-${id}`)).toBeVisible({ timeout: 10_000 });
+  // Signed straight away, not after a countdown.
+  await expect.poll(() => callRiverTest(page, "sponsorAttempts"), { timeout: 2_000 }).toBe(1);
   await expectSponsored(page, id);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
+  const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
+  await expect(marker).toHaveAttribute("data-sponsor-state", "pending");
+  await expect(marker).not.toHaveText(/\bundo\b/i);
+  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
+  // No Undo action on the toast, and no control named Undo anywhere.
+  await expect(page.getByTestId("toast-action")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /\bundo\b/i })).toHaveCount(0);
   await page.waitForTimeout(1_000);
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
-});
-
-test("Enter held down on the Undo marker does not undo", async ({ page }) => {
-  await joinOpenRoom(page, "Held key", 4_000);
-  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
-  await openMembers(page);
-  const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
-  await keyboardFocus(page, marker);
-  await page.keyboard.down("Enter");
-  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(marker).toBeFocused();
-  // Key repeat: more keydown events with the key still down.
-  await page.keyboard.down("Enter");
-  await page.keyboard.down("Enter");
-  await page.keyboard.up("Enter");
-  await page.waitForTimeout(300);
-  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
-  // A fresh press undoes.
-  await page.keyboard.press("Enter");
-  await expect(marker).toHaveAttribute("data-sponsor-state", "sponsor");
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
-});
-
-test("the second click of a double click on the Undo marker does not undo", async ({ page }) => {
-  await joinOpenRoom(page, "Second click", 4_000);
-  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
-  await openMembers(page);
-  const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
-  // A double click on Sponsor: the first click (detail 1) sponsors and turns
-  // the marker into Undo; the second (detail 2) lands on Undo and is ignored.
-  await marker.dblclick();
-  await page.waitForTimeout(300);
-  await expect(marker).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
-  // A single click, at once, undoes.
-  await marker.click();
-  await expect(marker).toHaveAttribute("data-sponsor-state", "sponsor");
 });
 
 test("a newcomer sees a plain marker and no prompt", async ({ page }) => {
@@ -388,35 +322,6 @@ test("a room at 90% of its member limit shows the marker inert, with the reason"
   await expectSponsorControl(rowMarker(page));
 });
 
-test("each held sponsorship has its own Undo, and a later toast does not remove it", async ({ page }) => {
-  await joinOpenRoom(page, "First newcomer", 4_000);
-  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
-  expect(await callRiverTest(page, "addCurrentNewcomer")).toBe(true);
-  await openMembers(page);
-  const markers = prompt(page).getByTestId("newcomer-waiting-sponsor");
-  await expect(markers).toHaveCount(2);
-  await markers.nth(0).click();
-  await markers.nth(1).click();
-  // The toast slot holds one toast: the second click's. Both markers still offer Undo.
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
-  await expect(markers.nth(0)).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(markers.nth(1)).toHaveAttribute("data-sponsor-state", "undo");
-  await expect(markers.nth(0)).toHaveAccessibleName(/^Undo sponsoring .+$/);
-  await expect(markers.nth(1)).toHaveAccessibleName(/^Undo sponsoring .+$/);
-  // A deliberate quick Undo works at once: no clock guards it.
-  await page.waitForTimeout(100);
-  await markers.nth(0).click();
-  await expect(page.getByTestId("toast-message")).toHaveText(/^Not sponsored: .+\.$/);
-  await expect(markers.nth(0)).toHaveAttribute("data-sponsor-state", "sponsor");
-  // The other is still held, with its Undo, after that toast.
-  await expect(markers.nth(1)).toHaveAttribute("data-sponsor-state", "undo");
-  await markers.nth(1).click();
-  await expect(markers.nth(1)).toHaveAttribute("data-sponsor-state", "sponsor");
-  await page.waitForTimeout(4_500);
-  expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
-  await expect(newcomerRows(page)).toHaveCount(2);
-});
-
 test("several outcomes close together are all shown", async ({ page }) => {
   await joinOpenRoom(page, "First newcomer");
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
@@ -451,7 +356,7 @@ test("a reply to an UPDATE sent before the record does not end the sponsorship",
   await callRiverTest(page, "deliverUpdateResponse");
   await page.waitForTimeout(500);
   await expect(pending).toHaveAttribute("data-sponsor-state", "pending");
-  await expect(page.getByTestId("toast-message")).toHaveCount(0);
+  await expect(page.getByTestId("toast-message")).not.toHaveText(/^Sponsored /);
   // The next UPDATE carries it; a reply after that ends the wait.
   await callRiverTest(page, "deliverUpdateSent");
   await callRiverTest(page, "deliverUpdateResponse");

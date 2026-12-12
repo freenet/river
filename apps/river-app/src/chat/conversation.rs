@@ -1551,11 +1551,6 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     for n in &room.notices {
         column = column.child(notice(n, p));
     }
-    // Sponsorships in their Undo window (freenet/river#1222).
-    // Every room's holds, so switching rooms in the window does not hide the Undo.
-    for h in chat.sponsor_holds_all() {
-        column = column.child(super::newcomer_sponsor::undo_notice(&room.key, &h, p));
-    }
     // Told once after a join under a name another member already uses; information, so muted
     // (freenet/river#1213).
     if chat.join_name_notice(&room.key) {

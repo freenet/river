@@ -493,11 +493,6 @@ pub struct Chat {
     join_name_notices: std::collections::BTreeSet<String>,
     /// When the switcher's chord last arrived, for [`switcher::chord_gate`].
     chord_at: Option<std::time::Instant>,
-    /// Sponsorships pressed and not sent yet, each waiting out its Undo window
-    /// ([`newcomer_sponsor`]).
-    sponsor_holds: Vec<newcomer_sponsor::Hold>,
-    /// How long a sponsorship waits for Undo: `SPONSOR_UNDO_WINDOW_MS`; tests set their own.
-    pub(crate) sponsor_window: std::time::Duration,
     /// `:shortcode:` autocomplete in the composer ([`shortcodes`]).
     shortcode: shortcodes::State,
     /// The window's zoom level, kept per device ([`zoom`]).
@@ -869,8 +864,6 @@ impl Chat {
             join_name_pending: HashSet::new(),
             join_name_notices: Default::default(),
             chord_at: None,
-            sponsor_holds: Vec::new(),
-            sponsor_window: newcomer_sponsor::UNDO_WINDOW,
             node: Default::default(),
             update: Default::default(),
             settings: Default::default(),
@@ -993,7 +986,6 @@ impl Chat {
                 .is_none_or(|r| r.messages.len() < old.messages.len())
         });
         self.rooms = rooms;
-        self.settle_sponsor_holds();
         self.bump_rooms_rev();
         if removed_or_shrunk {
             markdown::clear_caches();
@@ -2050,14 +2042,6 @@ impl Chat {
             Source::Node(_) => self.emit(key, Action::Ban { target: uid }),
         }
         self.close_member();
-    }
-
-    /// Sponsor the newcomer with this full id in the open room: one press, no dialog
-    /// (freenet/river#1222). The press is held for the Undo window ([`newcomer_sponsor`]) and
-    /// sent when it ends. Nothing happens unless their marker offers it, so a second press
-    /// while it is held or on its way sends nothing.
-    pub fn sponsor(&mut self, full_id: i64) {
-        self.sponsor_at(full_id, std::time::Instant::now());
     }
 
     /// What the open member dialog offers about making this member your deputy, and what stops
