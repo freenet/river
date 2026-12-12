@@ -4,7 +4,7 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
-## [0.2.36] - Unreleased
+## [0.2.36] - 2026-12-11
 
 ### Fixed
 - A re-key migration no longer forgets the previous room-contract key until it has
