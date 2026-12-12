@@ -250,7 +250,7 @@ test("on a touch screen a tap on the prompt's marker sponsors", async ({ page })
 });
 
 test("one click sends one sponsorship at once, with no Undo offered", async ({ page }) => {
-  await joinOpenRoom(page, "No Undo");
+  await joinOpenRoom(page, "Sponsor me now");
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   await openMembers(page);
   const id = await newcomerId(page);
@@ -260,11 +260,11 @@ test("one click sends one sponsorship at once, with no Undo offered", async ({ p
   await expectSponsored(page, id);
   const marker = prompt(page).getByTestId("newcomer-waiting-sponsor");
   await expect(marker).toHaveAttribute("data-sponsor-state", "pending");
-  await expect(marker).not.toHaveText(/undo/i);
+  await expect(marker).not.toHaveText(/\bundo\b/i);
   await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsoring .+…$/);
   // No Undo action on the toast, and no control named Undo anywhere.
   await expect(page.getByTestId("toast-action")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /undo/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /\bundo\b/i })).toHaveCount(0);
   await page.waitForTimeout(1_000);
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(1);
 });
