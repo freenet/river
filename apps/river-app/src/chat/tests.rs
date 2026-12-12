@@ -10849,7 +10849,8 @@ fn a_newcomers_marker_sponsors_them_with_one_press_and_only_once() {
 #[test]
 fn one_press_sponsors_at_once_with_no_undo() {
     let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
-    press(&mut rt, &mark_key(&rt, "member", id));
+    let key = mark_key(&rt, "member", id);
+    press(&mut rt, &key);
     assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
     assert!(shows(&rt, super::newcomer_sponsor::SENDING));
     redraw_now(&mut rt);
