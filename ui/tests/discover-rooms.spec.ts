@@ -137,7 +137,7 @@ test("clicking a card opens the room read-only, with its owner description", asy
   // The room's own name, not Atlas's snapshot title.
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
   await expect(page.getByTestId("viewed-room")).toContainText("Anyone with the link can read this.");
-  await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
+  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("A member can invite you to join.");
   await shot(page, `opened-${test.info().project.name}`);
   expect(panics).toEqual([]);
 });

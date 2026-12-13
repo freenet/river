@@ -2650,6 +2650,24 @@ pub const SCENES: &[Scene] = &[
         s.chat
             .show_node_rooms(rooms, None, chat::LinkStatus::Live, 29_000_000);
     }),
+    // A room the user can read but not write in (here, no longer a member): the reason takes the
+    // composer's place and the messages look as a member's do (freenet/river#1238).
+    ("chat-read-only", |s| {
+        connect(s);
+        s.chat.source = chat::Source::Node(chat::LinkStatus::Live);
+        let block = rooms::outbox::Blocked::NotMember.reason();
+        let rooms: Vec<_> = chat::example::data()
+            .rooms
+            .into_iter()
+            .map(|mut r| {
+                r.send_block = Some(block.into());
+                r.not_member = true;
+                r
+            })
+            .collect();
+        s.chat
+            .show_node_rooms(rooms, None, chat::LinkStatus::Live, 29_000_000);
+    }),
     // A node the person already has: the form that picks it at first run (empty, with an address
     // the form refuses, and with one that is not on this computer, which asks first), a node that
     // did not answer, the approval step through a tunnel, and the rooms screen naming the node

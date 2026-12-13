@@ -611,9 +611,19 @@ fn a_room_the_user_cannot_send_in_says_why_and_takes_nothing() {
         }
     });
     assert!(shows(&rt, reason));
+    // freenet/river#1238: the reason replaces the composer; no greyed box is left.
+    assert!(rt.find("composer-field").is_none());
+    assert!(rt.find("composer-box").is_none());
+    assert!(rt.find("send").is_none());
+    assert!(rt.find("emoji").is_none());
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("send-block"))
+        .expect("the notice");
+    assert_eq!(notice.opacity, 1.0, "the notice is not dimmed");
     rt.state.chat.composer.replace_text("hello");
     assert!(!rt.state.chat.send());
-    press(&mut rt, "send");
     let target = message_of(&rt, false);
     // No action bar either, and the actions do nothing if reached another way.
     assert!(rt.find(&format!("reply-{target}")).is_none());

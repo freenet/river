@@ -39,7 +39,7 @@ async function openLink(page: Page, key: string) {
   await waitForApp(page);
 }
 
-test("a public room opens read-only, with messages and a disabled composer", async ({ page }) => {
+test("an invite-only public room shows normal messages and a notice in place of the composer", async ({ page }) => {
   const panics = panicsOf(page);
   const key = await keyOf(page, "public");
   await openLink(page, key);
@@ -47,9 +47,14 @@ test("a public room opens read-only, with messages and a disabled composer", asy
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
   await expect(page.getByTestId("viewed-room-message").first()).toBeVisible();
   expect(await page.getByTestId("viewed-room-message").count()).toBeGreaterThan(3);
-  await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
-  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("invitation");
-  await expect(page.getByTestId("viewed-room-composer-note")).not.toContainText("read-only");
+  // freenet/river#1238: no greyed box, one plain notice, messages as a member sees them.
+  await expect(page.getByTestId("viewed-room-composer")).toHaveCount(0);
+  const note = page.getByTestId("viewed-room-composer-note");
+  await expect(note).toHaveText("You're reading this room. A member can invite you to join.");
+  await expect(note).toHaveAttribute("role", "status");
+  const row = page.getByTestId("viewed-room-message").first();
+  expect(await row.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  await expect(page.getByTestId("viewed-room-messages")).not.toHaveClass(/opacity/);
   // No member identity was needed: nothing offers to send.
   await expect(page.getByTestId("send-message-button")).toHaveCount(0);
   expect(panics).toEqual([]);

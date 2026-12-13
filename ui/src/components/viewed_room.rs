@@ -875,17 +875,12 @@ fn PublicRoomView(
                 }
             }
         } else {
+            // Nothing here can be filled in, so no box is drawn: the notice takes the
+            // composer's place (freenet/river#1238).
             div { class: "px-4 py-3 border-t border-border",
-                textarea {
-                    class: "w-full px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-muted opacity-60 cursor-not-allowed",
-                    "data-testid": "viewed-room-composer",
-                    "aria-label": "Message",
-                    disabled: true,
-                    rows: "1",
-                    placeholder: "Joining is required to post",
-                }
                 p {
-                    class: "mt-2 text-xs text-text-muted",
+                    role: "status",
+                    class: "px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-secondary",
                     "data-testid": "viewed-room-composer-note",
                     "{note}"
                 }

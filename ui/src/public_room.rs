@@ -315,14 +315,20 @@ pub fn classify_state(state: Option<ChatRoomStateV1>) -> ViewedRoomStatus {
     }
 }
 
-/// What the composer's note says for a viewer. The room's own policy decides
-/// whether joining is offered (`public_join::offers_join`).
-pub fn composer_note(state: &ChatRoomStateV1) -> &'static str {
-    if crate::public_join::offers_join(state) {
-        "Your first message joins you."
+/// What the viewer says about taking part, by how the room admits people. A room that admits by
+/// proof of work lets the reader write: their first message joins them (the composer stays).
+/// Any other public room is invite-only: the notice takes the composer's place.
+pub fn viewer_notice(offers_join: bool) -> &'static str {
+    if offers_join {
+        "You're reading this room. Your first message joins you."
     } else {
-        "Only invited people can write here. Ask a member for an invitation."
+        "You're reading this room. A member can invite you to join."
     }
+}
+
+/// The viewer's notice for this room's own policy (`public_join::offers_join`).
+pub fn composer_note(state: &ChatRoomStateV1) -> &'static str {
+    viewer_notice(crate::public_join::offers_join(state))
 }
 
 /// Whether a room opened from a link is shown, and its name once the state has
@@ -1395,11 +1401,30 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_note_follows_the_rooms_admission_setting() {
+    fn the_viewer_notice_follows_the_rooms_admission_setting() {
+        assert_eq!(
+            viewer_notice(false),
+            "You're reading this room. A member can invite you to join."
+        );
+        assert_eq!(
+            viewer_notice(true),
+            "You're reading this room. Your first message joins you."
+        );
+        // Plain text, no dash, and never the old "read-only" or "coming" wording.
+        for offers_join in [false, true] {
+            let note = viewer_notice(offers_join);
+            assert!(note.starts_with("You're reading this room."));
+            assert!(!note.contains('\u{2014}') && !note.contains("read-only"));
+            assert!(!note.contains("coming"));
+        }
+    }
+
+    #[test]
+    fn the_composer_note_is_the_notice_for_the_rooms_own_policy() {
+        // A public room with no admission policy (the fixture) is invite-only.
         let closed = state_with(PrivacyMode::Public);
-        assert!(composer_note(&closed).contains("invitation"));
-        assert!(!composer_note(&closed).contains("read-only"));
-        assert!(!composer_note(&closed).contains("coming"));
+        assert!(!crate::public_join::offers_join(&closed));
+        assert_eq!(composer_note(&closed), viewer_notice(false));
     }
 
     // ---- claim-first routing -------------------------------------------
