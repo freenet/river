@@ -54,7 +54,7 @@ test("the composer is enabled and Send before admission queues, then posts exact
   await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
   await expect(page.getByTestId("viewed-room")).not.toContainText("read-only");
   // What the first message does is said before Send, not discovered after it.
-  await expect(page.getByTestId("viewed-room-composer-note")).toHaveText("Your first message joins you.");
+  await expect(page.getByTestId("viewed-room-composer-note")).toHaveText("You're reading this room. Your first message joins you.");
 
   await composer.fill("Hello from a visitor");
   await sendFirst(page);
@@ -470,8 +470,8 @@ test("a private room and a public room without open admission offer no Join", as
   await page.goto(`/?room=${key}`);
   await waitForApp(page);
   await expect(page.getByTestId("viewed-room-join")).toHaveCount(0);
-  await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
-  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("invitation");
+  await expect(page.getByTestId("viewed-room-composer")).toHaveCount(0);
+  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("A member can invite you to join.");
 });
 
 for (const forget of [false, true]) {

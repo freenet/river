@@ -1458,20 +1458,16 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     let draft_size = chat.draft_size();
     let over = draft_size.is_some_and(|(bytes, max)| bytes > max);
     let has_text = can_send && !over && !chat.composer.text.trim().is_empty();
-    let placeholder = match &room.send_block {
-        None => format!("Message {}", room.name),
-        Some(reason) => reason.clone(),
-    };
+    let placeholder = format!("Message {}", room.name);
     // A multi-line field that grows with its text (up to eight lines), so Shift+Enter (or
     // Option+Enter) inserts a newline and plain Enter sends, as in the web UI.
     let mut input = rune::text_input(&chat.composer, st::MESSAGE.lh(24.0))
         .key("composer-field")
         .w_full()
         .color(p.text)
-        .placeholder(placeholder.clone(), p.text_muted)
+        .placeholder(placeholder, p.text_muted)
         .caret(p.text, k.selection())
-        .label("Message")
-        .disabled(!can_send);
+        .label("Message");
     if can_send {
         input = input
             .on_input_key(|s: &mut RiverApp, ev, _| composer_key(s, ev))
@@ -1481,7 +1477,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             });
     }
     // role "textbox" makes a press anywhere in the box (its padding too) focus the editor.
-    let mut field = row()
+    let field = row()
         .key("composer-input")
         .role("textbox")
         .grow(1.0)
@@ -1489,9 +1485,6 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
         .px(8.0)
         .py(6.0)
         .child(rune::auto_grow(input, 1, COMPOSER_MAX_LINES));
-    if !can_send {
-        field = field.opacity(0.5);
-    }
     let mut send = row()
         .key("send")
         .role("button")
@@ -1506,7 +1499,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             s.chat.send();
         })
         .child(icon(&icons::SEND, 20.0).color(if has_text { p.accent } else { p.text_muted }));
-    if !can_send || over {
+    if over {
         send = send.disabled(true).opacity(0.45);
     }
     if can_send
@@ -1517,7 +1510,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     }
     let emoji = {
         let open = chat.emoji_open;
-        let mut b = row()
+        row()
             .key("emoji")
             .role("button")
             .label(if open { "Close emoji picker" } else { "Emoji" })
@@ -1533,11 +1526,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             .hover(p.surface_hover)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut RiverApp| s.chat.toggle_emoji())
-            .child(icon(&icons::SMILE, 19.0).color(if open { p.text } else { p.text_muted }));
-        if !can_send {
-            b = b.disabled(true).opacity(0.45);
-        }
-        b
+            .child(icon(&icons::SMILE, 19.0).color(if open { p.text } else { p.text_muted }))
     };
     let mut column = col()
         .key("composer")
@@ -1602,14 +1591,9 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
         );
     }
     if let Some(reason) = &room.send_block {
-        // Said in full, not only as the placeholder, which a long reason would not fit.
-        column = column.child(
-            label(reason.clone(), st::SMALL, p.text_secondary)
-                .key("send-block")
-                .wrap()
-                .w_full()
-                .px(4.0),
-        );
+        // A reader who cannot write gets this notice in place of the composer, not a greyed
+        // box (freenet/river#1238). The messages above keep their normal look.
+        column = column.child(read_only_notice(reason, p));
     } else {
         if let Some(rejoin) = &room.rejoin {
             column = column.child(rejoin_note(rejoin, p));
@@ -1653,30 +1637,32 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     if chat.emoji_open && can_send {
         column = column.child(emoji_panel(chat, p, k));
     }
-    column = column.child(
-        row()
-            .key("composer-box")
-            .w_full()
-            .min_h(50.0)
-            .px(6.0)
-            .gap(4.0)
-            .items_end()
-            .py(7.0)
-            .radius(12.0)
-            .fill(p.surface)
-            .border(
-                1.0,
-                if chat.composer.focused {
-                    p.text_muted
-                } else {
-                    p.line
-                },
-            )
-            .shadow(8.0, 24.0, p.shadow)
-            .child(emoji)
-            .child(field)
-            .child(send),
-    );
+    if can_send {
+        column = column.child(
+            row()
+                .key("composer-box")
+                .w_full()
+                .min_h(50.0)
+                .px(6.0)
+                .gap(4.0)
+                .items_end()
+                .py(7.0)
+                .radius(12.0)
+                .fill(p.surface)
+                .border(
+                    1.0,
+                    if chat.composer.focused {
+                        p.text_muted
+                    } else {
+                        p.line
+                    },
+                )
+                .shadow(8.0, 24.0, p.shadow)
+                .child(emoji)
+                .child(field)
+                .child(send),
+        );
+    }
     // The byte counter, as the web UI's: from 80% of the room's limit, and in the danger colour
     // with the reason once over it.
     if can_send
@@ -1700,6 +1686,25 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
         });
     }
     column
+}
+
+/// The notice that takes the composer's place for someone who can read the room but not write
+/// in it: the reason, said in full, on a quiet surface (the web UI's read-only notice).
+fn read_only_notice(reason: &str, p: &Palette) -> El {
+    col()
+        .key("send-block")
+        .role("status")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .radius(12.0)
+        .fill(p.surface)
+        .border(1.0, p.line)
+        .child(
+            label(reason.to_owned(), st::SMALL, p.text_secondary)
+                .wrap()
+                .w_full(),
+        )
 }
 
 /// What the composer says to a newcomer the room pruned: what their next message does, and

@@ -28,7 +28,7 @@ test("a short link shows loading, then opens the room it names", async ({ page }
   await waitForApp(page);
   await expect(page.getByTestId("viewed-room-resolving")).toBeVisible();
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
-  await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
+  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("A member can invite you to join.");
   expect(panics).toEqual([]);
 });
 

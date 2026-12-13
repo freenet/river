@@ -39,7 +39,7 @@ async function openLink(page: Page, key: string) {
   await waitForApp(page);
 }
 
-test("a public room opens read-only, with messages and a disabled composer", async ({ page }) => {
+test("an invite-only public room shows normal messages and a notice in place of the composer", async ({ page }) => {
   const panics = panicsOf(page);
   const key = await keyOf(page, "public");
   await openLink(page, key);
@@ -47,9 +47,14 @@ test("a public room opens read-only, with messages and a disabled composer", asy
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
   await expect(page.getByTestId("viewed-room-message").first()).toBeVisible();
   expect(await page.getByTestId("viewed-room-message").count()).toBeGreaterThan(3);
-  await expect(page.getByTestId("viewed-room-composer")).toBeDisabled();
-  await expect(page.getByTestId("viewed-room-composer-note")).toContainText("invitation");
-  await expect(page.getByTestId("viewed-room-composer-note")).not.toContainText("read-only");
+  // freenet/river#1238: no greyed box, one plain notice, messages as a member sees them.
+  await expect(page.getByTestId("viewed-room-composer")).toHaveCount(0);
+  const note = page.getByTestId("viewed-room-composer-note");
+  await expect(note).toHaveText("You're reading this room. A member can invite you to join.");
+  await expect(note).toHaveAttribute("role", "status");
+  const row = page.getByTestId("viewed-room-message").first();
+  expect(await row.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  await expect(page.getByTestId("viewed-room-messages")).not.toHaveClass(/opacity/);
   // No member identity was needed: nothing offers to send.
   await expect(page.getByTestId("send-message-button")).toHaveCount(0);
   expect(panics).toEqual([]);
@@ -148,4 +153,35 @@ test("a link in a public message is rendered as a link", async ({ page }) => {
   await expect(page.getByTestId("viewed-room-messages")).toBeVisible();
   // Messages go through the same renderer as the member view: no raw markup shows.
   await expect(page.getByTestId("viewed-room-messages")).not.toContainText("<p>");
+});
+
+// freenet/river#1238: the viewer's messages sit in the same centred column a member sees
+// (`.conversation-column`), not against the left edge. The guard for the "left aligned" report.
+test.describe("the viewer's column matches the member view", () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+
+  test("messages and the notice share the member view's left and right bounds", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Public Discussion Room");
+    const member = await page.locator("#chat-content").boundingBox();
+    expect(member).not.toBeNull();
+
+    const key = await keyOf(page, "public");
+    await openLink(page, key);
+    await expect(page.getByTestId("viewed-room-message").first()).toBeVisible();
+    const column = await page
+      .getByTestId("viewed-room-messages")
+      .locator(".conversation-column")
+      .boundingBox();
+    expect(column).not.toBeNull();
+    expect(Math.abs(column!.x - member!.x)).toBeLessThanOrEqual(1);
+    expect(Math.abs(column!.width - member!.width)).toBeLessThanOrEqual(1);
+
+    // The notice lines up with the same column.
+    const note = await page.getByTestId("viewed-room-composer-note").boundingBox();
+    expect(note).not.toBeNull();
+    expect(note!.x).toBeGreaterThanOrEqual(member!.x - 1);
+    expect(note!.x + note!.width).toBeLessThanOrEqual(member!.x + member!.width + 1);
+  });
 });

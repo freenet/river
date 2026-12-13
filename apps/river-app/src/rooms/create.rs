@@ -759,7 +759,8 @@ pub fn offers_join(state: &ChatRoomStateV1) -> bool {
 }
 
 /// Why a room's link joins nothing: the room does not admit anyone this way, whether it never
-/// did or stopped. The web UI's `composer_note` for a visitor to such a room.
+/// did or stopped. Not the web UI's viewer notice ("You're reading this room. ..."): no room is
+/// being read here, only a link that failed to join.
 pub const LINK_NOT_OPEN: &str =
     "Only invited people can write here. Ask a member for an invitation.";
 

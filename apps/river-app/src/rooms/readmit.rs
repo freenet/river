@@ -179,7 +179,8 @@ pub(super) fn policy_bits_of(state: &ChatRoomStateV1) -> Option<u8> {
 }
 
 /// What the composer says before the first message of a room joined from its link: the web UI's
-/// `composer_note` for a room that admits by proof of work (pinned by
+/// `composer_note` for a room that admits by proof of work, less its "You're reading this
+/// room." lead, which only the viewer's reader needs (pinned by
 /// `the_first_message_wording_is_the_web_uis`). The web UI's `readmit_note` says the rejoin
 /// wording for such a room stored here: nothing in the room tells it from a pruned newcomer.
 pub(crate) const FIRST_MESSAGE_JOINS: &str = "Your first message joins you.";
@@ -435,7 +436,10 @@ mod wording_tests {
     #[test]
     fn the_first_message_wording_is_the_web_uis() {
         let web = include_str!("../../../../ui/src/public_room.rs");
-        assert!(web.contains(&format!("\"{FIRST_MESSAGE_JOINS}\"")));
+        // The whole quoted sentence, so a comment cannot satisfy it.
+        assert!(web.contains(&format!(
+            "\"You're reading this room. {FIRST_MESSAGE_JOINS}\""
+        )));
     }
 
     /// The same source with Windows line ends reads the same.
