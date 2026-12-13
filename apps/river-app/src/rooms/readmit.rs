@@ -436,7 +436,10 @@ mod wording_tests {
     #[test]
     fn the_first_message_wording_is_the_web_uis() {
         let web = include_str!("../../../../ui/src/public_room.rs");
-        assert!(web.contains(FIRST_MESSAGE_JOINS));
+        // The whole quoted sentence, so a comment cannot satisfy it.
+        assert!(web.contains(&format!(
+            "\"You're reading this room. {FIRST_MESSAGE_JOINS}\""
+        )));
     }
 
     /// The same source with Windows line ends reads the same.

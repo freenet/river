@@ -1077,3 +1077,12 @@ fn a_room_link_is_refused_where_the_web_ui_offers_no_join() {
     );
     assert!(mine.is_err());
 }
+
+/// The refusal for a room whose link joins nothing keeps its words.
+#[test]
+fn the_link_refusal_wording_is_pinned() {
+    assert_eq!(
+        crate::rooms::create::LINK_NOT_OPEN,
+        "Only invited people can write here. Ask a member for an invitation."
+    );
+}

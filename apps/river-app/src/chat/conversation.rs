@@ -1458,20 +1458,16 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     let draft_size = chat.draft_size();
     let over = draft_size.is_some_and(|(bytes, max)| bytes > max);
     let has_text = can_send && !over && !chat.composer.text.trim().is_empty();
-    let placeholder = match &room.send_block {
-        None => format!("Message {}", room.name),
-        Some(reason) => reason.clone(),
-    };
+    let placeholder = format!("Message {}", room.name);
     // A multi-line field that grows with its text (up to eight lines), so Shift+Enter (or
     // Option+Enter) inserts a newline and plain Enter sends, as in the web UI.
     let mut input = rune::text_input(&chat.composer, st::MESSAGE.lh(24.0))
         .key("composer-field")
         .w_full()
         .color(p.text)
-        .placeholder(placeholder.clone(), p.text_muted)
+        .placeholder(placeholder, p.text_muted)
         .caret(p.text, k.selection())
-        .label("Message")
-        .disabled(!can_send);
+        .label("Message");
     if can_send {
         input = input
             .on_input_key(|s: &mut RiverApp, ev, _| composer_key(s, ev))

@@ -790,6 +790,8 @@ fn PublicRoomView(
             class: "flex-1 overflow-y-auto min-h-0",
             "data-testid": "viewed-room-messages",
             id: HISTORY_PANE_ID,
+            // The same centred column members see (`.conversation-column`).
+            div { class: "py-4 conversation-column",
             div { class: "msg-history",
                 if rows.is_empty() && queued.is_empty() {
                     p { class: "px-4 py-3 text-sm text-text-muted", "No messages yet." }
@@ -864,6 +866,7 @@ fn PublicRoomView(
                     },
                 }
             }
+            }
         }
         if can_join {
             if let Some(owner) = owner_vk {
@@ -877,12 +880,17 @@ fn PublicRoomView(
         } else {
             // Nothing here can be filled in, so no box is drawn: the notice takes the
             // composer's place (freenet/river#1238).
-            div { class: "px-4 py-3 border-t border-border",
-                p {
-                    role: "status",
-                    class: "px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-secondary",
-                    "data-testid": "viewed-room-composer-note",
-                    "{note}"
+            div { class: "border-t border-border",
+                div { class: "px-3 md:px-5 py-3 conversation-column",
+                    // Its own wrapper: `.conversation-column > *` resets a direct child's size.
+                    div {
+                        p {
+                            role: "status",
+                            class: "px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-secondary",
+                            "data-testid": "viewed-room-composer-note",
+                            "{note}"
+                        }
+                    }
                 }
             }
         }
@@ -1425,7 +1433,9 @@ pub(crate) fn JoinComposer(
         if let Some(default) = nick_prompt.read().clone() {
             NicknamePrompt { default, on_done: on_nickname, taken: names_in_use(&owner_vk) }
         }
-        div { class: "px-4 py-3 border-t border-border",
+        div { class: "border-t border-border",
+        div { class: "px-3 md:px-5 py-3 conversation-column",
+        div {
             for (i, text) in pending.into_iter().enumerate() {
                 div {
                     key: "readmit-{i}",
@@ -1507,6 +1517,8 @@ pub(crate) fn JoinComposer(
                     }
                 }
             }
+        }
+        }
         }
     }
 }
