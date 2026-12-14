@@ -1674,26 +1674,22 @@ mod tests {
              calling `author_member_id`. Route it through the helper so \
              `identity whoami` keeps matching it."
         );
-        // Production `author:` sites: send_message, edit, delete, react,
-        // unreact, reply (6 direct), plus send_message_with_key and the join
-        // event, which bind the helper's result to a local first.
+        // Production `author:` sites: `new_message`, which every send, edit, delete,
+        // reaction and reply is built by (freenet/river#1253), plus the join event,
+        // which binds the helper's result to a local first.
         assert!(
-            api_src.matches("author: author_member_id(").count() >= 6,
-            "expected every message-construction site to call \
-             `author_member_id`; found fewer than the known production sites, \
-             so one has been changed to derive `author` some other way."
+            api_src.matches("author: author_member_id(").count() >= 1
+                && api_src.contains("fn new_message("),
+            "expected message construction to go through `new_message`, which derives \
+             `author` via `author_member_id`."
         );
-        for binding in [
-            "let sender_member_id = author_member_id(",
-            "let self_id = author_member_id(",
-        ] {
-            assert!(
-                api_src.contains(binding),
-                "`{binding}...` must keep deriving through the shared helper — \
-                 this is `send_message_with_key` / the join event, whose \
-                 `author` a bridge also has to recognise as its own."
-            );
-        }
+        let binding = "let self_id = author_member_id(";
+        assert!(
+            api_src.contains(binding),
+            "`{binding}...` must keep deriving through the shared helper — \
+             this is the join event, whose `author` a bridge also has to \
+             recognise as its own."
+        );
     }
 
     /// Owner vs non-owner, and the owner's id is derived from their own key.
