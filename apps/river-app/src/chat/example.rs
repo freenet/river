@@ -665,3 +665,24 @@ pub fn add_example_joins(rooms: &mut [Room]) {
         join(&["Ana", "Bo", "Cy"], at(TODAY, 10, 20), r.messages.len()),
     ];
 }
+
+/// A room title long enough to need a second line in the header at the default window size and
+/// more at a narrow one (freenet/river#1243).
+pub const LONG_TITLE: &str = "The Freenet Community Lounge: announcements, support questions, release chatter and general conversation";
+
+/// Rename the selected room to `name`, for the long-title scenes and tests.
+pub fn long_title_room(chat: &mut super::Chat, name: &str) {
+    let selected = chat.room().map(|r| r.key.clone());
+    let rooms: Vec<_> = chat
+        .rooms()
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            if Some(&r.key) == selected.as_ref() {
+                r.name = name.to_owned();
+            }
+            r
+        })
+        .collect();
+    chat.set_rooms(rooms);
+}

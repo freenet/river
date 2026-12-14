@@ -69,8 +69,12 @@ pub(super) fn conversation(
 /// the whole conversation pane, left-aligned, rather than the centred message column.
 fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
     let mut title = row().gap(8.0).center_y().min_w(0.0).child(
+        // Up to two lines, then an ellipsis (freenet/river#1243). The full title shows on hover
+        // when it is cut short.
         label(room.name.clone(), st::HEADER, p.text)
-            .truncate()
+            .max_lines(2)
+            .help_when_truncated(room.name.clone())
+            .key("room-title-text")
             .shrink(),
     );
     if room.private {
@@ -178,6 +182,7 @@ fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
         .key("room-header")
         .w_full()
         .min_h(HEADER_H)
+        .py(8.0)
         .pl(20.0)
         .pr(12.0)
         .gap(16.0)

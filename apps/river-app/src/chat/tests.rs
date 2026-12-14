@@ -11065,3 +11065,82 @@ fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
     assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
     assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
 }
+
+// The room title in the header (freenet/river#1243) ---------------------------------------------
+
+/// The header of the example room renamed to `name`, drawn at `size`.
+fn title_header(name: &str, size: (f32, f32)) -> Runtime<RiverApp> {
+    let mut s = connected();
+    super::example::long_title_room(&mut s.chat, name);
+    render(s, size)
+}
+
+fn title_help(rt: &Runtime<RiverApp>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("room-title-text"))
+        .and_then(|e| e.help)
+}
+
+#[test]
+fn a_long_room_title_wraps_to_two_lines_then_ellipsizes_and_hover_has_the_whole_title() {
+    let long = super::example::LONG_TITLE;
+    let very_long = [long; 4].join(" ");
+    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+        let one_line = rect_of(&title_header("Town", size), "room-title-text")[3];
+        let rt = title_header(long, size);
+        let two = rect_of(&rt, "room-title-text")[3];
+        assert!(
+            two > one_line * 1.8,
+            "{size:?}: a long title takes a second line ({two} vs {one_line})"
+        );
+        // All of it shows on two lines, so there is no cut to explain.
+        assert_eq!(title_help(&rt), None, "{size:?}");
+        let rt = title_header(&very_long, size);
+        let cut = rect_of(&rt, "room-title-text")[3];
+        assert!(
+            (cut - two).abs() < 1.0 && cut < one_line * 2.2,
+            "{size:?}: a very long title stops at two lines ({cut} vs {two})"
+        );
+        assert_eq!(
+            title_help(&rt).as_deref(),
+            Some(very_long.as_str()),
+            "{size:?}"
+        );
+        // A title that fits has no cut to explain.
+        assert_eq!(title_help(&title_header("Town", size)), None, "{size:?}");
+    }
+}
+
+#[test]
+fn a_two_line_title_keeps_the_headers_controls_in_place() {
+    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+        let rt = title_header(&[super::example::LONG_TITLE; 4].join(" "), size);
+        let header = rect_of(&rt, "room-header");
+        let title = rect_of(&rt, "room-title");
+        let desc = rect_of(&rt, "description-open");
+        let bell = rect_of(&rt, "notification-bell");
+        let toggle = rect_of(&rt, "toggle-members");
+        assert!(
+            toggle[0] + toggle[2] <= header[0] + header[2] + 0.5,
+            "{size:?} toggle in header"
+        );
+        assert!(
+            bell[0] + bell[2] <= toggle[0] + 0.5,
+            "{size:?} bell left of toggle"
+        );
+        assert!(
+            title[0] + title[2] <= bell[0] + 0.5,
+            "{size:?} title left of bell"
+        );
+        assert!(
+            title[1] + title[3] <= desc[1] + 0.5,
+            "{size:?} description below title"
+        );
+        assert!(
+            desc[1] + desc[3] <= header[1] + header[3] + 0.5,
+            "{size:?} description in header"
+        );
+        assert!(title[1] >= header[1] && bell[1] >= header[1], "{size:?}");
+    }
+}

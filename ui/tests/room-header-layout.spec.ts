@@ -48,3 +48,50 @@ test.describe("Room header layout", () => {
     expect(title.x - right(hamburger)).toBeGreaterThanOrEqual(4);
   });
 });
+
+// freenet/river#1243: a long room name wraps to two lines before it is cut, and
+// the whole name is the button's tooltip.
+test.describe("Room header with a long room name", { tag: "@chromium-only" }, () => {
+  const NAME =
+    "The Freenet Community Lounge: announcements, support questions, release chatter and more talk";
+
+  async function createRoom(page: Page, name: string) {
+    await page.getByTestId("create-room-button").click();
+    await expect(page.getByTestId("create-room-modal")).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("create-room-name-input").fill(name);
+    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await page.getByTestId("create-room-submit-button").click();
+    await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
+    await expect(page.getByTestId("room-title-button")).toContainText("The Freenet Community");
+  }
+
+  test("the title takes two lines before it is cut, and its tooltip has the whole name", async ({ page }) => {
+    // Made on the desktop layout, where the room list's Create button shows.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+    await waitForApp(page);
+    await createRoom(page, NAME);
+    for (const viewport of [
+      { width: 768, height: 800, cut: false },
+      { width: 480, height: 800, cut: true },
+    ]) {
+      await page.setViewportSize(viewport);
+      const button = page.getByTestId("room-title-button").filter({ visible: true });
+      const h2 = button.locator("h2");
+      await expect(button, `${viewport.width}px`).toHaveAttribute("title", `${NAME} (room details)`);
+      const shown = await h2.evaluate((el) => {
+        const lh = parseFloat(getComputedStyle(el).lineHeight);
+        return { lines: Math.round(el.getBoundingClientRect().height / lh), cut: el.scrollHeight > el.clientHeight };
+      });
+      expect(shown, `${viewport.width}px`).toEqual({ lines: 2, cut: viewport.cut });
+      // The controls stay in view beside it.
+      const row = await box(page.getByTestId("room-header-row"));
+      const members = await box(
+        page.getByTestId(viewport.width >= 768 ? "members-panel-toggle" : "header-members-button"),
+      );
+      const bell = await box(page.getByTestId("notification-bell-button"));
+      expect(Math.abs(right(members) - right(row)), `${viewport.width}px`).toBeLessThanOrEqual(EPS);
+      expect(bell.x, `${viewport.width}px`).toBeGreaterThanOrEqual(right(await box(button)) - EPS);
+    }
+  });
+});
