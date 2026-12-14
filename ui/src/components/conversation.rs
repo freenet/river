@@ -4013,14 +4013,13 @@ const CHIP_HOLD_MS: u64 = 500;
 const CHIP_HOLD_RELEASE_MS: u64 = 400;
 
 /// Whether Enter or Space on a reaction chip opens its reactor list instead
-/// of reacting, as a press does: with Shift, at 48rem and wider. Below 48rem
-/// there is no list.
-fn shift_lists_reactors(narrow: bool, shift: bool) -> bool {
-    shift && !narrow
+/// of reacting, as a press does: with Shift, at any width.
+fn shift_lists_reactors(shift: bool) -> bool {
+    shift
 }
 
-/// A finger or pen held on a reaction chip, at 48rem and wider, opens its
-/// reactor list (#714): a press reacts, and touch has no hover `title`.
+/// A finger or pen held on a reaction chip, at any width, opens its reactor
+/// list (#714, #1246): a press reacts, and touch has no hover `title`.
 /// Not a signal: nothing renders from it.
 #[derive(Default)]
 struct ChipHold {
@@ -4037,11 +4036,11 @@ struct ChipHold {
 impl ChipHold {
     /// A pointer went down on `key`. The generation to time, if this press
     /// can become a hold.
-    fn press(&mut self, key: &str, pointer_type: &str, narrow: bool) -> Option<u32> {
+    fn press(&mut self, key: &str, pointer_type: &str) -> Option<u32> {
         self.held = None;
         self.pending = None;
         self.generation = self.generation.wrapping_add(1);
-        if narrow || !matches!(pointer_type, "touch" | "pen") {
+        if !matches!(pointer_type, "touch" | "pen") {
             return None;
         }
         self.pending = Some(key.to_string());
@@ -4053,17 +4052,13 @@ impl ChipHold {
         self.pending = None;
     }
 
-    /// The timer for `generation` ran out, the window `narrow` or not by
-    /// now. The chip whose list opens, if that press is still down and the
-    /// window is still 48rem or wider.
-    fn fire(&mut self, generation: u32, narrow: bool) -> Option<String> {
+    /// The timer for `generation` ran out. The chip whose list opens, if
+    /// that press is still down.
+    fn fire(&mut self, generation: u32) -> Option<String> {
         if self.generation != generation {
             return None;
         }
         let key = self.pending.take()?;
-        if narrow {
-            return None;
-        }
         self.held = Some(key.clone());
         Some(key)
     }
@@ -5582,7 +5577,6 @@ fn MessageGroupComponent(
                                                                         let started = chip_hold_down.borrow_mut().press(
                                                                             &owners_key_for_press,
                                                                             &pointer_type,
-                                                                            mobile_surface::narrow_now(),
                                                                         );
                                                                         let Some(generation) = started else {
                                                                             return;
@@ -5601,7 +5595,7 @@ fn MessageGroupComponent(
                                                                             let Some(chip) = chip.filter(|chip| chip.is_connected()) else {
                                                                                 return;
                                                                             };
-                                                                            let fired = hold.borrow_mut().fire(generation, mobile_surface::narrow_now());
+                                                                            let fired = hold.borrow_mut().fire(generation);
                                                                             let Some(key) = fired else {
                                                                                 return;
                                                                             };
@@ -5668,14 +5662,14 @@ fn MessageGroupComponent(
                                                                         }
                                                                         // A button answers Enter and Space with a click,
                                                                         // which reacts, as a press does: neither is
-                                                                        // handled here. With Shift, at 48rem and wider,
+                                                                        // handled here. With Shift,
                                                                         // they open the list instead: a key press has no
                                                                         // hover title to say who reacted.
                                                                         let space = matches!(&key, Key::Character(c) if c == " ");
                                                                         if key != Key::Enter && !space {
                                                                             return;
                                                                         }
-                                                                        if !shift_lists_reactors(mobile_surface::narrow_now(), e.modifiers().shift()) {
+                                                                        if !shift_lists_reactors(e.modifiers().shift()) {
                                                                             return;
                                                                         }
                                                                         // No click for this key press, so it does not
@@ -5820,30 +5814,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_chip_key_reacts_except_shift_at_48rem_and_wider() {
-        assert!(!shift_lists_reactors(false, false));
-        assert!(
-            shift_lists_reactors(false, true),
-            "Shift, at 48rem and wider"
-        );
-        assert!(!shift_lists_reactors(true, false));
-        assert!(!shift_lists_reactors(true, true), "below 48rem: no list");
+    fn a_chip_key_reacts_except_with_shift() {
+        assert!(!shift_lists_reactors(false));
+        assert!(shift_lists_reactors(true));
     }
 
     #[test]
-    fn chip_hold_times_a_finger_or_pen_at_48rem_and_wider_only() {
+    fn chip_hold_times_a_finger_or_pen_only() {
         let mut hold = ChipHold::default();
-        assert!(hold.press("a", "touch", false).is_some());
-        assert!(hold.press("a", "pen", false).is_some());
-        assert!(hold.press("a", "mouse", false).is_none());
-        assert!(hold.press("a", "touch", true).is_none());
+        assert!(hold.press("a", "touch").is_some());
+        assert!(hold.press("a", "pen").is_some());
+        assert!(hold.press("a", "mouse").is_none());
     }
 
     #[test]
     fn chip_hold_that_fires_swallows_its_own_release_once() {
         let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
-        assert_eq!(hold.fire(generation, false), Some("a".to_string()));
+        let generation = hold.press("a", "touch").unwrap();
+        assert_eq!(hold.fire(generation), Some("a".to_string()));
         assert!(hold.take_release("a"));
         assert!(!hold.take_release("a"), "only once");
     }
@@ -5851,28 +5839,28 @@ mod tests {
     #[test]
     fn chip_hold_release_belongs_to_the_held_chip_only() {
         let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
-        hold.fire(generation, false);
+        let generation = hold.press("a", "touch").unwrap();
+        hold.fire(generation);
         assert!(!hold.take_release("b"));
     }
 
     #[test]
     fn chip_hold_ended_early_never_fires() {
         let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
+        let generation = hold.press("a", "touch").unwrap();
         hold.cancel();
-        assert_eq!(hold.fire(generation, false), None);
+        assert_eq!(hold.fire(generation), None);
         assert!(!hold.take_release("a"), "its click is a press");
     }
 
     #[test]
     fn chip_hold_timer_of_an_earlier_press_does_not_fire_a_later_one() {
         let mut hold = ChipHold::default();
-        let first = hold.press("a", "touch", false).unwrap();
+        let first = hold.press("a", "touch").unwrap();
         hold.cancel();
-        let second = hold.press("a", "touch", false).unwrap();
-        assert_eq!(hold.fire(first, false), None);
-        assert_eq!(hold.fire(second, false), Some("a".to_string()));
+        let second = hold.press("a", "touch").unwrap();
+        assert_eq!(hold.fire(first), None);
+        assert_eq!(hold.fire(second), Some("a".to_string()));
     }
 
     #[test]
@@ -5905,8 +5893,8 @@ mod tests {
     #[test]
     fn chip_hold_release_expires_when_no_click_follows_the_lift() {
         let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
-        hold.fire(generation, false);
+        let generation = hold.press("a", "touch").unwrap();
+        hold.fire(generation);
         let lifted = hold.lift().expect("a fired hold's lift is timed");
         hold.expire(lifted);
         assert!(!hold.take_release("a"), "a later click is a press");
@@ -5915,20 +5903,20 @@ mod tests {
     #[test]
     fn chip_hold_lift_of_a_plain_tap_is_not_timed() {
         let mut hold = ChipHold::default();
-        hold.press("a", "touch", false).unwrap();
+        hold.press("a", "touch").unwrap();
         assert_eq!(hold.lift(), None);
-        assert_eq!(hold.fire(1, false), None, "the lift ended the press");
+        assert_eq!(hold.fire(1), None, "the lift ended the press");
     }
 
     #[test]
     fn chip_hold_expiry_of_an_earlier_hold_leaves_a_later_one() {
         let mut hold = ChipHold::default();
-        let first = hold.press("a", "touch", false).unwrap();
-        hold.fire(first, false);
+        let first = hold.press("a", "touch").unwrap();
+        hold.fire(first);
         let lifted = hold.lift().unwrap();
         assert!(hold.take_release("a"));
-        let second = hold.press("a", "touch", false).unwrap();
-        hold.fire(second, false);
+        let second = hold.press("a", "touch").unwrap();
+        hold.fire(second);
         hold.expire(lifted);
         assert!(
             hold.take_release("a"),
@@ -5939,18 +5927,10 @@ mod tests {
     #[test]
     fn chip_hold_a_new_press_forgets_an_unclaimed_release() {
         let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
-        hold.fire(generation, false);
-        hold.press("a", "mouse", false);
+        let generation = hold.press("a", "touch").unwrap();
+        hold.fire(generation);
+        hold.press("a", "mouse");
         assert!(!hold.take_release("a"));
-    }
-
-    #[test]
-    fn chip_hold_begun_wide_does_not_fire_once_narrow() {
-        let mut hold = ChipHold::default();
-        let generation = hold.press("a", "touch", false).unwrap();
-        assert_eq!(hold.fire(generation, true), None);
-        assert!(!hold.take_release("a"), "its click is a press");
     }
 
     /// A popover is revealed on the first mount after it opens, never on a

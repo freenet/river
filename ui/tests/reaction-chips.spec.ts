@@ -21,8 +21,8 @@ import { callRiverTest } from "./river-test";
 
 // A reaction chip is a native toggle button: a press of any kind reacts with
 // its emoji (adds, switches or takes back the reader's one reaction) and opens
-// nothing. Who reacted is read as on main: the hover title, and at 48rem and
-// wider a held finger or Shift+Enter / Shift+Space for the reactor list
+// nothing. Who reacted is read as on main: the hover title, and at any width
+// a held finger or Shift+Enter / Shift+Space for the reactor list
 // (reaction-owners-touch.spec.ts). Chips stand in the order of their earliest
 // still-standing reaction, and a chip that order moves keeps its focus.
 
@@ -161,7 +161,7 @@ test.describe("Held Enter at 1280px", () => {
   });
 });
 
-// At 48rem and wider Shift+Enter and Shift+Space open the chip's reactor list
+// Shift+Enter and Shift+Space open the chip's reactor list
 // instead of reacting. A key's click comes on keydown (Enter) or keyup
 // (Space); either way it must not react as well, now or once it settles.
 test.describe("Shift at 1280px", () => {
@@ -347,7 +347,7 @@ test.describe("Chip that leaves with the reader's reaction", () => {
 // focus: the app puts it back on the chip, or on the open reactor list, the
 // move took it from.
 test.describe("Standing-order move keeps focus", () => {
-  // The reactor list is opened with Shift+Enter, which needs 48rem.
+  // The reactor list is opened with Shift+Enter.
   test.beforeEach(async ({ page }) => page.setViewportSize({ width: 1280, height: 800 }));
 
   const MOVED = ["❤️", "🎉", "👍"];
