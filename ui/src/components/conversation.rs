@@ -4012,11 +4012,12 @@ const CHIP_HOLD_MS: u64 = 500;
 /// lift sent none, and the next click is a press of its own.
 const CHIP_HOLD_RELEASE_MS: u64 = 400;
 
-/// Whether Enter or Space on a reaction chip opens its reactor list instead
-/// of reacting, as a press does: with Shift, at any width.
-fn shift_lists_reactors(shift: bool) -> bool {
-    shift
-}
+/// How long after a hold FIRES its lift's click may still be swallowed.
+/// Bounds a hold whose lift never arrives on the chip (a pen lifted over the
+/// list's backdrop, a cancel that is not delivered). A finger held longer
+/// than this reacts on lift's click only if it lands on the backdrop, which
+/// closes the list: no reaction either way.
+const CHIP_HOLD_STALE_MS: u64 = 10_000;
 
 /// A finger or pen held on a reaction chip, at any width, opens its reactor
 /// list (#714, #1246): a press reacts, and touch has no hover `title`.
@@ -4031,6 +4032,10 @@ struct ChipHold {
     /// a press, wherever it lands: on the chip, or on the list's backdrop,
     /// which by then covers the chip.
     held: Option<String>,
+    /// The latest press was a finger or pen: its long-press raises a native
+    /// context menu (Chrome on Android) that must not cover the list. A
+    /// mouse's right-click keeps its menu.
+    touch: bool,
 }
 
 impl ChipHold {
@@ -4040,16 +4045,31 @@ impl ChipHold {
         self.held = None;
         self.pending = None;
         self.generation = self.generation.wrapping_add(1);
-        if !matches!(pointer_type, "touch" | "pen") {
+        self.touch = matches!(pointer_type, "touch" | "pen");
+        if !self.touch {
             return None;
         }
         self.pending = Some(key.to_string());
         Some(self.generation)
     }
 
-    /// The press lifted, left the chip or was cancelled (a scroll) first.
+    /// Whether a `contextmenu` on the chip belongs to a finger or pen press.
+    fn suppress_context_menu(&self) -> bool {
+        self.touch
+    }
+
+    /// The press lifted or left the chip before it fired.
     fn cancel(&mut self) {
         self.pending = None;
+    }
+
+    /// The browser cancelled the press (a scroll took it): it sends
+    /// `pointercancel`, not `pointerup`, and no click follows. Forgets a hold
+    /// that already fired too, or the next tap on the list's backdrop would
+    /// be taken for that hold's lift and ignored.
+    fn abort(&mut self) {
+        self.pending = None;
+        self.held = None;
     }
 
     /// The timer for `generation` ran out. The chip whose list opens, if
@@ -5476,6 +5496,7 @@ fn MessageGroupComponent(
                                                         let chip_hold_down = chip_hold.clone();
                                                         let chip_hold_up = chip_hold.clone();
                                                         let chip_hold_leave = chip_hold.clone();
+                                                        let chip_hold_menu = chip_hold.clone();
                                                         let chip_hold_cancel = chip_hold.clone();
                                                         let chip_hold_click = chip_hold.clone();
                                                         let chip_hold_backdrop = chip_hold.clone();
@@ -5601,6 +5622,12 @@ fn MessageGroupComponent(
                                                                             };
                                                                             let (x, y) = centre_of(&chip);
                                                                             let popover = reaction_owners_popover_at(key, row, x, y);
+                                                                            // Bound the swallow of this hold's lift.
+                                                                            let stale = hold.clone();
+                                                                            crate::util::safe_spawn_local(async move {
+                                                                                crate::util::sleep(crate::util::millis(CHIP_HOLD_STALE_MS)).await;
+                                                                                stale.borrow_mut().expire(generation);
+                                                                            });
                                                                             crate::util::defer(move || {
                                                                                 reactions.open_owner_list(open_reaction_owners, popover)
                                                                             });
@@ -5616,10 +5643,15 @@ fn MessageGroupComponent(
                                                                             hold.borrow_mut().expire(generation);
                                                                         });
                                                                     },
+                                                                    oncontextmenu: move |e: MouseEvent| {
+                                                                        if chip_hold_menu.borrow().suppress_context_menu() {
+                                                                            e.prevent_default();
+                                                                        }
+                                                                    },
                                                                     onpointerleave: move |_| chip_hold_leave.borrow_mut().cancel(),
                                                                     onpointercancel: move |_| {
                                                                         // A scroll that starts on the chip ends here.
-                                                                        chip_hold_cancel.borrow_mut().cancel();
+                                                                        chip_hold_cancel.borrow_mut().abort();
                                                                     },
                                                                     onclick: move |e: MouseEvent| {
                                                                         // The lift of the hold that opened the list is
@@ -5662,14 +5694,14 @@ fn MessageGroupComponent(
                                                                         }
                                                                         // A button answers Enter and Space with a click,
                                                                         // which reacts, as a press does: neither is
-                                                                        // handled here. With Shift,
-                                                                        // they open the list instead: a key press has no
-                                                                        // hover title to say who reacted.
+                                                                        // handled here. With Shift they open the
+                                                                        // list instead: a key press has no hover
+                                                                        // title to say who reacted.
                                                                         let space = matches!(&key, Key::Character(c) if c == " ");
                                                                         if key != Key::Enter && !space {
                                                                             return;
                                                                         }
-                                                                        if !shift_lists_reactors(e.modifiers().shift()) {
+                                                                        if !e.modifiers().shift() {
                                                                             return;
                                                                         }
                                                                         // No click for this key press, so it does not
@@ -5814,9 +5846,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_chip_key_reacts_except_with_shift() {
-        assert!(!shift_lists_reactors(false));
-        assert!(shift_lists_reactors(true));
+    fn chip_context_menu_is_suppressed_for_a_finger_or_pen_press_only() {
+        let mut hold = ChipHold::default();
+        assert!(!hold.suppress_context_menu());
+        hold.press("a", "touch");
+        assert!(hold.suppress_context_menu());
+        hold.press("a", "mouse");
+        assert!(
+            !hold.suppress_context_menu(),
+            "a right-click keeps its menu"
+        );
+    }
+
+    #[test]
+    fn chip_hold_cancelled_by_the_browser_after_firing_swallows_nothing() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch").unwrap();
+        hold.fire(generation);
+        hold.abort();
+        assert!(
+            !hold.take_release("a"),
+            "a later tap on the backdrop closes"
+        );
+    }
+
+    #[test]
+    fn chip_hold_that_fired_and_never_lifted_expires() {
+        let mut hold = ChipHold::default();
+        let generation = hold.press("a", "touch").unwrap();
+        hold.fire(generation);
+        hold.expire(generation);
+        assert!(!hold.take_release("a"));
     }
 
     #[test]
