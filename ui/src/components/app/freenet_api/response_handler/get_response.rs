@@ -769,11 +769,13 @@ pub async fn handle_get_response(
                         // the network state syncs back. See Codex review of
                         // PR #272.
                         if let Some(auth_join) = synthesised_join_event.clone() {
-                            room_data
-                                .room_state
-                                .recent_messages
-                                .messages
-                                .push(auth_join);
+                            // In `(time, id)` order, not at the end: a
+                            // later-dated message may already be held
+                            // (freenet/river#1253).
+                            crate::util::send_time::insert_in_order(
+                                &mut room_data.room_state.recent_messages.messages,
+                                auth_join,
+                            );
                         }
                     }
 
@@ -2150,7 +2152,7 @@ pub(crate) fn build_state_for_put(
         time: time.into(),
     };
     let auth_join = AuthorizedMessageV1::new(join_msg, invitee_sk);
-    state.recent_messages.messages.push(auth_join.clone());
+    crate::util::send_time::insert_in_order(&mut state.recent_messages.messages, auth_join.clone());
 
     Ok((state, Some(auth_join)))
 }
@@ -2284,6 +2286,78 @@ mod tests {
                 .any(|m| m.member.member_vk == invitee_vk),
             "invitee must survive owner-side post_apply_cleanup — that's the whole \
              point of including the join_event in the PUT"
+        );
+    }
+
+    /// freenet/river#1253: the join event goes into `recent_messages` in
+    /// `(time, id)` order, not at the end, so it never shows below a message
+    /// dated after it before the next merge re-sorts.
+    #[test]
+    fn the_join_event_is_inserted_in_time_order() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let invitee_sk = SigningKey::generate(&mut rng);
+        let owner_vk = owner_sk.verifying_key();
+        let invitee_vk = invitee_sk.verifying_key();
+        let join_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let later = river_core::SignedTime::from(join_time) + std::time::Duration::from_secs(60);
+        let held = AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId::from(&owner_vk),
+                author: MemberId::from(&owner_vk),
+                time: later,
+                content: RoomMessageBody::public("later".into()),
+            },
+            &owner_sk,
+        );
+        let state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(Configuration::default(), &owner_sk),
+            recent_messages: river_core::room_state::message::MessagesV1 {
+                messages: vec![held.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let authorized_member = AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_vk.into(),
+                invited_by: owner_vk.into(),
+                member_vk: invitee_vk,
+            },
+            &owner_sk,
+        );
+        let (put_state, join) = build_state_for_put(
+            state,
+            owner_vk,
+            &invitee_sk,
+            &authorized_member,
+            Some(&test_member_info(&invitee_sk)),
+            join_time,
+        )
+        .expect("build");
+        let join = join.expect("join event");
+        let ids: Vec<_> = put_state
+            .recent_messages
+            .messages
+            .iter()
+            .map(|m| m.id())
+            .collect();
+        assert_eq!(ids, vec![join.id(), held.id()], "the join sorts first");
+    }
+
+    /// freenet/river#1253: the local copy of the join event is also inserted
+    /// in order (the accept path), not pushed after whatever is held.
+    #[test]
+    fn the_accept_path_inserts_the_join_event_in_order() {
+        let full = include_str!("get_response.rs");
+        let prod = full.split("mod tests {").next().unwrap();
+        assert!(
+            prod.contains("insert_in_order(\n                                &mut room_data.room_state.recent_messages.messages,\n                                auth_join,"),
+            "the accept path must insert the join event in (time, id) order"
+        );
+        assert!(
+            !prod.contains(".push(auth_join)"),
+            "the join event must not be appended out of order"
         );
     }
 

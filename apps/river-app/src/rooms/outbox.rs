@@ -2464,6 +2464,16 @@ impl Outbox {
         crate::signed_time::whole_millis((self.clock)())
     }
 
+    /// The time a message (or edit, deletion, reaction) written in `room` now is stamped:
+    /// never earlier than the newest message the room holds here, so a reply sorts after what it
+    /// answers when the author's clock runs ahead (freenet/river#1253, `signed_time::send_time`).
+    fn send_stamp(&self, room: &LiveRoom) -> SystemTime {
+        crate::signed_time::send_time(
+            self.now(),
+            crate::signed_time::newest_message_time(&room.stored.room_state),
+        )
+    }
+
     /// An outbox reading `clock`, connected: tests drive [`Self::next_update`] as a connection
     /// does, so its proofs of work run.
     #[cfg(test)]
@@ -3024,6 +3034,9 @@ impl Outbox {
             });
         }
         let ctx = self.config_ctx(room, id);
+        let intent_kind = intent
+            .as_ref()
+            .map(|i| matches!(i, Intent::Text { .. } | Intent::Actions { .. }));
         let mut entry = Entry {
             id,
             room: room.stored.owner_vk,
@@ -3031,7 +3044,11 @@ impl Outbox {
             label,
             // Written as the room's identity now, whether or not it can be built yet.
             author: room.stored.self_verifying_key(),
-            time: self.now(),
+            time: if matches!(intent_kind, Some(true)) {
+                self.send_stamp(room)
+            } else {
+                self.now()
+            },
             messages: Vec::new(),
             info: None,
             config: None,
@@ -3795,6 +3812,7 @@ impl Outbox {
         let ctx = self.config_ctx(room, id);
         let current = room.current_secret().map(|(_, v)| v);
         let now = self.now();
+        let message_now = self.send_stamp(room);
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -3837,7 +3855,14 @@ impl Outbox {
             // Refused, or never sendable: a new send, stamped now, as the web UI's
             // `Outbox::retry`. Still as the identity it was written as (`rebuild` checks).
             _ => {
-                entry.time = now;
+                entry.time = if matches!(
+                    entry.intent,
+                    Some(Intent::Text { .. } | Intent::Actions { .. })
+                ) {
+                    message_now
+                } else {
+                    now
+                };
                 entry.status = Status::Queued;
                 entry.sent = false;
                 // The entry it went with is decided again for the room as it is now; until
@@ -4192,7 +4217,7 @@ impl Outbox {
         if waiting.is_empty() {
             return None;
         }
-        let base = self.now();
+        let base = self.send_stamp(room);
         let stored = self.stored_entry(room);
         if !matches!(
             super::readmit::decide(room, stored.as_ref().map(|(e, _)| e), base),

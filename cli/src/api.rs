@@ -1648,6 +1648,28 @@ pub(crate) fn author_member_id(signing_key: &SigningKey) -> MemberId {
     MemberId::from(&signing_key.verifying_key())
 }
 
+/// The message `signing_key` sends in `room_state`: stamped by [`crate::signed_time::send_time`],
+/// never earlier than the newest message this client holds, so a reply sorts after what it
+/// answers when the author's clock runs ahead (freenet/river#1253). Every send, reply, edit,
+/// delete and reaction is built here.
+pub(crate) fn new_message(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    signing_key: &SigningKey,
+    content: river_core::room_state::message::RoomMessageBody,
+) -> river_core::room_state::message::MessageV1 {
+    river_core::room_state::message::MessageV1 {
+        room_owner: MemberId::from(*room_owner_key),
+        author: author_member_id(signing_key),
+        content,
+        time: crate::signed_time::send_time(
+            crate::signed_time::now(),
+            crate::signed_time::newest_message_time(room_state),
+        )
+        .into(),
+    }
+}
+
 /// Whether `candidate` is currently in the room: the room owner, **or** listed
 /// in `members.members`.
 ///
@@ -5349,7 +5371,6 @@ impl ApiClient {
         let mut room_state = self.get_room(room_owner_key, false).await?;
 
         let sender_vk = signing_key.verifying_key();
-        let sender_member_id = author_member_id(signing_key);
 
         // Resolve any bare @nickname mentions to full mention tokens.
         let message_content = resolve_outgoing_mentions(&room_state, &message_content);
@@ -5380,13 +5401,8 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the message
-        let message_time = crate::signed_time::now();
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: sender_member_id,
-            content,
-            time: message_time.into(),
-        };
+        let message = new_message(&room_state, room_owner_key, signing_key, content);
+        let message_time: std::time::SystemTime = message.time.into();
 
         // Sign the message
         let auth_message =
@@ -5525,12 +5541,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: river_core::room_state::member::MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -5675,12 +5686,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the edit action message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -5749,12 +5755,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the delete action message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -5825,12 +5826,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the reaction action message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -5904,12 +5900,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the remove_reaction action message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -6030,12 +6021,7 @@ impl ApiClient {
         .map_err(|e| anyhow!(e))?;
 
         // Create the reply message
-        let message = river_core::room_state::message::MessageV1 {
-            room_owner: MemberId::from(*room_owner_key),
-            author: author_member_id(&signing_key),
-            content,
-            time: crate::signed_time::now().into(),
-        };
+        let message = new_message(&room_state, room_owner_key, &signing_key, content);
 
         // Sign the message
         let auth_message =
@@ -17388,5 +17374,92 @@ mod provisional_ban_tests {
             let theirs = sponsor::sponsor_delta(&owner, &key, f.a.verifying_key());
             assert_eq!(encode(&ours), encode(&theirs));
         }
+    }
+}
+
+#[cfg(test)]
+mod send_time_tests {
+    use super::*;
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+    use std::time::{Duration, SystemTime};
+
+    fn owner() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
+
+    /// A room whose newest message, by the owner, is dated `ahead` from now.
+    fn room_with_message_ahead(ahead: Duration) -> (ChatRoomStateV1, AuthorizedMessageV1) {
+        let sk = owner();
+        let target = AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId::from(sk.verifying_key()),
+                author: author_member_id(&sk),
+                time: crate::signed_time::send_time(crate::signed_time::now(), None)
+                    .checked_add(ahead)
+                    .unwrap()
+                    .into(),
+                content: RoomMessageBody::public("question".into()),
+            },
+            &sk,
+        );
+        let mut state = ChatRoomStateV1::default();
+        state.recent_messages.messages.push(target.clone());
+        (state, target)
+    }
+
+    /// freenet/river#1253: a reply built against a room with a message ahead of this clock
+    /// sorts after it under the room's `(time, id)` order.
+    #[test]
+    fn a_reply_to_a_future_dated_message_sorts_after_it() {
+        let (mut state, target) = room_with_message_ahead(Duration::from_secs(30));
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        let reply = new_message(
+            &state,
+            &owner().verifying_key(),
+            &sk,
+            RoomMessageBody::reply("answer".into(), target.id(), "O".into(), "question".into()),
+        );
+        assert_eq!(
+            reply.time,
+            target.message.time + Duration::from_millis(1),
+            "stamped one millisecond after the message it answers"
+        );
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(reply, &sk));
+        state
+            .recent_messages
+            .messages
+            .sort_by_key(|m| m.order_key());
+        assert_eq!(state.recent_messages.messages[0].id(), target.id());
+    }
+
+    #[test]
+    fn a_message_far_ahead_moves_the_stamp_only_five_minutes() {
+        let (state, _) = room_with_message_ahead(Duration::from_secs(3600));
+        let before = SystemTime::now();
+        let m = new_message(
+            &state,
+            &owner().verifying_key(),
+            &owner(),
+            RoomMessageBody::public("x".into()),
+        );
+        let t: SystemTime = m.time.into();
+        assert!(t >= before + Duration::from_secs(299));
+        assert!(t <= SystemTime::now() + Duration::from_secs(301));
+    }
+
+    #[test]
+    fn an_empty_room_is_stamped_now() {
+        let before = SystemTime::now();
+        let m = new_message(
+            &ChatRoomStateV1::default(),
+            &owner().verifying_key(),
+            &owner(),
+            RoomMessageBody::public("x".into()),
+        );
+        let t: SystemTime = m.time.into();
+        assert!(t + Duration::from_millis(1) >= before && t <= SystemTime::now());
     }
 }

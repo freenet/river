@@ -32,6 +32,95 @@ pub fn now() -> SystemTime {
     whole_millis(SystemTime::now())
 }
 
+/// How far ahead of the sender's clock a sent message's stamp may be pushed.
+pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(5 * 60);
+
+/// The stamp for a message sent at `now`, given the newest message time the sender holds
+/// (freenet/river#1253): `max(now, newest + 1 ms)`, at most [`SEND_FUTURE_CAP`] past `now`.
+/// Without it a reply sorts above a message whose author's clock runs ahead, because the room
+/// orders by `(time, id)`. Whole milliseconds. The same function, with the same vectors, is in
+/// `ui/src/util/send_time.rs` and in the other native client; change all three together.
+pub fn send_time(now: SystemTime, newest_visible: Option<river_core::SignedTime>) -> SystemTime {
+    let now = whole_millis(now);
+    let Some(newest) = newest_visible else {
+        return now;
+    };
+    let cap = now + SEND_FUTURE_CAP;
+    // Rounded down first, so the +1 ms is strictly after `newest` even for a sub-millisecond time.
+    let after = newest
+        .whole_millis()
+        .checked_add(Duration::from_millis(1))
+        .map(SystemTime::from);
+    match after {
+        Some(a) if a > now => a.min(cap),
+        Some(_) => now,
+        None => cap,
+    }
+}
+
+/// The largest message time in `state`.
+pub fn newest_message_time(
+    state: &river_core::room_state::ChatRoomStateV1,
+) -> Option<river_core::SignedTime> {
+    state
+        .recent_messages
+        .messages
+        .iter()
+        .map(|m| m.message.time)
+        .max()
+}
+
+#[cfg(test)]
+mod send_time_tests {
+    use super::*;
+    use river_core::SignedTime;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    /// `(now_ms, newest_ms, expected_ms)`. Identical in the web UI and the other native client.
+    const VECTORS: &[(u64, Option<u64>, u64)] = &[
+        (NOW, None, NOW),
+        (NOW, Some(NOW + 30_000), NOW + 30_001),
+        (NOW, Some(NOW - 5_000), NOW),
+        (NOW, Some(NOW - 1), NOW),
+        (NOW, Some(NOW), NOW + 1),
+        (NOW, Some(NOW + 3_600_000), NOW + 300_000),
+        (NOW, Some(NOW + 299_999), NOW + 300_000),
+        (NOW, Some(NOW + 300_000), NOW + 300_000),
+    ];
+
+    fn sys(ms: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(ms)
+    }
+
+    fn signed(ms: u64) -> SignedTime {
+        sys(ms).into()
+    }
+
+    #[test]
+    fn shared_vectors() {
+        for &(now, newest, want) in VECTORS {
+            assert_eq!(
+                send_time(sys(now), newest.map(signed)),
+                sys(want),
+                "now={now} newest={newest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sub_millisecond_newest_is_beaten_and_a_maximal_one_capped() {
+        let newest = SignedTime::new(NOW / 1000 + 10, 500_900_000).unwrap();
+        let t = SignedTime::from(send_time(sys(NOW), Some(newest)));
+        assert!(t > newest);
+        assert_eq!(t, t.whole_millis());
+        assert_eq!(
+            send_time(sys(NOW), Some(SignedTime::MAX)),
+            sys(NOW + 300_000)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

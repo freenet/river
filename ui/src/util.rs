@@ -6,6 +6,7 @@ pub mod ecies;
 pub mod message_copy;
 pub mod name_collision;
 pub mod open_admission;
+pub mod send_time;
 pub mod share_link;
 pub mod signal_guard;
 

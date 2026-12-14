@@ -1010,3 +1010,67 @@ fn take_committable_refuses_commit_and_reseal_below_sealed_high() {
         "later still-signing v2 entry stays untouched"
     );
 }
+
+/// freenet/river#1253: a reply built against a room whose newest message is
+/// dated ahead of this clock sorts after it under the room's `(time, id)` key.
+#[test]
+fn a_reply_to_a_future_dated_message_sorts_after_it() {
+    use river_core::room_state::message::AuthorizedMessageV1;
+    use river_core::room_state::ChatRoomStateV1;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+    let sk = author();
+    let target = AuthorizedMessageV1::new(
+        MessageV1 {
+            room_owner: MemberId::from(&room()),
+            author: MemberId::from(&sk.verifying_key()),
+            content: RoomMessageBody::public("question".into()),
+            time: (now + Duration::from_secs(30)).into(),
+        },
+        &sk,
+    );
+    let mut state = ChatRoomStateV1::default();
+    state.recent_messages.messages.push(target.clone());
+    let newest = crate::util::send_time::newest_message_time(&state);
+
+    let reply_body =
+        RoomMessageBody::reply("answer".into(), target.id(), "A".into(), "question".into());
+    let (reply, _bytes, _) = super::super::unsigned_message_at(
+        room(),
+        &sk.verifying_key(),
+        (reply_body, None),
+        now,
+        newest,
+    )
+    .expect("builds");
+    assert_eq!(
+        reply.time,
+        (now + Duration::from_secs(30) + Duration::from_millis(1)).into()
+    );
+    state
+        .recent_messages
+        .messages
+        .push(AuthorizedMessageV1::new(reply.clone(), &sk));
+    state
+        .recent_messages
+        .messages
+        .sort_by_key(|m| m.order_key());
+    let order: Vec<String> = state
+        .recent_messages
+        .messages
+        .iter()
+        .map(|m| m.message.content.to_string_lossy())
+        .collect();
+    assert_eq!(order.len(), 2);
+    assert_eq!(state.recent_messages.messages[0].id(), target.id());
+
+    // Clock ahead or normal, and an empty room: the stamp is now.
+    let (m, _, _) = super::super::unsigned_message_at(
+        room(),
+        &sk.verifying_key(),
+        (RoomMessageBody::public("x".into()), None),
+        now,
+        None,
+    )
+    .unwrap();
+    assert_eq!(m.time, now.into());
+}
