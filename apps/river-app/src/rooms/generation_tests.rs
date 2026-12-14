@@ -753,25 +753,35 @@ fn a_fast_absent_does_not_settle_the_first_check() {
         .iter()
         .map(|w| (w.pointer_id, Fetch::Absent))
         .collect();
+    // `first_wait` is generous so a stalled runner cannot outrun it: the test waits for a
+    // COUNT of re-asks (not a fixed window), and only then lets `first_wait` run out.
+    let first_wait = Duration::from_secs(3);
     let pace = CheckPace {
-        first_wait: Duration::from_millis(400),
+        first_wait,
         ..pace()
     };
     let watch = Watch::new(watched, source.clone(), None);
+    // Taken before the first poll, so the watch's own start is never earlier than this.
     let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(250) {
+    let give_up = started + Duration::from_secs(20);
+    while source.fetches.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < give_up, "never asked again");
         watch.poll("a", &token(), &pace);
-        assert!(
-            !watch.writes_allowed(&pace),
-            "writes let out by a fast \"not found\""
-        );
+        let allowed = watch.writes_allowed(&pace);
+        // `elapsed` is read after the check, so inside `first_wait` the check was too.
+        if started.elapsed() < first_wait {
+            assert!(!allowed, "writes let out by a fast \"not found\"");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let allowed = watch.writes_allowed(&pace);
+    let elapsed = started.elapsed();
     assert!(
-        source.fetches.load(Ordering::SeqCst) >= 3,
-        "asked again within the wait"
+        elapsed < first_wait,
+        "the re-asks did not fit in the wait ({elapsed:?}); the runner stalled"
     );
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(!allowed, "still held until first_wait");
+    std::thread::sleep(first_wait.saturating_sub(started.elapsed()) + Duration::from_millis(50));
     assert!(watch.writes_allowed(&pace), "fails open after first_wait");
 }
 
