@@ -129,6 +129,8 @@ It compiles in three `ui/` files with `include_bytes!`. An edit to any of them r
 | `ui/public/contracts/chat_delegate.wasm` | Its hash is the delegate key the app reads rooms from |
 | `ui/public/contracts/room_contract.wasm` | Its hash is part of every room's contract key |
 
+One pure part is a verbatim copy rather than a dependency: `apps/river-app/src/chat/message_copy.rs` copies the block in `ui/src/util/message_copy.rs` (the text a copy of several messages puts on the clipboard, freenet/river#1242, with its tests); `copies_match_the_web_ui` fails when they differ, and `apps.yml` runs for that file. Change both together.
+
 A test checks that its `freenet-stdlib` (the client API's wire format) is the version river-core resolves to in the root `Cargo.lock`.
 
 `apps/Cargo.toml` and `apps/Cargo.lock` cannot change a contract or delegate key. The WASM is built from the root workspace with the root `Cargo.lock`, and the apps' lockfile is never consulted there, even though `apps/river-app` depends on `river-core` by path (see the note in `apps/Cargo.toml`). Every client-only feature it enables must stay off for the room-contract and chat-delegate builds.

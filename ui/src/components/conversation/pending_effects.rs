@@ -181,6 +181,28 @@ mod tests {
         assert_eq!(messages[0].reactions["👍"], vec![me()]);
     }
 
+    /// A copy across messages is built from `content_text` when the row renders, so an edit
+    /// still waiting to be sent copies as the edited text.
+    #[test]
+    fn a_pending_edit_copies_as_the_edited_text() {
+        let mut shown = items(vec![message(1, "one")]);
+        apply_pending_effects(
+            &mut shown,
+            &[PendingEffect::Edit {
+                target: id(1),
+                text: "one, edited".to_string(),
+            }],
+            me(),
+            &HashMap::new(),
+        );
+        let copied = super::super::markdown::mentions_as_names(
+            &only(&shown)[0].content_text,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(copied, "one, edited");
+    }
+
     #[test]
     fn a_reaction_swap_moves_the_own_reaction_and_leaves_others() {
         let other = MemberId(freenet_scaffold::util::FastHash(7));

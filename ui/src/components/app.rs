@@ -253,6 +253,10 @@ pub fn App() -> Element {
     // Clicking a chip opens the member-info modal. Idempotent.
     crate::components::mention_click_interceptor::install_mention_click_interceptor();
 
+    // A copy of a selection across messages is a transcript with authors and quotes
+    // (freenet/river#1242). Idempotent.
+    crate::components::conversation::install_copy_selection_handler();
+
     // Track the automatic member panel's breakpoint (a rotation, a resize).
     // Idempotent.
     crate::util::watch_media(WIDE_VIEWPORT_QUERY, &WIDE_VIEWPORT);

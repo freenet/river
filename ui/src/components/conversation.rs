@@ -34,6 +34,7 @@ use crate::util::{
 };
 use owner_notice::OwnerNewcomerNotice;
 pub(crate) mod avatar;
+mod copy_selection;
 mod emoji_picker;
 mod failed_send_notice;
 mod history_scroll;
@@ -63,6 +64,7 @@ mod mobile_sheet_drag;
 mod mobile_surface;
 pub(crate) mod newcomer_ban;
 pub(crate) mod newcomer_sponsor;
+pub(crate) use self::copy_selection::install_copy_selection_handler;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::message_input::has_unsent_draft as composer_has_unsent_draft;
 #[cfg(target_arch = "wasm32")]
@@ -4728,13 +4730,37 @@ fn MessageGroupComponent(
         });
     };
 
+    // The name as the header shows it, and the key of the group's first message, which every
+    // row of the group shares for a copy across messages.
+    let copy_author = tagged(&group.author_name, group.author_tag.as_deref());
+    let copy_group = group
+        .messages
+        .first()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
     rsx! {
         div {
             {
                 group.messages.into_iter().enumerate().map(move |(idx, msg)| {
+                        let copy_author = copy_author.clone();
+                        let copy_group = copy_group.clone();
                         let is_first = idx == 0;
                         let reply_strip_val = msg.reply_strip.clone();
                         let row_time = row_time_labels(&msg);
+                        let copy_text = markdown::mentions_as_names(
+                            &msg.content_text,
+                            &member_names,
+                            Some(&name_tags),
+                        );
+                        let (copy_quote_author, copy_quote_text) = match &msg.reply_strip {
+                            ReplyStrip::NotAReply => (None, None),
+                            ReplyStrip::Unavailable => {
+                                (None, Some("Original message unavailable".to_string()))
+                            }
+                            ReplyStrip::Quote { author, preview, .. } => {
+                                (Some(author.clone()), Some(preview.clone()))
+                            }
+                        };
                         // Below 48rem a tap on the row opens its sheet
                         // (`mobile_message_actions.rs`); a row being edited
                         // has the form instead.
@@ -4792,6 +4818,14 @@ fn MessageGroupComponent(
                                 // reactions puts its controls at the end of its last line
                                 // instead of on a footer line of their own.
                                 "data-has-reactions": "{!msg.reactions.is_empty()}",
+                                // What a copy across messages is built from
+                                // (`copy_selection.rs`, freenet/river#1242).
+                                "data-copy-group": "{copy_group}",
+                                "data-copy-author": "{copy_author}",
+                                "data-copy-time": "{row_time.shown}",
+                                "data-copy-text": "{copy_text}",
+                                "data-copy-quote-author": copy_quote_author,
+                                "data-copy-quote-text": copy_quote_text,
                                 class: "msg-row group",
                                 onpointerdown: move |e: PointerEvent| {
                                     mobile_message_actions::note_row_press(&press_row, &e)

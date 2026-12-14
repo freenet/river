@@ -1505,8 +1505,9 @@ mod tests {
                     // mention autocomplete, composer and edit form
                     ("name_tags:composer_name_tags,", 1),
                     ("name_tags:name_tags.clone(),", 1),
-                    // newcomer ban (mobile sheet and footer), the sponsor marker and the aria labels
-                    ("tagged(&group.author_name,group.author_tag.as_deref())", 3),
+                    // newcomer ban (mobile sheet and footer), the sponsor marker and the aria labels,
+                    // and the author line of a copy across messages
+                    ("tagged(&group.author_name,group.author_tag.as_deref())", 4),
                     ("ban_newcomer_label(&shown_author)", 1),
                     ("message_action_label(\"Reply\",\"to\",&shown_author,", 1),
                 ],

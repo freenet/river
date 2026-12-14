@@ -14,6 +14,7 @@ use super::emoji;
 use super::icons;
 use super::links;
 use super::markdown;
+use super::message_copy::{CopyItem, CopyQuote, format_messages_for_copy};
 use super::model::{self, MINUTES_PER_DAY, Member, Message, Notice, Pending, Role, Room};
 use super::style::{self as st, Palette};
 use super::view::{HEADER_H, hline, label};
@@ -373,6 +374,121 @@ impl HistoryPlan {
     }
 }
 
+impl HistoryPlan {
+    /// The copy of a selection that reaches the body text of `keys`' messages (two or more):
+    /// those messages whole, built from `room` as the conversation shows them. Built when the
+    /// selection is made, not on every rebuild of the plan.
+    fn transcript(&self, room: &Room, keys: &[String]) -> Option<String> {
+        let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut at: Vec<usize> = room
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| wanted.contains(m.key.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        if at.len() < 2 {
+            return None;
+        }
+        at.sort_unstable();
+        // The groups the conversation draws: `model::groups` over the span, and a new one
+        // wherever a join line sits between two messages.
+        let (first, last) = (at[0], at[at.len() - 1]);
+        let mut group_of = vec![0usize; last - first + 1];
+        let mut next = 0usize;
+        let mut idx = first;
+        for g in model::groups(&room.messages[first..=last]) {
+            next += 1;
+            for _ in 0..g.messages.len() {
+                group_of[idx - first] = next;
+                idx += 1;
+            }
+        }
+        let join_positions: HashSet<usize> = room.joins.iter().map(|j| j.before).collect();
+        let joined_before = |i: usize| join_positions.contains(&i);
+        let mut bump = 0usize;
+        for i in first + 1..=last {
+            if joined_before(i) {
+                bump += 1;
+            }
+            group_of[i - first] += bump * 1_000_000;
+        }
+        let items: Vec<CopyItem> = at
+            .iter()
+            .map(|&i| {
+                let m = &room.messages[i];
+                CopyItem {
+                    group: group_of[i - first],
+                    author: self.shown_name(room, m.author),
+                    time: model::clock(m.time),
+                    quote: self.copy_quote(room, m),
+                    text: m.text.clone(),
+                }
+            })
+            .collect();
+        Some(format_messages_for_copy(&items))
+    }
+
+    /// What the quote strip over a reply says, as `message_el` draws it: the author and the
+    /// preview, or "Original message unavailable" when the target is not in the room.
+    fn copy_quote(&self, room: &Room, m: &Message) -> Option<CopyQuote> {
+        if m.reply_gone
+            || m.reply_to
+                .as_ref()
+                .is_some_and(|r| !self.present.contains(&r.message))
+        {
+            return Some(CopyQuote {
+                author: None,
+                text: "Original message unavailable".to_owned(),
+            });
+        }
+        m.reply_to.as_ref().map(|r| CopyQuote {
+            author: Some(self.shown_name(room, r.author)),
+            text: r.preview.clone(),
+        })
+    }
+}
+
+impl Chat {
+    /// Called when the history's text selection changes: remembers the transcript for a
+    /// selection that reaches the body text of two or more messages (`message_copy`), so the
+    /// copy hook can answer without the room. Nothing is built while a drag is still going.
+    pub(super) fn note_history_selection(&self, change: &rune::SelectionChange) {
+        let mut slot = self.copy_slot.borrow_mut();
+        *slot = None;
+        if change.dragging() {
+            return;
+        }
+        let Some(sel) = change.selection() else {
+            return;
+        };
+        // Rune stopped collecting a very long selection: copy natively rather than a
+        // transcript that skips messages.
+        if sel.truncated() {
+            return;
+        }
+        let keys = super::message_copy::picked_keys(sel);
+        if keys.len() < 2 {
+            return;
+        }
+        let Some(room) = self.room() else {
+            return;
+        };
+        let plan = self.history_plan(room);
+        if let Some(text) = plan.transcript(room, &keys) {
+            *slot = Some((sel.text().to_owned(), text));
+        }
+    }
+}
+
+/// The transcript made for `selection`, when it is the selection last noted: the drawn text is
+/// the same, so a selection changed since (and not yet heard) is left to Rune's copy.
+fn copy_for_selection(slot: &super::CopySlot, selection: &rune::TextSelection) -> Option<String> {
+    let held = slot.borrow();
+    let (drawn, text) = held.as_ref()?;
+    (drawn == selection.text()).then(|| text.clone())
+}
+
 impl Chat {
     pub(super) fn history_plan(&self, room: &Room) -> Rc<HistoryPlan> {
         let mut cache = self.history_cache.borrow_mut();
@@ -392,6 +508,9 @@ impl Chat {
             cache.as_deref(),
         ));
         *cache = Some(Rc::clone(&next));
+        // A transcript made from the old rooms (a rename, an edit, a deleted target, a new
+        // message) must not be pasted for the same selection.
+        *self.copy_slot.borrow_mut() = None;
         next
     }
 
@@ -429,6 +548,7 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             ));
     }
     let plan = chat.history_plan(room);
+    let copy_slot = Rc::clone(&chat.copy_slot);
     let count = plan.items.len();
     let version = plan.version;
     let dark = st::is_dark();
@@ -482,7 +602,18 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(items.selection_group(true))
+                .child(
+                    items
+                        .selection_group(true)
+                        // A selection across messages copies as a transcript (author,
+                        // quote, text) built from the messages when it was made
+                        // (`note_history_selection`); inside one message it is Rune's copy.
+                        .on_selection_change(|s: &mut RiverApp, change, tx| {
+                            tx.live_only();
+                            s.chat.note_history_selection(change);
+                        })
+                        .selection_copy(move |sel| copy_for_selection(&copy_slot, sel)),
+                )
                 .scroll(ScrollSpec { stick_bottom: true })
                 // Focusable, so a click on the history puts keyboard focus on it and Up and
                 // Down scroll it by a line (rune does that for a focused scroll view), as in
@@ -1383,6 +1514,7 @@ pub(super) fn message_body(m: &Message, p: &Palette, k: &Kit) -> El {
         );
     }
     let mut body = rune::rich(content, spans)
+        .key(super::message_copy::BODY_KEY)
         .font(st::MESSAGE)
         .color(p.text)
         .w_full()
@@ -1413,6 +1545,7 @@ fn markdown_body(m: &Message, p: &Palette, k: &Kit) -> Option<El> {
     // The history is one selection group, so a drag from one message into another selects
     // across them as in a browser; the message's own group would end the selection at its edge.
     let mut body = col()
+        .key(super::message_copy::BODY_KEY)
         .w_full()
         .max_w(BODY_MAX_W)
         .child(rendered.selection_group(false));
