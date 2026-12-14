@@ -768,13 +768,10 @@ pub async fn handle_get_response(
                         // surface two join events for a single acceptance once
                         // the network state syncs back. See Codex review of
                         // PR #272.
-                        if let Some(auth_join) = synthesised_join_event.clone() {
-                            room_data
-                                .room_state
-                                .recent_messages
-                                .messages
-                                .push(auth_join);
-                        }
+                        add_synthesised_join_event(
+                            &mut room_data.room_state,
+                            synthesised_join_event.clone(),
+                        );
                     }
 
                     // Rebuild actions_state from action messages (edit, delete, reaction)
@@ -1987,6 +1984,15 @@ pub(crate) fn held_key_is_member(
     self_vk == owner_vk || members.iter().any(|m| &m.member.member_vk == self_vk)
 }
 
+/// Put the join event this device synthesised for an accepted invitation into `state`'s recent
+/// messages in `(time, id)` order, as the room sorts them, not at the end: a message dated after
+/// it may already be held (freenet/river#1253).
+fn add_synthesised_join_event(state: &mut ChatRoomStateV1, join: Option<AuthorizedMessageV1>) {
+    if let Some(join) = join {
+        crate::util::send_time::insert_in_order(&mut state.recent_messages.messages, join);
+    }
+}
+
 /// Error returned by [`build_state_for_put`] when the invitation cannot
 /// complete cleanly.
 ///
@@ -2150,7 +2156,7 @@ pub(crate) fn build_state_for_put(
         time: time.into(),
     };
     let auth_join = AuthorizedMessageV1::new(join_msg, invitee_sk);
-    state.recent_messages.messages.push(auth_join.clone());
+    crate::util::send_time::insert_in_order(&mut state.recent_messages.messages, auth_join.clone());
 
     Ok((state, Some(auth_join)))
 }
@@ -2285,6 +2291,95 @@ mod tests {
             "invitee must survive owner-side post_apply_cleanup — that's the whole \
              point of including the join_event in the PUT"
         );
+    }
+
+    /// freenet/river#1253: the join event goes into `recent_messages` in
+    /// `(time, id)` order, not at the end, so it never shows below a message
+    /// dated after it before the next merge re-sorts.
+    #[test]
+    fn the_join_event_is_inserted_in_time_order() {
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let invitee_sk = SigningKey::generate(&mut rng);
+        let owner_vk = owner_sk.verifying_key();
+        let invitee_vk = invitee_sk.verifying_key();
+        let join_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let later = river_core::SignedTime::from(join_time) + std::time::Duration::from_secs(60);
+        let held = AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: MemberId::from(&owner_vk),
+                author: MemberId::from(&owner_vk),
+                time: later,
+                content: RoomMessageBody::public("later".into()),
+            },
+            &owner_sk,
+        );
+        let state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(Configuration::default(), &owner_sk),
+            recent_messages: river_core::room_state::message::MessagesV1 {
+                messages: vec![held.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let authorized_member = AuthorizedMember::new(
+            Member {
+                owner_member_id: owner_vk.into(),
+                invited_by: owner_vk.into(),
+                member_vk: invitee_vk,
+            },
+            &owner_sk,
+        );
+        let (put_state, join) = build_state_for_put(
+            state,
+            owner_vk,
+            &invitee_sk,
+            &authorized_member,
+            Some(&test_member_info(&invitee_sk)),
+            join_time,
+        )
+        .expect("build");
+        let join = join.expect("join event");
+        let ids: Vec<_> = put_state
+            .recent_messages
+            .messages
+            .iter()
+            .map(|m| m.id())
+            .collect();
+        assert_eq!(ids, vec![join.id(), held.id()], "the join sorts first");
+    }
+
+    /// freenet/river#1253: the accept path's local copy of the join event is inserted in
+    /// `(time, id)` order too, not appended after a message dated later.
+    #[test]
+    fn the_accept_path_inserts_the_join_event_in_order() {
+        let mut rng = rand::thread_rng();
+        let sk = SigningKey::generate(&mut rng);
+        let vk = sk.verifying_key();
+        let mk = |secs: u64, text: &str| {
+            AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&vk),
+                    author: MemberId::from(&vk),
+                    time: river_core::SignedTime::new(secs, 0).unwrap(),
+                    content: RoomMessageBody::public(text.into()),
+                },
+                &sk,
+            )
+        };
+        let (early, late, join) = (mk(10, "early"), mk(30, "late"), mk(20, "join"));
+        let mut state = ChatRoomStateV1::default();
+        state.recent_messages.messages = vec![early.clone(), late.clone()];
+        add_synthesised_join_event(&mut state, Some(join.clone()));
+        let ids: Vec<_> = state
+            .recent_messages
+            .messages
+            .iter()
+            .map(|m| m.id())
+            .collect();
+        assert_eq!(ids, vec![early.id(), join.id(), late.id()]);
+        add_synthesised_join_event(&mut state, None);
+        assert_eq!(state.recent_messages.messages.len(), 3);
     }
 
     /// Regression test for the PR #272 "Unknown member" bug: the state

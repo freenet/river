@@ -256,6 +256,12 @@ pub fn build_submission_many(
     let mut record = MemberInfo::new_public(id, next_version, nickname.to_string());
     record.kem_public_key = river_core::pq_kem::published_kem_public_key(signing_key);
     let info = AuthorizedMemberInfo::new_with_member_key(record, signing_key);
+    // The first message is stamped by the send rule (never before the newest message held), the
+    // rest a millisecond apart after it (freenet/river#1253).
+    let first_time = crate::util::send_time::send_time(
+        now.into(),
+        crate::util::send_time::newest_message_time(state),
+    );
     let messages: Vec<AuthorizedMessageV1> = texts
         .iter()
         .enumerate()
@@ -265,7 +271,7 @@ pub fn build_submission_many(
                     room_owner: MemberId::from(owner_vk),
                     author: id,
                     content: RoomMessageBody::public(text.clone()),
-                    time: (now + std::time::Duration::from_millis(i as u64)).into(),
+                    time: first_time + std::time::Duration::from_millis(i as u64),
                 },
                 signing_key,
             )
@@ -1916,6 +1922,52 @@ mod tests {
         let mut nobody = policy(4, 2);
         nobody.pow = None;
         assert!(!offers_join(&room(PrivacyMode::Public, Some(nobody))));
+    }
+
+    /// freenet/river#1253: a newcomer's first messages are stamped after the newest message the
+    /// room holds, a millisecond apart, so a reply to a message dated ahead of their clock sorts
+    /// after it.
+    #[test]
+    fn the_first_messages_are_stamped_after_the_newest_held_one() {
+        use river_core::room_state::message::MessageV1;
+        let mut state = room(PrivacyMode::Public, Some(policy(6, 2)));
+        let now = SystemTime::now();
+        let ahead: river_core::SignedTime = (now + Duration::from_secs(30)).into();
+        let o = owner();
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&o.verifying_key()),
+                    author: MemberId::from(&o.verifying_key()),
+                    content: RoomMessageBody::public("ahead".into()),
+                    time: ahead,
+                },
+                &o,
+            ));
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let (owner_vk, entry) = solved(&state, &sk);
+        let sub = build_submission_many(
+            &state,
+            &owner_vk,
+            &sk,
+            &entry,
+            &["one".to_string(), "two".to_string()],
+            "Visitor",
+            now,
+        )
+        .expect("admits");
+        let times: Vec<_> = sub
+            .delta
+            .recent_messages
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|m| m.message.time)
+            .collect();
+        let first = ahead.whole_millis() + Duration::from_millis(1);
+        assert_eq!(times, vec![first, first + Duration::from_millis(1)]);
     }
 
     #[test]

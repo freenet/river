@@ -687,6 +687,8 @@ pub fn join(
             }
         }
     }
+    // Stamped by the clock, not the send rule (`signed_time::send_time`): a membership event is
+    // not a reply that can sort above its target (freenet/river#1253).
     let join_event = AuthorizedMessageV1::new(
         MessageV1 {
             room_owner: owner_id,

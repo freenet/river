@@ -7265,3 +7265,98 @@ fn a_really_pruned_newcomer_is_told_newer_activity_pushed_them_out_after_a_resta
         assert!(note.contains("pushed yours out"), "{run}: {note}");
     }
 }
+
+/// A public room whose owner has a message dated `ahead` seconds after the outbox's clock
+/// starts, and that message's key.
+fn room_with_future_message(f: &Fixture, ahead: u64) -> (LiveRoom, String) {
+    let mut state = public_state(f);
+    let future = f.message(
+        &f.owner,
+        BASE + ahead,
+        RoomMessageBody::public("from a fast clock".into()),
+    );
+    let key = message_key(&future.id());
+    state.recent_messages.messages.push(future);
+    (LiveRoom::new(f.stored(state)), key)
+}
+
+/// freenet/river#1253: a reply to a message dated ahead of this clock is stamped after it, so
+/// the room's `(time, id)` order puts it below what it answers. The same for a reaction.
+#[test]
+fn a_reply_to_a_future_dated_message_is_stamped_after_it() {
+    let f = Fixture::new();
+    let (room, target) = room_with_future_message(&f, 30);
+    let future_time = at(BASE + 30);
+    let mut outbox = outbox();
+    let messages = sent(
+        &mut outbox,
+        &room,
+        Action::Send {
+            text: "answering".into(),
+            reply_to: Some(target),
+        },
+    );
+    let reply_time: SystemTime = messages[0].message.time.into();
+    assert_eq!(reply_time, future_time + Duration::from_millis(1));
+
+    let mut ordered = room.stored.room_state.recent_messages.messages.clone();
+    ordered.push(messages[0].clone());
+    ordered.sort_by_key(|m| m.order_key());
+    assert_eq!(
+        ordered.last().unwrap().id(),
+        messages[0].id(),
+        "the reply sorts last"
+    );
+}
+
+/// A message far ahead moves the stamp only to five minutes past this clock.
+#[test]
+fn the_stamp_is_capped_five_minutes_ahead_of_this_clock() {
+    let f = Fixture::new();
+    let (room, target) = room_with_future_message(&f, 3600);
+    let mut outbox = outbox();
+    let messages = sent(
+        &mut outbox,
+        &room,
+        Action::Send {
+            text: "answering".into(),
+            reply_to: Some(target),
+        },
+    );
+    let t: SystemTime = messages[0].message.time.into();
+    let low = at(BASE + 300);
+    let high = at(BASE + 300 + 60);
+    assert!(t >= low && t < high, "stamped about clock + 5 min: {t:?}");
+}
+
+/// Behind nobody: a message in a room with nothing ahead is stamped by the clock.
+#[test]
+fn an_ordinary_send_is_stamped_by_the_clock() {
+    let f = Fixture::new();
+    let room = public_room(&f);
+    let mut outbox = outbox();
+    let messages = sent(&mut outbox, &room, say("hello"));
+    let t: SystemTime = messages[0].message.time.into();
+    assert!(t >= at(BASE) && t < at(BASE + 60), "{t:?}");
+}
+
+/// freenet/river#1253: with this clock behind the room, two sends queued before the first lands
+/// do not tie: the second is stamped after the first, which the room does not hold yet.
+#[test]
+fn back_to_back_sends_against_one_state_are_stamped_in_order() {
+    let f = Fixture::new();
+    let (room, _) = room_with_future_message(&f, 30);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, say("first")));
+    assert!(outbox.command(&room, say("second")));
+    let times: Vec<_> = outbox
+        .entries
+        .iter()
+        .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+        .collect();
+    assert_eq!(times.len(), 2);
+    assert!(
+        times[1] > times[0],
+        "the second send ties or precedes the first: {times:?}"
+    );
+}

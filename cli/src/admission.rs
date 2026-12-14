@@ -327,7 +327,11 @@ pub fn build_join(
     let info = join_record(id, next_info_version, options.nickname, signing_key);
     // Taken after the proof solve, which can run for minutes: a message
     // stamped before it would be older than the work that admits it.
-    let message_time = crate::signed_time::now();
+    // Stamped by the send rule, like every message a client sends (freenet/river#1253).
+    let message_time = crate::signed_time::send_time(
+        crate::signed_time::now(),
+        crate::signed_time::newest_message_time(room_state),
+    );
     let message = AuthorizedMessageV1::new(
         MessageV1 {
             room_owner: MemberId::from(owner_key),
@@ -802,6 +806,45 @@ mod tests {
             let d = time.duration_since(std::time::UNIX_EPOCH.into()).unwrap();
             assert_eq!(d.subsec_nanos() % 1_000_000, 0, "{d:?}");
         }
+    }
+
+    /// freenet/river#1253: the admission message goes through the send rule, so it is stamped
+    /// after the newest message the room holds.
+    #[test]
+    fn the_join_message_is_stamped_after_the_newest_held_message() {
+        let (mut state, params, owner) = open_room(6);
+        let ahead = crate::signed_time::now() + Duration::from_secs(30);
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: params.owner_id(),
+                    author: params.owner_id(),
+                    time: ahead.into(),
+                    content: RoomMessageBody::public("ahead".into()),
+                },
+                &owner,
+            ));
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let k = SigningKey::from_bytes(&[6; 32]);
+        let (delta, _) = build_join(
+            &storage,
+            &state,
+            &params.owner,
+            &k,
+            &JoinOptions {
+                nickname: "Ann",
+                text: "hello",
+                extra_bits: 0,
+                threads: 1,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let time: SystemTime = delta.recent_messages.unwrap()[0].message.time.into();
+        assert_eq!(time, ahead + Duration::from_millis(1));
     }
 
     /// `room join --pow` builds one delta that the room's own apply accepts,
