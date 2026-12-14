@@ -2841,7 +2841,7 @@ pub fn Conversation() -> Element {
                                             title: "{current_room_label} (room details)",
                                             "data-testid": "room-title-button",
                                             onclick: move |_| open_room_details(),
-                                            h2 { class: "text-[16px] leading-6 font-semibold text-text text-left line-clamp-2 break-words",
+                                            h2 { class: "text-[16px] leading-6 font-semibold text-text text-start line-clamp-2 break-words",
                                                 "{current_room_label}"
                                             }
                                         }

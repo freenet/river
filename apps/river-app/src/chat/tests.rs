@@ -11104,7 +11104,7 @@ fn a_long_room_title_wraps_to_two_lines_then_ellipsizes_and_hover_has_the_whole_
         );
         assert_eq!(
             title_help(&rt).as_deref(),
-            Some(very_long.as_str()),
+            Some(format!("{very_long} (room details)").as_str()),
             "{size:?}"
         );
         // A title that fits has no cut to explain.
@@ -11112,35 +11112,81 @@ fn a_long_room_title_wraps_to_two_lines_then_ellipsizes_and_hover_has_the_whole_
     }
 }
 
+/// 100 characters with no break opportunity: what a wrapping title does with one word.
+fn no_spaces() -> String {
+    "W".repeat(100)
+}
+
+#[test]
+fn a_title_without_spaces_stays_within_two_lines_and_the_header() {
+    let name = no_spaces();
+    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+        let one_line = rect_of(&title_header("Town", size), "room-title-text")[3];
+        let rt = title_header(&name, size);
+        let text = rect_of(&rt, "room-title-text");
+        let header = rect_of(&rt, "room-header");
+        let bell = rect_of(&rt, "notification-bell");
+        eprintln!("{size:?} text {text:?} header {header:?} bell {bell:?}");
+        assert!(
+            text[3] < one_line * 2.2,
+            "{size:?}: at most two lines ({text:?})"
+        );
+        assert!(
+            text[0] + text[2] <= bell[0] + 0.5,
+            "{size:?}: clear of the bell ({text:?})"
+        );
+        assert!(
+            text[1] + text[3] <= header[1] + header[3] + 0.5,
+            "{size:?}: inside the header"
+        );
+        // Cut short, so the hover names it whole.
+        assert_eq!(
+            title_help(&rt),
+            Some(format!("{name} (room details)")),
+            "{size:?}"
+        );
+    }
+}
+
 #[test]
 fn a_two_line_title_keeps_the_headers_controls_in_place() {
-    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
-        let rt = title_header(&[super::example::LONG_TITLE; 4].join(" "), size);
-        let header = rect_of(&rt, "room-header");
-        let title = rect_of(&rt, "room-title");
-        let desc = rect_of(&rt, "description-open");
-        let bell = rect_of(&rt, "notification-bell");
-        let toggle = rect_of(&rt, "toggle-members");
-        assert!(
-            toggle[0] + toggle[2] <= header[0] + header[2] + 0.5,
-            "{size:?} toggle in header"
-        );
-        assert!(
-            bell[0] + bell[2] <= toggle[0] + 0.5,
-            "{size:?} bell left of toggle"
-        );
-        assert!(
-            title[0] + title[2] <= bell[0] + 0.5,
-            "{size:?} title left of bell"
-        );
-        assert!(
-            title[1] + title[3] <= desc[1] + 0.5,
-            "{size:?} description below title"
-        );
-        assert!(
-            desc[1] + desc[3] <= header[1] + header[3] + 0.5,
-            "{size:?} description in header"
-        );
-        assert!(title[1] >= header[1] && bell[1] >= header[1], "{size:?}");
+    for name in [[super::example::LONG_TITLE; 4].join(" "), no_spaces()] {
+        for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+            let rt = title_header(&name, size);
+            let header = rect_of(&rt, "room-header");
+            let title = rect_of(&rt, "room-title");
+            let desc = rect_of(&rt, "description-open");
+            let inside = |r: [f32; 4]| {
+                r[0] >= header[0] - 0.5
+                    && r[1] >= header[1] - 0.5
+                    && r[0] + r[2] <= header[0] + header[2] + 0.5
+                    && r[1] + r[3] <= header[1] + header[3] + 0.5
+            };
+            let overlaps = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] - 0.5
+                    && b[0] < a[0] + a[2] - 0.5
+                    && a[1] < b[1] + b[3] - 0.5
+                    && b[1] < a[1] + a[3] - 0.5
+            };
+            for key in ["notification-bell", "toggle-members"] {
+                let c = rect_of(&rt, key);
+                assert!(
+                    inside(c),
+                    "{size:?} {key} {c:?} lies inside the header {header:?}"
+                );
+                assert!(
+                    !overlaps(c, title),
+                    "{size:?} {key} {c:?} overlaps the title {title:?}"
+                );
+            }
+            assert!(
+                inside(title) && inside(desc),
+                "{size:?} title and description in the header"
+            );
+            assert!(
+                title[1] + title[3] <= desc[1] + 0.5,
+                "{size:?} description below title"
+            );
+        }
     }
 }
