@@ -4568,7 +4568,8 @@ impl ApiClient {
             );
         }
 
-        // Build join event message
+        // Build join event message. Stamped by the clock, not `new_message`'s send rule: it is
+        // a membership event, not a reply that can sort above its target (freenet/river#1253).
         let join_message = river_core::room_state::message::MessageV1 {
             room_owner: params.owner_id(),
             author: self_id,

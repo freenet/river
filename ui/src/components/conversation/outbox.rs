@@ -728,6 +728,23 @@ impl Outbox {
             .collect()
     }
 
+    /// The newest message time among `author`'s entries still waiting in `room`, which the room's
+    /// own state does not hold yet. A send is stamped after it, so two sends made before the first
+    /// lands keep their order (freenet/river#1253, `util::send_time`).
+    pub fn newest_pending_time(
+        &self,
+        room: &VerifyingKey,
+        author: &VerifyingKey,
+    ) -> Option<river_core::SignedTime> {
+        self.rooms
+            .get(room)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.author_vk == *author)
+            .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+            .max()
+    }
+
     /// `author`'s composer messages waiting in `room`, in the order they were
     /// sent (see `pending_effects` for why only `author`'s). The whole queue,
     /// for tests: the composer looks up one send (`composer_send`).

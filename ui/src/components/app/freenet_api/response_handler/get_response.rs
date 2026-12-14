@@ -768,15 +768,10 @@ pub async fn handle_get_response(
                         // surface two join events for a single acceptance once
                         // the network state syncs back. See Codex review of
                         // PR #272.
-                        if let Some(auth_join) = synthesised_join_event.clone() {
-                            // In `(time, id)` order, not at the end: a
-                            // later-dated message may already be held
-                            // (freenet/river#1253).
-                            crate::util::send_time::insert_in_order(
-                                &mut room_data.room_state.recent_messages.messages,
-                                auth_join,
-                            );
-                        }
+                        add_synthesised_join_event(
+                            &mut room_data.room_state,
+                            synthesised_join_event.clone(),
+                        );
                     }
 
                     // Rebuild actions_state from action messages (edit, delete, reaction)
@@ -1989,6 +1984,15 @@ pub(crate) fn held_key_is_member(
     self_vk == owner_vk || members.iter().any(|m| &m.member.member_vk == self_vk)
 }
 
+/// Put the join event this device synthesised for an accepted invitation into `state`'s recent
+/// messages in `(time, id)` order, as the room sorts them, not at the end: a message dated after
+/// it may already be held (freenet/river#1253).
+fn add_synthesised_join_event(state: &mut ChatRoomStateV1, join: Option<AuthorizedMessageV1>) {
+    if let Some(join) = join {
+        crate::util::send_time::insert_in_order(&mut state.recent_messages.messages, join);
+    }
+}
+
 /// Error returned by [`build_state_for_put`] when the invitation cannot
 /// complete cleanly.
 ///
@@ -2345,20 +2349,37 @@ mod tests {
         assert_eq!(ids, vec![join.id(), held.id()], "the join sorts first");
     }
 
-    /// freenet/river#1253: the local copy of the join event is also inserted
-    /// in order (the accept path), not pushed after whatever is held.
+    /// freenet/river#1253: the accept path's local copy of the join event is inserted in
+    /// `(time, id)` order too, not appended after a message dated later.
     #[test]
     fn the_accept_path_inserts_the_join_event_in_order() {
-        let full = include_str!("get_response.rs");
-        let prod = full.split("mod tests {").next().unwrap();
-        assert!(
-            prod.contains("insert_in_order(\n                                &mut room_data.room_state.recent_messages.messages,\n                                auth_join,"),
-            "the accept path must insert the join event in (time, id) order"
-        );
-        assert!(
-            !prod.contains(".push(auth_join)"),
-            "the join event must not be appended out of order"
-        );
+        let mut rng = rand::thread_rng();
+        let sk = SigningKey::generate(&mut rng);
+        let vk = sk.verifying_key();
+        let mk = |secs: u64, text: &str| {
+            AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&vk),
+                    author: MemberId::from(&vk),
+                    time: river_core::SignedTime::new(secs, 0).unwrap(),
+                    content: RoomMessageBody::public(text.into()),
+                },
+                &sk,
+            )
+        };
+        let (early, late, join) = (mk(10, "early"), mk(30, "late"), mk(20, "join"));
+        let mut state = ChatRoomStateV1::default();
+        state.recent_messages.messages = vec![early.clone(), late.clone()];
+        add_synthesised_join_event(&mut state, Some(join.clone()));
+        let ids: Vec<_> = state
+            .recent_messages
+            .messages
+            .iter()
+            .map(|m| m.id())
+            .collect();
+        assert_eq!(ids, vec![early.id(), join.id(), late.id()]);
+        add_synthesised_join_event(&mut state, None);
+        assert_eq!(state.recent_messages.messages.len(), 3);
     }
 
     /// Regression test for the PR #272 "Unknown member" bug: the state

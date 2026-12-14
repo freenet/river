@@ -308,6 +308,7 @@ fn submit_action_now(
             crate::util::send_time::newest_message_time(&room_data.room_state),
         )
     };
+    let newest = newest_for_send(&room, &author_vk, newest);
     let seal_under = sealing_secret(&room, secret)?;
     let mut messages = Vec::with_capacity(actions.len());
     for action in actions {
@@ -393,6 +394,24 @@ fn edit_message_now(
         vec![ActionContentV1::edit(target_message_id, new_text)],
         effects,
     )
+}
+
+/// The newest message time a send by `author_vk` in `room` is stamped after: the room's own
+/// newest message (`room_newest`), and the author's entries still waiting in the outbox, which the
+/// room does not hold yet. Without the second, two sends made before the first lands tie.
+fn newest_for_send(
+    room: &ed25519_dalek::VerifyingKey,
+    author_vk: &ed25519_dalek::VerifyingKey,
+    room_newest: Option<river_core::SignedTime>,
+) -> Option<river_core::SignedTime> {
+    let pending = match OUTBOX.try_peek() {
+        Ok(outbox) => outbox.newest_pending_time(room, author_vk),
+        Err(_) => {
+            warn!("OUTBOX busy while stamping a send; ordering against queued sends is skipped");
+            None
+        }
+    };
+    room_newest.max(pending)
 }
 
 /// A message by `author_vk` in `room`, with the CBOR bytes its signature
@@ -1789,6 +1808,7 @@ fn queue_message(
         ));
     }
 
+    let newest = newest_for_send(&current_room, &identity.author_vk, newest);
     let Some(message) = unsigned_message(current_room, &identity.author_vk, content, newest) else {
         return Err("the message could not be encoded".to_string());
     };

@@ -16,6 +16,11 @@ use river_core::SignedTime;
 use std::time::Duration;
 
 /// How far ahead of the sender's clock a stamp may be pushed.
+///
+/// Deliberately larger than the display clamp in `ui/src/components/conversation.rs`
+/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s). A stamp more than 60 s ahead of real time shows with the "~"
+/// clamp mark, which is accurate: the stamp is ahead of real time. Five minutes is the bound on
+/// how far one future-dated or hostile message can drag every later send.
 pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(5 * 60);
 
 /// The stamp for a message sent at `now`, given the newest message time the sender holds.

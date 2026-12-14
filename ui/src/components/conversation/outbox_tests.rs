@@ -1074,3 +1074,57 @@ fn a_reply_to_a_future_dated_message_sorts_after_it() {
     .unwrap();
     assert_eq!(m.time, now.into());
 }
+
+/// freenet/river#1253: with this clock behind the room, two sends made before the first lands
+/// do not tie. The second is stamped after the first, which is still only in the outbox.
+#[test]
+fn back_to_back_sends_against_one_state_are_stamped_in_order() {
+    use river_core::room_state::message::AuthorizedMessageV1;
+    use river_core::room_state::ChatRoomStateV1;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+    let sk = author();
+    let ahead = AuthorizedMessageV1::new(
+        MessageV1 {
+            room_owner: MemberId::from(&room()),
+            author: MemberId::from(&SigningKey::from_bytes(&[5u8; 32]).verifying_key()),
+            content: RoomMessageBody::public("fast clock".into()),
+            time: (now + Duration::from_secs(30)).into(),
+        },
+        &SigningKey::from_bytes(&[5u8; 32]),
+    );
+    let mut state = ChatRoomStateV1::default();
+    state.recent_messages.messages.push(ahead);
+    let room_newest = crate::util::send_time::newest_message_time(&state);
+
+    let dom = VirtualDom::new(|| rsx! {});
+    dom.in_scope(ScopeId::ROOT, || {
+        *OUTBOX.write() = Outbox::default();
+        let mut stamps = Vec::new();
+        for text in ["first", "second"] {
+            let newest = super::super::newest_for_send(&room(), &sk.verifying_key(), room_newest);
+            let (message, bytes, seal) = super::super::unsigned_message_at(
+                room(),
+                &sk.verifying_key(),
+                (RoomMessageBody::public(text.into()), None),
+                now,
+                newest,
+            )
+            .expect("builds");
+            stamps.push(message.time);
+            OUTBOX.write().enqueue_sealed(
+                room(),
+                PendingKind::Send {
+                    text: text.into(),
+                    reply: None,
+                },
+                sk.verifying_key(),
+                vec![(message, bytes, seal)],
+            );
+        }
+        assert!(
+            stamps[1] > stamps[0],
+            "the second send ties or precedes the first: {stamps:?}"
+        );
+        *OUTBOX.write() = Outbox::default();
+    });
+}

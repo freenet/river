@@ -7339,3 +7339,24 @@ fn an_ordinary_send_is_stamped_by_the_clock() {
     let t: SystemTime = messages[0].message.time.into();
     assert!(t >= at(BASE) && t < at(BASE + 60), "{t:?}");
 }
+
+/// freenet/river#1253: with this clock behind the room, two sends queued before the first lands
+/// do not tie: the second is stamped after the first, which the room does not hold yet.
+#[test]
+fn back_to_back_sends_against_one_state_are_stamped_in_order() {
+    let f = Fixture::new();
+    let (room, _) = room_with_future_message(&f, 30);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, say("first")));
+    assert!(outbox.command(&room, say("second")));
+    let times: Vec<_> = outbox
+        .entries
+        .iter()
+        .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+        .collect();
+    assert_eq!(times.len(), 2);
+    assert!(
+        times[1] > times[0],
+        "the second send ties or precedes the first: {times:?}"
+    );
+}
