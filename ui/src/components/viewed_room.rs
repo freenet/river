@@ -5,6 +5,7 @@ use crate::components::app::chat_delegate::{RoomsLoadState, ROOMS_LOAD_STATE};
 use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerStatus;
 use crate::components::app::{MobileView, MOBILE_VIEW, ROOMS, SYNC_STATUS};
 use crate::components::back_to_chat::BackToChatButton;
+use crate::components::conversation::avatar;
 use crate::components::icons::{
     line_icon, CHEVRON_DOWN_ICON_PATH, CHEVRON_UP_ICON_PATH, MENU_ICON_PATH,
 };
@@ -321,8 +322,35 @@ struct Line {
     author: String,
     /// The author's member-ID tag when their name collides (freenet/river#1213).
     author_tag: Option<String>,
+    /// The author's avatar hue for this viewer, as a member of the room would
+    /// see it (freenet/river#1251). `None` leaves the disc neutral.
+    hue: Option<u16>,
     when: String,
     html: String,
+}
+
+/// This viewer's avatar hue for each member `state` lists, the same value a
+/// member of the room sees for them: [`avatar::display_hue`] under this
+/// viewer's salt for the room, keyed on the member's verifying key
+/// (freenet/river#1251). The salt is the one the joined view uses
+/// (`avatar_salt.rs`), so a room looks the same before and after joining. With
+/// no owner or no salt (the seed not read yet) there is no hue and the discs
+/// stay neutral; the salt arriving renders again.
+fn viewed_hues<'a>(
+    state: &'a ChatRoomStateV1,
+    owner_vk: Option<&VerifyingKey>,
+) -> impl Fn(MemberId) -> Option<u16> + 'a {
+    let ctx = owner_vk.and_then(|owner| {
+        crate::avatar_salt::ensure_avatar_salt(owner.to_bytes());
+        // A contended read anchors and nudges, so the nudge renders this
+        // again (#555).
+        crate::avatar_salt::salt_for_render(&owner.to_bytes()).map(|salt| (*owner, salt))
+    });
+    move |member| {
+        let (owner, salt) = ctx.as_ref()?;
+        let vk = avatar::member_vk_bytes(state, owner, member)?;
+        Some(avatar::display_hue(salt, &vk))
+    }
 }
 
 /// The member-ID tags for a viewed room's colliding names (freenet/river#1213),
@@ -342,6 +370,7 @@ fn viewed_name_tags(
 fn lines(
     state: &ChatRoomStateV1,
     tags: &crate::util::name_collision::NameTags<MemberId>,
+    hue_of: &dyn Fn(MemberId) -> Option<u16>,
 ) -> Vec<Line> {
     let no_secrets = HashMap::new();
     state
@@ -366,6 +395,7 @@ fn lines(
                 id: format!("{:?}:{ms}:{}", m.message.author, text.len()),
                 author,
                 author_tag: tags.get(m.message.author).map(str::to_owned),
+                hue: hue_of(m.message.author),
                 when: crate::util::format_utc_as_full_datetime(ms),
                 html: crate::components::conversation::message_to_html(&text),
             })
@@ -386,28 +416,29 @@ fn short_id(id: MemberId) -> String {
 fn member_names(
     state: &ChatRoomStateV1,
     owner_vk: Option<&VerifyingKey>,
-) -> Vec<(String, Option<String>)> {
+) -> Vec<(String, Option<String>, Option<u16>)> {
     let no_secrets = HashMap::new();
     let tags = viewed_name_tags(state, owner_vk);
+    let hue_of = viewed_hues(state, owner_vk);
     let name_of = |id: MemberId| {
         let name = state
             .member_info
             .canonical(id)
             .map(|mi| display_nickname(&mi.member_info.preferred_nickname, &no_secrets))
             .unwrap_or_else(|| crate::util::display_name::UNKNOWN_MEMBER.to_string());
-        (name, tags.get(id).map(str::to_owned))
+        (name, tags.get(id).map(str::to_owned), hue_of(id))
     };
     let mut names = Vec::new();
     if let Some(owner) = owner_vk {
         names.push(name_of(MemberId::from(*owner)));
     }
-    let mut rest: Vec<(String, Option<String>)> = state
+    let mut rest: Vec<(String, Option<String>, Option<u16>)> = state
         .members
         .members
         .iter()
         .map(|m| name_of(m.member.id()))
         .collect();
-    rest.sort_by_key(|(n, _)| n.to_lowercase());
+    rest.sort_by_key(|(n, _, _)| n.to_lowercase());
     names.extend(rest);
     names
 }
@@ -466,15 +497,16 @@ pub fn ViewedMemberList() -> Element {
             ul {
                 "data-testid": "member-list",
                 class: "flex-1 px-2 py-2 space-y-0.5 overflow-y-auto min-h-0",
-                for (i, (name, tag)) in names.into_iter().enumerate() {
+                for (i, (name, tag, hue)) in names.into_iter().enumerate() {
                     li {
                         key: "{i}",
                         "data-testid": "viewed-room-member",
                         class: "h-10 px-2 gap-2.5 rounded-lg text-[14px] text-text-secondary flex items-center min-w-0",
                         span {
                             "aria-hidden": "true",
-                            class: "msg-avatar member-avatar",
-                            "{crate::components::conversation::avatar::initials(&name)}"
+                            class: if hue.is_some() { "msg-avatar member-avatar msg-avatar-hued" } else { "msg-avatar member-avatar" },
+                            style: avatar::avatar_style(hue),
+                            "{avatar::initials(&name)}"
                         }
                         span { class: "truncate min-w-0", "{name}" }
                         if let Some(tag) = tag.as_deref() {
@@ -682,7 +714,13 @@ fn PublicRoomView(
         .map(|d| d.to_string_lossy())
         .filter(|d| !d.is_empty());
     let note = composer_note(&state);
-    let rows = lines(&state, &viewed_name_tags(&state, owner_vk.as_ref()));
+    // Before the hue's fallible salt read (dioxus-signal-safety.md).
+    crate::util::signal_guard::anchor();
+    let rows = lines(
+        &state,
+        &viewed_name_tags(&state, owner_vk.as_ref()),
+        &viewed_hues(&state, owner_vk.as_ref()),
+    );
     let can_join = offers_join(&state);
     // As many as `member_names` lists, counted without reading any name.
     let member_count = usize::from(owner_vk.is_some()) + state.members.members.len();
@@ -804,8 +842,9 @@ fn PublicRoomView(
                         div { class: "msg-gutter",
                             div {
                                 "aria-hidden": "true",
-                                class: "msg-avatar",
-                                "{crate::components::conversation::avatar::initials(&line.author)}"
+                                class: if line.hue.is_some() { "msg-avatar msg-avatar-hued" } else { "msg-avatar" },
+                                style: avatar::avatar_style(line.hue),
+                                "{avatar::initials(&line.author)}"
                             }
                         }
                         div { class: "msg-content relative min-w-0",
