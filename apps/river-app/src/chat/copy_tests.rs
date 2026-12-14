@@ -198,3 +198,48 @@ fn a_selection_inside_one_message_copies_as_selected() {
     let got = drag_copy(&mut rt, "Perfect, thank you", "Perfect, thank you").expect("copied");
     assert_eq!(got, "Perfect, thank you!");
 }
+
+/// The transcript is built when the selection is made. A change to the room after that, with
+/// no new selection event (here a rename of an author), must not be pasted from the old
+/// transcript, even though the selected glyphs are unchanged.
+#[test]
+fn a_transcript_is_not_pasted_after_the_room_changes() {
+    let mut rt = node_rooms(|_| {});
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    let first = drag_copy(&mut rt, "Question for the people", "Perfect, thank you");
+    assert!(first.is_some_and(|t| t.contains("Maya Chen (09:46):")));
+    let selected = rt.selected_text().expect("the selection is still there");
+    rt.update(|s, _| {
+        s.chat.edit_rooms(|rooms| {
+            let m = rooms[0]
+                .members
+                .iter_mut()
+                .find(|m| m.nickname == "Maya Chen")
+                .expect("Maya");
+            m.nickname = "Maya Rivera".into();
+        });
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.selected_text().as_deref(),
+        Some(selected.as_str()),
+        "the rename leaves the selected text as it was"
+    );
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.1);
+    let copied = board.text().map(|s| s.to_string());
+    assert_eq!(
+        copied.as_deref(),
+        Some(selected.as_str()),
+        "the old transcript (with 'Maya Chen') is not used"
+    );
+}

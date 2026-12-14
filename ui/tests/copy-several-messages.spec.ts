@@ -101,7 +101,8 @@ async function shownRows(page: Page, first: number, last: number): Promise<Shown
           : strip
           ? {
               author: text(strip.querySelector(".font-bold")),
-              text: text(strip.querySelector(".reply-strip-text > span:last-child")),
+              // As written, not trimmed: a cut preview can end in a space.
+              text: strip.querySelector(".reply-strip-text > span:last-child")?.textContent ?? "",
             }
           : null;
         const prose = row.querySelector('[data-testid="message-body"] .prose');
@@ -179,11 +180,12 @@ test.describe("Copying several messages", { tag: "@chromium-only" }, () => {
     const copied = await copy(page);
     expect(copied).toBe(expectedTranscript(rows));
     // The shape, independent of the builder above: a header line first, one `> ` line per
-    // quote, blank lines between messages, no line ending in a space.
+    // quote, blank lines between messages.
     expect(copied).toMatch(/^.+ \(~?[^()\n]+\):\n/);
     expect(copied.split("\n\n").length).toBeGreaterThanOrEqual(3);
     expect(copied.split("\n").filter((l) => l.startsWith("> ")).length).toBe(rows.filter((r) => r.quote).length);
-    expect(copied.split("\n").filter((l) => l !== l.trimEnd())).toEqual([]);
+    // Text is as typed; only an empty quote line has no trailing space.
+    expect(copied.split("\n").filter((l) => /^>\s+$/.test(l) || /^> .+: $/.test(l))).toEqual([]);
     expect(copied).toContain(`\n> ${rows[1].quote!.author}: ${rows[1].quote!.text}\n${rows[1].text}`);
   });
 

@@ -28,7 +28,8 @@
 //! - **Quote.** A reply's quote comes before its text, as the UI draws it, as a markdown quote
 //!   with the quoted author when the UI shows one. A quote of a message that is gone reads
 //!   `> Original message unavailable`.
-//! - No line ends with a space.
+//! - Message text is copied as typed (two trailing spaces are a markdown hard break). Only an
+//!   empty quote line has no trailing space: `>` and `> Author:`.
 //!
 //! The desktop app has a VERBATIM copy of the pure part (`apps/river-app/src/chat/message_copy.rs`,
 //! checked by `copies_match_the_web_ui` there). Change both together.
@@ -57,8 +58,8 @@ pub struct CopyItem {
 }
 
 /// `Author (time):` once per group, then each message's quote (a markdown quote, above the
-/// text as the UI draws it) and text, with a blank line between messages. No line ends with a
-/// space.
+/// text as the UI draws it) and text, with a blank line between messages. The text is as
+/// typed; only an empty quote line has no trailing space.
 pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
     let mut out = String::new();
     let mut previous: Option<usize> = None;
@@ -71,25 +72,25 @@ pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
         }
         previous = Some(item.group);
         if let Some(quote) = &item.quote {
-            for (i, line) in quote.text.lines().enumerate() {
-                let line = match (&quote.author, i) {
-                    (Some(author), 0) => format!("> {author}: {line}"),
-                    _ => format!("> {line}"),
-                };
-                out.push_str(line.trim_end());
-                out.push('\n');
+            let mut lines: Vec<&str> = quote.text.lines().collect();
+            if lines.is_empty() {
+                lines.push("");
             }
-            if quote.text.lines().next().is_none() {
-                let line = match &quote.author {
-                    Some(author) => format!("> {author}:"),
-                    None => ">".to_owned(),
+            for (i, line) in lines.into_iter().enumerate() {
+                let prefix = match (&quote.author, i) {
+                    (Some(author), 0) => format!("> {author}: "),
+                    _ => "> ".to_owned(),
                 };
-                out.push_str(&line);
+                out.push_str(if line.is_empty() {
+                    prefix.trim_end()
+                } else {
+                    &prefix
+                });
+                out.push_str(line);
                 out.push('\n');
             }
         }
-        let body: Vec<&str> = item.text.lines().map(str::trim_end).collect();
-        out.push_str(body.join("\n").trim_end_matches('\n'));
+        out.push_str(item.text.trim_end_matches(['\n', '\r']));
     }
     out
 }
@@ -176,34 +177,25 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_loses_the_space_a_cut_preview_ends_with() {
-        let items = [reply(
-            item(1, "Maya Chen", "09:46", "Hi"),
-            Some("Jonas"),
-            "cut off ",
-        )];
+    fn an_empty_quote_line_has_no_trailing_space() {
+        let items = [
+            reply(item(1, "Maya Chen", "09:46", "a"), Some("Jonas"), ""),
+            reply(item(2, "Jonas", "09:47", "x"), None, "first\n\nthird"),
+        ];
         assert_eq!(
             format_messages_for_copy(&items),
-            "Maya Chen (09:46):\n> Jonas: cut off\nHi"
+            "Maya Chen (09:46):\n> Jonas:\na\n\nJonas (09:47):\n> first\n>\n> third\nx"
         );
     }
 
     #[test]
-    fn no_line_ends_with_a_space() {
-        let items = [
-            reply(
-                item(1, "Maya Chen", "09:46", "one  \ntwo \n\n"),
-                Some("Jonas"),
-                "",
-            ),
-            reply(item(2, "Jonas", "09:47", "x"), None, "first \n\nthird"),
-        ];
-        let text = format_messages_for_copy(&items);
+    fn message_text_is_copied_as_typed() {
+        // Two trailing spaces are a markdown hard break.
+        let items = [item(1, "Maya Chen", "09:46", "one  \ntwo\n")];
         assert_eq!(
-            text,
-            "Maya Chen (09:46):\n> Jonas:\none\ntwo\n\nJonas (09:47):\n> first\n>\n> third\nx"
+            format_messages_for_copy(&items),
+            "Maya Chen (09:46):\none  \ntwo"
         );
-        assert!(text.lines().all(|l| l == l.trim_end()));
     }
 
     #[test]

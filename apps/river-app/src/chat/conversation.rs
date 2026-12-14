@@ -404,7 +404,8 @@ impl HistoryPlan {
                 idx += 1;
             }
         }
-        let joined_before = |i: usize| room.joins.iter().any(|j| j.before == i);
+        let join_positions: HashSet<usize> = room.joins.iter().map(|j| j.before).collect();
+        let joined_before = |i: usize| join_positions.contains(&i);
         let mut bump = 0usize;
         for i in first + 1..=last {
             if joined_before(i) {
@@ -461,6 +462,11 @@ impl Chat {
         let Some(sel) = change.selection() else {
             return;
         };
+        // Rune stopped collecting a very long selection: copy natively rather than a
+        // transcript that skips messages.
+        if sel.truncated() {
+            return;
+        }
         let keys = super::message_copy::picked_keys(sel);
         if keys.len() < 2 {
             return;
@@ -502,6 +508,9 @@ impl Chat {
             cache.as_deref(),
         ));
         *cache = Some(Rc::clone(&next));
+        // A transcript made from the old rooms (a rename, an edit, a deleted target, a new
+        // message) must not be pasted for the same selection.
+        *self.copy_slot.borrow_mut() = None;
         next
     }
 
