@@ -2837,10 +2837,13 @@ pub fn Conversation() -> Element {
                                             // the negative margin is dropped so this room-details
                                             // target stays clear of the hamburger (#402).
                                             class: "flex items-center px-3 py-0.5 md:-ml-3 rounded-lg bg-transparent hover:bg-surface transition-colors cursor-pointer min-w-0",
-                                            title: "Room details",
+                                            // The whole name on hover: the heading below stops at
+                                            // two lines (freenet/river#1243). Room details is the
+                                            // (i) button's tooltip too.
+                                            title: "{current_room_label} (room details)",
                                             "data-testid": "room-title-button",
                                             onclick: move |_| open_room_details(),
-                                            h2 { class: "text-[16px] leading-6 font-semibold text-text truncate",
+                                            h2 { class: "text-[16px] leading-6 font-semibold text-text text-start line-clamp-2 break-words",
                                                 "{current_room_label}"
                                             }
                                         }

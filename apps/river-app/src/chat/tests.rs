@@ -11065,3 +11065,128 @@ fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
     assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
     assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
 }
+
+// The room title in the header (freenet/river#1243) ---------------------------------------------
+
+/// The header of the example room renamed to `name`, drawn at `size`.
+fn title_header(name: &str, size: (f32, f32)) -> Runtime<RiverApp> {
+    let mut s = connected();
+    super::example::long_title_room(&mut s.chat, name);
+    render(s, size)
+}
+
+fn title_help(rt: &Runtime<RiverApp>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("room-title-text"))
+        .and_then(|e| e.help)
+}
+
+#[test]
+fn a_long_room_title_wraps_to_two_lines_then_ellipsizes_and_hover_has_the_whole_title() {
+    let long = super::example::LONG_TITLE;
+    let very_long = [long; 4].join(" ");
+    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+        let one_line = rect_of(&title_header("Town", size), "room-title-text")[3];
+        let rt = title_header(long, size);
+        let two = rect_of(&rt, "room-title-text")[3];
+        assert!(
+            two > one_line * 1.8,
+            "{size:?}: a long title takes a second line ({two} vs {one_line})"
+        );
+        // All of it shows on two lines, so there is no cut to explain.
+        assert_eq!(title_help(&rt), None, "{size:?}");
+        let rt = title_header(&very_long, size);
+        let cut = rect_of(&rt, "room-title-text")[3];
+        assert!(
+            (cut - two).abs() < 1.0 && cut < one_line * 2.2,
+            "{size:?}: a very long title stops at two lines ({cut} vs {two})"
+        );
+        assert_eq!(
+            title_help(&rt).as_deref(),
+            Some(format!("{very_long} (room details)").as_str()),
+            "{size:?}"
+        );
+        // A title that fits has no cut to explain.
+        assert_eq!(title_help(&title_header("Town", size)), None, "{size:?}");
+    }
+}
+
+/// 100 characters with no break opportunity: what a wrapping title does with one word.
+fn no_spaces() -> String {
+    "W".repeat(100)
+}
+
+#[test]
+fn a_title_without_spaces_stays_within_two_lines_and_the_header() {
+    let name = no_spaces();
+    for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+        let one_line = rect_of(&title_header("Town", size), "room-title-text")[3];
+        let rt = title_header(&name, size);
+        let text = rect_of(&rt, "room-title-text");
+        let header = rect_of(&rt, "room-header");
+        let bell = rect_of(&rt, "notification-bell");
+        eprintln!("{size:?} text {text:?} header {header:?} bell {bell:?}");
+        assert!(
+            text[3] < one_line * 2.2,
+            "{size:?}: at most two lines ({text:?})"
+        );
+        assert!(
+            text[0] + text[2] <= bell[0] + 0.5,
+            "{size:?}: clear of the bell ({text:?})"
+        );
+        assert!(
+            text[1] + text[3] <= header[1] + header[3] + 0.5,
+            "{size:?}: inside the header"
+        );
+        // Cut short, so the hover names it whole.
+        assert_eq!(
+            title_help(&rt),
+            Some(format!("{name} (room details)")),
+            "{size:?}"
+        );
+    }
+}
+
+#[test]
+fn a_two_line_title_keeps_the_headers_controls_in_place() {
+    for name in [[super::example::LONG_TITLE; 4].join(" "), no_spaces()] {
+        for size in [WINDOW_SIZE, (1000.0, 720.0), NARROW_SCENE_SIZE] {
+            let rt = title_header(&name, size);
+            let header = rect_of(&rt, "room-header");
+            let title = rect_of(&rt, "room-title");
+            let desc = rect_of(&rt, "description-open");
+            let inside = |r: [f32; 4]| {
+                r[0] >= header[0] - 0.5
+                    && r[1] >= header[1] - 0.5
+                    && r[0] + r[2] <= header[0] + header[2] + 0.5
+                    && r[1] + r[3] <= header[1] + header[3] + 0.5
+            };
+            let overlaps = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] - 0.5
+                    && b[0] < a[0] + a[2] - 0.5
+                    && a[1] < b[1] + b[3] - 0.5
+                    && b[1] < a[1] + a[3] - 0.5
+            };
+            for key in ["notification-bell", "toggle-members"] {
+                let c = rect_of(&rt, key);
+                assert!(
+                    inside(c),
+                    "{size:?} {key} {c:?} lies inside the header {header:?}"
+                );
+                assert!(
+                    !overlaps(c, title),
+                    "{size:?} {key} {c:?} overlaps the title {title:?}"
+                );
+            }
+            assert!(
+                inside(title) && inside(desc),
+                "{size:?} title and description in the header"
+            );
+            assert!(
+                title[1] + title[3] <= desc[1] + 0.5,
+                "{size:?} description below title"
+            );
+        }
+    }
+}
