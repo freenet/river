@@ -85,6 +85,9 @@ mod view;
 pub(crate) mod visual_fold;
 pub mod zoom;
 
+/// See [`Chat::copy_slot`].
+pub(super) type CopySlot = std::rc::Rc<std::cell::RefCell<Option<(String, String)>>>;
+
 pub use background::{BackgroundHost, BackgroundUi, GraphicsChoice};
 /// The link room details shares for a public room, for the join dialog's tests.
 #[cfg(test)]
@@ -473,6 +476,9 @@ pub struct Chat {
     imitation_cache: std::cell::RefCell<Option<ImitationCacheEntry>>,
     /// Cached virtual-row plan for the open room's conversation history.
     history_cache: std::cell::RefCell<Option<std::rc::Rc<conversation::HistoryPlan>>>,
+    /// The transcript of the history's current selection, when it spans messages
+    /// (`conversation::note_history_selection`): the drawn text it was made for, and the copy.
+    copy_slot: CopySlot,
     /// Whether the window was last laid out narrow (set by the screen's layout hook), which
     /// decides which members flag shows the panel.
     pub(crate) narrow: bool,
@@ -857,6 +863,7 @@ impl Chat {
             member_search: Default::default(),
             imitation_cache: Default::default(),
             history_cache: Default::default(),
+            copy_slot: Default::default(),
             narrow: false,
             flash: None,
             reply_dragged: false,

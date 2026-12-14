@@ -23,25 +23,53 @@ type Shown = {
   time: string;
   /** The row that carries the group's header. */
   group: number;
+  /** The text the listener copies (`data-copy-text`), from the row's data. */
   text: string;
+  /** The body as drawn, and whether it is plain text (no mention chip). */
+  drawn: string;
+  plain: boolean;
   quote: { author: string; text: string } | null;
 };
 
-/** Select from the start of the body of `first` through the end of the body of `last`. */
-async function selectRows(page: Page, first: number, last: number) {
+type Part = "body" | "strip" | "header";
+
+/**
+ * Select from the start of `fromPart` of row `from` to the end of `toPart` of row `to`;
+ * `toPart` "composer" ends after the message box. `backward` makes the selection with its
+ * anchor at the end, as a drag upwards does.
+ */
+async function selectRange(
+  page: Page,
+  from: [number, Part],
+  to: [number, Part | "composer"],
+  backward = false,
+) {
   await page.evaluate(
-    ([a, b]) => {
+    ([from, to, backward]) => {
       const rows = document.querySelectorAll('[data-testid="conversation-history"] [data-testid="message-row"]');
-      const from = rows[a].querySelector('[data-testid="message-body"]')!;
-      const to = rows[b].querySelector('[data-testid="message-body"]')!;
+      const part = (row: number, p: string): Element => {
+        if (p === "composer") return document.getElementById("message-input")!;
+        const sel = {
+          body: '[data-testid="message-body"]',
+          strip: '[data-testid="reply-strip"], [data-testid="reply-strip-unavailable"]',
+          header: '[data-testid="message-author-name"]',
+        }[p]!;
+        return rows[row].querySelector(sel)!;
+      };
+      const start = part(from[0] as number, from[1] as string);
+      const end = part(to[0] as number, to[1] as string);
       const range = document.createRange();
-      range.setStartBefore(from);
-      range.setEndAfter(to);
+      range.setStartBefore(start);
+      range.setEndAfter(end);
       const sel = window.getSelection()!;
       sel.removeAllRanges();
-      sel.addRange(range);
+      if (backward) {
+        sel.setBaseAndExtent(range.endContainer, range.endOffset, range.startContainer, range.startOffset);
+      } else {
+        sel.addRange(range);
+      }
     },
-    [first, last],
+    [from, to, backward] as const,
   );
 }
 
@@ -76,6 +104,7 @@ async function shownRows(page: Page, first: number, last: number): Promise<Shown
               text: text(strip.querySelector(".reply-strip-text > span:last-child")),
             }
           : null;
+        const prose = row.querySelector('[data-testid="message-body"] .prose');
         out.push({
           // The name and, when another member's name looks the same, the tag beside it.
           author:
@@ -83,7 +112,9 @@ async function shownRows(page: Page, first: number, last: number): Promise<Shown
             (rows[h].querySelector('[data-testid="message-author-id-tag"]')?.textContent ?? ""),
           time,
           group: h,
-          text: text(row.querySelector('[data-testid="message-body"] .prose')),
+          text: row.getAttribute("data-copy-text") ?? "",
+          drawn: text(prose),
+          plain: !prose?.querySelector(".river-mention"),
           quote,
         });
       }
@@ -93,7 +124,7 @@ async function shownRows(page: Page, first: number, last: number): Promise<Shown
   );
 }
 
-/** The transcript the issue asks for. */
+/** The transcript the issue asks for, from what the page shows. */
 function expectedTranscript(rows: Shown[]): string {
   let previous = -1;
   const messages = rows.map((r) => {
@@ -104,6 +135,9 @@ function expectedTranscript(rows: Shown[]): string {
   });
   return messages.join("\n\n");
 }
+
+/** A line that is an author header: `Name (time):`. */
+const HEADER_LINE = /^.+ \(~?[^()\n]+\):$/m;
 
 async function openRoom(page: Page) {
   await page.goto("/");
@@ -139,23 +173,39 @@ test.describe("Copying several messages", { tag: "@chromium-only" }, () => {
     expect(reply).toBeGreaterThan(0);
     const rows = await shownRows(page, reply - 1, reply + 1);
     expect(rows[1].quote, "the middle row is the reply").not.toBeNull();
-    await selectRows(page, reply - 1, reply + 1);
+    // The data a row carries is what its body shows, for rows with no mention chip.
+    for (const r of rows.filter((r) => r.plain)) expect(r.text).toBe(r.drawn);
+    await selectRange(page, [reply - 1, "body"], [reply + 1, "body"]);
     const copied = await copy(page);
     expect(copied).toBe(expectedTranscript(rows));
-    // The format itself: each author named, and the reply's quote as a markdown quote.
+    // The shape, independent of the builder above: a header line first, one `> ` line per
+    // quote, blank lines between messages, no line ending in a space.
+    expect(copied).toMatch(/^.+ \(~?[^()\n]+\):\n/);
+    expect(copied.split("\n\n").length).toBeGreaterThanOrEqual(3);
+    expect(copied.split("\n").filter((l) => l.startsWith("> ")).length).toBe(rows.filter((r) => r.quote).length);
+    expect(copied.split("\n").filter((l) => l !== l.trimEnd())).toEqual([]);
     expect(copied).toContain(`\n> ${rows[1].quote!.author}: ${rows[1].quote!.text}\n${rows[1].text}`);
-    expect(copied).toContain(`${rows[0].author} (${rows[0].time}):\n${rows[0].text}\n\n`);
+  });
+
+  test("a selection made upwards copies the same text", async ({ page }) => {
+    await openRoom(page);
+    const reply = await replyIndex(page);
+    await selectRange(page, [reply - 1, "body"], [reply + 1, "body"]);
+    const down = await copy(page);
+    await selectRange(page, [reply - 1, "body"], [reply + 1, "body"], true);
+    expect(await page.evaluate(() => window.getSelection()!.anchorNode === window.getSelection()!.focusNode)).toBe(false);
+    expect(await copy(page)).toBe(down);
   });
 
   test("a selection inside one message copies as selected", async ({ page }) => {
     await openRoom(page);
     const reply = await replyIndex(page);
-    await selectRows(page, reply, reply);
+    await selectRange(page, [reply, "body"], [reply, "body"]);
     const picked = await page.evaluate(() => window.getSelection()!.toString());
     const copied = await copy(page);
     expect(copied.trim()).toBe(picked.trim());
-    expect(copied).not.toContain(" (");
-    expect(copied).not.toContain("\n> ");
+    expect(copied).not.toMatch(HEADER_LINE);
+    expect(copied).not.toMatch(/^> /m);
   });
 
   test("a triple-click on one message does not pull in the next one", async ({ page }) => {
@@ -170,6 +220,35 @@ test.describe("Copying several messages", { tag: "@chromium-only" }, () => {
     const copied = await copy(page);
     expect(copied).toContain(rows[0].text);
     expect(copied).not.toContain(rows[1].text);
-    expect(copied).not.toContain(" (");
+    expect(copied).not.toMatch(HEADER_LINE);
+  });
+
+  test("a message touched only by its author line or reply quote is not copied", async ({ page }) => {
+    await openRoom(page);
+    const reply = await replyIndex(page);
+    expect(reply).toBeGreaterThan(1);
+    const rows = await shownRows(page, reply - 2, reply);
+    // From the body of the message two above the reply to the reply's quote strip: its body
+    // is not touched, so the reply is left out and the two before it are copied.
+    await selectRange(page, [reply - 2, "body"], [reply, "strip"]);
+    expect(await copy(page)).toBe(expectedTranscript(rows.slice(0, 2)));
+    // And the same ending on its author line, which for a reply that starts a group is its header.
+    if (await page.locator('[data-testid="message-row"]').nth(reply).locator('[data-testid="message-author-name"]').count()) {
+      await selectRange(page, [reply - 2, "body"], [reply, "header"]);
+      expect(await copy(page)).toBe(expectedTranscript(rows.slice(0, 2)));
+    }
+  });
+
+  test("a selection that runs into the composer is not a transcript", async ({ page }) => {
+    await openRoom(page);
+    const reply = await replyIndex(page);
+    await selectRange(page, [reply - 1, "body"], [reply + 1, "composer"]);
+    const rows = await shownRows(page, reply - 1, reply - 1);
+    const copied = await copy(page);
+    // The browser's own copy: the drawn text (so no `data-copy-text` transcript), whatever the
+    // browser makes of the composer.
+    expect(copied).toContain(rows[0].drawn);
+    expect(copied).not.toMatch(HEADER_LINE);
+    expect(copied).not.toMatch(/^> /m);
   });
 });

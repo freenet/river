@@ -11,6 +11,17 @@ const QUESTION: &str = "Question for the people who have been here a while: when
 /// Drag from the start of the text holding `from` to the end of the text holding `to`, copy,
 /// and give the clipboard. Also writes the sample to `$RIVER_COPY_SAMPLE_DIR/<name>` when set.
 fn drag_copy(rt: &mut Runtime<RiverApp>, from: &str, to: &str) -> Option<String> {
+    drag_copy_dir(rt, from, to, false)
+}
+
+/// As [`drag_copy`]; with `reverse` the drag runs from the end of `to` back to the start of
+/// `from`, as a person selecting upwards does.
+fn drag_copy_dir(
+    rt: &mut Runtime<RiverApp>,
+    from: &str,
+    to: &str,
+    reverse: bool,
+) -> Option<String> {
     let board = rune::clipboard::memory();
     rt.use_clipboard(&board);
     let find = |rt: &Runtime<RiverApp>, needle: &str| {
@@ -24,8 +35,11 @@ fn drag_copy(rt: &mut Runtime<RiverApp>, from: &str, to: &str) -> Option<String>
             .unwrap_or_else(|| panic!("no message text holding {needle:?}"))
     };
     let (a, b) = (find(rt, from), find(rt, to));
-    let (x0, y0) = (a.rect[0] + 2.0, a.rect[1] + 3.0);
-    let (x1, y1) = (b.rect[0] + b.rect[2] - 4.0, b.rect[1] + b.rect[3] - 3.0);
+    let (mut x0, mut y0) = (a.rect[0] + 2.0, a.rect[1] + 3.0);
+    let (mut x1, mut y1) = (b.rect[0] + b.rect[2] - 4.0, b.rect[1] + b.rect[3] - 3.0);
+    if reverse {
+        (x0, y0, x1, y1) = (x1, y1, x0, y0);
+    }
     rt.pointer_move(x0, y0);
     rt.pointer_down(x0, y0);
     rt.pointer_move(x1, y1);
@@ -49,7 +63,7 @@ fn sample(name: &str, text: &str) {
 }
 
 /// Three messages with a reply in the middle: each author named with the time, the reply's
-/// quote as a markdown quote under its text, a blank line between messages.
+/// quote as a markdown quote above its text, a blank line between messages.
 #[test]
 fn three_messages_with_a_reply_copy_with_authors_and_the_quote() {
     let mut rt = node_rooms(|_| {});
@@ -90,12 +104,91 @@ fn a_multi_line_body_and_a_missing_quote_copy_as_shown() {
         m.reply_gone = true;
     });
     let got = drag_copy(&mut rt, "They can accept", "Perfect,").expect("copied");
-    assert!(
-        got.ends_with(
-            "Elena Petrova (09:47):\n> Original message unavailable\nPerfect,\n\nthank you!"
-        ),
-        "{got:?}"
+    assert_eq!(
+        got,
+        "Maya Chen (09:46):\n\
+         > Elena Petrova: Question for the people who have been here a while: when I invite someone…\n\
+         They can accept it whenever they like. The invitation carries everything they need, and the room lives on the network, not on your computer.\n\n\
+         Elena Petrova (09:47):\n\
+         > Original message unavailable\n\
+         Perfect,\n\nthank you!"
     );
+}
+
+/// Dragging upwards selects the same messages and copies the same text: the transcript is in
+/// the order of the conversation, not of the drag.
+#[test]
+fn a_drag_from_the_bottom_up_copies_the_same_text() {
+    let mut forward = node_rooms(|_| {});
+    let down = drag_copy(
+        &mut forward,
+        "Question for the people",
+        "Perfect, thank you",
+    );
+    let mut backward = node_rooms(|_| {});
+    let up = drag_copy_dir(
+        &mut backward,
+        "Question for the people",
+        "Perfect, thank you",
+        true,
+    );
+    assert!(
+        down.as_deref()
+            .is_some_and(|t| t.starts_with("Elena Petrova (09:40):\n"))
+    );
+    assert_eq!(up, down);
+}
+
+/// A drag that runs from messages down into the composer stays in the history (the history is
+/// one selection group, and the selection ends at its edge), so it copies as a transcript of
+/// the messages it covered, never with composer text in it.
+#[test]
+fn a_drag_from_messages_into_the_composer_copies_the_messages_as_a_transcript() {
+    let mut rt = node_rooms(|_| {});
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    let from = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("right, everything"))
+        })
+        .expect("a message");
+    let (cx, cy) = rt.find("composer-field").expect("the composer");
+    let (x0, y0) = (from.rect[0] + 2.0, from.rect[1] + 3.0);
+    rt.pointer_move(x0, y0);
+    rt.pointer_down(x0, y0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        board.text().map(|s| s.to_string()).as_deref(),
+        Some(
+            "Sam Rivers (10:12):\n\
+             That's right, everything except the membership list itself.\n\n\
+             Which reminds me, I should finally write up how room secrets get rotated."
+        )
+    );
+}
+
+/// A selection made, then narrowed to one message, no longer copies the earlier transcript.
+#[test]
+fn a_stale_transcript_is_not_used_after_the_selection_narrows() {
+    let mut rt = node_rooms(|_| {});
+    let first = drag_copy(&mut rt, "Question for the people", "Perfect, thank you");
+    assert!(first.is_some_and(|t| t.contains("Maya Chen (09:46):")));
+    let narrowed = drag_copy(&mut rt, "Perfect, thank you", "Perfect, thank you");
+    assert_eq!(narrowed.as_deref(), Some("Perfect, thank you!"));
 }
 
 /// Inside one message the copy stays Rune's: exactly the selected text, no header.

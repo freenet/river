@@ -14,7 +14,7 @@ use super::emoji;
 use super::icons;
 use super::links;
 use super::markdown;
-use super::message_copy::{CopyItem, CopyQuote};
+use super::message_copy::{CopyItem, CopyQuote, format_messages_for_copy};
 use super::model::{self, MINUTES_PER_DAY, Member, Message, Notice, Pending, Role, Room};
 use super::style::{self as st, Palette};
 use super::view::{HEADER_H, hline, label};
@@ -233,10 +233,6 @@ pub(super) struct HistoryPlan {
     present: HashSet<model::MessageId>,
     member_by_id: HashMap<model::MemberId, usize>,
     msg_to_group: HashMap<String, String>,
-    /// Every message as a copy of several messages needs it, in room order, and each one's
-    /// place there by message key (`message_copy`).
-    copy_items: Vec<CopyItem>,
-    copy_index: HashMap<String, usize>,
 }
 
 impl HistoryPlan {
@@ -276,8 +272,6 @@ impl HistoryPlan {
                 }
             }
         };
-        let mut copy_items = Vec::with_capacity(room.messages.len());
-        let mut copy_group = 0usize;
         let mut at = 0;
         let mut join_idx = 0;
         loop {
@@ -304,16 +298,6 @@ impl HistoryPlan {
             let mut offset = at;
             for group in model::groups(&room.messages[at..end]) {
                 let len = group.messages.len();
-                copy_group += 1;
-                for m in group.messages {
-                    copy_items.push(CopyItem {
-                        group: copy_group,
-                        author: shown_name_in(room, &member_by_id, group.author),
-                        time: model::clock(m.time),
-                        quote: copy_quote(room, &member_by_id, &present, m),
-                        text: m.text.clone(),
-                    });
-                }
                 push_day(
                     group.messages[0].time,
                     &mut day,
@@ -369,13 +353,6 @@ impl HistoryPlan {
             present,
             member_by_id,
             msg_to_group,
-            copy_index: room
-                .messages
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (m.key.clone(), i))
-                .collect(),
-            copy_items,
         }
     }
 
@@ -397,40 +374,113 @@ impl HistoryPlan {
     }
 }
 
-/// The name the conversation shows for `id` ([`HistoryPlan::shown_name`]), before a plan exists.
-fn shown_name_in(
-    room: &Room,
-    member_by_id: &HashMap<model::MemberId, usize>,
-    id: model::MemberId,
-) -> String {
-    member_by_id
-        .get(&id)
-        .and_then(|&idx| room.members.get(idx))
-        .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
+impl HistoryPlan {
+    /// The copy of a selection that reaches the body text of `keys`' messages (two or more):
+    /// those messages whole, built from `room` as the conversation shows them. Built when the
+    /// selection is made, not on every rebuild of the plan.
+    fn transcript(&self, room: &Room, keys: &[String]) -> Option<String> {
+        let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut at: Vec<usize> = room
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| wanted.contains(m.key.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        if at.len() < 2 {
+            return None;
+        }
+        at.sort_unstable();
+        // The groups the conversation draws: `model::groups` over the span, and a new one
+        // wherever a join line sits between two messages.
+        let (first, last) = (at[0], at[at.len() - 1]);
+        let mut group_of = vec![0usize; last - first + 1];
+        let mut next = 0usize;
+        let mut idx = first;
+        for g in model::groups(&room.messages[first..=last]) {
+            next += 1;
+            for _ in 0..g.messages.len() {
+                group_of[idx - first] = next;
+                idx += 1;
+            }
+        }
+        let joined_before = |i: usize| room.joins.iter().any(|j| j.before == i);
+        let mut bump = 0usize;
+        for i in first + 1..=last {
+            if joined_before(i) {
+                bump += 1;
+            }
+            group_of[i - first] += bump * 1_000_000;
+        }
+        let items: Vec<CopyItem> = at
+            .iter()
+            .map(|&i| {
+                let m = &room.messages[i];
+                CopyItem {
+                    group: group_of[i - first],
+                    author: self.shown_name(room, m.author),
+                    time: model::clock(m.time),
+                    quote: self.copy_quote(room, m),
+                    text: m.text.clone(),
+                }
+            })
+            .collect();
+        Some(format_messages_for_copy(&items))
+    }
+
+    /// What the quote strip over a reply says, as `message_el` draws it: the author and the
+    /// preview, or "Original message unavailable" when the target is not in the room.
+    fn copy_quote(&self, room: &Room, m: &Message) -> Option<CopyQuote> {
+        if m.reply_gone
+            || m.reply_to
+                .as_ref()
+                .is_some_and(|r| !self.present.contains(&r.message))
+        {
+            return Some(CopyQuote {
+                author: None,
+                text: "Original message unavailable".to_owned(),
+            });
+        }
+        m.reply_to.as_ref().map(|r| CopyQuote {
+            author: Some(self.shown_name(room, r.author)),
+            text: r.preview.clone(),
+        })
+    }
 }
 
-/// What the quote strip over a reply says, as `message_el` draws it: the author and the preview,
-/// or "Original message unavailable" when the target is not in the room.
-fn copy_quote(
-    room: &Room,
-    member_by_id: &HashMap<model::MemberId, usize>,
-    present: &HashSet<model::MessageId>,
-    m: &Message,
-) -> Option<CopyQuote> {
-    if m.reply_gone
-        || m.reply_to
-            .as_ref()
-            .is_some_and(|r| !present.contains(&r.message))
-    {
-        return Some(CopyQuote {
-            author: None,
-            text: "Original message unavailable".to_owned(),
-        });
+impl Chat {
+    /// Called when the history's text selection changes: remembers the transcript for a
+    /// selection that reaches the body text of two or more messages (`message_copy`), so the
+    /// copy hook can answer without the room. Nothing is built while a drag is still going.
+    pub(super) fn note_history_selection(&self, change: &rune::SelectionChange) {
+        let mut slot = self.copy_slot.borrow_mut();
+        *slot = None;
+        if change.dragging() {
+            return;
+        }
+        let Some(sel) = change.selection() else {
+            return;
+        };
+        let keys = super::message_copy::picked_keys(sel);
+        if keys.len() < 2 {
+            return;
+        }
+        let Some(room) = self.room() else {
+            return;
+        };
+        let plan = self.history_plan(room);
+        if let Some(text) = plan.transcript(room, &keys) {
+            *slot = Some((sel.text().to_owned(), text));
+        }
     }
-    m.reply_to.as_ref().map(|r| CopyQuote {
-        author: Some(shown_name_in(room, member_by_id, r.author)),
-        text: r.preview.clone(),
-    })
+}
+
+/// The transcript made for `selection`, when it is the selection last noted: the drawn text is
+/// the same, so a selection changed since (and not yet heard) is left to Rune's copy.
+fn copy_for_selection(slot: &super::CopySlot, selection: &rune::TextSelection) -> Option<String> {
+    let held = slot.borrow();
+    let (drawn, text) = held.as_ref()?;
+    (drawn == selection.text()).then(|| text.clone())
 }
 
 impl Chat {
@@ -489,7 +539,7 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             ));
     }
     let plan = chat.history_plan(room);
-    let copy_plan = Rc::clone(&plan);
+    let copy_slot = Rc::clone(&chat.copy_slot);
     let count = plan.items.len();
     let version = plan.version;
     let dark = st::is_dark();
@@ -546,15 +596,14 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .child(
                     items
                         .selection_group(true)
-                        // A selection across messages copies as a transcript (author, quote,
-                        // text) built from the messages; inside one message it is Rune's copy.
-                        .selection_copy(move |sel| {
-                            super::message_copy::copy_selection(
-                                &copy_plan.copy_items,
-                                &copy_plan.copy_index,
-                                sel,
-                            )
-                        }),
+                        // A selection across messages copies as a transcript (author,
+                        // quote, text) built from the messages when it was made
+                        // (`note_history_selection`); inside one message it is Rune's copy.
+                        .on_selection_change(|s: &mut RiverApp, change, tx| {
+                            tx.live_only();
+                            s.chat.note_history_selection(change);
+                        })
+                        .selection_copy(move |sel| copy_for_selection(&copy_slot, sel)),
                 )
                 .scroll(ScrollSpec { stick_bottom: true })
                 // Focusable, so a click on the history puts keyboard focus on it and Up and
@@ -1456,6 +1505,7 @@ pub(super) fn message_body(m: &Message, p: &Palette, k: &Kit) -> El {
         );
     }
     let mut body = rune::rich(content, spans)
+        .key(super::message_copy::BODY_KEY)
         .font(st::MESSAGE)
         .color(p.text)
         .w_full()
@@ -1486,6 +1536,7 @@ fn markdown_body(m: &Message, p: &Palette, k: &Kit) -> Option<El> {
     // The history is one selection group, so a drag from one message into another selects
     // across them as in a browser; the message's own group would end the selection at its edge.
     let mut body = col()
+        .key(super::message_copy::BODY_KEY)
         .w_full()
         .max_w(BODY_MAX_W)
         .child(rendered.selection_group(false));

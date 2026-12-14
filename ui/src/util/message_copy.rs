@@ -13,6 +13,23 @@
 //! They can accept it whenever they like.
 //! ```
 //!
+//! Rules both clients follow:
+//!
+//! - **Whole messages.** A selection that reaches the BODY text of two or more messages copies
+//!   each of those messages whole, not the selected part of the first and last (the chat-app
+//!   convention). Touching only a message's author line, time or reply quote does not include
+//!   it. A selection inside one message is left to the platform's own copy.
+//! - **Groups.** One `Author (time):` header per group, grouped as THIS client groups them:
+//!   the desktop app starts a new group on a new author, a new day or a gap over five minutes
+//!   (and at a join line); the web UI starts one on a new author or a gap over five minutes,
+//!   and never at midnight. The two can differ for the same room, as the UIs do.
+//! - **Time.** The time as the UI shows it: the web UI marks a time its sender set ahead of
+//!   arrival with a leading `~` (`~09:40`), and the copy keeps that marker.
+//! - **Quote.** A reply's quote comes before its text, as the UI draws it, as a markdown quote
+//!   with the quoted author when the UI shows one. A quote of a message that is gone reads
+//!   `> Original message unavailable`.
+//! - No line ends with a space.
+//!
 //! The desktop app has a VERBATIM copy of the pure part (`apps/river-app/src/chat/message_copy.rs`,
 //! checked by `copies_match_the_web_ui` there). Change both together.
 
@@ -27,18 +44,21 @@ pub struct CopyQuote {
 /// One message as a copy needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyItem {
-    /// Messages with the same group are shown under one author header, as the UI groups
-    /// them (same author, same day, within five minutes). Only equality is used.
+    /// Messages with the same group are shown under one author header, as this client groups
+    /// them (see the module documentation). Only equality is used.
     pub group: usize,
     /// The author as the UI shows the name.
     pub author: String,
-    /// The time as the UI shows it in the group header ("09:40").
+    /// The time as the UI shows it in the group header ("09:40", or "~09:40" on the web when
+    /// the sender's clock ran ahead).
     pub time: String,
     pub quote: Option<CopyQuote>,
     pub text: String,
 }
 
-/// `Author (time):` once per group, then each message's quote (as a markdown quote, above the text as the UI draws it) and text, with a blank line between messages.
+/// `Author (time):` once per group, then each message's quote (a markdown quote, above the
+/// text as the UI draws it) and text, with a blank line between messages. No line ends with a
+/// space.
 pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
     let mut out = String::new();
     let mut previous: Option<usize> = None;
@@ -51,17 +71,25 @@ pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
         }
         previous = Some(item.group);
         if let Some(quote) = &item.quote {
-            let mut lines = quote.text.lines();
-            let first = lines.next().unwrap_or("").trim_end();
-            match &quote.author {
-                Some(author) => out.push_str(&format!("> {author}: {first}\n")),
-                None => out.push_str(&format!("> {first}\n")),
+            for (i, line) in quote.text.lines().enumerate() {
+                let line = match (&quote.author, i) {
+                    (Some(author), 0) => format!("> {author}: {line}"),
+                    _ => format!("> {line}"),
+                };
+                out.push_str(line.trim_end());
+                out.push('\n');
             }
-            for line in lines {
-                out.push_str(&format!("> {}\n", line.trim_end()));
+            if quote.text.lines().next().is_none() {
+                let line = match &quote.author {
+                    Some(author) => format!("> {author}:"),
+                    None => ">".to_owned(),
+                };
+                out.push_str(&line);
+                out.push('\n');
             }
         }
-        out.push_str(item.text.trim_end_matches(['\n', '\r']));
+        let body: Vec<&str> = item.text.lines().map(str::trim_end).collect();
+        out.push_str(body.join("\n").trim_end_matches('\n'));
     }
     out
 }
@@ -158,6 +186,24 @@ mod tests {
             format_messages_for_copy(&items),
             "Maya Chen (09:46):\n> Jonas: cut off\nHi"
         );
+    }
+
+    #[test]
+    fn no_line_ends_with_a_space() {
+        let items = [
+            reply(
+                item(1, "Maya Chen", "09:46", "one  \ntwo \n\n"),
+                Some("Jonas"),
+                "",
+            ),
+            reply(item(2, "Jonas", "09:47", "x"), None, "first \n\nthird"),
+        ];
+        let text = format_messages_for_copy(&items);
+        assert_eq!(
+            text,
+            "Maya Chen (09:46):\n> Jonas:\none\ntwo\n\nJonas (09:47):\n> first\n>\n> third\nx"
+        );
+        assert!(text.lines().all(|l| l == l.trim_end()));
     }
 
     #[test]

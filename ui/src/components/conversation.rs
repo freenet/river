@@ -486,8 +486,6 @@ struct MessageGroup {
 #[derive(Clone, PartialEq)]
 struct GroupedMessage {
     content_text: String,
-    /// The text as a copy across messages takes it: mentions as the names the chips show.
-    copy_text: String,
     content_html: String,
     /// Short plain-text excerpt for per-message action button `aria-label`s.
     accessible_snippet: String,
@@ -1036,7 +1034,6 @@ fn group_messages(
         let receive_delay_secs = get_delay_secs_from(clock.receive_times, &message_id, sent_ms);
 
         let grouped_message = GroupedMessage {
-            copy_text: markdown::mentions_as_names(&content_text, member_names),
             content_text: content_text.clone(),
             content_html,
             accessible_snippet,
@@ -4750,7 +4747,11 @@ fn MessageGroupComponent(
                         let is_first = idx == 0;
                         let reply_strip_val = msg.reply_strip.clone();
                         let row_time = row_time_labels(&msg);
-                        let copy_text = msg.copy_text.clone();
+                        let copy_text = markdown::mentions_as_names(
+                            &msg.content_text,
+                            &member_names,
+                            Some(&name_tags),
+                        );
                         let (copy_quote_author, copy_quote_text) = match &msg.reply_strip {
                             ReplyStrip::NotAReply => (None, None),
                             ReplyStrip::Unavailable => {

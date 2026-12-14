@@ -4,12 +4,23 @@
 //! group, the time, the reply's quote strip and the reaction chips run into the text. A
 //! document-level `copy` listener replaces that, when the selection holds text of two or more
 //! messages, with a transcript built from the messages' data
-//! ([`crate::util::message_copy::format_messages_for_copy`]). Each message row carries that
+//! ([`crate::util::message_copy::format_messages_for_copy`]; its documentation has the rules). Each message row carries that
 //! data in `data-copy-*` attributes (`data-copy-author`, `-time`, `-group`, `-text`, `-quote-author`, `-quote-text`); a selection inside one message, or one
 //! that reaches outside the history, is left to the browser.
+//!
+//! **Which messages.** A message is included, whole, when the selection touches its BODY text
+//! (`message-body`). Touching only its author line, time or reply quote does not include it,
+//! and a selection that reaches the body of fewer than two messages is left to the browser, as
+//! is one that reaches outside the history (the composer, the footer).
+//!
+//! **Why the data is in attributes.** The text, author, time and quote a row shows come out of
+//! `group_messages` (decryption, grouping and clamping of times, tags for names that collide,
+//! reply resolution against live room state). Re-deriving them in the listener would repeat
+//! that work from signals the listener cannot read synchronously, so each row carries what a
+//! copy needs; the cost is one more copy of each body in the DOM.
 
 use crate::util::message_copy::{format_messages_for_copy, CopyItem, CopyQuote};
-use dioxus::logger::tracing::warn;
+use dioxus::logger::tracing::{debug, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -18,7 +29,7 @@ static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 const HISTORY: &str = "[data-testid=\"conversation-history\"]";
 const ROW: &str = "[data-testid=\"message-row\"]";
-const CONTENT: &str = "[data-testid=\"message-content\"]";
+const BODY: &str = "[data-testid=\"message-body\"]";
 
 fn read_item(row: &web_sys::Element, group_ids: &mut Vec<String>) -> Option<CopyItem> {
     let author = row.get_attribute("data-copy-author")?;
@@ -62,37 +73,42 @@ fn transcript_for_selection(doc: &web_sys::Document) -> Option<String> {
     let mut group_ids = Vec::new();
     for i in 0..rows.length() {
         let row = rows.item(i)?.dyn_into::<web_sys::Element>().ok()?;
-        let Some(content) = row.query_selector(CONTENT).ok().flatten() else {
+        let Some(body) = row.query_selector(BODY).ok().flatten() else {
             continue;
         };
-        let content_range = doc.create_range().ok()?;
-        content_range.select_node_contents(&content).ok()?;
-        // Some TEXT of the message is selected: the part of the selection inside its content
+        let body_range = doc.create_range().ok()?;
+        body_range.select_node_contents(&body).ok()?;
+        // Some TEXT of the message body is selected: the part of the selection inside it
         // is not empty. Comparing boundary points alone is not enough: a triple-click on one
         // message ends at offset 0 of the first text of the next, which lies inside that
-        // message's content but selects none of it.
+        // message's body but selects none of it.
         let inside = range.clone_range();
         let before_start = range
-            .compare_boundary_points(web_sys::Range::START_TO_START, &content_range)
+            .compare_boundary_points(web_sys::Range::START_TO_START, &body_range)
             .ok()?
             < 0;
         let after_end = range
-            .compare_boundary_points(web_sys::Range::END_TO_END, &content_range)
+            .compare_boundary_points(web_sys::Range::END_TO_END, &body_range)
             .ok()?
             > 0;
         if before_start {
-            inside.set_start(&content, 0).ok()?;
+            inside.set_start(&body, 0).ok()?;
         }
         if after_end {
-            inside
-                .set_end(&content, content.child_nodes().length())
-                .ok()?;
+            inside.set_end(&body, body.child_nodes().length()).ok()?;
         }
-        // A selection wholly outside the content collapses or inverts the clamped range.
+        // A selection wholly outside the body collapses or inverts the clamped range.
         if inside.collapsed() || String::from(inside.to_string()).trim().is_empty() {
             continue;
         }
-        items.push(read_item(&row, &mut group_ids)?);
+        match read_item(&row, &mut group_ids) {
+            Some(item) => items.push(item),
+            None => {
+                // A row without its copy data: leave the whole copy to the browser.
+                debug!("copy selection: a message row has no data-copy attributes");
+                return None;
+            }
+        }
     }
     if items.len() < 2 {
         return None;

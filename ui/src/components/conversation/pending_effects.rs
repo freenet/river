@@ -36,7 +36,6 @@ pub(super) fn apply_pending_effects(
                     m.content_html =
                         message_to_html_with_mentions(text, member_names, Some(self_id));
                     m.content_text = text.clone();
-                    m.copy_text = super::markdown::mentions_as_names(text, member_names);
                     m.accessible_snippet = accessible_message_snippet(text, member_names);
                     m.edited = true;
                 }
@@ -113,7 +112,6 @@ mod tests {
     fn message(n: u64, text: &str) -> GroupedMessage {
         GroupedMessage {
             content_text: text.to_string(),
-            copy_text: text.to_string(),
             content_html: text.to_string(),
             accessible_snippet: text.to_string(),
             time: DateTime::<Utc>::UNIX_EPOCH,
@@ -181,6 +179,28 @@ mod tests {
         assert!(messages[0].edited);
         assert!(messages[0].content_html.contains("one, edited"));
         assert_eq!(messages[0].reactions["👍"], vec![me()]);
+    }
+
+    /// A copy across messages is built from `content_text` when the row renders, so an edit
+    /// still waiting to be sent copies as the edited text.
+    #[test]
+    fn a_pending_edit_copies_as_the_edited_text() {
+        let mut shown = items(vec![message(1, "one")]);
+        apply_pending_effects(
+            &mut shown,
+            &[PendingEffect::Edit {
+                target: id(1),
+                text: "one, edited".to_string(),
+            }],
+            me(),
+            &HashMap::new(),
+        );
+        let copied = super::super::markdown::mentions_as_names(
+            &only(&shown)[0].content_text,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(copied, "one, edited");
     }
 
     #[test]

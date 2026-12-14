@@ -61,7 +61,11 @@ pub(super) fn accessible_message_snippet(
 /// `text` with each `@[name](rv:id)` mention token replaced by plain `@name`, using each
 /// member's *current* nickname with the token snapshot as fallback. Markdown is left as
 /// written: this is the message as a person typed it, for a copy of several messages.
-pub(super) fn mentions_as_names(text: &str, member_names: &HashMap<MemberId, String>) -> String {
+pub(super) fn mentions_as_names(
+    text: &str,
+    member_names: &HashMap<MemberId, String>,
+    tags: Option<&crate::util::name_collision::NameTags<MemberId>>,
+) -> String {
     use river_core::mention::{parse_segments, MentionSegment};
 
     // Mirrors `river_core::mention::render_plaintext`, except the fallback
@@ -78,7 +82,11 @@ pub(super) fn mentions_as_names(text: &str, member_names: &HashMap<MemberId, Str
                 let name = member_names
                     .iter()
                     .find(|(id, _)| m.member_ref.matches(**id))
-                    .map(|(_, name)| name.clone())
+                    .map(|(id, name)| match tags {
+                        // The chip shows the tag of a name another member shares.
+                        Some(tags) => crate::util::name_collision::tagged(name, tags.get(*id)),
+                        None => name.clone(),
+                    })
                     .unwrap_or_else(|| sanitize_display_name(&m.display_name));
                 with_mentions.push('@');
                 with_mentions.push_str(&name);
@@ -93,7 +101,7 @@ pub(super) fn mentions_as_names(text: &str, member_names: &HashMap<MemberId, Str
 /// the token snapshot as fallback) and strip markdown formatting, so the preview
 /// reads as plain text. Caller truncates the result.
 pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String {
-    strip_markdown(&mentions_as_names(text, member_names))
+    strip_markdown(&mentions_as_names(text, member_names, None))
 }
 
 /// Reduce markdown to its plain-text content (emphasis/headings/code-fences

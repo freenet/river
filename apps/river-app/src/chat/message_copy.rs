@@ -1,5 +1,6 @@
 //! The plain text a copy of several messages puts on the clipboard (freenet/river#1242), and
-//! the glue that finds which messages a selection spans.
+//! the glue that finds which messages a selection spans. The rules (whole messages, groups,
+//! the quote above the text) are in the web UI's copy of the module documentation.
 //!
 //! The block marked `//@@` is a VERBATIM copy of the web UI's (`ui/src/util/message_copy.rs`,
 //! whose header shows the format); `tests::copies_match_the_web_ui` fails when it drifts.
@@ -16,18 +17,21 @@ pub struct CopyQuote {
 /// One message as a copy needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyItem {
-    /// Messages with the same group are shown under one author header, as the UI groups
-    /// them (same author, same day, within five minutes). Only equality is used.
+    /// Messages with the same group are shown under one author header, as this client groups
+    /// them (see the module documentation). Only equality is used.
     pub group: usize,
     /// The author as the UI shows the name.
     pub author: String,
-    /// The time as the UI shows it in the group header ("09:40").
+    /// The time as the UI shows it in the group header ("09:40", or "~09:40" on the web when
+    /// the sender's clock ran ahead).
     pub time: String,
     pub quote: Option<CopyQuote>,
     pub text: String,
 }
 
-/// `Author (time):` once per group, then each message's quote (as a markdown quote, above the text as the UI draws it) and text, with a blank line between messages.
+/// `Author (time):` once per group, then each message's quote (a markdown quote, above the
+/// text as the UI draws it) and text, with a blank line between messages. No line ends with a
+/// space.
 pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
     let mut out = String::new();
     let mut previous: Option<usize> = None;
@@ -40,55 +44,54 @@ pub fn format_messages_for_copy(items: &[CopyItem]) -> String {
         }
         previous = Some(item.group);
         if let Some(quote) = &item.quote {
-            let mut lines = quote.text.lines();
-            let first = lines.next().unwrap_or("").trim_end();
-            match &quote.author {
-                Some(author) => out.push_str(&format!("> {author}: {first}\n")),
-                None => out.push_str(&format!("> {first}\n")),
+            for (i, line) in quote.text.lines().enumerate() {
+                let line = match (&quote.author, i) {
+                    (Some(author), 0) => format!("> {author}: {line}"),
+                    _ => format!("> {line}"),
+                };
+                out.push_str(line.trim_end());
+                out.push('\n');
             }
-            for line in lines {
-                out.push_str(&format!("> {}\n", line.trim_end()));
+            if quote.text.lines().next().is_none() {
+                let line = match &quote.author {
+                    Some(author) => format!("> {author}:"),
+                    None => ">".to_owned(),
+                };
+                out.push_str(&line);
+                out.push('\n');
             }
         }
-        out.push_str(item.text.trim_end_matches(['\n', '\r']));
+        let body: Vec<&str> = item.text.lines().map(str::trim_end).collect();
+        out.push_str(body.join("\n").trim_end_matches('\n'));
     }
     out
 }
 //@@ end
 
-use std::collections::HashMap;
-
-/// The copy of a selection that spans more than one message: those messages whole, built from
-/// their data. `None` leaves the selection to Rune's own copy, which is right for text inside
-/// one message (and for a selection with no message in it).
-///
-/// `index` maps a message key to its place in `items`. A text belongs to the message whose
-/// `msg-<key>` is on its path (`message_el` keys each message that way).
-pub(super) fn copy_selection(
-    items: &[CopyItem],
-    index: &HashMap<String, usize>,
-    selection: &rune::TextSelection,
-) -> Option<String> {
-    let mut picked: Vec<usize> = Vec::new();
+/// The keys of the messages whose BODY text a selection touches, in the order of the selection's
+/// texts. A message's author line, time and reply quote are not selectable text here, and a
+/// text counts only under the `copy-body` element of its `msg-<key>` row (`BODY_KEY`), so
+/// nothing else of a message can pull it into a copy. A message is copied whole.
+pub(super) fn picked_keys(selection: &rune::TextSelection) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
     for t in selection.texts().iter().filter(|t| t.is_selected()) {
-        let at = t
-            .path()
-            .split('/')
-            .find_map(|seg| seg.strip_prefix("msg-").and_then(|k| index.get(k)))
-            .copied();
-        if let Some(at) = at
-            && !picked.contains(&at)
-        {
-            picked.push(at);
+        let mut row: Option<&str> = None;
+        for seg in t.path().split('/') {
+            if let Some(k) = seg.strip_prefix("msg-") {
+                row = Some(k);
+            } else if seg == BODY_KEY
+                && let Some(k) = row
+                && !keys.iter().any(|x| x == k)
+            {
+                keys.push(k.to_owned());
+            }
         }
     }
-    if picked.len() < 2 {
-        return None;
-    }
-    picked.sort_unstable();
-    let chosen: Vec<CopyItem> = picked.into_iter().map(|i| items[i].clone()).collect();
-    Some(format_messages_for_copy(&chosen))
+    keys
 }
+
+/// The key of the element holding a message's body text (`msg-<key>/.../copy-body`).
+pub(super) const BODY_KEY: &str = "copy-body";
 
 #[cfg(test)]
 mod tests {
@@ -181,6 +184,24 @@ mod tests {
             format_messages_for_copy(&items),
             "Maya Chen (09:46):\n> Jonas: cut off\nHi"
         );
+    }
+
+    #[test]
+    fn no_line_ends_with_a_space() {
+        let items = [
+            reply(
+                item(1, "Maya Chen", "09:46", "one  \ntwo \n\n"),
+                Some("Jonas"),
+                "",
+            ),
+            reply(item(2, "Jonas", "09:47", "x"), None, "first \n\nthird"),
+        ];
+        let text = format_messages_for_copy(&items);
+        assert_eq!(
+            text,
+            "Maya Chen (09:46):\n> Jonas:\none\ntwo\n\nJonas (09:47):\n> first\n>\n> third\nx"
+        );
+        assert!(text.lines().all(|l| l == l.trim_end()));
     }
 
     #[test]
