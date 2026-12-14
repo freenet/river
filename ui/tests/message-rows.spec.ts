@@ -752,7 +752,7 @@ test.describe("Message row hover band", () => {
     await expect.poll(opacity).toBe("1");
   });
 
-  // The narrowest width with a reactor list: below 48rem there is none.
+  // The narrowest width with the desktop footer and anchored picker.
   test.describe("at a narrow width", () => {
     test.use({ viewport: { width: 768, height: 800 } });
 

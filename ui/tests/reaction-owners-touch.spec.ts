@@ -15,6 +15,7 @@ import {
   palette,
   panicsOf,
   press,
+  pressAt,
   reactionChoices,
   selectRoom,
   settle,
@@ -170,9 +171,8 @@ async function chipByOwnReaction(page: Page, own: boolean): Promise<Locator> {
   return chip;
 }
 
-// The reactor list exists at 48rem and wider: below it there is none.
-// So a phone project runs these at a touch tablet's width; the last block
-// goes back below 48rem.
+// A phone project runs these at a touch tablet's width; the blocks that
+// follow the first go back below 48rem.
 test.beforeEach(async ({ page }) => asTouchTablet(page));
 
 test.describe("Reaction owner list (#714)", () => {
@@ -567,13 +567,66 @@ test.describe("Reactor list and picker hand off", () => {
   });
 });
 
-// Below 48rem a chip has no reactor list to open, by a hold or by
-// Shift+Enter: every press of it reacts.
-test.describe("Reaction chip below 48rem", () => {
+// Below 48rem (a phone) a held finger opens the reactor list too (#1246): a
+// phone has no hover `title`. A press still reacts, and showing the list
+// never adds or removes the reader's own reaction.
+test.describe("Reaction chip below 48rem (#1246)", () => {
   // After the file's beforeEach, which widened a phone's viewport.
   test.beforeEach(async ({ page }) => page.setViewportSize({ width: 390, height: 760 }));
 
-  test("a press reacts with its emoji and opens nothing: a tap toggles and switches, a held finger and Shift+Enter react too", async ({ page }) => {
+  test("a held finger lists who reacted without reacting; a tap outside or Escape closes it", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+    await waitSettledAtBottom(page);
+    const owners = page.getByTestId("reaction-owners");
+
+    for (const mine of [false, true]) {
+      const chip = await chipByOwnReaction(page, mine);
+      const names = namesFromTitle((await chip.getAttribute("title")) ?? "");
+      expect(names.length).toBeGreaterThan(0);
+      const count = await chip.getByTestId("reaction-chip-count").innerText();
+      const pressed = await chip.getAttribute("aria-pressed");
+      const mineCount = await page.locator('[data-testid="reaction-chip"][aria-pressed="true"]').count();
+
+      const lift = await holdChip(page, chip);
+      await expect(owners, "the hold opens the list before the lift").toBeVisible();
+      await expect(owners.getByTestId("reaction-owner")).toHaveCount(names.length);
+      for (const name of names) {
+        await expect(owners.getByTestId("reaction-owner").filter({ hasText: exactName(name) })).toHaveCount(1);
+      }
+      await expectOnScreen(page, owners);
+      if (process.env.REACTIONS_SCREENSHOT_DIR && hasTouch() && mine) {
+        await page.screenshot({
+          path: `${process.env.REACTIONS_SCREENSHOT_DIR}/${test.info().project.name}.png`,
+        });
+      }
+      await lift();
+      await settle(page);
+      await expect(owners, "the lift neither closes the list nor reacts").toBeVisible();
+      await expect(chip.getByTestId("reaction-chip-count")).toHaveText(count);
+      await expect(chip).toHaveAttribute("aria-pressed", pressed!);
+      await expect(page.locator('[data-testid="reaction-chip"][aria-pressed="true"]')).toHaveCount(mineCount);
+      await expect(sheet(page), "a chip never opens the sheet").toBeHidden();
+
+      // Tap outside: closes, and the tap reacts with nothing.
+      await pressAt(page, { x: 8, y: 8 });
+      await expect(owners).toHaveCount(0);
+      await expect(chip.getByTestId("reaction-chip-count")).toHaveText(count);
+      await expect(chip).toHaveAttribute("aria-pressed", pressed!);
+
+      // Escape closes it too.
+      const lift2 = await holdChip(page, chip);
+      await expect(owners).toBeVisible();
+      await lift2();
+      await owners.press("Escape");
+      await expect(owners).toHaveCount(0);
+      await expect(chip.getByTestId("reaction-chip-count")).toHaveText(count);
+      await expect(chip).toHaveAttribute("aria-pressed", pressed!);
+    }
+  });
+
+  test("a press reacts with its emoji and opens nothing: a tap toggles and switches", async ({ page }) => {
     const row = await openRoomWithTarget(page);
     const rowChips = chips(row);
     await callRiverTest(page, "memberReactsToNewest", "🎉");
@@ -591,21 +644,16 @@ test.describe("Reaction chip below 48rem", () => {
     await press(party);
     await expect(party).toContainText("1");
 
-    // Below 48rem a held finger is a tap once it lifts.
-    const lift = await holdChip(page, party);
-    await expect(page.getByTestId("reaction-owners")).toHaveCount(0);
-    await lift();
+    // Enter reacts; Shift+Enter lists who reacted instead.
+    await party.press("Enter");
     await expect(party).toContainText("2");
-    await expect(sheet(page)).toBeHidden();
-    await press(party);
-    await expect(party).toContainText("1");
-
-    // And no reactor list for Shift+Enter to open: it reacts, as Enter does.
-    await party.press("Shift+Enter");
-    await expect(party).toContainText("2");
-    await expect(page.getByTestId("reaction-owners")).toHaveCount(0);
     await party.press("Enter");
     await expect(party).toContainText("1");
+    await party.press("Shift+Enter");
+    await expect(page.getByTestId("reaction-owners")).toBeVisible();
+    await expect(party, "listing does not react").toContainText("1");
+    await page.getByTestId("reaction-owners").press("Escape");
+    await expect(page.getByTestId("reaction-owners")).toHaveCount(0);
 
     // Reacted with another emoji: the tap moves the reaction to the chip's.
     await openSheetFromReact(page, row);
@@ -615,6 +663,112 @@ test.describe("Reaction chip below 48rem", () => {
     await expect(rowChips, "the 👍 left with the switch").toHaveCount(1);
     await expect(party).toContainText("2");
     await expect(sheet(page)).toBeHidden();
+  });
+
+  test("a hold the browser cancels (a scroll took the finger) leaves nothing to swallow: one tap outside closes the list", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+    await waitSettledAtBottom(page);
+    const chip = await chipByOwnReaction(page, false);
+    const owners = page.getByTestId("reaction-owners");
+    await holdChip(page, chip);
+    await expect(owners).toBeVisible();
+    // The browser sends pointercancel, not pointerup, and no click follows.
+    await chip.evaluate((el) =>
+      el.dispatchEvent(
+        new PointerEvent("pointercancel", { bubbles: true, composed: true, pointerId: 7, pointerType: "touch", isPrimary: true }),
+      ),
+    );
+    await expect(owners, "the cancel does not close it").toBeVisible();
+    await pressAt(page, { x: 8, y: 8 });
+    await expect(owners, "one tap outside closes it").toHaveCount(0);
+  });
+
+  test("a long-press raises no native context menu on the chip", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+    await waitSettledAtBottom(page);
+    const chip = await chipByOwnReaction(page, false);
+    const menu = () =>
+      chip.evaluate((el) => {
+        const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      });
+    // A right-click with a mouse keeps its menu.
+    await chip.evaluate((el) =>
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, pointerType: "mouse" })),
+    );
+    expect(await menu(), "a mouse's context menu is left alone").toBe(false);
+    await chip.evaluate((el) =>
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, pointerType: "mouse" })),
+    );
+    // Chrome on Android fires contextmenu on a finger's long-press.
+    await holdChip(page, chip);
+    expect(await menu(), "a finger's long-press raises no native menu").toBe(true);
+  });
+
+  test("on a short landscape phone the list is on screen and readable, with Remove and several names", async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+    await waitSettledAtBottom(page);
+    const chip = await signedChip(page);
+    // Add the reader's own reaction: Remove, You and the member.
+    await press(chip);
+    await expect(chip).toContainText("2");
+    await callRiverTest(page, "appendMessages", 12);
+    await settle(page);
+    await chip.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await settle(page);
+    const owners = page.getByTestId("reaction-owners");
+    await holdChip(page, chip);
+    await expect(owners).toBeVisible();
+    await expect(owners.getByTestId("reaction-remove")).toBeVisible();
+    await expect(owners.getByTestId("reaction-owner")).toHaveCount(2);
+    if (process.env.REACTIONS_SCREENSHOT_DIR && hasTouch()) {
+      await page.screenshot({ path: `${process.env.REACTIONS_SCREENSHOT_DIR}/landscape-${test.info().project.name}.png` });
+    }
+    const box = (await owners.boundingBox())!;
+    const view = page.viewportSize()!;
+    expect(box.y, "top on screen").toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height, "bottom on screen").toBeLessThanOrEqual(view.height);
+    const scrollable = await owners.evaluate((el) => el.scrollHeight > el.clientHeight + 1);
+    const rows = owners.locator('[data-testid="reaction-remove"], [data-testid="reaction-owner"]');
+    let visibleRows = 0;
+    for (let n = 0; n < (await rows.count()); n++) {
+      const r = (await rows.nth(n).boundingBox())!;
+      if (r.y >= box.y - 1 && r.y + r.height <= box.y + box.height + 1) visibleRows++;
+    }
+    expect(visibleRows >= 2 || scrollable, `at least two rows show, or it scrolls (box ${JSON.stringify(box)})`).toBe(true);
+    expect(visibleRows, "at least two rows fully visible").toBeGreaterThanOrEqual(2);
+  });
+});
+
+// Desktop is unchanged by #1246: a mouse reads who reacted from the hover
+// `title`, hovering or pressing it opens no list, and a click still reacts.
+test.describe("Reaction chip with a mouse (#1246)", { tag: "@chromium-only" }, () => {
+  test("hover shows the names as the title and opens no list; a click toggles", async ({ page }) => {
+    test.skip(hasTouch(), "a mouse project");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+    await waitForApp(page);
+    await selectRoom(page, "Your Private Room");
+    await waitSettledAtBottom(page);
+    const chip = await signedChip(page);
+    const names = namesFromTitle((await chip.getAttribute("title")) ?? "");
+    expect(names.length).toBeGreaterThan(0);
+    const count = Number(await chip.getByTestId("reaction-chip-count").innerText());
+    await chip.hover();
+    await page.waitForTimeout(700);
+    await expect(page.getByTestId("reaction-owners"), "hover opens no list").toHaveCount(0);
+    await expect(chip).toHaveAttribute("title", names.join(", "));
+    await chip.click();
+    await expect(chip.getByTestId("reaction-chip-count")).toHaveText(String(count + 1));
+    await expect(page.getByTestId("reaction-owners")).toHaveCount(0);
   });
 });
 
@@ -670,7 +824,30 @@ test.describe("Reaction chip held while its group remounts", { tag: "@chromium-o
 });
 
 test.describe("Reactor list across 48rem", () => {
-  test("narrowing below 48rem closes an open list, and widening does not bring it back", async ({ page }) => {
+  // The list's placement was computed at open time for the old width, so a
+  // crossing closes it, in either direction, and nothing reopens it.
+  for (const [from, to] of [
+    [834, 390],
+    [390, 834],
+  ]) {
+    test(`crossing 48rem (${from} to ${to}) closes an open list`, async ({ page }) => {
+      await page.goto("/");
+      await waitForApp(page);
+      await selectRoom(page, "Your Private Room");
+      await page.setViewportSize({ width: from, height: 760 });
+      await waitSettledAtBottom(page);
+      const chip = await signedChip(page);
+      const owners = page.getByTestId("reaction-owners");
+      await chip.press("Shift+Enter");
+      await expect(owners).toBeVisible();
+      await page.setViewportSize({ width: to, height: 760 });
+      await expect(owners, "the crossing closes it").toHaveCount(0);
+      await settle(page);
+      await expect(owners, "nothing reopens it").toHaveCount(0);
+    });
+  }
+
+  test("resizing within one side of 48rem keeps an open list", async ({ page }) => {
     await page.goto("/");
     await waitForApp(page);
     await selectRoom(page, "Your Private Room");
@@ -680,10 +857,8 @@ test.describe("Reactor list across 48rem", () => {
     await chip.press("Shift+Enter");
     await expect(owners).toBeVisible();
     const { width, height } = page.viewportSize()!;
-    await page.setViewportSize({ width: 390, height });
-    await expect(owners, "below 48rem there is no list").toHaveCount(0);
-    await page.setViewportSize({ width, height });
+    await page.setViewportSize({ width: width + 40, height });
     await settle(page);
-    await expect(owners, "nothing reopens it").toHaveCount(0);
+    await expect(owners).toBeVisible();
   });
 });

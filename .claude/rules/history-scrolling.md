@@ -130,7 +130,7 @@ Current behavior:
   mobile message sheet, a native modal `<dialog>`
   (`conversation/mobile_message_sheet.rs`; its state and input hold are in
   `conversation/mobile_surface.rs`). A reaction chip opens nothing: a
-  press on it reacts with its emoji, at every width. At 48rem and wider a
+  press on it reacts with its emoji, at every width. At every width a
   finger held on a chip, or Shift+Enter, opens its reactor list. A chip
   that moves in the standing order while it, or its open list, holds focus
   keeps that focus without scrolling (`conversation/reaction_focus.rs`);

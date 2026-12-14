@@ -528,15 +528,17 @@ pub(super) fn ReactionPicker(
             crate::util::signal_guard::schedule_nudge();
         }
     }
-    // The window crossing below 48rem turns every React into the mobile
-    // sheet's and leaves the chips no reactor list: an open picker closes,
-    // letting go of its hold and anchor, an open list closes, and nothing
-    // reopens either on the way back.
+    // The window crossing 48rem, either way, closes an open reactor list:
+    // its placement was computed for the old width. Narrowing also turns every
+    // React into the mobile sheet's, so an open picker closes, letting go of
+    // its hold and anchor; nothing reopens on the way back.
     let narrow = narrow_for_render();
     let was_narrow = use_hook(|| Rc::new(Cell::new(narrow)));
-    if was_narrow.replace(narrow) != narrow && narrow {
+    if was_narrow.replace(narrow) != narrow {
         crate::util::defer(move || {
-            surfaces.close();
+            if narrow {
+                surfaces.close();
+            }
             surfaces.close_owner_list_now();
         });
     }
