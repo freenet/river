@@ -32,6 +32,8 @@ on:
       - 'ui/src/util/display_name.rs'
       # The desktop's open-admission policy is checked against the web UI's.
       - 'ui/src/util/open_admission.rs'
+      # The desktop's copy of several messages is checked against the web UI's.
+      - 'ui/src/util/message_copy.rs'
       - 'ui/src/components/conversation/emoji_picker.rs'
       - 'ui/public/contracts/chat_delegate.wasm'
       - 'ui/public/contracts/room_contract.wasm'
@@ -64,6 +66,8 @@ on:
       - 'ui/src/util/display_name.rs'
       # The desktop's open-admission policy is checked against the web UI's.
       - 'ui/src/util/open_admission.rs'
+      # The desktop's copy of several messages is checked against the web UI's.
+      - 'ui/src/util/message_copy.rs'
       - 'ui/src/components/conversation/emoji_picker.rs'
       - 'ui/public/contracts/chat_delegate.wasm'
       - 'ui/public/contracts/room_contract.wasm'

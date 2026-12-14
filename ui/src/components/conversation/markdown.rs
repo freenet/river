@@ -58,11 +58,10 @@ pub(super) fn accessible_message_snippet(
     truncate_accessible_snippet(&cleaned, ACCESSIBLE_SNIPPET_MAX_CHARS)
 }
 
-/// Clean a quoted reply-preview snapshot for display: resolve `@[name](rv:id)`
-/// mention tokens to plain `@name` (using each member's *current* nickname, with
-/// the token snapshot as fallback) and strip markdown formatting, so the preview
-/// reads as plain text. Caller truncates the result.
-pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String {
+/// `text` with each `@[name](rv:id)` mention token replaced by plain `@name`, using each
+/// member's *current* nickname with the token snapshot as fallback. Markdown is left as
+/// written: this is the message as a person typed it, for a copy of several messages.
+pub(super) fn mentions_as_names(text: &str, member_names: &HashMap<MemberId, String>) -> String {
     use river_core::mention::{parse_segments, MentionSegment};
 
     // Mirrors `river_core::mention::render_plaintext`, except the fallback
@@ -86,7 +85,15 @@ pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, S
             }
         }
     }
-    strip_markdown(&with_mentions)
+    with_mentions
+}
+
+/// Clean a quoted reply-preview snapshot for display: resolve `@[name](rv:id)`
+/// mention tokens to plain `@name` (using each member's *current* nickname, with
+/// the token snapshot as fallback) and strip markdown formatting, so the preview
+/// reads as plain text. Caller truncates the result.
+pub(super) fn clean_reply_preview(text: &str, member_names: &HashMap<MemberId, String>) -> String {
+    strip_markdown(&mentions_as_names(text, member_names))
 }
 
 /// Reduce markdown to its plain-text content (emphasis/headings/code-fences

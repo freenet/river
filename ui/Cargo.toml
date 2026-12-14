@@ -42,6 +42,8 @@ dioxus-free-icons = { version = "0.10.0", features = ["font-awesome-solid"] }
 web-sys = { workspace = true, features = [
     "AddEventListenerOptions",
     "Clipboard",
+    "ClipboardEvent",
+    "DataTransfer",
     "Document",
     "DomTokenList",
     "Element",
@@ -83,6 +85,7 @@ web-sys = { workspace = true, features = [
     "NotificationOptions",
     "NotificationPermission",
     "ResizeObserver",
+    "Range",
     "Selection",
     "ScrollBehavior",
     "ScrollToOptions",

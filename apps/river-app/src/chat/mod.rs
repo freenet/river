@@ -11,6 +11,8 @@
 
 mod background;
 mod conversation;
+#[cfg(test)]
+mod copy_tests;
 mod details;
 mod diagnostics;
 mod dialog_kit;
@@ -47,6 +49,7 @@ pub(crate) mod markdown;
 pub mod member_list;
 mod member_modal;
 mod mention;
+mod message_copy;
 pub mod model;
 pub(crate) mod name_tags;
 mod newcomer_sponsor;

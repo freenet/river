@@ -14,6 +14,7 @@ use super::emoji;
 use super::icons;
 use super::links;
 use super::markdown;
+use super::message_copy::{CopyItem, CopyQuote};
 use super::model::{self, MINUTES_PER_DAY, Member, Message, Notice, Pending, Role, Room};
 use super::style::{self as st, Palette};
 use super::view::{HEADER_H, hline, label};
@@ -232,6 +233,10 @@ pub(super) struct HistoryPlan {
     present: HashSet<model::MessageId>,
     member_by_id: HashMap<model::MemberId, usize>,
     msg_to_group: HashMap<String, String>,
+    /// Every message as a copy of several messages needs it, in room order, and each one's
+    /// place there by message key (`message_copy`).
+    copy_items: Vec<CopyItem>,
+    copy_index: HashMap<String, usize>,
 }
 
 impl HistoryPlan {
@@ -271,6 +276,8 @@ impl HistoryPlan {
                 }
             }
         };
+        let mut copy_items = Vec::with_capacity(room.messages.len());
+        let mut copy_group = 0usize;
         let mut at = 0;
         let mut join_idx = 0;
         loop {
@@ -297,6 +304,16 @@ impl HistoryPlan {
             let mut offset = at;
             for group in model::groups(&room.messages[at..end]) {
                 let len = group.messages.len();
+                copy_group += 1;
+                for m in group.messages {
+                    copy_items.push(CopyItem {
+                        group: copy_group,
+                        author: shown_name_in(room, &member_by_id, group.author),
+                        time: model::clock(m.time),
+                        quote: copy_quote(room, &member_by_id, &present, m),
+                        text: m.text.clone(),
+                    });
+                }
                 push_day(
                     group.messages[0].time,
                     &mut day,
@@ -352,6 +369,13 @@ impl HistoryPlan {
             present,
             member_by_id,
             msg_to_group,
+            copy_index: room
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.key.clone(), i))
+                .collect(),
+            copy_items,
         }
     }
 
@@ -371,6 +395,42 @@ impl HistoryPlan {
         self.member(room, id)
             .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
     }
+}
+
+/// The name the conversation shows for `id` ([`HistoryPlan::shown_name`]), before a plan exists.
+fn shown_name_in(
+    room: &Room,
+    member_by_id: &HashMap<model::MemberId, usize>,
+    id: model::MemberId,
+) -> String {
+    member_by_id
+        .get(&id)
+        .and_then(|&idx| room.members.get(idx))
+        .map_or_else(|| "Unknown".to_owned(), Member::shown_name)
+}
+
+/// What the quote strip over a reply says, as `message_el` draws it: the author and the preview,
+/// or "Original message unavailable" when the target is not in the room.
+fn copy_quote(
+    room: &Room,
+    member_by_id: &HashMap<model::MemberId, usize>,
+    present: &HashSet<model::MessageId>,
+    m: &Message,
+) -> Option<CopyQuote> {
+    if m.reply_gone
+        || m.reply_to
+            .as_ref()
+            .is_some_and(|r| !present.contains(&r.message))
+    {
+        return Some(CopyQuote {
+            author: None,
+            text: "Original message unavailable".to_owned(),
+        });
+    }
+    m.reply_to.as_ref().map(|r| CopyQuote {
+        author: Some(shown_name_in(room, member_by_id, r.author)),
+        text: r.preview.clone(),
+    })
 }
 
 impl Chat {
@@ -429,6 +489,7 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             ));
     }
     let plan = chat.history_plan(room);
+    let copy_plan = Rc::clone(&plan);
     let count = plan.items.len();
     let version = plan.version;
     let dark = st::is_dark();
@@ -482,7 +543,19 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(items.selection_group(true))
+                .child(
+                    items
+                        .selection_group(true)
+                        // A selection across messages copies as a transcript (author, quote,
+                        // text) built from the messages; inside one message it is Rune's copy.
+                        .selection_copy(move |sel| {
+                            super::message_copy::copy_selection(
+                                &copy_plan.copy_items,
+                                &copy_plan.copy_index,
+                                sel,
+                            )
+                        }),
+                )
                 .scroll(ScrollSpec { stick_bottom: true })
                 // Focusable, so a click on the history puts keyboard focus on it and Up and
                 // Down scroll it by a line (rune does that for a focused scroll view), as in

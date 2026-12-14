@@ -36,6 +36,7 @@ pub(super) fn apply_pending_effects(
                     m.content_html =
                         message_to_html_with_mentions(text, member_names, Some(self_id));
                     m.content_text = text.clone();
+                    m.copy_text = super::markdown::mentions_as_names(text, member_names);
                     m.accessible_snippet = accessible_message_snippet(text, member_names);
                     m.edited = true;
                 }
@@ -112,6 +113,7 @@ mod tests {
     fn message(n: u64, text: &str) -> GroupedMessage {
         GroupedMessage {
             content_text: text.to_string(),
+            copy_text: text.to_string(),
             content_html: text.to_string(),
             accessible_snippet: text.to_string(),
             time: DateTime::<Utc>::UNIX_EPOCH,

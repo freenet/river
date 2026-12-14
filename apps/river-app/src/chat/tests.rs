@@ -525,7 +525,7 @@ fn widening_closes_the_narrow_members_panel() {
 
 // Rooms read from the node ------------------------------------------------------------------
 
-fn node_chat() -> RiverApp {
+pub(super) fn node_chat() -> RiverApp {
     let mut s = connected();
     s.chat = super::Chat::new(
         super::Source::Node(super::LinkStatus::Live),
@@ -537,7 +537,7 @@ fn node_chat() -> RiverApp {
     s
 }
 
-fn node_rooms(edit: impl FnOnce(&mut Vec<super::Room>)) -> Runtime<RiverApp> {
+pub(super) fn node_rooms(edit: impl FnOnce(&mut Vec<super::Room>)) -> Runtime<RiverApp> {
     let mut s = node_chat();
     // A window the shell has reported in front, as most tests mean.
     s.chat.set_window_front(true);
