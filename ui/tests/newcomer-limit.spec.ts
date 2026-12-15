@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, openOwnMessageEdit, reactTo, holdChip, narrowLayout } from "./example-room";
+import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, openOwnMessageEdit, reactTo, holdChip, narrowLayout, coarsePointer } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1119: a newcomer (joined an open room with proof of work, no
@@ -272,11 +272,22 @@ test("a newcomer is warned before reacting or deleting a newer message when it w
   // Reacting on the newer message evicts the older one, leaving [secondRow, reaction];
   // opening the chip's owners dialog (used on touch) shows the unreact eviction warning.
   await reactTo(page, secondRow);
+  await expect.poll(() => callRiverTest(page, "roomMessageCount", "First of mine")).toBe(0);
   const chip = secondRow.getByTestId("reaction-chip").first();
   await expect(chip).toBeVisible();
-  await expect(secondRow.getByTestId("reaction-chips-eviction-warning")).toHaveText(
-    "Removing your reaction will remove your oldest message.",
+  await expect(chip).toHaveAttribute(
+    "title",
+    /Removing your reaction will remove your oldest message\./,
   );
+  const chipBarWarning = secondRow.getByTestId("reaction-chips-eviction-warning");
+  if (await coarsePointer(page)) {
+    await expect(chipBarWarning).toBeVisible();
+    await expect(chipBarWarning).toHaveText(
+      "Removing your reaction will remove your oldest message.",
+    );
+  } else {
+    await expect(chipBarWarning).toBeHidden();
+  }
   const lift = await holdChip(page, chip);
   const owners = page.getByTestId("reaction-owners");
   await expect(owners).toBeVisible();
@@ -286,6 +297,6 @@ test("a newcomer is warned before reacting or deleting a newer message when it w
   await page.keyboard.press("Escape");
   await lift();
   await callRiverTest(page, "sponsorSelf");
-  await expect(secondRow.getByTestId("reaction-chips-eviction-warning")).toHaveCount(0);
+  await expect(chipBarWarning).toHaveCount(0);
   expect(panics).toEqual([]);
 });

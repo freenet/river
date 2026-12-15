@@ -130,6 +130,7 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   // The newcomer's message shows the same pending state.
   const msgMarker = committedRow(page, "Please sponsor me").getByTestId("message-newcomer-badge");
   await expect(msgMarker).toHaveAttribute("data-sponsor-state", "pending");
+  await expect(msgMarker).toHaveText("new · sending…");
 
   // A reply to an UPDATE that went out before the record says nothing about it.
   await callRiverTest(page, "deliverUpdateResponse");
@@ -201,6 +202,7 @@ test("an UPDATE error is reported, ends the pending state, and Retry sends again
   await showConversation(page);
   const msgMarker = committedRow(page, "Error path").getByTestId("message-newcomer-badge");
   await expect(msgMarker).toHaveAttribute("data-sponsor-state", "retry");
+  await expect(msgMarker).toHaveText("new · retry");
   await openMembers(page);
   // Retry from the marker: the record is sent again, and the marker is pending again.
   await marker.click();
@@ -398,6 +400,17 @@ test("waiting list shows Jump to message when a newcomer has a visible message o
   // Push the target off-screen within the initial 60-item window (exercises the
   // mobile reveal path without expanding window_items).
   await callRiverTest(page, "appendMessages", 25);
+  const target = committedRow(page, "In-window newcomer message");
+  await expect(target).toBeAttached();
+  const inViewBefore = () =>
+    target.evaluate((el) => {
+      const scroller = el.closest('[data-testid="chat-scroll-container"]');
+      if (!scroller) return false;
+      const s = scroller.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return r.bottom > s.top + 2 && r.top < s.bottom - 2;
+    });
+  await expect.poll(inViewBefore, { message: "premise: target starts off-screen before Jump" }).toBe(false);
 
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
@@ -486,12 +499,15 @@ test("waiting list Jump works from a held older range and leaves arrival-followi
   await expect.poll(() => withheld(page)).toBe(0);
   await expectTargetInViewAndHighlighted(page, committedRow(page, "Held range newcomer"));
 
-  // Going to Latest and receiving a new message still follows to the end.
-  await page.getByTestId("scroll-to-bottom").click();
-  await expect(page.getByTestId("scroll-to-bottom")).toHaveCount(0);
-  await callRiverTest(page, "appendMessage", "Arrival after Latest");
-  await expect(committedRow(page, "Arrival after Latest")).toBeVisible();
+  // Scroll back to the end manually (NOT via Latest, which calls request_end and would
+  // overwrite a stuck ScrollTarget::Row) and verify arrival-following resumed.
   const scroller = page.getByTestId("chat-scroll-container");
+  await scroller.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(page.getByTestId("scroll-to-bottom")).toHaveCount(0);
+  await callRiverTest(page, "appendMessage", "Arrival after jump");
+  await expect(committedRow(page, "Arrival after jump")).toBeVisible();
   await expect.poll(async () => {
     return await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop));
   }).toBeLessThan(20);

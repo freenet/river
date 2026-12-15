@@ -463,7 +463,7 @@ fn newcomers_carry_latest_visible_message_and_keep_it_while_sponsoring() {
         RoomMessageBody::reaction(target_id, "👍".into()),
     ));
 
-    let room = w.room(state, w.owner());
+    let room = w.room(state.clone(), w.owner());
     let mut o = outbox();
     let view = o.view(&room, &minutes);
     let nell = view.newcomer(id(&n).0.0).expect("Nell listed");
@@ -484,4 +484,29 @@ fn newcomers_carry_latest_visible_message_and_keep_it_while_sponsoring() {
         .newcomer(id(&n).0.0)
         .expect("Nell still shown while sponsoring");
     assert_eq!(nell_pending.latest_message, Some(newest_shown));
+
+    // Deleting Nell's only visible message drops latest_message to None.
+    let del_target = state
+        .recent_messages
+        .messages
+        .iter()
+        .rfind(|m| m.message.author == id(&n) && !m.message.content.is_event())
+        .expect("Nell's visible message in state")
+        .id();
+    let mut deleted_state = state.clone();
+    deleted_state
+        .recent_messages
+        .messages
+        .retain(|m| m.message.author != id(&n) || m.message.content.is_event());
+    deleted_state.recent_messages.messages.push(w.f.message(
+        &n,
+        280,
+        RoomMessageBody::delete(del_target),
+    ));
+    let deleted_room = w.room(deleted_state, w.owner());
+    let deleted_view = outbox().view(&deleted_room, &minutes);
+    let nell_after = deleted_view
+        .newcomer(id(&n).0.0)
+        .expect("Nell still listed via join event");
+    assert_eq!(nell_after.latest_message, None);
 }

@@ -7,6 +7,12 @@
 //! Enter or Space on it, signs an ordinary member record for the newcomer's
 //! key and applies it, with no dialog. For anyone else it stays a plain label.
 //!
+//! In the members panel's waiting list (`explicit: true`), each sponsorable
+//! newcomer instead gets an explicit "Sponsor" button (switching to
+//! "Sponsoring…" and "Retry" as the sponsorship settles), and when the room is
+//! nearly full (90%+) or the row is inert the explicit button is omitted so the
+//! waiting-list help line explains why nobody can be sponsored.
+//!
 //! Who may sponsor whom, and the delta, come from
 //! `river_core::room_state::admission::sponsor`, the same code the desktop
 //! app calls (riverctl's `member sponsor` has a copy pinned to it by a test).
@@ -777,9 +783,10 @@ pub(crate) fn sponsoring_in(room: &VerifyingKey) -> Vec<(MemberId, String)> {
 const CHIP: &str = "self-center inline-flex shrink-0 whitespace-nowrap items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] rounded border";
 const EXPLICIT_BTN: &str = "self-center inline-flex shrink-0 whitespace-nowrap items-center gap-[3px] px-2 leading-4 text-[11px] font-semibold rounded border";
 
-/// On a touch screen, an invisible hit area 44 px tall (the chip is 18; the
-/// inset counts from inside its 1 px border) and a little wider, centred on
-/// the chip, so a finger can take it; the chip itself does not grow.
+/// On a touch screen, an invisible hit area >=44 px tall (the chip is 18; the
+/// inset counts from inside its 1 px border, and also covers the waiting-list
+/// `EXPLICIT_BTN`) and a little wider, centred on the control, so a finger can
+/// take it without growing the rendered badge or button.
 const HIT_AREA: &str = "relative pointer-coarse:before:absolute pointer-coarse:before:content-[''] pointer-coarse:before:-inset-y-[14px] pointer-coarse:before:-inset-x-1.5";
 
 const SPONSOR_LOOK: &str = "border-[var(--color-link)] text-[var(--color-link)] cursor-pointer underline decoration-dotted underline-offset-2 hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-link)]";

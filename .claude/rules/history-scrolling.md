@@ -8,9 +8,12 @@ globs:
   - ui/src/components/foreground.rs
   - ui/src/components/app/document_title.rs
   - ui/src/components/direct_messages/dm_thread_modal.rs
+  - ui/src/components/conversation/reply_highlight.rs
+  - ui/src/components/members/newcomer_prompt.rs
   - ui/tests/*scroll*.spec.ts
   - ui/tests/conversation-history-position.spec.ts
   - ui/tests/room-unread-badge.spec.ts
+  - ui/tests/sponsor-newcomer.spec.ts
 paths:
   - "ui/src/components/conversation.rs"
   - "ui/src/components/conversation/history_scroll.rs"
@@ -19,9 +22,12 @@ paths:
   - "ui/src/components/foreground.rs"
   - "ui/src/components/app/document_title.rs"
   - "ui/src/components/direct_messages/dm_thread_modal.rs"
+  - "ui/src/components/conversation/reply_highlight.rs"
+  - "ui/src/components/members/newcomer_prompt.rs"
   - "ui/tests/*scroll*.spec.ts"
   - "ui/tests/conversation-history-position.spec.ts"
   - "ui/tests/room-unread-badge.spec.ts"
+  - "ui/tests/sponsor-newcomer.spec.ts"
 ---
 
 # History scrolling
@@ -166,7 +172,8 @@ Known limitations:
 
 - Opening a room, an own send (in the render that shows it, once the room
   admits it: the composer holds it until then, `message_input.rs`), Latest,
-  and a followed arrival request one instant move to the end. A pending request carries its room so a room
+  and a followed arrival request one instant move to the end (a waiting-list Jump
+  requests a row instead; see below). A pending request carries its room so a room
   change cannot apply it to the next room. It waits for rows and visible
   layout when necessary. A request whose render would hold the range's end at
   the ceiling takes the latest range instead.
@@ -231,15 +238,18 @@ Known limitations:
   whole row; it changes no height.
 - A waiting-list Jump to message (`PENDING_NEWCOMER_JUMP` /
   `ScrollTarget::Row`) IS a `ReaderPosition` request: it closes Discover,
-  switches from the mobile Members view to Chat if needed, expands
-  `window_items` if the newcomer's newest visible message is outside the
-  rendered tail (or releases held newer items), and suppresses
-  `restore_reading_anchor` on reveal until `complete_scroll_request` sees
-  the target row mounted, delegates to `jump_to_reply_target`, and marks
-  `opening_snap_done` so backfill strips can mount mid-history. A `Row`
-  request is cleared if its target disappears from `message_groups`, if a
-  visible laid-out render still fails to mount it, or on room switch, own
-  send, or Latest.
+  switches from the mobile Members view to Chat if needed, tries
+  `complete_scroll_request` against already-mounted rows first when on the
+  latest range, else expands `window_items`
+  if the newcomer's newest visible message is outside the rendered tail (or
+  releases held newer items), and suppresses `restore_reading_anchor` and
+  `hold_end` on reveal/resize while `Row` is pending until
+  `complete_scroll_request` sees the target row mounted, clears `end_hold`,
+  delegates to `jump_to_reply_target`, and marks `opening_snap_done` so backfill
+  strips can mount mid-history. A `Row` request is cleared (preserving any
+  existing `end_hold`) if its target disappears from `message_groups`, if a
+  visible laid-out render (or post-render reveal) still fails to mount it, or
+  on room switch, own send, or Latest.
 - While wait dots for an edit, delete, or pending room join show over the
   history's bottom edge, a decorative spacer after `bottom-sentinel`
   (`user_wait_dots.rs`) adds a dot row and a gap below the newest message,
@@ -285,8 +295,12 @@ reader are not corrected ([#507](https://github.com/freenet/river/issues/507)).
 Nor is a row's first reaction or its last reaction's removal: on a
 desktop-width window with a mouse, a row with no reactions keeps no footer
 line (`main.css`, "Controls at the end of the last line"), so either changes
-the row's height by that line, as every reaction line did before #862. A
-reader at the end is held there; one parked below that row is moved.
+the row's height by that line, as every reaction line did before #862. On
+touch/hybrid pointers (`@media (hover: none), (any-pointer: coarse)`), the
+newcomer reaction-chip eviction warning (`.msg-chip-eviction-warning`) also
+adds or removes a line under reacted rows when the newcomer's own-record
+threshold changes (hidden on fine-pointer mouse devices). A reader at the end
+is held there; one parked below that row is moved.
 
 ## DM threads
 

@@ -175,6 +175,15 @@
     outline-offset: 2px;
 }
 
+/* Full-width line under `.msg-footer` chips/actions; hidden on fine-pointer
+ * mouse devices (see `@media (hover: none), (any-pointer: coarse)` below). */
+.msg-chip-eviction-warning {
+    display: none;
+    flex-basis: 100%;
+    width: 100%;
+    margin: 4px 0 0 0;
+}
+
 .msg-action-cluster {
     display: flex;
     flex: none;
@@ -967,6 +976,13 @@
 
     .dm-rail-row-btn {
         padding-right: 3.5rem;
+    }
+
+    /* On touch/hybrid devices hover tooltips on reaction chips are unavailable
+     * and tapping a chip toggles immediately, so show the chip-bar eviction
+     * warning underneath the chips; mouse-only devices rely on chip titles. */
+    .msg-chip-eviction-warning {
+        display: block;
     }
 }
 

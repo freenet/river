@@ -16,14 +16,6 @@ use river_core::room_state::message::AuthorizedMessageV1;
 use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 use std::collections::HashSet;
 
-/// The room's newcomers in its order, each with what its marker does for this viewer.
-/// `name` gives each one's shown name.
-///
-/// Listed as the web UI's `newcomers_of` lists them (not the owner, not a member, not banned
-/// as a newcomer). Who gets a Sponsor marker is river-core's shared `sponsor_offer` and
-/// `sponsorable_newcomers`, the rule the web UI applies: a newcomer it does not offer (banned
-/// as a member, or two entries under one id) keeps a plain marker, and a full room makes the
-/// marker say why only for those it would otherwise offer.
 /// Visible non-event messages in `state` in display order, so room view indexing and
 /// newcomer `latest_message` numbering share one definition.
 pub(super) fn visible_messages(
@@ -35,6 +27,14 @@ pub(super) fn visible_messages(
         .filter(|m| !m.message.content.is_event())
 }
 
+/// The room's newcomers in its order, each with what its marker does for this viewer.
+/// `name` gives each one's shown name.
+///
+/// Listed as the web UI's `newcomers_of` lists them (not the owner, not a member, not banned
+/// as a newcomer). Who gets a Sponsor marker is river-core's shared `sponsor_offer` and
+/// `sponsorable_newcomers`, the rule the web UI applies: a newcomer it does not offer (banned
+/// as a member, or two entries under one id) keeps a plain marker, and a full room makes the
+/// marker say why only for those it would otherwise offer.
 pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newcomer> {
     let state = &room.stored.room_state;
     let owner = &room.stored.owner_vk;

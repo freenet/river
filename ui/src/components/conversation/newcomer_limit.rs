@@ -112,6 +112,28 @@ impl NewcomerEviction {
         reaction_picker_warning(self.allowance, &self.records, has_existing)
     }
 
+    /// Aggregate chip-bar warning across all chips on a message row (touch devices).
+    pub(crate) fn chip_bar_warning<I>(
+        &self,
+        has_existing: bool,
+        chip_is_mine: I,
+    ) -> Option<&'static str>
+    where
+        I: IntoIterator<Item = bool>,
+    {
+        let mut warning: Option<&'static str> = None;
+        for mine in chip_is_mine {
+            if let Some(w) = self.reaction_warning(has_existing, mine) {
+                warning = Some(match warning {
+                    None => w,
+                    Some(prev) if prev == w => prev,
+                    Some(_) => REACT_CHANGE_OR_REMOVE_WARNING,
+                });
+            }
+        }
+        warning
+    }
+
     pub(crate) fn delete_warning(&self, id: &MessageId) -> Option<&'static str> {
         let idx = self.key_indices.get(id).copied();
         delete_would_drop(self.allowance, &self.records, idx).then_some(DELETE_WARNING)
@@ -1119,6 +1141,41 @@ mod tests {
         assert!(outbox
             .pending_records(&room_vk, &other_sk.verifying_key())
             .is_empty());
+    }
+
+    #[test]
+    fn chip_bar_warning_aggregates_mixed_and_uniform_chip_outcomes() {
+        // At [true] under allowance 2: tapping own chip unreacts (no drop), tapping other swaps (+2, drops).
+        let one_msg = NewcomerEviction {
+            allowance: 2,
+            records: vec![true],
+            key_indices: HashMap::new(),
+        };
+        assert_eq!(
+            one_msg.chip_bar_warning(true, [true, false]),
+            Some(REACT_SWAP_WARNING)
+        );
+        assert_eq!(one_msg.chip_bar_warning(true, [true]), None);
+
+        // At [true, true] under allowance 2: own chip unreacts (UNREACT_WARNING), other swaps (REACT_SWAP_WARNING).
+        let at_cap = NewcomerEviction {
+            allowance: 2,
+            records: vec![true, true],
+            key_indices: HashMap::new(),
+        };
+        assert_eq!(at_cap.chip_bar_warning(true, [true]), Some(UNREACT_WARNING));
+        assert_eq!(
+            at_cap.chip_bar_warning(true, [false]),
+            Some(REACT_SWAP_WARNING)
+        );
+        assert_eq!(
+            at_cap.chip_bar_warning(true, [true, false]),
+            Some(REACT_CHANGE_OR_REMOVE_WARNING)
+        );
+        assert_eq!(
+            at_cap.chip_bar_warning(false, [false, false]),
+            Some(REACT_WARNING)
+        );
     }
 
     #[test]

@@ -114,6 +114,10 @@ pub(super) struct ReaderPosition {
     /// The pending explicit scroll, if any. While newer items are held back
     /// the render first selects the latest range for it.
     request: std::cell::RefCell<Option<ScrollRequest>>,
+    /// Set when `PENDING_NEWCOMER_JUMP` dirties `window_items` for a `Row` request,
+    /// cleared by the post-render history effect so a premature reveal resize does
+    /// not drop the request before the expanded window has rendered.
+    row_needs_render: std::cell::Cell<bool>,
     /// The next render extends a held range by one page of newer items.
     pub(super) extend_newer: std::cell::Cell<bool>,
     /// Bumped on every room change, so a deferred trim can detect one.
@@ -171,6 +175,7 @@ impl ReaderPosition {
             room,
             target: ScrollTarget::End,
         });
+        self.row_needs_render.set(false);
         self.drop_pending_corrections();
     }
 
@@ -181,7 +186,10 @@ impl ReaderPosition {
             room: Some(room),
             target: ScrollTarget::Row { anchor_key },
         });
-        self.end_hold.set(None);
+        // Keep `end_hold` until `complete_scroll_request` actually moves the view
+        // to the row: an aborted Row request (vanished target, room switch) leaves
+        // a reader at the end still held there.
+        self.row_needs_render.set(false);
         self.drop_pending_corrections();
     }
 
@@ -189,9 +197,23 @@ impl ReaderPosition {
         self.request.borrow().is_some()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn has_row_request(&self) -> bool {
+        matches!(
+            self.request.borrow().as_ref().map(|r| &r.target),
+            Some(ScrollTarget::Row { .. })
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn set_row_needs_render(&self, pending: bool) {
+        self.row_needs_render.set(pending);
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn clear_request(&self) {
         *self.request.borrow_mut() = None;
+        self.row_needs_render.set(false);
     }
 
     /// Drop a pending `ScrollTarget::Row` for `room` if `groups` no longer holds its
@@ -274,6 +296,7 @@ impl ReaderPosition {
             .is_some_and(|r| r.room != room)
         {
             *self.request.borrow_mut() = None;
+            self.row_needs_render.set(false);
         }
     }
 
@@ -1227,20 +1250,27 @@ fn on_history_resize(reader: &ReaderPosition, opening_snap_done: Signal<bool>) {
         return;
     }
     // Revealed: finish a request made while hidden (a room opened behind the
-    // panel), else put the reader back on their row.
+    // panel), else put the reader back on their row. If an already-rendered Row
+    // target still failed to mount once laid out, clear it so normal restore and
+    // arrival-following resume.
     if reader.hidden.replace(false) {
-        if !complete_scroll_request(reader, opening_snap_done) && !reader.has_request() {
-            let anchor = reader.anchor.borrow().clone();
-            if let Some(anchor) = anchor {
-                restore_reading_anchor(&anchor);
+        if !complete_scroll_request(reader, opening_snap_done) {
+            if !reader.row_needs_render.get() && reader.has_row_request_with_layout() {
+                reader.clear_request();
             }
-            // The revealed height need not be the one captured.
-            remember_reading_position(reader);
-            note_newest_seen(reader);
+            if !reader.has_row_request() {
+                let anchor = reader.anchor.borrow().clone();
+                if let Some(anchor) = anchor {
+                    restore_reading_anchor(&anchor);
+                }
+                // The revealed height need not be the one captured.
+                remember_reading_position(reader);
+                note_newest_seen(reader);
+            }
         }
         return;
     }
-    if !reader.has_request() && reader.end_hold.get().is_some() {
+    if !reader.has_row_request() && reader.end_hold.get().is_some() {
         hold_end(reader, &container);
     }
 }
@@ -1302,9 +1332,6 @@ mod tests {
             .collect()
     }
 
-    /// A burst past the ceiling holds the range's end, unless a request is
-    /// pending (a followed arrival, an own send): that lands on the latest
-    /// range.
     #[test]
     fn clear_row_if_missing_drops_vanished_target_only_for_matching_room() {
         let room_a = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key();
@@ -1313,12 +1340,27 @@ mod tests {
         let target_key = super::super::display_item_key(&groups[1]);
 
         let reader = ReaderPosition::default();
+        reader.end_hold.set(Some(HeldView {
+            top: 0,
+            bottom: 100,
+        }));
         reader.request_row(room_a, target_key.clone());
+        assert!(
+            reader.end_hold.get().is_some(),
+            "request_row preserves end_hold until the jump actually moves the view"
+        );
         assert!(!reader.clear_row_if_missing(&groups, Some(room_b)));
         assert!(reader.has_request());
         assert!(!reader.clear_row_if_missing(&groups, Some(room_a)));
         assert!(reader.has_request());
         assert!(reader.clear_row_if_missing(&groups[2..], Some(room_a)));
+        assert!(!reader.has_request());
+        assert!(reader.end_hold.get().is_some());
+
+        reader.request_row(room_a, target_key);
+        reader.clear_request_if_other_room(Some(room_a));
+        assert!(reader.has_request());
+        reader.clear_request_if_other_room(Some(room_b));
         assert!(!reader.has_request());
 
         reader.request_end(Some(room_a));
@@ -1329,14 +1371,20 @@ mod tests {
     #[test]
     fn min_window_for_pending_row_tracks_target_across_new_arrivals() {
         let room = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key();
-        let groups = events(10);
+        let mut groups = events(10);
         let target_key = super::super::display_item_key(&groups[2]);
         let reader = ReaderPosition::default();
         reader.request_row(room, target_key);
         assert_eq!(reader.min_window_for_pending_row(&groups, Some(room)), 8);
+        // Simulate 4 new arrivals appended to the tail: the required window grows to keep target in range.
+        groups.extend(events(14).into_iter().skip(10));
+        assert_eq!(reader.min_window_for_pending_row(&groups, Some(room)), 12);
         assert_eq!(reader.min_window_for_pending_row(&groups, None), 0);
     }
 
+    /// A burst past the ceiling holds the range's end, unless a request is
+    /// pending (a followed arrival, an own send): that lands on the latest
+    /// range.
     #[test]
     fn a_pending_request_takes_the_latest_range_past_the_ceiling() {
         let all = events(INITIAL_WINDOW_ITEMS + WINDOW_ITEMS_CEILING);
@@ -1842,6 +1890,25 @@ mod autoscroll_wiring_pins {
         assert!(
             dense.contains("letview_top=container.get_bounding_client_rect().top();"),
             "the reading rows are measured from the view's top"
+        );
+        // On reveal/resize, only a pending Row request suppresses restore_reading_anchor
+        // and hold_end (leaving End requests unchanged), and laid-out unmounted Row
+        // requests are cleared once no expanded render is still pending.
+        assert!(
+            dense.contains("if!reader.row_needs_render.get()&&reader.has_row_request_with_layout(){reader.clear_request();}")
+                && dense.contains("if!reader.has_row_request(){")
+                && dense.contains("if!reader.has_row_request()&&reader.end_hold.get().is_some(){"),
+            "on_history_resize must scope restore/hold_end suppression to Row and clear stale laid-out Row requests"
+        );
+        let row_cleanup = dense
+            .split("if!complete_scroll_request(&reader_position,opening_snap_done)&&has_groups&&reader_position.has_row_request_with_layout(){")
+            .nth(1)
+            .and_then(|after| after.split('}').next())
+            .expect("post-render Row cleanup branch is missing");
+        assert!(
+            dense.contains("reader_position.set_row_needs_render(false);")
+                && row_cleanup.contains("reader_position.clear_request();"),
+            "the post-render history effect must clear row_needs_render and drop unmounted Row requests"
         );
     }
 }

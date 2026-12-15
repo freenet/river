@@ -2493,6 +2493,10 @@ pub fn Conversation() -> Element {
                 false
             };
             let _ = window_items();
+            // Runs after the render scheduled by `PENDING_NEWCOMER_JUMP` commits its
+            // expanded `window_items` to the DOM, so a reveal resize after this
+            // effect can safely treat an unmounted Row target as genuinely absent.
+            reader_position.set_row_needs_render(false);
             note_patch_while_hidden(&reader_position);
             correct_view_after_patch(&reader_position);
             if !complete_scroll_request(&reader_position, opening_snap_done)
@@ -2728,11 +2732,18 @@ pub fn Conversation() -> Element {
             let needed = groups.len().saturating_sub(idx);
             drop(groups_guard);
             reader_position.request_row(room, anchor_key);
-            if needed > *window_items.peek()
-                || reader_position.has_newer.get()
-                || (!reader_position.hidden()
-                    && !complete_scroll_request(&reader_position, opening_snap_done))
-            {
+            // Try completing against already-mounted rows first when already on the
+            // latest range; if newer items are held back (`has_newer`), or the target
+            // is not mounted / history is hidden behind Members/Discover, dirty
+            // `window_items` to release the held range and run post-render completion.
+            let landed = !reader_position.hidden()
+                && !reader_position.has_newer.get()
+                && complete_scroll_request(&reader_position, opening_snap_done);
+            if !landed {
+                // `with_mut` intentionally marks `window_items` dirty even when `*n >= needed`
+                // so the render drops any held range and schedules the post-render
+                // completion effect above.
+                reader_position.set_row_needs_render(true);
                 window_items.with_mut(|n| *n = (*n).max(needed));
             }
         });
@@ -3666,7 +3677,10 @@ pub fn Conversation() -> Element {
             ReactionPicker {
                 surfaces: reaction_surfaces,
                 on_react: on_group_react,
-                newcomer_eviction: message_groups.read().as_deref().and_then(|v| v.7.clone()),
+                newcomer_eviction: message_groups
+                    .try_read()
+                    .ok()
+                    .and_then(|g| g.as_deref().and_then(|v| v.7.clone())),
             }
             // Below 48rem: the message sheet a row tap, its + or its entry
             // opens, and what closes it at 48rem, outside the chat or across
@@ -3675,7 +3689,10 @@ pub fn Conversation() -> Element {
                 surfaces: reaction_surfaces,
                 on_react: on_group_react,
                 on_action: on_mobile_action,
-                newcomer_eviction: message_groups.read().as_deref().and_then(|v| v.7.clone()),
+                newcomer_eviction: message_groups
+                    .try_read()
+                    .ok()
+                    .and_then(|g| g.as_deref().and_then(|v| v.7.clone())),
             }
             MobileSurfaceGuard {
                 surfaces: reaction_surfaces,
@@ -5582,18 +5599,10 @@ fn MessageGroupComponent(
                                         let chip_bar_warning: Option<&'static str> = newcomer_eviction
                                             .as_deref()
                                             .and_then(|ev| {
-                                                let has_existing = user_reaction.is_some();
-                                                let mut warning: Option<&'static str> = None;
-                                                for reaction in &row_reactions {
-                                                    if let Some(w) = ev.reaction_warning(has_existing, reaction.mine) {
-                                                        warning = Some(match warning {
-                                                            None => w,
-                                                            Some(prev) if prev == w => prev,
-                                                            Some(_) => newcomer_limit::REACT_CHANGE_OR_REMOVE_WARNING,
-                                                        });
-                                                    }
-                                                }
-                                                warning
+                                                ev.chip_bar_warning(
+                                                    user_reaction.is_some(),
+                                                    row_reactions.iter().map(|r| r.mine),
+                                                )
                                             });
 
                                         rsx! {
@@ -6018,7 +6027,7 @@ fn MessageGroupComponent(
                                             if let Some(warn) = chip_bar_warning {
                                                 p {
                                                     "data-testid": "reaction-chips-eviction-warning",
-                                                    class: "text-[11px] font-medium text-warning-text mt-1",
+                                                    class: "msg-chip-eviction-warning text-[11px] font-medium text-warning-text",
                                                     "{warn}"
                                                 }
                                             }
