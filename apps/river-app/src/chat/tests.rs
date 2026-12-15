@@ -11190,3 +11190,585 @@ fn a_two_line_title_keeps_the_headers_controls_in_place() {
         }
     }
 }
+
+/// Clicking River share/node links in chat messages (markdown and plain-text fallback), DM threads,
+/// room descriptions, or with `?invitation=` / short handles / malformed `?room=` handles them
+/// in-app rather than launching a browser.
+#[test]
+fn clicking_river_links_in_chat_dms_and_details_opens_in_app() {
+    use ed25519_dalek::SigningKey;
+    use river_core::room_state::member::MemberId;
+
+    let app = crate::rooms::grant::RIVER_WEB_APP;
+    let italiani = "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+    let fora = "D7CBEs6oDj44ZYbiR1SW7XEoVsNkuz1CNpoVyu4Dn1SE";
+    let freepinion = "hern9tdsBrixQ9GYTXzgAAXJ8WPFRrKKPqBurEZ1WYV";
+    let italiani_vk_bytes: [u8; 32] = bs58::decode(italiani)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let italiani_handle_raw = crate::short_handle::ShortHandle::derive(&italiani_vk_bytes);
+    let italiani_handle = italiani_handle_raw.to_base58();
+    let fora_vk_bytes: [u8; 32] = bs58::decode(fora).into_vec().unwrap().try_into().unwrap();
+    let fora_handle_raw = crate::short_handle::ShortHandle::derive(&fora_vk_bytes);
+    let fora_handle = fora_handle_raw.to_base58();
+
+    let mut state = from_node("town-square");
+    let mut rooms = state.chat.rooms().to_vec();
+    // Point rooms[2] to Italiani so clicking its full key or handle switches directly to it.
+    let switched_room = italiani.to_owned();
+    rooms[2].key = switched_room.clone();
+    let base_msg = rooms[0].messages[0].clone();
+    // Put all three backlog #161 links plus short handles and a malformed room link in room 0.
+    let msg_md_for = |key: &str, text: &str| {
+        let mut m = base_msg.clone();
+        m.key = key.to_owned();
+        m.text = text.to_owned();
+        m.source = text.to_owned();
+        m.md = text.to_owned();
+        m
+    };
+    let link_existing = format!("https://freenet.org/open#{app}/?room={switched_room}");
+    let link_short_existing = format!("https://freenet.org/open#{app}/?room={italiani_handle}");
+    let link_new = format!("https://freenet.org/open#{app}/?room={freepinion}");
+    let link_short_new = format!("https://freenet.org/open#{app}/?room={fora_handle}");
+    let link_bad = format!("https://freenet.org/open#{app}/?room=badkey");
+    let inv_plan = crate::rooms::create::new_room(
+        SigningKey::from_bytes(&[77; 32]),
+        "Invite Room",
+        "Olive",
+        false,
+    )
+    .unwrap();
+    let inv_live = crate::rooms::room::LiveRoom::new(crate::rooms::work::stored(&inv_plan.room));
+    let (_, inv_raw) =
+        crate::rooms::create::invitation(&inv_live, &format!("https://freenet.org/open#{app}/"))
+            .unwrap();
+    let inv_code = inv_raw.split_once("?invitation=").unwrap().1.to_owned();
+    let mut plain_only = msg_md_for(
+        "m-plain",
+        &format!("plain: https://freenet.org/open#{app}/?room={switched_room}"),
+    );
+    plain_only.md.clear();
+
+    rooms[0].description =
+        format!("See https://freenet.org/open#{app}/?room={freepinion} and {link_bad}");
+    rooms[0].messages = vec![
+        msg_md_for("m-existing", &format!("Join {link_existing}")),
+        msg_md_for("m-short-existing", &format!("Have {link_short_existing}")),
+        msg_md_for("m-invite", &inv_raw),
+        msg_md_for("m-new", &format!("Try {link_new}")),
+        msg_md_for("m-short", &format!("Short {link_short_new}")),
+        msg_md_for("m-bad", &format!("Bad {link_bad}")),
+        plain_only,
+    ];
+    let peer = MemberId::from(&SigningKey::from_bytes(&[7; 32]).verifying_key());
+    let peer_uid = crate::rooms::dm::peer_key(peer);
+    let dm_room = rooms[0].key.clone();
+    state.chat.show_node_rooms(
+        rooms,
+        Some("town-square"),
+        super::LinkStatus::Live,
+        29_000_000,
+    );
+    state.chat.select("town-square");
+    // Add an inbound DM containing a River link so DM thread clicks are covered too.
+    state.chat.dm.apply(super::dm_model::DmSnapshot {
+        room_keys: vec![dm_room.clone()],
+        threads: vec![std::sync::Arc::new(super::dm_model::DmThread {
+            room: dm_room.clone(),
+            room_name: "Book Club".into(),
+            peer_key: peer_uid.clone(),
+            peer,
+            peer_name: "Bob".into(),
+            peer_is_member: true,
+            messages: vec![super::dm_model::DmMessage {
+                key: "dm-1".into(),
+                outgoing: false,
+                timestamp: 1000,
+                body: super::dm_model::DmBody::Text(format!(
+                    "dm room https://freenet.org/open#{app}/?room={switched_room}"
+                )),
+                pending: None,
+            }],
+            last_ts: 1000,
+            last_inbound_ts: 1000,
+            last_inbound_signed: 1000,
+        })],
+        truncated: Vec::new(),
+        hydrated: true,
+        purges: Vec::new(),
+        archived: Vec::new(),
+    });
+    let mut rt = render(state, WINDOW_SIZE);
+
+    let click_rendered_link = |rt: &mut Runtime<RiverApp>, param: &str, min_y: f32| {
+        let needle = format!("?room={param}");
+        let matches: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.contains(&needle)) && e.rect[1] >= min_y)
+            .collect();
+        let link = matches
+            .first()
+            .cloned()
+            .unwrap_or_else(|| panic!("no rendered link containing {needle} >= y={min_y}"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + (link.rect[3] / 2.0).min(11.0),
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        rt.frame(0.2);
+    };
+
+    // 1. Clicking a link (full key or short handle) to a room already in the list opens it directly.
+    click_rendered_link(&mut rt, &switched_room, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.room().unwrap().key, switched_room);
+    assert!(rt.state.chat.form.open.is_none());
+
+    rt.update(|s, _| {
+        s.chat.select("town-square");
+    });
+    rt.frame(0.1);
+    let _ = std::mem::take(&mut rt.state.chat.outgoing);
+    click_rendered_link(&mut rt, &italiani_handle, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.room().unwrap().key, switched_room);
+    assert!(rt.state.chat.form.open.is_none());
+    assert!(
+        !rt.state
+            .chat
+            .outgoing
+            .iter()
+            .any(|c| matches!(c.action, Action::ResolveShortLink { .. })),
+        "known short handle should open locally without a lookup"
+    );
+
+    // Switch back to town-square for remaining message checks.
+    rt.update(|s, _| {
+        s.chat.select("town-square");
+    });
+    rt.frame(0.1);
+
+    // 2. Clicking an unjoined room link opens the Join dialog prefilled for LinkJoin.
+    click_rendered_link(&mut rt, freepinion, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    assert!(matches!(
+        &rt.state.chat.form.join,
+        super::JoinPreview::RoomLink { target, name: None } if target == freepinion
+    ));
+    press(&mut rt, "form-submit");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    assert!(matches!(
+        sent.as_slice(),
+        [Command {
+            action: Action::JoinByLink { .. },
+            ..
+        }]
+    ));
+
+    // 2b. Clicking a rendered invitation link opens the Join dialog prefilled for JoinPreview::New.
+    let inv_needle = format!("?invitation={inv_code}");
+    let inv_link = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref().is_some_and(|k| k.contains(&inv_needle)) && e.rect[1] >= 80.0)
+        .expect("rendered invitation link");
+    let (ix, iy) = (
+        inv_link.visible[0] + inv_link.visible[2] / 2.0,
+        inv_link.visible[1] + 6.0,
+    );
+    rt.pointer_move(ix, iy);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(0.1);
+    rt.frame(0.2);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    assert!(matches!(
+        rt.state.chat.form.join,
+        super::JoinPreview::New { .. }
+    ));
+    press(&mut rt, "form-cancel");
+
+    // 3. Clicking a short handle link opens Join dialog, emits ResolveShortLink, and guards stale results.
+    click_rendered_link(&mut rt, &fora_handle, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    assert!(matches!(
+        std::mem::take(&mut rt.state.chat.outgoing).as_slice(),
+        [Command {
+            action: Action::ResolveShortLink { .. },
+            ..
+        }]
+    ));
+    // Stale result for another handle does not alter the pending lookup.
+    rt.update(move |s, _| {
+        s.chat.apply_short_link(
+            italiani_handle_raw.0,
+            Ok(SigningKey::from_bytes(&[99; 32]).verifying_key()),
+        );
+    });
+    assert!(matches!(
+        rt.state.chat.form.short_resolve,
+        Some((h, super::ShortLinkState::Resolving)) if h == fora_handle_raw
+    ));
+    press(&mut rt, "form-cancel");
+    let _ = std::mem::take(&mut rt.state.chat.outgoing);
+    // Stale result after the dialog closed does nothing even if short_resolve was still set.
+    rt.update(move |s, _| {
+        s.chat.form.short_resolve = Some((fora_handle_raw, super::ShortLinkState::Resolving));
+        s.chat.apply_short_link(
+            fora_handle_raw.0,
+            Ok(SigningKey::from_bytes(&[98; 32]).verifying_key()),
+        );
+    });
+    assert!(rt.state.chat.form.open.is_none());
+    assert!(matches!(
+        rt.state.chat.form.short_resolve,
+        Some((_, super::ShortLinkState::Resolving))
+    ));
+    rt.update(|s, _| s.chat.form.short_resolve = None);
+
+    // 4. Clicking a malformed ?room= link shows the link-notice modal instead of opening a browser.
+    click_rendered_link(&mut rt, "badkey", 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert!(rt.find("link-notice-dialog").is_some());
+    press(&mut rt, "link-notice-ok");
+    assert!(rt.find("link-notice-dialog").is_none());
+
+    // 5. In room details: clicking an invalid link layers link-notice over details without closing it;
+    // clicking a valid room link closes details and opens the Join dialog.
+    press(&mut rt, "room-title");
+    assert!(rt.find("room-details-dialog").is_some());
+    let desc_box = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("details-description-scroll"))
+        .expect("details description scroll box")
+        .rect;
+    let click_in_details = |rt: &mut Runtime<RiverApp>, param: &str| {
+        let needle = format!("?room={param}");
+        let link = rt
+            .elements()
+            .into_iter()
+            .rfind(|e| {
+                e.key.as_deref().is_some_and(|k| k.contains(&needle))
+                    && e.rect[0] >= desc_box[0] - 1.0
+                    && e.rect[1] >= desc_box[1] - 1.0
+                    && e.rect[1] <= desc_box[1] + desc_box[3] + 1.0
+            })
+            .unwrap_or_else(|| panic!("no details link containing {needle}"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + (link.rect[3] / 2.0).min(11.0),
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        rt.frame(0.2);
+    };
+    click_in_details(&mut rt, "badkey");
+    assert!(rt.find("link-notice-dialog").is_some());
+    assert!(
+        rt.find("room-details-dialog").is_some(),
+        "invalid link notice must not destroy room details underneath"
+    );
+    press(&mut rt, "link-notice-ok");
+    assert!(rt.find("link-notice-dialog").is_none());
+    click_in_details(&mut rt, freepinion);
+    assert!(rt.take_url_requests().is_empty());
+    assert!(rt.find("room-details-dialog").is_none());
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    press(&mut rt, "form-cancel");
+
+    // 6. Plain-text fallback message link opens the existing room directly.
+    rt.update(|s, _| {
+        s.chat.select("town-square");
+        s.chat.edit_rooms(|rooms| {
+            rooms[0].messages.retain(|m| m.key == "m-plain");
+        });
+    });
+    rt.settle_all();
+    rt.frame(0.1);
+    click_rendered_link(&mut rt, &switched_room, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.chat.room().unwrap().key, switched_room);
+
+    // 7. Clicking a room link inside a DM thread leaves the DM and opens the target room.
+    rt.update(move |s, _| {
+        s.chat.open_dm(&dm_room, &peer_uid);
+    });
+    rt.settle_all();
+    rt.frame(0.1);
+    assert!(rt.state.chat.dm.is_open());
+    assert!(rt.find("dm-thread").is_some());
+    let dm_links = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.contains(&format!("?room={switched_room}")))
+                && e.rect[1] >= 80.0
+        })
+        .count();
+    assert_eq!(dm_links, 1, "only the DM message link should be mounted");
+    click_rendered_link(&mut rt, &switched_room, 80.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert!(!rt.state.chat.dm.is_open());
+    assert_eq!(rt.state.chat.room().unwrap().key, switched_room);
+
+    // 8. Example/offline mode refuses new-room & invitation links in-app with link-notice,
+    // preserving open dialogs underneath (clearing only menus).
+    let mut offline_rt = render(connected(), WINDOW_SIZE);
+    press(&mut offline_rt, "room-title");
+    assert!(offline_rt.find("room-details-dialog").is_some());
+    offline_rt.update(move |s, _| {
+        s.chat.link_menu = Some((link_new.clone(), rune::PointerPress { x: 100.0, y: 100.0 }));
+        assert!(s.chat.open_river_link(&link_new));
+    });
+    offline_rt.frame(0.1);
+    assert!(offline_rt.state.chat.link_menu.is_none());
+    assert!(offline_rt.find("room-details-dialog").is_some());
+    assert_eq!(
+        offline_rt.state.chat.link_notice.as_ref().map(|(t, _)| *t),
+        Some("Can't join rooms right now")
+    );
+    press(&mut offline_rt, "link-notice-ok");
+    offline_rt.update(|s, _| {
+        s.chat.link_menu = Some((
+            format!("https://freenet.org/open#{app}/?invitation=abc123"),
+            rune::PointerPress { x: 100.0, y: 100.0 },
+        ));
+        assert!(s.chat.open_river_link(&format!(
+            "https://freenet.org/open#{app}/?invitation=abc123"
+        )));
+    });
+    offline_rt.frame(0.1);
+    assert!(offline_rt.state.chat.link_menu.is_none());
+    assert!(offline_rt.find("room-details-dialog").is_some());
+    assert_eq!(
+        offline_rt.state.chat.link_notice.as_ref().map(|(t, _)| *t),
+        Some("Can't accept invitation right now")
+    );
+}
+
+#[test]
+fn join_dialog_restarts_short_link_when_room_leaves_full_list_without_skipping_apply_rooms() {
+    let app = crate::rooms::grant::RIVER_WEB_APP;
+    let italiani = "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+    let italiani_vk_bytes: [u8; 32] = bs58::decode(italiani)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let italiani_handle_raw = crate::short_handle::ShortHandle::derive(&italiani_vk_bytes);
+    let italiani_handle = italiani_handle_raw.to_base58();
+
+    let mut state = from_node("town-square");
+    let mut rooms = state.chat.rooms().to_vec();
+    rooms[2].key = italiani.to_owned();
+    let fallback_key = rooms[0].key.clone();
+    state.chat.show_node_rooms(
+        rooms.clone(),
+        Some(italiani),
+        super::LinkStatus::Live,
+        29_000_000,
+    );
+    state.chat.select(italiani);
+    assert_eq!(state.chat.room().unwrap().key, italiani);
+
+    // Open the Join dialog on the short handle while Italiani is still in the list (as pasted).
+    state.chat.open_dialog(super::DialogKind::Join);
+    state.chat.form.code.replace_text(format!(
+        "https://freenet.org/open#{app}/?room={italiani_handle}"
+    ));
+    state.chat.join_code_edited();
+    assert_eq!(state.chat.form.open, Some(super::DialogKind::Join));
+    assert!(state.chat.form.short_resolve.is_none());
+    let _ = std::mem::take(&mut state.chat.outgoing);
+
+    // A partial list missing Italiani while reconnecting must NOT trigger a short lookup.
+    let without_italiani: Vec<_> = rooms
+        .iter()
+        .filter(|r| r.key != italiani)
+        .cloned()
+        .collect();
+    state.chat.show_node_rooms(
+        without_italiani.clone(),
+        None,
+        super::LinkStatus::Reconnecting,
+        29_000_001,
+    );
+    assert!(
+        state.chat.form.short_resolve.is_none(),
+        "partial list must not restart short lookup"
+    );
+    assert!(state.chat.outgoing.is_empty());
+
+    // First settle back to Live with full list still containing Italiani (clears catching_up),
+    // then deliver a Live full list without Italiani.
+    state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
+    let _ = std::mem::take(&mut state.chat.outgoing);
+    state
+        .chat
+        .show_node_rooms(without_italiani, None, super::LinkStatus::Live, 29_000_003);
+
+    assert!(
+        matches!(
+            state.chat.form.short_resolve,
+            Some((h, super::ShortLinkState::Resolving)) if h == italiani_handle_raw
+        ),
+        "leaving full list should start short handle lookup, got {:?}",
+        state.chat.form.short_resolve
+    );
+    assert!(
+        state
+            .chat
+            .outgoing
+            .iter()
+            .any(|c| matches!(c.action, Action::ResolveShortLink { handle } if handle == italiani_handle_raw.0)),
+        "leaving full list should emit ResolveShortLink"
+    );
+    assert_eq!(
+        state.chat.room().map(|r| r.key.as_str()),
+        Some(fallback_key.as_str()),
+        "apply_rooms must still reselect another room when the open room leaves"
+    );
+
+    // If the lookup fails and then the room returns to the full list, cancel clears the error too.
+    state
+        .chat
+        .apply_short_link(italiani_handle_raw.0, Err("timed out".to_owned()));
+    assert!(state.chat.form.error.is_some());
+    state.chat.form.short_resolve = Some((italiani_handle_raw, super::ShortLinkState::Resolving));
+    let _ = std::mem::take(&mut state.chat.outgoing);
+    let mut back = state.chat.rooms().to_vec();
+    let mut restored = back[0].clone();
+    restored.key = italiani.to_owned();
+    back.push(restored);
+    state
+        .chat
+        .show_node_rooms(back, None, super::LinkStatus::Live, 29_000_004);
+    assert!(state.chat.form.short_resolve.is_none());
+    assert!(state.chat.form.error.is_none());
+    assert!(
+        state
+            .chat
+            .outgoing
+            .iter()
+            .any(|c| matches!(c.action, Action::CancelShortLink)),
+        "room rejoining the list should cancel an active lookup"
+    );
+}
+
+#[test]
+fn submit_join_ignores_enter_while_resolving_and_retries_after_failure() {
+    let app = crate::rooms::grant::RIVER_WEB_APP;
+    let fora = "D7CBEs6oDj44ZYbiR1SW7XEoVsNkuz1CNpoVyu4Dn1SE";
+    let fora_vk_bytes: [u8; 32] = bs58::decode(fora).into_vec().unwrap().try_into().unwrap();
+    let fora_handle = crate::short_handle::ShortHandle::derive(&fora_vk_bytes);
+
+    let mut state = from_node("town-square");
+    state.chat.open_dialog(super::DialogKind::Join);
+    state.chat.form.code.replace_text(format!(
+        "https://freenet.org/open#{app}/?room={}",
+        fora_handle.to_base58()
+    ));
+    state.chat.join_code_edited();
+    assert!(matches!(
+        state.chat.form.short_resolve,
+        Some((h, super::ShortLinkState::Resolving)) if h == fora_handle
+    ));
+    let _ = std::mem::take(&mut state.chat.outgoing);
+
+    // Pressing Enter (`submit_join`) while Resolving must not cancel or re-start the lookup.
+    state.chat.submit_join();
+    assert!(
+        state.chat.outgoing.is_empty(),
+        "submit_join while Resolving must not emit commands: {:?}",
+        state.chat.outgoing
+    );
+
+    // Once failed, pressing Enter (`submit_join`) retries the lookup once.
+    state
+        .chat
+        .apply_short_link(fora_handle.0, Err("timed out".to_owned()));
+    state.chat.submit_join();
+    assert!(matches!(
+        std::mem::take(&mut state.chat.outgoing).as_slice(),
+        [Command {
+            action: Action::ResolveShortLink { handle },
+            ..
+        }] if *handle == fora_handle.0
+    ));
+}
+
+#[test]
+fn join_dialog_clears_known_name_for_full_key_only_when_room_leaves_full_list() {
+    let app = crate::rooms::grant::RIVER_WEB_APP;
+    let italiani = "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+
+    let mut state = from_node("town-square");
+    let mut rooms = state.chat.rooms().to_vec();
+    rooms[2].key = italiani.to_owned();
+    let italiani_name = rooms[2].name.clone();
+    state.chat.show_node_rooms(
+        rooms.clone(),
+        Some("town-square"),
+        super::LinkStatus::Live,
+        29_000_000,
+    );
+
+    state.chat.open_dialog(super::DialogKind::Join);
+    state
+        .chat
+        .form
+        .code
+        .replace_text(format!("https://freenet.org/open#{app}/?room={italiani}"));
+    state.chat.join_code_edited();
+    assert!(matches!(
+        &state.chat.form.join,
+        super::JoinPreview::RoomLink { target, name: Some(n) } if target == italiani && n == &italiani_name
+    ));
+
+    // A partial list missing the room keeps its known name.
+    let without: Vec<_> = rooms
+        .iter()
+        .filter(|r| r.key != italiani)
+        .cloned()
+        .collect();
+    state.chat.show_node_rooms(
+        without.clone(),
+        None,
+        super::LinkStatus::Reconnecting,
+        29_000_001,
+    );
+    assert!(matches!(
+        &state.chat.form.join,
+        super::JoinPreview::RoomLink { name: Some(n), .. } if n == &italiani_name
+    ));
+
+    // Settle back to Live with Italiani present (clearing `catching_up`), then deliver a Live
+    // full list without it: `name` clears to `None` so Join offers joining it.
+    state
+        .chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
+    state
+        .chat
+        .show_node_rooms(without, None, super::LinkStatus::Live, 29_000_003);
+    assert!(matches!(
+        &state.chat.form.join,
+        super::JoinPreview::RoomLink { target, name: None } if target == italiani
+    ));
+}

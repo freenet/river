@@ -243,6 +243,7 @@ impl Chat {
             || self.overview
             || self.discover.open
             || self.shortcuts_open
+            || self.link_notice.is_some()
     }
 
     /// The chord arrived at `now` (see [`CHORD_QUIET`]): opens or closes the switcher unless it

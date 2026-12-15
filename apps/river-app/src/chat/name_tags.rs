@@ -896,9 +896,9 @@ mod tests {
             // 78-79 the bare name the mention is written with, which carries no tag (a mention
             // is a wire value); the popup shows the tag as the candidate's description.
             ("mention.rs", 2),
-            // The nickname editor and the create and join form (925-932, 1883-2201, 2242-2441),
+            // The nickname editor and the create and join form (925-932, 1883-2201, 2242-2650),
             // and 1400 the reply wire measure, which measures what is sent (the bare name).
-            ("mod.rs", 20),
+            ("mod.rs", 21),
             // 141 `Member::shown_name` itself, 504 the "Unknown" stand-in of
             // `Room::shown_name`, 518 `Room::names_in_use`.
             ("model.rs", 3),

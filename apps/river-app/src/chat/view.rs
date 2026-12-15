@@ -40,8 +40,9 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let p = st::palette();
     let k = Kit::neutral(st::is_dark());
     let finish = |mut screen: El, mut layer: Vec<El>| {
-        // Mount link and room context menus last in `layer` so right-clicking a link inside
-        // a modal dialog (such as Room Details) paints the menu above the dialog scrim.
+        // Mount link notices above other modal dialogs (such as Room Details), and context menus
+        // last so right-clicking inside any dialog still paints the menu on top.
+        link_notice_dialog(chat, &k, &mut layer);
         screen = screen.child(link_menu(chat, &k, &mut layer));
         screen = screen.child(room_menu(chat, &k, &mut layer));
         rune_kit::root(screen, layer)
@@ -150,15 +151,23 @@ fn link_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
         Some((url, press)) => (url.clone(), Some(*press)),
         None => (String::new(), None),
     };
+    let open_label = match super::river_link::parse_river_link(&url) {
+        Some(super::river_link::RiverLink::Invitation(_)) => "Open invitation",
+        Some(super::river_link::RiverLink::Room(_)) => "Open room",
+        Some(super::river_link::RiverLink::InvalidRoom(_)) => "Show problem",
+        None => "Open link",
+    };
     let (open_url, copy_url) = (url.clone(), url);
     rune_kit::context_menu(
         "link-menu",
         el().key("link-menu-anchor").size(0.0, 0.0),
         press,
     )
-    .item(rune_kit::MenuItem::new("Open link").on_select_tx(
+    .item(rune_kit::MenuItem::new(open_label).on_select_tx(
         move |s: &mut RiverApp, tx: &mut rune::Tx| {
-            let _ = tx.open_url(&open_url);
+            if !s.chat.open_river_link(&open_url) {
+                let _ = tx.open_url(&open_url);
+            }
             s.chat.link_menu = None;
         },
     ))
@@ -211,18 +220,7 @@ fn room_menu(chat: &Chat, k: &Kit, layer: &mut Vec<El>) -> El {
 
 type Get = fn(&mut RiverApp) -> &mut rune::TextEdit;
 
-/// What the join dialog says when River could not open a room link in the browser: the link,
-/// so the user can open it themselves.
-pub(crate) fn room_link_not_opened(url: &str, why: &dyn std::fmt::Display) -> String {
-    format!("River couldn't open your browser ({why}). Open this link in it yourself: {url}")
-}
-
-/// What the join dialog says of a pasted link to a room that is not in the list.
-pub(crate) const ROOM_LINK_NOTE: &str = "This is a link to a room, not an invite code. In a room \
-anyone can join, you join by sending a message in River in your browser, and the room then shows \
-up here too. For an invite-only room, ask a member for an invitation.";
-
-/// Said for a link to a room not in the list that names the room's key: it is joined here.
+/// Said for a link to a room not in the list: it is joined here once its key is known.
 pub(crate) const ROOM_LINK_JOIN_NOTE: &str = "This is a link to a room, not an invite code. If \
 anyone can join the room, you can join it here: your first message joins you, after your \
 computer solves a short puzzle. For an invite-only room, ask a member for an invitation.";
@@ -232,11 +230,17 @@ pub(crate) const ROOM_LINK_DISCOVER_NOTE: &str = "This is the room you picked in
 anyone can join it, you can join it here: your first message joins you, after your computer \
 solves a short puzzle. For an invite-only room, ask a member for an invitation.";
 
-/// Whether the join dialog's link names a room not in the list by its key: then it is joined
-/// here, not opened in the browser.
-fn room_link_joins(join: &JoinPreview) -> bool {
-    matches!(join, JoinPreview::RoomLink { name: None, target, .. }
-        if crate::rooms::create::room_link_key(target).is_some())
+/// Whether the join dialog's link names a room not in the list whose owner key is known (either
+/// from the link directly or from resolving a short handle in-app): then it is joined here.
+fn room_link_joins(chat: &Chat) -> bool {
+    matches!(
+        &chat.form.join,
+        JoinPreview::RoomLink {
+            name: None,
+            target,
+        } if crate::rooms::create::room_link_key(target).is_some()
+            || matches!(chat.form.short_resolve, Some((_, super::ShortLinkState::Resolved(_))))
+    )
 }
 
 /// The join dialog's invite code box. Each edit decides what the code is
@@ -253,6 +257,36 @@ fn join_code_field(chat: &Chat, k: &Kit) -> El {
         .build(k)
         .key("invite-code")
         .w_full()
+}
+
+/// Modal notice shown when clicking a malformed River link or a new-room/invitation link
+/// while offline/in example mode.
+fn link_notice_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
+    let Some((title, message)) = &chat.link_notice else {
+        return;
+    };
+    DialogSpec::new("link-notice", *title, |s: &mut RiverApp| {
+        s.chat.link_notice = None;
+    })
+    .width(420.0)
+    .child(
+        text(message.clone())
+            .font(k.ty.ui)
+            .color(st::palette().text_secondary)
+            .wrap()
+            .w_full()
+            .key("link-notice-body"),
+    )
+    .footer(dk::footer(
+        Vec::new(),
+        vec![dk::primary_button(
+            k,
+            "OK",
+            "link-notice-ok",
+            |s: &mut RiverApp| s.chat.link_notice = None,
+        )],
+    ))
+    .build(k, layer);
 }
 
 /// The create and join dialogs, asking what the web UI's `CreateRoomModal` and
@@ -380,9 +414,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                         crate::rooms::create::room_name_or_standin(name)
                     )));
                 }
-                JoinPreview::RoomLink {
-                    name: None, target, ..
-                } if crate::rooms::create::room_link_key(target).is_some() => {
+                JoinPreview::RoomLink { name: None, .. } if room_link_joins(chat) => {
                     body = body.child(note(
                         if chat.form.from_discover.as_deref() == Some(chat.form.code.text.trim()) {
                             ROOM_LINK_DISCOVER_NOTE.to_owned()
@@ -391,9 +423,17 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                         },
                     ));
                 }
-                JoinPreview::RoomLink { name: None, .. } => {
-                    body = body.child(note(ROOM_LINK_NOTE.to_owned()));
+                JoinPreview::RoomLink { name: None, .. }
+                    if matches!(
+                        chat.form.short_resolve,
+                        Some((_, super::ShortLinkState::Resolving))
+                    ) =>
+                {
+                    body = body.child(note(
+                        "Looking up this short link. This can take a few seconds.".to_owned(),
+                    ));
                 }
+                JoinPreview::RoomLink { name: None, .. } => {}
                 JoinPreview::Have { name, .. } => {
                     body = body.child(note(format!(
                         "You already have “{}” in your list, but you are not a current member \
@@ -403,7 +443,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     )));
                 }
             }
-            let link_join = room_link_joins(&chat.form.join);
+            let link_join = room_link_joins(chat);
             if link_join {
                 // Empty keeps the nickname generated from the key the join makes, as the web UI.
                 body = body.child(field(
@@ -475,28 +515,25 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
     } else {
         submit_label
     };
-    // A link to a room not in the list is opened in River in the browser, where a room anyone
-    // can join is joined; the room then shows up here too.
-    let submit_button = match (&chat.form.join, kind) {
+    let submit_button = match (&chat.form.join, kind, &chat.form.short_resolve) {
         (
-            JoinPreview::RoomLink {
-                name: None, url, ..
-            },
+            JoinPreview::RoomLink { name: None, .. },
             DialogKind::Join,
-        ) if !room_link_joins(&chat.form.join) => {
-            let url = url.clone();
-            Button::new("Open in browser")
-                .variant(ButtonVariant::Contrast)
-                .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
-                    // If it can't be opened, the dialog stays and says where to go instead.
-                    match tx.open_url(&url) {
-                        Ok(()) => s.chat.close_dialog(),
-                        Err(e) => s.chat.form.error = Some(room_link_not_opened(&url, &e)),
-                    }
-                })
-                .build(k)
-                .key("form-submit")
-        }
+            Some((_, super::ShortLinkState::Resolving)),
+        ) if !room_link_joins(chat) => Button::new("Looking up\u{2026}")
+            .variant(ButtonVariant::Contrast)
+            .disabled(true)
+            .build(k)
+            .key("form-submit"),
+        (
+            JoinPreview::RoomLink { name: None, .. },
+            DialogKind::Join,
+            Some((_, super::ShortLinkState::Failed(_))),
+        ) if !room_link_joins(chat) => Button::new("Try again")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut RiverApp| s.chat.retry_short_link())
+            .build(k)
+            .key("form-submit"),
         _ => Button::new(submit_text)
             .variant(ButtonVariant::Contrast)
             .on_press(move |s: &mut RiverApp| submit(s))

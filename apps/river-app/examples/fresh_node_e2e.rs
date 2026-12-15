@@ -191,7 +191,7 @@ impl App {
                 RoomsUpdate::DmInvite { ticket, result, .. } => {
                     self.dm_invite_results.push((ticket, result))
                 }
-                RoomsUpdate::Status(_) => {}
+                RoomsUpdate::Status(_) | RoomsUpdate::ShortLink { .. } => {}
             }
         }
         println!("{}: {what}", self.name);

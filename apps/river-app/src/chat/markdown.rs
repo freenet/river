@@ -524,7 +524,7 @@ pub fn render(
                 if let Some(uid) = mention_member(url) {
                     // A mention chip opens the member's dialog, as in the web UI.
                     s.chat.open_member(uid);
-                } else if openable(url) {
+                } else if !s.chat.open_river_link(url) && openable(url) {
                     let _ = tx.open_url(url.trim());
                 }
             })
@@ -542,7 +542,18 @@ pub fn render(
                     _ => Some(chip(soft, muted)),
                 }
             })
-            .link_help(|url| openable(url).then(|| format!("Opens {url}")))
+            .link_help(|url| match super::river_link::parse_river_link(url) {
+                Some(super::river_link::RiverLink::Invitation(_)) => {
+                    Some("Opens invitation in River".to_owned())
+                }
+                Some(super::river_link::RiverLink::Room(_)) => {
+                    Some("Opens room in River".to_owned())
+                }
+                Some(super::river_link::RiverLink::InvalidRoom(_)) => {
+                    Some("Invalid River room link".to_owned())
+                }
+                None => openable(url).then(|| format!("Opens {url}")),
+            })
             // Right-click a link for Open and Copy link, as in a browser. This takes the press from
             // every link, so a mention chip or a non-web link shows no menu at all.
             .on_link_secondary(

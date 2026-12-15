@@ -20,6 +20,9 @@
 //!
 //! Generation 1 is frozen: a different resolver is a new generation with a new
 //! domain string, never an edit of the constants here.
+//!
+//! `apps/river-app` compiles this file directly with `#[path]` (`.github/workflows/apps.yml`
+//! runs on changes here), so it must stay free of WASM- and Dioxus-only items.
 
 use freenet_stdlib::prelude::ContractInstanceId;
 use std::fmt;
