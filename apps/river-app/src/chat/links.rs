@@ -785,12 +785,12 @@ fn code_span(text: &str, ticks: usize) -> String {
 // ---- Ported from the web UI -------------------------------------------------------------
 
 /// Parsed shape of a Freenet web-contract URL.
-struct FreenetWebUrl<'a> {
+pub(super) struct FreenetWebUrl<'a> {
     /// The contract ID — base58-encoded 32-byte BLAKE3 hash (43 or 44 chars).
-    contract_id: &'a str,
+    pub(super) contract_id: &'a str,
     /// Anything after the contract ID: leading slash + path, query, fragment.
     /// `""` for `/v1/contract/web/<id>` with nothing after.
-    suffix: &'a str,
+    pub(super) suffix: &'a str,
     /// Same-origin absolute path including the marker: `/v1/contract/web/<id><suffix>`.
     /// Used as a host/port-agnostic href.
     absolute_path: &'a str,
@@ -1184,7 +1184,7 @@ fn label_rooms_contradict_destination(texts: &[&str], href: &str) -> bool {
 // keep in sync with ui/src/components/conversation/markdown.rs::query_values (parity rule: same inputs, same verdict; see module docs)
 /// The values of parameter `name` in `href`'s query, names and values decoded
 /// as `URLSearchParams` decodes them (`+` is a space, percent-escapes decoded).
-fn query_values(href: &str, name: &str) -> Vec<String> {
+pub(super) fn query_values(href: &str, name: &str) -> Vec<String> {
     // Native: `href` is the destination as the parser decoded it.
     let before_fragment = href.split_once('#').map_or(href, |(h, _)| h);
     let Some((_, query)) = before_fragment.split_once('?') else {
@@ -1314,7 +1314,7 @@ fn is_relative_href(href: &str) -> bool {
 /// into `/foo` on the reader's local gateway — sending the click to a
 /// path the attacker chose on the *victim's* gateway, instead of to the
 /// attacker's host where it would have gone before the rewrite.
-fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
+pub(super) fn parse_freenet_web_url(url: &str) -> Option<FreenetWebUrl<'_>> {
     let scheme_end = url.find("://")?;
     let scheme = &url[..scheme_end];
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {

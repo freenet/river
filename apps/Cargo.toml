@@ -16,11 +16,13 @@
 # `.github/workflows/apps.yml` runs for `common/**` changes so a change there
 # that breaks the apps is caught.
 #
-# Two files outside apps/ are compiled in, with `include_bytes!`: the web UI's
-# logo, `ui/assets/river_logo.svg`, and the chat delegate WASM,
-# `ui/public/contracts/chat_delegate.wasm`, whose hash is the delegate key the
-# app reads rooms from. Those are file reads, not crate dependencies, so they
-# cannot touch the WASM; apps.yml runs when they change.
+# Files outside apps/ are compiled in without joining the root workspace:
+# `include_bytes!` reads `ui/assets/river_logo.svg`,
+# `ui/public/contracts/chat_delegate.wasm` (whose hash is the delegate key), and
+# `ui/public/contracts/room_contract.wasm` (whose hash is in room contract keys);
+# `#[path]` compiles `ui/src/short_handle.rs` and `ui/src/util/share_link.rs`
+# directly into `river-app`. Those are file reads, not crate dependencies, so
+# they cannot touch the WASM; `.github/workflows/apps.yml` runs when they change.
 [workspace]
 resolver = "3"
 members = ["river-app", "desktop"]

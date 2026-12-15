@@ -659,10 +659,13 @@ mod tests {
     fn dialog_titles_are_sentence_case() {
         const NAMES: &[&str] = &["Freenet", "River", "I"];
         // Computed titles. `title` in view.rs is the Create/Join match ("Create a room",
-        // "Join a room"); `screen.title` is "Use a Freenet node I already have" or
-        // "Connect to {address}?"; the third names the person.
+        // "Join a room"); `*title` in view.rs is `link_notice` ("Invalid room link",
+        // "Can't accept invitation right now", "Can't join rooms right now"); `screen.title`
+        // is "Use a Freenet node I already have" or "Connect to {address}?"; the last names the
+        // person.
         const COMPUTED: &[&str] = &[
             "title",
+            "*title",
             "screen.title",
             "format!(\"Invite {name} to another room\")",
         ];

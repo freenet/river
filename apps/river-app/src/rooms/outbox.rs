@@ -320,6 +320,14 @@ pub enum Action {
     /// The window came to the front: read again from the node every room not heard about
     /// lately ([`super::resync`]). `room` is empty. Never kept in the outbox.
     Resync,
+    /// Resolve a 16-byte short room handle against its resolver contract. `room` is empty.
+    /// Never kept in the outbox.
+    ResolveShortLink {
+        handle: [u8; 16],
+    },
+    /// Stop waiting on any pending short room link lookup. `room` is empty. Never kept in
+    /// the outbox.
+    CancelShortLink,
 }
 
 impl std::fmt::Debug for Action {
@@ -400,6 +408,14 @@ impl std::fmt::Debug for Action {
             Action::CancelRejoin => f.write_str("CancelRejoin"),
             Action::Viewing => f.write_str("Viewing"),
             Action::Resync => f.write_str("Resync"),
+            Action::ResolveShortLink { handle } => f
+                .debug_struct("ResolveShortLink")
+                .field(
+                    "handle",
+                    &crate::short_handle::ShortHandle(*handle).to_base58(),
+                )
+                .finish(),
+            Action::CancelShortLink => f.write_str("CancelShortLink"),
             Action::ExportId => f.write_str("ExportId"),
             Action::ImportId { replace, .. } => f
                 .debug_struct("ImportId")
@@ -3809,7 +3825,9 @@ impl Outbox {
             | Action::UnarchiveDm { .. }
             | Action::CancelRejoin
             | Action::Viewing
-            | Action::Resync => Err(("Your message", "Nothing to do.".to_owned())),
+            | Action::Resync
+            | Action::ResolveShortLink { .. }
+            | Action::CancelShortLink => Err(("Your message", "Nothing to do.".to_owned())),
         }
     }
 

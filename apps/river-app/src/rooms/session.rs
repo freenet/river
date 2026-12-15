@@ -202,6 +202,10 @@ pub(super) struct Pace {
     /// of how many entries remain in `legacy_delegates.toml`).
     #[cfg(test)]
     pub carry_predecessors: Option<Vec<super::carry::Predecessor>>,
+    #[cfg(test)]
+    pub short_resolve_timeouts: Option<(Duration, Duration)>,
+    #[cfg(test)]
+    pub short_busy_grace: Option<Duration>,
 }
 
 impl Pace {
@@ -251,6 +255,10 @@ impl Default for Pace {
             pointers: CheckPace::default(),
             #[cfg(test)]
             carry_predecessors: None,
+            #[cfg(test)]
+            short_resolve_timeouts: None,
+            #[cfg(test)]
+            short_busy_grace: None,
         }
     }
 }
@@ -375,6 +383,12 @@ pub enum RoomsUpdate {
         room: String,
         token: Result<String, String>,
     },
+    /// What became of a short room link lookup (`Action::ResolveShortLink`): the room's owner
+    /// verifying key, or why it failed.
+    ShortLink {
+        handle: [u8; 16],
+        result: Result<VerifyingKey, String>,
+    },
 }
 
 impl std::fmt::Debug for RoomsUpdate {
@@ -448,6 +462,14 @@ impl std::fmt::Debug for RoomsUpdate {
                 .debug_struct("Export")
                 .field("room", room)
                 .field("token", &token.as_ref().map(|_| "<hidden>"))
+                .finish(),
+            RoomsUpdate::ShortLink { handle, result } => f
+                .debug_struct("ShortLink")
+                .field(
+                    "handle",
+                    &crate::short_handle::ShortHandle(*handle).to_base58(),
+                )
+                .field("result", result)
                 .finish(),
         }
     }
@@ -548,6 +570,14 @@ fn run_with(
     let mut early_read = pace.early_read;
     // Whether the read-first retry below was just taken.
     let mut read_first_retry = false;
+    #[cfg(test)]
+    if let Some((retry, timeout)) = pace.short_resolve_timeouts {
+        rooms.short_resolver.set_timeouts(retry, timeout);
+    }
+    #[cfg(test)]
+    if let Some(grace) = pace.short_busy_grace {
+        rooms.short_resolver.set_busy_grace(grace);
+    }
     report(RoomsUpdate::Access(Access::Connecting));
     loop {
         if stop() {
@@ -883,6 +913,7 @@ fn follow_on(
     // Whatever the signing key sweep had out went with the last connection: a failure of it.
     let key_pace = (pace.key_retry_first, pace.key_retry_max);
     rooms.keys.connection_lost(key_pace, Instant::now());
+    rooms.short_resolver.on_connected();
     // A read that was out went with the connection: its stamp is not the next one's.
     rooms.dm_read_began = None;
     if let Err(e) = socket.read_early(early_read) {
@@ -1065,19 +1096,49 @@ fn follow_on(
         rooms.dm_save_tick(writes, Instant::now());
         rooms.own_purges_tick();
         rooms.kem_key_tick(Instant::now());
+        // Room updates may go out even while a short-link lookup is active: `failed_update_unnamed`
+        // holds back unnamed errors via `has_in_flight(now)` so they are not misattributed.
         if writes {
             match rooms.send_updates(socket) {
                 Ok(failed) => changed |= failed,
                 Err(e) => return e,
             }
         }
+        let now = Instant::now();
+        // Bound `owes` by `key_owed_cap` (like `SweepGate`) so a lost update reply never starves
+        // short-link lookups up to the 180 s `owed_limit`.
+        let short_busy = reload.is_some()
+            || rooms.keys.busy()
+            || resyncs.any_out()
+            || rooms.outbox.work.has_out()
+            || !subs.connect_time.is_empty()
+            || rooms.list.iter().any(|r| {
+                rooms
+                    .outbox
+                    .owes_within(&r.stored.owner_vk, pace.key_owed_cap, now)
+            });
+        let (short_reqs, short_settled) = rooms.short_resolver.tick(now, true, short_busy);
+        for req in short_reqs {
+            if let Err(e) = socket.send(&req) {
+                return e;
+            }
+        }
+        if let Some((handle, result)) = short_settled {
+            report(RoomsUpdate::ShortLink {
+                handle: handle.0,
+                result,
+            });
+        }
         // The create or join under way sends its next request, unless the stored rooms are
-        // being read, a signing key request or a room read is out: their answers and its are
-        // told apart by kind, but an error names neither.
+        // being read, a signing key request, a room read or a short-link lookup is out: their
+        // answers and its are told apart by kind, but an error names neither.
         if writes
             && let Some(mut request) = rooms.outbox.work.next_request(
-                reload.is_some() || rooms.keys.busy() || resyncs.any_out(),
-                Instant::now(),
+                reload.is_some()
+                    || rooms.keys.busy()
+                    || resyncs.any_out()
+                    || rooms.short_resolver.has_out(),
+                now,
             )
         {
             let sent = socket.send(&request);
@@ -1112,6 +1173,7 @@ fn follow_on(
         if reload.is_none()
             && !rooms.keys.busy()
             && !resyncs.any_out()
+            && !rooms.short_resolver.has_pending()
             && reload_due(&mut rooms.outbox.work, last_read.elapsed(), pace)
         {
             let (loader, reads) = Loader::start();
@@ -1130,7 +1192,11 @@ fn follow_on(
             resyncs.focus(&rooms.contract_ids(), Instant::now(), &pace.resync());
         }
         resyncs.expire(pace.resync_wait, pace.resync_late, Instant::now());
-        if reload.is_none() && !rooms.keys.busy() && !rooms.outbox.work.has_out() {
+        if reload.is_none()
+            && !rooms.keys.busy()
+            && !rooms.short_resolver.has_pending()
+            && !rooms.outbox.work.has_out()
+        {
             let viewing = rooms.viewing_contract();
             let ids = rooms.contract_ids();
             let blocked = |id: &ContractInstanceId| {
@@ -1197,6 +1263,17 @@ fn follow_on(
                 .on_contract_beside(r, &|id| subs.pending.contains_key(id) || resyncs.is_out(id))
         {
             rooms.report(status, report);
+            continue;
+        }
+        if let Some(Ok(HostResponse::ContractResponse(r))) = &response
+            && let (true, settled) = rooms.short_resolver.on_contract_response(r, Instant::now())
+        {
+            if let Some((handle, result)) = settled {
+                report(RoomsUpdate::ShortLink {
+                    handle: handle.0,
+                    result,
+                });
+            }
             continue;
         }
         match response {
@@ -1335,13 +1412,28 @@ fn follow_on(
                 let mut taken_by_work = false;
                 // An error that names nothing is a create's or join's only if nothing else
                 // could have caused it.
-                let alone = other_out(&subs, &resyncs, reload.is_some(), rooms).none();
+                let now = Instant::now();
+                let other = other_out(&subs, &resyncs, reload.is_some(), rooms, now);
+                let alone = other.none();
+                let short_unnamed_alone = names_nothing(&e)
+                    && rooms.short_resolver.has_out()
+                    && !rooms.short_resolver.has_late(now)
+                    && !other.subscribing
+                    && !other.reading_rooms
+                    && !other.reading_store
+                    && !other.key_request
+                    && !other.update_owed
+                    && !rooms.outbox.work.has_out()
+                    && !rooms.outbox.has_stale();
                 // A read given up on may still fail (the node retries a GET, each attempt up to
                 // a minute): an error naming nothing, or naming its room with no other request
                 // out for that room, may be that read's, so it is claimed by nobody. What else
                 // it could have been runs to its own deadline instead.
                 let late_reads = (names_nothing(&e)
-                    && (resyncs.any_late() || rooms.outbox.work.has_late()))
+                    && (resyncs.any_late()
+                        || rooms.outbox.work.has_late()
+                        || (rooms.short_resolver.has_late(now)
+                            && !rooms.short_resolver.has_out())))
                     || failed_contract(&e).is_some_and(|id| {
                         resyncs.is_late(&id)
                             && !resyncs.is_out(&id)
@@ -1370,10 +1462,27 @@ fn follow_on(
                     rooms
                         .keys
                         .on_error(&e.to_string(), key_pace, Instant::now());
+                } else if let (true, settled) =
+                    rooms
+                        .short_resolver
+                        .on_error(&e.to_string(), short_unnamed_alone, now)
+                {
+                    if let Some((handle, result)) = settled {
+                        report(RoomsUpdate::ShortLink {
+                            handle: handle.0,
+                            result,
+                        });
+                    }
                 } else if let Some((id, cause)) = failed_update(&e) {
                     changed |= rooms.update_answered(&id, Err(cause));
                 } else if let Some((id, cause)) = rooms
-                    .failed_update_unnamed(&e, &subs, reload.is_some() || resyncs.any_out())
+                    .failed_update_unnamed(
+                        &e,
+                        &subs,
+                        reload.is_some()
+                            || resyncs.any_out()
+                            || rooms.short_resolver.has_in_flight(now),
+                    )
                     // An UPDATE goes out for a room whose read is out (the user's message is
                     // not held for a read), so its `MissingContract` could be the read's: it
                     // is taken for the read below. A real UPDATE failure then shows when its
@@ -1528,6 +1637,7 @@ struct OtherOut {
     reading_store: bool,
     key_request: bool,
     update_owed: bool,
+    short_resolve: bool,
 }
 
 /// What else is out on the connection now.
@@ -1536,6 +1646,7 @@ fn other_out(
     resyncs: &Resyncs,
     reading_store: bool,
     rooms: &Rooms,
+    now: Instant,
 ) -> OtherOut {
     OtherOut {
         subscribing: !subs.pending.is_empty(),
@@ -1546,19 +1657,21 @@ fn other_out(
             .list
             .iter()
             .any(|r| rooms.outbox.owes(&r.stored.owner_vk)),
+        short_resolve: rooms.short_resolver.has_in_flight(now),
     }
 }
 
 impl OtherOut {
     /// Whether nothing but a create's or join's request can have caused an error that names
-    /// nothing: no subscribe, room read, read of the stored rooms or signing key request is
-    /// out, and no room owes an update's answer.
+    /// nothing: no subscribe, room read, read of the stored rooms, signing key request or short
+    /// handle lookup is out, and no room owes an update's answer.
     fn none(self) -> bool {
         !self.subscribing
             && !self.reading_rooms
             && !self.reading_store
             && !self.key_request
             && !self.update_owed
+            && !self.short_resolve
     }
 }
 
@@ -2177,6 +2290,8 @@ struct Rooms {
     /// Each merge of what the network sent since the session last looked: the room, and
     /// whether it merged. The session reads again a room whose merge failed.
     merge_results: Vec<(ContractInstanceId, Result<(), String>)>,
+    /// In-app resolver for 16-byte short room handles (`Action::ResolveShortLink`).
+    short_resolver: super::short_resolve::ShortResolver,
 }
 
 impl Rooms {
@@ -2534,6 +2649,13 @@ impl Rooms {
             match command.action {
                 Action::Viewing => self.viewing = Some(command.room),
                 Action::Resync => self.resync_wanted = true,
+                Action::ResolveShortLink { handle } => {
+                    self.short_resolver
+                        .begin(crate::short_handle::ShortHandle(handle), Instant::now());
+                }
+                Action::CancelShortLink => {
+                    self.short_resolver.cancel(Instant::now());
+                }
                 _ => self.outbox.waiting.push(command),
             }
         }
@@ -3700,6 +3822,13 @@ impl Rooms {
         if self.take_commands(commands) {
             self.report(LinkStatus::Reconnecting, report);
         }
+        let (_, short_settled) = self.short_resolver.tick(Instant::now(), false, false);
+        if let Some((handle, result)) = short_settled {
+            report(RoomsUpdate::ShortLink {
+                handle: handle.0,
+                result,
+            });
+        }
     }
 
     /// Send each room's next update, if it has one and none is out. `Ok(true)` when an entry
@@ -3769,6 +3898,7 @@ impl Rooms {
             && subs.pending.is_empty()
             && !reloading
             && !self.keys.busy()
+            && !self.short_resolver.has_in_flight(Instant::now())
             && !self.outbox.work.has_out()
             && !self.outbox.has_stale()
             && !self

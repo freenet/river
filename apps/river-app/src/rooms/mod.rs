@@ -88,6 +88,7 @@ pub mod room;
 #[cfg(test)]
 mod room_tests;
 mod session;
+mod short_resolve;
 pub mod socket;
 pub mod sponsor;
 pub mod token;

@@ -1528,7 +1528,10 @@ pub(super) fn message_body(m: &Message, p: &Palette, k: &Kit) -> El {
     for (r, url) in links {
         body = body.link(rune::Link::new(r, url).hover(rune::LinkPaint::new().underline(p.accent)));
     }
-    body.on_link(|_: &mut RiverApp, url: &str, tx: &mut rune::Tx| {
+    body.on_link(|s: &mut RiverApp, url: &str, tx: &mut rune::Tx| {
+        if s.chat.open_river_link(url) {
+            return;
+        }
         if markdown::openable(url) {
             let _ = tx.open_url(url.trim());
         }

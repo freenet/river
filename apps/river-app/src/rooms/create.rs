@@ -456,7 +456,7 @@ pub fn invitation_message(room_name: &str, link: &str) -> String {
 /// a public room), the same link on a node, or a bare `?room=<key>`. The value is an owner key
 /// (32 bytes in base58) or a short handle (16 bytes). `None` for anything else, an invitation
 /// included: a room link is not a credential. One naming the room's key is joined here
-/// ([`link_join`]); a short handle is opened in the browser.
+/// ([`link_join`]); a short handle is resolved via `short_resolve` before joining.
 pub fn room_link_target(pasted: &str) -> Option<String> {
     let text = pasted.trim();
     if text.len() > MAX_ROOM_LINK_LEN || text.contains("invitation=") {
@@ -478,8 +478,8 @@ pub fn room_link_target(pasted: &str) -> Option<String> {
     matches!(bytes.len(), 32 | 16).then_some(value)
 }
 
-/// The room key a room link's `target` ([`room_link_target`]) names, when it is one: a short
-/// handle (16 bytes) names no key, so it cannot be joined here.
+/// The room key a room link's `target` ([`room_link_target`]) names, when it is already a
+/// full 32-byte verifying key rather than a 16-byte short handle.
 pub fn room_link_key(target: &str) -> Option<VerifyingKey> {
     let bytes: [u8; 32] = bs58::decode(target).into_vec().ok()?.try_into().ok()?;
     VerifyingKey::from_bytes(&bytes).ok()
@@ -488,16 +488,6 @@ pub fn room_link_key(target: &str) -> Option<VerifyingKey> {
 /// The longest pasted text read as a room link: a share link with a room key is under 150
 /// characters.
 const MAX_ROOM_LINK_LEN: usize = 1024;
-
-/// The River web app on the user's own node, opened at the room `target` names
-/// ([`room_link_target`]): where a room anyone can join is joined.
-pub fn room_link_on_node(target: &str) -> String {
-    format!(
-        "http://{}/v1/contract/web/{}/?room={target}",
-        crate::address::current_authority(),
-        super::grant::RIVER_WEB_APP
-    )
-}
 
 /// The longest pasted invite code or link that is looked at. A real invitation is a few hundred
 /// bytes, and a private room's adds about 90 characters per secret version it has had, so a room

@@ -32,6 +32,16 @@ fn apps_yml_runs_when_the_room_contract_changes() {
 }
 
 #[test]
+fn apps_yml_runs_when_short_handle_changes() {
+    const WORKFLOW: &str = include_str!("../../../../.github/workflows/apps.yml");
+    assert_eq!(
+        WORKFLOW.matches("- 'ui/src/short_handle.rs'").count(),
+        2,
+        "short_handle.rs must be in the pull_request and push path lists"
+    );
+}
+
+#[test]
 fn a_new_public_room_is_the_web_uis() {
     let owner = SigningKey::from_bytes(&[40; 32]);
     let owner_vk = owner.verifying_key();
@@ -701,18 +711,6 @@ fn what_is_not_a_room_link_is_not_read_as_one() {
     ] {
         assert_eq!(room_link_target(&pasted), None, "{pasted:?}");
     }
-}
-
-#[test]
-fn a_room_link_opens_river_on_the_users_own_node() {
-    let _node = crate::address::use_authority_in_test("192.168.1.20:7600");
-    assert_eq!(
-        room_link_on_node(ROOM_KEY),
-        format!(
-            "http://192.168.1.20:7600/v1/contract/web/{}/?room={ROOM_KEY}",
-            crate::rooms::grant::RIVER_WEB_APP
-        )
-    );
 }
 
 /// An invitation minted before the room's latest rotation carries only v0. The join still

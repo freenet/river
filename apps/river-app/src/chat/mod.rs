@@ -60,6 +60,7 @@ pub mod overview;
 mod quick_reply;
 #[cfg(test)]
 mod reply_jump_tests;
+pub mod river_link;
 mod scroll_memory;
 #[cfg(test)]
 mod scroll_memory_tests;
@@ -181,6 +182,16 @@ pub struct Form {
     /// The join dialog was opened from a Discover card, with this link (that room's) filled in.
     /// The note it brings is shown only while the field still holds it.
     pub from_discover: Option<String>,
+    /// In-app resolution state for a pasted 16-byte short room handle (`?room=<handle>`).
+    pub short_resolve: Option<(crate::short_handle::ShortHandle, ShortLinkState)>,
+}
+
+/// In-app lookup status for a 16-byte short room handle in the join dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortLinkState {
+    Resolving,
+    Resolved(ed25519_dalek::VerifyingKey),
+    Failed(String),
 }
 
 /// What the join dialog makes of the invite code or link typed in it. It holds nothing from the
@@ -204,16 +215,14 @@ pub enum JoinPreview {
         /// Its name.
         name: String,
     },
-    /// A link to a room (`?room=<key>`), not an invitation. A room not in the list is joined
-    /// from it ([`Chat::submit_join`]) when it names the room's key and the room lets anyone
-    /// join; one that names a short handle is opened in River in the browser.
+    /// A link to a room (`?room=<key>` or `?room=<handle>`), not an invitation. A room not in
+    /// the list is joined from it ([`Chat::submit_join`]); a short handle is resolved in-app
+    /// first.
     RoomLink {
         /// The `room=` value: the owner's key, or a short handle.
         target: String,
         /// The room's name, when it is already in the list (then the dialog opens it).
         name: Option<String>,
-        /// The room in River on the user's own node.
-        url: String,
     },
     /// An invitation to a room that is in the list but the user is not a current member of
     /// (removed, banned, or their key not known here). This invitation is not used for it.
@@ -243,6 +252,7 @@ impl Default for Form {
             decoded_hash: None,
             decoded_room: None,
             from_discover: None,
+            short_resolve: None,
         }
     }
 }
@@ -516,6 +526,8 @@ pub struct Chat {
     pub dm: dm_view::DmUi,
     /// The Discover rooms dialog ([`discover`]).
     pub discover: discover::DiscoverUi,
+    /// A modal notice shown when a River link in chat cannot be opened directly (`(title, body)`).
+    pub link_notice: Option<(&'static str, String)>,
 }
 
 /// Snapshot of which chat dialog, overlay, sub-view, or composer mode is active for stale pop-up
@@ -780,10 +792,10 @@ impl Chat {
         }
     }
 
-    /// Open the link menu for `url` at `press`: only for a web link, and with the address
+    /// Open the link menu for `url` at `press`: for a web link or a River share/node link,
     /// trimmed so Copy and Open act on the same text.
     pub fn open_link_menu(&mut self, url: &str, press: rune::PointerPress) {
-        if markdown::openable(url) {
+        if markdown::openable(url) || river_link::parse_river_link(url).is_some() {
             self.link_menu = Some((url.trim().to_owned(), press));
         }
     }
@@ -853,6 +865,7 @@ impl Chat {
             shortcuts_open: false,
             dm: Default::default(),
             discover: Default::default(),
+            link_notice: None,
             catching_up: true,
             full_list: false,
             modes: HashMap::new(),
@@ -1012,12 +1025,34 @@ impl Chat {
         {
             self.close_export();
         }
-        // A join dialog open over a code already decoded follows the list: a room that arrived,
-        // or went, changes what the invitation is.
-        if self.form.open == Some(DialogKind::Join)
-            && let Some(room) = self.form.decoded_room.clone()
-        {
-            self.form.join = self.join_preview_for(room);
+        // A join dialog open over a code or room link already parsed follows the list: a room
+        // that arrived, or went (on a full list, not a partial reconnect snapshot), updates what
+        // the dialog offers.
+        if self.form.open == Some(DialogKind::Join) {
+            if let Some(room) = self.form.decoded_room.clone() {
+                self.form.join = self.join_preview_for(room);
+            } else if let JoinPreview::RoomLink { target, .. } = &self.form.join {
+                let target = target.clone();
+                let updated = self.find_room_for_link(&target).map(|r| r.name.clone());
+                if updated.is_some() {
+                    self.cancel_short_resolve();
+                    if let JoinPreview::RoomLink { name, .. } = &mut self.form.join {
+                        *name = updated;
+                    }
+                } else if self.full_list {
+                    if self.form.short_resolve.is_none()
+                        && matches!(
+                            river_link::RoomTarget::parse(&target),
+                            Ok(river_link::RoomTarget::Handle(_))
+                        )
+                    {
+                        // Room left the list while the join dialog was open on its short handle.
+                        self.form.join = self.room_link_preview(target);
+                    } else if let JoinPreview::RoomLink { name, .. } = &mut self.form.join {
+                        *name = None;
+                    }
+                }
+            }
         }
         self.dm_settle();
         if self.rooms.is_empty() {
@@ -1588,6 +1623,7 @@ impl Chat {
             || self.discover.open
             || self.shortcuts_open
             || self.link_menu.is_some()
+            || self.link_notice.is_some()
             || self.picker.is_some()
     }
 
@@ -1634,6 +1670,7 @@ impl Chat {
                 .is_some_and(|d| d.admission_ask.is_some()),
             self.deputy_confirm.is_some(),
             self.ban_confirm.is_some(),
+            self.link_notice.is_some(),
         ];
         debug_assert!(flags.len() <= u64::BITS as usize);
         for (i, &on) in flags.iter().enumerate() {
@@ -1844,6 +1881,8 @@ impl Chat {
         if !self.can_change_rooms() {
             return;
         }
+        self.link_notice = None;
+        self.cancel_short_resolve();
         self.form = Form {
             open: Some(kind),
             ..Form::default()
@@ -2250,7 +2289,183 @@ impl Chat {
     }
 
     pub fn close_dialog(&mut self) {
+        self.cancel_short_resolve();
         self.form = Form::default();
+    }
+
+    fn cancel_short_resolve(&mut self) {
+        if matches!(
+            self.form.short_resolve,
+            Some((_, ShortLinkState::Resolving))
+        ) {
+            self.emit(String::new(), Action::CancelShortLink);
+        }
+        if self.form.short_resolve.take().is_some() {
+            self.form.error = None;
+        }
+    }
+
+    fn find_room_for_target(&self, target: &river_link::RoomTarget) -> Option<&Room> {
+        self.rooms.iter().find(|r| {
+            let Ok(bytes) = bs58::decode(&r.key).into_vec() else {
+                return false;
+            };
+            let Ok(arr): Result<[u8; 32], _> = bytes.try_into() else {
+                return false;
+            };
+            ed25519_dalek::VerifyingKey::from_bytes(&arr).is_ok_and(|vk| target.matches_owner(&vk))
+        })
+    }
+
+    fn find_room_for_link(&self, target: &str) -> Option<&Room> {
+        river_link::RoomTarget::parse(target)
+            .ok()
+            .and_then(|t| self.find_room_for_target(&t))
+    }
+
+    fn clear_menus_for_link(&mut self) {
+        self.link_menu = None;
+        self.room_menu = None;
+        self.picker = None;
+    }
+
+    /// Dismiss open panels and dialogs before navigating to a room or opening the Join dialog
+    /// from an in-app River link (`open_river_link`). Settings, details, and dialogs follow their
+    /// standard close paths (preserving per-room composer drafts; discarding unsubmitted form
+    /// fields when replacing a dialog).
+    fn clear_overlays_for_link(&mut self) {
+        self.clear_menus_for_link();
+        self.link_notice = None;
+        self.emoji_open = false;
+        self.drop_search();
+        self.close_member_search();
+        self.close_details();
+        self.close_member();
+        self.clear_ban_confirm();
+        // Plain modal/popover flags with no close side effects.
+        self.deputy_confirm = None;
+        self.close_notify_dialog();
+        self.close_export();
+        self.dm_purge_cancel();
+        self.status.open = false;
+        self.node.form = None;
+        if self.settings.open {
+            // Avoid restoring focus to the room composer right before opening another target.
+            self.settings.restore_composer = false;
+            self.close_settings();
+        }
+        self.close_discover();
+        self.close_switcher();
+        self.close_overview();
+        self.close_shortcuts();
+        self.close_dialog();
+    }
+
+    /// Handle any recognised River room or invitation link in-app (valid, invalid, or
+    /// example-mode). Returns `true` for every recognised River link so none falls back to the
+    /// browser, or `false` when `url` is not a River room/invitation link.
+    pub fn open_river_link(&mut self, url: &str) -> bool {
+        use river_link::RiverLink;
+        let Some(link) = river_link::parse_river_link(url) else {
+            return false;
+        };
+        match link {
+            RiverLink::InvalidRoom(why) => {
+                self.clear_menus_for_link();
+                self.link_notice = Some(("Invalid room link", why));
+                true
+            }
+            RiverLink::Invitation(invite_link) => {
+                if !self.can_change_rooms() {
+                    self.clear_menus_for_link();
+                    self.link_notice = Some((
+                        "Can't accept invitation right now",
+                        "Connect River Desktop to Freenet to accept an invitation link.".to_owned(),
+                    ));
+                    return true;
+                }
+                self.clear_overlays_for_link();
+                self.open_dialog(DialogKind::Join);
+                self.form.code.replace_text(&invite_link);
+                self.form.code.focused = false;
+                self.join_code_edited();
+                true
+            }
+            RiverLink::Room(target) => {
+                if let Some(key) = self.find_room_for_target(&target).map(|r| r.key.clone()) {
+                    self.clear_overlays_for_link();
+                    self.open_room(&key);
+                    return true;
+                }
+                if !self.can_change_rooms() {
+                    self.clear_menus_for_link();
+                    self.link_notice = Some((
+                        "Can't join rooms right now",
+                        "Connect River Desktop to Freenet to open a link to a new room.".to_owned(),
+                    ));
+                    return true;
+                }
+                self.clear_overlays_for_link();
+                let link = details::public_room_link(&target.as_param());
+                self.open_dialog(DialogKind::Join);
+                self.form.code.replace_text(&link);
+                self.form.code.focused = false;
+                self.form.nickname.focused = true;
+                self.join_code_edited();
+                true
+            }
+        }
+    }
+
+    /// Take the result of an in-app short room handle lookup started by the join dialog.
+    pub fn apply_short_link(
+        &mut self,
+        handle: [u8; 16],
+        result: Result<ed25519_dalek::VerifyingKey, String>,
+    ) {
+        if self.form.open != Some(DialogKind::Join) {
+            return;
+        }
+        let Some((pending, ShortLinkState::Resolving)) = &self.form.short_resolve else {
+            return;
+        };
+        if pending.0 != handle {
+            return;
+        }
+        let handle = *pending;
+        match result {
+            Ok(owner_vk) => {
+                self.form.short_resolve = Some((handle, ShortLinkState::Resolved(owner_vk)));
+                self.form.error = None;
+                let owner_b58 = bs58::encode(owner_vk.as_bytes()).into_string();
+                let known_name = self
+                    .rooms
+                    .iter()
+                    .find(|r| r.key == owner_b58)
+                    .map(|r| r.name.clone());
+                if let JoinPreview::RoomLink { name, .. } = &mut self.form.join {
+                    *name = known_name;
+                }
+            }
+            Err(why) => {
+                self.form.short_resolve = Some((handle, ShortLinkState::Failed(why.clone())));
+                self.form.error = Some(why);
+            }
+        }
+    }
+
+    /// Retry resolving a failed short room link in the join dialog.
+    pub fn retry_short_link(&mut self) {
+        if self.form.open != Some(DialogKind::Join) {
+            return;
+        }
+        let Some((handle, ShortLinkState::Failed(_))) = &self.form.short_resolve else {
+            return;
+        };
+        let handle = *handle;
+        self.form.short_resolve = Some((handle, ShortLinkState::Resolving));
+        self.form.error = None;
+        self.emit(String::new(), Action::ResolveShortLink { handle: handle.0 });
     }
 
     /// Create the room the dialog describes. What can't be used is said in the dialog, which
@@ -2352,13 +2567,20 @@ impl Chat {
             self.form.nickname.replace_text("");
             self.form.generated_nickname.clear();
         }
+        self.cancel_short_resolve();
+        let parsed = match river_link::RoomTarget::parse(&target) {
+            Ok(parsed) => parsed,
+            Err(why) => return JoinPreview::Refused(why),
+        };
+        let known_name = self.find_room_for_target(&parsed).map(|r| r.name.clone());
+        if known_name.is_none()
+            && let river_link::RoomTarget::Handle(handle) = parsed
+        {
+            self.form.short_resolve = Some((handle, ShortLinkState::Resolving));
+            self.emit(String::new(), Action::ResolveShortLink { handle: handle.0 });
+        }
         JoinPreview::RoomLink {
-            name: self
-                .rooms
-                .iter()
-                .find(|r| r.key == target)
-                .map(|r| r.name.clone()),
-            url: crate::rooms::create::room_link_on_node(&target),
+            name: known_name,
             target,
         }
     }
@@ -2369,6 +2591,7 @@ impl Chat {
         use std::hash::{Hash, Hasher};
         let text = self.form.code.text.trim();
         if text.is_empty() {
+            self.cancel_short_resolve();
             self.form.join = JoinPreview::Empty;
             self.form.decoded_hash = None;
             self.form.decoded_room = None;
@@ -2391,11 +2614,15 @@ impl Chat {
                 self.form.join = match crate::rooms::create::room_link_target(&self.form.code.text)
                 {
                     Some(target) => self.room_link_preview(target),
-                    None => JoinPreview::Refused(why),
+                    None => {
+                        self.cancel_short_resolve();
+                        JoinPreview::Refused(why)
+                    }
                 };
                 return;
             }
         };
+        self.cancel_short_resolve();
         let room = bs58::encode(invitation.room.to_bytes()).into_string();
         self.form.decoded_room = Some(room.clone());
         if self.rooms.iter().any(|r| r.key == room) {
@@ -2419,15 +2646,28 @@ impl Chat {
         let invitation = match crate::rooms::create::decode_invitation(&self.form.code.text) {
             Ok(i) => i,
             Err(why) => {
-                // A room link: a room in the list opens; another named by its key is joined (the
-                // web UI's join from the room viewer: a fresh key, and the first message joins);
-                // one named by a short handle is opened in the browser by the dialog's button
-                // (this has no way to open a URL), as its note says.
+                // A room link: a room in the list opens (matching either its full key or its
+                // short handle); another named by its key or resolved short handle is joined here.
                 if let Some(target) = crate::rooms::create::room_link_target(&self.form.code.text) {
-                    if self.rooms.iter().any(|r| r.key == target) {
+                    if let Some(existing) = self.find_room_for_link(&target).map(|r| r.key.clone())
+                    {
                         self.close_dialog();
-                        self.select(&target);
-                    } else if let Some(room) = crate::rooms::create::room_link_key(&target) {
+                        self.open_room(&existing);
+                        return;
+                    }
+                    let resolved_room = crate::rooms::create::room_link_key(&target).or(
+                        match (
+                            river_link::RoomTarget::parse(&target),
+                            &self.form.short_resolve,
+                        ) {
+                            (
+                                Ok(river_link::RoomTarget::Handle(target_handle)),
+                                Some((resolved_handle, ShortLinkState::Resolved(vk))),
+                            ) if *resolved_handle == target_handle => Some(*vk),
+                            _ => None,
+                        },
+                    );
+                    if let Some(room) = resolved_room {
                         let typed = self.form.nickname.text.trim().to_owned();
                         let nickname = (!typed.is_empty()).then_some(typed);
                         if let Some(why) = nickname
@@ -2439,7 +2679,15 @@ impl Chat {
                         }
                         self.close_dialog();
                         self.emit(String::new(), Action::JoinByLink { room, nickname });
-                    } else {
+                    } else if matches!(
+                        self.form.short_resolve,
+                        Some((_, ShortLinkState::Failed(_)))
+                    ) {
+                        self.retry_short_link();
+                    } else if !matches!(
+                        self.form.short_resolve,
+                        Some((_, ShortLinkState::Resolving))
+                    ) {
                         self.form.join = self.room_link_preview(target);
                     }
                     return;

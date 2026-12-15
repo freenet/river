@@ -1558,6 +1558,8 @@ fn quick() -> Pace {
             first_retry: Duration::from_millis(10),
         },
         carry_predecessors: None,
+        short_resolve_timeouts: None,
+        short_busy_grace: None,
     }
 }
 
@@ -11281,38 +11283,35 @@ mod rekey_state {
         rooms.replace(loaded(vec![a.stored()]));
         let mut subs = Subscriptions::default();
         let resyncs = Resyncs::new(Instant::now());
-        let o = other_out(&subs, &resyncs, false, &rooms);
+        let now = Instant::now();
+        let o = other_out(&subs, &resyncs, false, &rooms, now);
         assert!(o.none(), "{o:?}");
-        let o = other_out(&subs, &resyncs, true, &rooms);
+        let o = other_out(&subs, &resyncs, true, &rooms, now);
         assert!(o.reading_store && !o.key_request && !o.subscribing, "{o:?}");
         // A signing key request out.
-        assert!(
-            rooms
-                .keys
-                .next_request(&rooms.list, true, Instant::now())
-                .is_some()
-        );
-        let o = other_out(&subs, &resyncs, false, &rooms);
+        assert!(rooms.keys.next_request(&rooms.list, true, now).is_some());
+        let o = other_out(&subs, &resyncs, false, &rooms, now);
         assert!(
             o.key_request && !o.reading_store && !o.subscribing && !o.update_owed,
             "{o:?}"
         );
         rooms.keys = Default::default();
-        subs.pending.insert(a.id(), Instant::now());
-        let o = other_out(&subs, &resyncs, false, &rooms);
+        subs.pending.insert(a.id(), now);
+        let o = other_out(&subs, &resyncs, false, &rooms, now);
         assert!(o.subscribing && !o.key_request && !o.reading_store, "{o:?}");
         subs.pending.clear();
         let live = &rooms.list[0];
         assert!(rooms.outbox.command(live, say("out")));
         let mut changed = false;
-        assert!(
-            rooms
-                .outbox
-                .next_update(live, Instant::now(), &mut changed)
-                .is_some()
-        );
-        let o = other_out(&subs, &resyncs, false, &rooms);
+        assert!(rooms.outbox.next_update(live, now, &mut changed).is_some());
+        let o = other_out(&subs, &resyncs, false, &rooms, now);
         assert!(o.update_owed && !o.subscribing && !o.key_request, "{o:?}");
+        rooms.outbox = Default::default();
+        let h = crate::short_handle::ShortHandle::derive(a.vk().as_bytes());
+        rooms.short_resolver.begin(h, now);
+        assert_eq!(rooms.short_resolver.tick(now, true, false).0.len(), 1);
+        let o = other_out(&subs, &resyncs, false, &rooms, now);
+        assert!(o.short_resolve && !o.none(), "{o:?}");
     }
 
     #[test]
@@ -12076,5 +12075,742 @@ fn a_link_join_is_refused_for_a_room_held_or_not_open() {
     node.with(|w| {
         assert!(w.updates.is_empty());
         assert!(!w.slots.contains_key(&room_storage_key(&closed.vk())));
+    });
+}
+
+/// Resolving a 16-byte short room handle through the session returns `RoomsUpdate::ShortLink`
+/// on success, `NotFound`, and lone unnamed node errors, and `CancelShortLink` + late/duplicate
+/// replies are swallowed without polluting subscriptions or emitting stale `ShortLink` updates.
+#[test]
+fn short_link_lookup_resolves_through_session_and_handles_missing_and_cancel() {
+    let push_resp = |resp: ContractResponse| -> Message {
+        let answer: Result<HostResponse, ClientError> = Ok(HostResponse::ContractResponse(resp));
+        Message::Binary(bincode::serialize(&answer).unwrap().into())
+    };
+    let owner = SigningKey::from_bytes(&[71; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let resolver_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        resolver_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+    let missing = crate::short_handle::ShortHandle::derive(
+        SigningKey::from_bytes(&[72; 32]).verifying_key().as_bytes(),
+    );
+    let missing_id = missing.resolver_instance_id();
+    let missing_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        missing_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+    let silent_owner = SigningKey::from_bytes(&[73; 32]).verifying_key();
+    let silent = crate::short_handle::ShortHandle::derive(silent_owner.as_bytes());
+    let silent_id = silent.resolver_instance_id();
+    let silent_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        silent_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+    let err_handle = crate::short_handle::ShortHandle::derive(
+        SigningKey::from_bytes(&[74; 32]).verifying_key().as_bytes(),
+    );
+    let err_id = err_handle.resolver_instance_id();
+    let err_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        err_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            resolver_id,
+            (
+                resolver_key,
+                Contract::State(crate::short_handle::minimal_state(owner.as_bytes())),
+            ),
+        );
+        w.contracts
+            .insert(missing_id, (missing_key, Contract::NotFound));
+        w.contracts.insert(err_id, (err_key, Contract::NotFound));
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        // Avoid the production 7 s timer retry firing mid-test on slow CI.
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        resync_focus: Duration::ZERO,
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-resolve", pace);
+
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short link resolves", || {
+        session.updates().iter().any(|u| {
+            matches!(
+                u,
+                RoomsUpdate::ShortLink {
+                    handle: h,
+                    result: Ok(vk),
+                } if *h == handle.0 && *vk == owner
+            )
+        })
+    });
+
+    // A duplicate/late GetResponse or NotFound for a seen resolver id is swallowed silently.
+    let resolver_reads_after_ok = node.with(|w| w.reads_of(resolver_id));
+    let resolver_subs_after_ok = node.with(|w| w.subscribes_to(resolver_id));
+    node.with(|w| {
+        w.push.push(push_resp(ContractResponse::GetResponse {
+            key: resolver_key,
+            contract: None,
+            state: WrappedState::new(crate::short_handle::minimal_state(owner.as_bytes())),
+        }));
+        w.push.push(push_resp(ContractResponse::NotFound {
+            instance_id: resolver_id,
+        }));
+        w.notify_full(&base, "sync-dup");
+    });
+    session.wait_rooms("duplicate resolver replies drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-dup"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(resolver_id)),
+        resolver_reads_after_ok
+    );
+    assert_eq!(
+        node.with(|w| w.subscribes_to(resolver_id)),
+        resolver_subs_after_ok
+    );
+    assert_eq!(
+        session
+            .updates()
+            .iter()
+            .filter(|u| matches!(u, RoomsUpdate::ShortLink { handle: h, .. } if *h == handle.0))
+            .count(),
+        1
+    );
+
+    session.list(Action::ResolveShortLink { handle: missing.0 });
+    session.wait_until("unregistered short link fails", || {
+        session.updates().iter().any(|u| {
+            matches!(
+                u,
+                RoomsUpdate::ShortLink {
+                    handle: h,
+                    result: Err(why),
+                } if *h == missing.0 && why.contains("isn't registered")
+            )
+        })
+    });
+
+    // A lone unnamed OperationError triggers one retry and settles with an error promptly.
+    node.with(|w| w.read_play = ReadPlay::ErrNameless);
+    session.list(Action::ResolveShortLink {
+        handle: err_handle.0,
+    });
+    session.wait_until("unnamed error settles short link after retry", || {
+        node.with(|w| w.reads_of(err_id) >= 2)
+            && session.updates().iter().any(|u| {
+                matches!(
+                    u,
+                    RoomsUpdate::ShortLink {
+                        handle: h,
+                        result: Err(why),
+                    } if *h == err_handle.0 && why.contains("Couldn't look up")
+                )
+            })
+    });
+    node.with(|w| w.read_play = ReadPlay::Answer);
+
+    // Cancellation drops the pending lookup and swallows any late reply for it without starting
+    // another lookup.
+    let subs_before = node.with(|w| w.subscribes_to(silent_id));
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    session.list(Action::ResolveShortLink { handle: silent.0 });
+    session.wait_until("silent lookup sends GET", || {
+        node.with(|w| w.reads_of(silent_id) >= 1)
+    });
+    session.list(Action::CancelShortLink);
+    // Once CancelShortLink clears `has_out()`, an Action::Resync on `base` is no longer gated
+    // and proves `CancelShortLink` was already processed before injecting late replies.
+    node.with(|w| w.read_play = ReadPlay::Answer);
+    let base_reads = node.with(|w| w.reads_of(base.id()));
+    session.act(&base, Action::Resync);
+    session.wait_until("CancelShortLink processed before Resync", || {
+        node.with(|w| w.reads_of(base.id()) > base_reads)
+    });
+    node.with(|w| {
+        w.push.push(push_resp(ContractResponse::GetResponse {
+            key: silent_key,
+            contract: None,
+            state: WrappedState::new(crate::short_handle::minimal_state(silent_owner.as_bytes())),
+        }));
+        w.push.push(push_resp(ContractResponse::NotFound {
+            instance_id: silent_id,
+        }));
+        w.notify_full(&base, "sync-late");
+    });
+    session.wait_rooms("late silent replies drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-late"))
+    });
+    assert!(
+        !session.updates().iter().any(|u| matches!(
+            u,
+            RoomsUpdate::ShortLink { handle: h, .. } if *h == silent.0
+        )),
+        "cancelled lookup emitted a ShortLink update"
+    );
+    assert_eq!(
+        node.with(|w| w.subscribes_to(silent_id)),
+        subs_before + 1,
+        "late NotFound caused a spurious resubscribe"
+    );
+    let debug_action = format!("{:?}", Action::ResolveShortLink { handle: handle.0 });
+    assert!(debug_action.contains(&handle.to_base58()), "{debug_action}");
+}
+
+#[test]
+fn short_link_reconnect_re_sends_get_and_resolves() {
+    let owner = SigningKey::from_bytes(&[81; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let resolver_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        resolver_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            resolver_id,
+            (
+                resolver_key,
+                Contract::State(crate::short_handle::minimal_state(owner.as_bytes())),
+            ),
+        );
+        w.read_play = ReadPlay::Silence;
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        // Long timer retry so only `on_connected()` can re-send the GET on reconnect.
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-reconnect", pace);
+
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("initial GET sent before drop", || {
+        node.with(|w| w.reads_of(resolver_id) >= 1)
+    });
+    node.with(|w| {
+        w.read_play = ReadPlay::Answer;
+        w.drop_live = true;
+    });
+    session.wait_until("reconnect re-sends GET and resolves", || {
+        node.with(|w| w.connections.len() >= 2 && w.reads_of(resolver_id) >= 2)
+            && session.updates().iter().any(|u| {
+                matches!(
+                    u,
+                    RoomsUpdate::ShortLink {
+                        handle: h,
+                        result: Ok(vk),
+                    } if *h == handle.0 && *vk == owner
+                )
+            })
+    });
+}
+
+#[test]
+fn short_link_times_out_while_offline() {
+    let owner = SigningKey::from_bytes(&[82; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let node = fake_node(vec![]);
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        short_resolve_timeouts: Some((Duration::from_millis(40), Duration::from_millis(120))),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-offline", pace);
+    go_offline(&node, &session);
+
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("offline lookup times out", || {
+        session.updates().iter().any(|u| {
+            matches!(
+                u,
+                RoomsUpdate::ShortLink {
+                    handle: h,
+                    result: Err(why),
+                } if *h == handle.0 && why.contains("Not connected")
+            )
+        })
+    });
+}
+
+#[test]
+fn short_link_error_attribution_with_concurrent_requests_and_late_window() {
+    let owner = SigningKey::from_bytes(&[83; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let resolver_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        resolver_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            resolver_id,
+            (
+                resolver_key,
+                Contract::State(crate::short_handle::minimal_state(owner.as_bytes())),
+            ),
+        );
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let other = TestRoom::new(2, "B", 1, &["b1"]);
+    let pace = Pace {
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        resync_focus: Duration::ZERO,
+        key_delay: Duration::from_secs(3600),
+        refresh: Duration::from_secs(3600),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base, &other], "short-err-attr", pace);
+
+    // (a) Start the short lookup first, then send a room update so both are in flight at once;
+    // an unnamed error is claimed by neither (no retry/failure of lookup, update stays pending).
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short lookup GET sent", || {
+        node.with(|w| w.reads_of(resolver_id) == 1)
+    });
+    node.with(|w| w.update_play = UpdatePlay::Ignore);
+    session.act(&base, say("in flight"));
+    session.wait_until("update sent and owed", || {
+        node.with(|w| !w.updates.is_empty())
+    });
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::OperationError {
+                cause: "nameless".into(),
+            }
+            .into(),
+        );
+        w.notify_full(&base, "sync1");
+    });
+    session.wait_rooms("sync1 arrived after unnamed error", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync1"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(resolver_id)),
+        1,
+        "concurrent unnamed error must not trigger a short-lookup retry"
+    );
+    assert!(
+        !session
+            .updates()
+            .iter()
+            .any(|u| matches!(u, RoomsUpdate::ShortLink { .. })),
+        "concurrent unnamed error must not fail the short lookup"
+    );
+    let pending_of = |text: &str| {
+        session
+            .last_rooms()
+            .unwrap()
+            .0
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .find(|m| m.text == text)
+            .and_then(|m| m.pending.clone())
+    };
+    assert!(
+        matches!(pending_of("in flight"), Some(ref p) if p.failed.is_none()),
+        "concurrent unnamed error must not fail the owed room update: {:?}",
+        pending_of("in flight")
+    );
+
+    // (b) Cancel the lookup, let a resync on `other` finish so only the short resolver's 60 s
+    // late window remains, then inject an unnamed error: it must still be claimed by nobody.
+    session.list(Action::CancelShortLink);
+    node.with(|w| w.read_play = ReadPlay::Answer);
+    let other_reads = node.with(|w| w.reads_of(other.id()));
+    session.focus();
+    session.wait_until("cancel processed and resync on other finished", || {
+        node.with(|w| w.reads_of(other.id()) > other_reads)
+    });
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::OperationError {
+                cause: "late-nameless".into(),
+            }
+            .into(),
+        );
+        w.notify_full(&base, "sync2");
+    });
+    session.wait_rooms("sync2 arrived after late unnamed error", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync2"))
+    });
+    assert!(
+        matches!(pending_of("in flight"), Some(ref p) if p.failed.is_none()),
+        "unnamed error during short resolver late window must not fail owed update: {:?}",
+        pending_of("in flight")
+    );
+    assert!(
+        !session
+            .updates()
+            .iter()
+            .any(|u| matches!(u, RoomsUpdate::ShortLink { .. })),
+        "cancelled short lookup must not emit ShortLink"
+    );
+
+    // (c) `nameless_read`: with the resolver's 60 s late window still open, start a silent
+    // resync on `other`, inject an unnamed error, and assert `other`'s resync is NOT failed
+    // (a second `focus()` does not send another GET because `other` is still awaiting its read).
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    let other_reads_c = node.with(|w| w.reads_of(other.id()));
+    session.focus();
+    session.wait_until("other resync GET sent", || {
+        node.with(|w| w.reads_of(other.id()) == other_reads_c + 1)
+    });
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::OperationError {
+                cause: "late-vs-resync".into(),
+            }
+            .into(),
+        );
+        w.notify_full(&other, "sync3");
+    });
+    session.wait_rooms("sync3 arrived after unnamed error", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync3"))
+    });
+    session.focus();
+    node.with(|w| w.notify_full(&other, "sync3b"));
+    session.wait_rooms("sync3b drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync3b"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(other.id())),
+        other_reads_c + 1,
+        "nameless_read must not fail resync while short resolver is in late window"
+    );
+
+    // (d) `!has_late(now)` in `short_unnamed_alone`: clear the pending resync/update so only the
+    // new lookup and the 60 s late window remain, then inject an unnamed error: it must NOT retry
+    // or fail the new lookup.
+    let other_key = other.key;
+    let other_state = node.with(|w| cbor(&w.network_state(&other)));
+    let base_key = base.key;
+    node.with(|w| {
+        w.read_play = ReadPlay::Answer;
+        w.update_play = UpdatePlay::Accept;
+        let msg: Result<HostResponse, ClientError> = Ok(HostResponse::ContractResponse(
+            ContractResponse::GetResponse {
+                key: other_key,
+                contract: None,
+                state: WrappedState::new(other_state),
+            },
+        ));
+        w.push
+            .push(Message::Binary(bincode::serialize(&msg).unwrap().into()));
+        let upd: Result<HostResponse, ClientError> = Ok(HostResponse::ContractResponse(
+            ContractResponse::UpdateResponse {
+                key: base_key,
+                summary: freenet_stdlib::prelude::StateSummary::from(vec![]),
+            },
+        ));
+        w.push
+            .push(Message::Binary(bincode::serialize(&upd).unwrap().into()));
+        w.notify_full(&base, "sync3c");
+    });
+    session.wait_rooms("sync3c drained and owed update settled", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync3c"))
+    });
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("second lookup GET sent inside late window", || {
+        node.with(|w| w.reads_of(resolver_id) == 2)
+    });
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::OperationError {
+                cause: "late-vs-new-lookup".into(),
+            }
+            .into(),
+        );
+        w.notify_full(&base, "sync4");
+    });
+    session.wait_rooms("sync4 arrived after unnamed error", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync4"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(resolver_id)),
+        2,
+        "new lookup inside late window must not retry on unnamed error"
+    );
+    assert!(
+        !session
+            .updates()
+            .iter()
+            .any(|u| matches!(u, RoomsUpdate::ShortLink { .. })),
+        "new lookup inside late window must not fail on unnamed error"
+    );
+}
+
+#[test]
+fn short_link_waits_for_fresh_owed_update_but_not_stale_one_or_resync_starvation() {
+    let owner = SigningKey::from_bytes(&[87; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let resolver_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        resolver_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            resolver_id,
+            (
+                resolver_key,
+                Contract::State(crate::short_handle::minimal_state(owner.as_bytes())),
+            ),
+        );
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let other = TestRoom::new(2, "B", 1, &["b1"]);
+    let pace = Pace {
+        key_owed_cap: Duration::from_millis(400),
+        resync_focus: Duration::ZERO,
+        key_delay: Duration::from_secs(3600),
+        refresh: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        short_busy_grace: Some(Duration::from_secs(60)),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base, &other], "short-busy-cap", pace);
+
+    // Hold a fresh update owed on `base`, then ask for a short link and trigger `focus()` resyncs.
+    node.with(|w| w.update_play = UpdatePlay::Ignore);
+    session.act(&base, say("owed"));
+    session.wait_until("update sent and owed", || {
+        node.with(|w| !w.updates.is_empty())
+    });
+    let other_reads_before = node.with(|w| w.reads_of(other.id()));
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.focus();
+    node.with(|w| w.notify_full(&base, "sync-busy"));
+    session.wait_rooms("sync-busy drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-busy"))
+    });
+    // Let follow_on run several ticks while `key_owed_cap` (400 ms) has not expired yet.
+    std::thread::sleep(Duration::from_millis(35));
+    node.with(|w| w.notify_full(&base, "sync-busy-2"));
+    session.wait_rooms("sync-busy-2 drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-busy-2"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(resolver_id)),
+        0,
+        "short lookup should wait while a fresh room update is owed"
+    );
+    assert_eq!(
+        node.with(|w| w.reads_of(other.id())),
+        other_reads_before,
+        "resync should not jump ahead of a pending short-link lookup"
+    );
+
+    // Once `key_owed_cap` elapses, the stale owed update no longer starves the lookup.
+    session.wait_until("short lookup sends after key_owed_cap and resolves", || {
+        node.with(|w| w.reads_of(resolver_id) >= 1)
+            && session.updates().iter().any(|u| {
+                matches!(
+                    u,
+                    RoomsUpdate::ShortLink {
+                        handle: h,
+                        result: Ok(vk),
+                    } if *h == handle.0 && *vk == owner
+                )
+            })
+    });
+}
+
+#[test]
+fn short_link_gates_join_work_and_guards_unnamed_errors() {
+    let owner = SigningKey::from_bytes(&[91; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let target_room = TestRoom::new(92, "JoinTarget", 1, &["j1"]);
+    let join_key = super::super::create::contract_key(&target_room.vk());
+    let join_id = *join_key.id();
+
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            join_id,
+            (join_key, Contract::State(cbor(&target_room.state))),
+        );
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        key_delay: Duration::from_secs(3600),
+        refresh: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-join-gate", pace);
+
+    // 1. While a resolver GET is out, JoinByLink waits before sending its contract GET.
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short lookup GET sent", || {
+        node.with(|w| w.reads_of(resolver_id) == 1)
+    });
+    session.list(Action::JoinByLink {
+        room: target_room.vk(),
+        nickname: None,
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    node.with(|w| w.notify_full(&base, "sync-join-gate"));
+    session.wait_rooms("sync-join-gate drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-join-gate"))
+    });
+    assert_eq!(
+        node.with(|w| w.reads_of(join_id)),
+        0,
+        "JoinByLink must wait while a short-link GET is out"
+    );
+
+    // 2. Cancelling the lookup lets JoinByLink send, and the lookup's 60 s late window still
+    // protects JoinByLink from misattributing an unnamed OperationError.
+    session.list(Action::CancelShortLink);
+    session.wait_until("JoinByLink GET sent once lookup cancelled", || {
+        node.with(|w| w.reads_of(join_id) == 1)
+    });
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::OperationError {
+                cause: "late-resolver-vs-join".into(),
+            }
+            .into(),
+        );
+        w.notify_full(&base, "sync-join-err");
+    });
+    session.wait_rooms("sync-join-err drained", |rooms, _, _| {
+        rooms
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.text == "sync-join-err"))
+    });
+    let work = session.last_work();
+    assert!(
+        work.iter().any(|w| matches!(w.state, WorkState::Working)),
+        "JoinByLink must not be failed by an unnamed error during the resolver late window: {work:?}"
+    );
+}
+
+#[test]
+fn short_link_holds_off_stored_rooms_reload_until_settled() {
+    let owner = SigningKey::from_bytes(&[93; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+
+    let node = fake_node(vec![]);
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        refresh: Duration::from_millis(50),
+        key_delay: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_millis(400))),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-reload-gate", pace);
+
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    let lists_before = node.with(|w| w.lists);
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short lookup GET sent", || {
+        node.with(|w| w.reads_of(resolver_id) == 1)
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        node.with(|w| w.lists),
+        lists_before,
+        "stored-rooms reload must wait while a short-link lookup is pending"
+    );
+
+    session.wait_until("short lookup times out and reload resumes", || {
+        session.updates().iter().any(
+            |u| matches!(u, RoomsUpdate::ShortLink { handle: h, result: Err(_) } if *h == handle.0),
+        ) && node.with(|w| w.lists > lists_before)
+    });
+}
+
+#[test]
+fn short_link_breaks_through_persistent_busy_after_busy_grace() {
+    let owner = SigningKey::from_bytes(&[94; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let resolver_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        resolver_id,
+        freenet_stdlib::prelude::CodeHash::new([0; 32]),
+    );
+
+    let node = fake_node(vec![]);
+    node.with(|w| {
+        w.contracts.insert(
+            resolver_id,
+            (
+                resolver_key,
+                Contract::State(crate::short_handle::minimal_state(owner.as_bytes())),
+            ),
+        );
+    });
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        key_owed_cap: Duration::from_secs(60),
+        key_delay: Duration::from_secs(3600),
+        refresh: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        short_busy_grace: Some(Duration::from_millis(50)),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-busy-grace", pace);
+
+    // Keep `short_busy` true via an owed update within `key_owed_cap`; once `short_busy_grace`
+    // elapses, the lookup sends anyway instead of starving up to `FETCH_TIMEOUT`.
+    node.with(|w| w.update_play = UpdatePlay::Ignore);
+    session.act(&base, say("still-owed"));
+    session.wait_until("update sent and owed", || {
+        node.with(|w| !w.updates.is_empty())
+    });
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short lookup sends after busy grace and resolves", || {
+        node.with(|w| w.reads_of(resolver_id) >= 1)
+            && session.updates().iter().any(|u| {
+                matches!(
+                    u,
+                    RoomsUpdate::ShortLink {
+                        handle: h,
+                        result: Ok(vk),
+                    } if *h == handle.0 && *vk == owner
+                )
+            })
     });
 }

@@ -19,6 +19,12 @@ mod notify_actions;
 pub mod rooms;
 pub mod self_install;
 pub mod setup;
+/// The web UI's short room handles, compiled here unchanged so native and web agree on
+/// derivation, verification and resolver addressing.
+#[path = "../../../ui/src/short_handle.rs"]
+// `ui/src/short_handle.rs` marks web-only items with `#[cfg_attr(not(any(test, feature = "no-sync")), allow(dead_code))]`; `river-app` does not define `no-sync`.
+#[allow(dead_code, unexpected_cfgs)]
+pub(crate) mod short_handle;
 pub mod signed_time;
 pub mod system_info;
 #[cfg(test)]
@@ -1182,6 +1188,9 @@ impl RiverApp {
             // Not copied: the user presses Copy in the dialog, as in the web UI.
             RoomsUpdate::Export { room, token } => {
                 self.chat.identity_exported(room, token);
+            }
+            RoomsUpdate::ShortLink { handle, result } => {
+                self.chat.apply_short_link(handle, result);
             }
         }
     }
@@ -5834,53 +5843,166 @@ mod tests {
         assert!(why.contains("different room"), "{why}");
     }
 
-    /// Open in browser, for a room link not in the list that names a short handle, not the
-    /// room's key (it cannot be joined here): the exact link on the user's node, and the dialog
-    /// closes; when River cannot open it, the dialog stays and gives the link.
+    /// A room link naming a 16-byte short handle resolves in-app (showing loading, retrying on
+    /// failure, and joining via `Action::JoinByLink` once resolved) without opening a browser.
     #[test]
-    fn open_in_browser_opens_the_room_link_or_says_where_to_go() {
-        let elsewhere = bs58::encode([23u8; 16]).into_string();
-        let paste = |rt: &mut Runtime<RiverApp>| {
-            press(rt, "enter-invite");
-            let link = chat::details_public_room_link(&elsewhere);
-            rt.update(move |s, _| {
-                s.chat.form.code.replace_text(&link);
-                s.chat.join_code_edited();
-            });
-            settle(rt);
-        };
-        // Opened: the browser gets the link on the user's node, and the dialog closes.
-        {
-            let _node = address::use_authority_in_test("192.168.1.20:7600");
-            let board = rune::clipboard::memory();
-            let mut rt = node_rooms(&board);
-            paste(&mut rt);
-            let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-            assert!(texts.iter().any(|t| t == "Open in browser"), "{texts:?}");
-            press(&mut rt, "form-submit");
-            assert_eq!(
-                rt.take_url_requests(),
-                [format!(
-                    "http://192.168.1.20:7600/v1/contract/web/{}/?room={elsewhere}",
-                    rooms::grant::RIVER_WEB_APP
-                )]
-            );
-            assert!(rt.find("join-room-dialog").is_none());
-        }
-        // Not openable: the dialog stays, and says the link to open by hand.
-        let _node = address::use_authority_in_test("not a host");
+    fn a_short_handle_room_link_resolves_in_app_and_joins() {
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]).verifying_key();
+        let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+        let elsewhere = handle.to_base58();
         let board = rune::clipboard::memory();
         let mut rt = node_rooms(&board);
-        paste(&mut rt);
-        press(&mut rt, "form-submit");
-        assert!(rt.take_url_requests().is_empty());
-        assert!(rt.find("join-room-dialog").is_some(), "the dialog stays");
-        let error = rt.state.chat.form.error.clone().expect("it says why");
-        assert!(
-            error.contains("http://not a host/v1/contract/web/"),
-            "{error}"
+        press(&mut rt, "enter-invite");
+        let link = chat::details_public_room_link(&elsewhere);
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+        });
+        settle(&mut rt);
+
+        let sent = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].action,
+            rooms::Action::ResolveShortLink { handle: handle.0 }
         );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "Looking up\u{2026}"),
+            "shows loading button: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Open in browser"), "{texts:?}");
+
+        // Failure shows the error and offers "Try again", which re-emits ResolveShortLink.
+        rt.update(move |s, tx| {
+            s.apply_rooms(
+                RoomsUpdate::ShortLink {
+                    handle: handle.0,
+                    result: Err("This short link isn't registered yet.".to_owned()),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
         assert!(rt.find("form-error").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Try again"), "{texts:?}");
+        press(&mut rt, "form-submit");
+        let retried = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(
+            retried[0].action,
+            rooms::Action::ResolveShortLink { handle: handle.0 }
+        );
+
+        // Success offers JoinByLink with optional nickname and opens no browser URLs.
+        rt.update(move |s, tx| {
+            s.apply_rooms(
+                RoomsUpdate::ShortLink {
+                    handle: handle.0,
+                    result: Ok(owner),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(rt.find("form-error").is_none());
+        assert!(rt.find("join-nickname").is_some());
+        press(&mut rt, "form-submit");
+        let joined = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(
+            joined[0].action,
+            rooms::Action::JoinByLink {
+                room: owner,
+                nickname: None,
+            }
+        );
+        assert!(rt.take_url_requests().is_empty());
+        assert!(rt.find("join-room-dialog").is_none());
+
+        // Cancelling a pending short lookup emits CancelShortLink.
+        press(&mut rt, "enter-invite");
+        let link = chat::details_public_room_link(&elsewhere);
+        rt.update(move |s, _| {
+            s.chat.form.code.replace_text(&link);
+            s.chat.join_code_edited();
+        });
+        settle(&mut rt);
+        let _ = std::mem::take(&mut rt.state.chat.outgoing);
+        press(&mut rt, "form-cancel");
+        let cancelled = std::mem::take(&mut rt.state.chat.outgoing);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].action, rooms::Action::CancelShortLink);
+    }
+
+    #[test]
+    fn the_link_menu_handles_river_links_in_app() {
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]).verifying_key();
+        let room_b58 = bs58::encode(owner.to_bytes()).into_string();
+        let room_url = chat::details_public_room_link(&room_b58);
+        rt.update({
+            let room_url = room_url.clone();
+            move |s, _| {
+                s.chat
+                    .open_link_menu(&room_url, rune::PointerPress { x: 400.0, y: 300.0 });
+            }
+        });
+        settle(&mut rt);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Open room"), "{texts:?}");
+        press(&mut rt, "link-menu-item0");
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(rt.state.chat.form.open, Some(chat::DialogKind::Join));
+        assert!(matches!(
+            &rt.state.chat.form.join,
+            chat::JoinPreview::RoomLink { target, name: None } if *target == room_b58
+        ));
+        press(&mut rt, "form-cancel");
+
+        let (_, inv_code) = invite_link_for(32);
+        let inv_url = format!(
+            "https://freenet.org/open#{}/?invitation={inv_code}",
+            rooms::grant::RIVER_WEB_APP
+        );
+        rt.update({
+            let inv_url = inv_url.clone();
+            move |s, _| {
+                s.chat
+                    .open_link_menu(&inv_url, rune::PointerPress { x: 400.0, y: 300.0 });
+            }
+        });
+        settle(&mut rt);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Open invitation"), "{texts:?}");
+        press(&mut rt, "link-menu-item0");
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(rt.state.chat.form.open, Some(chat::DialogKind::Join));
+        assert!(matches!(
+            rt.state.chat.form.join,
+            chat::JoinPreview::New { .. }
+        ));
+        press(&mut rt, "form-cancel");
+
+        let bad_url = format!(
+            "https://freenet.org/open#{}/?room=badkey",
+            rooms::grant::RIVER_WEB_APP
+        );
+        rt.update({
+            let bad_url = bad_url.clone();
+            move |s, _| {
+                s.chat
+                    .open_link_menu(&bad_url, rune::PointerPress { x: 400.0, y: 300.0 });
+            }
+        });
+        settle(&mut rt);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "Show problem"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Open room"), "{texts:?}");
+        press(&mut rt, "link-menu-item0");
+        assert!(rt.find("link-notice-dialog").is_some());
     }
 
     /// The link room details shares for a public room (and the web UI's), pasted into the join
