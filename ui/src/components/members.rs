@@ -1601,7 +1601,11 @@ fn filter_newcomer_rows(rows: Vec<NewcomerRow>, needle: &str) -> Vec<NewcomerRow
 /// The newcomers of the room as panel rows: the reader's own row first, then
 /// the room's order. Names come from the member info the newcomer signed; a
 /// newcomer who has not published one reads as an unknown member.
-fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -> Vec<NewcomerRow> {
+fn newcomer_rows(
+    room_data: &crate::room_data::RoomData,
+    owner: &VerifyingKey,
+    latest_messages: &HashMap<MemberId, river_core::room_state::message::MessageId>,
+) -> Vec<NewcomerRow> {
     use crate::components::conversation::{avatar, newcomer_ban};
     let state = &room_data.room_state;
     let newcomers = newcomer_ban::newcomers_of(state, owner);
@@ -1636,7 +1640,6 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
     // The member-ID tags, built ONCE before the rows like the checker.
     let name_tags =
         crate::util::name_collision::name_tags_for_room(state, owner, &room_data.secrets);
-    let latest_messages = newcomer_prompt::latest_visible_messages(&state.recent_messages);
     let mut rows: Vec<NewcomerRow> = newcomers
         .into_iter()
         .map(|n| {
@@ -1894,10 +1897,12 @@ pub fn MemberList() -> Element {
             return None;
         };
         let room_data = rooms_read.map.get(&room_owner)?;
+        let latest_messages =
+            newcomer_prompt::latest_visible_messages(&room_data.room_state.recent_messages);
         Some((
             room_owner,
-            newcomer_rows(room_data, &room_owner),
-            newcomer_prompt::latest_visible_messages(&room_data.room_state.recent_messages),
+            newcomer_rows(room_data, &room_owner, &latest_messages),
+            latest_messages,
             invitation_builder::invite_disabled(room_data),
             backup_hint_for(room_data),
         ))
@@ -9229,7 +9234,7 @@ mod tests {
             in_runtime(|| {
                 let (mut room, owner) = room();
                 room.self_sk = Some(key(7));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(ids(&rows), vec![id(7), id(5), id(6)]);
                 assert!(rows[0].is_self && !rows[1].is_self && !rows[2].is_self);
                 assert!(rows
@@ -9247,12 +9252,12 @@ mod tests {
             in_runtime(|| {
                 let (mut room, owner) = room();
                 room.self_sk = Some(key(1));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert!(rows.iter().all(|r| r.can_ban && !r.is_self));
                 // The same owner, but this device holds only the public half.
                 room.self_sk = None;
                 room.self_vk = Some(key(1).verifying_key());
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(rows.len(), 3);
                 assert!(rows.iter().all(|r| !r.can_ban), "no key to sign with");
             });
@@ -9264,7 +9269,7 @@ mod tests {
                 let (mut room, owner) = room();
                 name(&mut room, 5, "Alice");
                 name(&mut room, 6, "Bob");
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(rows.len(), 3);
                 assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "")), ids(&rows));
                 assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "ali")), vec![id(5)]);
@@ -9283,7 +9288,7 @@ mod tests {
                 let (mut r, owner) = room();
                 name(&mut r, 5, "Ravon");
                 name(&mut r, 6, "RAV0N");
-                let rows = newcomer_rows(&r, &owner);
+                let rows = newcomer_rows(&r, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
                 let (a, b) = (by_id(5), by_id(6));
                 assert!(a.id_tag.is_some() && b.id_tag.is_some(), "symmetric");
@@ -9297,7 +9302,7 @@ mod tests {
                 let (mut r, owner) = room();
                 name(&mut r, 5, "nick"); // the owner is "Nick"
                 name(&mut r, 6, "Somebody");
-                let rows = newcomer_rows(&r, &owner);
+                let rows = newcomer_rows(&r, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
                 assert!(by_id(5).id_tag.is_some(), "collides with the owner");
                 assert_eq!(by_id(6).id_tag, None);
@@ -9313,7 +9318,7 @@ mod tests {
                 name(&mut room, 5, "Nick"); // the owner's own nickname
                 name(&mut room, 6, "Somebody Else");
                 room.self_sk = Some(key(7));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row");
                 assert!(by_id(5).warning.is_some(), "named like the owner");
                 assert!(by_id(6).warning.is_none());

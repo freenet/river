@@ -745,11 +745,7 @@ impl LiveRoom {
             }
         }
 
-        let shown: Vec<&AuthorizedMessageV1> = state
-            .recent_messages
-            .display_messages()
-            .filter(|m| !m.message.content.is_event())
-            .collect();
+        let shown: Vec<&AuthorizedMessageV1> = super::sponsor::visible_messages(state).collect();
         let joins = self.joins(me, minutes, &tags);
         let message_ids: HashMap<RiverMessageId, model::MessageId> = shown
             .iter()

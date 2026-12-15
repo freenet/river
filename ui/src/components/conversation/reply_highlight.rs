@@ -72,24 +72,35 @@ pub(super) fn jump_to_reply_target(row_id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn jump_to_reply_target(_row_id: &str) {}
 
-/// Pending row ID to jump to once `Conversation` renders after switching away
-/// from the mobile Members panel.
-pub(super) static PENDING_NEWCOMER_JUMP: dioxus::prelude::GlobalSignal<Option<String>> =
-    dioxus::prelude::Global::new(|| None);
+/// Pending `(room_owner, message_anchor_key)` to jump to via `Conversation`
+/// and `ReaderPosition` (handles hidden reveal, Discover close, and off-window
+/// expansion).
+pub(super) static PENDING_NEWCOMER_JUMP: dioxus::prelude::GlobalSignal<
+    Option<(ed25519_dalek::VerifyingKey, String)>,
+> = dioxus::prelude::Global::new(|| None);
 
 /// Jump from the waiting-for-sponsor prompt to a newcomer's latest visible
-/// message, switching back to the Chat view first on mobile if needed.
-pub(crate) fn jump_to_newcomer_message(msg_id: &river_core::room_state::message::MessageId) {
-    let row_id = format!("msg-{:?}", msg_id.0);
+/// message, closing Discover or switching back to the Chat view on mobile if
+/// needed.
+pub(crate) fn jump_to_newcomer_message(
+    room: ed25519_dalek::VerifyingKey,
+    msg_id: &river_core::room_state::message::MessageId,
+) {
+    let anchor_key = format!("{:?}", msg_id.0);
     crate::util::defer(move || {
-        use crate::components::app::{MobileView, MOBILE_VIEW};
+        use crate::components::app::{MobileView, CURRENT_ROOM, MOBILE_VIEW};
+        use crate::discover_view::DISCOVER_OPEN;
         use dioxus::prelude::ReadableExt;
+        if CURRENT_ROOM.peek().owner_key != Some(room) {
+            return;
+        }
+        if DISCOVER_OPEN.try_read().is_ok_and(|open| *open) {
+            *DISCOVER_OPEN.write() = false;
+        }
         if *MOBILE_VIEW.peek() != MobileView::Chat {
             *MOBILE_VIEW.write() = MobileView::Chat;
-            PENDING_NEWCOMER_JUMP.with_mut(|p| *p = Some(row_id));
-        } else {
-            jump_to_reply_target(&row_id);
         }
+        PENDING_NEWCOMER_JUMP.with_mut(|p| *p = Some((room, anchor_key)));
     });
 }
 

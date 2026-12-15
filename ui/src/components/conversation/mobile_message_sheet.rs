@@ -61,7 +61,7 @@ pub(super) fn MobileMessageSheet(
     surfaces: ReactionSurfaces,
     on_react: EventHandler<(MessageId, String)>,
     on_action: Callback<(MobileAction, String, MessageId)>,
-    #[props(default)] newcomer_eviction: Option<Rc<(usize, Vec<bool>)>>,
+    #[props(default)] newcomer_eviction: Option<Rc<super::newcomer_limit::NewcomerEviction>>,
 ) -> Element {
     let opening = surfaces.mobile_for_render();
     let target = opening.as_ref().map(|o| &o.target);
@@ -167,9 +167,10 @@ pub(super) fn MobileMessageSheet(
                             let is_current = current.as_deref() == Some(emoji.as_str());
                             let has_existing = current.is_some();
                             let label = choice_label(&emoji, is_current);
-                            let button_title = match newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                                super::newcomer_limit::reaction_warning(*allowance, records, has_existing, is_current)
-                            }) {
+                            let button_title = match newcomer_eviction
+                                .as_deref()
+                                .and_then(|ev| ev.reaction_warning(has_existing, is_current))
+                            {
                                 Some(warn) => format!("{label}. {warn}"),
                                 None => label.clone(),
                             };
@@ -187,9 +188,10 @@ pub(super) fn MobileMessageSheet(
                         }
                     }
                 }
-                if let Some(warn) = newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                    super::newcomer_limit::reaction_picker_warning(*allowance, records, current.is_some())
-                }) {
+                if let Some(warn) = newcomer_eviction
+                    .as_deref()
+                    .and_then(|ev| ev.reaction_picker_warning(current.is_some()))
+                {
                     p {
                         "data-testid": "mobile-reaction-eviction-warning",
                         class: "px-1 pt-1 text-xs font-medium text-warning-text",

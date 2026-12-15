@@ -658,7 +658,7 @@ impl Room {
         self.messages.len() != before
     }
 
-    /// Your reaction on the message keyed `target`, if any.
+    /// Eviction warning for toggling a reaction, if the viewer is a provisional newcomer at cap.
     pub fn reaction_eviction_warning(
         &self,
         has_existing: bool,
@@ -668,11 +668,13 @@ impl Room {
         crate::rooms::outbox::reaction_warning(ev.allowance, &ev.records, has_existing, same_emoji)
     }
 
+    /// Eviction warning for the reaction picker banner on a message.
     pub fn reaction_picker_eviction_warning(&self, has_existing: bool) -> Option<&'static str> {
         let ev = self.newcomer_eviction.as_ref()?;
         crate::rooms::outbox::reaction_picker_warning(ev.allowance, &ev.records, has_existing)
     }
 
+    /// Eviction warning when deleting `message_key` would push out another visible message.
     pub fn delete_eviction_warning(&self, message_key: &str) -> Option<&'static str> {
         let ev = self.newcomer_eviction.as_ref()?;
         let idx = ev.key_indices.get(message_key).copied();
@@ -680,6 +682,14 @@ impl Room {
             .then_some(crate::rooms::outbox::DELETE_WARNING)
     }
 
+    /// Eviction warning when editing `message_key` would push out itself or another message.
+    pub fn edit_eviction_warning(&self, message_key: &str) -> Option<&'static str> {
+        let ev = self.newcomer_eviction.as_ref()?;
+        let idx = ev.key_indices.get(message_key).copied();
+        crate::rooms::outbox::edit_warning(ev.allowance, &ev.records, idx)
+    }
+
+    /// Your reaction on the message keyed `target`, if any.
     pub fn own_reaction(&self, target: &str) -> Option<&str> {
         self.message_by_key(target)?
             .reactions

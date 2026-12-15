@@ -2,11 +2,12 @@
 //! (freenet/river#1222).
 //!
 //! Shown only to a reader who can sponsor (the owner or a full member with a
-//! key on this device): a newcomer sees none of it. Each newcomer's "new"
-//! marker here is the same one-click Sponsor control as on their row and their
-//! messages (`conversation::newcomer_sponsor`). When the room holds 90% or more
-//! of its member limit the prompt still lists them, says why nobody can be
-//! sponsored, and the markers are plain labels.
+//! key on this device): a newcomer sees none of it. Each waiting newcomer gets
+//! an explicit Sponsor button (`conversation::newcomer_sponsor` with
+//! `explicit: true`) and either a Jump-to-message link for their newest visible
+//! message or a note when none is visible. When the room holds 90% or more of
+//! its member limit the prompt still lists them and says why nobody can be
+//! sponsored, omitting the Sponsor button.
 
 use super::NewcomerRow;
 use crate::components::conversation::newcomer_sponsor::{self, MarkerMode, NewcomerMarker};
@@ -16,11 +17,10 @@ use river_core::room_state::member::MemberId;
 use river_core::room_state::message::{MessageId, MessagesV1};
 use std::collections::HashMap;
 
-/// One newcomer in the prompt.
 pub(crate) const WAITING_HELP: &str =
     "Click Sponsor to make a newcomer a full member. They keep their name and messages.";
 pub(crate) const JUMP_TO_MESSAGE: &str = "Jump to message";
-pub(crate) const NO_VISIBLE_MESSAGES: &str = "No visible messages (reacted or deleted)";
+pub(crate) const NO_VISIBLE_MESSAGES: &str = "No visible messages";
 
 /// Newest visible non-event message ID per author in `messages` (`display_messages()`).
 pub(crate) fn latest_visible_messages(messages: &MessagesV1) -> HashMap<MemberId, MessageId> {
@@ -48,6 +48,7 @@ pub(crate) fn latest_visible_messages(messages: &MessagesV1) -> HashMap<MemberId
         .collect()
 }
 
+/// One newcomer in the prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WaitingRow {
     id: MemberId,
@@ -164,7 +165,7 @@ pub(super) fn NewcomerPrompt(
                                 "aria-label": "{JUMP_TO_MESSAGE} from {row.name}",
                                 class: "self-start text-left text-[11.5px] font-medium text-[var(--color-link)] hover:underline cursor-pointer pointer-coarse:py-1",
                                 onclick: move |_| {
-                                    crate::components::conversation::jump_to_newcomer_message(&msg_id);
+                                    crate::components::conversation::jump_to_newcomer_message(room, &msg_id);
                                 },
                                 "{JUMP_TO_MESSAGE}"
                             }

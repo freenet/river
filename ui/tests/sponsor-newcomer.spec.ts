@@ -372,17 +372,58 @@ test("a reply to an UPDATE sent before the record does not end the sponsorship",
   await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsored .+\.$/);
 });
 
-test("waiting list shows Jump to message when a newcomer has a visible message", async ({ page }) => {
+async function expectTargetInViewAndHighlighted(page: Page, target: Locator) {
+  await expect(target).toBeVisible();
+  await expect.poll(async () => {
+    const scroller = await page.getByTestId("chat-scroll-container").boundingBox();
+    const row = await target.boundingBox();
+    if (!scroller || !row) return false;
+    return row.y + row.height > scroller.y + 2 && row.y < scroller.y + scroller.height - 2;
+  }).toBe(true);
+  await expect.poll(() =>
+    target.evaluate((el) => el.getAnimations().some((a) => a.id === "reply-highlight")),
+  ).toBe(true);
+}
+
+test("waiting list shows Jump to message when a newcomer has a visible message off-screen in-window", async ({ page }) => {
   const panics = panicsOf(page);
-  await joinOpenRoom(page, "Visible newcomer message");
+  await joinOpenRoom(page, "In-window newcomer message");
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  // Push the target off-screen within the initial 60-item window (exercises the
+  // mobile reveal path without expanding window_items).
+  await callRiverTest(page, "appendMessages", 25);
+
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
   await expect(jump).toHaveText("Jump to message");
   await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveCount(0);
   await jump.click();
   await expect(page.getByTestId("conversation-history")).toBeVisible();
-  await expect(committedRow(page, "Visible newcomer message")).toBeVisible();
+  await expectTargetInViewAndHighlighted(page, committedRow(page, "In-window newcomer message"));
+  expect(panics).toEqual([]);
+});
+
+test("waiting list shows Jump to message when a newcomer has a visible message, even off-window or from Discover", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Visible newcomer message");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  // Push the newcomer's message above the initial 60-item window and off-screen.
+  await callRiverTest(page, "appendMessages", 62);
+  const target = committedRow(page, "Visible newcomer message");
+  await expect(target).toHaveCount(0);
+
+  if (!(await narrowLayout(page))) {
+    await page.getByTestId("discover-rooms-button").click();
+    await expect(page.getByTestId("discover")).toBeVisible();
+  }
+  await openMembers(page);
+  const jump = prompt(page).getByTestId("newcomer-waiting-jump");
+  await expect(jump).toHaveText("Jump to message");
+  await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveCount(0);
+  await jump.click();
+  await expect(page.getByTestId("discover")).toHaveCount(0);
+  await expect(page.getByTestId("conversation-history")).toBeVisible();
+  await expectTargetInViewAndHighlighted(page, target);
   expect(panics).toEqual([]);
 });
 
@@ -400,7 +441,7 @@ test("waiting list explains when a newcomer has no visible messages after deleti
   await openMembers(page);
   await expect(prompt(page).getByTestId("newcomer-waiting-jump")).toHaveCount(0);
   await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveText(
-    "No visible messages (reacted or deleted)",
+    "No visible messages",
   );
   expect(panics).toEqual([]);
 });

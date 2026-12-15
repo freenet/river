@@ -11133,11 +11133,41 @@ fn waiting_list_surfaces_jump_to_message_or_no_visible_messages_and_clears_overl
     assert!(!shows(&rt, super::newcomer_sponsor::NO_VISIBLE_MESSAGES));
 
     // When members_overlay is open (narrow layout), jumping closes the overlay and highlights.
+    let (room_key, target_key) = {
+        let r = rt.state.chat.room().unwrap();
+        let msg_id = r.newcomers[0].latest_message.unwrap();
+        let key = r
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .unwrap()
+            .key
+            .clone();
+        (r.key.clone(), key)
+    };
     rt.state.chat.members_overlay = true;
     redraw_now(&mut rt);
     settle(&mut rt);
     press(&mut rt, &jump_key);
     assert!(!rt.state.chat.members_overlay, "overlay closed on jump");
+    assert_eq!(
+        rt.state
+            .chat
+            .flash
+            .as_ref()
+            .map(|f| (f.room.as_str(), f.message.as_str())),
+        Some((room_key.as_str(), target_key.as_str())),
+        "jump must flash the newcomer's latest visible message"
+    );
+    assert_eq!(
+        rt.state
+            .chat
+            .reveal
+            .as_ref()
+            .map(|r| (r.room.as_str(), r.message.as_str())),
+        Some((room_key.as_str(), target_key.as_str())),
+        "jump must reveal the newcomer's latest visible message"
+    );
 
     // When latest_message is None, show the no-visible-messages note and no jump button.
     rt.state.chat.edit_rooms(|r| {
@@ -11165,6 +11195,7 @@ fn newcomer_reaction_and_delete_surfaces_warn_before_eviction() {
         key_indices.insert(mine[1].clone(), 1);
         r.newcomer_note =
             Some("Newcomers keep their 2 latest messages until a member sponsors them.".into());
+        r.newcomer_send_warning = Some(crate::rooms::outbox::SEND_WARNING.to_owned());
         r.newcomer_eviction = Some(super::model::NewcomerEviction {
             allowance: 2,
             records: vec![true, true],
@@ -11204,6 +11235,75 @@ fn newcomer_reaction_and_delete_surfaces_warn_before_eviction() {
     redraw_now(&mut rt);
     settle(&mut rt);
     assert!(shows(&rt, crate::rooms::outbox::DELETE_WARNING));
+
+    // Editing the oldest of two held messages warns that editing it removes itself, and hides the
+    // generic send warning while Mode::Edit is active.
+    rt.update(|s, _| {
+        s.chat.mode = super::Mode::Edit {
+            key: first_mine.clone(),
+            draft: Box::default(),
+        };
+    });
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(&rt, crate::rooms::outbox::EDIT_SELF_WARNING));
+    assert!(!shows(&rt, crate::rooms::outbox::SEND_WARNING));
+
+    // Editing the newer of two held messages warns that editing it removes the oldest message.
+    rt.update(|s, _| {
+        s.chat.mode = super::Mode::Edit {
+            key: second_mine.clone(),
+            draft: Box::default(),
+        };
+    });
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(&rt, crate::rooms::outbox::EDIT_WARNING));
+    assert!(!shows(&rt, crate::rooms::outbox::SEND_WARNING));
+    rt.update(|s, _| s.chat.mode = super::Mode::Write);
+
+    // With an existing reaction on `first_mine`, the picker banner and non-own pills warn about
+    // changing/removing or swapping reactions.
+    rt.state.chat.edit_rooms(|r| {
+        let me = r[0].me;
+        let other = r[0].members.iter().find(|m| m.id != me).unwrap().id;
+        let msg = r[0]
+            .messages
+            .iter_mut()
+            .find(|m| m.key == first_mine)
+            .unwrap();
+        msg.reactions = vec![
+            super::model::Reaction {
+                emoji: "👍".into(),
+                by: vec![me],
+            },
+            super::model::Reaction {
+                emoji: "🎉".into(),
+                by: vec![other],
+            },
+        ];
+    });
+    rt.update(|s, _| s.chat.picker = Some(first_mine.clone()));
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(
+        &rt,
+        crate::rooms::outbox::REACT_CHANGE_OR_REMOVE_WARNING
+    ));
+    let own_pill = element(&rt, &format!("reaction-{first_mine}-👍"));
+    assert!(
+        own_pill
+            .help
+            .as_deref()
+            .is_some_and(|h| h.contains(crate::rooms::outbox::UNREACT_WARNING))
+    );
+    let other_pill = element(&rt, &format!("reaction-{first_mine}-🎉"));
+    assert!(
+        other_pill
+            .help
+            .as_deref()
+            .is_some_and(|h| h.contains(crate::rooms::outbox::REACT_SWAP_WARNING))
+    );
 }
 
 // The room title in the header (freenet/river#1243) ---------------------------------------------

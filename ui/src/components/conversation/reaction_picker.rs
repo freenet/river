@@ -504,7 +504,7 @@ fn take_press_while_open(row: &str) -> bool {
 pub(super) fn ReactionPicker(
     surfaces: ReactionSurfaces,
     on_react: EventHandler<(MessageId, String)>,
-    #[props(default)] newcomer_eviction: Option<Rc<(usize, Vec<bool>)>>,
+    #[props(default)] newcomer_eviction: Option<Rc<super::newcomer_limit::NewcomerEviction>>,
 ) -> Element {
     let current = surfaces
         .target
@@ -590,9 +590,10 @@ pub(super) fn ReactionPicker(
                         let is_current = current.as_deref() == Some(emoji.as_str());
                         let has_existing = current.is_some();
                         let base_title = choice_label(&emoji, is_current);
-                        let button_title = match newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                            super::newcomer_limit::reaction_warning(*allowance, records, has_existing, is_current)
-                        }) {
+                        let button_title = match newcomer_eviction
+                            .as_deref()
+                            .and_then(|ev| ev.reaction_warning(has_existing, is_current))
+                        {
                             Some(warn) => format!("{base_title}. {warn}"),
                             None => base_title,
                         };
@@ -616,9 +617,10 @@ pub(super) fn ReactionPicker(
                     }
                 }
             }
-            if let Some(warn) = newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                super::newcomer_limit::reaction_picker_warning(*allowance, records, current.is_some())
-            }) {
+            if let Some(warn) = newcomer_eviction
+                .as_deref()
+                .and_then(|ev| ev.reaction_picker_warning(current.is_some()))
+            {
                 p {
                     "data-testid": "reaction-picker-eviction-warning",
                     class: "mt-1.5 text-xs font-medium text-warning-text max-w-[13rem]",

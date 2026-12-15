@@ -5073,6 +5073,12 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
         REACT_CHANGE_OR_REMOVE_WARNING
     );
     assert_eq!(v["delete_warning"], DELETE_WARNING);
+    assert_eq!(v["edit_warning"], EDIT_WARNING);
+    assert_eq!(v["edit_self_warning"], EDIT_SELF_WARNING);
+    assert_eq!(
+        v["edit_self_and_other_warning"],
+        EDIT_SELF_AND_OTHER_WARNING
+    );
     assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
     assert_eq!(v["waiting_help"], crate::chat::newcomer_sponsor::HELP);
     assert_eq!(
@@ -5107,6 +5113,15 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
             assert_eq!(got, v[key].as_str(), "{c}");
         }
     }
+    let picker_cases = v["picker_cases"].as_array().unwrap();
+    assert!(picker_cases.len() >= 8, "picker_cases went vacuous");
+    for c in picker_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let has_existing = c["has_existing"].as_bool().unwrap();
+        let got = reaction_picker_warning(allowance, &records, has_existing);
+        assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+    }
     let delete_cases = v["delete_cases"].as_array().unwrap();
     assert!(delete_cases.len() >= 8, "delete_cases went vacuous");
     for c in delete_cases {
@@ -5118,6 +5133,15 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
             c["warn"].as_bool().unwrap(),
             "{c}"
         );
+    }
+    let edit_cases = v["edit_cases"].as_array().unwrap();
+    assert!(edit_cases.len() >= 8, "edit_cases went vacuous");
+    for c in edit_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let idx = c["edit_index"].as_u64().map(|n| n as usize);
+        let got = edit_warning(allowance, &records, idx);
+        assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
     }
 }
 
@@ -5153,6 +5177,54 @@ fn newcomer_eviction_view_tracks_allowance_records_and_delete_keys() {
         &ev.records,
         ev.key_indices.get(&mine_keys[1]).copied()
     ));
+    // Editing the older message evicts itself; editing the newer message evicts the older one.
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[0]).copied()
+        ),
+        Some(EDIT_SELF_WARNING)
+    );
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[1]).copied()
+        ),
+        Some(EDIT_WARNING)
+    );
+    // An author's join_event counts toward their cap slot as non-visible (`false`) and must
+    // not trigger eviction warnings on its own.
+    let mut with_event = open_room(&f, true);
+    with_event
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .insert(
+            0,
+            f.message(&f.me, BASE - 100, RoomMessageBody::join_event()),
+        );
+    let event_view = outbox().view(&with_event, &minutes);
+    assert_eq!(event_view.newcomer_send_warning, None);
+    let event_ev = event_view.newcomer_eviction.as_ref().unwrap();
+    assert_eq!(event_ev.records, vec![false, true]);
+    let only_key = event_view
+        .messages
+        .iter()
+        .find(|m| m.author == event_view.me)
+        .unwrap()
+        .key
+        .clone();
+    assert_eq!(
+        edit_warning(
+            event_ev.allowance,
+            &event_ev.records,
+            event_ev.key_indices.get(&only_key).copied()
+        ),
+        None
+    );
     // Full members and pruned newcomers get no newcomer_eviction.
     let member = LiveRoom::new(f.stored(f.private_state()));
     assert!(outbox().view(&member, &minutes).newcomer_eviction.is_none());

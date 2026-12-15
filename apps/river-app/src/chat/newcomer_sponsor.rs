@@ -138,7 +138,7 @@ pub fn heading(n: usize) -> String {
 pub const HELP: &str =
     "Click Sponsor to make a newcomer a full member. They keep their name and messages.";
 pub const JUMP_TO_MESSAGE: &str = "Jump to message";
-pub const NO_VISIBLE_MESSAGES: &str = "No visible messages (reacted or deleted)";
+pub const NO_VISIBLE_MESSAGES: &str = "No visible messages";
 
 /// Explicit action button in the waiting-for-sponsor list (`Sponsor`, `Sponsoring…`, or `Retry`).
 /// Omitted when the room is nearly full (the prompt help line already explains why).

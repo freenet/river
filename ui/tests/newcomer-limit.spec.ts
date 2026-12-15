@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, narrowLayout } from "./example-room";
+import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, openOwnMessageEdit, reactTo, holdChip, narrowLayout } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1119: a newcomer (joined an open room with proof of work, no
@@ -256,5 +256,31 @@ test("a newcomer is warned before reacting or deleting a newer message when it w
     "Deleting this will also remove your oldest message.",
   );
   await modal.getByRole("button", { name: "Cancel" }).click();
+
+  // Editing the oldest message evicts itself; editing the newer message evicts the oldest.
+  await openOwnMessageEdit(page, firstRow);
+  await expect(page.getByTestId("edit-eviction-warning")).toHaveText(
+    "Editing this will remove this message.",
+  );
+  await page.getByTestId("edit-cancel-button").click();
+  await openOwnMessageEdit(page, secondRow);
+  await expect(page.getByTestId("edit-eviction-warning")).toHaveText(
+    "Editing this will remove your oldest message.",
+  );
+  await page.getByTestId("edit-cancel-button").click();
+
+  // Reacting on the newer message evicts the older one, leaving [secondRow, reaction];
+  // opening the chip's owners dialog (used on touch) shows the unreact eviction warning.
+  await reactTo(page, secondRow);
+  const chip = secondRow.getByTestId("reaction-chip").first();
+  await expect(chip).toBeVisible();
+  const lift = await holdChip(page, chip);
+  const owners = page.getByTestId("reaction-owners");
+  await expect(owners).toBeVisible();
+  await expect(owners.getByTestId("reaction-owners-eviction-warning")).toHaveText(
+    "Removing your reaction will remove your oldest message.",
+  );
+  await page.keyboard.press("Escape");
+  await lift();
   expect(panics).toEqual([]);
 });

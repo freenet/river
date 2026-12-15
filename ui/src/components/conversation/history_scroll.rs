@@ -23,13 +23,23 @@ use river_core::room_state::message::MessageId;
 #[cfg(target_arch = "wasm32")]
 use std::rc::Rc;
 
-/// A one-shot request to take the view to the end of `room`'s history
-/// (`.claude/rules/history-scrolling.md`). The render drops one made for
-/// another room, and the reading-position corrections stand down while it is
-/// pending.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct ScrollRequest {
-    pub(super) room: Option<ed25519_dalek::VerifyingKey>,
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ScrollTarget {
+    End,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    Row {
+        anchor_key: String,
+    },
+}
+
+/// A one-shot request to take the view to the end of `room`'s history or to a
+/// specific message row (`.claude/rules/history-scrolling.md`). The render
+/// drops one made for another room, and the reading-position corrections stand
+/// down while it is pending.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ScrollRequest {
+    room: Option<ed25519_dalek::VerifyingKey>,
+    target: ScrollTarget,
 }
 
 /// The last reading position measured while the history was visible. A hidden
@@ -101,7 +111,7 @@ pub(super) struct ReaderPosition {
     pub(super) has_newer: std::cell::Cell<bool>,
     /// The pending explicit scroll, if any. While newer items are held back
     /// the render first selects the latest range for it.
-    pub(super) request: std::cell::Cell<Option<ScrollRequest>>,
+    request: std::cell::RefCell<Option<ScrollRequest>>,
     /// The next render extends a held range by one page of newer items.
     pub(super) extend_newer: std::cell::Cell<bool>,
     /// Bumped on every room change, so a deferred trim can detect one.
@@ -149,14 +159,48 @@ pub(super) struct ReaderPosition {
 
 impl ReaderPosition {
     #[cfg(target_arch = "wasm32")]
-    fn hidden(&self) -> bool {
+    pub(super) fn hidden(&self) -> bool {
         self.hidden.get()
     }
 
     /// Ask for one move to the end of `room`'s history (see [`ScrollRequest`]).
     pub(super) fn request_end(&self, room: Option<ed25519_dalek::VerifyingKey>) {
-        self.request.set(Some(ScrollRequest { room }));
+        *self.request.borrow_mut() = Some(ScrollRequest {
+            room,
+            target: ScrollTarget::End,
+        });
         self.drop_pending_corrections();
+    }
+
+    /// Ask for one move to `anchor_key` (`msg-{anchor_key}`) in `room`'s history.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn request_row(&self, room: ed25519_dalek::VerifyingKey, anchor_key: String) {
+        *self.request.borrow_mut() = Some(ScrollRequest {
+            room: Some(room),
+            target: ScrollTarget::Row { anchor_key },
+        });
+        self.end_hold.set(None);
+        self.drop_pending_corrections();
+    }
+
+    pub(super) fn has_request(&self) -> bool {
+        self.request.borrow().is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn clear_request(&self) {
+        *self.request.borrow_mut() = None;
+    }
+
+    pub(super) fn clear_request_if_other_room(&self, room: Option<ed25519_dalek::VerifyingKey>) {
+        if self
+            .request
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.room != room)
+        {
+            *self.request.borrow_mut() = None;
+        }
     }
 
     /// Forget a backfill restore or head reposition still waiting for its
@@ -266,7 +310,7 @@ impl ReaderPosition {
 }
 
 /// Does `item` render the row a [`ReadingAnchor`] key names?
-fn item_holds_anchor_key(item: &DisplayItem, key: &str) -> bool {
+pub(super) fn item_holds_anchor_key(item: &DisplayItem, key: &str) -> bool {
     match item {
         DisplayItem::Messages(group) => group.messages.iter().any(|m| m.id == key),
         DisplayItem::Event(summary) => summary.id == key,
@@ -327,7 +371,7 @@ pub(super) fn resolve_rendered_range(
     // vanish while its neighbors survive (#505; see `WindowAnchor`
     // and `relocate_window`). A pending request (Latest, an own send) swaps a
     // held range for the latest one, so it forgets all three.
-    let select_latest = reader.request.get().is_some() && reader.has_newer.get();
+    let select_latest = reader.has_request() && reader.has_newer.get();
     let (prev_anchor, prev_tail, keep) = if select_latest {
         (None, None, None)
     } else {
@@ -371,7 +415,7 @@ pub(super) fn resolve_rendered_range(
     // A pending request lands at the latest message. If this render's own
     // arrivals hold the range's end (the ceiling), as a followed burst or a
     // send at the ceiling does, it takes the latest range instead.
-    if reader.request.get().is_some() && history_window.has_newer && !select_latest {
+    if reader.has_request() && history_window.has_newer && !select_latest {
         history_window =
             HistoryWindow::resolve_held(groups.len(), requested_window, None, RangeHold::default());
     }
@@ -732,7 +776,7 @@ pub(super) fn correct_view_after_patch(reader: &ReaderPosition) {
         return;
     };
     // An explicit request owns the view until it lands (#501).
-    if reader.request.get().is_some() {
+    if reader.has_request() {
         return;
     }
     // Hidden rows measure 0; the reveal restores the reader instead.
@@ -753,7 +797,7 @@ pub(super) fn follow_arrival_at_end(
     reader: &ReaderPosition,
 ) {
     // A pending request already owns the view; a held range is not at the end.
-    if reader.request.get().is_some() || reader.has_newer.get() || reader.hidden() {
+    if reader.has_request() || reader.has_newer.get() || reader.hidden() {
         return;
     }
     let Some(room) = room else {
@@ -783,7 +827,7 @@ pub(super) fn complete_scroll_request(
     reader: &ReaderPosition,
     mut opening_snap_done: Signal<bool>,
 ) -> bool {
-    let Some(request) = reader.request.get() else {
+    let Some(request) = reader.request.borrow().clone() else {
         return false;
     };
     let Some(container) = ROOM_HISTORY.container() else {
@@ -797,8 +841,27 @@ pub(super) fn complete_scroll_request(
     {
         return false;
     }
-    reader.request.set(None);
-    land_at_end(reader, &container);
+    match &request.target {
+        ScrollTarget::End => {
+            reader.clear_request();
+            land_at_end(reader, &container);
+        }
+        ScrollTarget::Row { anchor_key } => {
+            let row_id = format!("msg-{anchor_key}");
+            let mounted = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&row_id))
+                .is_some_and(|el| container.contains(Some(&el)));
+            if !mounted {
+                return false;
+            }
+            reader.clear_request();
+            reader.end_hold.set(None);
+            super::reply_highlight::jump_to_reply_target(&row_id);
+            remember_reading_position(reader);
+            note_newest_seen(reader);
+        }
+    }
     // The strips wait for the view to reach the end once (#501). Deferred:
     // this can run from a raw observer callback, and the signal is rendered.
     crate::util::defer(move || {
@@ -857,7 +920,7 @@ fn trim_is_due(container: &web_sys::Element, overgrown: bool, reader: &ReaderPos
         || !has_layout(container)
         || reader.has_newer.get()
         || reader.hidden()
-        || reader.request.get().is_some()
+        || reader.has_request()
     {
         return false;
     }
@@ -941,7 +1004,7 @@ pub(super) fn install_scroll_settle_listener(
             // keyboard opening keeps the newest message in view. Arrivals still
             // follow only by the follow rule: the hold ends on a newer newest.
             if reader.end_hold.get().is_none()
-                && reader.request.get().is_none()
+                && !reader.has_request()
                 && !reader.has_newer.get()
                 && at_end_within_release_margin(&container)
             {
@@ -1092,7 +1155,7 @@ fn on_history_resize(reader: &ReaderPosition, opening_snap_done: Signal<bool>) {
     // Revealed: finish a request made while hidden (a room opened behind the
     // panel), else put the reader back on their row.
     if reader.hidden.replace(false) {
-        if !complete_scroll_request(reader, opening_snap_done) {
+        if !complete_scroll_request(reader, opening_snap_done) && !reader.has_request() {
             let anchor = reader.anchor.borrow().clone();
             if let Some(anchor) = anchor {
                 restore_reading_anchor(&anchor);
@@ -1103,7 +1166,7 @@ fn on_history_resize(reader: &ReaderPosition, opening_snap_done: Signal<bool>) {
         }
         return;
     }
-    if reader.end_hold.get().is_some() {
+    if !reader.has_request() && reader.end_hold.get().is_some() {
         hold_end(reader, &container);
     }
 }
@@ -1459,7 +1522,13 @@ mod tests {
 
         reader.request_end(None);
 
-        assert_eq!(reader.request.get(), Some(ScrollRequest { room: None }));
+        assert_eq!(
+            *reader.request.borrow(),
+            Some(ScrollRequest {
+                room: None,
+                target: ScrollTarget::End,
+            })
+        );
         assert!(
             reader.restore_after_patch.borrow().is_none(),
             "a backfill restore or head reposition survived the request"
@@ -1621,7 +1690,7 @@ mod autoscroll_wiring_pins {
             .expect("correct_view_after_patch is missing");
         assert!(
             corrections.contains("letSome(anchor)=reader.restore_after_patch.borrow_mut().take()")
-                && corrections.contains("ifreader.request.get().is_some(){return;}"),
+                && corrections.contains("ifreader.has_request(){return;}"),
             "the backfill restore (#501 H3) and the head reposition must stand \
              down while an explicit request is pending"
         );
@@ -1644,7 +1713,7 @@ mod autoscroll_wiring_pins {
     fn head_swaps_reposition_the_reader() {
         let dense = dense_production_source();
         for guard in [
-            "ifhead_removed&&reader_position.request.get().is_none(){",
+            "ifhead_removed&&!reader_position.has_request(){",
             "ifevt.data().is_intersecting().unwrap_or(false){",
         ] {
             let body = dense

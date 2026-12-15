@@ -229,6 +229,13 @@ Known limitations:
   history, and a quoted message that is not rendered is left alone (no
   paging). The highlight is a two-second Web Animations API animation on the
   whole row; it changes no height.
+- A waiting-list Jump to message (`PENDING_NEWCOMER_JUMP` /
+  `ScrollTarget::Row`) IS a `ReaderPosition` request: it closes Discover,
+  switches from the mobile Members view to Chat if needed, expands
+  `window_items` if the newcomer's newest visible message is outside the
+  rendered tail (or releases held newer items), and suppresses
+  `restore_reading_anchor` on reveal until `complete_scroll_request` sees
+  the target row mounted and delegates to `jump_to_reply_target`.
 - While wait dots for an edit, delete, or pending room join show over the
   history's bottom edge, a decorative spacer after `bottom-sentinel`
   (`user_wait_dots.rs`) adds a dot row and a gap below the newest message,

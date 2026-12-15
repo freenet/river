@@ -1775,8 +1775,11 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     // A newcomer is told what the room keeps of their messages before it drops one, as the web
     // UI tells them above its composer.
     if can_send && let Some(note) = &room.newcomer_note {
-        // Before the note: the next send would drop their oldest message.
-        if let Some(warning) = &room.newcomer_send_warning {
+        // Before the note: the next send would drop their oldest message (when editing,
+        // `Mode::Edit` shows the edit-specific eviction warning in the mode bar instead).
+        if !matches!(chat.mode, Mode::Edit { .. })
+            && let Some(warning) = &room.newcomer_send_warning
+        {
             column = column.child(
                 label(warning.clone(), st::SMALL, p.warning_text)
                     .key("newcomer-send-warning")
@@ -2100,6 +2103,31 @@ fn notice(n: &Notice, p: &Palette) -> El {
 }
 
 /// Above the composer: what it is replying to, that it is editing, or the delete question.
+fn bar_with_warning(key: &str, text: String, warning_key: &str, warning: &str, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .gap(12.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(8.0)
+        .center_y()
+        .fill(p.surface)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(text, st::SMALL, p.text_secondary).truncate())
+                .child(
+                    label(warning.to_owned(), st::SMALL, p.warning_text)
+                        .key(warning_key.to_owned())
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+}
+
 fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
     let bar = |key: &str, text: String| {
         row()
@@ -2133,36 +2161,23 @@ fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
                 .unwrap_or_default();
             Some(bar("replying", format!("Replying to {who}: {what}")).child(cancel()))
         }
-        Mode::Edit { .. } => {
-            Some(bar("editing", "Editing your message. Send saves it.".to_owned()).child(cancel()))
+        Mode::Edit {
+            key: target_key, ..
+        } => {
+            let prompt = "Editing your message. Send saves it.".to_owned();
+            let row_el = match room.edit_eviction_warning(target_key) {
+                Some(warn) => bar_with_warning("editing", prompt, "edit-eviction-warning", warn, p),
+                None => bar("editing", prompt),
+            };
+            Some(row_el.child(cancel()))
         }
         Mode::Delete(target_key) => {
             let prompt = "Delete this message for everyone in the room?".to_owned();
-            let row_el = if let Some(warn) = room.delete_eviction_warning(target_key) {
-                row()
-                    .key("deleting".to_owned())
-                    .w_full()
-                    .gap(12.0)
-                    .px(12.0)
-                    .py(6.0)
-                    .radius(8.0)
-                    .center_y()
-                    .fill(p.surface)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(label(prompt, st::SMALL, p.text_secondary).truncate())
-                            .child(
-                                label(warn.to_owned(), st::SMALL, p.warning_text)
-                                    .key("delete-eviction-warning")
-                                    .wrap()
-                                    .w_full(),
-                            ),
-                    )
-            } else {
-                bar("deleting", prompt)
+            let row_el = match room.delete_eviction_warning(target_key) {
+                Some(warn) => {
+                    bar_with_warning("deleting", prompt, "delete-eviction-warning", warn, p)
+                }
+                None => bar("deleting", prompt),
             };
             Some(
                 row_el

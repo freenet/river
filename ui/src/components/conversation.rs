@@ -1444,7 +1444,7 @@ type MessageGroupsValue = Rc<(
     HashMap<MemberId, DeputyBadge>,
     MemberId,
     std::rc::Rc<NameTags<MemberId>>,
-    Option<Rc<(usize, Vec<bool>)>>,
+    Option<Rc<newcomer_limit::NewcomerEviction>>,
 )>;
 
 /// The two affordances the no-room screen must offer in EVERY load state
@@ -1974,13 +1974,9 @@ pub fn Conversation() -> Element {
             reader_position.forget_range();
             reader_position.window_rendered.set(0);
             reader_position.window_overgrown.set(false);
-        } else if reader_position
-            .request
-            .get()
-            .is_some_and(|request| request.room != room)
-        {
-            // Made for a room this history no longer shows.
-            reader_position.request.set(None);
+        } else {
+            // Drop any request made for a room this history no longer shows.
+            reader_position.clear_request_if_other_room(room);
         }
         changed
     };
@@ -2672,15 +2668,51 @@ pub fn Conversation() -> Element {
     let wait_covered_by_sheet = reaction_surfaces.mobile_for_render().is_some();
 
     #[cfg(target_arch = "wasm32")]
-    use_effect(move || {
-        let target = reply_highlight::PENDING_NEWCOMER_JUMP.read().clone();
-        if let Some(row_id) = target {
-            reply_highlight::PENDING_NEWCOMER_JUMP.with_mut(|p| *p = None);
-            crate::util::defer(move || {
-                reply_highlight::jump_to_reply_target(&row_id);
-            });
-        }
-    });
+    {
+        let reader_position = reader_position.clone();
+        use_effect(move || {
+            crate::util::signal_guard::anchor();
+            let target = match reply_highlight::PENDING_NEWCOMER_JUMP.try_read() {
+                Ok(guard) => guard.clone(),
+                Err(_) => {
+                    crate::util::signal_guard::schedule_nudge();
+                    return;
+                }
+            };
+            let Some((room, anchor_key)) = target else {
+                return;
+            };
+            let Ok(groups_guard) = message_groups.try_read() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            if let Ok(mut pending) = reply_highlight::PENDING_NEWCOMER_JUMP.signal().try_write() {
+                *pending = None;
+            }
+            if CURRENT_ROOM.peek().owner_key != Some(room) {
+                return;
+            }
+            let Some((groups, ..)) = groups_guard.as_deref() else {
+                return;
+            };
+            let Some(idx) = groups
+                .iter()
+                .position(|item| history_scroll::item_holds_anchor_key(item, &anchor_key))
+            else {
+                return;
+            };
+            let needed = groups.len().saturating_sub(idx);
+            drop(groups_guard);
+            reader_position.request_row(room, anchor_key);
+            if needed > *window_items.peek()
+                || reader_position.has_newer.get()
+                || (!reader_position.hidden()
+                    && !complete_scroll_request(&reader_position, opening_snap_done))
+            {
+                window_items.with_mut(|n| *n = (*n).max(needed));
+            }
+        });
+    }
 
     // The message groups' handlers, created once. An `EventHandler` compares
     // by pointer, so a closure written in the row loop is a new handler on
@@ -3222,7 +3254,7 @@ pub fn Conversation() -> Element {
                                     );
                                     // A request about to move the view anyway
                                     // needs no compensation.
-                                    if head_removed && reader_position.request.get().is_none() {
+                                    if head_removed && !reader_position.has_request() {
                                         // The DOM still shows the previous
                                         // render here.
                                         #[cfg(target_arch = "wasm32")]
@@ -4641,7 +4673,7 @@ fn MessageGroupComponent(
     reactions: ReactionSurfaces,
     /// Own messages not sent yet (`held_marks`); empty almost always.
     held: Rc<HeldMarks>,
-    newcomer_eviction: Option<Rc<(usize, Vec<bool>)>>,
+    newcomer_eviction: Option<Rc<newcomer_limit::NewcomerEviction>>,
 ) -> Element {
     #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
     crate::test_hooks::note_message_group_render();
@@ -5285,6 +5317,16 @@ fn MessageGroupComponent(
                                                                     "Not saved: {reason}. Save to try again."
                                                                 }
                                                             }
+                                                            if let Some(warn) = newcomer_eviction
+                                                                .as_deref()
+                                                                .and_then(|ev| ev.edit_warning(&msg_id_for_save))
+                                                            {
+                                                                div {
+                                                                    "data-testid": "edit-eviction-warning",
+                                                                    class: "text-xs font-medium text-warning-text mt-1",
+                                                                    "{warn}"
+                                                                }
+                                                            }
                                                             div { class: "flex justify-end gap-3 mt-3",
                                                                 style: "overflow: visible;",
                                                                 button {
@@ -5534,10 +5576,8 @@ fn MessageGroupComponent(
                                                             names_str
                                                         };
                                                         let has_existing_reaction = user_reaction.is_some();
-                                                        let tooltip = match newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                                                            newcomer_limit::reaction_warning(
-                                                                *allowance,
-                                                                records,
+                                                        let tooltip = match newcomer_eviction.as_deref().and_then(|ev| {
+                                                            ev.reaction_warning(
                                                                 has_existing_reaction,
                                                                 is_user_reaction,
                                                             )
@@ -5545,9 +5585,9 @@ fn MessageGroupComponent(
                                                             Some(warn) => format!("{base_tooltip}. {warn}"),
                                                             None => base_tooltip,
                                                         };
-                                                        let remove_title = newcomer_eviction.as_deref().and_then(|(allowance, records)| {
-                                                            newcomer_limit::reaction_warning(*allowance, records, true, true)
-                                                        });
+                                                        let remove_title = newcomer_eviction
+                                                            .as_deref()
+                                                            .and_then(|ev| ev.reaction_warning(true, true));
                                                         let owners_key = format!("{row_id_for_chips}:{emoji}");
                                                         let (
                                                             owners_open,
@@ -5640,6 +5680,13 @@ fn MessageGroupComponent(
                                                                                     });
                                                                                 },
                                                                                 "Remove"
+                                                                            }
+                                                                            if let Some(warn) = remove_title {
+                                                                                p {
+                                                                                    "data-testid": "reaction-owners-eviction-warning",
+                                                                                    class: "px-3 py-1 text-xs font-medium text-warning-text whitespace-normal",
+                                                                                    "{warn}"
+                                                                                }
                                                                             }
                                                                         }
                                                                         {reaction.reactors.iter().enumerate().map(|(index, reactor)| {

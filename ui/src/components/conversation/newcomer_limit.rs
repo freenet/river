@@ -85,6 +85,43 @@ pub(crate) const REACT_SWAP_WARNING: &str =
 pub(crate) const REACT_CHANGE_OR_REMOVE_WARNING: &str =
     "Changing or removing your reaction will remove your oldest message.";
 pub(crate) const DELETE_WARNING: &str = "Deleting this will also remove your oldest message.";
+pub(crate) const EDIT_WARNING: &str = "Editing this will remove your oldest message.";
+pub(crate) const EDIT_SELF_WARNING: &str = "Editing this will remove this message.";
+pub(crate) const EDIT_SELF_AND_OTHER_WARNING: &str =
+    "Editing this will remove this message and another.";
+
+/// Allowance, ordered record visibility flags (`true` for visible non-event text),
+/// and held message indices for a provisional newcomer (backlog #180).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NewcomerEviction {
+    pub(crate) allowance: usize,
+    pub(crate) records: Vec<bool>,
+    pub(crate) key_indices: HashMap<MessageId, usize>,
+}
+
+impl NewcomerEviction {
+    pub(crate) fn reaction_warning(
+        &self,
+        has_existing: bool,
+        same_emoji: bool,
+    ) -> Option<&'static str> {
+        reaction_warning(self.allowance, &self.records, has_existing, same_emoji)
+    }
+
+    pub(crate) fn reaction_picker_warning(&self, has_existing: bool) -> Option<&'static str> {
+        reaction_picker_warning(self.allowance, &self.records, has_existing)
+    }
+
+    pub(crate) fn delete_warning(&self, id: &MessageId) -> Option<&'static str> {
+        let idx = self.key_indices.get(id).copied();
+        delete_would_drop(self.allowance, &self.records, idx).then_some(DELETE_WARNING)
+    }
+
+    pub(crate) fn edit_warning(&self, id: &MessageId) -> Option<&'static str> {
+        let idx = self.key_indices.get(id).copied();
+        edit_warning(self.allowance, &self.records, idx)
+    }
+}
 
 /// Whether adding `added` records of the newcomer's own would evict at least one
 /// visible text message (`true` in `records`, oldest first).
@@ -129,50 +166,89 @@ pub(crate) fn reaction_picker_warning(
     }
 }
 
-fn own_records_inner(
+/// Whether deleting the record at `delete_index` (if held) would also evict another
+/// visible message of the newcomer's.
+pub(crate) fn delete_would_drop(
+    allowance: usize,
+    records: &[bool],
+    delete_index: Option<usize>,
+) -> bool {
+    if allowance == 0 {
+        return false;
+    }
+    let evicted = (records.len() + 1).saturating_sub(allowance);
+    records[..evicted.min(records.len())]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != delete_index)
+}
+
+/// Eviction warning for editing the record at `edit_index` (if held).
+pub(crate) fn edit_warning(
+    allowance: usize,
+    records: &[bool],
+    edit_index: Option<usize>,
+) -> Option<&'static str> {
+    if allowance == 0 {
+        return None;
+    }
+    let evicted = (records.len() + 1)
+        .saturating_sub(allowance)
+        .min(records.len());
+    let evicts_self = edit_index.is_some_and(|idx| idx < evicted && records[idx]);
+    let evicts_other = records[..evicted]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != edit_index);
+    match (evicts_self, evicts_other) {
+        (false, false) => None,
+        (false, true) => Some(EDIT_WARNING),
+        (true, false) => Some(EDIT_SELF_WARNING),
+        (true, true) => Some(EDIT_SELF_AND_OTHER_WARNING),
+    }
+}
+
+pub(crate) fn own_eviction_of(
+    allowance: usize,
     messages: &MessagesV1,
     me: MemberId,
     pending: &[bool],
-    deleting: Option<&MessageId>,
-) -> Vec<bool> {
+) -> NewcomerEviction {
     let mut held: Vec<_> = messages
         .messages
         .iter()
         .filter(|m| m.message.author == me)
         .collect();
     held.sort_by_key(|m| m.order_key());
-    let mut records: Vec<bool> = held
-        .into_iter()
-        .map(|m| {
-            let id = m.id();
-            deleting.is_none_or(|d| *d != id)
-                && !m.message.content.is_action()
-                && !messages.is_deleted(&id)
-        })
-        .collect();
+    let mut records = Vec::with_capacity(held.len() + pending.len());
+    let mut key_indices = HashMap::new();
+    for (idx, m) in held.into_iter().enumerate() {
+        let id = m.id();
+        // Events (`join_event`, etc.) count toward the author's cap like actions,
+        // but are not visible text messages and must not trigger eviction warnings.
+        let visible = !m.message.content.is_action()
+            && !m.message.content.is_event()
+            && !messages.is_deleted(&id);
+        if visible {
+            key_indices.insert(id, idx);
+        }
+        records.push(visible);
+    }
     records.extend_from_slice(pending);
-    records
-}
-
-/// Like [`own_records`], but masks `deleting` as non-visible (`false`) because
-/// the user is intentionally deleting that message; we only warn if *another*
-/// visible message of theirs will be evicted by the delete action record.
-pub(crate) fn own_records_without(
-    messages: &MessagesV1,
-    me: MemberId,
-    pending: &[bool],
-    deleting: &MessageId,
-) -> Vec<bool> {
-    own_records_inner(messages, me, pending, Some(deleting))
+    NewcomerEviction {
+        allowance,
+        records,
+        key_indices,
+    }
 }
 
 /// Whether the newcomer's next send would make the room drop a message they can
 /// see. `records` are the author's records the room holds or is about to hold
 /// (sent, not yet applied), oldest first, each `true` when it is a visible text
-/// message and `false` for any other record: a reaction, an edit, a delete, a
-/// message already deleted. The room counts every record toward the allowance
-/// and trims the author's OLDEST ones (`ProvisionalScan::take`, which keeps the
-/// newest by `(time, id)`), so one more record evicts the oldest
+/// message and `false` for any other record: a reaction, an edit, a delete, an
+/// event, a message already deleted. The room counts every record toward the
+/// allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
+/// keeps the newest by `(time, id)`), so one more record evicts the oldest
 /// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
 /// newcomers, so there is no oldest message to name. The desktop app runs the
 /// same cases (`newcomer-warning-vectors.json`).
@@ -184,17 +260,21 @@ pub(crate) fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
 /// `true` when it is a visible text message, then `pending` (records signed or
 /// being signed here that the room does not hold yet, in the order made).
 pub(crate) fn own_records(messages: &MessagesV1, me: MemberId, pending: &[bool]) -> Vec<bool> {
-    own_records_inner(messages, me, pending, None)
+    own_eviction_of(0, messages, me, pending).records
 }
 
-/// For a provisional newcomer in `room_data`, their `(allowance, records)`
-/// including any pending outbox records for this device.
+/// For a provisional newcomer who can currently participate in `room_data`,
+/// their allowance, held records, and held message indices including pending
+/// outbox records for this device.
 pub(super) fn provisional_records(
     room_key: &VerifyingKey,
     room_data: &crate::room_data::RoomData,
     outbox: Option<&super::outbox::Outbox>,
-) -> Option<(usize, Vec<bool>)> {
-    if !room_data.is_self_provisional() {
+) -> Option<NewcomerEviction> {
+    if !room_data.is_self_provisional()
+        || room_data.can_participate().is_err()
+        || room_data.missing_room_secret()
+    {
         return None;
     }
     let allowance_now = allowance(&room_data.room_state.configuration.configuration)?;
@@ -203,9 +283,11 @@ pub(super) fn provisional_records(
         (Some(outbox), Some(author)) => outbox.pending_records(room_key, &author),
         _ => Vec::new(),
     };
-    Some((
+    Some(own_eviction_of(
         allowance_now,
-        own_records(&room_data.room_state.recent_messages, me, &pending),
+        &room_data.room_state.recent_messages,
+        me,
+        &pending,
     ))
 }
 
@@ -218,29 +300,15 @@ pub(super) fn DeleteEvictionWarning(room: VerifyingKey, message_id: MessageId) -
     let warn = match ROOMS.try_read() {
         Ok(rooms) => match rooms.map.get(&room) {
             Some(r) if r.is_self_provisional() => {
-                let pending = match (OUTBOX.try_read(), r.self_verifying_key()) {
-                    (Ok(outbox), Some(author)) => outbox.pending_records(&room, &author),
-                    (Err(_), _) => {
+                let outbox = match OUTBOX.try_read() {
+                    Ok(outbox) => Some(outbox),
+                    Err(_) => {
                         crate::util::signal_guard::schedule_nudge();
-                        Vec::new()
+                        None
                     }
-                    (Ok(_), None) => Vec::new(),
                 };
-                match (
-                    allowance(&r.room_state.configuration.configuration),
-                    r.self_member_id(),
-                ) {
-                    (Some(allowance_now), Some(me)) => {
-                        let records = own_records_without(
-                            &r.room_state.recent_messages,
-                            me,
-                            &pending,
-                            &message_id,
-                        );
-                        records_would_drop(allowance_now, &records, 1).then_some(DELETE_WARNING)
-                    }
-                    _ => None,
-                }
+                provisional_records(&room, r, outbox.as_deref())
+                    .and_then(|ev| ev.delete_warning(&message_id))
             }
             _ => None,
         },
@@ -712,17 +780,6 @@ mod tests {
     /// record, oldest first) whether the next send would evict a visible message.
     const VECTORS: &str = include_str!("newcomer-warning-vectors.json");
 
-    fn delete_would_drop(allowance: usize, records: &[bool], delete_index: Option<usize>) -> bool {
-        if allowance == 0 {
-            return false;
-        }
-        let evicted = (records.len() + 1).saturating_sub(allowance);
-        records[..evicted.min(records.len())]
-            .iter()
-            .enumerate()
-            .any(|(i, v)| *v && Some(i) != delete_index)
-    }
-
     #[test]
     fn the_shared_vectors_hold_here() {
         let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
@@ -735,6 +792,12 @@ mod tests {
             REACT_CHANGE_OR_REMOVE_WARNING
         );
         assert_eq!(v["delete_warning"], DELETE_WARNING);
+        assert_eq!(v["edit_warning"], EDIT_WARNING);
+        assert_eq!(v["edit_self_warning"], EDIT_SELF_WARNING);
+        assert_eq!(
+            v["edit_self_and_other_warning"],
+            EDIT_SELF_AND_OTHER_WARNING
+        );
         assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
         let parse_records = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
         let cases = v["cases"].as_array().unwrap();
@@ -762,6 +825,15 @@ mod tests {
                 assert_eq!(got, v[key].as_str(), "{c}");
             }
         }
+        let picker_cases = v["picker_cases"].as_array().unwrap();
+        assert!(picker_cases.len() >= 8, "picker_cases went vacuous");
+        for c in picker_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let has_existing = c["has_existing"].as_bool().unwrap();
+            let got = reaction_picker_warning(allowance, &records, has_existing);
+            assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+        }
         let delete_cases = v["delete_cases"].as_array().unwrap();
         assert!(delete_cases.len() >= 8, "delete_cases went vacuous");
         for c in delete_cases {
@@ -769,10 +841,19 @@ mod tests {
             let records = parse_records(c["records"].as_str().unwrap());
             let idx = c["delete_index"].as_u64().map(|n| n as usize);
             assert_eq!(
-                delete_would_drop(allowance, &records, idx),
+                super::delete_would_drop(allowance, &records, idx),
                 c["warn"].as_bool().unwrap(),
                 "{c}"
             );
+        }
+        let edit_cases = v["edit_cases"].as_array().unwrap();
+        assert!(edit_cases.len() >= 8, "edit_cases went vacuous");
+        for c in edit_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let idx = c["edit_index"].as_u64().map(|n| n as usize);
+            let got = edit_warning(allowance, &records, idx);
+            assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
         }
     }
 
@@ -804,23 +885,37 @@ mod tests {
     }
 
     #[test]
-    fn delete_warning_masks_only_the_target_message_in_real_room_messages() {
+    fn delete_and_edit_warnings_distinguish_target_and_exclude_join_events() {
         let sk = SigningKey::from_bytes(&[5u8; 32]);
         let me = MemberId::from(&sk.verifying_key());
+        let joined = message_with(&sk, me, 1, RoomMessageBody::join_event());
+        let only = message(&sk, me, 2, "only");
+        let with_event = MessagesV1 {
+            messages: vec![joined, only.clone()],
+            ..Default::default()
+        };
+        let ev_event = own_eviction_of(2, &with_event, me, &[]);
+        assert_eq!(ev_event.records, vec![false, true]);
+        assert!(!send_would_drop(ev_event.allowance, &ev_event.records));
+        assert_eq!(ev_event.delete_warning(&only.id()), None);
+        assert_eq!(ev_event.edit_warning(&only.id()), None);
+
         let first = message(&sk, me, 1, "first");
         let second = message(&sk, me, 2, "second");
         let messages = MessagesV1 {
             messages: vec![first.clone(), second.clone()],
             ..Default::default()
         };
+        let ev = own_eviction_of(2, &messages, me, &[]);
+        assert_eq!(ev.records, vec![true, true]);
         // Deleting the oldest (first) leaves [second, delete_record]: second stays visible.
-        let without_first = own_records_without(&messages, me, &[], &first.id());
-        assert_eq!(without_first, vec![false, true]);
-        assert!(!records_would_drop(2, &without_first, 1));
-        // Deleting the newer (second) adds a delete record and evicts first too!
-        let without_second = own_records_without(&messages, me, &[], &second.id());
-        assert_eq!(without_second, vec![true, false]);
-        assert!(records_would_drop(2, &without_second, 1));
+        assert_eq!(ev.delete_warning(&first.id()), None);
+        // Deleting the newer (second) adds a delete record and evicts first too.
+        assert_eq!(ev.delete_warning(&second.id()), Some(DELETE_WARNING));
+        // Editing the oldest (first) adds an edit record and evicts first itself.
+        assert_eq!(ev.edit_warning(&first.id()), Some(EDIT_SELF_WARNING));
+        // Editing the newer (second) adds an edit record and evicts first.
+        assert_eq!(ev.edit_warning(&second.id()), Some(EDIT_WARNING));
     }
 
     #[test]
@@ -832,6 +927,9 @@ mod tests {
             REACT_SWAP_WARNING,
             REACT_CHANGE_OR_REMOVE_WARNING,
             DELETE_WARNING,
+            EDIT_WARNING,
+            EDIT_SELF_WARNING,
+            EDIT_SELF_AND_OTHER_WARNING,
             SPONSOR_EXPLAINER,
         ] {
             assert!(!text.contains('\u{2014}'), "{text}: no em-dash");
