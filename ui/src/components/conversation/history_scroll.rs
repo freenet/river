@@ -953,10 +953,12 @@ pub(super) fn complete_scroll_request(
                 return false;
             }
             reader.clear_request();
+            reader.drop_pending_corrections();
             reader.end_hold.set(None);
             super::reply_highlight::jump_to_reply_target(&row_id);
             // If the target was already at the end (no scroll event fires when scrollTop
-            // clamps/stays put), re-arm the end hold immediately so resize keeps following.
+            // clamps/stays put), re-arm the end hold immediately (adjusting at most
+            // NEWEST_IN_VIEW_SLACK_PX) so resize keeps following.
             if !reader.has_newer.get() && at_end_within_release_margin(&container) {
                 hold_end(reader, &container);
             } else {
@@ -1915,6 +1917,16 @@ mod autoscroll_wiring_pins {
             dense.contains("reader_position.set_row_needs_render(false);")
                 && row_cleanup.contains("reader_position.clear_request();"),
             "the post-render history effect must clear row_needs_render and drop unmounted Row requests"
+        );
+        let row_complete = dense
+            .split("ScrollTarget::Row{anchor_key}=>{")
+            .nth(1)
+            .and_then(|after| after.split("crate::util::defer(").next())
+            .expect("ScrollTarget::Row completion arm is missing");
+        assert!(
+            row_complete.contains("reader.drop_pending_corrections();")
+                && row_complete.contains("if!reader.has_newer.get()&&at_end_within_release_margin(&container){hold_end(reader,&container);}"),
+            "Row jump completion must drop pending corrections and re-arm end_hold when landing at the end"
         );
     }
 }

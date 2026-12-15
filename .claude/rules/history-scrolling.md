@@ -239,17 +239,20 @@ Known limitations:
 - A waiting-list Jump to message (`PENDING_NEWCOMER_JUMP` /
   `ScrollTarget::Row`) IS a `ReaderPosition` request: it closes Discover,
   switches from the mobile Members view to Chat if needed, tries
-  `complete_scroll_request` against already-mounted rows first when on the
-  latest range, else expands `window_items`
+  `complete_scroll_request` against already-mounted rows first when the
+  history is visible and on the latest range, else expands `window_items`
   if the newcomer's newest visible message is outside the rendered tail (or
   releases held newer items), and suppresses `restore_reading_anchor` and
   `hold_end` on reveal/resize while `Row` is pending until
-  `complete_scroll_request` sees the target row mounted, clears `end_hold`,
-  delegates to `jump_to_reply_target`, and marks `opening_snap_done` so backfill
-  strips can mount mid-history. A `Row` request is cleared (preserving any
-  existing `end_hold`) if its target disappears from `message_groups`, if a
-  visible laid-out render (or post-render reveal) still fails to mount it, or
-  on room switch, own send, or Latest.
+  `complete_scroll_request` sees the target row mounted, drops pending
+  corrections, clears `end_hold`, delegates to `jump_to_reply_target`,
+  re-arms `end_hold` via `hold_end` right away if `!has_newer` and the view
+  sits within `NEWEST_IN_VIEW_SLACK_PX` of the end (no scroll event fires when
+  `scrollTop` stays clamped), and marks `opening_snap_done` so backfill strips
+  can mount mid-history. A `Row` request is cleared (preserving any existing
+  `end_hold`) if its target disappears from `message_groups`, if a visible
+  laid-out render (or post-render reveal) still fails to mount it, or on room
+  switch, own send, or Latest.
 - While wait dots for an edit, delete, or pending room join show over the
   history's bottom edge, a decorative spacer after `bottom-sentinel`
   (`user_wait_dots.rs`) adds a dot row and a gap below the newest message,

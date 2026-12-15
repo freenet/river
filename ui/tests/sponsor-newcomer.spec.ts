@@ -528,15 +528,14 @@ test("waiting list Jump to bottommost message while at the end keeps end hold ac
 
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   const scroller = page.getByTestId("chat-scroll-container");
-  await expect.poll(async () => {
-    return await scroller.evaluate((el) => ({
-      scrollable: el.scrollHeight > el.clientHeight + 50,
-      fromEnd: el.scrollHeight - el.clientHeight - el.scrollTop,
-    }));
-  }).toMatchObject({ scrollable: true });
+  await expect.poll(async () =>
+    await scroller.evaluate((el) => el.scrollHeight > el.clientHeight + 50),
+  ).toBe(true);
   await expect.poll(async () =>
     await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)),
   ).toBeLessThanOrEqual(2);
+  const beforeJumpScrollTop = await scroller.evaluate((el) => el.scrollTop);
+  expect(beforeJumpScrollTop).toBeGreaterThan(50);
 
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
@@ -544,6 +543,8 @@ test("waiting list Jump to bottommost message while at the end keeps end hold ac
   await jump.click();
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expectTargetInViewAndHighlighted(page, target);
+  const afterJumpScrollTop = await scroller.evaluate((el) => el.scrollTop);
+  expect(Math.abs(afterJumpScrollTop - beforeJumpScrollTop)).toBeLessThanOrEqual(2);
 
   // Grow the composer: if end_hold was dropped on the zero-scroll Jump, shrinking
   // the history container's clientHeight leaves the view off the end.

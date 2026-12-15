@@ -3674,6 +3674,9 @@ pub fn Conversation() -> Element {
             }
 
             {
+                // Component render read matching the `chat-content` branch above under the same
+                // `current_room_data.is_some()` guard (outside memos/effects, so a contended
+                // `try_read()` cannot skip subscribing to the eviction warning).
                 let picker_newcomer_eviction = if current_room_data.is_some() {
                     message_groups
                         .read()
