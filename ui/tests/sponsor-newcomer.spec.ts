@@ -398,7 +398,7 @@ test("waiting list shows Jump to message when a newcomer has a visible message o
   await joinOpenRoom(page, "In-window newcomer message");
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   // Push the target off-screen within the initial 60-item window (exercises the
-  // mobile reveal path without expanding window_items).
+  // mobile reveal path on narrow viewports without expanding window_items).
   await callRiverTest(page, "appendMessages", 25);
   const target = committedRow(page, "In-window newcomer message");
   await expect(target).toBeAttached();
@@ -511,5 +511,48 @@ test("waiting list Jump works from a held older range and leaves arrival-followi
   await expect.poll(async () => {
     return await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop));
   }).toBeLessThan(20);
+  expect(panics).toEqual([]);
+});
+
+test("waiting list Jump to bottommost message while at the end keeps end hold active", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Initial newcomer msg");
+  await callRiverTest(page, "appendMessages", 30);
+  await expect(committedRow(page, "batched arrival 29")).toBeVisible({ timeout: 10_000 });
+
+  // Send the newcomer's newest message so it sits at the very bottom of a scrollable history.
+  await page.getByTestId("message-input").fill("Bottommost newcomer msg");
+  await page.getByTestId("send-message-button").click();
+  const target = committedRow(page, "Bottommost newcomer msg");
+  await expect(target).toBeVisible();
+
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  const scroller = page.getByTestId("chat-scroll-container");
+  await expect.poll(async () => {
+    return await scroller.evaluate((el) => ({
+      scrollable: el.scrollHeight > el.clientHeight + 50,
+      fromEnd: el.scrollHeight - el.clientHeight - el.scrollTop,
+    }));
+  }).toMatchObject({ scrollable: true });
+  await expect.poll(async () =>
+    await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)),
+  ).toBeLessThanOrEqual(2);
+
+  await openMembers(page);
+  const jump = prompt(page).getByTestId("newcomer-waiting-jump");
+  await expect(jump).toHaveText("Jump to message");
+  await jump.click();
+  await expect(page.getByTestId("conversation-history")).toBeVisible();
+  await expectTargetInViewAndHighlighted(page, target);
+
+  // Grow the composer: if end_hold was dropped on the zero-scroll Jump, shrinking
+  // the history container's clientHeight leaves the view off the end.
+  const beforeClient = await scroller.evaluate((el) => el.clientHeight);
+  await page.getByTestId("message-input").fill("line 1\nline 2\nline 3\nline 4\nline 5\nline 6");
+  await expect.poll(async () => await scroller.evaluate((el) => el.clientHeight)).toBeLessThan(beforeClient - 30);
+  await expect.poll(async () =>
+    await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)),
+  ).toBeLessThanOrEqual(4);
+  await expect(page.getByTestId("scroll-to-bottom")).toHaveCount(0);
   expect(panics).toEqual([]);
 });

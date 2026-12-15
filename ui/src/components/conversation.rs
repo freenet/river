@@ -2493,9 +2493,9 @@ pub fn Conversation() -> Element {
                 false
             };
             let _ = window_items();
-            // Runs after the render scheduled by `PENDING_NEWCOMER_JUMP` commits its
-            // expanded `window_items` to the DOM, so a reveal resize after this
-            // effect can safely treat an unmounted Row target as genuinely absent.
+            // Hook order places the `PENDING_NEWCOMER_JUMP` effect after this one, so
+            // its `window_items.with_mut` schedules a render + DOM patch before this
+            // effect re-runs; any reveal resize afterward sees an expanded DOM.
             reader_position.set_row_needs_render(false);
             note_patch_while_hidden(&reader_position);
             correct_view_after_patch(&reader_position);
@@ -3673,26 +3673,32 @@ pub fn Conversation() -> Element {
                 }
             }
 
-            // The one reaction picker, opened by a message's footer React.
-            ReactionPicker {
-                surfaces: reaction_surfaces,
-                on_react: on_group_react,
-                newcomer_eviction: message_groups
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_deref().and_then(|v| v.7.clone())),
-            }
-            // Below 48rem: the message sheet a row tap, its + or its entry
-            // opens, and what closes it at 48rem, outside the chat or across
-            // a re-key (`mobile_surface.rs`).
-            MobileMessageSheet {
-                surfaces: reaction_surfaces,
-                on_react: on_group_react,
-                on_action: on_mobile_action,
-                newcomer_eviction: message_groups
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_deref().and_then(|v| v.7.clone())),
+            {
+                let picker_newcomer_eviction = if current_room_data.is_some() {
+                    message_groups
+                        .read()
+                        .as_deref()
+                        .and_then(|v| v.7.clone())
+                } else {
+                    None
+                };
+                rsx! {
+                    // The one reaction picker, opened by a message's footer React.
+                    ReactionPicker {
+                        surfaces: reaction_surfaces,
+                        on_react: on_group_react,
+                        newcomer_eviction: picker_newcomer_eviction.clone(),
+                    }
+                    // Below 48rem: the message sheet a row tap, its + or its entry
+                    // opens, and what closes it at 48rem, outside the chat or across
+                    // a re-key (`mobile_surface.rs`).
+                    MobileMessageSheet {
+                        surfaces: reaction_surfaces,
+                        on_react: on_group_react,
+                        on_action: on_mobile_action,
+                        newcomer_eviction: picker_newcomer_eviction,
+                    }
+                }
             }
             MobileSurfaceGuard {
                 surfaces: reaction_surfaces,

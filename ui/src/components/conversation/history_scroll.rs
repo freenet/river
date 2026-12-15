@@ -955,8 +955,14 @@ pub(super) fn complete_scroll_request(
             reader.clear_request();
             reader.end_hold.set(None);
             super::reply_highlight::jump_to_reply_target(&row_id);
-            remember_reading_position(reader);
-            note_newest_seen(reader);
+            // If the target was already at the end (no scroll event fires when scrollTop
+            // clamps/stays put), re-arm the end hold immediately so resize keeps following.
+            if !reader.has_newer.get() && at_end_within_release_margin(&container) {
+                hold_end(reader, &container);
+            } else {
+                remember_reading_position(reader);
+                note_newest_seen(reader);
+            }
         }
     }
     // The strips wait for the view to reach the end once (#501). Deferred:

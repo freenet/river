@@ -77,7 +77,7 @@ pub(crate) const SPONSOR_EXPLAINER: &str = "A member can sponsor you in the memb
 /// The line above the composer when the next send would drop a message.
 pub(crate) const SEND_WARNING: &str = "Sending this will remove your oldest message.";
 
-/// Eviction warnings for reactions and message deletions (backlog #180).
+/// Eviction warnings for reactions and message deletions.
 pub(crate) const REACT_WARNING: &str = "Reacting will remove your oldest message.";
 pub(crate) const UNREACT_WARNING: &str = "Removing your reaction will remove your oldest message.";
 pub(crate) const REACT_SWAP_WARNING: &str =
@@ -91,7 +91,7 @@ pub(crate) const EDIT_SELF_AND_OTHER_WARNING: &str =
     "Editing this will remove this message and another.";
 
 /// Allowance, ordered record visibility flags (`true` for visible non-event text),
-/// and held message indices for a provisional newcomer (backlog #180).
+/// and held message indices for a provisional newcomer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NewcomerEviction {
     pub(crate) allowance: usize,

@@ -2102,7 +2102,7 @@ fn notice(n: &Notice, p: &Palette) -> El {
         .child(choices)
 }
 
-/// Above the composer: what it is replying to, that it is editing, or the delete question.
+/// Mode bar pairing a status line with a newcomer eviction warning below it.
 fn bar_with_warning(key: &str, text: String, warning_key: &str, warning: &str, p: &Palette) -> El {
     row()
         .key(key.to_owned())
@@ -2128,6 +2128,7 @@ fn bar_with_warning(key: &str, text: String, warning_key: &str, warning: &str, p
         )
 }
 
+/// Above the composer: what it is replying to, that it is editing, or the delete question.
 fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
     let bar = |key: &str, text: String| {
         row()

@@ -5157,7 +5157,7 @@ pub const SPONSOR_EXPLAINER: &str = "A member can sponsor you in the members pan
 /// a message they can see. Word for word the web UI's `newcomer_limit::SEND_WARNING`.
 pub const SEND_WARNING: &str = "Sending this will remove your oldest message.";
 
-/// Eviction warnings for reactions and message deletions (backlog #180).
+/// Eviction warnings for reactions and message deletions.
 pub const REACT_WARNING: &str = "Reacting will remove your oldest message.";
 pub const UNREACT_WARNING: &str = "Removing your reaction will remove your oldest message.";
 pub const REACT_SWAP_WARNING: &str = "Changing your reaction will remove your oldest message.";

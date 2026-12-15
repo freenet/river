@@ -214,7 +214,7 @@ pub struct Newcomer {
 }
 
 /// For a provisional newcomer: their per-author message allowance and held records, so
-/// reaction and delete controls can warn before evicting a visible message (backlog #180).
+/// reaction and delete controls can warn before evicting a visible message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewcomerEviction {
     pub allowance: usize,
