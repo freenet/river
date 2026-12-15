@@ -1,6 +1,14 @@
 {
   "warning": "Sending this will remove your oldest message.",
-  "explainer": "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.",
+  "react_warning": "Reacting will remove your oldest message.",
+  "unreact_warning": "Removing your reaction will remove your oldest message.",
+  "react_swap_warning": "Changing your reaction will remove your oldest message.",
+  "react_change_or_remove_warning": "Changing or removing your reaction will remove your oldest message.",
+  "delete_warning": "Deleting this will also remove your oldest message.",
+  "explainer": "A member can sponsor you in the members panel or by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.",
+  "waiting_help": "Click Sponsor to make a newcomer a full member. They keep their name and messages.",
+  "jump_to_message": "Jump to message",
+  "no_visible_messages": "No visible messages (reacted or deleted)",
   "cases": [
     { "allowance": 2, "records": "", "warn": false },
     { "allowance": 2, "records": "t", "warn": false },
@@ -15,5 +23,30 @@
     { "allowance": 1, "records": "t", "warn": true },
     { "allowance": 1, "records": "x", "warn": false },
     { "allowance": 0, "records": "tt", "warn": false }
+  ],
+  "reaction_cases": [
+    { "allowance": 2, "records": "", "has_existing": false, "same_emoji": false, "warn": false, "kind": null },
+    { "allowance": 2, "records": "t", "has_existing": false, "same_emoji": false, "warn": false, "kind": null },
+    { "allowance": 2, "records": "tt", "has_existing": false, "same_emoji": false, "warn": true, "kind": "react_warning" },
+    { "allowance": 2, "records": "tx", "has_existing": true, "same_emoji": true, "warn": true, "kind": "unreact_warning" },
+    { "allowance": 2, "records": "tx", "has_existing": true, "same_emoji": false, "warn": true, "kind": "react_swap_warning" },
+    { "allowance": 2, "records": "xt", "has_existing": true, "same_emoji": true, "warn": false, "kind": null },
+    { "allowance": 2, "records": "xt", "has_existing": true, "same_emoji": false, "warn": true, "kind": "react_swap_warning" },
+    { "allowance": 3, "records": "tx", "has_existing": true, "same_emoji": true, "warn": false, "kind": null },
+    { "allowance": 3, "records": "tx", "has_existing": true, "same_emoji": false, "warn": true, "kind": "react_swap_warning" },
+    { "allowance": 1, "records": "t", "has_existing": false, "same_emoji": false, "warn": true, "kind": "react_warning" },
+    { "allowance": 1, "records": "x", "has_existing": true, "same_emoji": false, "warn": false, "kind": null },
+    { "allowance": 0, "records": "tt", "has_existing": false, "same_emoji": false, "warn": false, "kind": null }
+  ],
+  "delete_cases": [
+    { "allowance": 2, "records": "t", "delete_index": 0, "warn": false },
+    { "allowance": 2, "records": "tt", "delete_index": 0, "warn": false },
+    { "allowance": 2, "records": "tt", "delete_index": 1, "warn": true },
+    { "allowance": 2, "records": "xt", "delete_index": 1, "warn": false },
+    { "allowance": 2, "records": "tx", "delete_index": 0, "warn": false },
+    { "allowance": 2, "records": "xtt", "delete_index": 1, "warn": false },
+    { "allowance": 2, "records": "xtt", "delete_index": 2, "warn": true },
+    { "allowance": 1, "records": "t", "delete_index": 0, "warn": false },
+    { "allowance": 0, "records": "tt", "delete_index": 1, "warn": false }
   ]
 }

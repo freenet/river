@@ -5065,22 +5065,103 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
     ))
     .unwrap();
     assert_eq!(v["warning"], SEND_WARNING);
+    assert_eq!(v["react_warning"], REACT_WARNING);
+    assert_eq!(v["unreact_warning"], UNREACT_WARNING);
+    assert_eq!(v["react_swap_warning"], REACT_SWAP_WARNING);
+    assert_eq!(
+        v["react_change_or_remove_warning"],
+        REACT_CHANGE_OR_REMOVE_WARNING
+    );
+    assert_eq!(v["delete_warning"], DELETE_WARNING);
     assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
+    assert_eq!(v["waiting_help"], crate::chat::newcomer_sponsor::HELP);
+    assert_eq!(
+        v["jump_to_message"],
+        crate::chat::newcomer_sponsor::JUMP_TO_MESSAGE
+    );
+    assert_eq!(
+        v["no_visible_messages"],
+        crate::chat::newcomer_sponsor::NO_VISIBLE_MESSAGES
+    );
+    let parse_records = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 10, "the vectors went vacuous");
     for c in cases {
-        let records: Vec<bool> = c["records"]
-            .as_str()
-            .unwrap()
-            .chars()
-            .map(|ch| ch == 't')
-            .collect();
+        let records = parse_records(c["records"].as_str().unwrap());
         assert_eq!(
             send_would_drop(c["allowance"].as_u64().unwrap() as usize, &records),
             c["warn"].as_bool().unwrap(),
             "{c}"
         );
     }
+    let reaction_cases = v["reaction_cases"].as_array().unwrap();
+    assert!(reaction_cases.len() >= 10, "reaction_cases went vacuous");
+    for c in reaction_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let has_existing = c["has_existing"].as_bool().unwrap();
+        let same_emoji = c["same_emoji"].as_bool().unwrap();
+        let got = reaction_warning(allowance, &records, has_existing, same_emoji);
+        assert_eq!(got.is_some(), c["warn"].as_bool().unwrap(), "{c}");
+        if let Some(key) = c["kind"].as_str() {
+            assert_eq!(got, v[key].as_str(), "{c}");
+        }
+    }
+    let delete_cases = v["delete_cases"].as_array().unwrap();
+    assert!(delete_cases.len() >= 8, "delete_cases went vacuous");
+    for c in delete_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let idx = c["delete_index"].as_u64().map(|n| n as usize);
+        assert_eq!(
+            delete_would_drop(allowance, &records, idx),
+            c["warn"].as_bool().unwrap(),
+            "{c}"
+        );
+    }
+}
+
+#[test]
+fn newcomer_eviction_view_tracks_allowance_records_and_delete_keys() {
+    let f = Fixture::new();
+    let mut held = open_room(&f, true);
+    let second = f.message(&f.me, BASE - 30, RoomMessageBody::public("second".into()));
+    held.stored.room_state.recent_messages.messages.push(second);
+    let view = outbox().view(&held, &minutes);
+    let ev = view
+        .newcomer_eviction
+        .as_ref()
+        .expect("newcomer gets eviction info");
+    assert_eq!(ev.allowance, 2);
+    assert_eq!(ev.records, vec![true, true]);
+    let mine_keys: Vec<String> = view
+        .messages
+        .iter()
+        .filter(|m| m.author == view.me)
+        .map(|m| m.key.clone())
+        .collect();
+    assert_eq!(mine_keys.len(), 2);
+    // Deleting the older message (index 0) leaves the newer visible: no extra eviction.
+    assert!(!delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[0]).copied()
+    ));
+    // Deleting the newer message (index 1) adds a delete record that evicts the older one too.
+    assert!(delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[1]).copied()
+    ));
+    // Full members and pruned newcomers get no newcomer_eviction.
+    let member = LiveRoom::new(f.stored(f.private_state()));
+    assert!(outbox().view(&member, &minutes).newcomer_eviction.is_none());
+    assert!(
+        outbox()
+            .view(&open_room(&f, false), &minutes)
+            .newcomer_eviction
+            .is_none()
+    );
 }
 
 /// A newcomer is warned above the composer exactly when their next message would make the room

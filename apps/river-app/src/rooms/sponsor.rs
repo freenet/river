@@ -41,6 +41,15 @@ pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newc
         .iter()
         .map(|b| b.ban.target)
         .collect();
+    let mut latest_by_author = std::collections::HashMap::new();
+    for (i, m) in state
+        .recent_messages
+        .display_messages()
+        .filter(|m| !m.message.content.is_event())
+        .enumerate()
+    {
+        latest_by_author.insert(m.message.author, i as crate::chat::model::MessageId + 1);
+    }
     let mut seen = HashSet::new();
     state
         .provisional
@@ -64,6 +73,7 @@ pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newc
                 }
                 _ => NewcomerMark::Inert,
             },
+            latest_message: latest_by_author.get(&id).copied(),
         })
         .collect()
 }

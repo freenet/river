@@ -1401,18 +1401,21 @@ fn sponsor_scene(s: &mut RiverApp, mark: fn() -> chat::model::NewcomerMark) {
     let mut rooms = chat::example::data().rooms;
     s.chat.source = chat::Source::Node(chat::LinkStatus::Live);
     let room = &mut rooms[0];
-    let author = room
+    let latest = room
         .messages
         .iter()
         .rev()
         .find(|m| m.author != room.me)
-        .map(|m| m.author);
-    if let Some(m) = author.and_then(|a| room.member(a)).cloned() {
+        .map(|m| (m.author, m.id));
+    if let Some((a, latest_id)) = latest
+        && let Some(m) = room.member(a).cloned()
+    {
         room.newcomers.push(chat::model::Newcomer {
             uid: m.uid.clone(),
             full_id: m.full_id,
             name: m.nickname.clone(),
             mark: mark(),
+            latest_message: Some(latest_id),
         });
     }
     room.newcomers.push(chat::model::Newcomer {
@@ -1423,6 +1426,7 @@ fn sponsor_scene(s: &mut RiverApp, mark: fn() -> chat::model::NewcomerMark) {
             chat::model::NewcomerMark::Sponsoring(_) => chat::model::NewcomerMark::Sponsor,
             other => other,
         },
+        latest_message: None,
     });
     let key = room.key.clone();
     s.chat

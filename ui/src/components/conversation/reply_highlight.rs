@@ -72,6 +72,27 @@ pub(super) fn jump_to_reply_target(row_id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn jump_to_reply_target(_row_id: &str) {}
 
+/// Pending row ID to jump to once `Conversation` renders after switching away
+/// from the mobile Members panel.
+pub(super) static PENDING_NEWCOMER_JUMP: dioxus::prelude::GlobalSignal<Option<String>> =
+    dioxus::prelude::Global::new(|| None);
+
+/// Jump from the waiting-for-sponsor prompt to a newcomer's latest visible
+/// message, switching back to the Chat view first on mobile if needed.
+pub(crate) fn jump_to_newcomer_message(msg_id: &river_core::room_state::message::MessageId) {
+    let row_id = format!("msg-{:?}", msg_id.0);
+    crate::util::defer(move || {
+        use crate::components::app::{MobileView, MOBILE_VIEW};
+        use dioxus::prelude::ReadableExt;
+        if *MOBILE_VIEW.peek() != MobileView::Chat {
+            *MOBILE_VIEW.write() = MobileView::Chat;
+            PENDING_NEWCOMER_JUMP.with_mut(|p| *p = Some(row_id));
+        } else {
+            jump_to_reply_target(&row_id);
+        }
+    });
+}
+
 /// The highlight, through the Web Animations API: the row's background at
 /// full `--color-surface` from the first frame to the last, then nothing, so
 /// whatever the row shows underneath (its own tint, the hover band) is back

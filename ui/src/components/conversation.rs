@@ -77,6 +77,7 @@ mod reaction_picker;
 mod reply_highlight;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::reaction_picker::is_open as reaction_picker_is_open;
+pub(crate) use self::reply_highlight::jump_to_newcomer_message;
 mod seal;
 use self::failed_send_notice::FailedSendNotice;
 #[cfg(target_arch = "wasm32")]
@@ -1443,6 +1444,7 @@ type MessageGroupsValue = Rc<(
     HashMap<MemberId, DeputyBadge>,
     MemberId,
     std::rc::Rc<NameTags<MemberId>>,
+    Option<Rc<(usize, Vec<bool>)>>,
 )>;
 
 /// The two affordances the no-room screen must offer in EVERY load state
@@ -2405,7 +2407,7 @@ pub fn Conversation() -> Element {
                 // The user's own edits, deletes and reactions still being
                 // signed show at once (`pending_effects.rs`). A contended
                 // read shows the committed state for this pass and nudges.
-                match OUTBOX.try_read() {
+                let newcomer_eviction = match OUTBOX.try_read() {
                     Ok(outbox) => {
                         if let (Some(self_id), Some(self_vk)) =
                             (self_member_id, room_data.self_verifying_key())
@@ -2413,9 +2415,14 @@ pub fn Conversation() -> Element {
                             let effects = outbox.pending_effects(&key, &self_vk);
                             apply_pending_effects(&mut groups, &effects, self_id, &member_names);
                         }
+                        newcomer_limit::provisional_records(&key, room_data, Some(&outbox))
+                            .map(Rc::new)
                     }
-                    Err(_) => crate::util::signal_guard::schedule_nudge(),
-                }
+                    Err(_) => {
+                        crate::util::signal_guard::schedule_nudge();
+                        newcomer_limit::provisional_records(&key, room_data, None).map(Rc::new)
+                    }
+                };
                 return Some(Rc::new((
                     groups,
                     self_member_id,
@@ -2424,6 +2431,7 @@ pub fn Conversation() -> Element {
                     deputy_badges,
                     owner_id,
                     name_tags,
+                    newcomer_eviction,
                 )));
             }
             None
@@ -2663,6 +2671,17 @@ pub fn Conversation() -> Element {
     let wait_covered_by_delete = pending_delete.read().is_some();
     let wait_covered_by_sheet = reaction_surfaces.mobile_for_render().is_some();
 
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || {
+        let target = reply_highlight::PENDING_NEWCOMER_JUMP.read().clone();
+        if let Some(row_id) = target {
+            reply_highlight::PENDING_NEWCOMER_JUMP.with_mut(|p| *p = None);
+            crate::util::defer(move || {
+                reply_highlight::jump_to_reply_target(&row_id);
+            });
+        }
+    });
+
     // The message groups' handlers, created once. An `EventHandler` compares
     // by pointer, so a closure written in the row loop is a new handler on
     // every render: no group's props ever compared equal, and every group
@@ -2710,7 +2729,7 @@ pub fn Conversation() -> Element {
     let on_mobile_action = use_callback(
         move |(action, row, message): (MobileAction, String, MessageId)| {
             let groups = message_groups.peek();
-            let Some((items, _, member_names, _, _, _, _)) = groups.as_deref() else {
+            let Some((items, _, member_names, _, _, _, _, _)) = groups.as_deref() else {
                 return;
             };
             let Some((group, msg)) = items.iter().find_map(|item| match item {
@@ -3161,6 +3180,7 @@ pub fn Conversation() -> Element {
                                     deputy_badges,
                                     owner_id,
                                     name_tags,
+                                    newcomer_eviction,
                                 )) => {
                                     // Render only the tail the reader has asked
                                     // for. Slicing BEFORE the clone is the
@@ -3451,6 +3471,7 @@ pub fn Conversation() -> Element {
                                                                 author_hue: author_hue,
                                                                 reactions: reaction_surfaces,
                                                                 held: held_marks.read().clone(),
+                                                                newcomer_eviction: newcomer_eviction.clone(),
                                                                 }
                                                             }
                                                         }
@@ -3574,11 +3595,20 @@ pub fn Conversation() -> Element {
             }
 
             // The one reaction picker, opened by a message's footer React.
-            ReactionPicker { surfaces: reaction_surfaces, on_react: on_group_react }
+            ReactionPicker {
+                surfaces: reaction_surfaces,
+                on_react: on_group_react,
+                newcomer_eviction: message_groups.read().as_deref().and_then(|v| v.7.clone()),
+            }
             // Below 48rem: the message sheet a row tap, its + or its entry
             // opens, and what closes it at 48rem, outside the chat or across
             // a re-key (`mobile_surface.rs`).
-            MobileMessageSheet { surfaces: reaction_surfaces, on_react: on_group_react, on_action: on_mobile_action }
+            MobileMessageSheet {
+                surfaces: reaction_surfaces,
+                on_react: on_group_react,
+                on_action: on_mobile_action,
+                newcomer_eviction: message_groups.read().as_deref().and_then(|v| v.7.clone()),
+            }
             MobileSurfaceGuard {
                 surfaces: reaction_surfaces,
                 contract_key: current_room_data.as_ref().map(|room| room.contract_key),
@@ -3588,7 +3618,7 @@ pub fn Conversation() -> Element {
             {
                 // Find user's most recent message for up-arrow-to-edit
                 let request_edit_last = move |_| {
-                    if let Some((groups, _, _, _, _, _, _)) = message_groups.read().as_deref() {
+                    if let Some((groups, _, _, _, _, _, _, _)) = message_groups.read().as_deref() {
                         for item in groups.iter().rev() {
                             if let DisplayItem::Messages(group) = item {
                                 if group.is_self {
@@ -3952,6 +3982,15 @@ pub fn Conversation() -> Element {
                         }
                         p { class: "text-text-muted text-[13px] mb-4",
                             "This action cannot be undone. The message will be permanently deleted."
+                        }
+                        if let (Some(room_vk), Some(msg_id)) = (
+                            CURRENT_ROOM.peek().owner_key,
+                            pending_delete.read().as_ref().cloned(),
+                        ) {
+                            newcomer_limit::DeleteEvictionWarning {
+                                room: room_vk,
+                                message_id: msg_id,
+                            }
                         }
                         div { class: "flex gap-3 justify-end",
                             button {
@@ -4602,6 +4641,7 @@ fn MessageGroupComponent(
     reactions: ReactionSurfaces,
     /// Own messages not sent yet (`held_marks`); empty almost always.
     held: Rc<HeldMarks>,
+    newcomer_eviction: Option<Rc<(usize, Vec<bool>)>>,
 ) -> Element {
     #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
     crate::test_hooks::note_message_group_render();
@@ -5488,11 +5528,26 @@ fn MessageGroupComponent(
                                                             .map(|reactor| reactor.name.as_str())
                                                             .collect::<Vec<_>>()
                                                             .join(", ");
-                                                        let tooltip = if is_user_reaction {
+                                                        let base_tooltip = if is_user_reaction {
                                                             format!("{names_str} (click to remove)")
                                                         } else {
                                                             names_str
                                                         };
+                                                        let has_existing_reaction = user_reaction.is_some();
+                                                        let tooltip = match newcomer_eviction.as_deref().and_then(|(allowance, records)| {
+                                                            newcomer_limit::reaction_warning(
+                                                                *allowance,
+                                                                records,
+                                                                has_existing_reaction,
+                                                                is_user_reaction,
+                                                            )
+                                                        }) {
+                                                            Some(warn) => format!("{base_tooltip}. {warn}"),
+                                                            None => base_tooltip,
+                                                        };
+                                                        let remove_title = newcomer_eviction.as_deref().and_then(|(allowance, records)| {
+                                                            newcomer_limit::reaction_warning(*allowance, records, true, true)
+                                                        });
                                                         let owners_key = format!("{row_id_for_chips}:{emoji}");
                                                         let (
                                                             owners_open,
@@ -5574,6 +5629,7 @@ fn MessageGroupComponent(
                                                                         if is_user_reaction {
                                                                             button {
                                                                                 "data-testid": "reaction-remove",
+                                                                                title: remove_title,
                                                                                 class: "px-3 py-2 text-sm text-left text-danger hover:bg-error-bg",
                                                                                 onclick: move |_| {
                                                                                     let id = msg_id_for_remove.clone();

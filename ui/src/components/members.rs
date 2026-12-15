@@ -1587,6 +1587,7 @@ struct NewcomerRow {
     /// What the row's "new" marker does for this reader: a label, or the
     /// one-click Sponsor control (freenet/river#1222).
     sponsor_mode: crate::components::conversation::newcomer_sponsor::MarkerMode,
+    latest_message: Option<river_core::room_state::message::MessageId>,
 }
 
 /// The rows whose name contains the search text (already lowercased); all of
@@ -1635,6 +1636,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
     // The member-ID tags, built ONCE before the rows like the checker.
     let name_tags =
         crate::util::name_collision::name_tags_for_room(state, owner, &room_data.secrets);
+    let latest_messages = newcomer_prompt::latest_visible_messages(&state.recent_messages);
     let mut rows: Vec<NewcomerRow> = newcomers
         .into_iter()
         .map(|n| {
@@ -1660,6 +1662,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                 warning,
                 can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
                 sponsor_mode: sponsor.mode(n.id),
+                latest_message: latest_messages.get(&n.id).cloned(),
                 name,
             }
         })
@@ -1894,6 +1897,7 @@ pub fn MemberList() -> Element {
         Some((
             room_owner,
             newcomer_rows(room_data, &room_owner),
+            newcomer_prompt::latest_visible_messages(&room_data.room_state.recent_messages),
             invitation_builder::invite_disabled(room_data),
             backup_hint_for(room_data),
         ))
@@ -1909,15 +1913,11 @@ pub fn MemberList() -> Element {
     // an invitation of theirs (the Invite button is dimmed and says when it works).
     // `backup_hint`: the line under Back up identity, from what an export of
     // this room would do (`None` when the dialog's refusal says it all).
-    let (newcomer_room, newcomer_list, self_newcomer, backup_hint): (
-        Option<VerifyingKey>,
-        Vec<NewcomerRow>,
-        bool,
-        Option<&'static str>,
-    ) = match newcomers {
-        Some((room, rows, me, hint)) => (Some(room), rows, me, hint),
-        None => (None, Vec::new(), false, None),
-    };
+    let (newcomer_room, newcomer_list, latest_messages, self_newcomer, backup_hint) =
+        match newcomers {
+            Some((room, rows, latest, me, hint)) => (Some(room), rows, latest, me, hint),
+            None => (None, Vec::new(), HashMap::new(), false, None),
+        };
     // The "N newcomers waiting" prompt lists every newcomer, whatever the search.
     let waiting = newcomer_prompt::waiting_rows(&newcomer_list);
     let newcomer_list = filter_newcomer_rows(newcomer_list, &needle);
@@ -2080,7 +2080,11 @@ pub fn MemberList() -> Element {
             // Newcomers waiting for a sponsor, for a reader who can sponsor
             // (freenet/river#1222). Above the list, so it is seen first.
             if let Some(room) = newcomer_room {
-                newcomer_prompt::NewcomerPrompt { room, rows: waiting }
+                newcomer_prompt::NewcomerPrompt {
+                    room,
+                    rows: waiting,
+                    latest_messages,
+                }
             }
 
             // Member list - scrollable independently

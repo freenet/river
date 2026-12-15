@@ -23,6 +23,8 @@ pub const INERT_TOOLTIP: &str =
     "New member: joined without an invitation, so they're limited until a member sponsors them.";
 /// What the marker says when a press sponsors them.
 pub const SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click this tag to sponsor them.";
+/// What the explicit Sponsor button in the waiting list says.
+pub const WAITING_SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click to sponsor them.";
 
 /// What the marker shows while a sponsorship is on its way: short, so the name beside it keeps
 /// its width.
@@ -134,11 +136,91 @@ pub fn heading(n: usize) -> String {
 
 /// The help line under the heading when a press sponsors.
 pub const HELP: &str =
-    "Click a newcomer's NEW tag to make them a full member. They keep their name and messages.";
+    "Click Sponsor to make a newcomer a full member. They keep their name and messages.";
+pub const JUMP_TO_MESSAGE: &str = "Jump to message";
+pub const NO_VISIBLE_MESSAGES: &str = "No visible messages (reacted or deleted)";
+
+/// Explicit action button in the waiting-for-sponsor list (`Sponsor`, `Sponsoring…`, or `Retry`).
+/// Omitted when the room is nearly full (the prompt help line already explains why).
+fn waiting_button(n: &Newcomer, p: &Palette) -> Option<El> {
+    let full_id = n.full_id;
+    let key = format!("newcomer-mark-waiting-{full_id}");
+    match &n.mark {
+        NewcomerMark::Sponsor => Some(
+            row()
+                .key(key)
+                .h(22.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .role("button")
+                .focusable(true)
+                .label(format!("Sponsor {} as a full member", n.name))
+                .help(WAITING_SPONSOR_TOOLTIP)
+                .border(1.0, p.accent_line)
+                .fill(p.accent_soft)
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut RiverApp| s.chat.sponsor(full_id))
+                .on_key(move |s: &mut RiverApp, ev, _| {
+                    let enter = ev.key == rune::Key::Enter;
+                    if enter {
+                        s.chat.sponsor(full_id);
+                    }
+                    enter
+                })
+                .child(label("Sponsor".to_owned(), st::SMALL_STRONG, p.accent)),
+        ),
+        NewcomerMark::Sponsoring(q) if q.failed.is_some() => {
+            let (tooltip, name) = words(n);
+            Some(
+                row()
+                    .key(key)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .center()
+                    .role("button")
+                    .focusable(true)
+                    .label(name)
+                    .help(tooltip)
+                    .border(1.0, p.accent_line)
+                    .fill(p.accent_soft)
+                    .hover(p.surface_hover)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut RiverApp| s.chat.sponsor(full_id))
+                    .on_key(move |s: &mut RiverApp, ev, _| {
+                        let enter = ev.key == rune::Key::Enter;
+                        if enter {
+                            s.chat.sponsor(full_id);
+                        }
+                        enter
+                    })
+                    .child(label("Retry".to_owned(), st::SMALL_STRONG, p.accent)),
+            )
+        }
+        NewcomerMark::Sponsoring(_) => {
+            let (tooltip, name) = words(n);
+            Some(
+                row()
+                    .key(key)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .center()
+                    .label(name)
+                    .help(tooltip)
+                    .border(1.0, p.line_strong)
+                    .child(label("Sponsoring…".to_owned(), st::SMALL, p.text_muted)),
+            )
+        }
+        NewcomerMark::Inert | NewcomerMark::NearlyFull { .. } => None,
+    }
+}
 
 /// The "newcomers waiting" prompt for the top of the members panel: for a viewer who can
-/// sponsor (or could, but for a full room), the newcomers with their markers, and those being
-/// sponsored. `None` for anyone else, and when nobody waits.
+/// sponsor (or could, but for a full room), the newcomers with their Sponsor button and
+/// message state, and those being sponsored. `None` for anyone else, and when nobody waits.
 pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
     let shown: Vec<&Newcomer> = room
         .newcomers
@@ -162,7 +244,7 @@ pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
         .mx(8.0)
         .mt(8.0)
         .padding(10.0)
-        .gap(6.0)
+        .gap(8.0)
         .radius(8.0)
         .border(1.0, p.line_strong)
         .child(
@@ -188,20 +270,44 @@ pub fn prompt(room: &Room, p: &Palette) -> Option<El> {
             .key("newcomers-waiting-help"),
     );
     for n in shown {
-        let mut r = row()
-            .key(format!("newcomer-waiting-{}", n.full_id))
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                label(n.name.clone(), st::SMALL, p.text_secondary)
-                    .truncate()
-                    .shrink(),
-            );
-        if let Some(m) = marker(room, n.full_id, "waiting", p) {
-            r = r.child(rune::spacer()).child(m);
+        let mut top = row().w_full().gap(8.0).center_y().child(
+            label(n.name.clone(), st::SMALL, p.text_secondary)
+                .truncate()
+                .shrink(),
+        );
+        if let Some(btn) = waiting_button(n, p) {
+            top = top.child(rune::spacer()).child(btn);
         }
-        c = c.child(r);
+        let status = match n.latest_message {
+            Some(msg_id) => row()
+                .key(format!("newcomer-jump-{}", n.full_id))
+                .role("button")
+                .focusable(true)
+                .label(format!("{JUMP_TO_MESSAGE} from {}", n.name))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut RiverApp| s.chat.jump_to_newcomer_message(msg_id))
+                .on_key(move |s: &mut RiverApp, ev, _| {
+                    let enter = ev.key == rune::Key::Enter;
+                    if enter {
+                        s.chat.jump_to_newcomer_message(msg_id);
+                    }
+                    enter
+                })
+                .child(label(JUMP_TO_MESSAGE.to_owned(), st::TAG, p.accent)),
+            None => row().w_full().child(
+                label(NO_VISIBLE_MESSAGES.to_owned(), st::TAG, p.text_muted)
+                    .wrap()
+                    .w_full(),
+            ),
+        };
+        c = c.child(
+            col()
+                .key(format!("newcomer-waiting-{}", n.full_id))
+                .w_full()
+                .gap(2.0)
+                .child(top)
+                .child(status),
+        );
     }
     Some(c)
 }
@@ -216,6 +322,13 @@ fn on_its_way() -> NewcomerMark {
 }
 
 impl Chat {
+    /// Jump from the waiting list to a newcomer's latest visible message, closing any narrow
+    /// members overlay so the highlighted message is visible.
+    pub fn jump_to_newcomer_message(&mut self, target: super::model::MessageId) {
+        self.members_overlay = false;
+        self.reply_jump(target, std::time::Instant::now());
+    }
+
     /// Sponsor the newcomer with this full id in the open room, if their marker offers it.
     pub fn sponsor(&mut self, full_id: i64) {
         let Some(room) = self.room() else {

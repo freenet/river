@@ -71,6 +71,8 @@ pub(crate) const INERT_TOOLTIP: &str =
     "New member: joined without an invitation, so they're limited until a member sponsors them.";
 /// What it says when one click sponsors.
 pub(crate) const SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click this tag to sponsor them.";
+/// What the explicit Sponsor button in the waiting list says.
+pub(crate) const WAITING_SPONSOR_TOOLTIP: &str = "New member: joined without an invitation, so they're limited until a member sponsors them. Click to sponsor them.";
 
 /// The tooltip of a marker the room is too full to act on.
 pub(crate) fn nearly_full_tooltip(held: usize, max: usize) -> String {
@@ -773,6 +775,7 @@ pub(crate) fn sponsoring_in(room: &VerifyingKey) -> Vec<(MemberId, String)> {
 }
 
 const CHIP: &str = "self-center inline-flex shrink-0 whitespace-nowrap items-center gap-[3px] px-[5px] leading-4 text-[10.5px] font-bold uppercase tracking-[0.03em] rounded border";
+const EXPLICIT_BTN: &str = "self-center inline-flex shrink-0 whitespace-nowrap items-center gap-[3px] px-2 leading-4 text-[11px] font-semibold rounded border";
 
 /// On a touch screen, an invisible hit area 44 px tall (the chip is 18; the
 /// inset counts from inside its 1 px border) and a little wider, centred on
@@ -797,6 +800,7 @@ pub(crate) fn NewcomerMarker(
     name: String,
     mode: MarkerMode,
     #[props(default = true)] shown: bool,
+    #[props(default = false)] explicit: bool,
 ) -> Element {
     // Anchor before the fallible read, and nudge when it fails, so a
     // contended read cannot leave the marker without its room for good
@@ -834,19 +838,37 @@ pub(crate) fn NewcomerMarker(
                 (
                     "retry",
                     "Sponsoring was not confirmed: click to send it again".to_string(),
-                    "new · retry",
+                    if explicit { "Retry" } else { "new · retry" },
                     SPONSOR_LOOK,
                 )
             } else if sending {
-                ("pending", label.clone(), "new · sending…", PENDING_LOOK)
+                (
+                    "pending",
+                    label.clone(),
+                    if explicit {
+                        "Sponsoring…"
+                    } else {
+                        "new · sending…"
+                    },
+                    PENDING_LOOK,
+                )
             } else {
                 (
                     "sponsor",
-                    SPONSOR_TOOLTIP.to_string(),
-                    "new · sponsor",
+                    if explicit {
+                        WAITING_SPONSOR_TOOLTIP.to_string()
+                    } else {
+                        SPONSOR_TOOLTIP.to_string()
+                    },
+                    if explicit {
+                        "Sponsor"
+                    } else {
+                        "new · sponsor"
+                    },
                     SPONSOR_LOOK,
                 )
             };
+            let shape = if explicit { EXPLICIT_BTN } else { CHIP };
             rsx! {
                 button {
                     "data-testid": testid,
@@ -856,7 +878,7 @@ pub(crate) fn NewcomerMarker(
                     "aria-busy": if sending { "true" } else { "false" },
                     "aria-label": "{label}",
                     title: "{title}",
-                    class: "{CHIP} {HIT_AREA} {look}",
+                    class: "{shape} {HIT_AREA} {look}",
                     onclick: {
                         let name = name.clone();
                         move |e: MouseEvent| {
@@ -873,6 +895,7 @@ pub(crate) fn NewcomerMarker(
                 }
             }
         }
+        _ if explicit => rsx! {},
         _ => {
             let label = aria_label(mode, &name, false);
             let state = match mode {

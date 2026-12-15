@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, panicsOf } from "./example-room";
+import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, narrowLayout } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1119: a newcomer (joined an open room with proof of work, no
@@ -106,7 +106,7 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
 });
 
 const EXPLAINER =
-  'A member can sponsor you by clicking the "new" tag next to your name. ' +
+  'A member can sponsor you in the members panel or by clicking the "new" tag next to your name. ' +
   "Once sponsored, you can post freely, invite people and back up your identity.";
 const WARNING = "Sending this will remove your oldest message.";
 
@@ -210,5 +210,51 @@ test("sending in a browser without the Notifications API raises no page error", 
   await send(page, "Third without the API");
   await expect(page.getByTestId("newcomer-limit-note")).toBeVisible();
   expect(await page.evaluate(() => typeof (window as any).Notification)).toBe("undefined");
+  expect(panics).toEqual([]);
+});
+
+test("a newcomer is warned before reacting or deleting a newer message when it would evict their oldest", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "First of mine");
+  await send(page, "Second of mine");
+
+  const firstRow = committedRow(page, "First of mine");
+  const secondRow = committedRow(page, "Second of mine");
+
+  await openInlinePicker(page, firstRow);
+  if (await narrowLayout(page)) {
+    await expect(page.getByTestId("mobile-reaction-eviction-warning")).toHaveText(
+      "Reacting will remove your oldest message.",
+    );
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mobile-message-sheet")).toBeHidden();
+  } else {
+    const picker = page.getByTestId("emoji-picker");
+    await expect(picker).toBeVisible();
+    await expect(page.getByTestId("reaction-picker-eviction-warning")).toHaveText(
+      "Reacting will remove your oldest message.",
+    );
+    await expect(picker.locator("button").first()).toHaveAttribute(
+      "title",
+      /Reacting will remove your oldest message\./,
+    );
+    await page.keyboard.press("Escape");
+  }
+
+  // Deleting the older message leaves the newer one visible: no extra eviction warning.
+  await clickFooter(page, firstRow, "message-delete-button");
+  const modal = page.locator("#delete-message-modal");
+  await expect(modal).toBeVisible();
+  await expect(page.getByTestId("delete-eviction-warning")).toHaveCount(0);
+  await modal.getByRole("button", { name: "Cancel" }).click();
+  await expect(modal).toHaveCount(0);
+
+  // Deleting the newer message adds a delete record that evicts the older one too.
+  await clickFooter(page, secondRow, "message-delete-button");
+  await expect(modal).toBeVisible();
+  await expect(page.getByTestId("delete-eviction-warning")).toHaveText(
+    "Deleting this will also remove your oldest message.",
+  );
+  await modal.getByRole("button", { name: "Cancel" }).click();
   expect(panics).toEqual([]);
 });

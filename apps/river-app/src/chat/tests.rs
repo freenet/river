@@ -10744,13 +10744,13 @@ fn the_join_notice_scene_draws_the_notice() {
 fn with_newcomer(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
     let mut rt = node_rooms(|_| {});
     let room = rt.state.chat.room().unwrap();
-    let author = room
+    let latest_msg = room
         .messages
         .iter()
         .rev()
         .find(|m| m.author != room.me)
-        .unwrap()
-        .author;
+        .unwrap();
+    let (author, latest_id) = (latest_msg.author, latest_msg.id);
     let jonas = room.member(author).unwrap().clone();
     rt.state.chat.edit_rooms(|r| {
         r[0].newcomers = vec![super::model::Newcomer {
@@ -10758,6 +10758,7 @@ fn with_newcomer(mark: super::model::NewcomerMark) -> (Runtime<RiverApp>, i64) {
             full_id: jonas.full_id,
             name: jonas.nickname.clone(),
             mark,
+            latest_message: Some(latest_id),
         }];
     });
     if !rt.state.chat.members_open {
@@ -10829,10 +10830,12 @@ fn a_newcomers_marker_sponsors_them_with_one_press_and_only_once() {
         let key = mark_key(&rt, place, id);
         let e = element(&rt, &key);
         assert_eq!(e.role, "button", "{place}");
-        assert_eq!(
-            e.help.as_deref(),
-            Some(super::newcomer_sponsor::SPONSOR_TOOLTIP)
-        );
+        let expected_help = if place == "waiting" {
+            super::newcomer_sponsor::WAITING_SPONSOR_TOOLTIP
+        } else {
+            super::newcomer_sponsor::SPONSOR_TOOLTIP
+        };
+        assert_eq!(e.help.as_deref(), Some(expected_help), "{place}");
         assert!(
             e.label.as_deref().unwrap().starts_with("Sponsor "),
             "{place}: {:?}",
@@ -11064,6 +11067,143 @@ fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
     // One line: Dismiss beside the text, not under it.
     assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
     assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
+}
+
+#[test]
+fn waiting_list_uses_explicit_sponsor_button_and_keeps_compact_tags_elsewhere() {
+    let texts_under = |rt: &Runtime<RiverApp>, key: &str| -> Vec<String> {
+        let parent = element(rt, key);
+        let prefix = format!("{}/", parent.path);
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.path == parent.path || e.path.starts_with(&prefix))
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    assert_eq!(
+        texts_under(&rt, &format!("newcomer-mark-waiting-{id}")),
+        vec!["Sponsor"]
+    );
+    assert_eq!(
+        texts_under(&rt, &format!("newcomer-mark-member-{id}")),
+        vec!["NEW · SPONSOR"]
+    );
+    let msg_mark = mark_key(&rt, "message", id);
+    assert_eq!(texts_under(&rt, &msg_mark), vec!["NEW · SPONSOR"]);
+
+    press(&mut rt, &format!("newcomer-mark-waiting-{id}"));
+    assert_eq!(
+        texts_under(&rt, &format!("newcomer-mark-waiting-{id}")),
+        vec!["Sponsoring…"]
+    );
+
+    let (rt_retry, id_retry) = with_newcomer(super::model::NewcomerMark::Sponsoring(
+        super::model::Pending {
+            entry: 4,
+            failed: Some("Freenet refused it: no".into()),
+            retry: true,
+        },
+    ));
+    assert_eq!(
+        texts_under(&rt_retry, &format!("newcomer-mark-waiting-{id_retry}")),
+        vec!["Retry"]
+    );
+    assert_eq!(
+        texts_under(&rt_retry, &format!("newcomer-mark-member-{id_retry}")),
+        vec!["NEW · SPONSOR AGAIN"]
+    );
+
+    let (rt_full, id_full) =
+        with_newcomer(super::model::NewcomerMark::NearlyFull { held: 9, max: 10 });
+    assert!(
+        rt_full
+            .find(&format!("newcomer-mark-waiting-{id_full}"))
+            .is_none(),
+        "no disabled NEW tag in the waiting list when the room is nearly full"
+    );
+}
+
+#[test]
+fn waiting_list_surfaces_jump_to_message_or_no_visible_messages_and_clears_overlay() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsor);
+    let jump_key = format!("newcomer-jump-{id}");
+    assert!(rt.find(&jump_key).is_some(), "Jump to message offered");
+    assert!(shows(&rt, super::newcomer_sponsor::JUMP_TO_MESSAGE));
+    assert!(!shows(&rt, super::newcomer_sponsor::NO_VISIBLE_MESSAGES));
+
+    // When members_overlay is open (narrow layout), jumping closes the overlay and highlights.
+    rt.state.chat.members_overlay = true;
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    press(&mut rt, &jump_key);
+    assert!(!rt.state.chat.members_overlay, "overlay closed on jump");
+
+    // When latest_message is None, show the no-visible-messages note and no jump button.
+    rt.state.chat.edit_rooms(|r| {
+        r[0].newcomers[0].latest_message = None;
+    });
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(rt.find(&jump_key).is_none());
+    assert!(shows(&rt, super::newcomer_sponsor::NO_VISIBLE_MESSAGES));
+}
+
+#[test]
+fn newcomer_reaction_and_delete_surfaces_warn_before_eviction() {
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let mine: Vec<String> = r
+            .messages
+            .iter()
+            .filter(|m| m.author == r.me)
+            .map(|m| m.key.clone())
+            .collect();
+        assert!(mine.len() >= 2);
+        let mut key_indices = std::collections::HashMap::new();
+        key_indices.insert(mine[0].clone(), 0);
+        key_indices.insert(mine[1].clone(), 1);
+        r.newcomer_note =
+            Some("Newcomers keep their 2 latest messages until a member sponsors them.".into());
+        r.newcomer_eviction = Some(super::model::NewcomerEviction {
+            allowance: 2,
+            records: vec![true, true],
+            key_indices,
+        });
+    });
+    let (first_mine, second_mine) = {
+        let r = rt.state.chat.room().unwrap();
+        let mine: Vec<String> = r
+            .messages
+            .iter()
+            .filter(|m| m.author == r.me)
+            .map(|m| m.key.clone())
+            .collect();
+        (mine[0].clone(), mine[1].clone())
+    };
+    // Open picker on first_mine: banner warns that reacting will remove oldest message.
+    rt.update(|s, _| s.chat.picker = Some(first_mine.clone()));
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(&rt, crate::rooms::outbox::REACT_WARNING));
+    let pick0 = element(&rt, &format!("pick-{first_mine}-0"));
+    assert_eq!(
+        pick0.help.as_deref(),
+        Some(crate::rooms::outbox::REACT_WARNING)
+    );
+    rt.update(|s, _| s.chat.picker = None);
+
+    // Deleting the oldest of two held messages does NOT evict the remaining message.
+    rt.update(|s, _| s.chat.ask_delete(&first_mine));
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(!shows(&rt, crate::rooms::outbox::DELETE_WARNING));
+
+    // Deleting the newer of two held messages adds a delete record that evicts the older one too!
+    rt.update(|s, _| s.chat.ask_delete(&second_mine));
+    redraw_now(&mut rt);
+    settle(&mut rt);
+    assert!(shows(&rt, crate::rooms::outbox::DELETE_WARNING));
 }
 
 // The room title in the header (freenet/river#1243) ---------------------------------------------

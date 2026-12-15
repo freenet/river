@@ -1,5 +1,5 @@
 import { test, expect, Page, Locator } from "@playwright/test";
-import { waitForApp, memberRows, panicsOf, committedRow, keyboardFocus, hasTouch, narrowLayout } from "./example-room";
+import { waitForApp, memberRows, panicsOf, committedRow, keyboardFocus, hasTouch, narrowLayout, clickFooter } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1222: anyone who can sponsor a newcomer (the owner or a full
@@ -71,6 +71,15 @@ async function expectSponsorControl(marker: Locator) {
   await expect(marker).toHaveCSS("cursor", "pointer");
 }
 
+async function expectWaitingSponsorButton(button: Locator) {
+  await expect(button).toHaveAttribute("data-sponsor-state", "sponsor");
+  await expect(button).toHaveJSProperty("tagName", "BUTTON");
+  await expect(button).toHaveText("Sponsor");
+  await expect(button).toHaveAttribute("title", "New member: joined without an invitation, so they're limited until a member sponsors them. Click to sponsor them.");
+  await expect(button).toHaveAccessibleName(/^Sponsor .+ as a full member$/);
+  await expect(button).toHaveCSS("cursor", "pointer");
+}
+
 /// The newcomer became a full member: their newcomer row is gone and a member row
 /// for the same id is there.
 async function expectSponsored(page: Page, id: string) {
@@ -92,7 +101,7 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   const id = await newcomerId(page);
   const marker = rowMarker(page);
   await expectSponsorControl(marker);
-  await expectSponsorControl(prompt(page).getByTestId("newcomer-waiting-sponsor"));
+  await expectWaitingSponsorButton(prompt(page).getByTestId("newcomer-waiting-sponsor"));
   expect(await callRiverTest(page, "sponsorAttempts")).toBe(0);
 
   await marker.click();
@@ -111,7 +120,7 @@ test("the owner sees the newcomers waiting and sponsors one with one click", asy
   await expect(pending).toHaveAttribute("aria-disabled", "true");
   await expect(pending).not.toHaveAttribute("disabled");
   // Short, and on one line, so the name beside it keeps its width.
-  await expect(pending).toHaveText("new · sending…");
+  await expect(pending).toHaveText("Sponsoring…");
   // Whether it would wrap depends on the generated name's length, so check
   // the rule as well as this run's height.
   await expect(pending).toHaveCSS("white-space", "nowrap");
@@ -183,7 +192,7 @@ test("an UPDATE error is reported, ends the pending state, and Retry sends again
   // The marker stays a Retry control after the toast is gone, so a later toast
   // cannot hide the failure.
   await expect(marker).toHaveAttribute("data-sponsor-state", "retry");
-  await expect(marker).toHaveText("new · retry");
+  await expect(marker).toHaveText("Retry");
   await expect(marker).toHaveAccessibleName(/^Retry sponsoring .+$/);
   await expect(page.getByTestId("toast-message")).toHaveCount(0, { timeout: 8_000 });
   await expect(marker).toHaveAttribute("data-sponsor-state", "retry");
@@ -361,4 +370,37 @@ test("a reply to an UPDATE sent before the record does not end the sponsorship",
   await callRiverTest(page, "deliverUpdateSent");
   await callRiverTest(page, "deliverUpdateResponse");
   await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsored .+\.$/);
+});
+
+test("waiting list shows Jump to message when a newcomer has a visible message", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Visible newcomer message");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  await openMembers(page);
+  const jump = prompt(page).getByTestId("newcomer-waiting-jump");
+  await expect(jump).toHaveText("Jump to message");
+  await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveCount(0);
+  await jump.click();
+  await expect(page.getByTestId("conversation-history")).toBeVisible();
+  await expect(committedRow(page, "Visible newcomer message")).toBeVisible();
+  expect(panics).toEqual([]);
+});
+
+test("waiting list explains when a newcomer has no visible messages after deleting their message", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Soon deleted");
+  const row = committedRow(page, "Soon deleted");
+  await clickFooter(page, row, "message-delete-button");
+  const modal = page.locator("#delete-message-modal");
+  await expect(modal).toBeVisible();
+  await modal.getByRole("button", { name: "Delete" }).click();
+  await expect(row).toHaveCount(0);
+
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+  await openMembers(page);
+  await expect(prompt(page).getByTestId("newcomer-waiting-jump")).toHaveCount(0);
+  await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveText(
+    "No visible messages (reacted or deleted)",
+  );
+  expect(panics).toEqual([]);
 });
