@@ -26,6 +26,8 @@ use std::rc::Rc;
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ScrollTarget {
     End,
+    /// `anchor_key` must match `format!("{:?}", id.0)` used for `msg-{id}` DOM ids
+    /// (shared with `reply_highlight::jump_to_reply_target`).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Row {
         anchor_key: String,
@@ -173,7 +175,7 @@ impl ReaderPosition {
     }
 
     /// Ask for one move to `anchor_key` (`msg-{anchor_key}`) in `room`'s history.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn request_row(&self, room: ed25519_dalek::VerifyingKey, anchor_key: String) {
         *self.request.borrow_mut() = Some(ScrollRequest {
             room: Some(room),
@@ -187,9 +189,81 @@ impl ReaderPosition {
         self.request.borrow().is_some()
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn clear_request(&self) {
         *self.request.borrow_mut() = None;
+    }
+
+    /// Drop a pending `ScrollTarget::Row` for `room` if `groups` no longer holds its
+    /// target, so a vanished message never leaves `has_request()` stuck.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn clear_row_if_missing(
+        &self,
+        groups: &[DisplayItem],
+        room: Option<ed25519_dalek::VerifyingKey>,
+    ) -> bool {
+        let missing = {
+            let req = self.request.borrow();
+            match req.as_ref() {
+                Some(ScrollRequest {
+                    room: req_room,
+                    target: ScrollTarget::Row { anchor_key },
+                }) if *req_room == room => !groups
+                    .iter()
+                    .any(|item| item_holds_anchor_key(item, anchor_key)),
+                _ => false,
+            }
+        };
+        if missing {
+            self.clear_request();
+        }
+        missing
+    }
+
+    /// Minimum tail window needed so a pending `ScrollTarget::Row` for `room`
+    /// remains inside `select_latest` even if new messages arrived before render.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn min_window_for_pending_row(
+        &self,
+        groups: &[DisplayItem],
+        room: Option<ed25519_dalek::VerifyingKey>,
+    ) -> usize {
+        let req = self.request.borrow();
+        let Some(ScrollRequest {
+            room: req_room,
+            target: ScrollTarget::Row { anchor_key },
+        }) = req.as_ref()
+        else {
+            return 0;
+        };
+        if *req_room != room {
+            return 0;
+        }
+        groups
+            .iter()
+            .position(|item| item_holds_anchor_key(item, anchor_key))
+            .map_or(0, |idx| groups.len().saturating_sub(idx))
+    }
+
+    /// Whether a `ScrollTarget::Row` is pending while the history is visible, laid
+    /// out, and has rendered rows.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn has_row_request_with_layout(&self) -> bool {
+        if self.hidden()
+            || !matches!(
+                self.request.borrow().as_ref().map(|r| &r.target),
+                Some(ScrollTarget::Row { .. })
+            )
+        {
+            return false;
+        }
+        let Some(container) = ROOM_HISTORY.container() else {
+            return false;
+        };
+        has_layout(&container)
+            && container
+                .query_selector("[data-item-key]")
+                .is_ok_and(|row| row.is_some())
     }
 
     pub(super) fn clear_request_if_other_room(&self, room: Option<ed25519_dalek::VerifyingKey>) {
@@ -1231,6 +1305,38 @@ mod tests {
     /// A burst past the ceiling holds the range's end, unless a request is
     /// pending (a followed arrival, an own send): that lands on the latest
     /// range.
+    #[test]
+    fn clear_row_if_missing_drops_vanished_target_only_for_matching_room() {
+        let room_a = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key();
+        let room_b = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]).verifying_key();
+        let groups = events(3);
+        let target_key = super::super::display_item_key(&groups[1]);
+
+        let reader = ReaderPosition::default();
+        reader.request_row(room_a, target_key.clone());
+        assert!(!reader.clear_row_if_missing(&groups, Some(room_b)));
+        assert!(reader.has_request());
+        assert!(!reader.clear_row_if_missing(&groups, Some(room_a)));
+        assert!(reader.has_request());
+        assert!(reader.clear_row_if_missing(&groups[2..], Some(room_a)));
+        assert!(!reader.has_request());
+
+        reader.request_end(Some(room_a));
+        assert!(!reader.clear_row_if_missing(&[], Some(room_a)));
+        assert!(reader.has_request());
+    }
+
+    #[test]
+    fn min_window_for_pending_row_tracks_target_across_new_arrivals() {
+        let room = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key();
+        let groups = events(10);
+        let target_key = super::super::display_item_key(&groups[2]);
+        let reader = ReaderPosition::default();
+        reader.request_row(room, target_key);
+        assert_eq!(reader.min_window_for_pending_row(&groups, Some(room)), 8);
+        assert_eq!(reader.min_window_for_pending_row(&groups, None), 0);
+    }
+
     #[test]
     fn a_pending_request_takes_the_latest_range_past_the_ceiling() {
         let all = events(INITIAL_WINDOW_ITEMS + WINDOW_ITEMS_CEILING);

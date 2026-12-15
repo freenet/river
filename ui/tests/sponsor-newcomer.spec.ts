@@ -1,6 +1,7 @@
 import { test, expect, Page, Locator } from "@playwright/test";
 import { waitForApp, memberRows, panicsOf, committedRow, keyboardFocus, hasTouch, narrowLayout, clickFooter } from "./example-room";
 import { callRiverTest } from "./river-test";
+import { readerScrollsWithoutGesture, withheld } from "./history-geometry";
 
 // freenet/river#1222: anyone who can sponsor a newcomer (the owner or a full
 // member) does it with one click on the newcomer's "new" marker, on their row in
@@ -307,6 +308,7 @@ test("a room at 90% of its member limit shows the marker inert, with the reason"
   await expect(prompt(page)).toBeVisible();
   await expect(page.getByTestId("newcomers-waiting-full")).toContainText("nearly full");
   await expect(page.getByTestId("newcomers-waiting-full")).toContainText("can't be sponsored");
+  await expect(prompt(page).getByTestId("newcomer-waiting-sponsor")).toHaveCount(0);
   await forEachMarker(page, "Room is full", async (marker) => {
     await expect(marker).toHaveAttribute("data-sponsor-state", "full");
     await expect(marker).toHaveJSProperty("tagName", "SPAN");
@@ -374,15 +376,19 @@ test("a reply to an UPDATE sent before the record does not end the sponsorship",
 
 async function expectTargetInViewAndHighlighted(page: Page, target: Locator) {
   await expect(target).toBeVisible();
-  await expect.poll(async () => {
+  const inView = async () => {
     const scroller = await page.getByTestId("chat-scroll-container").boundingBox();
     const row = await target.boundingBox();
     if (!scroller || !row) return false;
     return row.y + row.height > scroller.y + 2 && row.y < scroller.y + scroller.height - 2;
-  }).toBe(true);
+  };
+  await expect.poll(inView).toBe(true);
   await expect.poll(() =>
     target.evaluate((el) => el.getAnimations().some((a) => a.id === "reply-highlight")),
   ).toBe(true);
+  // Guard against a delayed restore_reading_anchor moving the view back after reveal.
+  await page.waitForTimeout(250);
+  expect(await inView(), "target stays in view after reveal/resize settle").toBe(true);
 }
 
 test("waiting list shows Jump to message when a newcomer has a visible message off-screen in-window", async ({ page }) => {
@@ -443,5 +449,51 @@ test("waiting list explains when a newcomer has no visible messages after deleti
   await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveText(
     "No visible messages",
   );
+  expect(panics).toEqual([]);
+});
+
+test("waiting list Jump works from a held older range and leaves arrival-following intact", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "Held range newcomer");
+  expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
+
+  // Raise max_recent_messages past WINDOW_ITEMS_CEILING (240) so a parked burst
+  // creates a withheld newer tail without pruning the newcomer's message.
+  const roomName = await callRiverTest(page, "currentRoomShownName");
+  await page.getByTestId("room-title-button").filter({ visible: true }).click();
+  const editModal = page.getByTestId("edit-room-modal");
+  await expect(editModal).toBeVisible();
+  const maxMsgs = editModal.getByLabel("Max Recent Messages", { exact: true });
+  await maxMsgs.fill("350");
+  await maxMsgs.press("Tab");
+  await expect.poll(() => callRiverTest(page, "roomConfigValue", roomName, "max_recent_messages")).toBe(350);
+  await page.keyboard.press("Escape");
+  await expect(editModal).toHaveCount(0);
+
+  // Seed enough messages to scroll, park off the end, then burst past the ceiling.
+  await callRiverTest(page, "appendMessages", 70);
+  await expect(committedRow(page, "batched arrival 69")).toBeVisible({ timeout: 10_000 });
+  await readerScrollsWithoutGesture(page, 1_000);
+  await callRiverTest(page, "appendMessages", 250);
+  await expect.poll(() => withheld(page), { message: "premise: burst passed ceiling and withheld newer items" }).toBeGreaterThan(0);
+  await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+
+  await openMembers(page);
+  const jump = prompt(page).getByTestId("newcomer-waiting-jump");
+  await expect(jump).toHaveText("Jump to message");
+  await jump.click();
+  await expect(page.getByTestId("conversation-history")).toBeVisible();
+  await expect.poll(() => withheld(page)).toBe(0);
+  await expectTargetInViewAndHighlighted(page, committedRow(page, "Held range newcomer"));
+
+  // Going to Latest and receiving a new message still follows to the end.
+  await page.getByTestId("scroll-to-bottom").click();
+  await expect(page.getByTestId("scroll-to-bottom")).toHaveCount(0);
+  await callRiverTest(page, "appendMessage", "Arrival after Latest");
+  await expect(committedRow(page, "Arrival after Latest")).toBeVisible();
+  const scroller = page.getByTestId("chat-scroll-container");
+  await expect.poll(async () => {
+    return await scroller.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop));
+  }).toBeLessThan(20);
   expect(panics).toEqual([]);
 });

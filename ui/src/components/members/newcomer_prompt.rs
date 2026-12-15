@@ -84,7 +84,9 @@ pub(super) fn heading(waiting: usize) -> String {
 pub(super) fn NewcomerPrompt(
     room: VerifyingKey,
     rows: Vec<WaitingRow>,
-    #[props(default)] latest_messages: HashMap<MemberId, MessageId>,
+    /// Lookup for in-flight sponsoring rows after the newcomer has left `rows`.
+    #[props(default)]
+    latest_messages: HashMap<MemberId, MessageId>,
 ) -> Element {
     // Sponsorships from this device still going out: the newcomer has left the
     // list (they are a member now), so they keep a "sponsoring" row here. One

@@ -1103,9 +1103,18 @@ mod tests {
                 "x".into(),
             ))],
         );
+        outbox.enqueue(
+            room_vk,
+            PendingKind::Action {
+                label: "join",
+                effects: vec![],
+            },
+            sk.verifying_key(),
+            vec![mk(RoomMessageBody::join_event())],
+        );
         assert_eq!(
             outbox.pending_records(&room_vk, &sk.verifying_key()),
-            vec![true, false]
+            vec![true, false, false]
         );
         assert!(outbox
             .pending_records(&room_vk, &other_sk.verifying_key())

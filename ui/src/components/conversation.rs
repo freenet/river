@@ -2486,11 +2486,24 @@ pub fn Conversation() -> Element {
         use_effect(move || {
             // Subscribe: a backfill and a newer page change `window_items`,
             // and heads swap on content changes too.
-            let _ = message_groups.read().is_some();
+            let has_groups = if let Some((groups, ..)) = message_groups.read().as_deref() {
+                reader_position.clear_row_if_missing(groups, CURRENT_ROOM.peek().owner_key);
+                true
+            } else {
+                false
+            };
             let _ = window_items();
             note_patch_while_hidden(&reader_position);
             correct_view_after_patch(&reader_position);
-            complete_scroll_request(&reader_position, opening_snap_done);
+            if !complete_scroll_request(&reader_position, opening_snap_done)
+                && has_groups
+                && reader_position.has_row_request_with_layout()
+            {
+                // Target item did not mount into a visible, laid-out history;
+                // clear the request so following, patch corrections, and trimming
+                // do not stay disabled.
+                reader_position.clear_request();
+            }
             note_newest_seen(&reader_position);
         });
     }
@@ -2682,23 +2695,34 @@ pub fn Conversation() -> Element {
             let Some((room, anchor_key)) = target else {
                 return;
             };
+            if CURRENT_ROOM.peek().owner_key != Some(room) {
+                if let Ok(mut pending) = reply_highlight::PENDING_NEWCOMER_JUMP.signal().try_write()
+                {
+                    *pending = None;
+                } else {
+                    crate::util::signal_guard::schedule_nudge();
+                }
+                return;
+            }
             let Ok(groups_guard) = message_groups.try_read() else {
                 crate::util::signal_guard::schedule_nudge();
                 return;
             };
-            if let Ok(mut pending) = reply_highlight::PENDING_NEWCOMER_JUMP.signal().try_write() {
-                *pending = None;
-            }
-            if CURRENT_ROOM.peek().owner_key != Some(room) {
-                return;
-            }
             let Some((groups, ..)) = groups_guard.as_deref() else {
+                // Keep PENDING_NEWCOMER_JUMP until message_groups loads.
                 return;
             };
-            let Some(idx) = groups
+            let idx = groups
                 .iter()
-                .position(|item| history_scroll::item_holds_anchor_key(item, &anchor_key))
-            else {
+                .position(|item| history_scroll::item_holds_anchor_key(item, &anchor_key));
+            let mut pending_sig = reply_highlight::PENDING_NEWCOMER_JUMP.signal();
+            let Ok(mut pending) = pending_sig.try_write() else {
+                crate::util::signal_guard::schedule_nudge();
+                return;
+            };
+            *pending = None;
+            drop(pending);
+            let Some(idx) = idx else {
                 return;
             };
             let needed = groups.len().saturating_sub(idx);
@@ -3238,6 +3262,18 @@ pub fn Conversation() -> Element {
                                     if outbox_commit::take_own_send_committed(CURRENT_ROOM.peek().owner_key) {
                                         reader_position.request_end(CURRENT_ROOM.peek().owner_key);
                                     }
+                                    #[cfg(target_arch = "wasm32")]
+                                    reader_position.clear_row_if_missing(
+                                        groups,
+                                        CURRENT_ROOM.peek().owner_key,
+                                    );
+                                    #[cfg(target_arch = "wasm32")]
+                                    let requested_window = requested_window.max(
+                                        reader_position.min_window_for_pending_row(
+                                            groups,
+                                            CURRENT_ROOM.peek().owner_key,
+                                        ),
+                                    );
                                     // Before the range resolves, so a follow
                                     // selects the latest range in this render.
                                     #[cfg(target_arch = "wasm32")]
@@ -5543,6 +5579,22 @@ fn MessageGroupComponent(
                                         );
 
                                         let invoker_target = sheet_target.clone();
+                                        let chip_bar_warning: Option<&'static str> = newcomer_eviction
+                                            .as_deref()
+                                            .and_then(|ev| {
+                                                let has_existing = user_reaction.is_some();
+                                                let mut warning: Option<&'static str> = None;
+                                                for reaction in &row_reactions {
+                                                    if let Some(w) = ev.reaction_warning(has_existing, reaction.mine) {
+                                                        warning = Some(match warning {
+                                                            None => w,
+                                                            Some(prev) if prev == w => prev,
+                                                            Some(_) => newcomer_limit::REACT_CHANGE_OR_REMOVE_WARNING,
+                                                        });
+                                                    }
+                                                }
+                                                warning
+                                            });
 
                                         rsx! {
                                             div {
@@ -5962,6 +6014,13 @@ fn MessageGroupComponent(
                                                     }
                                                 }
                                             }
+                                            }
+                                            if let Some(warn) = chip_bar_warning {
+                                                p {
+                                                    "data-testid": "reaction-chips-eviction-warning",
+                                                    class: "text-[11px] font-medium text-warning-text mt-1",
+                                                    "{warn}"
+                                                }
                                             }
                                         }
                                     }

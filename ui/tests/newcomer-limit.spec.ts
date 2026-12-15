@@ -274,6 +274,9 @@ test("a newcomer is warned before reacting or deleting a newer message when it w
   await reactTo(page, secondRow);
   const chip = secondRow.getByTestId("reaction-chip").first();
   await expect(chip).toBeVisible();
+  await expect(secondRow.getByTestId("reaction-chips-eviction-warning")).toHaveText(
+    "Removing your reaction will remove your oldest message.",
+  );
   const lift = await holdChip(page, chip);
   const owners = page.getByTestId("reaction-owners");
   await expect(owners).toBeVisible();
@@ -282,5 +285,7 @@ test("a newcomer is warned before reacting or deleting a newer message when it w
   );
   await page.keyboard.press("Escape");
   await lift();
+  await callRiverTest(page, "sponsorSelf");
+  await expect(secondRow.getByTestId("reaction-chips-eviction-warning")).toHaveCount(0);
   expect(panics).toEqual([]);
 });

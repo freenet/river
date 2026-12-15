@@ -235,7 +235,11 @@ Known limitations:
   `window_items` if the newcomer's newest visible message is outside the
   rendered tail (or releases held newer items), and suppresses
   `restore_reading_anchor` on reveal until `complete_scroll_request` sees
-  the target row mounted and delegates to `jump_to_reply_target`.
+  the target row mounted, delegates to `jump_to_reply_target`, and marks
+  `opening_snap_done` so backfill strips can mount mid-history. A `Row`
+  request is cleared if its target disappears from `message_groups`, if a
+  visible laid-out render still fails to mount it, or on room switch, own
+  send, or Latest.
 - While wait dots for an edit, delete, or pending room join show over the
   history's bottom edge, a decorative spacer after `bottom-sentinel`
   (`user_wait_dots.rs`) adds a dot row and a gap below the newest message,
