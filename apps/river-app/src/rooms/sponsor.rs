@@ -10,10 +10,22 @@
 
 use super::room::LiveRoom;
 use crate::chat::model::{Newcomer, NewcomerMark};
-use river_core::room_state::ChatRoomStateV1Delta;
 use river_core::room_state::admission::sponsor::{self, SponsorOffer};
 use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
+use river_core::room_state::message::AuthorizedMessageV1;
+use river_core::room_state::{ChatRoomStateV1, ChatRoomStateV1Delta};
 use std::collections::HashSet;
+
+/// Visible non-event messages in `state` in display order, so room view indexing and
+/// newcomer `latest_message` numbering share one definition.
+pub(super) fn visible_messages(
+    state: &ChatRoomStateV1,
+) -> impl Iterator<Item = &AuthorizedMessageV1> {
+    state
+        .recent_messages
+        .display_messages()
+        .filter(|m| !m.message.content.is_event())
+}
 
 /// The room's newcomers in its order, each with what its marker does for this viewer.
 /// `name` gives each one's shown name.
@@ -41,6 +53,10 @@ pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newc
         .iter()
         .map(|b| b.ban.target)
         .collect();
+    let mut latest_by_author = std::collections::HashMap::new();
+    for (i, m) in visible_messages(state).enumerate() {
+        latest_by_author.insert(m.message.author, i as crate::chat::model::MessageId + 1);
+    }
     let mut seen = HashSet::new();
     state
         .provisional
@@ -64,6 +80,7 @@ pub fn newcomers(room: &LiveRoom, name: impl Fn(MemberId) -> String) -> Vec<Newc
                 }
                 _ => NewcomerMark::Inert,
             },
+            latest_message: latest_by_author.get(&id).copied(),
         })
         .collect()
 }

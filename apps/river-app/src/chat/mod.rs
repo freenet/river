@@ -52,7 +52,7 @@ mod mention;
 mod message_copy;
 pub mod model;
 pub(crate) mod name_tags;
-mod newcomer_sponsor;
+pub(crate) mod newcomer_sponsor;
 pub mod node_status;
 pub(crate) mod node_ui;
 mod notify_dialog;

@@ -745,11 +745,7 @@ impl LiveRoom {
             }
         }
 
-        let shown: Vec<&AuthorizedMessageV1> = state
-            .recent_messages
-            .display_messages()
-            .filter(|m| !m.message.content.is_event())
-            .collect();
+        let shown: Vec<&AuthorizedMessageV1> = super::sponsor::visible_messages(state).collect();
         let joins = self.joins(me, minutes, &tags);
         let message_ids: HashMap<RiverMessageId, model::MessageId> = shown
             .iter()
@@ -919,6 +915,7 @@ impl LiveRoom {
             deputies_full: my_deputies.len() >= river_core::room_state::member_info::MAX_DEPUTIES,
             newcomer_note: None,
             newcomer_send_warning: None,
+            newcomer_eviction: None,
             newcomer_cannot_invite: false,
             details: self.details(),
             wraps: Some(wraps),

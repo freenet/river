@@ -209,6 +209,17 @@ pub struct Newcomer {
     pub full_id: i64,
     pub name: String,
     pub mark: NewcomerMark,
+    /// Their newest visible message in `Room::messages`, for Jump to message in the waiting list.
+    pub latest_message: Option<MessageId>,
+}
+
+/// For a provisional newcomer: their per-author message allowance and held records, so
+/// reaction and delete controls can warn before evicting a visible message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewcomerEviction {
+    pub allowance: usize,
+    pub records: Vec<bool>,
+    pub key_indices: std::collections::HashMap<String, usize>,
 }
 
 /// What a newcomer's marker does for the viewer.
@@ -492,6 +503,8 @@ pub struct Room {
     /// For a newcomer whose next message would make the room drop their oldest one: the line
     /// that says so, above the composer (the web UI's `newcomer_limit::send_warning`).
     pub newcomer_send_warning: Option<String>,
+    /// For a newcomer: allowance and held records used by reaction and delete eviction warnings.
+    pub newcomer_eviction: Option<NewcomerEviction>,
     /// Whether the room would refuse the viewer's invitations because they are a newcomer (held
     /// or pushed out), so Invite someone is dimmed and says when it works.
     pub newcomer_cannot_invite: bool,
@@ -643,6 +656,37 @@ impl Room {
         self.messages
             .retain(|m| !(m.key == target && m.author == me));
         self.messages.len() != before
+    }
+
+    /// Eviction warning for toggling a reaction, if the viewer is a provisional newcomer at cap.
+    pub fn reaction_eviction_warning(
+        &self,
+        has_existing: bool,
+        same_emoji: bool,
+    ) -> Option<&'static str> {
+        let ev = self.newcomer_eviction.as_ref()?;
+        crate::rooms::outbox::reaction_warning(ev.allowance, &ev.records, has_existing, same_emoji)
+    }
+
+    /// Eviction warning for the reaction picker banner on a message.
+    pub fn reaction_picker_eviction_warning(&self, has_existing: bool) -> Option<&'static str> {
+        let ev = self.newcomer_eviction.as_ref()?;
+        crate::rooms::outbox::reaction_picker_warning(ev.allowance, &ev.records, has_existing)
+    }
+
+    /// Eviction warning when deleting `message_key` would push out another visible message.
+    pub fn delete_eviction_warning(&self, message_key: &str) -> Option<&'static str> {
+        let ev = self.newcomer_eviction.as_ref()?;
+        let idx = ev.key_indices.get(message_key).copied();
+        crate::rooms::outbox::delete_would_drop(ev.allowance, &ev.records, idx)
+            .then_some(crate::rooms::outbox::DELETE_WARNING)
+    }
+
+    /// Eviction warning when editing `message_key` would push out itself or another message.
+    pub fn edit_eviction_warning(&self, message_key: &str) -> Option<&'static str> {
+        let ev = self.newcomer_eviction.as_ref()?;
+        let idx = ev.key_indices.get(message_key).copied();
+        crate::rooms::outbox::edit_warning(ev.allowance, &ev.records, idx)
     }
 
     /// Your reaction on the message keyed `target`, if any.
@@ -1034,6 +1078,7 @@ mod tests {
             deputies_full: false,
             newcomer_note: None,
             newcomer_send_warning: None,
+            newcomer_eviction: None,
             newcomer_cannot_invite: false,
             wraps: None,
             silent_names: Vec::new(),

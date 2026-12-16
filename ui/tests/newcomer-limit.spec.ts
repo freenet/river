@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { waitForApp, selectRoom, panicsOf } from "./example-room";
+import { waitForApp, selectRoom, panicsOf, committedRow, clickFooter, openInlinePicker, openOwnMessageEdit, reactTo, holdChip, narrowLayout, coarsePointer } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // freenet/river#1119: a newcomer (joined an open room with proof of work, no
@@ -106,7 +106,7 @@ test("a newcomer who is sponsored no longer sees the note or any marker", async 
 });
 
 const EXPLAINER =
-  'A member can sponsor you by clicking the "new" tag next to your name. ' +
+  'A member can sponsor you in the members panel or by clicking the "new" tag next to your name. ' +
   "Once sponsored, you can post freely, invite people and back up your identity.";
 const WARNING = "Sending this will remove your oldest message.";
 
@@ -210,5 +210,93 @@ test("sending in a browser without the Notifications API raises no page error", 
   await send(page, "Third without the API");
   await expect(page.getByTestId("newcomer-limit-note")).toBeVisible();
   expect(await page.evaluate(() => typeof (window as any).Notification)).toBe("undefined");
+  expect(panics).toEqual([]);
+});
+
+test("a newcomer is warned before reacting or deleting a newer message when it would evict their oldest", async ({ page }) => {
+  const panics = panicsOf(page);
+  await joinOpenRoom(page, "First of mine");
+  await send(page, "Second of mine");
+
+  const firstRow = committedRow(page, "First of mine");
+  const secondRow = committedRow(page, "Second of mine");
+
+  await openInlinePicker(page, firstRow);
+  if (await narrowLayout(page)) {
+    await expect(page.getByTestId("mobile-reaction-eviction-warning")).toHaveText(
+      "Reacting will remove your oldest message.",
+    );
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mobile-message-sheet")).toBeHidden();
+  } else {
+    const picker = page.getByTestId("emoji-picker");
+    await expect(picker).toBeVisible();
+    await expect(page.getByTestId("reaction-picker-eviction-warning")).toHaveText(
+      "Reacting will remove your oldest message.",
+    );
+    await expect(picker.locator("button").first()).toHaveAttribute(
+      "title",
+      /Reacting will remove your oldest message\./,
+    );
+    await page.keyboard.press("Escape");
+  }
+
+  // Deleting the older message leaves the newer one visible: no extra eviction warning.
+  await clickFooter(page, firstRow, "message-delete-button");
+  const modal = page.locator("#delete-message-modal");
+  await expect(modal).toBeVisible();
+  await expect(page.getByTestId("delete-eviction-warning")).toHaveCount(0);
+  await modal.getByRole("button", { name: "Cancel" }).click();
+  await expect(modal).toHaveCount(0);
+
+  // Deleting the newer message adds a delete record that evicts the older one too.
+  await clickFooter(page, secondRow, "message-delete-button");
+  await expect(modal).toBeVisible();
+  await expect(page.getByTestId("delete-eviction-warning")).toHaveText(
+    "Deleting this will also remove your oldest message.",
+  );
+  await modal.getByRole("button", { name: "Cancel" }).click();
+
+  // Editing the oldest message evicts itself; editing the newer message evicts the oldest.
+  await openOwnMessageEdit(page, firstRow);
+  await expect(page.getByTestId("edit-eviction-warning")).toHaveText(
+    "Editing this will remove this message.",
+  );
+  await page.getByTestId("edit-cancel-button").click();
+  await openOwnMessageEdit(page, secondRow);
+  await expect(page.getByTestId("edit-eviction-warning")).toHaveText(
+    "Editing this will remove your oldest message.",
+  );
+  await page.getByTestId("edit-cancel-button").click();
+
+  // Reacting on the newer message evicts the older one, leaving [secondRow, reaction];
+  // opening the chip's owners dialog (used on touch) shows the unreact eviction warning.
+  await reactTo(page, secondRow);
+  await expect.poll(() => callRiverTest(page, "roomMessageCount", "First of mine")).toBe(0);
+  const chip = secondRow.getByTestId("reaction-chip").first();
+  await expect(chip).toBeVisible();
+  await expect(chip).toHaveAttribute(
+    "title",
+    /Removing your reaction will remove your oldest message\./,
+  );
+  const chipBarWarning = secondRow.getByTestId("reaction-chips-eviction-warning");
+  if (await coarsePointer(page)) {
+    await expect(chipBarWarning).toBeVisible();
+    await expect(chipBarWarning).toHaveText(
+      "Removing your reaction will remove your oldest message.",
+    );
+  } else {
+    await expect(chipBarWarning).toBeHidden();
+  }
+  const lift = await holdChip(page, chip);
+  const owners = page.getByTestId("reaction-owners");
+  await expect(owners).toBeVisible();
+  await expect(owners.getByTestId("reaction-owners-eviction-warning")).toHaveText(
+    "Removing your reaction will remove your oldest message.",
+  );
+  await page.keyboard.press("Escape");
+  await lift();
+  await callRiverTest(page, "sponsorSelf");
+  await expect(chipBarWarning).toHaveCount(0);
   expect(panics).toEqual([]);
 });

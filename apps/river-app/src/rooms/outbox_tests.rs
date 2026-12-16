@@ -5065,22 +5065,386 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
     ))
     .unwrap();
     assert_eq!(v["warning"], SEND_WARNING);
+    assert_eq!(v["react_warning"], REACT_WARNING);
+    assert_eq!(v["unreact_warning"], UNREACT_WARNING);
+    assert_eq!(v["react_swap_warning"], REACT_SWAP_WARNING);
+    assert_eq!(
+        v["react_change_or_remove_warning"],
+        REACT_CHANGE_OR_REMOVE_WARNING
+    );
+    assert_eq!(v["delete_warning"], DELETE_WARNING);
+    assert_eq!(v["edit_warning"], EDIT_WARNING);
+    assert_eq!(v["edit_self_warning"], EDIT_SELF_WARNING);
+    assert_eq!(
+        v["edit_self_and_other_warning"],
+        EDIT_SELF_AND_OTHER_WARNING
+    );
     assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
+    assert_eq!(v["waiting_help"], crate::chat::newcomer_sponsor::HELP);
+    assert_eq!(
+        v["jump_to_message"],
+        crate::chat::newcomer_sponsor::JUMP_TO_MESSAGE
+    );
+    assert_eq!(
+        v["no_visible_messages"],
+        crate::chat::newcomer_sponsor::NO_VISIBLE_MESSAGES
+    );
+    let parse_records = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 10, "the vectors went vacuous");
     for c in cases {
-        let records: Vec<bool> = c["records"]
-            .as_str()
-            .unwrap()
-            .chars()
-            .map(|ch| ch == 't')
-            .collect();
+        let records = parse_records(c["records"].as_str().unwrap());
         assert_eq!(
             send_would_drop(c["allowance"].as_u64().unwrap() as usize, &records),
             c["warn"].as_bool().unwrap(),
             "{c}"
         );
     }
+    let reaction_cases = v["reaction_cases"].as_array().unwrap();
+    assert!(reaction_cases.len() >= 10, "reaction_cases went vacuous");
+    for c in reaction_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let has_existing = c["has_existing"].as_bool().unwrap();
+        let same_emoji = c["same_emoji"].as_bool().unwrap();
+        let got = reaction_warning(allowance, &records, has_existing, same_emoji);
+        assert_eq!(got.is_some(), c["warn"].as_bool().unwrap(), "{c}");
+        if let Some(key) = c["kind"].as_str() {
+            assert_eq!(got, v[key].as_str(), "{c}");
+        }
+    }
+    let picker_cases = v["picker_cases"].as_array().unwrap();
+    assert!(picker_cases.len() >= 8, "picker_cases went vacuous");
+    for c in picker_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let has_existing = c["has_existing"].as_bool().unwrap();
+        let got = reaction_picker_warning(allowance, &records, has_existing);
+        assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+    }
+    let delete_cases = v["delete_cases"].as_array().unwrap();
+    assert!(delete_cases.len() >= 8, "delete_cases went vacuous");
+    for c in delete_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let idx = c["delete_index"].as_u64().map(|n| n as usize);
+        assert_eq!(
+            delete_would_drop(allowance, &records, idx),
+            c["warn"].as_bool().unwrap(),
+            "{c}"
+        );
+    }
+    let edit_cases = v["edit_cases"].as_array().unwrap();
+    assert!(edit_cases.len() >= 8, "edit_cases went vacuous");
+    for c in edit_cases {
+        let allowance = c["allowance"].as_u64().unwrap() as usize;
+        let records = parse_records(c["records"].as_str().unwrap());
+        let idx = c["edit_index"].as_u64().map(|n| n as usize);
+        let got = edit_warning(allowance, &records, idx);
+        assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+    }
+}
+
+#[test]
+fn newcomer_eviction_view_tracks_allowance_records_and_delete_keys() {
+    let f = Fixture::new();
+    let mut held = open_room(&f, true);
+    let second = f.message(&f.me, BASE - 30, RoomMessageBody::public("second".into()));
+    held.stored.room_state.recent_messages.messages.push(second);
+    let view = outbox().view(&held, &minutes);
+    let ev = view
+        .newcomer_eviction
+        .as_ref()
+        .expect("newcomer gets eviction info");
+    assert_eq!(ev.allowance, 2);
+    assert_eq!(ev.records, vec![true, true]);
+    let mine_keys: Vec<String> = view
+        .messages
+        .iter()
+        .filter(|m| m.author == view.me)
+        .map(|m| m.key.clone())
+        .collect();
+    assert_eq!(mine_keys.len(), 2);
+    // Deleting the older message (index 0) leaves the newer visible: no extra eviction.
+    assert!(!delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[0]).copied()
+    ));
+    // Deleting the newer message (index 1) adds a delete record that evicts the older one too.
+    assert!(delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[1]).copied()
+    ));
+    // Editing the older message evicts itself; editing the newer message evicts the older one.
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[0]).copied()
+        ),
+        Some(EDIT_SELF_WARNING)
+    );
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[1]).copied()
+        ),
+        Some(EDIT_WARNING)
+    );
+    // An author's join_event counts toward their cap slot as non-visible (`false`) and must
+    // not trigger eviction warnings on its own.
+    let mut with_event = open_room(&f, true);
+    with_event
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .insert(
+            0,
+            f.message(&f.me, BASE - 100, RoomMessageBody::join_event()),
+        );
+    let event_view = outbox().view(&with_event, &minutes);
+    assert_eq!(event_view.newcomer_send_warning, None);
+    let event_ev = event_view.newcomer_eviction.as_ref().unwrap();
+    assert_eq!(event_ev.records, vec![false, true]);
+    let only_key = event_view
+        .messages
+        .iter()
+        .find(|m| m.author == event_view.me)
+        .unwrap()
+        .key
+        .clone();
+    assert_eq!(
+        edit_warning(
+            event_ev.allowance,
+            &event_ev.records,
+            event_ev.key_indices.get(&only_key).copied()
+        ),
+        None
+    );
+    // Full members and pruned newcomers get no newcomer_eviction.
+    let member = LiveRoom::new(f.stored(f.private_state()));
+    assert!(outbox().view(&member, &minutes).newcomer_eviction.is_none());
+    assert!(
+        outbox()
+            .view(&open_room(&f, false), &minutes)
+            .newcomer_eviction
+            .is_none()
+    );
+}
+
+/// Pin every newcomer warning variant (`react`, `unreact`, `swap`, `delete`, `edit`) against
+/// what the room contract actually deletes when `contract_takes` applies the real delta.
+#[test]
+fn eviction_warnings_match_what_the_room_contract_actually_drops() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, true);
+    let second = f.message(&f.me, BASE - 30, RoomMessageBody::public("second".into()));
+    room.stored.room_state.recent_messages.messages.push(second);
+
+    let visible_texts = |state: &ChatRoomStateV1| -> Vec<String> {
+        crate::rooms::sponsor::visible_messages(state)
+            .filter(|m| m.message.author == f.me_id())
+            .filter_map(|m| state.recent_messages.effective_text(m))
+            .collect()
+    };
+    let apply = |room: &LiveRoom, action: Action| -> ChatRoomStateV1 {
+        let mut ob = outbox();
+        assert!(ob.command(room, action));
+        let delta = next(&mut ob, room, Instant::now()).expect("delta produced");
+        contract_takes(room, delta)
+    };
+
+    let view = outbox().view(&room, &minutes);
+    let ev = view.newcomer_eviction.as_ref().unwrap();
+    let theirs = key_of(&room, &f.owner);
+    let mine_keys: Vec<String> = view
+        .messages
+        .iter()
+        .filter(|m| m.author == view.me)
+        .map(|m| m.key.clone())
+        .collect();
+    assert_eq!(mine_keys.len(), 2);
+
+    // 1. Reacting at [first, second] warns and drops "first".
+    assert_eq!(
+        reaction_warning(ev.allowance, &ev.records, false, false),
+        Some(REACT_WARNING)
+    );
+    let after_react = apply(
+        &room,
+        Action::React {
+            target: theirs.clone(),
+            emoji: "👍".into(),
+        },
+    );
+    assert_eq!(visible_texts(&after_react), vec!["second".to_string()]);
+
+    // 2. At [second, 👍] (records [true, false], allowance 2):
+    //    - unreacting adds 1 record and drops "second" (UNREACT_WARNING);
+    //    - swapping adds 2 records and also drops "second" (REACT_SWAP_WARNING).
+    let mut reacted_room = room.clone();
+    reacted_room.stored.room_state = after_react;
+    let reacted_view = outbox().view(&reacted_room, &minutes);
+    let reacted_ev = reacted_view.newcomer_eviction.as_ref().unwrap();
+    assert_eq!(
+        reaction_warning(reacted_ev.allowance, &reacted_ev.records, true, true),
+        Some(UNREACT_WARNING)
+    );
+    let after_unreact = apply(
+        &reacted_room,
+        Action::React {
+            target: theirs.clone(),
+            emoji: "👍".into(),
+        },
+    );
+    assert!(visible_texts(&after_unreact).is_empty());
+
+    assert_eq!(
+        reaction_warning(reacted_ev.allowance, &reacted_ev.records, true, false),
+        Some(REACT_SWAP_WARNING)
+    );
+    let after_swap = apply(
+        &reacted_room,
+        Action::React {
+            target: theirs.clone(),
+            emoji: "🎉".into(),
+        },
+    );
+    assert!(visible_texts(&after_swap).is_empty());
+
+    // 3. At [👍, second] (records [false, true], allowance 2):
+    //    - unreacting adds 1 record (drops only 👍, keeps "second"): None;
+    //    - swapping adds 2 records (drops 👍 and "second"): REACT_SWAP_WARNING.
+    let mut react_then_vis = room.clone();
+    let owner_msg_id = react_then_vis.stored.room_state.recent_messages.messages[0].id();
+    react_then_vis
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .truncate(1);
+    react_then_vis
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .push(f.message(
+            &f.me,
+            BASE - 60,
+            RoomMessageBody::reaction(owner_msg_id, "👍".into()),
+        ));
+    react_then_vis
+        .stored
+        .room_state
+        .recent_messages
+        .messages
+        .push(f.message(&f.me, BASE - 30, RoomMessageBody::public("second".into())));
+    react_then_vis
+        .stored
+        .room_state
+        .recent_messages
+        .rebuild_actions_state();
+    let rtv_view = outbox().view(&react_then_vis, &minutes);
+    let rtv_ev = rtv_view.newcomer_eviction.as_ref().unwrap();
+    assert_eq!(
+        reaction_warning(rtv_ev.allowance, &rtv_ev.records, true, true),
+        None
+    );
+    let after_rtv_unreact = apply(
+        &react_then_vis,
+        Action::React {
+            target: theirs.clone(),
+            emoji: "👍".into(),
+        },
+    );
+    assert_eq!(
+        visible_texts(&after_rtv_unreact),
+        vec!["second".to_string()]
+    );
+
+    assert_eq!(
+        reaction_warning(rtv_ev.allowance, &rtv_ev.records, true, false),
+        Some(REACT_SWAP_WARNING)
+    );
+    let after_rtv_swap = apply(
+        &react_then_vis,
+        Action::React {
+            target: theirs,
+            emoji: "🎉".into(),
+        },
+    );
+    assert!(visible_texts(&after_rtv_swap).is_empty());
+
+    // 4. Deleting older ("first") leaves "second" (no extra eviction); deleting newer ("second")
+    //    evicts "first" too (delete_would_drop == true).
+    assert!(!delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[0]).copied()
+    ));
+    let after_del_old = apply(
+        &room,
+        Action::Delete {
+            target: mine_keys[0].clone(),
+        },
+    );
+    assert_eq!(visible_texts(&after_del_old), vec!["second".to_string()]);
+
+    assert!(delete_would_drop(
+        ev.allowance,
+        &ev.records,
+        ev.key_indices.get(&mine_keys[1]).copied()
+    ));
+    let after_del_new = apply(
+        &room,
+        Action::Delete {
+            target: mine_keys[1].clone(),
+        },
+    );
+    assert!(visible_texts(&after_del_new).is_empty());
+
+    // 5. Editing older ("first") drops itself (EDIT_SELF_WARNING); editing newer ("second") drops
+    //    "first" while keeping the edited "second" (EDIT_WARNING).
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[0]).copied()
+        ),
+        Some(EDIT_SELF_WARNING)
+    );
+    let after_edit_old = apply(
+        &room,
+        Action::Edit {
+            target: mine_keys[0].clone(),
+            text: "first edited".into(),
+        },
+    );
+    assert_eq!(visible_texts(&after_edit_old), vec!["second".to_string()]);
+
+    assert_eq!(
+        edit_warning(
+            ev.allowance,
+            &ev.records,
+            ev.key_indices.get(&mine_keys[1]).copied()
+        ),
+        Some(EDIT_WARNING)
+    );
+    let after_edit_new = apply(
+        &room,
+        Action::Edit {
+            target: mine_keys[1].clone(),
+            text: "second edited".into(),
+        },
+    );
+    assert_eq!(
+        visible_texts(&after_edit_new),
+        vec!["second edited".to_string()]
+    );
 }
 
 /// A newcomer is warned above the composer exactly when their next message would make the room

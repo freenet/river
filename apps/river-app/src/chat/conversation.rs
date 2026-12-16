@@ -1254,38 +1254,58 @@ pub(super) fn picker_overlay(chat: &Chat, room: &Room, p: &Palette, k: &Kit, lay
 
 fn picker(room: &Room, m: &Message, p: &Palette) -> El {
     let mine = room.own_reaction(&m.key);
-    let mut strip = row()
-        .key(format!("picker-{}", m.key))
-        .max_w(BODY_MAX_W)
-        .gap(2.0)
-        .padding(4.0)
-        .radius(10.0)
-        .fill(p.surface)
-        .border(1.0, p.line_strong)
-        .flex_wrap();
+    let banner = room.reaction_picker_eviction_warning(mine.is_some());
+    let mut strip = row().gap(2.0).flex_wrap();
     for (i, emoji) in QUICK_REACTIONS.iter().enumerate() {
         let (key, e) = (m.key.clone(), (*emoji).to_owned());
         let current = mine == Some(*emoji);
-        strip = strip.child(
-            row()
-                .key(format!("pick-{}-{i}", m.key))
-                .role("button")
-                .label(format!("React with {emoji}"))
-                .size(32.0, 32.0)
-                .radius(6.0)
-                .center()
-                .fill(if current {
-                    p.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(p.surface_hover)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut RiverApp| s.chat.react(&key, &e))
-                .child(label((*emoji).to_owned(), st::EMOJI, p.text)),
-        );
+        let mut btn = row()
+            .key(format!("pick-{}-{i}", m.key))
+            .role("button")
+            .label(format!("React with {emoji}"))
+            .size(32.0, 32.0)
+            .radius(6.0)
+            .center()
+            .fill(if current {
+                p.accent_soft
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.surface_hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut RiverApp| s.chat.react(&key, &e))
+            .child(label((*emoji).to_owned(), st::EMOJI, p.text));
+        if let Some(warn) = room.reaction_eviction_warning(mine.is_some(), current) {
+            btn = btn.help(warn);
+        }
+        strip = strip.child(btn);
     }
-    strip
+    if let Some(warn) = banner {
+        col()
+            .key(format!("picker-{}", m.key))
+            .max_w(BODY_MAX_W)
+            .gap(4.0)
+            .padding(6.0)
+            .radius(10.0)
+            .fill(p.surface)
+            .border(1.0, p.line_strong)
+            .child(strip)
+            .child(
+                label(warn.to_owned(), st::SMALL, p.warning_text)
+                    .key(format!("picker-eviction-warning-{}", m.key))
+                    .wrap()
+                    .w_full()
+                    .px(4.0),
+            )
+    } else {
+        strip
+            .key(format!("picker-{}", m.key))
+            .max_w(BODY_MAX_W)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(p.surface)
+            .border(1.0, p.line_strong)
+    }
 }
 
 /// Under a message of yours that the node has not taken: "Sending…", or why it was not sent
@@ -1446,11 +1466,20 @@ fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit
                     .map(|id| plan.shown_name(room, *id))
                     .collect::<Vec<_>>()
                     .join(", ");
-            let mut pill = row().help(if mine {
+            let own = room.own_reaction(&m.key);
+            let base_help = if mine {
                 format!("{names} (click to remove)")
             } else {
                 names
-            });
+            };
+            let pill_help = match can_react
+                .then(|| room.reaction_eviction_warning(own.is_some(), mine))
+                .flatten()
+            {
+                Some(warn) => format!("{base_help}. {warn}"),
+                None => base_help,
+            };
+            let mut pill = row().help(pill_help);
             if can_react {
                 let (key, e) = (m.key.clone(), r.emoji.clone());
                 pill = pill
@@ -1746,8 +1775,11 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     // A newcomer is told what the room keeps of their messages before it drops one, as the web
     // UI tells them above its composer.
     if can_send && let Some(note) = &room.newcomer_note {
-        // Before the note: the next send would drop their oldest message.
-        if let Some(warning) = &room.newcomer_send_warning {
+        // Before the note: the next send would drop their oldest message (when editing,
+        // `Mode::Edit` shows the edit-specific eviction warning in the mode bar instead).
+        if !matches!(chat.mode, Mode::Edit { .. })
+            && let Some(warning) = &room.newcomer_send_warning
+        {
             column = column.child(
                 label(warning.clone(), st::SMALL, p.warning_text)
                     .key("newcomer-send-warning")
@@ -2070,6 +2102,32 @@ fn notice(n: &Notice, p: &Palette) -> El {
         .child(choices)
 }
 
+/// Mode bar pairing a status line with a newcomer eviction warning below it.
+fn bar_with_warning(key: &str, text: String, warning_key: &str, warning: &str, p: &Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .gap(12.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(8.0)
+        .center_y()
+        .fill(p.surface)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(text, st::SMALL, p.text_secondary).truncate())
+                .child(
+                    label(warning.to_owned(), st::SMALL, p.warning_text)
+                        .key(warning_key.to_owned())
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+}
+
 /// Above the composer: what it is replying to, that it is editing, or the delete question.
 fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
     let bar = |key: &str, text: String| {
@@ -2104,21 +2162,34 @@ fn mode_bar(chat: &Chat, room: &Room, p: &Palette) -> Option<El> {
                 .unwrap_or_default();
             Some(bar("replying", format!("Replying to {who}: {what}")).child(cancel()))
         }
-        Mode::Edit { .. } => {
-            Some(bar("editing", "Editing your message. Send saves it.".to_owned()).child(cancel()))
+        Mode::Edit {
+            key: target_key, ..
+        } => {
+            let prompt = "Editing your message. Send saves it.".to_owned();
+            let row_el = match room.edit_eviction_warning(target_key) {
+                Some(warn) => bar_with_warning("editing", prompt, "edit-eviction-warning", warn, p),
+                None => bar("editing", prompt),
+            };
+            Some(row_el.child(cancel()))
         }
-        Mode::Delete(_) => Some(
-            bar(
-                "deleting",
-                "Delete this message for everyone in the room?".to_owned(),
+        Mode::Delete(target_key) => {
+            let prompt = "Delete this message for everyone in the room?".to_owned();
+            let row_el = match room.delete_eviction_warning(target_key) {
+                Some(warn) => {
+                    bar_with_warning("deleting", prompt, "delete-eviction-warning", warn, p)
+                }
+                None => bar("deleting", prompt),
+            };
+            Some(
+                row_el
+                    .child(text_button(
+                        "confirm-delete".to_owned(),
+                        "Delete",
+                        p.danger,
+                        |s| s.chat.confirm_delete(),
+                    ))
+                    .child(cancel()),
             )
-            .child(text_button(
-                "confirm-delete".to_owned(),
-                "Delete",
-                p.danger,
-                |s| s.chat.confirm_delete(),
-            ))
-            .child(cancel()),
-        ),
+        }
     }
 }

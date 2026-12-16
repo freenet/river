@@ -461,7 +461,7 @@ impl Outbox {
             .flatten()
             .filter(|e| e.author_vk == *author && matches!(e.state, PendingState::Signing))
             .flat_map(|e| e.messages.iter())
-            .map(|m| !m.message.content.is_action())
+            .map(|m| !m.message.content.is_action() && !m.message.content.is_event())
             .collect()
     }
 

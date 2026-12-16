@@ -1587,6 +1587,7 @@ struct NewcomerRow {
     /// What the row's "new" marker does for this reader: a label, or the
     /// one-click Sponsor control (freenet/river#1222).
     sponsor_mode: crate::components::conversation::newcomer_sponsor::MarkerMode,
+    latest_message: Option<river_core::room_state::message::MessageId>,
 }
 
 /// The rows whose name contains the search text (already lowercased); all of
@@ -1600,7 +1601,11 @@ fn filter_newcomer_rows(rows: Vec<NewcomerRow>, needle: &str) -> Vec<NewcomerRow
 /// The newcomers of the room as panel rows: the reader's own row first, then
 /// the room's order. Names come from the member info the newcomer signed; a
 /// newcomer who has not published one reads as an unknown member.
-fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -> Vec<NewcomerRow> {
+fn newcomer_rows(
+    room_data: &crate::room_data::RoomData,
+    owner: &VerifyingKey,
+    latest_messages: &HashMap<MemberId, river_core::room_state::message::MessageId>,
+) -> Vec<NewcomerRow> {
     use crate::components::conversation::{avatar, newcomer_ban};
     let state = &room_data.room_state;
     let newcomers = newcomer_ban::newcomers_of(state, owner);
@@ -1660,6 +1665,7 @@ fn newcomer_rows(room_data: &crate::room_data::RoomData, owner: &VerifyingKey) -
                 warning,
                 can_ban: ban.as_ref().is_some_and(|c| c.can_ban(n.id)),
                 sponsor_mode: sponsor.mode(n.id),
+                latest_message: latest_messages.get(&n.id).cloned(),
                 name,
             }
         })
@@ -1891,9 +1897,12 @@ pub fn MemberList() -> Element {
             return None;
         };
         let room_data = rooms_read.map.get(&room_owner)?;
+        let latest_messages =
+            newcomer_prompt::latest_visible_messages(&room_data.room_state.recent_messages);
         Some((
             room_owner,
-            newcomer_rows(room_data, &room_owner),
+            newcomer_rows(room_data, &room_owner, &latest_messages),
+            latest_messages,
             invitation_builder::invite_disabled(room_data),
             backup_hint_for(room_data),
         ))
@@ -1909,15 +1918,11 @@ pub fn MemberList() -> Element {
     // an invitation of theirs (the Invite button is dimmed and says when it works).
     // `backup_hint`: the line under Back up identity, from what an export of
     // this room would do (`None` when the dialog's refusal says it all).
-    let (newcomer_room, newcomer_list, self_newcomer, backup_hint): (
-        Option<VerifyingKey>,
-        Vec<NewcomerRow>,
-        bool,
-        Option<&'static str>,
-    ) = match newcomers {
-        Some((room, rows, me, hint)) => (Some(room), rows, me, hint),
-        None => (None, Vec::new(), false, None),
-    };
+    let (newcomer_room, newcomer_list, latest_messages, self_newcomer, backup_hint) =
+        match newcomers {
+            Some((room, rows, latest, me, hint)) => (Some(room), rows, latest, me, hint),
+            None => (None, Vec::new(), HashMap::new(), false, None),
+        };
     // The "N newcomers waiting" prompt lists every newcomer, whatever the search.
     let waiting = newcomer_prompt::waiting_rows(&newcomer_list);
     let newcomer_list = filter_newcomer_rows(newcomer_list, &needle);
@@ -2080,7 +2085,11 @@ pub fn MemberList() -> Element {
             // Newcomers waiting for a sponsor, for a reader who can sponsor
             // (freenet/river#1222). Above the list, so it is seen first.
             if let Some(room) = newcomer_room {
-                newcomer_prompt::NewcomerPrompt { room, rows: waiting }
+                newcomer_prompt::NewcomerPrompt {
+                    room,
+                    rows: waiting,
+                    latest_messages,
+                }
             }
 
             // Member list - scrollable independently
@@ -9225,7 +9234,7 @@ mod tests {
             in_runtime(|| {
                 let (mut room, owner) = room();
                 room.self_sk = Some(key(7));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(ids(&rows), vec![id(7), id(5), id(6)]);
                 assert!(rows[0].is_self && !rows[1].is_self && !rows[2].is_self);
                 assert!(rows
@@ -9243,12 +9252,12 @@ mod tests {
             in_runtime(|| {
                 let (mut room, owner) = room();
                 room.self_sk = Some(key(1));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert!(rows.iter().all(|r| r.can_ban && !r.is_self));
                 // The same owner, but this device holds only the public half.
                 room.self_sk = None;
                 room.self_vk = Some(key(1).verifying_key());
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(rows.len(), 3);
                 assert!(rows.iter().all(|r| !r.can_ban), "no key to sign with");
             });
@@ -9260,7 +9269,7 @@ mod tests {
                 let (mut room, owner) = room();
                 name(&mut room, 5, "Alice");
                 name(&mut room, 6, "Bob");
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 assert_eq!(rows.len(), 3);
                 assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "")), ids(&rows));
                 assert_eq!(ids(&filter_newcomer_rows(rows.clone(), "ali")), vec![id(5)]);
@@ -9279,7 +9288,7 @@ mod tests {
                 let (mut r, owner) = room();
                 name(&mut r, 5, "Ravon");
                 name(&mut r, 6, "RAV0N");
-                let rows = newcomer_rows(&r, &owner);
+                let rows = newcomer_rows(&r, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
                 let (a, b) = (by_id(5), by_id(6));
                 assert!(a.id_tag.is_some() && b.id_tag.is_some(), "symmetric");
@@ -9293,7 +9302,7 @@ mod tests {
                 let (mut r, owner) = room();
                 name(&mut r, 5, "nick"); // the owner is "Nick"
                 name(&mut r, 6, "Somebody");
-                let rows = newcomer_rows(&r, &owner);
+                let rows = newcomer_rows(&r, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row").clone();
                 assert!(by_id(5).id_tag.is_some(), "collides with the owner");
                 assert_eq!(by_id(6).id_tag, None);
@@ -9309,7 +9318,7 @@ mod tests {
                 name(&mut room, 5, "Nick"); // the owner's own nickname
                 name(&mut room, 6, "Somebody Else");
                 room.self_sk = Some(key(7));
-                let rows = newcomer_rows(&room, &owner);
+                let rows = newcomer_rows(&room, &owner, &HashMap::new());
                 let by_id = |n: u8| rows.iter().find(|r| r.id == id(n)).expect("row");
                 assert!(by_id(5).warning.is_some(), "named like the owner");
                 assert!(by_id(6).warning.is_none());

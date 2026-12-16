@@ -72,45 +72,283 @@ pub(crate) fn newcomer_note(allowance: usize) -> String {
 /// What sponsoring is, for the newcomer: who can do it, how, and what changes.
 /// Shown under the note. The desktop app says the same
 /// (`apps/river-app/src/rooms/outbox.rs`, `SPONSOR_EXPLAINER`).
-pub(crate) const SPONSOR_EXPLAINER: &str = "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
+pub(crate) const SPONSOR_EXPLAINER: &str = "A member can sponsor you in the members panel or by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
 
 /// The line above the composer when the next send would drop a message.
 pub(crate) const SEND_WARNING: &str = "Sending this will remove your oldest message.";
 
-/// Whether the newcomer's next send would make the room drop a message they can
-/// see. `records` are the author's records the room holds or is about to hold
-/// (sent, not yet applied), oldest first, each `true` when it is a visible text
-/// message and `false` for any other record: a reaction, an edit, a delete, a
-/// message already deleted. The room counts every record toward the allowance
-/// and trims the author's OLDEST ones (`ProvisionalScan::take`, which keeps the
-/// newest by `(time, id)`), so one more record evicts the oldest
-/// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
-/// newcomers, so there is no oldest message to name. The desktop app runs the
-/// same cases (`newcomer-warning-vectors.json`).
-pub(crate) fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
+/// Eviction warnings for reactions and message deletions.
+pub(crate) const REACT_WARNING: &str = "Reacting will remove your oldest message.";
+pub(crate) const UNREACT_WARNING: &str = "Removing your reaction will remove your oldest message.";
+pub(crate) const REACT_SWAP_WARNING: &str =
+    "Changing your reaction will remove your oldest message.";
+pub(crate) const REACT_CHANGE_OR_REMOVE_WARNING: &str =
+    "Changing or removing your reaction will remove your oldest message.";
+pub(crate) const DELETE_WARNING: &str = "Deleting this will also remove your oldest message.";
+pub(crate) const EDIT_WARNING: &str = "Editing this will remove your oldest message.";
+pub(crate) const EDIT_SELF_WARNING: &str = "Editing this will remove this message.";
+pub(crate) const EDIT_SELF_AND_OTHER_WARNING: &str =
+    "Editing this will remove this message and another.";
+
+/// Allowance, ordered record visibility flags (`true` for visible non-event text),
+/// and held message indices for a provisional newcomer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NewcomerEviction {
+    pub(crate) allowance: usize,
+    pub(crate) records: Vec<bool>,
+    pub(crate) key_indices: HashMap<MessageId, usize>,
+}
+
+impl NewcomerEviction {
+    pub(crate) fn reaction_warning(
+        &self,
+        has_existing: bool,
+        same_emoji: bool,
+    ) -> Option<&'static str> {
+        reaction_warning(self.allowance, &self.records, has_existing, same_emoji)
+    }
+
+    pub(crate) fn reaction_picker_warning(&self, has_existing: bool) -> Option<&'static str> {
+        reaction_picker_warning(self.allowance, &self.records, has_existing)
+    }
+
+    /// Aggregate chip-bar warning across all chips on a message row (touch devices).
+    pub(crate) fn chip_bar_warning<I>(
+        &self,
+        has_existing: bool,
+        chip_is_mine: I,
+    ) -> Option<&'static str>
+    where
+        I: IntoIterator<Item = bool>,
+    {
+        let mut warning: Option<&'static str> = None;
+        for mine in chip_is_mine {
+            if let Some(w) = self.reaction_warning(has_existing, mine) {
+                warning = Some(match warning {
+                    None => w,
+                    Some(prev) if prev == w => prev,
+                    Some(_) => REACT_CHANGE_OR_REMOVE_WARNING,
+                });
+            }
+        }
+        warning
+    }
+
+    pub(crate) fn delete_warning(&self, id: &MessageId) -> Option<&'static str> {
+        let idx = self.key_indices.get(id).copied();
+        delete_would_drop(self.allowance, &self.records, idx).then_some(DELETE_WARNING)
+    }
+
+    pub(crate) fn edit_warning(&self, id: &MessageId) -> Option<&'static str> {
+        let idx = self.key_indices.get(id).copied();
+        edit_warning(self.allowance, &self.records, idx)
+    }
+}
+
+/// Whether adding `added` records of the newcomer's own would evict at least one
+/// visible text message (`true` in `records`, oldest first).
+pub(crate) fn records_would_drop(allowance: usize, records: &[bool], added: usize) -> bool {
+    if allowance == 0 || added == 0 {
+        return false;
+    }
+    let evicted = (records.len() + added).saturating_sub(allowance);
+    records[..evicted.min(records.len())].iter().any(|v| *v)
+}
+
+/// Exact eviction warning for a single reaction button or chip.
+pub(crate) fn reaction_warning(
+    allowance: usize,
+    records: &[bool],
+    has_existing: bool,
+    same_emoji: bool,
+) -> Option<&'static str> {
+    let (added, msg) = match (has_existing, same_emoji) {
+        (false, _) => (1, REACT_WARNING),
+        (true, true) => (1, UNREACT_WARNING),
+        (true, false) => (2, REACT_SWAP_WARNING),
+    };
+    records_would_drop(allowance, records, added).then_some(msg)
+}
+
+/// Banner warning for an open reaction palette (desktop picker or mobile sheet).
+pub(crate) fn reaction_picker_warning(
+    allowance: usize,
+    records: &[bool],
+    has_existing: bool,
+) -> Option<&'static str> {
+    if !has_existing {
+        return records_would_drop(allowance, records, 1).then_some(REACT_WARNING);
+    }
+    if records_would_drop(allowance, records, 1) {
+        Some(REACT_CHANGE_OR_REMOVE_WARNING)
+    } else if records_would_drop(allowance, records, 2) {
+        Some(REACT_SWAP_WARNING)
+    } else {
+        None
+    }
+}
+
+/// Whether deleting the record at `delete_index` (if held) would also evict another
+/// visible message of the newcomer's.
+pub(crate) fn delete_would_drop(
+    allowance: usize,
+    records: &[bool],
+    delete_index: Option<usize>,
+) -> bool {
     if allowance == 0 {
         return false;
     }
     let evicted = (records.len() + 1).saturating_sub(allowance);
-    records[..evicted.min(records.len())].iter().any(|v| *v)
+    records[..evicted.min(records.len())]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != delete_index)
 }
 
-/// `me`'s records in `messages`, oldest first by the room's own order, each
-/// `true` when it is a visible text message, then `pending` (records signed or
-/// being signed here that the room does not hold yet, in the order made).
-pub(crate) fn own_records(messages: &MessagesV1, me: MemberId, pending: &[bool]) -> Vec<bool> {
+/// Eviction warning for editing the record at `edit_index` (if held).
+pub(crate) fn edit_warning(
+    allowance: usize,
+    records: &[bool],
+    edit_index: Option<usize>,
+) -> Option<&'static str> {
+    if allowance == 0 {
+        return None;
+    }
+    let evicted = (records.len() + 1)
+        .saturating_sub(allowance)
+        .min(records.len());
+    let evicts_self = edit_index.is_some_and(|idx| idx < evicted && records[idx]);
+    let evicts_other = records[..evicted]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != edit_index);
+    match (evicts_self, evicts_other) {
+        (false, false) => None,
+        (false, true) => Some(EDIT_WARNING),
+        (true, false) => Some(EDIT_SELF_WARNING),
+        (true, true) => Some(EDIT_SELF_AND_OTHER_WARNING),
+    }
+}
+
+pub(crate) fn own_eviction_of(
+    allowance: usize,
+    messages: &MessagesV1,
+    me: MemberId,
+    pending: &[bool],
+) -> NewcomerEviction {
     let mut held: Vec<_> = messages
         .messages
         .iter()
         .filter(|m| m.message.author == me)
         .collect();
     held.sort_by_key(|m| m.order_key());
-    let mut records: Vec<bool> = held
-        .into_iter()
-        .map(|m| !m.message.content.is_action() && !messages.is_deleted(&m.id()))
-        .collect();
+    let mut records = Vec::with_capacity(held.len() + pending.len());
+    let mut key_indices = HashMap::new();
+    for (idx, m) in held.into_iter().enumerate() {
+        let id = m.id();
+        // Events (`join_event`, etc.) count toward the author's cap like actions,
+        // but are not visible text messages and must not trigger eviction warnings.
+        let visible = !m.message.content.is_action()
+            && !m.message.content.is_event()
+            && !messages.is_deleted(&id);
+        if visible {
+            key_indices.insert(id, idx);
+        }
+        records.push(visible);
+    }
     records.extend_from_slice(pending);
-    records
+    NewcomerEviction {
+        allowance,
+        records,
+        key_indices,
+    }
+}
+
+/// Whether the newcomer's next send would make the room drop a message they can
+/// see. `records` are the author's records the room holds or is about to hold
+/// (sent, not yet applied), oldest first, each `true` when it is a visible text
+/// message and `false` for any other record: a reaction, an edit, a delete, an
+/// event, a message already deleted. The room counts every record toward the
+/// allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
+/// keeps the newest by `(time, id)`), so one more record evicts the oldest
+/// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
+/// newcomers, so there is no oldest message to name. The desktop app runs the
+/// same cases (`newcomer-warning-vectors.json`).
+pub(crate) fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
+    records_would_drop(allowance, records, 1)
+}
+
+/// `me`'s records in `messages`, oldest first by the room's own order, each
+/// `true` when it is a visible text message, then `pending` (records signed or
+/// being signed here that the room does not hold yet, in the order made).
+pub(crate) fn own_records(messages: &MessagesV1, me: MemberId, pending: &[bool]) -> Vec<bool> {
+    own_eviction_of(0, messages, me, pending).records
+}
+
+/// For a provisional newcomer who can currently participate in `room_data`,
+/// their allowance, held records, and held message indices including pending
+/// outbox records for this device.
+pub(super) fn provisional_records(
+    room_key: &VerifyingKey,
+    room_data: &crate::room_data::RoomData,
+    outbox: Option<&super::outbox::Outbox>,
+) -> Option<NewcomerEviction> {
+    if !room_data.is_self_provisional()
+        || room_data.can_participate().is_err()
+        || room_data.missing_room_secret()
+    {
+        return None;
+    }
+    let allowance_now = allowance(&room_data.room_state.configuration.configuration)?;
+    let me = room_data.self_member_id()?;
+    let pending = match (outbox, room_data.self_verifying_key()) {
+        (Some(outbox), Some(author)) => outbox.pending_records(room_key, &author),
+        _ => Vec::new(),
+    };
+    Some(own_eviction_of(
+        allowance_now,
+        &room_data.room_state.recent_messages,
+        me,
+        &pending,
+    ))
+}
+
+/// Eviction warning shown in the delete confirmation modal when deleting
+/// `message_id` as a provisional newcomer would also evict another visible
+/// message of theirs.
+#[component]
+pub(super) fn DeleteEvictionWarning(room: VerifyingKey, message_id: MessageId) -> Element {
+    crate::util::signal_guard::anchor();
+    let warn = match ROOMS.try_read() {
+        Ok(rooms) => match rooms.map.get(&room) {
+            Some(r) if r.is_self_provisional() => {
+                let outbox = match OUTBOX.try_read() {
+                    Ok(outbox) => Some(outbox),
+                    Err(_) => {
+                        crate::util::signal_guard::schedule_nudge();
+                        None
+                    }
+                };
+                provisional_records(&room, r, outbox.as_deref())
+                    .and_then(|ev| ev.delete_warning(&message_id))
+            }
+            _ => None,
+        },
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            None
+        }
+    };
+    let Some(warn) = warn else {
+        return rsx! {};
+    };
+    rsx! {
+        p {
+            "data-testid": "delete-eviction-warning",
+            class: "text-warning-text text-[13px] font-medium mb-4",
+            "{warn}"
+        }
+    }
 }
 
 /// Shown beside a message of the reader's own that the room no longer keeps.
@@ -568,28 +806,154 @@ mod tests {
     fn the_shared_vectors_hold_here() {
         let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
         assert_eq!(v["warning"], SEND_WARNING);
+        assert_eq!(v["react_warning"], REACT_WARNING);
+        assert_eq!(v["unreact_warning"], UNREACT_WARNING);
+        assert_eq!(v["react_swap_warning"], REACT_SWAP_WARNING);
+        assert_eq!(
+            v["react_change_or_remove_warning"],
+            REACT_CHANGE_OR_REMOVE_WARNING
+        );
+        assert_eq!(v["delete_warning"], DELETE_WARNING);
+        assert_eq!(v["edit_warning"], EDIT_WARNING);
+        assert_eq!(v["edit_self_warning"], EDIT_SELF_WARNING);
+        assert_eq!(
+            v["edit_self_and_other_warning"],
+            EDIT_SELF_AND_OTHER_WARNING
+        );
         assert_eq!(v["explainer"], SPONSOR_EXPLAINER);
+        let parse_records = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
         let cases = v["cases"].as_array().unwrap();
         assert!(cases.len() >= 10, "the vectors went vacuous");
         for c in cases {
             let allowance = c["allowance"].as_u64().unwrap() as usize;
-            let records: Vec<bool> = c["records"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .map(|ch| ch == 't')
-                .collect();
+            let records = parse_records(c["records"].as_str().unwrap());
             assert_eq!(
                 send_would_drop(allowance, &records),
                 c["warn"].as_bool().unwrap(),
                 "{c}"
             );
         }
+        let reaction_cases = v["reaction_cases"].as_array().unwrap();
+        assert!(reaction_cases.len() >= 10, "reaction_cases went vacuous");
+        for c in reaction_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let has_existing = c["has_existing"].as_bool().unwrap();
+            let same_emoji = c["same_emoji"].as_bool().unwrap();
+            let got = reaction_warning(allowance, &records, has_existing, same_emoji);
+            let want_warn = c["warn"].as_bool().unwrap();
+            assert_eq!(got.is_some(), want_warn, "{c}");
+            if let Some(key) = c["kind"].as_str() {
+                assert_eq!(got, v[key].as_str(), "{c}");
+            }
+        }
+        let picker_cases = v["picker_cases"].as_array().unwrap();
+        assert!(picker_cases.len() >= 8, "picker_cases went vacuous");
+        for c in picker_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let has_existing = c["has_existing"].as_bool().unwrap();
+            let got = reaction_picker_warning(allowance, &records, has_existing);
+            assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+        }
+        let delete_cases = v["delete_cases"].as_array().unwrap();
+        assert!(delete_cases.len() >= 8, "delete_cases went vacuous");
+        for c in delete_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let idx = c["delete_index"].as_u64().map(|n| n as usize);
+            assert_eq!(
+                super::delete_would_drop(allowance, &records, idx),
+                c["warn"].as_bool().unwrap(),
+                "{c}"
+            );
+        }
+        let edit_cases = v["edit_cases"].as_array().unwrap();
+        assert!(edit_cases.len() >= 8, "edit_cases went vacuous");
+        for c in edit_cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let records = parse_records(c["records"].as_str().unwrap());
+            let idx = c["edit_index"].as_u64().map(|n| n as usize);
+            let got = edit_warning(allowance, &records, idx);
+            assert_eq!(got, c["kind"].as_str().and_then(|k| v[k].as_str()), "{c}");
+        }
+    }
+
+    #[test]
+    fn reaction_picker_banner_distinguishes_swap_only_from_change_or_remove() {
+        // No existing reaction on the message: reacting adds 1 record.
+        assert_eq!(reaction_picker_warning(2, &[true], false), None);
+        assert_eq!(
+            reaction_picker_warning(2, &[true, true], false),
+            Some(REACT_WARNING)
+        );
+        // Existing reaction on the message, oldest record is reaction (x) then text (t):
+        // removing adds 1 (evicts x, keeps t), changing adds 2 (evicts x and t).
+        assert_eq!(
+            reaction_picker_warning(2, &[false, true], true),
+            Some(REACT_SWAP_WARNING)
+        );
+        // Existing reaction on the message, oldest record is text (t) then reaction (x):
+        // under allowance 2, even removing adds 1 and evicts t.
+        assert_eq!(
+            reaction_picker_warning(2, &[true, false], true),
+            Some(REACT_CHANGE_OR_REMOVE_WARNING)
+        );
+        // Under allowance 3 with [t, x]: removing (1) keeps 3, changing (2) evicts t.
+        assert_eq!(
+            reaction_picker_warning(3, &[true, false], true),
+            Some(REACT_SWAP_WARNING)
+        );
+    }
+
+    #[test]
+    fn delete_and_edit_warnings_distinguish_target_and_exclude_join_events() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let joined = message_with(&sk, me, 1, RoomMessageBody::join_event());
+        let only = message(&sk, me, 2, "only");
+        let with_event = MessagesV1 {
+            messages: vec![joined, only.clone()],
+            ..Default::default()
+        };
+        let ev_event = own_eviction_of(2, &with_event, me, &[]);
+        assert_eq!(ev_event.records, vec![false, true]);
+        assert!(!send_would_drop(ev_event.allowance, &ev_event.records));
+        assert_eq!(ev_event.delete_warning(&only.id()), None);
+        assert_eq!(ev_event.edit_warning(&only.id()), None);
+
+        let first = message(&sk, me, 1, "first");
+        let second = message(&sk, me, 2, "second");
+        let messages = MessagesV1 {
+            messages: vec![first.clone(), second.clone()],
+            ..Default::default()
+        };
+        let ev = own_eviction_of(2, &messages, me, &[]);
+        assert_eq!(ev.records, vec![true, true]);
+        // Deleting the oldest (first) leaves [second, delete_record]: second stays visible.
+        assert_eq!(ev.delete_warning(&first.id()), None);
+        // Deleting the newer (second) adds a delete record and evicts first too.
+        assert_eq!(ev.delete_warning(&second.id()), Some(DELETE_WARNING));
+        // Editing the oldest (first) adds an edit record and evicts first itself.
+        assert_eq!(ev.edit_warning(&first.id()), Some(EDIT_SELF_WARNING));
+        // Editing the newer (second) adds an edit record and evicts first.
+        assert_eq!(ev.edit_warning(&second.id()), Some(EDIT_WARNING));
     }
 
     #[test]
     fn the_wording_is_in_plain_words() {
-        for text in [SEND_WARNING, SPONSOR_EXPLAINER] {
+        for text in [
+            SEND_WARNING,
+            REACT_WARNING,
+            UNREACT_WARNING,
+            REACT_SWAP_WARNING,
+            REACT_CHANGE_OR_REMOVE_WARNING,
+            DELETE_WARNING,
+            EDIT_WARNING,
+            EDIT_SELF_WARNING,
+            EDIT_SELF_AND_OTHER_WARNING,
+            SPONSOR_EXPLAINER,
+        ] {
             assert!(!text.contains('\u{2014}'), "{text}: no em-dash");
         }
     }
@@ -761,13 +1125,57 @@ mod tests {
                 "x".into(),
             ))],
         );
+        outbox.enqueue(
+            room_vk,
+            PendingKind::Action {
+                label: "join",
+                effects: vec![],
+            },
+            sk.verifying_key(),
+            vec![mk(RoomMessageBody::join_event())],
+        );
         assert_eq!(
             outbox.pending_records(&room_vk, &sk.verifying_key()),
-            vec![true, false]
+            vec![true, false, false]
         );
         assert!(outbox
             .pending_records(&room_vk, &other_sk.verifying_key())
             .is_empty());
+    }
+
+    #[test]
+    fn chip_bar_warning_aggregates_mixed_and_uniform_chip_outcomes() {
+        // At [true] under allowance 2: tapping own chip unreacts (no drop), tapping other swaps (+2, drops).
+        let one_msg = NewcomerEviction {
+            allowance: 2,
+            records: vec![true],
+            key_indices: HashMap::new(),
+        };
+        assert_eq!(
+            one_msg.chip_bar_warning(true, [true, false]),
+            Some(REACT_SWAP_WARNING)
+        );
+        assert_eq!(one_msg.chip_bar_warning(true, [true]), None);
+
+        // At [true, true] under allowance 2: own chip unreacts (UNREACT_WARNING), other swaps (REACT_SWAP_WARNING).
+        let at_cap = NewcomerEviction {
+            allowance: 2,
+            records: vec![true, true],
+            key_indices: HashMap::new(),
+        };
+        assert_eq!(at_cap.chip_bar_warning(true, [true]), Some(UNREACT_WARNING));
+        assert_eq!(
+            at_cap.chip_bar_warning(true, [false]),
+            Some(REACT_SWAP_WARNING)
+        );
+        assert_eq!(
+            at_cap.chip_bar_warning(true, [true, false]),
+            Some(REACT_CHANGE_OR_REMOVE_WARNING)
+        );
+        assert_eq!(
+            at_cap.chip_bar_warning(false, [false, false]),
+            Some(REACT_WARNING)
+        );
     }
 
     #[test]

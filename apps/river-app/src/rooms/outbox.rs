@@ -4945,14 +4945,14 @@ impl Outbox {
         // Retry, and retrying sends it. The web client skips failed entries because it drops
         // them from view; the difference only shows while a send has failed and not been
         // retried or discarded.
-        let mut own: Option<Vec<bool>> = None;
+        let mut own_ev: Option<crate::chat::model::NewcomerEviction> = None;
         let mut view = if self.entries.iter().any(|e| e.room == room.stored.owner_vk) {
             let (shown, rows, notices, own_nickname, config_pending, deputy_changes, rotation) =
                 self.overlay(room);
             if asked.is_some() {
                 basis = Some(shown.clone());
             }
-            own = Some(own_records(&shown));
+            own_ev = own_eviction(&shown);
             let mut view = shown.view(minutes);
             for m in &mut view.messages {
                 m.pending = rows.get(&m.key).cloned();
@@ -4989,6 +4989,18 @@ impl Outbox {
                 continue;
             }
             let full_id = target.0.0;
+            let latest_message = view
+                .newcomers
+                .iter()
+                .find(|n| n.full_id == full_id)
+                .and_then(|n| n.latest_message)
+                .or_else(|| {
+                    let author_id = view.member_by_full_id(full_id)?.id;
+                    view.messages
+                        .iter()
+                        .rfind(|m| m.author == author_id)
+                        .map(|m| m.id)
+                });
             view.newcomers.retain(|n| n.full_id != full_id);
             view.newcomers.push(Newcomer {
                 uid: target.to_string(),
@@ -5003,6 +5015,7 @@ impl Outbox {
                     failed: e.trouble().map(str::to_owned),
                     retry: e.retryable(),
                 }),
+                latest_message,
             });
         }
         // What banning the member the viewer asked about does to the other bans, as it will be
@@ -5046,12 +5059,12 @@ impl Outbox {
         view.newcomer_note = (participation(room) == Err(Blocked::Newcomer))
             .then(|| newcomer_note(&room.stored.room_state.configuration.configuration))
             .flatten();
-        view.newcomer_send_warning = view.newcomer_note.as_ref().and_then(|_| {
-            let records = own.unwrap_or_else(|| own_records(room));
-            newcomer_send_warning(
-                &room.stored.room_state.configuration.configuration,
-                &records,
-            )
+        view.newcomer_eviction = view
+            .newcomer_note
+            .as_ref()
+            .and_then(|_| own_ev.or_else(|| own_eviction(room)));
+        view.newcomer_send_warning = view.newcomer_eviction.as_ref().and_then(|ev| {
+            send_would_drop(ev.allowance, &ev.records).then(|| SEND_WARNING.to_owned())
         });
         view.newcomer_cannot_invite = cannot_invite_as_newcomer(room);
         // A change to your deputies is a change to your record: the room must take it, and it
@@ -5138,30 +5151,156 @@ pub fn newcomer_note(
 
 /// What sponsoring is, for the newcomer: who can do it, how, and what changes. Word for word the
 /// web UI's `newcomer_limit::SPONSOR_EXPLAINER`, shown under the note.
-pub const SPONSOR_EXPLAINER: &str = "A member can sponsor you by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
+pub const SPONSOR_EXPLAINER: &str = "A member can sponsor you in the members panel or by clicking the \"new\" tag next to your name. Once sponsored, you can post freely, invite people and back up your identity.";
 
 /// What a newcomer is told above the composer when their next message would make the room drop
 /// a message they can see. Word for word the web UI's `newcomer_limit::SEND_WARNING`.
 pub const SEND_WARNING: &str = "Sending this will remove your oldest message.";
 
-/// The viewer's own records in `room`, oldest first by the room's order, each `true` for a
-/// visible text message and `false` for any other record (a reaction, an edit, a delete, a
-/// message already deleted). The room counts every record toward a newcomer's allowance.
-pub fn own_records(room: &LiveRoom) -> Vec<bool> {
-    let Some(vk) = room.stored.self_verifying_key() else {
-        return Vec::new();
+/// Eviction warnings for reactions and message deletions.
+pub const REACT_WARNING: &str = "Reacting will remove your oldest message.";
+pub const UNREACT_WARNING: &str = "Removing your reaction will remove your oldest message.";
+pub const REACT_SWAP_WARNING: &str = "Changing your reaction will remove your oldest message.";
+pub const REACT_CHANGE_OR_REMOVE_WARNING: &str =
+    "Changing or removing your reaction will remove your oldest message.";
+pub const DELETE_WARNING: &str = "Deleting this will also remove your oldest message.";
+pub const EDIT_WARNING: &str = "Editing this will remove your oldest message.";
+pub const EDIT_SELF_WARNING: &str = "Editing this will remove this message.";
+pub const EDIT_SELF_AND_OTHER_WARNING: &str = "Editing this will remove this message and another.";
+
+/// Whether adding `added` records of the newcomer's own would evict at least one visible text
+/// message (`true` in `records`, oldest first).
+pub fn records_would_drop(allowance: usize, records: &[bool], added: usize) -> bool {
+    if allowance == 0 || added == 0 {
+        return false;
+    }
+    let evicted = (records.len() + added).saturating_sub(allowance);
+    records[..evicted.min(records.len())].iter().any(|v| *v)
+}
+
+/// Exact eviction warning for a single reaction button or pill.
+pub fn reaction_warning(
+    allowance: usize,
+    records: &[bool],
+    has_existing: bool,
+    same_emoji: bool,
+) -> Option<&'static str> {
+    let (added, msg) = match (has_existing, same_emoji) {
+        (false, _) => (1, REACT_WARNING),
+        (true, true) => (1, UNREACT_WARNING),
+        (true, false) => (2, REACT_SWAP_WARNING),
     };
-    let me = MemberId::from(&vk);
-    let messages = &room.stored.room_state.recent_messages;
+    records_would_drop(allowance, records, added).then_some(msg)
+}
+
+/// Banner warning for an open reaction picker on one message.
+pub fn reaction_picker_warning(
+    allowance: usize,
+    records: &[bool],
+    has_existing: bool,
+) -> Option<&'static str> {
+    if !has_existing {
+        return records_would_drop(allowance, records, 1).then_some(REACT_WARNING);
+    }
+    if records_would_drop(allowance, records, 1) {
+        Some(REACT_CHANGE_OR_REMOVE_WARNING)
+    } else if records_would_drop(allowance, records, 2) {
+        Some(REACT_SWAP_WARNING)
+    } else {
+        None
+    }
+}
+
+/// Whether deleting the record at `delete_index` (if held) would also evict another visible
+/// message of the newcomer's.
+pub fn delete_would_drop(allowance: usize, records: &[bool], delete_index: Option<usize>) -> bool {
+    if allowance == 0 {
+        return false;
+    }
+    let evicted = (records.len() + 1).saturating_sub(allowance);
+    records[..evicted.min(records.len())]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != delete_index)
+}
+
+/// Eviction warning for editing the record at `edit_index` (if held).
+pub fn edit_warning(
+    allowance: usize,
+    records: &[bool],
+    edit_index: Option<usize>,
+) -> Option<&'static str> {
+    if allowance == 0 {
+        return None;
+    }
+    let evicted = (records.len() + 1)
+        .saturating_sub(allowance)
+        .min(records.len());
+    let evicts_self = edit_index.is_some_and(|idx| idx < evicted && records[idx]);
+    let evicts_other = records[..evicted]
+        .iter()
+        .enumerate()
+        .any(|(i, v)| *v && Some(i) != edit_index);
+    match (evicts_self, evicts_other) {
+        (false, false) => None,
+        (false, true) => Some(EDIT_WARNING),
+        (true, false) => Some(EDIT_SELF_WARNING),
+        (true, true) => Some(EDIT_SELF_AND_OTHER_WARNING),
+    }
+}
+
+fn own_records_in(
+    messages: &river_core::room_state::message::MessagesV1,
+    me: MemberId,
+) -> (Vec<bool>, std::collections::HashMap<String, usize>) {
     let mut mine: Vec<_> = messages
         .messages
         .iter()
         .filter(|m| m.message.author == me)
         .collect();
     mine.sort_by_key(|m| m.order_key());
-    mine.into_iter()
-        .map(|m| !m.message.content.is_action() && !messages.is_deleted(&m.id()))
-        .collect()
+    let mut records = Vec::with_capacity(mine.len());
+    let mut key_indices = std::collections::HashMap::new();
+    for (idx, m) in mine.into_iter().enumerate() {
+        let id = m.id();
+        // Events (`join_event`, etc.) count toward the author's cap like actions,
+        // but are not visible text messages and must not trigger eviction warnings.
+        let visible = !m.message.content.is_action()
+            && !m.message.content.is_event()
+            && !messages.is_deleted(&id);
+        if visible {
+            key_indices.insert(super::room::message_key(&id), idx);
+        }
+        records.push(visible);
+    }
+    (records, key_indices)
+}
+
+/// The viewer's newcomer allowance, ordered record flags, and visible message key indices.
+pub fn own_eviction(room: &LiveRoom) -> Option<crate::chat::model::NewcomerEviction> {
+    let config = &room.stored.room_state.configuration.configuration;
+    let allowance = config.public_admission.as_ref().map(|p| {
+        p.quota(config.max_recent_messages)
+            .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR)
+    })?;
+    let vk = room.stored.self_verifying_key()?;
+    let me = MemberId::from(&vk);
+    let (records, key_indices) = own_records_in(&room.stored.room_state.recent_messages, me);
+    Some(crate::chat::model::NewcomerEviction {
+        allowance,
+        records,
+        key_indices,
+    })
+}
+
+/// The viewer's own records in `room`, oldest first by the room's order, each `true` for a
+/// visible text message and `false` for any other record (a reaction, an edit, a delete, an
+/// event, a message already deleted). The room counts every record toward a newcomer's allowance.
+pub fn own_records(room: &LiveRoom) -> Vec<bool> {
+    let Some(vk) = room.stored.self_verifying_key() else {
+        return Vec::new();
+    };
+    own_records_in(&room.stored.room_state.recent_messages, MemberId::from(&vk)).0
 }
 
 /// Whether a newcomer's next record would make the room drop a message they can see. The room
@@ -5170,25 +5309,7 @@ pub fn own_records(room: &LiveRoom) -> Vec<bool> {
 /// `records.len() + 1 - allowance`. Shared with the web UI through
 /// `ui/src/components/conversation/newcomer-warning-vectors.json`, which both run.
 pub fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
-    if allowance == 0 {
-        return false;
-    }
-    let evicted = (records.len() + 1).saturating_sub(allowance);
-    records[..evicted.min(records.len())].iter().any(|v| *v)
-}
-
-/// The warning above the composer, for a newcomer whose `records` (see [`own_records`]) are
-/// held under `config`. `None` when the next send drops nothing they can see, or the room has
-/// no open admission.
-pub fn newcomer_send_warning(
-    config: &river_core::room_state::configuration::Configuration,
-    records: &[bool],
-) -> Option<String> {
-    let allowance = config.public_admission.as_ref().map(|p| {
-        p.quota(config.max_recent_messages)
-            .min(river_core::room_state::provisional::PROVISIONAL_MESSAGES_PER_AUTHOR)
-    })?;
-    send_would_drop(allowance, records).then(|| SEND_WARNING.to_owned())
+    records_would_drop(allowance, records, 1)
 }
 
 /// Whether the room would refuse an invitation from the viewer because they are a newcomer

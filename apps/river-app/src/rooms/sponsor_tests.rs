@@ -422,3 +422,91 @@ fn a_sponsorship_taken_after_another_members_landed_does_not_claim_it() {
     assert!(o.is_empty());
     assert!(o.view(&room, &minutes).newcomers.is_empty());
 }
+
+#[test]
+fn newcomers_carry_latest_visible_message_and_keep_it_while_sponsoring() {
+    let w = World::new();
+    let mut state = open_state(&w, 200);
+    let n = newcomer();
+    // Add a newer visible text message and a join event for Nell.
+    let newer =
+        w.f.message(&n, 250, RoomMessageBody::public("second".into()));
+    state.recent_messages.messages.push(newer);
+    state
+        .recent_messages
+        .messages
+        .push(w.f.message(&n, 260, RoomMessageBody::join_event()));
+    // Add a second newcomer "Quill" whose only record is a reaction (no visible message).
+    let quill = k(41);
+    state
+        .provisional
+        .entries
+        .push(AuthorizedProvisionalMember::new(
+            &w.owner().verifying_key(),
+            ProvisionalMember {
+                member_vk: quill.verifying_key(),
+                evidence: AdmissionEvidence::Pow { nonce: 0 },
+            },
+            &quill,
+        ));
+    state
+        .member_info
+        .member_info
+        .push(AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo::new_public(id(&quill), 0, "Quill".into()),
+            &quill,
+        ));
+    let target_id = state.recent_messages.messages[0].id();
+    state.recent_messages.messages.push(w.f.message(
+        &quill,
+        270,
+        RoomMessageBody::reaction(target_id, "👍".into()),
+    ));
+
+    let room = w.room(state.clone(), w.owner());
+    let mut o = outbox();
+    let view = o.view(&room, &minutes);
+    let nell = view.newcomer(id(&n).0.0).expect("Nell listed");
+    let newest_shown = view
+        .messages
+        .iter()
+        .rfind(|m| m.text == "second")
+        .expect("second message shown")
+        .id;
+    assert_eq!(nell.latest_message, Some(newest_shown));
+    let quill_row = view.newcomer(id(&quill).0.0).expect("Quill listed");
+    assert_eq!(quill_row.latest_message, None);
+
+    // While sponsoring Nell is in flight, her waiting entry keeps latest_message.
+    assert!(o.command(&room, sponsor(&n)));
+    let view_pending = o.view(&room, &minutes);
+    let nell_pending = view_pending
+        .newcomer(id(&n).0.0)
+        .expect("Nell still shown while sponsoring");
+    assert_eq!(nell_pending.latest_message, Some(newest_shown));
+
+    // Deleting Nell's only visible message drops latest_message to None.
+    let del_target = state
+        .recent_messages
+        .messages
+        .iter()
+        .rfind(|m| m.message.author == id(&n) && !m.message.content.is_event())
+        .expect("Nell's visible message in state")
+        .id();
+    let mut deleted_state = state.clone();
+    deleted_state
+        .recent_messages
+        .messages
+        .retain(|m| m.message.author != id(&n) || m.message.content.is_event());
+    deleted_state.recent_messages.messages.push(w.f.message(
+        &n,
+        280,
+        RoomMessageBody::delete(del_target),
+    ));
+    let deleted_room = w.room(deleted_state, w.owner());
+    let deleted_view = outbox().view(&deleted_room, &minutes);
+    let nell_after = deleted_view
+        .newcomer(id(&n).0.0)
+        .expect("Nell still listed via join event");
+    assert_eq!(nell_after.latest_message, None);
+}
