@@ -1018,8 +1018,28 @@ impl Work {
         private: bool,
         anyone_can_join: bool,
     ) {
+        self.create_with_options(name, nickname, private, anyone_can_join, false);
+    }
+
+    /// [`Work::create_with`], also marking the room `listed` in Discover when `list_in_discover`
+    /// is set (`anyone_can_join && !private`).
+    pub fn create_with_options(
+        &mut self,
+        name: &str,
+        nickname: &str,
+        private: bool,
+        anyone_can_join: bool,
+        list_in_discover: bool,
+    ) {
         let owner = ed25519_dalek::SigningKey::from_bytes(&rand::random::<[u8; 32]>());
-        match create::new_room_with(owner, name, nickname, private, anyone_can_join) {
+        match create::new_room_with_options(
+            owner,
+            name,
+            nickname,
+            private,
+            anyone_can_join,
+            list_in_discover,
+        ) {
             Ok(plan) => self.push(Kind::Create(Box::new(plan)), Step::Slot),
             Err(why) => self.refuse(&format!("Creating “{}”", name.trim()), why),
         }

@@ -93,6 +93,8 @@ pub struct DetailsForm {
     /// An open or close was confirmed and sent, and neither the room nor the change on its way
     /// shows it yet: nothing else is confirmed meanwhile.
     pub admission_sent: Option<bool>,
+    /// A "List in Discover" toggle was sent and has not settled yet.
+    pub listed_sent: Option<bool>,
 }
 
 /// The limits as the form lists them.
@@ -141,6 +143,7 @@ impl DetailsForm {
             technical_open: false,
             admission_ask: None,
             admission_sent: None,
+            listed_sent: None,
         }
     }
 }
@@ -416,11 +419,53 @@ impl Chat {
             || self.details_busy()
             || form.saving
             || form.admission_sent.is_some()
+            || form.listed_sent.is_some()
             || self.room().is_none_or(|r| r.details.pending.is_some())
         {
             return Some(ADMISSION_WAIT);
         }
         None
+    }
+
+    /// Toggle "List in Discover" (`listed`) immediately on an open public room.
+    pub fn toggle_listed(&mut self) {
+        if !self.can_send_admission() || self.details.as_ref().is_some_and(|f| f.leaving) {
+            return;
+        }
+        let Some(room) = self.room() else {
+            return;
+        };
+        let privacy = if room.private {
+            river_core::room_state::privacy::PrivacyMode::Private
+        } else {
+            river_core::room_state::privacy::PrivacyMode::Public
+        };
+        if !crate::rooms::open_admission::show_listed_control(
+            &privacy,
+            admission_editable(&room.details),
+            room.details.open,
+        ) {
+            return;
+        }
+        let key = room.key.clone();
+        let want = !room.details.listed;
+        let edit = ConfigEdit {
+            listed: Some(want),
+            ..ConfigEdit::default()
+        };
+        match self.source {
+            Source::Example => {
+                if let Some(room) = self.room_mut() {
+                    apply_in_memory(room, &edit);
+                }
+            }
+            Source::Node(_) => {
+                if let Some(form) = &mut self.details {
+                    form.listed_sent = Some(want);
+                }
+                self.emit(key, Action::SetRoomDetails { edit });
+            }
+        }
     }
 
     /// The owner confirmed opening or closing the room: that one change goes at once, apart
@@ -591,6 +636,9 @@ impl Chat {
         if form.admission_sent.is_some_and(|on| on == d.open) || d.pending.is_some() {
             form.admission_sent = None;
         }
+        if form.listed_sent.is_some_and(|on| on == d.listed) || d.pending.is_some() {
+            form.listed_sent = None;
+        }
         // A limit the owner has not typed over follows the room (opening raises the ban list), so
         // a later Save cannot send back the value the dialog opened with.
         let held = limit_values(&d.limits);
@@ -648,6 +696,7 @@ fn edit_is_shown(d: &Details, edit: &ConfigEdit) -> bool {
             .is_none_or(|n| n.trim() == d.description_source.trim())
         && sent.iter().zip(held).all(|(s, h)| s.is_none_or(|s| s == h))
         && edit.admission.is_none_or(|on| on == d.open)
+        && edit.listed.is_none_or(|on| on == d.listed)
 }
 
 /// An example room's details changed in memory, as the node would show them.
@@ -684,7 +733,15 @@ fn apply_in_memory(room: &mut Room, edit: &ConfigEdit) {
                 .limits
                 .max_user_bans
                 .max(crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+        } else {
+            d.listed = false;
         }
+    }
+    if let Some(listed) = edit.listed
+        && d.open
+        && !room.private
+    {
+        d.listed = listed;
     }
 }
 
@@ -1350,6 +1407,30 @@ fn admission_field(chat: &Chat, d: &Details, form: &DetailsForm, p: &Palette, k:
     field
 }
 
+/// The owner's "List in Discover" toggle for an open public room: applies immediately without
+/// confirmation.
+fn listed_field(chat: &Chat, d: &Details, p: &Palette, k: &Kit) -> El {
+    let blocked = chat.admission_blocked();
+    let check = rune_kit::Checkbox::new(d.listed)
+        .label("List in Discover")
+        .description(crate::rooms::open_admission::LIST_IN_DISCOVER_NOTE)
+        .on_toggle(|s: &mut RiverApp| s.chat.toggle_listed());
+    let mut field = col()
+        .key("details-list-in-discover-field")
+        .w_full()
+        .gap(6.0)
+        .child(check.build(k).key("details-list-in-discover-checkbox"));
+    if let Some(why) = blocked {
+        field = field.child(
+            label(why, st::SMALL, p.text_muted)
+                .wrap()
+                .w_full()
+                .key("details-list-in-discover-blocked"),
+        );
+    }
+    field
+}
+
 /// "Leave room": a danger action, set apart from the rest of the dialog.
 fn leave_button(k: &Kit) -> El {
     dk::danger_outline_button(k, "Leave room", "details-leave", |s: &mut RiverApp| {
@@ -1545,6 +1626,14 @@ pub(super) fn details_modal(
     if crate::rooms::open_admission::show_edit_control(room.private, admission_editable(d), d.open)
     {
         body = body.child(admission_field(chat, d, form, &p, k));
+    }
+    let privacy = if room.private {
+        river_core::room_state::privacy::PrivacyMode::Private
+    } else {
+        river_core::room_state::privacy::PrivacyMode::Public
+    };
+    if crate::rooms::open_admission::show_listed_control(&privacy, admission_editable(d), d.open) {
+        body = body.child(listed_field(chat, d, &p, k));
     }
 
     if editable {

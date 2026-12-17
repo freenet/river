@@ -2773,6 +2773,28 @@ impl Rooms {
         is_private: bool,
         anyone_can_join: bool,
     ) -> VerifyingKey {
+        self.create_new_room_with_discover(
+            self_sk,
+            name,
+            nickname,
+            is_private,
+            anyone_can_join,
+            false,
+        )
+    }
+
+    /// As [`Self::create_new_room_with_options`], and when `list_in_discover`
+    /// is also set (requires `anyone_can_join && !is_private`), marks the new
+    /// room's open-admission policy `listed = true` for Atlas Discover.
+    pub fn create_new_room_with_discover(
+        &mut self,
+        self_sk: SigningKey,
+        name: String,
+        nickname: String,
+        is_private: bool,
+        anyone_can_join: bool,
+        list_in_discover: bool,
+    ) -> VerifyingKey {
         use dioxus::logger::tracing::info;
         info!(
             "🟢 create_new_room_with_name called: name='{}', nickname='{}', is_private={}",
@@ -2837,7 +2859,7 @@ impl Rooms {
         };
         // Checks the build's switch itself, so no caller can open a room in a
         // release build (the create dialog also hides its checkbox).
-        let config = if anyone_can_join
+        let mut config = if anyone_can_join
             && !is_private
             && crate::util::open_admission::OPEN_ACTIONS_ENABLED
         {
@@ -2845,6 +2867,13 @@ impl Rooms {
         } else {
             config
         };
+        if list_in_discover
+            && anyone_can_join
+            && !is_private
+            && crate::util::open_admission::OPEN_ACTIONS_ENABLED
+        {
+            crate::util::open_admission::apply_listed(&mut config, true);
+        }
         room_state.configuration = AuthorizedConfigurationV1::new(config, &self_sk);
 
         // Add owner to member_info

@@ -389,6 +389,8 @@ pub struct Details {
     pub open_unused: bool,
     /// The room's open-admission policy has no proof of work, so nobody can join by solving one.
     pub open_no_pow: bool,
+    /// The room is public, open to anyone, and opted into Atlas Discover (`listed = true`).
+    pub listed: bool,
 }
 
 /// Whether the viewer is offered the secret's Rotate button.

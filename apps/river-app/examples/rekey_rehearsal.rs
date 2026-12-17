@@ -144,6 +144,7 @@ impl App {
                 nickname: "Ada".into(),
                 private: false,
                 anyone_can_join: false,
+                list_in_discover: false,
             },
         );
         self.until(&format!("{name} is created"), |app| {

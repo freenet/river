@@ -16,6 +16,13 @@ pub const ANYONE_CAN_JOIN_WARNING: &str =
     "Anyone can join by solving a small proof-of-work puzzle. \
 You moderate them yourself (ban bad members); no moderator is set up for you.";
 
+/// Shown under or beside the "List in Discover" toggle.
+pub const LIST_IN_DISCOVER_NOTE: &str =
+    "Once enabled, sharing the room link in River Lobby or another listed room lets Atlas pick it up.";
+
+/// Said when a config edit asks to set `listed` on a closed or private room.
+pub const LISTED_REQUIRES_OPEN: &str = "Only an open public room can be listed in Discover.";
+
 /// Asked before the policy is switched on.
 pub const TURN_ON_CONFIRMATION: &str = "Anyone will be able to join by solving a small \
 proof-of-work puzzle. If nobody watches the room, someone can fill the newcomer slots with spam \
@@ -245,10 +252,27 @@ pub fn show_create_control(enabled: bool) -> bool {
     enabled
 }
 
-/// Whether the "Anyone can join" control is offered in the room-details
-/// modal: only for a Public room, only to an owner whose device can sign, and
-/// (when the room has no policy yet) only in a build that allows opening.
-/// A room that already has a policy always gets it, so it can be closed.
+/// Set `listed` on an open room's policy. When there is no policy
+/// (`public_admission` is `None`), nothing changes: a closed or private
+/// room cannot be listed.
+pub fn apply_listed(config: &mut Configuration, listed: bool) {
+    if let Some(policy) = config.public_admission.as_mut() {
+        policy.listed = listed;
+    }
+}
+
+/// Whether "List in Discover" is offered: only for a Public room that already
+/// has an open-admission policy ("Anyone can join"), to an owner whose device
+/// can sign. Not gated on the open-admission build switch: an already-open room
+/// can always adjust or turn off listing.
+pub fn show_listed_control(privacy: &PrivacyMode, can_edit: bool, has_policy: bool) -> bool {
+    can_edit && *privacy == PrivacyMode::Public && has_policy
+}
+
+/// Whether "Anyone can join" is offered in the room-details modal: only for a
+/// Public room, only to an owner whose device can sign, and (when the room has
+/// no policy yet) only in a build that allows opening. A room that already has
+/// a policy always gets it, so it can be closed.
 pub fn show_edit_control(
     privacy: &PrivacyMode,
     can_edit: bool,
@@ -764,5 +788,29 @@ mod tests {
         assert_eq!(with_admission(c.clone(), true).max_user_bans, 250);
         c.max_user_bans = 40;
         assert_eq!(with_admission(c, false).max_user_bans, 40);
+    }
+
+    #[test]
+    fn list_in_discover_note_and_listed_controls() {
+        assert!(!LIST_IN_DISCOVER_NOTE.contains('\u{2014}'), "no em-dashes");
+        assert!(LIST_IN_DISCOVER_NOTE.contains("River Lobby"));
+        assert!(LIST_IN_DISCOVER_NOTE.contains("Atlas"));
+
+        // Closed or private: show_listed_control is false and apply_listed is a no-op.
+        assert!(!show_listed_control(&PrivacyMode::Public, true, false));
+        assert!(!show_listed_control(&PrivacyMode::Private, true, true));
+        assert!(!show_listed_control(&PrivacyMode::Public, false, true));
+        assert!(show_listed_control(&PrivacyMode::Public, true, true));
+
+        let mut closed = Configuration::default();
+        apply_listed(&mut closed, true);
+        assert!(closed.public_admission.is_none());
+
+        let mut open = with_admission(Configuration::default(), true);
+        assert!(!open.public_admission.as_ref().unwrap().listed);
+        apply_listed(&mut open, true);
+        assert!(open.public_admission.as_ref().unwrap().listed);
+        apply_listed(&mut open, false);
+        assert!(!open.public_admission.as_ref().unwrap().listed);
     }
 }

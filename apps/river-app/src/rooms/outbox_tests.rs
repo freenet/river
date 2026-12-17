@@ -2524,6 +2524,7 @@ fn nothing_prints_a_nickname() {
                 nickname: secret.into(),
                 private: false,
                 anyone_can_join: false,
+                list_in_discover: false,
             }
         ),
         format!(
@@ -7723,4 +7724,51 @@ fn back_to_back_sends_against_one_state_are_stamped_in_order() {
         times[1] > times[0],
         "the second send ties or precedes the first: {times:?}"
     );
+}
+
+/// Toggling `listed` updates an open public room, refuses closed/private rooms, and settles
+/// when another device already made the room match the requested `listed` state.
+#[test]
+fn listed_edit_requires_open_public_room_and_settles_elsewhere() {
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    let list_cmd = |on: bool| Action::SetRoomDetails {
+        edit: ConfigEdit {
+            listed: Some(on),
+            ..ConfigEdit::default()
+        },
+    };
+    // Closed room refuses listed=true.
+    assert!(outbox.command(&room, list_cmd(true)));
+    let view = outbox.view(&room, &minutes);
+    assert!(
+        view.details
+            .pending
+            .as_ref()
+            .and_then(|p| p.failed.as_ref())
+            .is_some()
+    );
+    let entry = view.details.pending.unwrap().entry;
+    assert!(outbox.command(&room, Action::Discard { entry }));
+
+    // Open the room first, then list it.
+    assert!(outbox.command(&room, admission(true)));
+    let open_delta = next(&mut outbox, &room, Instant::now()).unwrap();
+    room.apply_delta(open_delta).unwrap();
+    assert!(outbox.answered(&mut room, Ok(())));
+    assert!(outbox.view(&room, &minutes).details.open);
+    assert!(!outbox.view(&room, &minutes).details.listed);
+
+    assert!(outbox.command(&room, list_cmd(true)));
+    let mine = the_config(&next(&mut outbox, &room, Instant::now()).unwrap());
+    assert!(mine.configuration.public_admission.as_ref().unwrap().listed);
+    let version = mine.configuration.configuration_version;
+    let theirs = other_device(&f, &room, version + 1, |c| {
+        crate::rooms::open_admission::apply_listed(c, true)
+    });
+    room.apply_delta(theirs).unwrap();
+    assert!(outbox.reconcile(&mut room));
+    assert!(outbox.is_empty());
+    assert!(outbox.view(&room, &minutes).details.listed);
 }

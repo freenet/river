@@ -368,6 +368,16 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     open = open.description(crate::rooms::open_admission::ANYONE_CAN_JOIN_WARNING);
                 }
                 body = body.child(open.build(k).key("room-anyone-can-join-checkbox"));
+                if chat.form.anyone_can_join {
+                    body = body.child(
+                        Checkbox::new(chat.form.list_in_discover)
+                            .label("List in Discover")
+                            .description(crate::rooms::open_admission::LIST_IN_DISCOVER_NOTE)
+                            .on_toggle(|s: &mut RiverApp| s.chat.toggle_create_list_in_discover())
+                            .build(k)
+                            .key("room-list-in-discover-checkbox"),
+                    );
+                }
             }
         }
         DialogKind::Join => {

@@ -168,6 +168,19 @@ pub fn new_room_with(
     private: bool,
     anyone_can_join: bool,
 ) -> Result<NewRoomPlan, String> {
+    new_room_with_options(owner, name, nickname, private, anyone_can_join, false)
+}
+
+/// [`new_room_with`], and when `list_in_discover` is also set (requires
+/// `anyone_can_join && !private`), marks the room's policy `listed = true` for Atlas Discover.
+pub fn new_room_with_options(
+    owner: SigningKey,
+    name: &str,
+    nickname: &str,
+    private: bool,
+    anyone_can_join: bool,
+    list_in_discover: bool,
+) -> Result<NewRoomPlan, String> {
     let (name, nickname) = (name.trim(), nickname.trim());
     if let Some(reason) = create_refusal(name, nickname) {
         return Err(reason);
@@ -216,7 +229,10 @@ pub fn new_room_with(
         },
         ..Configuration::default()
     };
-    let config = super::open_admission::with_admission(config, anyone_can_join && !private);
+    let mut config = super::open_admission::with_admission(config, anyone_can_join && !private);
+    if list_in_discover && anyone_can_join && !private {
+        super::open_admission::apply_listed(&mut config, true);
+    }
     state.configuration = AuthorizedConfigurationV1::new(config, &owner);
     state
         .member_info
