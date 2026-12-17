@@ -290,6 +290,13 @@ pub fn EditRoomModal() -> Element {
                         ) {
                             AnyoneCanJoinField { config: config.clone() }
                         }
+                        if crate::util::open_admission::show_listed_control(
+                            &config.privacy_mode,
+                            *user_can_edit.read(),
+                            config.public_admission.is_some(),
+                        ) {
+                            ListInDiscoverField { config: config.clone() }
+                        }
                         // The raid control: for a room that is already open, even in a
                         // release build (it is defensive, like closing).
                         if crate::util::open_admission::show_harder_control(
@@ -956,6 +963,51 @@ fn settle_admission_refusal(
     }
 }
 
+/// The edit that sets `listed` on an open public room's policy. Refuses if the
+/// room is private or closed by the time the edit is signed.
+fn listed_edit(listed: bool) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
+    move |c, _| {
+        if c.privacy_mode != river_core::room_state::privacy::PrivacyMode::Public
+            || c.public_admission.is_none()
+        {
+            return Err(crate::util::open_admission::LISTED_REQUIRES_OPEN.to_string());
+        }
+        crate::util::open_admission::apply_listed(c, listed);
+        Ok(())
+    }
+}
+
+/// Settle a `listed` refusal as success if another device moved the room to
+/// the same `listed` state meanwhile.
+fn settle_listed_refusal(
+    refusal: Option<String>,
+    asked_listed: bool,
+    listed_now: Option<bool>,
+) -> Option<String> {
+    match refusal {
+        Some(r)
+            if (r == CHANGED_ELSEWHERE || r == SECRET_CHANGED)
+                && listed_now == Some(asked_listed) =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
+/// Whether the room `owner_key` is open and listed in Discover right now;
+/// `None` if it is gone, closed, or the read failed.
+fn room_listed_state(owner_key: &VerifyingKey) -> Option<bool> {
+    let rooms = ROOMS.try_read().ok()?;
+    rooms.map.get(owner_key).and_then(|r| {
+        let cfg = &r.room_state.configuration.configuration;
+        (cfg.privacy_mode == river_core::room_state::privacy::PrivacyMode::Public)
+            .then_some(cfg.public_admission.as_ref())
+            .flatten()
+            .map(|p| p.listed)
+    })
+}
+
 /// Whether the room `owner_key` has an open-admission policy right now; `None`
 /// if it is not there or the read failed. It reads the room the edit was for,
 /// not whichever room the dialog shows by the time the edit finishes.
@@ -1338,6 +1390,54 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
             }
             if let Some(n) = note() {
                 p { "data-testid": "edit-room-raid-note", class: "text-xs text-text-muted mt-1", "{n}" }
+            }
+            ConfigError { error: config_error() }
+        }
+    }
+}
+
+/// The "List in Discover" toggle in room details, shown only when "Anyone can
+/// join" is enabled on a public room. Applies immediately without confirmation.
+#[component]
+fn ListInDiscoverField(config: Configuration) -> Element {
+    let config_error = use_signal(|| None::<String>);
+    let is_listed = config.public_admission.as_ref().is_some_and(|p| p.listed);
+
+    let commit = move |want_listed: bool| {
+        let Some(owner_key) = modal_room() else {
+            return;
+        };
+        submit_config_edit(
+            owner_key,
+            "List in Discover",
+            listed_edit(want_listed),
+            move |refusal| {
+                let refusal =
+                    settle_listed_refusal(refusal, want_listed, room_listed_state(&owner_key));
+                report_edit_result(config_error, refusal)
+            },
+        );
+    };
+
+    rsx! {
+        div { class: "mb-4 pl-6",
+            label { class: "flex items-center gap-3 cursor-pointer",
+                input {
+                    "data-testid": "edit-room-list-in-discover-checkbox",
+                    r#type: "checkbox",
+                    class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
+                    checked: "{is_listed}",
+                    onclick: move |evt| {
+                        evt.prevent_default();
+                        crate::util::defer(move || commit(!is_listed));
+                    }
+                }
+                span { class: "text-sm font-medium text-text", "List in Discover" }
+            }
+            p {
+                "data-testid": "edit-room-list-in-discover-note",
+                class: "mt-1 text-xs text-text-muted",
+                "{crate::util::open_admission::LIST_IN_DISCOVER_NOTE}"
             }
             ConfigError { error: config_error() }
         }
@@ -3123,5 +3223,35 @@ mod config_signing_tests {
         assert_eq!(c3, c2);
         admission_edit(false, false)(&mut c3, &c).unwrap();
         assert!(c3.public_admission.is_none());
+    }
+
+    #[test]
+    fn listed_edit_and_refusal_settling() {
+        let (closed, _) = owned();
+        let c = ctx(false, 0);
+        let mut c1 = closed.clone();
+        assert_eq!(
+            listed_edit(true)(&mut c1, &c),
+            Err(crate::util::open_admission::LISTED_REQUIRES_OPEN.to_string())
+        );
+
+        let mut open = crate::util::open_admission::with_admission(closed, true);
+        listed_edit(true)(&mut open, &c).unwrap();
+        assert!(open.public_admission.as_ref().unwrap().listed);
+        listed_edit(false)(&mut open, &c).unwrap();
+        assert!(!open.public_admission.as_ref().unwrap().listed);
+
+        assert_eq!(
+            settle_listed_refusal(Some(CHANGED_ELSEWHERE.to_string()), true, Some(true)),
+            None
+        );
+        assert_eq!(
+            settle_listed_refusal(Some(CHANGED_ELSEWHERE.to_string()), true, Some(false)),
+            Some(CHANGED_ELSEWHERE.to_string())
+        );
+        assert_eq!(
+            settle_listed_refusal(Some(CHANGED_ELSEWHERE.to_string()), false, None),
+            Some(CHANGED_ELSEWHERE.to_string())
+        );
     }
 }

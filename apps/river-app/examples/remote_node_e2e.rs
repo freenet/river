@@ -319,6 +319,7 @@ fn main() {
                                 nickname: "Remote".into(),
                                 private: false,
                                 anyone_can_join: false,
+                                list_in_discover: false,
                             },
                         });
                     }

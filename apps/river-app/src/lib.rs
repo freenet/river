@@ -5548,6 +5548,7 @@ mod tests {
                     nickname: "Ada".into(),
                     private: true,
                     anyone_can_join: false,
+                    list_in_discover: false,
                 },
             }]
         );
@@ -5606,6 +5607,66 @@ mod tests {
                     nickname: "Ada".into(),
                     private: false,
                     anyone_can_join: true,
+                    list_in_discover: false,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn the_create_dialog_offers_list_in_discover_only_when_anyone_can_join_is_ticked() {
+        let board = rune::clipboard::memory();
+        let mut rt = node_rooms(&board);
+        press(&mut rt, "create-room");
+        assert!(rt.find("room-list-in-discover-checkbox").is_none());
+        assert!(!rt.state.chat.form.list_in_discover);
+
+        // Ticking Anyone can join reveals List in Discover (unticked by default).
+        press(&mut rt, "room-anyone-can-join-checkbox");
+        assert!(rt.find("room-list-in-discover-checkbox").is_some());
+        assert!(!rt.state.chat.form.list_in_discover);
+        assert!(
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .any(|t| t.contains(rooms::open_admission::LIST_IN_DISCOVER_NOTE))
+        );
+
+        // Ticking List in Discover, then unticking Anyone can join hides and resets it.
+        press(&mut rt, "room-list-in-discover-checkbox");
+        assert!(rt.state.chat.form.list_in_discover);
+        press(&mut rt, "room-anyone-can-join-checkbox");
+        assert!(rt.find("room-list-in-discover-checkbox").is_none());
+        assert!(!rt.state.chat.form.list_in_discover);
+
+        // Re-ticking Anyone can join keeps List in Discover unticked; ticking Private resets both.
+        press(&mut rt, "room-anyone-can-join-checkbox");
+        assert!(!rt.state.chat.form.list_in_discover);
+        press(&mut rt, "room-list-in-discover-checkbox");
+        press(&mut rt, "room-private");
+        assert!(rt.find("room-list-in-discover-checkbox").is_none());
+        assert!(!rt.state.chat.form.list_in_discover);
+
+        // Back to public, tick both, confirm creation, and check CreateRoom sends list_in_discover=true.
+        press(&mut rt, "room-private");
+        press(&mut rt, "room-anyone-can-join-checkbox");
+        press(&mut rt, "room-list-in-discover-checkbox");
+        rt.update(|s, _| {
+            s.chat.form.name.replace_text("Listed club");
+            s.chat.form.nickname.replace_text("Ada");
+        });
+        press(&mut rt, "form-submit");
+        press(&mut rt, "room-anyone-can-join-create");
+        assert_eq!(
+            rt.state.chat.outgoing,
+            [rooms::Command {
+                room: String::new(),
+                action: rooms::Action::CreateRoom {
+                    name: "Listed club".into(),
+                    nickname: "Ada".into(),
+                    private: false,
+                    anyone_can_join: true,
+                    list_in_discover: true,
                 },
             }]
         );

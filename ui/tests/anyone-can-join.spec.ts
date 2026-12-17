@@ -294,4 +294,118 @@ test.describe("Anyone can join", { tag: "@chromium-only" }, () => {
     await page.getByTestId("edit-room-anyone-can-join-confirm-button").click();
     await expect.poll(async () => await admission(page)).toBeNull();
   });
+
+  test("create modal: List in Discover is hidden until Anyone can join, resets on off/Private, and persists", async ({ page }) => {
+    await start(page);
+    await needOpenUi(page);
+    await openCreate(page);
+
+    const anyone = page.getByTestId("create-room-anyone-can-join-checkbox");
+    const discover = page.getByTestId("create-room-list-in-discover-checkbox");
+    const note = page.getByTestId("create-room-list-in-discover-note");
+
+    await expect(discover).toHaveCount(0);
+    await anyone.check();
+    await expect(discover).toBeVisible();
+    await expect(discover).not.toBeChecked();
+    await expect(note).toBeVisible();
+    await expect(note).toContainText("River Lobby");
+    await expect(note).toContainText("Atlas");
+    expect(await note.textContent()).not.toContain("\u2014");
+
+    // Unchecking Anyone can join hides and resets List in Discover.
+    await discover.check();
+    await expect(discover).toBeChecked();
+    await anyone.uncheck();
+    await expect(discover).toHaveCount(0);
+    await anyone.check();
+    await expect(discover).not.toBeChecked();
+
+    // Ticking Private hides and resets both.
+    await discover.check();
+    await page.getByTestId("create-room-private-checkbox").check();
+    await expect(discover).toHaveCount(0);
+    await page.getByTestId("create-room-private-checkbox").uncheck();
+    await expect(anyone).not.toBeChecked();
+    await expect(discover).toHaveCount(0);
+
+    // Create a room with both checked and verify persistence in contract config and edit modal.
+    await page.getByTestId("create-room-name-input").fill("Listed Room");
+    await page.getByTestId("create-room-nickname-input").fill("Owner");
+    await anyone.check();
+    await discover.check();
+    await page.getByTestId("create-room-submit-button").click();
+    await page.getByTestId("create-room-anyone-can-join-confirm-button").click();
+    await expect(page.getByTestId("create-room-modal")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Listed Room" })).toBeVisible({ timeout: 10_000 });
+
+    await expect.poll(async () => (await admission(page))?.listed).toBe(true);
+    await openEdit(page);
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toBeChecked();
+  });
+
+  test("edit modal: List in Discover toggles immediately, stays hidden when closed/private/member, and resets when Anyone can join turns off", async ({ page }) => {
+    await start(page);
+    await needOpenUi(page);
+
+    // Private room and member-only room never show List in Discover.
+    await createRoom(page, "Private No Discover", { priv: true });
+    await openEdit(page);
+    await expect(page.getByTestId("room-public-key-input")).toBeVisible();
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toHaveCount(0);
+    await page.mouse.click(5, 5);
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+
+    await selectListedRoom(page, "Team Chat Room");
+    await openEdit(page);
+    await expect(page.getByTestId("room-public-key-input")).toBeVisible();
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toHaveCount(0);
+    await page.mouse.click(5, 5);
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+
+    // Public closed room hides it; opening Anyone can join shows it unchecked; toggling applies immediately.
+    await createRoom(page, "Toggle Discover", {});
+    await openEdit(page);
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toHaveCount(0);
+
+    await page.getByTestId("edit-room-anyone-can-join-checkbox").click();
+    await page.getByTestId("edit-room-anyone-can-join-confirm-button").click();
+    await expect.poll(async () => (await admission(page))?.listed).toBe(false);
+
+    const discover = page.getByTestId("edit-room-list-in-discover-checkbox");
+    const note = page.getByTestId("edit-room-list-in-discover-note");
+    await expect(discover).toBeVisible();
+    await expect(discover).not.toBeChecked();
+    await expect(note).toContainText("River Lobby");
+    await expect(note).toContainText("Atlas");
+    expect(await note.textContent()).not.toContain("\u2014");
+
+    await discover.click();
+    await expect.poll(async () => (await admission(page))?.listed).toBe(true);
+    await expect(discover).toBeChecked();
+
+    // Reopening the edit modal preserves the persisted state.
+    await page.mouse.click(5, 5);
+    await expect(page.getByTestId("edit-room-modal")).toHaveCount(0);
+    await openEdit(page);
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toBeChecked();
+
+    // Toggling back off persists listed=false immediately.
+    await page.getByTestId("edit-room-list-in-discover-checkbox").click();
+    await expect.poll(async () => (await admission(page))?.listed).toBe(false);
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).not.toBeChecked();
+
+    // Turn back on, then turn Anyone can join off: policy is removed (listed forced off), and re-enabling starts false.
+    await page.getByTestId("edit-room-list-in-discover-checkbox").click();
+    await expect.poll(async () => (await admission(page))?.listed).toBe(true);
+    await page.getByTestId("edit-room-anyone-can-join-checkbox").click();
+    await page.getByTestId("edit-room-anyone-can-join-confirm-button").click();
+    await expect.poll(async () => await admission(page)).toBeNull();
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).toHaveCount(0);
+
+    await page.getByTestId("edit-room-anyone-can-join-checkbox").click();
+    await page.getByTestId("edit-room-anyone-can-join-confirm-button").click();
+    await expect.poll(async () => (await admission(page))?.listed).toBe(false);
+    await expect(page.getByTestId("edit-room-list-in-discover-checkbox")).not.toBeChecked();
+  });
 });

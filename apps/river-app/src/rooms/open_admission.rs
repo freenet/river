@@ -23,6 +23,12 @@ use river_core::room_state::provisional::{
 pub const ANYONE_CAN_JOIN_WARNING: &str = "Anyone can join by solving a small proof-of-work puzzle. \
 You moderate them yourself (ban bad members); no moderator is set up for you.";
 
+/// Shown under or beside the "List in Discover" toggle.
+pub const LIST_IN_DISCOVER_NOTE: &str = "Once enabled, sharing the room link in River Lobby or another listed room lets Atlas pick it up.";
+
+/// Said when a config edit asks to set `listed` on a closed or private room.
+pub const LISTED_REQUIRES_OPEN: &str = "Only an open public room can be listed in Discover.";
+
 /// Asked before the policy is switched on.
 pub const TURN_ON_CONFIRMATION: &str = "Anyone will be able to join by solving a small \
 proof-of-work puzzle. If nobody watches the room, someone can fill the newcomer slots with spam \
@@ -113,6 +119,23 @@ pub fn open_allowed(on: bool, has_policy: bool, privacy: &PrivacyMode) -> bool {
     !on || has_policy || *privacy == PrivacyMode::Public
 }
 
+/// Set `listed` on an open room's policy. When there is no policy
+/// (`public_admission` is `None`), nothing changes: a closed or private
+/// room cannot be listed.
+pub fn apply_listed(config: &mut Configuration, listed: bool) {
+    if let Some(policy) = config.public_admission.as_mut() {
+        policy.listed = listed;
+    }
+}
+
+/// Whether "List in Discover" is offered: only for a Public room that already
+/// has an open-admission policy ("Anyone can join"), to an owner whose device
+/// can sign. Not gated on the open-admission build switch: an already-open room
+/// can always adjust or turn off listing.
+pub fn show_listed_control(privacy: &PrivacyMode, can_edit: bool, has_policy: bool) -> bool {
+    can_edit && *privacy == PrivacyMode::Public && has_policy
+}
+
 /// Whether the "Anyone can join" control is offered in the room details dialog: the web UI's
 /// `show_edit_control` with its build switch on. Only for a public room, only to an owner whose
 /// device can sign. A private room that somehow has a policy (unused there) gets it too, as the
@@ -163,6 +186,10 @@ mod tests {
             "pub fn new_default_policy",
             "pub fn apply_admission",
             "pub fn with_admission",
+            "pub const LIST_IN_DISCOVER_NOTE",
+            "pub const LISTED_REQUIRES_OPEN",
+            "pub fn apply_listed",
+            "pub fn show_listed_control",
         ] {
             assert_eq!(
                 item(OURS, head),

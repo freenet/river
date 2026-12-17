@@ -987,6 +987,8 @@ impl LiveRoom {
                 .public_admission
                 .as_ref()
                 .is_some_and(|p| p.pow.is_none()),
+            listed: !self.is_private()
+                && config.public_admission.as_ref().is_some_and(|p| p.listed),
         }
     }
 

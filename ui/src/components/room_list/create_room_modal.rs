@@ -9,6 +9,7 @@ pub fn CreateRoomModal() -> Element {
     let mut nickname = use_signal(String::new);
     let mut is_private = use_signal(|| false);
     let mut anyone_can_join = use_signal(|| false);
+    let mut list_in_discover = use_signal(|| false);
     // Asked once, with the warning, before a room that anyone can join is created.
     let mut confirming_open = use_signal(|| false);
     // From the first accepted click until the room is made, so a double click
@@ -54,6 +55,7 @@ pub fn CreateRoomModal() -> Element {
         let private = *is_private.read();
         // Inert in a private room, so never carried into one.
         let open_admission = *anyone_can_join.read() && !private;
+        let listed = *list_in_discover.read() && open_admission;
         info!(
             "🔵 Creating {} room with nickname: {}",
             if private { "private" } else { "public" },
@@ -67,7 +69,14 @@ pub fn CreateRoomModal() -> Element {
             // Create room and get the key
             info!("🔵 About to call create_new_room_with_name...");
             let new_room_key = ROOMS.with_mut(|rooms| {
-                rooms.create_new_room_with_options(self_sk, name, nick, private, open_admission)
+                rooms.create_new_room_with_discover(
+                    self_sk,
+                    name,
+                    nick,
+                    private,
+                    open_admission,
+                    listed,
+                )
             });
             info!("🔵 Room created with key: {:?}", new_room_key);
 
@@ -140,6 +149,7 @@ pub fn CreateRoomModal() -> Element {
             nickname.set(String::new());
             is_private.set(false);
             anyone_can_join.set(false);
+            list_in_discover.set(false);
             confirming_open.set(false);
             reset_guard.set(false);
             creating.set(false);
@@ -166,6 +176,7 @@ pub fn CreateRoomModal() -> Element {
     let close_modal = move || {
         crate::util::defer(move || {
             anyone_can_join.set(false);
+            list_in_discover.set(false);
             confirming_open.set(false);
             CREATE_ROOM_MODAL.with_mut(|modal| {
                 modal.show = false;
@@ -308,6 +319,7 @@ pub fn CreateRoomModal() -> Element {
                                     is_private.set(private);
                                     if private {
                                         anyone_can_join.set(false);
+                                        list_in_discover.set(false);
                                         confirming_open.set(false);
                                     }
                                 });
@@ -331,6 +343,7 @@ pub fn CreateRoomModal() -> Element {
                                     crate::util::defer(move || {
                                         anyone_can_join.set(on);
                                         if !on {
+                                            list_in_discover.set(false);
                                             confirming_open.set(false);
                                         }
                                     });
@@ -345,6 +358,30 @@ pub fn CreateRoomModal() -> Element {
                                 "data-testid": "create-room-anyone-can-join-warning",
                                 class: "text-xs text-text-muted",
                                 "{crate::util::open_admission::ANYONE_CAN_JOIN_WARNING}"
+                            }
+                        }
+                        if anyone_can_join() {
+                            label { class: "flex items-center gap-3 cursor-pointer pl-6",
+                                input {
+                                    "data-testid": "create-room-list-in-discover-checkbox",
+                                    r#type: "checkbox",
+                                    class: "w-4 h-4 rounded border-border text-accent focus:ring-accent/50",
+                                    checked: "{list_in_discover}",
+                                    onchange: move |evt| {
+                                        let on = evt.value() == "true";
+                                        crate::util::defer(move || {
+                                            list_in_discover.set(on);
+                                        });
+                                    }
+                                }
+                                span { class: "text-[15px] text-text",
+                                    "List in Discover"
+                                }
+                            }
+                            p {
+                                "data-testid": "create-room-list-in-discover-note",
+                                class: "text-xs text-text-muted pl-6",
+                                "{crate::util::open_admission::LIST_IN_DISCOVER_NOTE}"
                             }
                         }
                     }

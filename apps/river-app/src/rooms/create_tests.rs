@@ -1084,3 +1084,44 @@ fn the_link_refusal_wording_is_pinned() {
         "Only invited people can write here. Ask a member for an invitation."
     );
 }
+
+/// A new room can opt into Discover (`listed = true`) only when public and open to anyone;
+/// closing or private rooms always keep `listed = false`.
+#[test]
+fn a_new_open_room_can_be_listed_in_discover_only_when_public_and_open() {
+    let owner = SigningKey::from_bytes(&[51; 32]);
+    let listed =
+        new_room_with_options(owner.clone(), "Listed Club", "Ada", false, true, true).unwrap();
+    let policy = listed
+        .room
+        .room_state
+        .configuration
+        .configuration
+        .public_admission
+        .as_ref()
+        .expect("open room");
+    assert!(policy.listed);
+
+    let closed =
+        new_room_with_options(owner.clone(), "Closed Club", "Ada", false, false, true).unwrap();
+    assert!(
+        closed
+            .room
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none()
+    );
+
+    let private = new_room_with_options(owner, "Private Club", "Ada", true, true, true).unwrap();
+    assert!(
+        private
+            .room
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none()
+    );
+}

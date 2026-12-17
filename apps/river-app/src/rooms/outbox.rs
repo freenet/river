@@ -208,6 +208,8 @@ pub enum Action {
         private: bool,
         /// Open to anyone who solves the proof of work ("Anyone can join"); public rooms only.
         anyone_can_join: bool,
+        /// Mark the open public room `listed = true` for Atlas Discover.
+        list_in_discover: bool,
     },
     /// Join the room a pasted invite code or link invites to. `room` is empty.
     Join {
@@ -488,6 +490,10 @@ pub struct ConfigEdit {
     /// the configuration the room holds when it is signed, as the web UI does: switching on a
     /// room that is already open keeps its policy (and its proof-of-work epoch).
     pub admission: Option<bool>,
+    /// "List in Discover" toggled on (`Some(true)`) or off (`Some(false)`). Requires a public
+    /// room that already has an open-admission policy; a queued `listed` edit is dropped when
+    /// a later `admission: Some(false)` supersedes it in [`ConfigEdit::over`].
+    pub listed: Option<bool>,
 }
 
 impl ConfigEdit {
@@ -509,6 +515,11 @@ impl ConfigEdit {
             max_room_name: self.max_room_name.or(older.max_room_name),
             max_room_description: self.max_room_description.or(older.max_room_description),
             admission: self.admission.or(older.admission),
+            listed: if self.admission == Some(false) && self.listed.is_none() {
+                None
+            } else {
+                self.listed.or(older.listed)
+            },
         }
     }
 
@@ -696,6 +707,7 @@ impl std::fmt::Debug for ConfigEdit {
             .field("max_room_name", &self.max_room_name)
             .field("max_room_description", &self.max_room_description)
             .field("admission", &self.admission)
+            .field("listed", &self.listed)
             .finish()
     }
 }
@@ -1688,6 +1700,14 @@ fn build_config(
         }
         super::open_admission::apply_admission(&mut next, on);
     }
+    if let Some(listed) = edit.listed {
+        if next.privacy_mode != river_core::room_state::privacy::PrivacyMode::Public
+            || next.public_admission.is_none()
+        {
+            return Err(super::open_admission::LISTED_REQUIRES_OPEN.into());
+        }
+        super::open_admission::apply_listed(&mut next, listed);
+    }
     // Already what the owner asked for (a repeated open, or the same change made elsewhere):
     // nothing to sign, as the web UI's `held_after_edit`. A version bump with no change could
     // win the signature-digest tie against a real change from another device.
@@ -1725,22 +1745,32 @@ fn admission_settled(room: &LiveRoom, e: &Entry) -> bool {
     let Some(Intent::Config(edit)) = &e.intent else {
         return false;
     };
-    let Some(on) = edit.admission else {
-        return false;
-    };
-    let rest = ConfigEdit {
-        admission: None,
-        ..edit.clone()
-    };
-    rest.is_empty()
-        && room
-            .stored
-            .room_state
-            .configuration
-            .configuration
-            .public_admission
-            .is_some()
-            == on
+    let cfg = &room.stored.room_state.configuration.configuration;
+    if let Some(on) = edit.admission {
+        let rest = ConfigEdit {
+            admission: None,
+            ..edit.clone()
+        };
+        if rest.is_empty() && cfg.public_admission.is_some() == on {
+            return true;
+        }
+    }
+    if let Some(listed) = edit.listed {
+        let rest = ConfigEdit {
+            listed: None,
+            ..edit.clone()
+        };
+        if rest.is_empty()
+            && cfg.privacy_mode == river_core::room_state::privacy::PrivacyMode::Public
+            && cfg
+                .public_admission
+                .as_ref()
+                .is_some_and(|p| p.listed == listed)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// What a configuration is built on, and at which version.

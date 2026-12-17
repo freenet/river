@@ -463,6 +463,7 @@ fn with_details(mut room: Room) -> Room {
         open: false,
         open_unused: false,
         open_no_pow: false,
+        listed: false,
     };
     // Member-ID tags for names two members share (freenet/river#1213), as a room read from
     // the node gets them.

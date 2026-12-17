@@ -8416,6 +8416,58 @@ fn a_pruned_newcomer_sees_what_their_next_message_does_and_can_cancel_the_proof(
     );
 }
 
+#[test]
+fn the_owner_of_an_open_public_room_can_toggle_list_in_discover_immediately() {
+    let mut rt = render(from_node(OWNED), WINDOW_SIZE);
+    press(&mut rt, "room-title");
+    assert!(
+        rt.find("details-list-in-discover-checkbox").is_none(),
+        "hidden when Anyone can join is off"
+    );
+
+    // Open the room as the node would show it.
+    show_owned(&mut rt, |r| {
+        r.details.open = true;
+        r.details.listed = false;
+    });
+    assert!(rt.find("details-list-in-discover-checkbox").is_some());
+    assert!(shows(
+        &rt,
+        crate::rooms::open_admission::LIST_IN_DISCOVER_NOTE
+    ));
+
+    // Clicking toggles immediately without confirmation.
+    press(&mut rt, "details-list-in-discover-checkbox");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    assert_eq!(sent.len(), 1);
+    let Action::SetRoomDetails { edit } = &sent[0].action else {
+        panic!("a details change, not {:?}", sent[0].action);
+    };
+    assert_eq!(
+        *edit,
+        crate::rooms::outbox::ConfigEdit {
+            listed: Some(true),
+            ..Default::default()
+        }
+    );
+
+    // Room reflects listed=true; clicking again sends listed=false.
+    show_owned(&mut rt, |r| r.details.listed = true);
+    press(&mut rt, "details-list-in-discover-checkbox");
+    let sent = std::mem::take(&mut rt.state.chat.outgoing);
+    let Some(Action::SetRoomDetails { edit }) = sent.last().map(|c| &c.action) else {
+        panic!("a details change");
+    };
+    assert_eq!(edit.listed, Some(false));
+
+    // Closing the room hides List in Discover.
+    show_owned(&mut rt, |r| {
+        r.details.open = false;
+        r.details.listed = false;
+    });
+    assert!(rt.find("details-list-in-discover-checkbox").is_none());
+}
+
 /// The owner of a public room has "Anyone can join" in the room details, as in the web UI;
 /// ticking it asks first, and confirming sends the change on its own, with the dialog open.
 #[test]

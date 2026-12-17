@@ -159,6 +159,9 @@ pub struct Form {
     /// "Anyone can join" is ticked in the create dialog (a public room only; ticking Private
     /// clears it), as in the web UI's create dialog. Off by default.
     pub anyone_can_join: bool,
+    /// "List in Discover" is ticked in the create dialog (only while "Anyone can join" is
+    /// ticked on a public room). Off by default.
+    pub list_in_discover: bool,
     /// Create was pressed with "Anyone can join" ticked: the confirmation is showing. Nothing
     /// is created until it is confirmed.
     pub confirming_open: bool,
@@ -243,6 +246,7 @@ impl Default for Form {
             code: TextEdit::new(""),
             private: false,
             anyone_can_join: false,
+            list_in_discover: false,
             confirming_open: false,
             token: TextEdit::new(""),
             replace: None,
@@ -2485,7 +2489,7 @@ impl Chat {
             self.form.confirming_open = true;
             return;
         }
-        self.create_now(name, nickname, private, false);
+        self.create_now(name, nickname, private, false, false);
     }
 
     /// The owner confirmed creating a room anyone can join ("Create room anyone can join").
@@ -2500,10 +2504,18 @@ impl Chat {
             self.form.error = Some(why);
             return;
         }
-        self.create_now(name, nickname, false, true);
+        let list_in_discover = self.form.list_in_discover;
+        self.create_now(name, nickname, false, true, list_in_discover);
     }
 
-    fn create_now(&mut self, name: String, nickname: String, private: bool, anyone_can_join: bool) {
+    fn create_now(
+        &mut self,
+        name: String,
+        nickname: String,
+        private: bool,
+        anyone_can_join: bool,
+        list_in_discover: bool,
+    ) {
         self.close_dialog();
         self.emit(
             String::new(),
@@ -2512,6 +2524,7 @@ impl Chat {
                 nickname,
                 private,
                 anyone_can_join,
+                list_in_discover: list_in_discover && anyone_can_join && !private,
             },
         );
     }
@@ -2522,6 +2535,7 @@ impl Chat {
         self.form.private = !self.form.private;
         if self.form.private {
             self.form.anyone_can_join = false;
+            self.form.list_in_discover = false;
             self.form.confirming_open = false;
         }
     }
@@ -2533,8 +2547,17 @@ impl Chat {
         }
         self.form.anyone_can_join = !self.form.anyone_can_join;
         if !self.form.anyone_can_join {
+            self.form.list_in_discover = false;
             self.form.confirming_open = false;
         }
+    }
+
+    /// Tick or untick "List in Discover" in the create dialog (only when public and open).
+    pub fn toggle_create_list_in_discover(&mut self) {
+        if self.form.private || !self.form.anyone_can_join {
+            return;
+        }
+        self.form.list_in_discover = !self.form.list_in_discover;
     }
 
     /// Back from the open-room confirmation: nothing is created.
