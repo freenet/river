@@ -491,7 +491,8 @@ pub struct ConfigEdit {
     /// room that is already open keeps its policy (and its proof-of-work epoch).
     pub admission: Option<bool>,
     /// "List in Discover" toggled on (`Some(true)`) or off (`Some(false)`). Requires a public
-    /// room that already has an open-admission policy.
+    /// room that already has an open-admission policy; a queued `listed` edit is dropped when
+    /// a later `admission: Some(false)` supersedes it in [`ConfigEdit::over`].
     pub listed: Option<bool>,
 }
 
@@ -514,7 +515,11 @@ impl ConfigEdit {
             max_room_name: self.max_room_name.or(older.max_room_name),
             max_room_description: self.max_room_description.or(older.max_room_description),
             admission: self.admission.or(older.admission),
-            listed: self.listed.or(older.listed),
+            listed: if self.admission == Some(false) && self.listed.is_none() {
+                None
+            } else {
+                self.listed.or(older.listed)
+            },
         }
     }
 
@@ -702,6 +707,7 @@ impl std::fmt::Debug for ConfigEdit {
             .field("max_room_name", &self.max_room_name)
             .field("max_room_description", &self.max_room_description)
             .field("admission", &self.admission)
+            .field("listed", &self.listed)
             .finish()
     }
 }

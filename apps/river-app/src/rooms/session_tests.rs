@@ -4042,6 +4042,34 @@ fn a_room_created_open_to_anyone_is_stored_with_the_policy() {
             crate::rooms::open_admission::DEFAULT_MAX_PROVISIONAL
         );
         assert!(config.max_user_bans >= crate::rooms::open_admission::MIN_USER_BANS_WHEN_OPEN);
+        assert!(!policy.listed);
+        assert_eq!(w.puts.len(), 1);
+    });
+}
+
+/// "List in Discover" in the create dialog reaches the stored and published room with
+/// `public_admission.listed == true` through `Action::CreateRoom` -> `session` -> `work`.
+#[test]
+fn a_room_created_listed_for_discover_is_stored_with_listed_true() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let (session, _dir) = following(&node, &[&a], "create-listed", quick());
+    session.list(Action::CreateRoom {
+        name: "Listed club".into(),
+        nickname: "Ada".into(),
+        private: false,
+        anyone_can_join: true,
+        list_in_discover: true,
+    });
+    session.wait_rooms("the new room is in the list", |r, _, _| {
+        r.iter().any(|r| r.name == "Listed club")
+    });
+    node.with(|w| {
+        let created = stored_besides(w, &[a.vk()]);
+        assert_eq!(created.len(), 1);
+        let config = &created[0].room_state.configuration.configuration;
+        let policy = config.public_admission.as_ref().expect("open to anyone");
+        assert!(policy.listed);
         assert_eq!(w.puts.len(), 1);
     });
 }

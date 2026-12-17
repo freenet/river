@@ -7772,3 +7772,107 @@ fn listed_edit_requires_open_public_room_and_settles_elsewhere() {
     assert!(outbox.is_empty());
     assert!(outbox.view(&room, &minutes).details.listed);
 }
+
+#[test]
+fn config_edit_over_merges_listed_and_supersedes_on_close() {
+    let open_and_list = ConfigEdit {
+        listed: Some(true),
+        ..ConfigEdit::default()
+    }
+    .over(&ConfigEdit {
+        admission: Some(true),
+        ..ConfigEdit::default()
+    });
+    assert_eq!(open_and_list.admission, Some(true));
+    assert_eq!(open_and_list.listed, Some(true));
+
+    // A later close drops an earlier queued `listed` edit so closing is not refused.
+    let close_over_listed = ConfigEdit {
+        admission: Some(false),
+        ..ConfigEdit::default()
+    }
+    .over(&ConfigEdit {
+        listed: Some(true),
+        ..ConfigEdit::default()
+    });
+    assert_eq!(close_over_listed.admission, Some(false));
+    assert_eq!(close_over_listed.listed, None);
+
+    // Build check: closing an open room after coalescing leaves `public_admission` None.
+    let f = Fixture::new();
+    let mut room = owner_public(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, admission(true)));
+    let open_delta = next(&mut outbox, &room, Instant::now()).unwrap();
+    room.apply_delta(open_delta).unwrap();
+    assert!(outbox.answered(&mut room, Ok(())));
+
+    let cfg = &room.stored.room_state.configuration.configuration;
+    assert!(cfg.public_admission.is_some());
+    let version = cfg.configuration_version + 1;
+    let delta = other_device(&f, &room, version, |c| {
+        crate::rooms::open_admission::apply_listed(c, true);
+    });
+    room.apply_delta(delta).unwrap();
+    assert!(
+        room.stored
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .as_ref()
+            .unwrap()
+            .listed
+    );
+
+    assert!(outbox.command(
+        &room,
+        Action::SetRoomDetails {
+            edit: close_over_listed
+        }
+    ));
+    let closed_delta = next(&mut outbox, &room, Instant::now()).unwrap();
+    assert!(
+        the_config(&closed_delta)
+            .configuration
+            .public_admission
+            .is_none()
+    );
+}
+
+#[test]
+fn listed_edit_refuses_private_room() {
+    let f = Fixture::new();
+    let room = owner_private(&f);
+    let mut outbox = outbox();
+    assert!(outbox.command(
+        &room,
+        Action::SetRoomDetails {
+            edit: ConfigEdit {
+                listed: Some(true),
+                ..ConfigEdit::default()
+            },
+        }
+    ));
+    let view = outbox.view(&room, &minutes);
+    let expected = format!(
+        "Not saved. {}",
+        crate::rooms::open_admission::LISTED_REQUIRES_OPEN
+    );
+    assert_eq!(
+        view.details
+            .pending
+            .as_ref()
+            .and_then(|p| p.failed.as_deref()),
+        Some(expected.as_str())
+    );
+    // Debug includes `listed` (non-secret).
+    let dbg = format!(
+        "{:?}",
+        ConfigEdit {
+            listed: Some(true),
+            ..ConfigEdit::default()
+        }
+    );
+    assert!(dbg.contains("listed: Some(true)"), "{dbg}");
+}

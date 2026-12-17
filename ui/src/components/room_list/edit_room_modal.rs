@@ -963,9 +963,6 @@ fn settle_admission_refusal(
     }
 }
 
-/// Whether the room `owner_key` has an open-admission policy right now; `None`
-/// if it is not there or the read failed. It reads the room the edit was for,
-/// not whichever room the dialog shows by the time the edit finishes.
 /// The edit that sets `listed` on an open public room's policy. Refuses if the
 /// room is private or closed by the time the edit is signed.
 fn listed_edit(listed: bool) -> impl Fn(&mut Configuration, &EditCtx) -> Result<(), String> {
@@ -1011,6 +1008,9 @@ fn room_listed_state(owner_key: &VerifyingKey) -> Option<bool> {
     })
 }
 
+/// Whether the room `owner_key` has an open-admission policy right now; `None`
+/// if it is not there or the read failed. It reads the room the edit was for,
+/// not whichever room the dialog shows by the time the edit finishes.
 fn room_open_state(owner_key: &VerifyingKey) -> Option<bool> {
     let rooms = ROOMS.try_read().ok()?;
     rooms.map.get(owner_key).map(|r| {
@@ -1396,9 +1396,6 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
     }
 }
 
-/// The checkbox. The click's default (the browser flipping the box) is
-/// cancelled and the box re-renders from the room's actual policy, so a
-/// change that is cancelled or refused leaves it as it was.
 /// The "List in Discover" toggle in room details, shown only when "Anyone can
 /// join" is enabled on a public room. Applies immediately without confirmation.
 #[component]
@@ -1447,6 +1444,9 @@ fn ListInDiscoverField(config: Configuration) -> Element {
     }
 }
 
+/// The checkbox. The click's default (the browser flipping the box) is
+/// cancelled and the box re-renders from the room's actual policy, so a
+/// change that is cancelled or refused leaves it as it was.
 #[component]
 fn AnyoneCanJoinBox(is_on: bool, on_toggle: EventHandler<bool>) -> Element {
     rsx! {

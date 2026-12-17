@@ -4344,7 +4344,7 @@ mod tests {
     // ranking must hold for either order.)
     // =====================================================================
 
-    fn empty_rooms_for_merge() -> Rooms {
+    pub(super) fn empty_rooms_for_merge() -> Rooms {
         Rooms {
             map: HashMap::new(),
             current_room_key: None,
@@ -12113,7 +12113,7 @@ mod stored_rooms_drift {
 
 #[cfg(test)]
 mod undecryptable_secret_blob_tests {
-    use super::tests::make_private_owner_room;
+    use super::tests::{empty_rooms_for_merge, make_private_owner_room};
     use super::*;
 
     /// A secret blob that does not decrypt is skipped: no secret is taken from it,
@@ -12146,5 +12146,71 @@ mod undecryptable_secret_blob_tests {
         room.secrets.clear();
         room.repopulate_secrets_from_state();
         assert!(room.secrets.is_empty());
+    }
+
+    #[test]
+    fn create_new_room_with_discover_gates_listed_to_open_public_rooms() {
+        let mut rng = rand::thread_rng();
+
+        let mut rooms = empty_rooms_for_merge();
+        let vk_listed = rooms.create_new_room_with_discover(
+            SigningKey::generate(&mut rng),
+            "Public Listed".into(),
+            "Owner".into(),
+            false,
+            true,
+            true,
+        );
+        let cfg_listed = &rooms
+            .map
+            .get(&vk_listed)
+            .unwrap()
+            .room_state
+            .configuration
+            .configuration;
+        if crate::util::open_admission::OPEN_ACTIONS_ENABLED {
+            assert_eq!(
+                cfg_listed.public_admission.as_ref().map(|p| p.listed),
+                Some(true)
+            );
+        } else {
+            assert!(cfg_listed.public_admission.is_none());
+        }
+
+        let vk_closed = rooms.create_new_room_with_discover(
+            SigningKey::generate(&mut rng),
+            "Public Closed".into(),
+            "Owner".into(),
+            false,
+            false,
+            true,
+        );
+        assert!(rooms
+            .map
+            .get(&vk_closed)
+            .unwrap()
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none());
+
+        let vk_private = rooms.create_new_room_with_discover(
+            SigningKey::generate(&mut rng),
+            "Private".into(),
+            "Owner".into(),
+            true,
+            true,
+            true,
+        );
+        assert!(rooms
+            .map
+            .get(&vk_private)
+            .unwrap()
+            .room_state
+            .configuration
+            .configuration
+            .public_admission
+            .is_none());
     }
 }
