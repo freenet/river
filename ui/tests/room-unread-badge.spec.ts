@@ -431,23 +431,30 @@ test.describe("Members back arrow counts the open room's unread messages", () =>
     await expect(backArrow(page)).toHaveAccessibleName("Back to chat");
   });
 
-  test("a mentions-and-replies room counts only arrivals that mention the reader", async ({ page }) => {
+  test("a mentions-only room counts every unread but only mentions in the title", async ({ page }) => {
     await openRoomAtBottom(page, "Team Chat Room");
     await setNotificationMode(page, "Mentions & replies only");
     await hideChatBehindMembers(page);
     const me = await selfMemberId(page);
 
+    const initialTitle = await hiddenTitleCount(page);
     await deliverOffscreen(page, "arrival that mentions nobody");
     await settle(page);
-    await expect(membersBadge(page), "an arrival that mentions nobody was counted").toHaveCount(0);
+    // freenet/river#1254: counted, in the quiet style, without raising the title.
+    await expect(membersBadge(page)).toHaveText("1");
+    await expect(membersBadge(page)).toHaveAttribute("data-alerts", "false");
+    await expect(backArrow(page)).toHaveAccessibleName("Back to chat, 1 unread message");
+    expect(await hiddenTitleCount(page)).toBe(initialTitle);
 
     // The token renders as a mention chip, so wait on the plain text after it.
     await callRiverTest(page, "appendMessage", `@[Me](rv:${me}) arrival that mentions the reader`);
     await expect(page.getByText("arrival that mentions the reader", { exact: false })).toHaveCount(1, {
       timeout: 5_000,
     });
-    await expect(membersBadge(page), "an arrival that mentions the reader was not counted").toHaveText("1");
-    await expect(backArrow(page)).toHaveAccessibleName("Back to chat, 1 unread mention or reply");
+    await expect(membersBadge(page)).toHaveText("2");
+    await expect(membersBadge(page)).toHaveAttribute("data-alerts", "true");
+    expect(await hiddenTitleCount(page)).toBe(initialTitle + 1);
+    await expect(backArrow(page)).toHaveAccessibleName("Back to chat, 2 unread messages, 1 mention or reply");
   });
 
   // A hidden chat has no layout, so the arrival is not followed: back in the

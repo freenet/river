@@ -308,7 +308,7 @@ impl Chat {
             .map(|r| RoomItem {
                 key: &r.key,
                 name: &r.name,
-                unread: self.unread_of(r),
+                unread: self.badge_of(r).count,
             })
             .collect();
         let members: Vec<MemberItem> = self
@@ -472,7 +472,7 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
                 debug_assert!(false, "a switcher hit names a room that is gone");
                 return el().key(format!("switcher-row-{i}"));
             };
-            (room.name.clone(), None, "Room", chat.unread_of(room))
+            (room.name.clone(), None, "Room", chat.badge_of(room))
         }
         Target::Member(uid) => {
             let Some(m) = chat.room().and_then(|r| r.member_by_uid(uid)) else {
@@ -483,7 +483,7 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
                 m.shown_name(),
                 Some(avatar(Some(m), m.id, 24.0)),
                 "Member",
-                0,
+                super::RoomBadge::default(),
             )
         }
     };
@@ -506,7 +506,7 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
     r = r.child(
         label(
             name,
-            if unread > 0 {
+            if unread.count > 0 {
                 st::ROOM_STRONG
             } else {
                 st::ROOM
@@ -517,17 +517,8 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
         .grow(1.0)
         .min_w(0.0),
     );
-    if unread > 0 {
-        r = r.child(
-            el().key("unread")
-                .h(18.0)
-                .min_w(20.0)
-                .px(6.0)
-                .radius(9.0)
-                .center()
-                .fill(p.accent_soft)
-                .child(label(unread.to_string(), st::BADGE, p.accent)),
-        );
+    if unread.count > 0 {
+        r = r.child(super::view::unread_badge(unread, p));
     }
     r = r.child(label(tag, st::SMALL, p.text_muted));
     if selected {

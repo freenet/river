@@ -66,10 +66,10 @@ until the reader reaches them.
 
 While another mobile panel replaces the chat, Latest is hidden with it, so
 the open room's unread count, under its notification mode, shows in one place
-per panel. Neither marks anything read, and both count with
-`count_unread_in_room_data_with_mode` under the room's mode, so Muted shows
-nothing and Mentions & replies counts only arrivals that mention or reply to
-the reader.
+per panel. Neither marks anything read, and both count as the room's row
+badge does (`room_badge` in `document_title.rs`): every unread message, so
+Muted shows nothing, and a Mentions & replies room's badge is quiet until an
+arrival mentions or replies to the reader (freenet/river#1254).
 
 - **Rooms:** the open room's row in the room list shows its count as every
   other row does (`room_list.rs`, while `MOBILE_VIEW` is not `Chat`;
@@ -79,7 +79,7 @@ the reader.
   the count (`members-current-room-unread-badge`, opted into through
   `BackToChatButton`'s `current_room_badge`), and its accessible label and
   tooltip word it as the room's row does ("Back to chat, 2 unread messages",
-  or "…mentions or replies").
+  plus ", 1 mention or reply" in a Mentions & replies room).
 
 While the chat shows, the open room's row has no badge, and the hamburger,
 which shows only with the chat, always leaves the open room out.

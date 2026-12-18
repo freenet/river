@@ -3,9 +3,11 @@
 //! yours, and the newest one. A click opens that room at the first mention (or the first
 //! unread message). "Mark all read" clears every room.
 //!
-//! What counts follows [`Chat::unread_of`], so the overview, the room list's badges, the quick
-//! switcher and the window title always agree: a muted room counts for nothing and is left
-//! out, a room in "Mentions & replies only" counts just those messages.
+//! What counts follows [`Chat::unread_of`], so the overview, the dock and tray badge and the
+//! tray menu always agree: a muted room counts for nothing and is left out, a room in
+//! "Mentions & replies only" counts just those messages. The room list's and the quick
+//! switcher's badges count every unread message instead ([`Chat::badge_of`],
+//! freenet/river#1254).
 //!
 //! The selection is a pure function ([`rows`]) over plain rooms, tested without a window.
 //! [`Chat`] holds whether the overview is open and acts on a choice; [`overview_dialog`] draws

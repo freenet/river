@@ -1,7 +1,7 @@
 //! The mobile back arrow that returns to the chat from the rooms or members
 //! panel, and the count badge the hamburger buttons share.
 
-use crate::components::app::document_title::{count_unread_in_current_room, CurrentRoomUnread};
+use crate::components::app::document_title::{count_unread_in_current_room, RoomBadge};
 use crate::components::app::{MobileView, MOBILE_VIEW};
 use crate::components::room_list::unread_badge_label;
 use dioxus::prelude::*;
@@ -9,7 +9,8 @@ use dioxus_free_icons::icons::fa_solid_icons::FaArrowLeft;
 use dioxus_free_icons::Icon;
 
 /// `current_room_badge` is the test id of a badge counting the open room's
-/// unread messages under its notification mode, or `None` for no badge. The
+/// unread messages as its row's badge does (every one unless the room is
+/// Muted, freenet/river#1254), or `None` for no badge. The
 /// members panel opts in: while it replaces the chat, Latest is hidden with
 /// the chat and so is the room list. The rooms panel does not, since the open
 /// room's row there shows the same count beside its arrow.
@@ -45,13 +46,13 @@ fn back_to_chat(
     class: &'static str,
     icon_size: u32,
     testid: &'static str,
-    badge: Option<(CurrentRoomUnread, &'static str)>,
+    badge: Option<(RoomBadge, &'static str)>,
 ) -> Element {
     // The badge is visual-only, so its count lives in the label, worded as
     // the room's row words it.
     let unread_label = badge
         .filter(|(unread, _)| unread.count > 0)
-        .map(|(unread, _)| unread_badge_label(unread.count, unread.is_mentions));
+        .map(|(unread, _)| unread_badge_label(unread));
     let aria_label = match &unread_label {
         Some(label) => format!("Back to chat, {label}"),
         None => "Back to chat".to_string(),
@@ -66,7 +67,7 @@ fn back_to_chat(
             onclick: move |_| crate::util::defer(move || *MOBILE_VIEW.write() = MobileView::Chat),
             Icon { icon: FaArrowLeft, width: icon_size, height: icon_size }
             if let Some((unread, badge_testid)) = badge {
-                CountBadge { count: unread.count, position: "-top-1.5 -right-2", testid: badge_testid }
+                CountBadge { count: unread.count, quiet: !unread.alerts(), position: "-top-1.5 -right-2", testid: badge_testid }
             }
         }
     }
@@ -75,14 +76,27 @@ fn back_to_chat(
 /// A visual-only count on a `relative` button's corner, absent at zero. The
 /// accent text colour as its fill and the panel colour as its text, so it
 /// reads in both themes (a white count on the light dark-theme accent would
-/// not).
+/// not). `quiet` when no mode alerts for any of what it counts
+/// (freenet/river#1254): the panel colour as its fill and the secondary text
+/// colour as its text and outline.
 #[component]
-pub fn CountBadge(count: usize, position: &'static str, testid: &'static str) -> Element {
+pub fn CountBadge(
+    count: usize,
+    #[props(default)] quiet: bool,
+    position: &'static str,
+    testid: &'static str,
+) -> Element {
+    let colours = if quiet {
+        "bg-panel text-text-secondary border border-border-hover"
+    } else {
+        "bg-[var(--color-link)] text-[var(--color-panel)]"
+    };
     rsx! {
         if count > 0 {
             span {
-                class: "absolute {position} flex items-center justify-center min-w-4 h-4 px-1 rounded-full bg-[var(--color-link)] text-[var(--color-panel)] text-[10px] font-semibold leading-none pointer-events-none",
+                class: "absolute {position} flex items-center justify-center min-w-4 h-4 px-1 rounded-full {colours} text-[10px] font-semibold leading-none pointer-events-none",
                 "data-testid": testid,
+                "data-alerts": if quiet { "false" } else { "true" },
                 "aria-hidden": "true",
                 "{count}"
             }

@@ -2921,8 +2921,8 @@ pub fn Conversation() -> Element {
                                     // The button's aria-label overrides descendant text in
                                     // accessible-name computation, so the unread count must
                                     // live HERE — the badge below is visual-only.
-                                    "aria-label": if panel_unread() > 0 {
-                                        format!("Open room list, {} unread", panel_unread())
+                                    "aria-label": if panel_unread().count > 0 {
+                                        format!("Open room list, {} unread", panel_unread().count)
                                     } else {
                                         "Open room list".to_string()
                                     },
@@ -2937,7 +2937,7 @@ pub fn Conversation() -> Element {
                                     // Unread-elsewhere badge: new messages in OTHER rooms
                                     // (and DMs) are invisible on mobile while a room fills
                                     // the screen — surface them on the room-list button.
-                                    CountBadge { count: panel_unread(), position: "top-0 right-0", testid: "hamburger-unread-badge" }
+                                    CountBadge { count: panel_unread().count, quiet: !panel_unread().alerts, position: "top-0 right-0", testid: "hamburger-unread-badge" }
                                 }
                                 // Description is a sibling of the title button, not a child:
                                 // `<a>` is interactive content and cannot be nested inside
@@ -3945,8 +3945,8 @@ pub fn Conversation() -> Element {
                                 "data-testid": "hamburger-rooms-button",
                                 // Count in the button's own accessible name; the badge
                                 // below is visual-only (see the room-header hamburger).
-                                "aria-label": if panel_unread() > 0 {
-                                    format!("Open room list, {} unread", panel_unread())
+                                "aria-label": if panel_unread().count > 0 {
+                                    format!("Open room list, {} unread", panel_unread().count)
                                 } else {
                                     "Open room list".to_string()
                                 },
@@ -3955,7 +3955,7 @@ pub fn Conversation() -> Element {
                                 // Same unread-elsewhere badge as the room-header
                                 // hamburger; with no room selected every room's
                                 // unread (plus DMs) counts.
-                                CountBadge { count: panel_unread(), position: "top-0 right-0", testid: "hamburger-unread-badge" }
+                                CountBadge { count: panel_unread().count, quiet: !panel_unread().alerts, position: "top-0 right-0", testid: "hamburger-unread-badge" }
                             }
                         }
                         // freenet/river#509: this panel is the ONLY thing a

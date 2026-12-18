@@ -5453,7 +5453,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_and_mentions_only_rooms_do_not_rank_as_unread() {
+    fn muted_rooms_do_not_rank_as_unread_and_mentions_only_rooms_rank_by_their_badge() {
         let board = rune::clipboard::memory();
         let mut rt = node_rooms_with_keys(&board);
         let design = room_key(&rt, "Design Crew");
@@ -5476,11 +5476,12 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        // Muted counts as none. A mentions-only room ranks only for the messages that mention
-        // you, which the example's two do not; so both fall back to the room list's order.
+        // Muted counts as none, so Design Crew falls back to the room list's order. A
+        // mentions-only room ranks by what its badge shows, every unread message
+        // (freenet/river#1254), so Rust Help's two put it first.
+        let rust = room_key(&rt, "Rust Help");
         let town = room_key(&rt, "Town Square");
-        let design = room_key(&rt, "Design Crew");
-        assert_eq!(order, [town, design]);
+        assert_eq!(order, [rust, town]);
     }
 
     #[test]

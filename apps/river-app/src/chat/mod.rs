@@ -329,6 +329,16 @@ impl ReadMark {
 
 type ImitationCacheEntry = (String, u64, u64, std::rc::Rc<member_modal::Imitations>);
 
+/// A room's unread badge ([`Chat::badge_of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomBadge {
+    /// Unread messages from others; 0 for a muted room.
+    pub count: usize,
+    /// Whether any of them is one the room's mode notifies for: the badge is drawn in the
+    /// accent, else quiet.
+    pub alerts: bool,
+}
+
 pub struct Chat {
     pub source: Source,
     /// The node River uses, and the form that picks another.
@@ -793,6 +803,21 @@ impl Chat {
             NotificationMode::All => room.unread,
             NotificationMode::MentionsAndReplies => room.unread_for_me(room.unread),
             NotificationMode::Muted => 0,
+        }
+    }
+
+    /// What the room's badge in the room list and the quick switcher shows: every unread
+    /// message from others, whatever the room's mode, except in a muted room
+    /// (freenet/river#1254). The mode decides only how loud the badge is: in the accent when
+    /// [`Chat::unread_of`] counts any of them, else quiet. The dock and tray badge, the tray
+    /// menu, the overview and notifications stay with [`Chat::unread_of`].
+    pub fn badge_of(&self, room: &Room) -> RoomBadge {
+        if self.mode_of(&room.key) == NotificationMode::Muted {
+            return RoomBadge::default();
+        }
+        RoomBadge {
+            count: room.unread,
+            alerts: self.unread_of(room) > 0,
         }
     }
 

@@ -149,6 +149,33 @@ fn selecting_a_room_opens_its_conversation() {
 }
 
 #[test]
+fn ordinary_unreads_badge_a_default_room_without_raising_the_alert_total() {
+    let s = connected();
+    let room = s
+        .chat
+        .rooms()
+        .iter()
+        .find(|r| r.key == PRIVATE_ROOM)
+        .unwrap();
+    assert!(room.unread > 0);
+    assert_eq!(s.chat.unread_of(room), 0, "ordinary messages do not alert");
+    let badge = s.chat.badge_of(room);
+    assert_eq!(
+        badge.count, room.unread,
+        "the badge counts every unread message"
+    );
+    assert!(!badge.alerts, "with no mention the badge is quiet");
+    let rt = render(s, WINDOW_SIZE);
+    assert!(rt.find(&format!("room-{PRIVATE_ROOM}/unread")).is_some());
+    // A muted room still shows nothing.
+    let mut s = connected();
+    s.chat
+        .set_mode(PRIVATE_ROOM, crate::rooms::modes::NotificationMode::Muted);
+    let rt = render(s, WINDOW_SIZE);
+    assert!(rt.find(&format!("room-{PRIVATE_ROOM}/unread")).is_none());
+}
+
+#[test]
 fn only_the_open_room_loses_its_unread_badge() {
     let mut rt = render(connected_all(), WINDOW_SIZE);
     let badge = |room: &str| format!("room-{room}/unread");
