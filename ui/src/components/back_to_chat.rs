@@ -77,8 +77,8 @@ fn back_to_chat(
 /// accent text colour as its fill and the panel colour as its text, so it
 /// reads in both themes (a white count on the light dark-theme accent would
 /// not). `quiet` when no mode alerts for any of what it counts
-/// (freenet/river#1254): the panel colour as its fill and the secondary text
-/// colour as its text and outline.
+/// (freenet/river#1254): the panel colour as its fill, the secondary text
+/// colour as its text, and a border-colour outline.
 #[component]
 pub fn CountBadge(
     count: usize,

@@ -287,7 +287,7 @@ impl RiverApp {
     }
 }
 
-/// The count badge the room list and the overview use.
+/// The overview's count badge (the room list draws its own, [`super::view::unread_badge`]).
 fn count_badge(n: usize, key: &str, p: &Palette) -> El {
     el().key(key.to_owned())
         .h(18.0)

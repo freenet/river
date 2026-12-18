@@ -1105,8 +1105,8 @@ fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
 }
 
 /// A room's unread count as a pill: filled in the accent when the room's mode notifies for
-/// any of the messages, else quiet, an outline in the secondary text colour as the web UI
-/// draws it (freenet/river#1254). An outline, not a fill, so it shows on the rail, a hovered
+/// any of the messages, else quiet: the count in the secondary text colour inside an outline in
+/// the strong line colour, as the web UI draws it (freenet/river#1254). An outline, not a fill, so it shows on the rail, a hovered
 /// row and a highlighted switcher row in both themes.
 pub(super) fn unread_badge(badge: super::RoomBadge, p: &Palette) -> El {
     let pill = el()

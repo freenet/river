@@ -359,10 +359,10 @@ pub fn RoomList() -> Element {
                 // That mode's scan decrypts message bodies and is NOT cheap:
                 // its unread tail is the whole message buffer whenever the
                 // room has never been opened or the last-read marker aged
-                // out. It is memoized per room inside
-                // `count_unread_in_room_data_with_mode`, which is what keeps
-                // this memo affordable on every ROOMS write — see that
-                // function's docs before removing the memo.
+                // out. `room_badge` reads it through the per-room memo
+                // `cached_mention_unread_count`, which is what keeps this memo
+                // affordable on every ROOMS write; see that function's docs
+                // before removing the memo.
                 let mode = rooms.notification_mode(&room_key);
                 // The open room's Latest button offers its unread messages
                 // while the chat shows, so its row badges none.
@@ -780,8 +780,9 @@ pub fn RoomList() -> Element {
                                             role: "img",
                                             // In the accent when the room's mode
                                             // alerts for any of the messages, else
-                                            // quiet: an outline in the secondary
-                                            // text colour (freenet/river#1254).
+                                            // quiet: the count in the secondary text
+                                            // colour inside a border-colour outline
+                                            // (freenet/river#1254).
                                             class: format!(
                                                 "ml-2 flex-shrink-0 {} items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums {}",
                                                 if is_current { "inline-flex md:hidden" } else { "inline-flex" },

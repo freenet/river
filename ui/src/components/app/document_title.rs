@@ -321,7 +321,8 @@ fn unreadable_body_may_become_readable(
 ///   reply to one of their messages (the same
 ///   [`crate::components::app::notifications::mentions_or_replies_to_self`]
 ///   predicate that gates browser notifications). Zero qualifying messages
-///   means no badge even when other unreads exist.
+///   means nothing alerts even when other unreads exist (the room's badge
+///   still counts them, quietly).
 /// * `Muted` — always 0; a muted room never badges and never inflates the
 ///   totals, matching the modal's "Never notify for this room" wording.
 ///
@@ -369,6 +370,11 @@ pub fn count_unread_in_room_data_with_mode(
 /// What a room's unread badge shows (freenet/river#1254): every unread
 /// message, whatever the room's mode, except in a Muted room, which shows
 /// none. The mode decides only how loud the badge is ([`RoomBadge::alerts`]).
+///
+/// Unlike the alert count, this counts private bodies the reader cannot
+/// decrypt ([`unreadable_body_may_become_readable`] governs alerts only):
+/// they are unread messages, the badge is quiet unless something else
+/// alerts, and opening the room clears them like any other.
 ///
 /// Badges only: the document title, browser notifications and anything else
 /// that ALERTS stays with [`count_unread_in_room_data_with_mode`], so a busy
@@ -765,13 +771,12 @@ pub struct PanelUnread {
     pub alerts: bool,
 }
 
-/// Count the open room's unread messages under its notification mode.
+/// The open room's [`RoomBadge`].
 ///
 /// Drives the badge on the members panel's mobile back arrow
 /// (`back_to_chat.rs`): while that panel replaces the chat, Latest is hidden
-/// with it and so is the room list, whose open-room row counts the same value
-/// with [`count_unread_in_room_data_with_mode`] behind the rooms panel
-/// (`room_list.rs`). Called as `use_memo(count_unread_in_current_room)`, so
+/// with it and so is the room list, whose open-room row shows the same
+/// [`room_badge`] behind the rooms panel (`room_list.rs`). Called as `use_memo(count_unread_in_current_room)`, so
 /// like [`count_unread_behind_rooms_panel`] it anchors and nudges itself;
 /// pinned by `unread_wrappers_anchor_and_nudge` below.
 pub fn count_unread_in_current_room() -> RoomBadge {
