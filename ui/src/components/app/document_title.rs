@@ -309,9 +309,11 @@ fn unreadable_body_may_become_readable(
 
 /// Count the unread messages in `room_data` that its
 /// [`NotificationMode`](crate::room_data::NotificationMode) surfaces
-/// (freenet/river#500). This is THE per-room badge value: the room-list
-/// badge, the document-title `(N)` total, and the mobile hamburger badge
-/// all sum these same per-room values, so every surface agrees.
+/// (freenet/river#500). This is THE per-room ALERT value: the
+/// document-title `(N)` total and browser notifications follow it, and it
+/// decides whether a room's badge is drawn in the accent. The badges
+/// themselves count every unread message unless the room is Muted
+/// ([`room_badge`], freenet/river#1254).
 ///
 /// * `All` — every unread other-authored display message
 ///   ([`count_unread_in_room_data`]).
@@ -319,7 +321,8 @@ fn unreadable_body_may_become_readable(
 ///   reply to one of their messages (the same
 ///   [`crate::components::app::notifications::mentions_or_replies_to_self`]
 ///   predicate that gates browser notifications). Zero qualifying messages
-///   means no badge even when other unreads exist.
+///   means nothing alerts even when other unreads exist (the room's badge
+///   still counts them, quietly).
 /// * `Muted` — always 0; a muted room never badges and never inflates the
 ///   totals, matching the modal's "Never notify for this room" wording.
 ///
@@ -361,6 +364,70 @@ pub fn count_unread_in_room_data_with_mode(
         NotificationMode::All => count_unread_in_room_data(room_data),
         NotificationMode::Muted => 0,
         NotificationMode::MentionsAndReplies => cached_mention_unread_count(room_data),
+    }
+}
+
+/// What a room's unread badge shows (freenet/river#1254): every unread
+/// message, whatever the room's mode, except in a Muted room, which shows
+/// none. The mode decides only how loud the badge is ([`RoomBadge::alerts`]).
+///
+/// Unlike the alert count, this counts private bodies the reader cannot
+/// decrypt ([`unreadable_body_may_become_readable`] governs alerts only):
+/// they are unread messages, the badge is quiet unless something else
+/// alerts, and opening the room clears them like any other.
+///
+/// Badges only: the document title, browser notifications and anything else
+/// that ALERTS stays with [`count_unread_in_room_data_with_mode`], so a busy
+/// room left on the default mode is visible in the list without raising the
+/// tab's `(N)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomBadge {
+    /// Unread other-authored display messages ([`count_unread_in_room_data`]);
+    /// 0 for a Muted room.
+    pub count: usize,
+    /// In a MentionsAndReplies room, how many of `count` mention the reader
+    /// or reply to them (the [`count_unread_in_room_data_with_mode`] value);
+    /// `None` in an All room, where every one alerts, and in a Muted room.
+    pub mentions: Option<usize>,
+}
+
+impl RoomBadge {
+    /// Whether the room's mode alerts for any of the unread messages: the
+    /// badge is drawn in the accent, else quiet.
+    pub fn alerts(&self) -> bool {
+        match self.mentions {
+            None => self.count > 0,
+            Some(m) => m > 0,
+        }
+    }
+}
+
+/// [`RoomBadge`] for `room_data` under `mode`.
+pub fn room_badge(
+    room_data: &crate::room_data::RoomData,
+    mode: crate::room_data::NotificationMode,
+) -> RoomBadge {
+    use crate::room_data::NotificationMode;
+    match mode {
+        NotificationMode::Muted => RoomBadge::default(),
+        NotificationMode::All => RoomBadge {
+            count: count_unread_in_room_data(room_data),
+            mentions: None,
+        },
+        NotificationMode::MentionsAndReplies => {
+            let count = count_unread_in_room_data(room_data);
+            // Never more than the count: both scan the same unread tail.
+            // Nothing unread skips the mention scan altogether.
+            let mentions = if count == 0 {
+                0
+            } else {
+                cached_mention_unread_count(room_data).min(count)
+            };
+            RoomBadge {
+                count,
+                mentions: Some(mentions),
+            }
+        }
     }
 }
 
@@ -510,11 +577,13 @@ fn cached_mention_unread_count(room_data: &crate::room_data::RoomData) -> usize 
 /// notifications + unread tracking" as a single line item — without this
 /// the inbox badge would update but the document title wouldn't.
 ///
-/// Room totals go through the same mode-aware per-room values as the
-/// room-list badge ([`count_unread_in_room_data_with_mode`], via the
-/// shared [`count_unread_excluding_room`] sum with no exclusion), so a
-/// Muted room never inflates the tab title and a MentionsAndReplies room
-/// contributes only its qualifying messages (freenet/river#500). DM
+/// Room totals sum the per-room ALERT values
+/// ([`count_unread_in_room_data_with_mode`], via the shared
+/// [`count_unread_excluding_room`] sum with no exclusion), so a Muted room
+/// never inflates the tab title and a MentionsAndReplies room contributes
+/// only its qualifying messages (freenet/river#500). This differs from the
+/// room badges on purpose: they count every unread message
+/// ([`room_badge`], freenet/river#1254), and the title is what alerts. DM
 /// counts are unaffected — DMs have no per-thread mode.
 pub fn count_total_unread_messages() -> usize {
     let Ok(rooms) = ROOMS.try_read() else {
@@ -634,8 +703,9 @@ type NotificationModes =
 ///
 /// Each room contributes [`count_unread_in_room_data_with_mode`] under its
 /// entry in `modes` (absent = the default, `MentionsAndReplies`, the same the notification
-/// gate uses), so every unread surface sums identical per-room values
-/// (freenet/river#500).
+/// gate uses), so every alerting total sums identical per-room values
+/// (freenet/river#500). The badge totals sum [`room_badge`] instead
+/// ([`badges_excluding_room`]).
 ///
 /// No signal reads, so the exclusion + mode logic is unit-testable. NOT pure,
 /// though: the MentionsAndReplies arm reads and writes a `thread_local` memo
@@ -674,44 +744,56 @@ pub fn count_unread_in_room(
     })
 }
 
-/// The open room's unread count under its notification mode, and whether
-/// that mode is Mentions & replies
-/// ([`NotificationMode`](crate::room_data::NotificationMode)), which counts
-/// only mentions of the reader and replies to them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CurrentRoomUnread {
-    pub count: usize,
-    pub is_mentions: bool,
+/// One room's [`RoomBadge`] under its entry in `modes`; the default for a
+/// key not in `map`. Same caveat about the mention memo as
+/// [`count_unread_excluding_room`].
+pub fn room_badge_in(
+    map: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
+    modes: &NotificationModes,
+    owner_key: &ed25519_dalek::VerifyingKey,
+) -> RoomBadge {
+    map.get(owner_key)
+        .map_or(RoomBadge::default(), |room_data| {
+            room_badge(
+                room_data,
+                crate::room_data::notification_mode_in(modes, owner_key),
+            )
+        })
 }
 
-/// Count the open room's unread messages under its notification mode.
+/// What the mobile hamburger badge counts ([`count_unread_behind_rooms_panel`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelUnread {
+    /// The sum of the room badges behind the panel, plus unread DMs.
+    pub count: usize,
+    /// Whether any of it is something a mode alerts for (any DM does): the
+    /// badge is drawn in the accent, else quiet.
+    pub alerts: bool,
+}
+
+/// The open room's [`RoomBadge`].
 ///
 /// Drives the badge on the members panel's mobile back arrow
 /// (`back_to_chat.rs`): while that panel replaces the chat, Latest is hidden
-/// with it and so is the room list, whose open-room row counts the same value
-/// with [`count_unread_in_room_data_with_mode`] behind the rooms panel
-/// (`room_list.rs`). Called as `use_memo(count_unread_in_current_room)`, so
+/// with it and so is the room list, whose open-room row shows the same
+/// [`room_badge`] behind the rooms panel (`room_list.rs`). Called as `use_memo(count_unread_in_current_room)`, so
 /// like [`count_unread_behind_rooms_panel`] it anchors and nudges itself;
 /// pinned by `unread_wrappers_anchor_and_nudge` below.
-pub fn count_unread_in_current_room() -> CurrentRoomUnread {
+pub fn count_unread_in_current_room() -> RoomBadge {
     crate::util::signal_guard::anchor();
     let Ok(current) = CURRENT_ROOM.try_read() else {
         crate::util::signal_guard::schedule_nudge();
-        return CurrentRoomUnread::default();
+        return RoomBadge::default();
     };
     let current = current.owner_key;
     let Some(current) = current.filter(|_| crate::public_room::viewed_now().is_none()) else {
-        return CurrentRoomUnread::default();
+        return RoomBadge::default();
     };
     let Ok(rooms) = ROOMS.try_read() else {
         crate::util::signal_guard::schedule_nudge();
-        return CurrentRoomUnread::default();
+        return RoomBadge::default();
     };
-    CurrentRoomUnread {
-        count: count_unread_in_room(&rooms.map, &rooms.notification_modes, &current),
-        is_mentions: rooms.notification_mode(&current)
-            == crate::room_data::NotificationMode::MentionsAndReplies,
-    }
+    room_badge_in(&rooms.map, &rooms.notification_modes, &current)
 }
 
 /// Count unread messages waiting *behind* the mobile rooms panel: rooms
@@ -724,7 +806,7 @@ pub fn count_unread_in_current_room() -> CurrentRoomUnread {
 /// while another mobile panel replaces the chat, the open room's row in the
 /// room list (`room_list.rs`) or the members panel's back arrow
 /// ([`count_unread_in_current_room`]) counts them.
-pub fn count_unread_behind_rooms_panel() -> usize {
+pub fn count_unread_behind_rooms_panel() -> PanelUnread {
     // CURRENT_ROOM is read (infallibly) BEFORE the fallible ROOMS read:
     // `try_read() -> Err` registers no subscription (dioxus-signal-safety
     // rules), so with the reads inverted an Err poll would leave the
@@ -745,10 +827,36 @@ pub fn count_unread_behind_rooms_panel() -> usize {
     let current = open_room_key();
     let Ok(rooms) = ROOMS.try_read() else {
         crate::util::signal_guard::schedule_nudge();
-        return 0;
+        return PanelUnread::default();
     };
-    count_unread_excluding_room(&rooms.map, &rooms.notification_modes, current.as_ref())
-        + count_unread_dms(&rooms)
+    let dms = count_unread_dms(&rooms);
+    badges_excluding_room(&rooms.map, &rooms.notification_modes, current.as_ref(), dms)
+}
+
+/// Pure core of [`count_unread_behind_rooms_panel`]: the room badges of every
+/// room but `exclude` ([`room_badge_in`], so a Muted room adds nothing and a
+/// MentionsAndReplies room adds every unread message, freenet/river#1254),
+/// plus `dms` unread direct messages. Same caveat about the mention memo as
+/// [`count_unread_excluding_room`].
+pub fn badges_excluding_room(
+    map: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
+    modes: &NotificationModes,
+    exclude: Option<&ed25519_dalek::VerifyingKey>,
+    dms: usize,
+) -> PanelUnread {
+    map.keys()
+        .filter(|owner_key| Some(*owner_key) != exclude)
+        .map(|owner_key| room_badge_in(map, modes, owner_key))
+        .fold(
+            PanelUnread {
+                count: dms,
+                alerts: dms > 0,
+            },
+            |acc, badge| PanelUnread {
+                count: acc.count + badge.count,
+                alerts: acc.alerts || badge.alerts(),
+            },
+        )
 }
 
 /// Update the document title based on current state
@@ -1128,14 +1236,18 @@ mod tests {
             .join("\n");
         let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
 
-        for (total, marker) in [
+        // The title sums the ALERT counts; the hamburger sums the room BADGES
+        // (freenet/river#1254), which are also mode-aware: Muted adds nothing.
+        for (total, marker, call) in [
             (
                 "count_total_unread_messages",
                 "fncount_total_unread_messages()",
+                "count_unread_excluding_room(&rooms.map,&rooms.notification_modes,",
             ),
             (
                 "count_unread_behind_rooms_panel",
                 "fncount_unread_behind_rooms_panel()",
+                "badges_excluding_room(&rooms.map,&rooms.notification_modes,",
             ),
         ] {
             let start = squashed.find(marker).unwrap_or_else(|| {
@@ -1146,11 +1258,10 @@ mod tests {
             let body = &squashed[start..];
             let end = body.find("pubfn").unwrap_or(body.len());
             assert!(
-                body[..end]
-                    .contains("count_unread_excluding_room(&rooms.map,&rooms.notification_modes,"),
-                "`{total}` must sum through `count_unread_excluding_room` WITH \
-                 the notification modes — summing the mode-blind per-room count \
-                 is freenet/river#500"
+                body[..end].contains(call),
+                "`{total}` must sum through `{call}` WITH the notification \
+                 modes — summing the mode-blind per-room count is \
+                 freenet/river#500"
             );
         }
     }
@@ -1587,7 +1698,7 @@ mod tests {
 
     #[test]
     fn mentions_mode_counts_only_qualifying_messages() {
-        // freenet/river#500: a MentionsAndReplies room badges the count of
+        // freenet/river#500: a MentionsAndReplies room ALERTS for the count of
         // unread messages that @mention the user or reply to one of their
         // messages — the same predicate that gates browser notifications.
         let (self_sk, self_vk) = keypair();
@@ -1631,6 +1742,106 @@ mod tests {
         assert_eq!(
             count_unread_in_room_data_with_mode(&rd, NotificationMode::MentionsAndReplies),
             2
+        );
+    }
+
+    /// freenet/river#1254: a room's badge counts every unread message unless
+    /// the room is Muted; the mode decides only whether the badge alerts. The
+    /// alert counts (title, notifications) are unchanged.
+    #[test]
+    fn room_badges_count_every_unread_unless_muted() {
+        let (self_sk, self_vk) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let self_id: MemberId = (&self_vk).into();
+        let plain = vec![msg(&owner_sk, &owner_vk, 1), msg(&owner_sk, &owner_vk, 2)];
+        let rd = room(self_sk.clone(), owner_vk, plain, None);
+
+        let quiet = room_badge(&rd, NotificationMode::MentionsAndReplies);
+        assert_eq!(
+            quiet,
+            RoomBadge {
+                count: 2,
+                mentions: Some(0)
+            }
+        );
+        assert!(!quiet.alerts(), "no mention, so the badge is quiet");
+        assert_eq!(
+            count_unread_in_room_data_with_mode(&rd, NotificationMode::MentionsAndReplies),
+            0,
+            "the alert count is unchanged"
+        );
+        let all = room_badge(&rd, NotificationMode::All);
+        assert_eq!(
+            all,
+            RoomBadge {
+                count: 2,
+                mentions: None
+            }
+        );
+        assert!(all.alerts());
+        assert_eq!(
+            room_badge(&rd, NotificationMode::Muted),
+            RoomBadge::default()
+        );
+        assert!(!RoomBadge::default().alerts());
+        assert!(!RoomBadge {
+            count: 0,
+            mentions: None
+        }
+        .alerts());
+
+        // A mention among them makes the badge alert, and the count is still
+        // every unread message.
+        let (owner2_sk, owner2_vk) = keypair();
+        let mixed = vec![
+            msg(&owner2_sk, &owner2_vk, 1),
+            mention_msg(&owner2_sk, &owner2_vk, 2, self_id),
+            msg(&owner2_sk, &owner2_vk, 3),
+        ];
+        let rd2 = room(self_sk, owner2_vk, mixed, None);
+        let loud = room_badge(&rd2, NotificationMode::MentionsAndReplies);
+        assert_eq!(
+            loud,
+            RoomBadge {
+                count: 3,
+                mentions: Some(1)
+            }
+        );
+        assert!(loud.alerts());
+
+        // The hamburger sums the badges of the rooms behind the panel, plus
+        // DMs; it alerts only when something in it does.
+        let mut map = HashMap::new();
+        map.insert(owner_vk, rd);
+        map.insert(owner2_vk, rd2);
+        let modes = HashMap::new(); // Both default to MentionsAndReplies.
+        assert_eq!(
+            badges_excluding_room(&map, &modes, None, 0),
+            PanelUnread {
+                count: 5,
+                alerts: true
+            }
+        );
+        assert_eq!(
+            badges_excluding_room(&map, &modes, Some(&owner2_vk), 0),
+            PanelUnread {
+                count: 2,
+                alerts: false
+            }
+        );
+        assert_eq!(
+            badges_excluding_room(&map, &modes, Some(&owner2_vk), 1),
+            PanelUnread {
+                count: 3,
+                alerts: true
+            }
+        );
+        // The title's total still counts only what alerts.
+        assert_eq!(count_unread_excluding_room(&map, &modes, None), 1);
+        let muted = HashMap::from([(owner_vk, NotificationMode::Muted)]);
+        assert_eq!(
+            badges_excluding_room(&map, &muted, Some(&owner2_vk), 0),
+            PanelUnread::default()
         );
     }
 

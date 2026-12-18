@@ -10,7 +10,7 @@ pub(crate) mod room_name_field;
 use crate::components::app::chat_delegate::{
     retry_rooms_load, save_rooms_to_delegate, RoomsLoadState, ROOMS_LOAD_STATE,
 };
-use crate::components::app::document_title::count_unread_in_room_data_with_mode;
+use crate::components::app::document_title::{room_badge, RoomBadge};
 use crate::components::app::freenet_api::error_report::ErrorReport;
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
 use crate::components::app::{MobileView, CREATE_ROOM_MODAL, CURRENT_ROOM, MOBILE_VIEW, ROOMS};
@@ -149,20 +149,24 @@ fn current_restoring_more_rooms() -> bool {
     )
 }
 
-/// Tooltip / accessible name for a room row's unread badge.
+/// Tooltip / accessible name for a room's unread badge.
 ///
-/// `is_mentions` is true for a room in
-/// [`NotificationMode::MentionsAndReplies`](crate::room_data::NotificationMode),
-/// where the badge counts only messages that @mention the user or reply to
-/// one of their messages — so the copy must not claim "messages", and must
-/// name replies as well as mentions (freenet/river#500). Both variants are
-/// singular-aware so a count of 1 never reads "1 unread messages".
-pub(crate) fn unread_badge_label(unread: usize, is_mentions: bool) -> String {
-    match (is_mentions, unread) {
-        (true, 1) => "1 unread mention or reply".to_string(),
-        (true, n) => format!("{n} unread mentions or replies"),
-        (false, 1) => "1 unread message".to_string(),
-        (false, n) => format!("{n} unread messages"),
+/// The badge counts every unread message whatever the room's mode
+/// (freenet/river#1254). In a
+/// [`NotificationMode::MentionsAndReplies`](crate::room_data::NotificationMode)
+/// room the label also says how many of them @mention the user or reply to
+/// one of their messages, naming replies as well as mentions
+/// (freenet/river#500). Singular-aware, so a count of 1 never reads
+/// "1 unread messages".
+pub(crate) fn unread_badge_label(badge: RoomBadge) -> String {
+    let messages = match badge.count {
+        1 => "1 unread message".to_string(),
+        n => format!("{n} unread messages"),
+    };
+    match badge.mentions {
+        Some(1) => format!("{messages}, 1 mention or reply"),
+        Some(m) if m > 1 => format!("{messages}, {m} mentions or replies"),
+        _ => messages,
     }
 }
 
@@ -343,34 +347,31 @@ pub fn RoomList() -> Element {
                     .configuration
                     .privacy_mode
                     == PrivacyMode::Private;
-                // Unread badge: same mode-aware per-room count the document
-                // title uses (freenet/river#500), surfaced in the rail so
-                // users who don't get browser notifications (e.g. not on a
-                // localhost node) can still see which rooms have new
-                // messages. A Muted room counts 0 (no badge, ever); a
-                // MentionsAndReplies room counts only unread messages that
-                // mention or reply to the user.
+                // Unread badge, surfaced in the rail so users who don't get
+                // browser notifications (e.g. not on a localhost node) can
+                // still see which rooms have new messages. It counts every
+                // unread message whatever the mode (freenet/river#1254),
+                // except that a Muted room counts 0 (no badge, ever,
+                // freenet/river#500). The mode decides only whether the badge
+                // is in the accent: a MentionsAndReplies room with no unread
+                // mention or reply gets a quiet one.
                 //
                 // That mode's scan decrypts message bodies and is NOT cheap:
                 // its unread tail is the whole message buffer whenever the
                 // room has never been opened or the last-read marker aged
-                // out. It is memoized per room inside
-                // `count_unread_in_room_data_with_mode`, which is what keeps
-                // this memo affordable on every ROOMS write — see that
-                // function's docs before removing the memo.
+                // out. `room_badge` reads it through the per-room memo
+                // `cached_mention_unread_count`, which is what keeps this memo
+                // affordable on every ROOMS write; see that function's docs
+                // before removing the memo.
                 let mode = rooms.notification_mode(&room_key);
                 // The open room's Latest button offers its unread messages
                 // while the chat shows, so its row badges none.
-                let unread = if is_current && !chat_hidden {
-                    0
+                let badge = if is_current && !chat_hidden {
+                    RoomBadge::default()
                 } else {
-                    count_unread_in_room_data_with_mode(room_data, mode)
+                    room_badge(room_data, mode)
                 };
-                // Badge label matches what is being counted: qualifying
-                // mentions/replies for MentionsAndReplies rooms, all unread
-                // messages otherwise. (Muted rooms never render the badge.)
-                let unread_is_mentions =
-                    mode == crate::room_data::NotificationMode::MentionsAndReplies;
+                let unread = badge.count;
                 Some((
                     room_key,
                     room_name,
@@ -378,7 +379,7 @@ pub fn RoomList() -> Element {
                     awaiting_sync,
                     is_private,
                     unread,
-                    unread_is_mentions,
+                    badge,
                     sync_error,
                 ))
             })
@@ -622,21 +623,19 @@ pub fn RoomList() -> Element {
                 // The room opened from a link: a row that is never saved.
                 crate::components::viewed_room::ViewedRailRow {}
 
-                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, unread_is_mentions, sync_error))| {
+                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, badge, sync_error))| {
                     let room_key = *room_key;
                     let room_name = room_name.clone();
                     let is_current = *is_current;
                     let awaiting_sync = *awaiting_sync;
                     let is_private = *is_private;
                     let unread = *unread;
-                    let unread_is_mentions = *unread_is_mentions;
+                    let badge = *badge;
                     let sync_error = sync_error.clone();
-                    // Badge tooltip/accessible name — says what the number
-                    // means under the room's notification mode. The
-                    // mentions-mode count includes REPLIES as well as
-                    // @mentions, so the copy names both; both variants are
-                    // singular-aware ("1 unread mention or reply").
-                    let badge_title = unread_badge_label(unread, unread_is_mentions);
+                    // Badge tooltip/accessible name: the unread messages, and
+                    // in a mentions-mode room how many of them mention or
+                    // reply to the user (see `unread_badge_label`).
+                    let badge_title = unread_badge_label(badge);
                     let badge_aria = badge_title.clone();
                     // Row position, for disabling the up control on the first
                     // row and the down control on the last (reorder mode).
@@ -779,11 +778,17 @@ pub fn RoomList() -> Element {
                                     if unread > 0 {
                                         span {
                                             role: "img",
-                                            class: if is_current {
-                                                "ml-2 flex-shrink-0 inline-flex md:hidden items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
-                                            } else {
-                                                "ml-2 flex-shrink-0 inline-flex items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums bg-accent-soft text-link"
-                                            },
+                                            // In the accent when the room's mode
+                                            // alerts for any of the messages, else
+                                            // quiet: the count in the secondary text
+                                            // colour inside a border-colour outline
+                                            // (freenet/river#1254).
+                                            class: format!(
+                                                "ml-2 flex-shrink-0 {} items-center justify-center min-w-5 h-[18px] px-1.5 rounded-full text-[11.5px] font-bold tabular-nums {}",
+                                                if is_current { "inline-flex md:hidden" } else { "inline-flex" },
+                                                if badge.alerts() { "bg-accent-soft text-link" } else { "border border-border-hover text-text-secondary" },
+                                            ),
+                                            "data-alerts": if badge.alerts() { "true" } else { "false" },
                                             "data-testid": "room-unread-badge",
                                             title: "{badge_title}",
                                             "aria-label": "{badge_aria}",
@@ -1014,19 +1019,33 @@ const RAIL_ACTION_CLASS: &str = "w-full flex items-center gap-2 h-[34px] px-2.5 
 mod tests {
     use super::*;
 
-    /// freenet/river#500: the badge copy must say what the number counts.
-    /// A mentions-mode badge counts @mentions AND replies, so naming only
-    /// mentions understates it; and neither variant may read "1 unread
-    /// messages".
+    /// The badge copy must say what the number counts: every unread message
+    /// (freenet/river#1254), plus, in a mentions-mode room, the @mentions AND
+    /// replies among them, since naming only mentions understates it
+    /// (freenet/river#500). Never "1 unread messages".
     #[test]
     fn unread_badge_label_names_what_it_counts() {
-        assert_eq!(unread_badge_label(1, false), "1 unread message");
-        assert_eq!(unread_badge_label(4, false), "4 unread messages");
-        assert_eq!(unread_badge_label(1, true), "1 unread mention or reply");
-        assert_eq!(unread_badge_label(3, true), "3 unread mentions or replies");
-        // The mentions variant must never claim plain "messages" — the count
-        // deliberately excludes unread messages that don't mention the user.
-        assert!(!unread_badge_label(3, true).contains("messages"));
+        let all = |count| RoomBadge {
+            count,
+            mentions: None,
+        };
+        let mentions = |count, m| RoomBadge {
+            count,
+            mentions: Some(m),
+        };
+        assert_eq!(unread_badge_label(all(1)), "1 unread message");
+        assert_eq!(unread_badge_label(all(4)), "4 unread messages");
+        // freenet/river#1254: a mentions-only room counts every message too,
+        // and names the mentions and replies among them.
+        assert_eq!(unread_badge_label(mentions(4, 0)), "4 unread messages");
+        assert_eq!(
+            unread_badge_label(mentions(1, 1)),
+            "1 unread message, 1 mention or reply"
+        );
+        assert_eq!(
+            unread_badge_label(mentions(5, 3)),
+            "5 unread messages, 3 mentions or replies"
+        );
     }
 
     /// freenet/river#397: the initial load hasn't resolved and there are no

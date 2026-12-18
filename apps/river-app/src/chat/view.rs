@@ -799,7 +799,7 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
     for room in chat.rooms() {
         // While a direct-message thread is open, no room is the one in front.
         let selected = chat.visible_room().is_some_and(|r| r.key == room.key);
-        rooms = rooms.child(room_row(room, chat.unread_of(room), selected, width, p));
+        rooms = rooms.child(room_row(room, chat.badge_of(room), selected, width, p));
     }
     list = list.child(rooms);
     list = list.children(super::dm_view::rail(chat, p));
@@ -1104,6 +1104,30 @@ fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
     status
 }
 
+/// A room's unread count as a pill: filled in the accent when the room's mode notifies for
+/// any of the messages, else quiet: the count in the secondary text colour inside an outline in
+/// the strong line colour, as the web UI draws it (freenet/river#1254). An outline, not a fill, so it shows on the rail, a hovered
+/// row and a highlighted switcher row in both themes.
+pub(super) fn unread_badge(badge: super::RoomBadge, p: &Palette) -> El {
+    let pill = el()
+        .key("unread")
+        .h(18.0)
+        .min_w(20.0)
+        .px(6.0)
+        .radius(9.0)
+        .center();
+    if badge.alerts {
+        pill.fill(p.accent_soft)
+            .child(label(badge.count.to_string(), st::BADGE, p.accent))
+    } else {
+        pill.border(1.0, p.line_strong).child(label(
+            badge.count.to_string(),
+            st::BADGE,
+            p.text_secondary,
+        ))
+    }
+}
+
 /// About how many characters of 12 point text fit in a room row's second line.
 fn preview_chars(row_width: f32, badge: bool) -> usize {
     let text_w = row_width - 40.0 - if badge { 30.0 } else { 0.0 };
@@ -1112,10 +1136,10 @@ fn preview_chars(row_width: f32, badge: bool) -> usize {
 
 /// A row in the room list: keyboard focusable, Enter or Space opens the room, and Shift+F10 or the
 /// Menu key open its menu, as a right-click does.
-fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Palette) -> El {
+fn room_row(room: &Room, badge: super::RoomBadge, selected: bool, width: f32, p: &Palette) -> El {
     let key = room.key.clone();
     let menu_key = room.key.clone();
-    let unread = unread_count > 0 && !selected;
+    let unread = badge.count > 0 && !selected;
     let strong = unread || selected;
     let preview = room.last_message().map_or_else(
         || "No messages yet".into(),
@@ -1181,16 +1205,7 @@ fn room_row(room: &Room, unread_count: usize, selected: bool, width: f32, p: &Pa
                 .child(label(preview, st::SMALL, p.text_muted).truncate()),
         );
     if unread {
-        r = r.child(
-            el().key("unread")
-                .h(18.0)
-                .min_w(20.0)
-                .px(6.0)
-                .radius(9.0)
-                .center()
-                .fill(p.accent_soft)
-                .child(label(unread_count.to_string(), st::BADGE, p.accent)),
-        );
+        r = r.child(unread_badge(badge, p));
     }
     if selected {
         r.fill(p.surface)
