@@ -1018,10 +1018,10 @@ const RAIL_ACTION_CLASS: &str = "w-full flex items-center gap-2 h-[34px] px-2.5 
 mod tests {
     use super::*;
 
-    /// freenet/river#500: the badge copy must say what the number counts.
-    /// A mentions-mode badge counts @mentions AND replies, so naming only
-    /// mentions understates it; and neither variant may read "1 unread
-    /// messages".
+    /// The badge copy must say what the number counts: every unread message
+    /// (freenet/river#1254), plus, in a mentions-mode room, the @mentions AND
+    /// replies among them, since naming only mentions understates it
+    /// (freenet/river#500). Never "1 unread messages".
     #[test]
     fn unread_badge_label_names_what_it_counts() {
         let all = |count| RoomBadge {

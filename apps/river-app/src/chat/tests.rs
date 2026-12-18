@@ -165,8 +165,22 @@ fn ordinary_unreads_badge_a_default_room_without_raising_the_alert_total() {
         "the badge counts every unread message"
     );
     assert!(!badge.alerts, "with no mention the badge is quiet");
+    // The alerting surfaces stay with the mode: the overview leaves the room out.
+    assert!(s.chat.overview_rows().iter().all(|r| r.key != PRIVATE_ROOM));
     let rt = render(s, WINDOW_SIZE);
     assert!(rt.find(&format!("room-{PRIVATE_ROOM}/unread")).is_some());
+    // In All the same messages alert, so the badge is loud.
+    let mut s = connected();
+    s.chat
+        .set_mode(PRIVATE_ROOM, crate::rooms::modes::NotificationMode::All);
+    let room = s
+        .chat
+        .rooms()
+        .iter()
+        .find(|r| r.key == PRIVATE_ROOM)
+        .unwrap();
+    assert_eq!(s.chat.badge_of(room).count, room.unread);
+    assert!(s.chat.badge_of(room).alerts);
     // A muted room still shows nothing.
     let mut s = connected();
     s.chat

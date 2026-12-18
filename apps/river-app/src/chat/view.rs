@@ -1104,22 +1104,28 @@ fn source_status(chat: &Chat, p: &Palette, k: &Kit) -> El {
     status
 }
 
-/// A room's unread count as a pill: in the accent when the room's mode notifies for any of
-/// the messages, else quiet (freenet/river#1254).
+/// A room's unread count as a pill: filled in the accent when the room's mode notifies for
+/// any of the messages, else quiet, an outline in the secondary text colour as the web UI
+/// draws it (freenet/river#1254). An outline, not a fill, so it shows on the rail, a hovered
+/// row and a highlighted switcher row in both themes.
 pub(super) fn unread_badge(badge: super::RoomBadge, p: &Palette) -> El {
-    let (fill, ink) = if badge.alerts {
-        (p.accent_soft, p.accent)
-    } else {
-        (p.surface, p.text_secondary)
-    };
-    el().key("unread")
+    let pill = el()
+        .key("unread")
         .h(18.0)
         .min_w(20.0)
         .px(6.0)
         .radius(9.0)
-        .center()
-        .fill(fill)
-        .child(label(badge.count.to_string(), st::BADGE, ink))
+        .center();
+    if badge.alerts {
+        pill.fill(p.accent_soft)
+            .child(label(badge.count.to_string(), st::BADGE, p.accent))
+    } else {
+        pill.border(1.0, p.line_strong).child(label(
+            badge.count.to_string(),
+            st::BADGE,
+            p.text_secondary,
+        ))
+    }
 }
 
 /// About how many characters of 12 point text fit in a room row's second line.

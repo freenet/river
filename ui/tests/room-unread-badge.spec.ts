@@ -457,6 +457,49 @@ test.describe("Members back arrow counts the open room's unread messages", () =>
     await expect(backArrow(page)).toHaveAccessibleName("Back to chat, 2 unread messages, 1 mention or reply");
   });
 
+  // freenet/river#1254: the open room's row behind the rooms panel counts
+  // every arrival in a mentions-only room, quietly until one mentions the
+  // reader; the hamburger then sums it, quietly while nothing behind it alerts.
+  test("a mentions-only room's row counts every arrival and turns loud on a mention", async ({ page }) => {
+    await openRoomAtBottom(page, "Team Chat Room");
+    await setNotificationMode(page, "Mentions & replies only");
+    await hideChatBehindMembers(page);
+    const me = await selfMemberId(page);
+    await backToChatFromMembers(page);
+    await page.getByTestId("hamburger-rooms-button").filter({ visible: true }).click();
+    await expect(page.locator("#chat-scroll-container"), "premise: the chat panel is hidden").toBeHidden();
+    const row = roomUnreadBadge(page, "Team Chat Room");
+
+    await deliverOffscreen(page, "row arrival that mentions nobody");
+    await expect(row).toHaveText("1");
+    await expect(row).toHaveAttribute("data-alerts", "false");
+    await expect(row).toHaveAttribute("aria-label", "1 unread message");
+
+    await callRiverTest(page, "appendMessage", `@[Me](rv:${me}) row arrival that mentions the reader`);
+    await expect(page.getByText("row arrival that mentions the reader", { exact: false })).toHaveCount(1, {
+      timeout: 5_000,
+    });
+    await expect(row).toHaveText("2");
+    await expect(row).toHaveAttribute("data-alerts", "true");
+    await expect(row).toHaveAttribute("aria-label", "2 unread messages, 1 mention or reply");
+  });
+
+  test("the hamburger counts a mentions-only room's arrivals quietly", async ({ page }) => {
+    await openRoomAtBottom(page, "Team Chat Room");
+    await setNotificationMode(page, "Mentions & replies only");
+    await page.getByTestId("hamburger-rooms-button").filter({ visible: true }).click();
+    await deliverOffscreen(page, "arrival for the hamburger");
+    await expect(roomUnreadBadge(page, "Team Chat Room")).toHaveText("1");
+
+    // Behind the panel now: Team Chat's 1 and the muted room's nothing.
+    await selectListedRoom(page, "Public Discussion Room");
+    const hamburger = page.getByTestId("hamburger-rooms-button").filter({ visible: true });
+    const badge = hamburger.getByTestId("hamburger-unread-badge");
+    await expect(badge).toHaveText("1");
+    await expect(badge).toHaveAttribute("data-alerts", "false");
+    await expect(hamburger).toHaveAccessibleName("Open room list, 1 unread");
+  });
+
   // A hidden chat has no layout, so the arrival is not followed: back in the
   // chat it sits below the reader's restored row, Latest offers it, and it
   // stays unread until the reader reaches it.

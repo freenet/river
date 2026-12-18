@@ -411,7 +411,12 @@ pub fn room_badge(
         NotificationMode::MentionsAndReplies => {
             let count = count_unread_in_room_data(room_data);
             // Never more than the count: both scan the same unread tail.
-            let mentions = cached_mention_unread_count(room_data).min(count);
+            // Nothing unread skips the mention scan altogether.
+            let mentions = if count == 0 {
+                0
+            } else {
+                cached_mention_unread_count(room_data).min(count)
+            };
             RoomBadge {
                 count,
                 mentions: Some(mentions),
@@ -566,11 +571,13 @@ fn cached_mention_unread_count(room_data: &crate::room_data::RoomData) -> usize 
 /// notifications + unread tracking" as a single line item — without this
 /// the inbox badge would update but the document title wouldn't.
 ///
-/// Room totals go through the same mode-aware per-room values as the
-/// room-list badge ([`count_unread_in_room_data_with_mode`], via the
-/// shared [`count_unread_excluding_room`] sum with no exclusion), so a
-/// Muted room never inflates the tab title and a MentionsAndReplies room
-/// contributes only its qualifying messages (freenet/river#500). DM
+/// Room totals sum the per-room ALERT values
+/// ([`count_unread_in_room_data_with_mode`], via the shared
+/// [`count_unread_excluding_room`] sum with no exclusion), so a Muted room
+/// never inflates the tab title and a MentionsAndReplies room contributes
+/// only its qualifying messages (freenet/river#500). This differs from the
+/// room badges on purpose: they count every unread message
+/// ([`room_badge`], freenet/river#1254), and the title is what alerts. DM
 /// counts are unaffected — DMs have no per-thread mode.
 pub fn count_total_unread_messages() -> usize {
     let Ok(rooms) = ROOMS.try_read() else {
@@ -1686,7 +1693,7 @@ mod tests {
 
     #[test]
     fn mentions_mode_counts_only_qualifying_messages() {
-        // freenet/river#500: a MentionsAndReplies room badges the count of
+        // freenet/river#500: a MentionsAndReplies room ALERTS for the count of
         // unread messages that @mention the user or reply to one of their
         // messages — the same predicate that gates browser notifications.
         let (self_sk, self_vk) = keypair();
@@ -1772,6 +1779,11 @@ mod tests {
             RoomBadge::default()
         );
         assert!(!RoomBadge::default().alerts());
+        assert!(!RoomBadge {
+            count: 0,
+            mentions: None
+        }
+        .alerts());
 
         // A mention among them makes the badge alert, and the count is still
         // every unread message.
