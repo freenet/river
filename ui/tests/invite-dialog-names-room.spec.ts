@@ -197,6 +197,8 @@ test("Try again starts the lookup over and its answer names the room", async ({ 
   await expect(detailOf(page)).toHaveText(LOADING);
   await expect(spinner(page)).toBeVisible();
   await expect(retry(page)).toHaveCount(0);
+  // Focus stays in the dialog, on the line that now says it is fetching.
+  await expect(page.getByTestId("receive-invitation-status")).toBeFocused();
   await deliver(page, "deliverInvitePreview");
   await expect(titleOf(page)).toHaveText(expected);
   await expect(accept(page)).toBeEnabled();

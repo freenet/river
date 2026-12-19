@@ -288,6 +288,8 @@ struct Active {
     generation: u64,
     /// Scheduled asks not yet reached (see [`INITIAL_RETRIES`]).
     retries_left: usize,
+    /// GETs sent for this lookup that no `NotFound` or error has answered yet.
+    unanswered: usize,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -369,6 +371,7 @@ fn install_if_new(inv: &Invitation) -> Option<u64> {
         preview: Preview::Loading,
         generation,
         retries_left: INITIAL_RETRIES,
+        unanswered: 0,
     });
     Some(generation)
 }
@@ -466,16 +469,18 @@ pub fn ensure(inv: &Invitation, connected: bool) {
         None | Some(Plan::Idle) => {}
         Some(Plan::WaitBusy) => crate::util::signal_guard::schedule_nudge(),
         Some(Plan::FromRooms) => name_from_rooms(inv, key),
-        Some(Plan::Send { restart }) => {
-            if restart {
-                let generation = next_generation();
-                with_active(|a| {
-                    a.generation = generation;
-                    a.retries_left = INITIAL_RETRIES;
-                });
-                set_preview(key, Preview::Loading);
-                start_timer(key, generation);
-            }
+        Some(Plan::Send { .. }) => {
+            // The wait and the schedule count from the GET, not from when the
+            // dialog opened: a dialog opened offline, or one that already gave
+            // up, gets its full wait once the GET can actually go out.
+            let generation = next_generation();
+            with_active(|a| {
+                a.generation = generation;
+                a.retries_left = INITIAL_RETRIES;
+                a.unanswered = 1;
+            });
+            set_preview(key, Preview::Loading);
+            start_timer(key, generation);
             crate::public_room::send_lookup_get(owner_vk);
         }
     }
@@ -542,19 +547,18 @@ fn start_timer(key: InviteKey, generation: u64) {
             }
             match step {
                 Step::Retry => {
-                    let state = with_active(|a| {
-                        a.retries_left = a.retries_left.saturating_sub(1);
-                        (a.requested, a.id)
+                    let state = with_active(|a| (a.requested, a.id));
+                    let sent = state.is_some_and(|(requested, id)| {
+                        retry_allowed(true, requested, is_connected(), ours_state(&key.owner, &id))
                     });
-                    if let Some((requested, id)) = state {
-                        if retry_allowed(
-                            true,
-                            requested,
-                            is_connected(),
-                            ours_state(&key.owner, &id),
-                        ) {
-                            crate::public_room::send_lookup_get(key.owner);
+                    with_active(|a| {
+                        a.retries_left = a.retries_left.saturating_sub(1);
+                        if sent {
+                            a.unanswered += 1;
                         }
+                    });
+                    if sent {
+                        crate::public_room::send_lookup_get(key.owner);
                     }
                 }
                 Step::Slow => {
@@ -609,6 +613,9 @@ pub fn retry(inv: &Invitation) {
         publish(key, Preview::Loading);
         start_timer(key, generation);
         ensure(inv, connected);
+        // A contended read of the connection above reads as offline; the
+        // dialog's effect then sends the GET on its next pass.
+        crate::util::signal_guard::schedule_nudge();
     }
 }
 
@@ -621,16 +628,23 @@ fn restart_failed_mirror(key: InviteKey, generation: u64) -> bool {
             a.generation = generation;
             a.requested = false;
             a.retries_left = INITIAL_RETRIES;
+            a.unanswered = 0;
             a.preview = Preview::Loading;
         }
         failed
     }) == Some(true)
 }
 
-/// What a `NotFound` or node error does to a waiting lookup: final once no
-/// scheduled ask remains, else the lookup keeps waiting for the next ask.
-fn failure_ends_lookup(retries_left: usize) -> bool {
-    retries_left == 0
+/// Record a `NotFound` or node error for the lookup; `true` if it ends the
+/// lookup. Only a waiting lookup can fail (a fetched one keeps what it has),
+/// and only once no scheduled ask remains and this answers the last GET
+/// still out: until then a later ask may still find the room.
+fn record_failure(a: &mut Active) -> bool {
+    if !a.preview.is_waiting() {
+        return false;
+    }
+    a.unanswered = a.unanswered.saturating_sub(1);
+    a.retries_left == 0 && a.unanswered == 0
 }
 
 /// Test hook support: give up on the current lookup now.
@@ -706,7 +720,7 @@ pub fn deliver_not_found(id: &ContractInstanceId) -> bool {
     let Some((key, _, _)) = claimed_by(id) else {
         return false;
     };
-    if with_active(|a| failure_ends_lookup(a.retries_left)) == Some(true) {
+    if with_active(record_failure) == Some(true) {
         set_preview(key, Preview::Failed);
     }
     true
@@ -716,11 +730,8 @@ pub fn deliver_not_found(id: &ContractInstanceId) -> bool {
 /// contract while the lookup is waiting.
 pub fn deliver_error(error_text: &str) {
     let waiting = with_active(|a| {
-        (a.requested
-            && a.preview.is_waiting()
-            && failure_ends_lookup(a.retries_left)
-            && error_text.contains(&a.id.to_string()))
-        .then_some((a.key, a.id))
+        (a.requested && error_text.contains(&a.id.to_string()) && record_failure(a))
+            .then_some((a.key, a.id))
     })
     .flatten();
     if let Some((key, id)) = waiting {
@@ -1179,17 +1190,37 @@ mod tests {
     }
 
     /// A `NotFound` or node error ends the lookup only once no scheduled ask
-    /// remains; before that the next ask may still find the room.
+    /// remains and every GET sent has been answered; before that a later ask
+    /// may still find the room. A fetched lookup is never turned into a failure.
     #[test]
-    fn a_failure_ends_the_lookup_only_after_the_last_ask() {
-        assert!(failure_ends_lookup(0));
-        assert!(!failure_ends_lookup(1));
-        assert!(!failure_ends_lookup(RETRY_AT_SECS.len()));
+    fn a_failure_ends_the_lookup_only_after_the_last_ask_is_answered() {
         let _g = serial();
         let room = room("R", 2, None, &public);
         let inv = invitation(&room, &room.member_sks[0], None);
         install_if_new(&inv).unwrap();
-        with_active(|a| assert_eq!(a.retries_left, INITIAL_RETRIES)).unwrap();
+        with_active(|a| {
+            a.requested = true;
+            a.retries_left = 2;
+            a.unanswered = 1;
+            assert!(!record_failure(a), "two asks still to come");
+            assert_eq!(a.unanswered, 0);
+            // The last two asks go out; the first is answered NotFound.
+            a.retries_left = 0;
+            a.unanswered = 2;
+            assert!(!record_failure(a), "the last GET is still out");
+            assert!(record_failure(a), "every GET answered NotFound");
+            // Slow is still waiting.
+            a.preview = Preview::Slow;
+            a.unanswered = 1;
+            assert!(record_failure(a));
+            for p in [ready(), Preview::Unavailable, Preview::Failed] {
+                a.preview = p;
+                a.unanswered = 1;
+                assert!(!record_failure(a), "not waiting");
+                assert_eq!(a.unanswered, 1, "and not counted");
+            }
+        })
+        .unwrap();
         *lock() = None;
     }
 

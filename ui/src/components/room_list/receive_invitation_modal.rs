@@ -170,6 +170,28 @@ pub fn present_invitation(inv: Invitation) {
     });
 }
 
+/// Move keyboard focus to the dialog's room-details line. Used by "Try again",
+/// whose button leaves the page as the lookup restarts, so focus would
+/// otherwise fall out of the dialog. A no-op off-wasm (see the note below on
+/// `web_sys::window()`).
+fn focus_invitation_status() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let element = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| {
+                d.query_selector("[data-testid=\"receive-invitation-status\"]")
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+        if let Some(element) = element {
+            let _ = element.focus();
+        }
+    }
+}
+
 // This module's single door to `localStorage`.
 //
 // `web_sys::window()` does not merely return `None` off-wasm — touching it
@@ -1293,13 +1315,15 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                             "{title}"
                         }
                         div {
-                            class: "flex items-start gap-2",
+                            "data-testid": "receive-invitation-status",
+                            class: "flex items-start gap-2 outline-none",
                             "aria-live": "polite",
+                            tabindex: "-1",
                             if waiting {
                                 span {
                                     "data-testid": "receive-invitation-spinner",
                                     "aria-hidden": "true",
-                                    class: "mt-[3px] w-3 h-3 shrink-0 border-2 border-accent border-t-transparent rounded-full animate-spin",
+                                    class: "mt-[3px] w-3 h-3 shrink-0 border-2 border-accent border-t-transparent rounded-full motion-safe:animate-spin",
                                 }
                             }
                             p {
@@ -1317,6 +1341,11 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                                             crate::util::defer(move || {
                                                 crate::invite_preview::retry(&inv);
                                             });
+                                            // The button goes away with the
+                                            // failure; keep keyboard focus in
+                                            // the dialog, on the line that now
+                                            // says it is fetching.
+                                            focus_invitation_status();
                                         },
                                         "{crate::invite_preview::RETRY_LABEL}"
                                     }
