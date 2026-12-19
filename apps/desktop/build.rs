@@ -62,7 +62,8 @@ fn windows_resource() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("packaging/icons/river.ico")
+    // Name id 1: what Explorer shows, and what each window loads (`src/app_icon.rs`).
+    res.set_icon_with_id("packaging/icons/river.ico", "1")
         .set("ProductName", "River")
         .set("FileDescription", "River")
         .set("CompanyName", "Freenet Project Inc")
