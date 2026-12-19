@@ -385,10 +385,9 @@ enum Plan {
     /// The user holds (or is joining) this room: name it from what they hold,
     /// or give up, but never send a GET whose answer the join would take.
     FromRooms,
-    /// Send the GET; `restart` also starts a fresh wait (a reconnect).
-    Send {
-        restart: bool,
-    },
+    /// Send the GET, with a fresh wait: the first ask, or a reconnect (the
+    /// node has lost the earlier request).
+    Send,
 }
 
 /// One pass's step plus the `was_connected` and `requested` flags to keep.
@@ -408,7 +407,7 @@ fn pass(
     } else {
         connected
     };
-    let requested = requested || matches!(step, Plan::Send { .. });
+    let requested = requested || matches!(step, Plan::Send);
     (step, was_connected, requested)
 }
 
@@ -425,8 +424,8 @@ fn plan(
         OursState::Yes if preview.is_waiting() => Plan::FromRooms,
         OursState::Yes => Plan::Idle,
         OursState::No if !connected || matches!(preview, Preview::Ready(_)) => Plan::Idle,
-        OursState::No if !requested => Plan::Send { restart: false },
-        OursState::No if just_connected => Plan::Send { restart: true },
+        OursState::No if !requested => Plan::Send,
+        OursState::No if just_connected => Plan::Send,
         OursState::No => Plan::Idle,
     }
 }
@@ -469,7 +468,7 @@ pub fn ensure(inv: &Invitation, connected: bool) {
         None | Some(Plan::Idle) => {}
         Some(Plan::WaitBusy) => crate::util::signal_guard::schedule_nudge(),
         Some(Plan::FromRooms) => name_from_rooms(inv, key),
-        Some(Plan::Send { .. }) => {
+        Some(Plan::Send) => {
             // The wait and the schedule count from the GET, not from when the
             // dialog opened: a dialog opened offline, or one that already gave
             // up, gets its full wait once the GET can actually go out.
@@ -611,6 +610,8 @@ pub fn retry(inv: &Invitation) {
     if restart_failed_mirror(key, generation) {
         let connected = is_connected() || cfg!(feature = "no-sync");
         publish(key, Preview::Loading);
+        // The wait for an offline retry. A GET sent now (by `ensure`, or by
+        // the effect on reconnect) starts its own and stops this one.
         start_timer(key, generation);
         ensure(inv, connected);
         // A contended read of the connection above reads as offline; the
@@ -1279,10 +1280,7 @@ mod tests {
     fn a_pass_sends_once_connected_and_only_once() {
         use OursState::*;
         let l = Preview::Loading;
-        assert_eq!(
-            plan(false, true, true, No, &l),
-            Plan::Send { restart: false }
-        );
+        assert_eq!(plan(false, true, true, No, &l), Plan::Send);
         // Offline: nothing is sent, and nothing was marked asked.
         assert_eq!(plan(false, false, false, No, &l), Plan::Idle);
         // Asked already: later passes send nothing.
@@ -1302,7 +1300,7 @@ mod tests {
         assert_eq!(step, Plan::WaitBusy);
         assert!(!was, "a busy pass must not record the reconnect as seen");
         let (step, _, _) = pass(req, was, true, No, &loading);
-        assert_eq!(step, Plan::Send { restart: true });
+        assert_eq!(step, Plan::Send);
     }
 
     #[test]
@@ -1314,7 +1312,7 @@ mod tests {
             Preview::Failed,
             Preview::Unavailable,
         ] {
-            assert_eq!(plan(true, true, true, No, &p), Plan::Send { restart: true });
+            assert_eq!(plan(true, true, true, No, &p), Plan::Send);
         }
         // A good answer needs nothing more.
         assert_eq!(plan(true, true, true, No, &ready()), Plan::Idle);
