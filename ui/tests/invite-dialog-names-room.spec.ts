@@ -8,7 +8,9 @@ import { callRiverTest } from "./river-test";
 // dialog's room lookup through the __riverTest hooks (the same
 // `invite_preview::deliver_state` the response handler calls).
 
-const LOADING = "Loading room details…";
+const LOADING = "Fetching room details from the network…";
+const SLOW = "Still fetching. A new node can take a minute or two.";
+const FAILED = "Couldn't fetch room details. You can still accept. Try again";
 const UNAVAILABLE = "Room details unavailable. You can still accept.";
 const FALLBACK_TITLE = "You have been invited to a room.";
 const VISIBILITY = "Your name will be visible to all members of this room.";
@@ -27,9 +29,14 @@ async function openDialog(page: Page, kind: Kind): Promise<string> {
 const titleOf = (page: Page) => page.getByTestId("receive-invitation-title");
 const detailOf = (page: Page) => page.getByTestId("receive-invitation-detail");
 const accept = (page: Page) => page.getByTestId("receive-invitation-accept-button");
+const spinner = (page: Page) => page.getByTestId("receive-invitation-spinner");
+const retry = (page: Page) => page.getByTestId("receive-invitation-retry-button");
 
 // The lookup is asked for after the dialog's effect has run.
-async function deliver(page: Page, hook: "deliverInvitePreview" | "failInvitePreview" | "expireInvitePreview") {
+async function deliver(
+  page: Page,
+  hook: "deliverInvitePreview" | "failInvitePreview" | "slowInvitePreview" | "expireInvitePreview"
+) {
   await expect
     .poll(async () => callRiverTest(page, hook), { timeout: 10_000 })
     .toBe(true);
@@ -79,19 +86,21 @@ test("while the room is loading, Accept is usable and joins", async ({ page }) =
   expect(panics).toEqual([]);
 });
 
-test("a lookup that fails shows the fallback and Accept still joins", async ({ page }) => {
+test("a lookup that fails says so, offers a retry, and Accept still joins", async ({ page }) => {
   await openDialog(page, "public");
   await deliver(page, "failInvitePreview");
   await expect(titleOf(page)).toHaveText(FALLBACK_TITLE);
-  await expect(detailOf(page)).toHaveText(UNAVAILABLE);
+  await expect(detailOf(page)).toHaveText(FAILED);
+  await expect(spinner(page)).toHaveCount(0);
+  await expect(retry(page)).toBeVisible();
   await expect(accept(page)).toBeEnabled();
   await acceptJoins(page);
 });
 
-test("a lookup that times out shows the fallback, and a late answer still names the room", async ({ page }) => {
+test("a lookup that times out says the fetch failed, and a late answer still names the room", async ({ page }) => {
   const expected = await openDialog(page, "public");
   await deliver(page, "expireInvitePreview");
-  await expect(detailOf(page)).toHaveText(UNAVAILABLE);
+  await expect(detailOf(page)).toHaveText(FAILED);
   await expect(titleOf(page)).toHaveText(FALLBACK_TITLE);
   await expect(accept(page)).toBeEnabled();
   await deliver(page, "deliverInvitePreview");
@@ -110,6 +119,9 @@ test("a private room without the secret shows only the fallback", async ({ page 
   await deliver(page, "deliverInvitePreview");
   await expect(titleOf(page)).toHaveText(FALLBACK_TITLE);
   await expect(detailOf(page)).toHaveText(UNAVAILABLE);
+  // Fetched but unreadable: retrying would read the same room, so no retry.
+  await expect(retry(page)).toHaveCount(0);
+  await expect(spinner(page)).toHaveCount(0);
   const modal = page.getByTestId("receive-invitation-modal");
   await expect(modal).not.toContainText("Quiet Corner");
   await expect(modal).not.toContainText("Alice");
@@ -129,14 +141,18 @@ test("once the user accepts, the dialog's lookup no longer takes the room's answ
 
 // Every state keeps the block as tall as its tallest, so Accept stays put.
 for (const width of [null, 320]) {
-  test(`Loading, Unavailable and the named title leave Accept where it was${width ? ` at ${width}px` : ""}`, async ({ page }) => {
+  test(`Loading, slow, failed and the named title leave Accept where it was${width ? ` at ${width}px` : ""}`, async ({ page }) => {
     if (width) await page.setViewportSize({ width, height: 700 });
     const expected = await openDialog(page, "public");
     await expect(detailOf(page)).toHaveText(LOADING);
     const loading = await accept(page).boundingBox();
     const modalLoading = await page.getByTestId("receive-invitation-modal").boundingBox();
+    await deliver(page, "slowInvitePreview");
+    await expect(detailOf(page)).toHaveText(SLOW);
+    expectSameBox(await accept(page).boundingBox(), loading);
+    expectSameBox(await page.getByTestId("receive-invitation-modal").boundingBox(), modalLoading);
     await deliver(page, "expireInvitePreview");
-    await expect(detailOf(page)).toHaveText(UNAVAILABLE);
+    await expect(detailOf(page)).toHaveText(FAILED);
     expectSameBox(await accept(page).boundingBox(), loading);
     expectSameBox(await page.getByTestId("receive-invitation-modal").boundingBox(), modalLoading);
     await deliver(page, "deliverInvitePreview");
@@ -144,6 +160,50 @@ for (const width of [null, 320]) {
     expectSameBox(await accept(page).boundingBox(), loading);
   });
 }
+
+// A fresh node can take a minute or more to reach the room (#1265): the
+// dialog says it is fetching, with a spinner, and never calls a slow lookup a
+// failure.
+test("while the lookup runs the dialog shows a spinner, and says so when it is slow", async ({ page }) => {
+  const panics = panicsOf(page);
+  const expected = await openDialog(page, "public");
+  await expect(detailOf(page)).toHaveText(LOADING);
+  await expect(spinner(page)).toBeVisible();
+  await expect(retry(page)).toHaveCount(0);
+  await deliver(page, "slowInvitePreview");
+  await expect(detailOf(page)).toHaveText(SLOW);
+  await expect(spinner(page)).toBeVisible();
+  await expect(retry(page)).toHaveCount(0);
+  await expect(accept(page)).toBeEnabled();
+  if (process.env.RIVER_SHOT_DIR) {
+    await page.screenshot({ path: `${process.env.RIVER_SHOT_DIR}/${test.info().project.name}-slow.png` });
+  }
+  // A slow lookup still takes its answer.
+  await deliver(page, "deliverInvitePreview");
+  await expect(titleOf(page)).toHaveText(expected);
+  await expect(spinner(page)).toHaveCount(0);
+  expect(panics).toEqual([]);
+});
+
+test("Try again starts the lookup over and its answer names the room", async ({ page }) => {
+  const panics = panicsOf(page);
+  const expected = await openDialog(page, "public");
+  await deliver(page, "expireInvitePreview");
+  await expect(detailOf(page)).toHaveText(FAILED);
+  if (process.env.RIVER_SHOT_DIR) {
+    await page.screenshot({ path: `${process.env.RIVER_SHOT_DIR}/${test.info().project.name}-failed.png` });
+  }
+  await retry(page).click();
+  await expect(detailOf(page)).toHaveText(LOADING);
+  await expect(spinner(page)).toBeVisible();
+  await expect(retry(page)).toHaveCount(0);
+  // Focus stays in the dialog, on the line that now says it is fetching.
+  await expect(page.getByTestId("receive-invitation-status")).toBeFocused();
+  await deliver(page, "deliverInvitePreview");
+  await expect(titleOf(page)).toHaveText(expected);
+  await expect(accept(page)).toBeEnabled();
+  expect(panics).toEqual([]);
+});
 
 test("the visibility warning stands out and sits close under the named title", async ({ page }) => {
   const expected = await openDialog(page, "public");
