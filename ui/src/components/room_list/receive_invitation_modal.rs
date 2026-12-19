@@ -1253,16 +1253,36 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
             let preview = crate::invite_preview::preview_for(&inv);
             let title = crate::invite_preview::title_text(&preview);
             let detail = crate::invite_preview::detail_text(&preview);
+            let waiting = preview.is_waiting();
+            let failed = preview == crate::invite_preview::Preview::Failed;
+            let retry_inv = inv.clone();
             rsx! {
                 // One grid cell holds the live text and an invisible copy of the
                 // longest fallback, so the block is as tall as its tallest state
                 // at any width and the buttons below never move.
                 div { class: "grid mb-2",
-                    div {
-                        "aria-hidden": "true",
-                        class: "invisible col-start-1 row-start-1 pointer-events-none",
-                        p { class: "text-[15px] leading-snug mb-1", "{crate::invite_preview::FALLBACK_TITLE}" }
-                        p { class: "text-[13px]", "{crate::invite_preview::UNAVAILABLE_TEXT}" }
+                    // Each fallback line gets its own invisible copy in the same
+                    // cell (with the spinner's indent where it has one), so the
+                    // cell is as tall as the tallest of them at any width.
+                    for (indent, text) in [
+                        (true, crate::invite_preview::LOADING_TEXT.to_string()),
+                        (true, crate::invite_preview::SLOW_TEXT.to_string()),
+                        (
+                            false,
+                            format!(
+                                "{} {}",
+                                crate::invite_preview::FAILED_TEXT,
+                                crate::invite_preview::RETRY_LABEL
+                            ),
+                        ),
+                        (false, crate::invite_preview::UNAVAILABLE_TEXT.to_string()),
+                    ] {
+                        div {
+                            "aria-hidden": "true",
+                            class: "invisible col-start-1 row-start-1 pointer-events-none",
+                            p { class: "text-[15px] leading-snug mb-1", "{crate::invite_preview::FALLBACK_TITLE}" }
+                            p { class: if indent { "text-[13px] pl-5" } else { "text-[13px]" }, "{text}" }
+                        }
                     }
                     div { class: "col-start-1 row-start-1",
                         p {
@@ -1272,10 +1292,36 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                             class: "text-[15px] text-text mb-1 leading-snug line-clamp-2 break-words",
                             "{title}"
                         }
-                        p {
-                            "data-testid": "receive-invitation-detail",
-                            class: "text-[13px] text-text-muted",
-                            "{detail}"
+                        div {
+                            class: "flex items-start gap-2",
+                            "aria-live": "polite",
+                            if waiting {
+                                span {
+                                    "data-testid": "receive-invitation-spinner",
+                                    "aria-hidden": "true",
+                                    class: "mt-[3px] w-3 h-3 shrink-0 border-2 border-accent border-t-transparent rounded-full animate-spin",
+                                }
+                            }
+                            p {
+                                "data-testid": "receive-invitation-detail",
+                                class: "text-[13px] text-text-muted",
+                                "{detail}"
+                                if failed {
+                                    " "
+                                    button {
+                                        r#type: "button",
+                                        "data-testid": "receive-invitation-retry-button",
+                                        class: "text-accent underline hover:no-underline",
+                                        onclick: move |_| {
+                                            let inv = retry_inv.clone();
+                                            crate::util::defer(move || {
+                                                crate::invite_preview::retry(&inv);
+                                            });
+                                        },
+                                        "{crate::invite_preview::RETRY_LABEL}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }

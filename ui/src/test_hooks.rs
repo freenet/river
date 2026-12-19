@@ -1129,6 +1129,12 @@ pub fn install_test_hooks() {
         })
         .into_js_value(),
     );
+    // The lookup has been waiting long enough to say it is slow.
+    set_hook(
+        "slowInvitePreview",
+        Closure::<dyn FnMut() -> bool>::new(move || crate::invite_preview::slow_current_for_test())
+            .into_js_value(),
+    );
     // The lookup times out.
     set_hook(
         "expireInvitePreview",

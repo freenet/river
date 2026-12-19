@@ -14,6 +14,12 @@
 //! * It does not delay or gate Accept. The dialog shows a plain fallback
 //!   while the lookup runs, fails or cannot read the room, and joining works
 //!   the same in every case.
+//! * It does not call a slow lookup a failed one. A node that has just
+//!   started can take a minute or more to reach the room (#1265's journey:
+//!   about 90 s), so the dialog says it is still fetching, asks again on a
+//!   schedule, and says the fetch failed only after [`LOOKUP_TIMEOUT`] or a
+//!   `NotFound` once every scheduled ask has gone out. A failed fetch offers
+//!   a retry.
 //! * It keeps only three derived values (name, inviter, member count). The
 //!   room state itself is dropped, so nothing here can leak into `ROOMS`.
 //! * It never sends or claims anything once the user has accepted: from then
@@ -39,22 +45,51 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// How long a lookup may go unanswered before the dialog gives up on it and
-/// shows [`UNAVAILABLE_TEXT`]. A late answer still replaces that.
+/// shows [`FAILED_TEXT`]. A late answer still replaces that. A fresh node
+/// named the room after about 90 s in a first-run walkthrough, so this leaves
+/// room beyond that.
 #[cfg_attr(feature = "no-sync", allow(dead_code))]
-const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// How long after the first GET a lookup with no answer sends one more.
+/// When, counted from the start of a lookup, a lookup with no answer sends
+/// one more GET. Spaced out because a fresh node's answer is slow, not lost:
+/// a GET it could not route yet may route a few seconds later.
 #[cfg_attr(feature = "no-sync", allow(dead_code))]
-const LOOKUP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(7);
+const RETRY_AT_SECS: [u64; 4] = [7, 25, 50, 80];
+
+/// When, counted from the start of a lookup, a lookup still waiting says so
+/// ([`SLOW_TEXT`]).
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+const SLOW_AFTER_SECS: u64 = 15;
+
+/// Scheduled asks a new lookup has left. A `NotFound` or node error while any
+/// remain is not final: the next ask may find the room. The no-sync build has
+/// no timer to send them, so it has none.
+const INITIAL_RETRIES: usize = if cfg!(feature = "no-sync") {
+    0
+} else {
+    RETRY_AT_SECS.len()
+};
 
 /// The longest inviter name shown in the title, in characters.
 const INVITER_NAME_MAX_CHARS: usize = 24;
 
 /// Shown while the lookup runs.
-pub const LOADING_TEXT: &str = "Loading room details\u{2026}";
+pub const LOADING_TEXT: &str = "Fetching room details from the network\u{2026}";
 
-/// Shown when the room could not be read: no answer, not found, or a private
-/// room the invitation carries no usable secret for.
+/// Shown while the lookup runs past [`SLOW_AFTER_SECS`].
+pub const SLOW_TEXT: &str = "Still fetching. A new node can take a minute or two.";
+
+/// Shown when the fetch failed: no answer within [`LOOKUP_TIMEOUT`], or the
+/// network or node said no once every scheduled ask had gone out. The dialog
+/// offers [`RETRY_LABEL`] beside it.
+pub const FAILED_TEXT: &str = "Couldn't fetch room details. You can still accept.";
+
+/// The retry button shown with [`FAILED_TEXT`].
+pub const RETRY_LABEL: &str = "Try again";
+
+/// Shown when the room was fetched but cannot be named: a private room the
+/// invitation carries no usable secret for, or a state that does not parse.
 pub const UNAVAILABLE_TEXT: &str = "Room details unavailable. You can still accept.";
 
 /// The title while there is nothing to name.
@@ -70,8 +105,22 @@ pub const ROOM_ID_LABEL: &str = "Room ID:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview {
     Loading,
+    /// Still loading, past [`SLOW_AFTER_SECS`]. Only the timer (and, in the
+    /// no-sync wasm build, a test hook) makes it.
+    #[cfg_attr(feature = "no-sync", allow(dead_code))]
+    Slow,
     Ready(Details),
+    /// The fetch failed (see [`FAILED_TEXT`]); the user may retry.
+    Failed,
+    /// The room was fetched but cannot be named (see [`UNAVAILABLE_TEXT`]).
     Unavailable,
+}
+
+impl Preview {
+    /// Whether the lookup is still waiting for an answer.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Preview::Loading | Preview::Slow)
+    }
 }
 
 /// What the dialog names.
@@ -130,7 +179,9 @@ pub fn title_text(preview: &Preview) -> String {
                 None => format!("You have been invited to {} ({count})", d.room_name),
             }
         }
-        Preview::Loading | Preview::Unavailable => FALLBACK_TITLE.to_string(),
+        Preview::Loading | Preview::Slow | Preview::Failed | Preview::Unavailable => {
+            FALLBACK_TITLE.to_string()
+        }
     }
 }
 
@@ -138,6 +189,8 @@ pub fn title_text(preview: &Preview) -> String {
 pub fn detail_text(preview: &Preview) -> &'static str {
     match preview {
         Preview::Loading => LOADING_TEXT,
+        Preview::Slow => SLOW_TEXT,
+        Preview::Failed => FAILED_TEXT,
         Preview::Unavailable => UNAVAILABLE_TEXT,
         Preview::Ready(_) => "",
     }
@@ -233,6 +286,8 @@ struct Active {
     preview: Preview,
     /// Bumped by each lookup, so a timer left from an earlier one stops.
     generation: u64,
+    /// Scheduled asks not yet reached (see [`INITIAL_RETRIES`]).
+    retries_left: usize,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -313,6 +368,7 @@ fn install_if_new(inv: &Invitation) -> Option<u64> {
         was_connected: false,
         preview: Preview::Loading,
         generation,
+        retries_left: INITIAL_RETRIES,
     });
     Some(generation)
 }
@@ -363,7 +419,7 @@ fn plan(
 ) -> Plan {
     match ours {
         OursState::Busy => Plan::WaitBusy,
-        OursState::Yes if *preview == Preview::Loading => Plan::FromRooms,
+        OursState::Yes if preview.is_waiting() => Plan::FromRooms,
         OursState::Yes => Plan::Idle,
         OursState::No if !connected || matches!(preview, Preview::Ready(_)) => Plan::Idle,
         OursState::No if !requested => Plan::Send { restart: false },
@@ -413,7 +469,10 @@ pub fn ensure(inv: &Invitation, connected: bool) {
         Some(Plan::Send { restart }) => {
             if restart {
                 let generation = next_generation();
-                with_active(|a| a.generation = generation);
+                with_active(|a| {
+                    a.generation = generation;
+                    a.retries_left = INITIAL_RETRIES;
+                });
                 set_preview(key, Preview::Loading);
                 start_timer(key, generation);
             }
@@ -442,35 +501,75 @@ fn name_from_rooms(inv: &Invitation, key: InviteKey) {
     set_preview(key, preview);
 }
 
-/// Wait [`LOOKUP_RETRY_AFTER`], send one more GET if nothing has answered and
-/// it is still safe, and give up after [`LOOKUP_TIMEOUT`]. Started with the
-/// lookup, whether or not the GET could be sent yet, so an offline dialog
-/// does not say "Loading" forever. The no-sync build has no network: its
-/// tests answer through [`deliver_state`] and end through the test hook.
+/// One step of a lookup's schedule.
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Send one more GET if nothing has answered and it is still safe.
+    Retry,
+    /// Say the lookup is taking a while.
+    Slow,
+    /// Give up: the fetch failed.
+    Expire,
+}
+
+/// The schedule, as (seconds from the lookup's start, step), in order.
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+fn schedule() -> Vec<(u64, Step)> {
+    let mut steps: Vec<(u64, Step)> = RETRY_AT_SECS.iter().map(|s| (*s, Step::Retry)).collect();
+    steps.push((SLOW_AFTER_SECS, Step::Slow));
+    steps.push((LOOKUP_TIMEOUT.as_secs(), Step::Expire));
+    steps.sort_by_key(|(at, _)| *at);
+    steps
+}
+
+/// Run the lookup's [`schedule`]: more GETs at [`RETRY_AT_SECS`] while
+/// nothing has answered and it is still safe, [`SLOW_TEXT`] at
+/// [`SLOW_AFTER_SECS`], and [`FAILED_TEXT`] at [`LOOKUP_TIMEOUT`]. Started with
+/// the lookup, whether or not the GET could be sent yet, so an offline dialog
+/// does not say "Fetching" forever. Stops as soon as the lookup has an answer
+/// or is replaced. The no-sync build has no network: its tests answer through
+/// [`deliver_state`] and end through the test hook.
 #[cfg(not(feature = "no-sync"))]
 fn start_timer(key: InviteKey, generation: u64) {
     crate::util::safe_spawn_local(async move {
-        crate::util::sleep(LOOKUP_RETRY_AFTER).await;
-        let state = with_active(|a| {
-            (
-                a.key == key && a.generation == generation,
-                a.requested,
-                a.id,
-            )
-        });
-        if let Some((current, requested, id)) = state {
-            let loading = current && is_loading(&key, generation);
-            if retry_allowed(
-                loading,
-                requested,
-                is_connected(),
-                ours_state(&key.owner, &id),
-            ) {
-                crate::public_room::send_lookup_get(key.owner);
+        let mut elapsed = 0;
+        for (at, step) in schedule() {
+            crate::util::sleep(std::time::Duration::from_secs(at - elapsed)).await;
+            elapsed = at;
+            if !is_loading(&key, generation) {
+                return;
+            }
+            match step {
+                Step::Retry => {
+                    let state = with_active(|a| {
+                        a.retries_left = a.retries_left.saturating_sub(1);
+                        (a.requested, a.id)
+                    });
+                    if let Some((requested, id)) = state {
+                        if retry_allowed(
+                            true,
+                            requested,
+                            is_connected(),
+                            ours_state(&key.owner, &id),
+                        ) {
+                            crate::public_room::send_lookup_get(key.owner);
+                        }
+                    }
+                }
+                Step::Slow => {
+                    let still_loading = with_active(|a| {
+                        a.key == key && a.generation == generation && a.preview == Preview::Loading
+                    }) == Some(true);
+                    if still_loading {
+                        set_preview(key, Preview::Slow);
+                    }
+                }
+                Step::Expire => {
+                    expire_if_loading(&key, generation);
+                }
             }
         }
-        crate::util::sleep(LOOKUP_TIMEOUT - LOOKUP_RETRY_AFTER).await;
-        expire_if_loading(&key, generation);
     });
 }
 
@@ -478,23 +577,60 @@ fn start_timer(key: InviteKey, generation: u64) {
 fn start_timer(_key: InviteKey, _generation: u64) {}
 
 fn is_loading(key: &InviteKey, generation: u64) -> bool {
-    with_active(|a| a.key == *key && a.generation == generation && a.preview == Preview::Loading)
+    with_active(|a| a.key == *key && a.generation == generation && a.preview.is_waiting())
         .unwrap_or(false)
 }
 
 /// Give up on a lookup still waiting, in the mirror. `true` if it was waiting.
 fn expire_mirror(key: &InviteKey, generation: u64) -> bool {
-    is_loading(key, generation) && update_mirror(*key, &Preview::Unavailable)
+    is_loading(key, generation) && update_mirror(*key, &Preview::Failed)
 }
 
-/// Give up on a lookup still waiting: the dialog then shows
-/// [`UNAVAILABLE_TEXT`]. `true` if it was still waiting.
+/// Give up on a lookup still waiting: the dialog then shows [`FAILED_TEXT`].
+/// `true` if it was still waiting.
 pub fn expire_if_loading(key: &InviteKey, generation: u64) -> bool {
     let waiting = expire_mirror(key, generation);
     if waiting {
-        publish(*key, Preview::Unavailable);
+        publish(*key, Preview::Failed);
     }
     waiting
+}
+
+/// The user asked to try a failed lookup again: start it over (a fresh wait
+/// and schedule) and send the GET now if it is safe. Only a lookup that
+/// failed is restarted; one still waiting or answered is left alone. Offline,
+/// the GET goes out when the dialog's effect sees the connection return, as
+/// for a new lookup.
+pub fn retry(inv: &Invitation) {
+    let key = InviteKey::of(inv);
+    let generation = next_generation();
+    if restart_failed_mirror(key, generation) {
+        let connected = is_connected() || cfg!(feature = "no-sync");
+        publish(key, Preview::Loading);
+        start_timer(key, generation);
+        ensure(inv, connected);
+    }
+}
+
+/// [`retry`]'s step in the mirror: a failed lookup for `key` starts over as
+/// `generation`, not yet asked. `true` if it was failed.
+fn restart_failed_mirror(key: InviteKey, generation: u64) -> bool {
+    with_active(|a| {
+        let failed = a.key == key && a.preview == Preview::Failed;
+        if failed {
+            a.generation = generation;
+            a.requested = false;
+            a.retries_left = INITIAL_RETRIES;
+            a.preview = Preview::Loading;
+        }
+        failed
+    }) == Some(true)
+}
+
+/// What a `NotFound` or node error does to a waiting lookup: final once no
+/// scheduled ask remains, else the lookup keeps waiting for the next ask.
+fn failure_ends_lookup(retries_left: usize) -> bool {
+    retries_left == 0
 }
 
 /// Test hook support: give up on the current lookup now.
@@ -502,6 +638,20 @@ pub fn expire_if_loading(key: &InviteKey, generation: u64) -> bool {
 pub fn expire_current_for_test() -> bool {
     let current = with_active(|a| (a.key, a.generation));
     current.is_some_and(|(key, generation)| expire_if_loading(&key, generation))
+}
+
+/// Test hook support: the current lookup reaches [`SLOW_AFTER_SECS`] now, as
+/// the timer would make it. `true` if it was still at its first wait.
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub fn slow_current_for_test() -> bool {
+    let current = with_active(|a| (a.key, a.preview == Preview::Loading));
+    match current {
+        Some((key, true)) => {
+            set_preview(key, Preview::Slow);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The dialog closed or moved to another invitation: forget the lookup.
@@ -556,7 +706,9 @@ pub fn deliver_not_found(id: &ContractInstanceId) -> bool {
     let Some((key, _, _)) = claimed_by(id) else {
         return false;
     };
-    set_preview(key, Preview::Unavailable);
+    if with_active(|a| failure_ends_lookup(a.retries_left)) == Some(true) {
+        set_preview(key, Preview::Failed);
+    }
     true
 }
 
@@ -564,13 +716,16 @@ pub fn deliver_not_found(id: &ContractInstanceId) -> bool {
 /// contract while the lookup is waiting.
 pub fn deliver_error(error_text: &str) {
     let waiting = with_active(|a| {
-        (a.requested && a.preview == Preview::Loading && error_text.contains(&a.id.to_string()))
-            .then_some((a.key, a.id))
+        (a.requested
+            && a.preview.is_waiting()
+            && failure_ends_lookup(a.retries_left)
+            && error_text.contains(&a.id.to_string()))
+        .then_some((a.key, a.id))
     })
     .flatten();
     if let Some((key, id)) = waiting {
         if !crate::public_room::is_ours(&key.owner, &id) {
-            set_preview(key, Preview::Unavailable);
+            set_preview(key, Preview::Failed);
         }
     }
 }
@@ -652,10 +807,17 @@ mod tests {
 
     #[test]
     fn without_details_the_title_is_a_plain_sentence_and_the_line_says_why() {
-        for p in [Preview::Loading, Preview::Unavailable] {
+        for p in [
+            Preview::Loading,
+            Preview::Slow,
+            Preview::Failed,
+            Preview::Unavailable,
+        ] {
             assert_eq!(title_text(&p), FALLBACK_TITLE);
         }
         assert_eq!(detail_text(&Preview::Loading), LOADING_TEXT);
+        assert_eq!(detail_text(&Preview::Slow), SLOW_TEXT);
+        assert_eq!(detail_text(&Preview::Failed), FAILED_TEXT);
         assert_eq!(detail_text(&Preview::Unavailable), UNAVAILABLE_TEXT);
         assert_eq!(detail_text(&ready()), "");
     }
@@ -664,6 +826,9 @@ mod tests {
     fn the_fallback_texts_use_no_em_dash() {
         for t in [
             LOADING_TEXT,
+            SLOW_TEXT,
+            FAILED_TEXT,
+            RETRY_LABEL,
             UNAVAILABLE_TEXT,
             FALLBACK_TITLE,
             VISIBILITY_NOTE,
@@ -961,11 +1126,119 @@ mod tests {
         let g = install_if_new(&inv).unwrap();
         assert!(!expire_mirror(&key, g + 1), "an older timer is stale");
         assert!(expire_mirror(&key, g));
-        with_active(|a| assert_eq!(a.preview, Preview::Unavailable)).unwrap();
+        with_active(|a| assert_eq!(a.preview, Preview::Failed)).unwrap();
         assert!(!expire_mirror(&key, g), "already given up");
         // A good answer is never replaced by a timeout.
         with_active(|a| a.preview = ready());
         assert!(!expire_mirror(&key, g));
+        *lock() = None;
+    }
+
+    /// A slow lookup is still a lookup: it takes a late answer, the timeout
+    /// still applies to it, and it is never shown as a failure (#1265).
+    #[test]
+    fn a_slow_lookup_still_waits_and_times_out() {
+        let _g = serial();
+        let room = room("R", 2, None, &public);
+        let inv = invitation(&room, &room.member_sks[0], None);
+        let key = InviteKey::of(&inv);
+        let id = id_of(&room.owner_vk);
+        let g = install_if_new(&inv).unwrap();
+        with_active(|a| {
+            a.requested = true;
+            a.preview = Preview::Slow;
+        });
+        assert!(is_loading(&key, g));
+        assert!(waiting_lookup(&id).is_some(), "an answer is still taken");
+        assert!(expire_mirror(&key, g));
+        with_active(|a| assert_eq!(a.preview, Preview::Failed)).unwrap();
+        assert!(waiting_lookup(&id).is_some(), "a late answer still helps");
+        *lock() = None;
+    }
+
+    /// The schedule asks again several times, says it is slow before the
+    /// first minute, and gives up last, well after a fresh node's ~90 s.
+    #[test]
+    fn the_schedule_asks_again_before_it_gives_up() {
+        let steps = schedule();
+        assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0), "in order");
+        assert_eq!(
+            steps.last(),
+            Some(&(LOOKUP_TIMEOUT.as_secs(), Step::Expire))
+        );
+        assert!(LOOKUP_TIMEOUT.as_secs() >= 120);
+        let retries: Vec<u64> = steps
+            .iter()
+            .filter(|(_, s)| *s == Step::Retry)
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(retries, RETRY_AT_SECS.to_vec());
+        assert!(retries.iter().all(|at| *at < LOOKUP_TIMEOUT.as_secs()));
+        let slow = steps.iter().find(|(_, s)| *s == Step::Slow).unwrap().0;
+        assert!(slow < 60 && slow < LOOKUP_TIMEOUT.as_secs());
+    }
+
+    /// A `NotFound` or node error ends the lookup only once no scheduled ask
+    /// remains; before that the next ask may still find the room.
+    #[test]
+    fn a_failure_ends_the_lookup_only_after_the_last_ask() {
+        assert!(failure_ends_lookup(0));
+        assert!(!failure_ends_lookup(1));
+        assert!(!failure_ends_lookup(RETRY_AT_SECS.len()));
+        let _g = serial();
+        let room = room("R", 2, None, &public);
+        let inv = invitation(&room, &room.member_sks[0], None);
+        install_if_new(&inv).unwrap();
+        with_active(|a| assert_eq!(a.retries_left, INITIAL_RETRIES)).unwrap();
+        *lock() = None;
+    }
+
+    /// Retry restarts only a failed lookup, with a fresh wait, schedule and
+    /// ask; it leaves a waiting or answered one alone.
+    #[test]
+    fn retry_restarts_only_a_failed_lookup() {
+        let _g = serial();
+        let room = room("R", 2, None, &public);
+        let inv = invitation(&room, &room.member_sks[0], None);
+        let key = InviteKey::of(&inv);
+        let g = install_if_new(&inv).unwrap();
+        for p in [
+            Preview::Loading,
+            Preview::Slow,
+            ready(),
+            Preview::Unavailable,
+        ] {
+            with_active(|a| {
+                a.requested = true;
+                a.preview = p.clone();
+            });
+            assert!(!restart_failed_mirror(key, g + 1));
+            with_active(|a| {
+                assert_eq!(a.preview, p, "left alone");
+                assert_eq!(a.generation, g);
+                assert!(a.requested);
+            })
+            .unwrap();
+        }
+        with_active(|a| {
+            a.preview = Preview::Failed;
+            a.retries_left = 0;
+        });
+        let other = invitation(&room, &room.member_sks[1], None);
+        assert!(
+            !restart_failed_mirror(InviteKey::of(&other), g + 1),
+            "another invitation's retry"
+        );
+        assert!(restart_failed_mirror(key, g + 1));
+        with_active(|a| {
+            assert_eq!(a.preview, Preview::Loading, "fetching again");
+            assert_eq!(a.generation, g + 1);
+            assert!(!a.requested, "asked afresh");
+            assert_eq!(a.retries_left, INITIAL_RETRIES);
+        })
+        .unwrap();
+        assert!(!is_loading(&key, g), "an older timer is stale");
+        assert!(is_loading(&key, g + 1));
         *lock() = None;
     }
 
@@ -1004,7 +1277,12 @@ mod tests {
     #[test]
     fn a_reconnect_asks_again() {
         use OursState::*;
-        for p in [Preview::Loading, Preview::Unavailable] {
+        for p in [
+            Preview::Loading,
+            Preview::Slow,
+            Preview::Failed,
+            Preview::Unavailable,
+        ] {
             assert_eq!(plan(true, true, true, No, &p), Plan::Send { restart: true });
         }
         // A good answer needs nothing more.
@@ -1019,8 +1297,10 @@ mod tests {
         for requested in [false, true] {
             for connected in [false, true] {
                 for just in [false, true] {
-                    let step = plan(requested, just, connected, Yes, &Preview::Loading);
-                    assert_eq!(step, Plan::FromRooms);
+                    for waiting in [Preview::Loading, Preview::Slow] {
+                        let step = plan(requested, just, connected, Yes, &waiting);
+                        assert_eq!(step, Plan::FromRooms);
+                    }
                     assert!(!matches!(
                         plan(requested, just, connected, Yes, &Preview::Unavailable),
                         Plan::Send { .. }
