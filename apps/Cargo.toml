@@ -28,7 +28,7 @@ resolver = "3"
 members = ["river-app", "desktop"]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 license = "LGPL-3.0-only"
 authors = ["Freenet Project"]
