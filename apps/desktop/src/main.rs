@@ -18,6 +18,7 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_icon;
 mod autostart;
 mod background;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -51,6 +52,8 @@ use river_app::address::NodeChoice;
 use river_app::{Controller, NodeHost, RiverApp};
 
 fn main() {
+    // Before any window, which takes its title-bar icon when it is made (Windows).
+    app_icon::set();
     // Before the window connects: libwayland removes `WAYLAND_SOCKET` once it uses it.
     #[cfg(all(unix, not(target_os = "macos")))]
     compositor::note_start_env();
