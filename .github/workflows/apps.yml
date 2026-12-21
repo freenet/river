@@ -352,6 +352,15 @@ jobs:
       - name: Manifest re-sign checks
         run: scripts/resign-ci.sh
 
+      # The release-announcement gate (scripts/check-update-manifest.sh) against a local server:
+      # verifies the live Ed25519 signature before parsing JSON, checks version, channel,
+      # canonical form, expiry, all three platform artifacts (HEAD status and Content-Length),
+      # and waits out CDN Cache-Control max-age / s-maxage since Last-Modified.
+      - name: Update manifest visibility gate checks
+        run: |
+          shellcheck scripts/check-update-manifest.sh scripts/check-update-manifest-ci.sh
+          scripts/check-update-manifest-ci.sh
+
       # The Linux install script (desktop/packaging/install.sh, served from
       # freenet.org/river/install.sh) against a local server: installs, upgrades in place,
       # and refuses a bad SHA-256, disagreeing checksums and a wrong size.
