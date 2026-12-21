@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI for scripts/check-update-manifest.sh (freenet/river#455), run from `apps/`:
+# CI for scripts/check-update-manifest.sh, run from `apps/`:
 #
 #   scripts/check-update-manifest-ci.sh
 #
@@ -9,61 +9,65 @@
 #   - passes only when the live manifest verifies under update-pubkey.hex, is canonical JSON for
 #     the expected channel and version, is not expired, lists all three desktop platforms with
 #     reachable artifacts of the declared byte size, and has aged past its HTTP Cache-Control
-#     max-age / s-maxage window since Last-Modified on both manifest.json and manifest.json.sig;
+#     max-age / s-maxage (+ stale-while-revalidate) window since Last-Modified on both
+#     manifest.json and manifest.json.sig;
 #   - accepts bare versions (1.2.3), v-prefixed tags (v1.2.3), and desktop tags
-#     (river-desktop-v1.2.3), while failing fast (exit 2, even under --wait) on malformed versions
-#     or a placeholder/malformed pubkey file;
-#   - fails closed on missing or non-zero Cache-Control, missing Last-Modified, mismatched
-#     Last-Modified across .json and .sig, fast local clock vs server Date, wrong version, expired
-#     manifest, wrong channel, non-canonical signed JSON, tampered/unverified manifest, missing
-#     platform, 404 draft asset, wrong asset Content-Length, disallowed redirect, or plain HTTP;
-#   - under --wait, polls across an old version and a transient .json/.sig deploy skew until the
-#     new pair is live and past max-age, and exits nonzero on timeout.
+#     (river-desktop-v1.2.3), while failing fast (exit 2, even under --wait) on malformed
+#     versions, unsupported openssl, invalid env config, or a placeholder/small-order/malformed
+#     pubkey file;
+#   - defaults missing Cache-Control to 600s and honors explicit no-store/no-cache, while failing
+#     closed on missing/future Last-Modified, mismatched Last-Modified across .json and .sig, fast
+#     local clock vs server Date, wrong version, expired or future-dated manifest, wrong channel,
+#     trailing-newline fields, non-canonical signed JSON, tampered/unverified manifest, missing
+#     platform, 404 draft asset, wrong or conflicting Content-Length, disallowed redirect, or
+#     plain HTTP;
+#   - under --wait, deterministically recovers across transient connection resets, an older live
+#     version (anchoring the cache window to at least the last poll that still saw the old
+#     version), and a transient .json/.sig deploy skew until the new pair is live and past
+#     max-age, and exits nonzero on timeout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 work="$(mktemp -d)"
 server_pid=""
-bg_pid=""
 cleanup() {
-    if [[ -n "$bg_pid" ]]; then kill "$bg_pid" 2>/dev/null || true; fi
     if [[ -n "$server_pid" ]]; then kill "$server_pid" 2>/dev/null || true; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
 
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+export CARGO_TARGET_DIR
 cargo build --locked -p river-desktop --example update_tool
-target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
-tool="$target_dir/debug/examples/update_tool"
+tool="$CARGO_TARGET_DIR/debug/examples/update_tool"
 "$tool" keygen "$work/priv" > "$work/pub"
 "$tool" keygen "$work/other-priv" > "$work/other-pub"
 script="$PWD/scripts/check-update-manifest.sh"
 
-port=""
-for candidate in 40420 40421 40422 40423 40424; do
-    if python3 -I -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.close()' "$candidate" 2>/dev/null; then
-        port="$candidate"
-        break
-    fi
-done
-test -n "$port" || { echo "no free port among 40420-40424"; exit 2; }
-
-mkdir -p "$work/www"
+mkdir -p "$work/www" "$work/stage"
 cat > "$work/server.py" <<'PY'
 import email.utils
 import http.server
 import json
 import os
 import sys
+import threading
 import time
 
 root = sys.argv[1]
-port = int(sys.argv[2])
+port_file = sys.argv[2]
 cfg_path = os.path.join(root, "_headers.json")
+state_lock = threading.Lock()
+state = {"manifest_gets": 0, "dropped": 0, "phase_entered_at": {}}
 
 
 def fmt_date(ts):
     return email.utils.formatdate(int(ts), usegmt=True)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -76,29 +80,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         path = self.path.split("?", 1)[0]
-        redirects = cfg.get("redirects", {})
+
+        with state_lock:
+            if cfg.get("reset_token") != state.get("reset_token"):
+                state["reset_token"] = cfg.get("reset_token")
+                state["manifest_gets"] = 0
+                state["dropped"] = 0
+                state["phase_entered_at"] = {}
+
+            drop_count = int(cfg.get("drop_first", 0))
+            if state["dropped"] < drop_count and path == "/manifest.json":
+                state["dropped"] += 1
+                # Simulate abrupt CDN/origin disconnect mid-response (RemoteDisconnected).
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(2)
+                except OSError:
+                    pass
+                return
+
+            if send_body and path == "/manifest.json":
+                state["manifest_gets"] += 1
+            poll_num = state["manifest_gets"]
+
+            phases = cfg.get("phases") or []
+            active_cfg = cfg
+            for idx, ph in enumerate(phases):
+                max_poll = ph.get("up_to_poll")
+                if max_poll is None or poll_num <= int(max_poll):
+                    if idx not in state["phase_entered_at"]:
+                        state["phase_entered_at"][idx] = int(time.time())
+                    active_cfg = dict(cfg)
+                    active_cfg.update(ph)
+                    if active_cfg.get("last_modified") == "phase_entry":
+                        active_cfg["last_modified"] = state["phase_entered_at"][idx]
+                    break
+
+        redirects = active_cfg.get("redirects", {})
         if path in redirects:
             target = redirects[path]
             self.send_response(302)
-            self.send_header("Date", fmt_date(cfg.get("date", time.time())))
+            self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
-        status_overrides = cfg.get("status", {})
+        status_overrides = active_cfg.get("status", {})
         if path in status_overrides:
             code = int(status_overrides[path])
             self.send_response(code)
-            self.send_header("Date", fmt_date(cfg.get("date", time.time())))
+            self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
-        fs_path = os.path.join(root, path.lstrip("/"))
+        alt_files = active_cfg.get("serve_from", {})
+        rel = alt_files.get(path, path.lstrip("/"))
+        fs_path = os.path.join(root, rel) if not os.path.isabs(rel) else rel
         if not os.path.isfile(fs_path):
             self.send_response(404)
-            self.send_header("Date", fmt_date(cfg.get("date", time.time())))
+            self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -106,20 +148,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(fs_path, "rb") as f:
             data = f.read()
 
-        now_ts = cfg.get("date", time.time())
-        per_file = cfg.get("files", {}).get(path, {})
+        now_ts = active_cfg.get("date", time.time())
+        per_file = active_cfg.get("files", {}).get(path, {})
         self.send_response(200)
-        if not per_file.get("omit_date", cfg.get("omit_date", False)):
+        if not per_file.get("omit_date", active_cfg.get("omit_date", False)):
             self.send_header("Date", fmt_date(per_file.get("date", now_ts)))
-        if not per_file.get("omit_last_modified", cfg.get("omit_last_modified", False)):
-            lm = per_file.get("last_modified", cfg.get("last_modified", now_ts - 700))
+        if not per_file.get("omit_last_modified", active_cfg.get("omit_last_modified", False)):
+            lm = per_file.get("last_modified", active_cfg.get("last_modified", now_ts - 700))
             self.send_header("Last-Modified", fmt_date(lm))
-        cc = per_file.get("cache_control", cfg.get("cache_control", "max-age=600"))
+        cc = per_file.get("cache_control", active_cfg.get("cache_control", "max-age=600"))
         if cc is not None:
             self.send_header("Cache-Control", cc)
+        extra_cl = per_file.get("extra_content_length")
         cl = per_file.get("content_length", len(data))
         if cl is not None:
             self.send_header("Content-Length", str(cl))
+        if extra_cl is not None:
+            self.send_header("Content-Length", str(extra_cl))
         self.end_headers()
         if send_body:
             self.wfile.write(data)
@@ -131,52 +176,93 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._serve(False)
 
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+httpd = Server(("127.0.0.1", 0), Handler)
+bound_port = httpd.server_address[1]
+tmp_port = port_file + ".tmp"
+with open(tmp_port, "w", encoding="utf-8") as pf:
+    pf.write(f"{bound_port}\n")
+os.replace(tmp_port, port_file)
+httpd.serve_forever()
 PY
 
 echo '{}' > "$work/www/_headers.json"
-python3 -I -u "$work/server.py" "$work/www" "$port" > "$work/http.log" 2>&1 &
+python3 -I -u "$work/server.py" "$work/www" "$work/server.port" > "$work/http.log" 2>&1 &
 server_pid=$!
+port=""
+server_ready=0
 for _ in $(seq 50); do
-    curl -fsI "http://127.0.0.1:$port/_headers.json" > /dev/null && break
+    if [[ -s "$work/server.port" ]]; then
+        port="$(tr -d '\r\n' < "$work/server.port")"
+        if [[ -n "$port" ]] && curl -fsI "http://127.0.0.1:$port/_headers.json" > /dev/null 2>&1; then
+            server_ready=1
+            break
+        fi
+    fi
     sleep 0.1
 done
+if [[ "$server_ready" -ne 1 ]]; then
+    echo "local test HTTP server failed to become ready" >&2
+    cat "$work/http.log" >&2 || true
+    exit 2
+fi
 
 printf 'linux-bytes' > "$work/www/River-linux.tar.gz"
 printf 'macos-bytes-12' > "$work/www/River-macos.zip"
 printf 'windows-bytes-123' > "$work/www/River-windows.zip"
 
-sign_release() { # version [key_file] [extra update_tool sign args...]
-    local ver="$1"
-    local key="${2:-$work/priv}"
-    shift $(( $# >= 2 ? 2 : 1 ))
-    "$tool" sign --key "$key" --version "$ver" --out "$work/www" \
+sign_release_into() { # out_dir version [key_file] [extra update_tool sign args...]
+    local out_dir="$1"
+    local ver="$2"
+    local key="${3:-$work/priv}"
+    shift $(( $# >= 3 ? 3 : 2 ))
+    mkdir -p "$out_dir"
+    "$tool" sign --key "$key" --version "$ver" --out "$out_dir" \
         --artifact "linux-x86_64=http://127.0.0.1:$port/River-linux.tar.gz=$work/www/River-linux.tar.gz" \
         --artifact "macos-universal=http://127.0.0.1:$port/River-macos.zip=$work/www/River-macos.zip" \
         --artifact "windows-x86_64=http://127.0.0.1:$port/River-windows.zip=$work/www/River-windows.zip" \
         "$@" > /dev/null
 }
 
-set_headers() { # python expression returning dict
-    python3 -I -c "import json,sys,time; now=int(time.time()); cfg=($1); json.dump(cfg, open(sys.argv[1],'w'))" "$work/www/_headers.json"
+sign_release() { # version [key_file] [extra update_tool sign args...]
+    sign_release_into "$work/stage" "$@"
+    mv -f "$work/stage/manifest.json" "$work/www/manifest.json"
+    mv -f "$work/stage/manifest.json.sig" "$work/www/manifest.json.sig"
+}
+
+reset_seq=0
+set_headers() { # python expression returning dict (atomic replace)
+    reset_seq=$((reset_seq + 1))
+    python3 -I -c '
+import json, os, sys, time
+now = int(time.time())
+cfg = eval(sys.argv[2], {"now": now})
+cfg.setdefault("reset_token", int(sys.argv[3]))
+dst = sys.argv[1]
+tmp = dst + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f)
+os.replace(tmp, dst)
+' "$work/www/_headers.json" "$1" "$reset_seq"
 }
 
 raw_ed25519_sign() { # priv_hex_file manifest_file sig_out
     python3 -I - "$1" "$2" "$3" <<'PY'
-import subprocess, sys, tempfile
+import os, subprocess, sys, tempfile
 seed = bytes.fromhex(open(sys.argv[1], encoding="utf-8").read().strip())
 # PKCS#8 v1 DER prefix for a 32-byte Ed25519 private seed (RFC 8410).
 pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
 manifest = open(sys.argv[2], "rb").read()
+tmp_out = sys.argv[3] + ".tmp"
 with tempfile.TemporaryDirectory() as d:
     kp = f"{d}/key.der"
     sp = f"{d}/signed"
     open(kp, "wb").write(pkcs8)
     open(sp, "wb").write(b"river-update-manifest-v1\n" + manifest)
     subprocess.run(
-        ["openssl", "pkeyutl", "-sign", "-inkey", kp, "-keyform", "DER", "-rawin", "-in", sp, "-out", sys.argv[3]],
+        ["openssl", "pkeyutl", "-sign", "-inkey", kp, "-keyform", "DER", "-rawin", "-in", sp, "-out", tmp_out],
         check=True,
     )
+os.replace(tmp_out, sys.argv[3])
 PY
 }
 
@@ -236,11 +322,14 @@ expect_ok "v-prefixed version passes" "9\\.9\\.9"
 run_check -- river-desktop-v9.9.9
 expect_ok "river-desktop-v tag passes" "9\\.9\\.9"
 
-# 2. Wrong version on server.
+# 2. Wrong version on server (older and newer).
 run_check -- 9.9.10
-expect_fail "wrong live version refused" 1 "9\\.9\\.9.*9\\.9\\.10|version"
+expect_fail "older live version refused" 1 "9\\.9\\.9.*9\\.9\\.10|version"
 
-# 3. Cache max-age / s-maxage / Last-Modified / Date checks.
+run_check -- 9.9.8
+expect_fail "newer live version refused with clear message" 1 "9\\.9\\.9.*newer.*9\\.9\\.8"
+
+# 3. Cache max-age / s-maxage / stale-while-revalidate / Last-Modified / Date checks.
 set_headers '{"date": now, "last_modified": now - 120, "cache_control": "max-age=600"}'
 run_check -- 9.9.9
 expect_fail "recent Last-Modified inside max-age=600 refused" 1 "cache|max-age|480"
@@ -248,6 +337,14 @@ expect_fail "recent Last-Modified inside max-age=600 refused" 1 "cache|max-age|4
 set_headers '{"date": now, "last_modified": now - 120, "cache_control": "public, max-age=60, s-maxage=600"}'
 run_check -- 9.9.9
 expect_fail "larger s-maxage=600 honored over max-age=60" 1 "cache|max-age|480"
+
+set_headers '{"date": now, "last_modified": now - 120, "cache_control": "max-age=60, stale-while-revalidate=540"}'
+run_check -- 9.9.9
+expect_fail "stale-while-revalidate extends effective cache window" 1 "cache|max-age|480"
+
+set_headers '{"date": now, "last_modified": now - 120, "cache_control": "ext=\"a, no-store, b\""}'
+run_check -- 9.9.9
+expect_fail "quoted comma inside Cache-Control extension does not spoof no-store" 1 "cache|max-age|480"
 
 set_headers '{"date": now, "last_modified": now - 120, "cache_control": None}'
 run_check -- 9.9.9
@@ -265,6 +362,10 @@ set_headers '{"date": now, "omit_last_modified": True, "cache_control": "max-age
 run_check -- 9.9.9
 expect_fail "missing Last-Modified refused when cache TTL > 0" 1 "last-modified"
 
+set_headers '{"date": now, "last_modified": now + 3600, "cache_control": "max-age=600"}'
+run_check -- 9.9.9
+expect_fail "Last-Modified ahead of reference clock refused" 1 "ahead of reference clock"
+
 set_headers '{"date": now, "last_modified": now - 700, "cache_control": "max-age=600", "files": {"/manifest.json.sig": {"last_modified": now - 100}}}'
 run_check -- 9.9.9
 expect_fail "newer Last-Modified on .sig still waits out max-age" 1 "cache|max-age"
@@ -277,22 +378,28 @@ set_headers '{"date": now, "last_modified": now - 2, "cache_control": "no-store"
 run_check -- 9.9.9
 expect_ok "explicit Cache-Control: no-store passes without 600s wait"
 
-# 4. Plain HTTP refused without RIVER_ALLOW_LOOPBACK_HTTP=1.
+# 4. Plain HTTP or invalid channel env refused fast (exit 2) without RIVER_ALLOW_LOOPBACK_HTTP=1.
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600"}'
-run_check RIVER_ALLOW_LOOPBACK_HTTP=0 -- 9.9.9
-expect_fail "plain HTTP refused when loopback override is off" 1 "https"
+run_check RIVER_ALLOW_LOOPBACK_HTTP=0 -- --wait --timeout 10 9.9.9
+expect_fail "plain HTTP manifest base refused fast with exit 2" 2 "https"
 
-# 5. Signature, canonical JSON, expiry, channel, and required platforms.
+run_check RIVER_UPDATE_CHANNEL="BAD_CHANNEL" -- --wait --timeout 10 9.9.9
+expect_fail "malformed RIVER_UPDATE_CHANNEL refused fast with exit 2" 2 "channel"
+
+# 5. Signature, canonical JSON, trailing-newline fields, expiry, future skew, channel, platforms.
 python3 -I -c '
-import sys
+import os, sys
 p = sys.argv[1]
 raw = open(p, "rb").read().replace(b"\"9.9.9\"", b"\"9.9.8\"")
-open(p, "wb").write(raw)
+tmp = p + ".tmp"
+open(tmp, "wb").write(raw)
+os.replace(tmp, p)
 ' "$work/www/manifest.json"
 run_check -- 9.9.8
 expect_fail "tampered manifest refused before JSON trust" 1 "signature|verify"
 
-printf '{"expires_at":"%s"}' "\$(touch $work/PWNED)" > "$work/www/manifest.json"
+printf '{"expires_at":"%s"}' "\$(touch $work/PWNED)" > "$work/www/manifest.json.tmp"
+mv -f "$work/www/manifest.json.tmp" "$work/www/manifest.json"
 run_check -- 9.9.9
 if [[ $code -eq 1 && ! -e "$work/PWNED" ]] && grep -qiE "signature|verify" "$work/out.log"; then
     echo "ok   hostile unverified manifest runs no command"
@@ -308,10 +415,32 @@ expect_fail "manifest signed by wrong key refused" 1 "signature|verify"
 
 # Signed non-canonical JSON (pretty whitespace signed by the real trusted key).
 sign_release 9.9.9
-python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); open(sys.argv[1],"w").write(json.dumps(m, indent=2))' "$work/www/manifest.json"
+python3 -I -c '
+import json, os, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+tmp = p + ".tmp"
+open(tmp, "w", encoding="utf-8").write(json.dumps(m, indent=2))
+os.replace(tmp, p)
+' "$work/www/manifest.json"
 raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
 expect_fail "signed non-canonical JSON refused" 1 "canonical"
+
+# Signed canonical JSON with trailing newline inside min_supported (must match manifest.rs refusal).
+sign_release 9.9.9
+python3 -I -c '
+import json, os, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["min_supported"] = "0.0.0\n"
+tmp = p + ".tmp"
+open(tmp, "wb").write(json.dumps(m, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+os.replace(tmp, p)
+' "$work/www/manifest.json"
+raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
+run_check -- 9.9.9
+expect_fail "trailing newline in manifest version field refused" 1 "version|malformed"
 
 # Expired manifest signed by the real key.
 now_s="$(date +%s)"
@@ -319,27 +448,40 @@ sign_release 9.9.9 "$work/priv" --released-at "$((now_s - 40 * 86400))" --expire
 run_check -- 9.9.9
 expect_fail "expired manifest refused" 1 "expired"
 
+# Future-dated manifest (>24h ahead) signed by the real key.
+sign_release 9.9.9 "$work/priv" --released-at "$((now_s + 2 * 86400))"
+run_check -- 9.9.9
+expect_fail "future released_at (>24h) refused" 1 "future"
+
 # Wrong channel signed by the real key.
 sign_release 9.9.9 "$work/priv" --channel beta
 run_check -- 9.9.9
 expect_fail "wrong channel refused" 1 "channel"
 
 # Missing one of the three desktop platforms, signed by the real key.
-"$tool" sign --key "$work/priv" --version 9.9.9 --out "$work/www" \
+"$tool" sign --key "$work/priv" --version 9.9.9 --out "$work/stage" \
     --artifact "linux-x86_64=http://127.0.0.1:$port/River-linux.tar.gz=$work/www/River-linux.tar.gz" \
     --artifact "windows-x86_64=http://127.0.0.1:$port/River-windows.zip=$work/www/River-windows.zip" > /dev/null
+mv -f "$work/stage/manifest.json" "$work/www/manifest.json"
+mv -f "$work/stage/manifest.json.sig" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
 expect_fail "manifest missing macos-universal refused" 1 "macos-universal"
 
-# 6. Artifact HEAD checks: 404 (draft release), wrong Content-Length, allowed & disallowed redirects.
+# 6. Artifact HEAD checks: 404 (draft release) caught even before cache max-age expires,
+#    wrong Content-Length, conflicting duplicate Content-Length, allowed & disallowed redirects,
+#    plus direct unit coverage of production GitHub redirect rules.
 sign_release 9.9.9
-set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "status": {"/River-windows.zip": 404}}'
+set_headers '{"date": now, "last_modified": now - 10, "cache_control": "max-age=600", "status": {"/River-windows.zip": 404}}'
 run_check -- 9.9.9
-expect_fail "unpublished 404 artifact refused" 1 "windows-x86_64.*404|404.*windows-x86_64"
+expect_fail "unpublished 404 artifact reported before waiting out cache max-age" 1 "windows-x86_64.*404|404.*windows-x86_64"
 
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "files": {"/River-macos.zip": {"content_length": 999999}}}'
 run_check -- 9.9.9
 expect_fail "mismatched artifact Content-Length refused" 1 "macos-universal.*size|content-length"
+
+set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "files": {"/River-macos.zip": {"extra_content_length": 999999}}}'
+run_check -- 9.9.9
+expect_fail "conflicting duplicate Content-Length headers refused" 1 "content-length"
 
 cp "$work/www/River-linux.tar.gz" "$work/www/River-linux-real.tar.gz"
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "redirects": {"/River-linux.tar.gz": "/River-linux-real.tar.gz"}}'
@@ -350,31 +492,139 @@ set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age
 run_check -- 9.9.9
 expect_fail "cross-origin redirect to non-allowlisted host refused" 1 "redirect"
 
-# 7. --wait mode: recovers across old version + transient .sig skew + cache wait, and times out cleanly.
+# Direct table test on check-update-manifest.sh's embedded URL/redirect rules (catches mutations to
+# github.com -> release-assets.githubusercontent.com allowlist without hitting the network).
+if python3 -I - "$script" <<'PY' > "$work/out.log" 2>&1
+import sys
+
+src = open(sys.argv[1], encoding="utf-8").read()
+marker = "<<'PY'\n"
+start = src.index(marker) + len(marker)
+end = src.rindex("\nPY\n")
+py_code = src[start:end]
+
+ns = {"__name__": "gate_unit_test"}
+sys.argv = [
+    "gate",
+    "https://freenet.org/river/update/stable",
+    "11" * 32,
+    "test-pub",
+    "stable",
+    "1.0.0",
+    "0",
+    "0",
+    "30",
+    "5",
+]
+exec(compile(py_code, "check-update-manifest.py", "exec"), ns)
+parse_origin = ns["parse_origin"]
+redirect_allowed = ns["redirect_allowed"]
+CheckFailure = ns["CheckFailure"]
+
+gh = parse_origin("https://github.com/freenet/river/releases/download/river-desktop-v1.0.0/a.zip")
+for asset_host in (
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+):
+    dst = parse_origin(f"https://{asset_host}/blob")
+    assert redirect_allowed(gh, dst), f"expected github.com -> {asset_host} allowed"
+
+gl = parse_origin("https://gitlab.com/freenet/river/releases/download/v1.0.0/a.zip")
+assert not redirect_allowed(gl, parse_origin("https://release-assets.githubusercontent.com/blob")), (
+    "non-github.com host must not redirect to githubusercontent"
+)
+assert not redirect_allowed(gh, (False, "release-assets.githubusercontent.com", 80)), (
+    "HTTPS -> HTTP downgrade must be refused"
+)
+assert not redirect_allowed(gh, (True, "release-assets.githubusercontent.com", 8443)), (
+    "non-443 asset port must be refused"
+)
+
+for bad_url in (
+    "http://github.com/a",
+    "https://user@github.com/a",
+    "https://[::1]/a",
+    "https://github.com:99999/a",
+    "ftp://github.com/a",
+    "https://github.com/a\n",
+):
+    try:
+        parse_origin(bad_url)
+    except CheckFailure:
+        pass
+    else:
+        raise AssertionError(f"expected parse_origin to reject {bad_url!r}")
+print("url/redirect table checks passed")
+PY
+then
+    code=0
+else
+    code=1
+fi
+expect_ok "production github.com -> githubusercontent redirect allowlist & origin unit checks"
+
+# 7. --wait mode:
+#    a) times out cleanly on older live version;
+#    b) recovers from abrupt mid-request disconnect (RemoteDisconnected);
+#    c) deterministically handles old version -> transient .sig skew -> cache max-age countdown
+#       anchored to the last poll that saw the old version (even when new file's Last-Modified was
+#       stamped earlier during the Pages build).
 sign_release 9.9.8
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600"}'
 run_check -- --wait --interval 1 --timeout 1 9.9.9
 expect_fail "--wait times out when live manifest stays on older version" 1 "9\\.9\\.8|timed out"
 
-cp "$work/www/manifest.json.sig" "$work/old.sig"
-(
-    sleep 0.3
-    # Simulate CDN rollover: new manifest.json arrives while old .sig is still cached.
-    sign_release 9.9.9
-    cp "$work/www/manifest.json.sig" "$work/new.sig"
-    cp "$work/old.sig" "$work/www/manifest.json.sig"
-    set_headers '{"last_modified": now, "cache_control": "max-age=3"}'
-    sleep 1.1
-    cp "$work/new.sig" "$work/www/manifest.json.sig"
-) &
-bg_pid=$!
-run_check -- --wait --interval 1 --timeout 15 9.9.9
-wait "$bg_pid"
-bg_pid=""
-expect_ok "--wait succeeds after transient .sig skew and cache max-age countdown" "signature did not verify"
-expect_ok "--wait waited out remaining CDN cache max-age before succeeding" "CDN cache max-age=3s" 
+sign_release 9.9.9
+set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "drop_first": 1}'
+run_check -- --wait --interval 1 --timeout 10 9.9.9
+expect_ok "--wait recovers cleanly from transient server disconnect" "9\\.9\\.9"
 
-# 8. CLI & pubkey validation fail fast with exit 2 even when --wait is passed.
+sign_release_into "$work/www/v998" 9.9.8
+sign_release_into "$work/www/v999" 9.9.9
+# Poll 1: serves 9.9.8 at Date=now.
+# Poll 2: serves 9.9.9 manifest.json paired with 9.9.8 .sig (deterministic transient CDN skew).
+# Poll 3+: serves 9.9.9 pair with Cache-Control: max-age=3, BUT Last-Modified stamped 10s earlier
+#          (simulating GitHub Pages build timestamp predating go-live). Because poll 1 witnessed
+#          9.9.8 still live at ~now, poll 3 must STILL wait out max-age=3 from the observed
+#          pre-rollover timestamp rather than passing immediately from the build mtime!
+set_headers '{
+    "phases": [
+        {
+            "up_to_poll": 1,
+            "last_modified": now - 605,
+            "cache_control": "max-age=600",
+            "serve_from": {
+                "/manifest.json": "v998/manifest.json",
+                "/manifest.json.sig": "v998/manifest.json.sig"
+            }
+        },
+        {
+            "up_to_poll": 2,
+            "last_modified": now - 10,
+            "cache_control": "max-age=3",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v998/manifest.json.sig"
+            }
+        },
+        {
+            "up_to_poll": None,
+            "last_modified": now - 10,
+            "cache_control": "max-age=3",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v999/manifest.json.sig"
+            }
+        }
+    ]
+}'
+run_check -- --wait --interval 1 --timeout 15 9.9.9
+expect_ok "--wait succeeds after deterministic .sig skew" "signature did not verify"
+expect_ok "--wait anchors cache countdown to observed pre-rollover timestamp past earlier build Last-Modified" "CDN cache max-age=3s"
+
+# 8. CLI, pubkey (placeholder + small-order points), and openssl preflight fail fast with exit 2
+#    even when --wait is passed.
 run_check -- --wait --timeout 30 01.2.3
 expect_fail "leading-zero version fails fast with exit 2" 2 "version"
 
@@ -383,7 +633,21 @@ expect_fail "prerelease suffix version fails fast with exit 2" 2 "version"
 
 printf '%064d\n' 0 > "$work/zero-pub"
 run_check RIVER_UPDATE_PUBKEY_FILE="$work/zero-pub" -- --wait --timeout 30 9.9.9
-expect_fail "all-zero placeholder pubkey fails fast with exit 2" 2 "placeholder|pubkey"
+expect_fail "all-zero placeholder pubkey fails fast with exit 2" 2 "placeholder|small-order|pubkey"
+
+printf '01%062d\n' 0 > "$work/identity-pub"
+run_check RIVER_UPDATE_PUBKEY_FILE="$work/identity-pub" -- --wait --timeout 30 9.9.9
+expect_fail "small-order Ed25519 identity pubkey fails fast with exit 2" 2 "small-order|pubkey"
+
+mkdir -p "$work/fakebin"
+cat > "$work/fakebin/openssl" <<'FAKE'
+#!/usr/bin/env bash
+echo "fake LibreSSL: -rawin unsupported" >&2
+exit 1
+FAKE
+chmod +x "$work/fakebin/openssl"
+run_check PATH="$work/fakebin:$PATH" -- --wait --timeout 5 9.9.9
+expect_fail "unsupported openssl fails preflight immediately with exit 2" 2 "openssl"
 
 if [[ $fails -eq 0 ]]; then
     echo "check-update-manifest CI: PASS"

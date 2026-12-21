@@ -160,7 +160,7 @@ and, once one names a generation newer than the WASM it carries, writes nothing
 more and asks the user to update. Until this step runs, every installed desktop
 build keeps registering and writing the old delegate and room contract, which
 the web UI only re-reads for its 14-day top-up window. After it, every installed
-desktop build is read-only until the user updates, so on a re-key publish the
+desktop build is read-only until the user updates, so on a re-key, publish the
 new desktop release, merge its signed update manifest PR in freenet/web, and
 wait for `apps/scripts/check-update-manifest.sh --wait <desktop-version>` to
 exit 0 (live manifest verified and CDN `Cache-Control` `max-age` elapsed, not

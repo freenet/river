@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that River desktop's live signed update manifest offers <version> and has aged past its
-# CDN Cache-Control window so every installed copy can see the update (freenet/river#455).
+# CDN Cache-Control window so every installed copy can see the update.
 #
 # Usage:
 #   apps/scripts/check-update-manifest.sh [--wait] [--timeout <secs>] [--interval <secs>] <version>
@@ -11,10 +11,11 @@
 #   0  Live manifest.json + manifest.json.sig verify under apps/desktop/update-pubkey.hex,
 #      match <version> in canonical form on the expected channel, are not expired, list all three
 #      desktop platforms (linux-x86_64, macos-universal, windows-x86_64) with reachable HTTP 200
-#      artifacts of the declared Content-Length, and have aged past Cache-Control max-age /
-#      s-maxage since Last-Modified.
+#      artifacts of the declared Content-Length (status and size only, not SHA-256), and have aged
+#      past Cache-Control max-age / s-maxage (+ stale-while-revalidate) since Last-Modified.
 #   1  Not yet visible or failed verification (or --wait timed out).
-#   2  Usage error, missing tool, or invalid local public key file.
+#   2  Usage error, missing/unsupported tool (OpenSSL 3.0+ required), invalid env override, or
+#      invalid/placeholder/small-order local public key file.
 #
 # Environment overrides (for tests):
 #   RIVER_MANIFEST_URL         Base directory URL (default: https://freenet.org/river/update/stable)
@@ -36,13 +37,13 @@ interval_secs=30
 raw_version=""
 
 usage() {
-    cat <<'EOF'
+    cat <<'USAGE'
 Usage: apps/scripts/check-update-manifest.sh [--wait] [--timeout <secs>] [--interval <secs>] <version>
 
 Verify that the live signed River desktop update manifest serves <version>, all three platform
 artifacts are reachable with matching sizes, and the HTTP Cache-Control max-age window since
-Last-Modified has elapsed.
-EOF
+Last-Modified has elapsed. Requires python3 and OpenSSL 3.0+.
+USAGE
 }
 
 while [[ $# -gt 0 ]]; do
@@ -124,14 +125,11 @@ if [[ ! "$pubkey_hex" =~ ^[0-9a-f]{64}$ ]]; then
     echo "check-update-manifest: invalid pubkey in $pubkey_file (expected 64 lowercase hex digits)" >&2
     exit 2
 fi
-if [[ "$pubkey_hex" =~ ^0+$ ]]; then
-    echo "check-update-manifest: $pubkey_file holds the all-zero placeholder key" >&2
-    exit 2
-fi
 
 exec python3 -I -u - \
     "$manifest_base" \
     "$pubkey_hex" \
+    "$pubkey_file" \
     "$channel" \
     "$version" \
     "$allow_loopback_http" \
@@ -139,6 +137,7 @@ exec python3 -I -u - \
     "$timeout_secs" \
     "$interval_secs" <<'PY'
 import email.utils
+import http.client
 import json
 import re
 import subprocess
@@ -151,13 +150,14 @@ import urllib.request
 (
     manifest_base,
     pubkey_hex,
+    pubkey_label,
     expected_channel,
     want_version,
     allow_loopback_raw,
     wait_mode_raw,
     timeout_raw,
     interval_raw,
-) = sys.argv[1:9]
+) = sys.argv[1:10]
 
 allow_loopback_http = allow_loopback_raw == "1"
 wait_mode = wait_mode_raw == "1"
@@ -171,8 +171,41 @@ MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_FUTURE_SKEW_SECS = 24 * 60 * 60
 MAX_REDIRECTS = 3
 HTTP_TIMEOUT_SECS = 30
+READ_CHUNK_BYTES = 16 * 1024
 DEFAULT_CACHE_TTL = 600
+ED25519_FIELD_PRIME = (1 << 255) - 19
 REQUIRED_PLATFORMS = ("linux-x86_64", "macos-universal", "windows-x86_64")
+
+# All 32-byte encodings (canonical and non-canonical) of the 8 torsion / small-order Ed25519
+# points, including the all-zero placeholder key. OpenSSL pkeyutl accepts non-zero small-order
+# keys on forged S=0 signatures, whereas river-desktop uses ed25519-dalek verify_strict.
+SMALL_ORDER_PUBKEYS = frozenset(
+    (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    )
+)
+
+# RFC 8032 Section 7.1 Test Vector 2 (1-byte message 0x72; OpenSSL pkeyutl -rawin rejects 0-byte inputs).
+RFC8032_TV2_PUB_HEX = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+RFC8032_TV2_MSG = b"\x72"
+RFC8032_TV2_SIG = bytes.fromhex(
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+    "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+)
+
 GITHUB_ASSET_HOSTS = frozenset(
     (
         "objects.githubusercontent.com",
@@ -192,18 +225,24 @@ MANIFEST_KEYS = [
     "artifacts",
 ]
 ARTIFACT_KEYS = ["url", "sha256", "size"]
-VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
-CHANNEL_RE = re.compile(r"^[a-z]{1,32}$")
-PLATFORM_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-HOST_RE = re.compile(r"^[a-z0-9.-]+$")
-DIGITS_RE = re.compile(r"^[0-9]+$")
+VERSION_RE = re.compile(r"\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
+CHANNEL_RE = re.compile(r"\A[a-z]{1,32}\Z")
+PLATFORM_RE = re.compile(r"\A[a-z0-9_-]{1,32}\Z")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+HOST_RE = re.compile(r"\A[a-z0-9.-]+\Z")
+DIGITS_RE = re.compile(r"\A[0-9]+\Z")
 
 
 class CheckFailure(Exception):
     def __init__(self, message, retry_hint=None):
         super().__init__(message)
         self.retry_hint = retry_hint
+
+
+class OldVersionFailure(CheckFailure):
+    def __init__(self, message, observed_at):
+        super().__init__(message)
+        self.observed_at = observed_at
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -214,8 +253,66 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirectHandler())
 
 
+def validate_pubkey_hex(hex_str, label):
+    if hex_str in SMALL_ORDER_PUBKEYS:
+        raise ValueError(f"{label} holds a placeholder or small-order Ed25519 public key")
+    raw = bytes.fromhex(hex_str)
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= ED25519_FIELD_PRIME:
+        raise ValueError(f"{label} holds a non-canonical Ed25519 public key (y >= p)")
+
+
+def run_openssl_ed25519_verify(key_hex, signed_bytes, sig_bytes):
+    spki_der = bytes.fromhex("302a300506032b6570032100" + key_hex)
+    with tempfile.TemporaryDirectory() as tmp:
+        pub_path = f"{tmp}/pub.der"
+        msg_path = f"{tmp}/signed"
+        sig_path = f"{tmp}/sig"
+        with open(pub_path, "wb") as f:
+            f.write(spki_der)
+        with open(msg_path, "wb") as f:
+            f.write(signed_bytes)
+        with open(sig_path, "wb") as f:
+            f.write(sig_bytes)
+        return subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                pub_path,
+                "-keyform",
+                "DER",
+                "-rawin",
+                "-in",
+                msg_path,
+                "-sigfile",
+                sig_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+
+def preflight_openssl():
+    ok_res = run_openssl_ed25519_verify(RFC8032_TV2_PUB_HEX, RFC8032_TV2_MSG, RFC8032_TV2_SIG)
+    if ok_res.returncode != 0:
+        detail = ok_res.stderr.decode("utf-8", errors="replace").strip()
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(
+            f"openssl pkeyutl -rawin Ed25519 preflight failed (OpenSSL 3.0+ required){suffix}"
+        )
+    bad_sig = bytearray(RFC8032_TV2_SIG)
+    bad_sig[0] ^= 0x01
+    bad_res = run_openssl_ed25519_verify(RFC8032_TV2_PUB_HEX, RFC8032_TV2_MSG, bytes(bad_sig))
+    if bad_res.returncode == 0:
+        raise RuntimeError("openssl Ed25519 preflight accepted a corrupted test signature")
+
+
 def parse_version(text):
-    m = VERSION_RE.match(text)
+    m = VERSION_RE.fullmatch(text)
     if not m:
         raise CheckFailure(f"malformed version {text!r}")
     return tuple(int(part) for part in m.groups())
@@ -239,7 +336,7 @@ def parse_origin(url):
 
     if ":" in authority:
         host_part, port_part = authority.split(":", 1)
-        if not DIGITS_RE.match(port_part):
+        if not DIGITS_RE.fullmatch(port_part):
             raise CheckFailure(f"non-numeric port in URL: {url!r}")
         port = int(port_part)
         if port < 1 or port > 65535:
@@ -249,7 +346,7 @@ def parse_origin(url):
         port = 443 if https else 80
 
     host = host_part.lower()
-    if not host or not HOST_RE.match(host):
+    if not host or not HOST_RE.fullmatch(host):
         raise CheckFailure(f"not an acceptable host in URL: {url!r}")
 
     if not https and not (allow_loopback_http and host in ("127.0.0.1", "localhost")):
@@ -259,7 +356,7 @@ def parse_origin(url):
 
 
 def redirect_allowed(from_origin, to_origin):
-    from_https, from_host, _from_port = from_origin
+    from_https, from_host, _ = from_origin
     to_https, to_host, to_port = to_origin
     if from_https and not to_https:
         return False
@@ -268,13 +365,17 @@ def redirect_allowed(from_origin, to_origin):
     return (
         from_https
         and to_https
-        and to_port == 443
         and from_host == "github.com"
+        and to_port == 443
         and to_host in GITHUB_ASSET_HOSTS
     )
 
 
 def resolve_location(base_url, base_origin, location):
+    if not location.isascii() or any(
+        ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in location
+    ):
+        raise CheckFailure(f"malformed redirect Location from {base_url}: {location!r}")
     if location.startswith("https://") or location.startswith("http://"):
         return location
     if location.startswith("/") and not location.startswith("//"):
@@ -286,32 +387,70 @@ def resolve_location(base_url, base_origin, location):
     raise CheckFailure(f"redirect from {base_url} to disallowed relative location {location!r}")
 
 
-def http_request(url, method, max_bytes=None):
+def parse_content_length(headers, label, required):
+    raw_values = headers.get_all("Content-Length") or []
+    tokens = []
+    for raw in raw_values:
+        for piece in raw.split(","):
+            tok = piece.strip()
+            if not tok:
+                continue
+            if not DIGITS_RE.fullmatch(tok):
+                raise CheckFailure(f"{label}: malformed Content-Length {raw!r}")
+            tokens.append(int(tok))
+    if not tokens:
+        if required:
+            raise CheckFailure(f"{label}: HEAD response missing numeric Content-Length")
+        return None
+    if len(set(tokens)) > 1:
+        raise CheckFailure(f"{label}: conflicting duplicate Content-Length values {tokens!r}")
+    return tokens[0]
+
+
+def http_request(url, method, max_bytes=None, deadline_mono=None):
     current = url
     origin = parse_origin(current)
     for _ in range(MAX_REDIRECTS + 1):
+        now_mono = time.monotonic()
+        req_deadline = now_mono + HTTP_TIMEOUT_SECS
+        if deadline_mono is not None:
+            req_deadline = min(req_deadline, deadline_mono)
+        remaining_req = req_deadline - now_mono
+        if remaining_req <= 0:
+            raise CheckFailure(f"{current}: request timed out")
+        sock_timeout = max(0.5, remaining_req)
+
         req = urllib.request.Request(
             current,
             method=method,
             headers={"User-Agent": "river-check-update-manifest/1"},
         )
         try:
-            resp = OPENER.open(req, timeout=HTTP_TIMEOUT_SECS)
-            status = resp.status
-            headers = resp.headers
-            body = b""
-            if method != "HEAD":
-                cl_raw = headers.get("Content-Length")
-                if cl_raw is not None:
-                    if not DIGITS_RE.match(cl_raw.strip()):
-                        resp.close()
-                        raise CheckFailure(f"{current}: malformed Content-Length {cl_raw!r}")
-                    if max_bytes is not None and int(cl_raw.strip()) > max_bytes:
-                        resp.close()
+            with OPENER.open(req, timeout=sock_timeout) as resp:
+                status = resp.status
+                headers = resp.headers
+                body = b""
+                if method != "HEAD" and not (300 <= status < 400):
+                    cl_val = parse_content_length(headers, current, required=False)
+                    if cl_val is not None and max_bytes is not None and cl_val > max_bytes:
                         raise CheckFailure(f"{current}: Content-Length exceeds {max_bytes} bytes")
-                limit = (max_bytes + 1) if max_bytes is not None else None
-                body = resp.read(limit) if limit is not None else resp.read()
-            resp.close()
+                    chunks = []
+                    total = 0
+                    limit = (max_bytes + 1) if max_bytes is not None else None
+                    while True:
+                        if time.monotonic() > req_deadline:
+                            raise CheckFailure(f"{current}: request timed out while reading body")
+                        want = READ_CHUNK_BYTES
+                        if limit is not None:
+                            want = min(want, limit - total)
+                            if want <= 0:
+                                break
+                        chunk = resp.read(want)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    body = b"".join(chunks)
         except urllib.error.HTTPError as err:
             status = err.code
             headers = err.headers
@@ -334,6 +473,8 @@ def http_request(url, method, max_bytes=None):
             raise CheckFailure(f"{current}: could not reach server: {err.reason}")
         except TimeoutError:
             raise CheckFailure(f"{current}: request timed out")
+        except (http.client.HTTPException, OSError) as err:
+            raise CheckFailure(f"{current}: connection failed: {err}")
 
         if 300 <= status < 400:
             location = headers.get("Location")
@@ -363,39 +504,9 @@ def verify_ed25519(manifest_bytes, sig_bytes):
         raise CheckFailure(
             f"manifest.json.sig is {len(sig_bytes)} bytes, expected {SIGNATURE_BYTES}"
         )
-    spki_der = bytes.fromhex("302a300506032b6570032100" + pubkey_hex)
-    with tempfile.TemporaryDirectory() as tmp:
-        pub_path = f"{tmp}/pub.der"
-        msg_path = f"{tmp}/signed"
-        sig_path = f"{tmp}/sig"
-        with open(pub_path, "wb") as f:
-            f.write(spki_der)
-        with open(msg_path, "wb") as f:
-            f.write(SIGN_DOMAIN + manifest_bytes)
-        with open(sig_path, "wb") as f:
-            f.write(sig_bytes)
-        res = subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-verify",
-                "-pubin",
-                "-inkey",
-                pub_path,
-                "-keyform",
-                "DER",
-                "-rawin",
-                "-in",
-                msg_path,
-                "-sigfile",
-                sig_path,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise CheckFailure("live manifest signature did not verify")
+    res = run_openssl_ed25519_verify(pubkey_hex, SIGN_DOMAIN + manifest_bytes, sig_bytes)
+    if res.returncode != 0:
+        raise CheckFailure("live manifest signature did not verify")
 
 
 def parse_no_dups(pairs):
@@ -407,7 +518,7 @@ def parse_no_dups(pairs):
     return obj
 
 
-def parse_and_validate_manifest(manifest_bytes, now_ts):
+def parse_and_validate_manifest(manifest_bytes, now_ts, observed_ref_ts):
     if not manifest_bytes:
         raise CheckFailure("manifest.json is empty")
     try:
@@ -441,7 +552,7 @@ def parse_and_validate_manifest(manifest_bytes, now_ts):
 
     if type(m["format"]) is not int or m["format"] != 1:
         raise CheckFailure(f"unexpected manifest format {m['format']!r}")
-    if not isinstance(m["channel"], str) or not CHANNEL_RE.match(m["channel"]):
+    if not isinstance(m["channel"], str) or not CHANNEL_RE.fullmatch(m["channel"]):
         raise CheckFailure(f"malformed manifest channel {m['channel']!r}")
     if m["channel"] != expected_channel:
         raise CheckFailure(
@@ -452,6 +563,7 @@ def parse_and_validate_manifest(manifest_bytes, now_ts):
     if not isinstance(got_ver_str, str):
         raise CheckFailure("manifest version is not a string")
     got_ver = parse_version(got_ver_str)
+    want_ver = parse_version(want_version)
 
     min_sup_str = m["min_supported"]
     if not isinstance(min_sup_str, str):
@@ -482,7 +594,7 @@ def parse_and_validate_manifest(manifest_bytes, now_ts):
     if not (1 <= len(artifacts) <= 16):
         raise CheckFailure(f"unexpected artifact count {len(artifacts)}")
     for name, art in artifacts.items():
-        if not PLATFORM_RE.match(name):
+        if not PLATFORM_RE.fullmatch(name):
             raise CheckFailure(f"malformed platform key {name!r}")
         url = art["url"]
         sha = art["sha256"]
@@ -490,14 +602,19 @@ def parse_and_validate_manifest(manifest_bytes, now_ts):
         if not isinstance(url, str) or not (1 <= len(url) <= 2048):
             raise CheckFailure(f"artifact {name}: bad URL length")
         parse_origin(url)
-        if not isinstance(sha, str) or not SHA256_RE.match(sha):
+        if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
             raise CheckFailure(f"artifact {name}: malformed sha256")
         if type(size) is not int or not (1 <= size <= MAX_ARTIFACT_BYTES):
             raise CheckFailure(f"artifact {name}: invalid size {size!r}")
 
-    if got_ver_str != want_version:
+    if got_ver < want_ver:
+        raise OldVersionFailure(
+            f"live manifest version is {got_ver_str}, waiting for {want_version}",
+            observed_at=observed_ref_ts,
+        )
+    if got_ver > want_ver:
         raise CheckFailure(
-            f"live manifest version is {got_ver_str}, waiting for {want_version}"
+            f"live manifest version is {got_ver_str}, which is already newer than requested {want_version}"
         )
 
     missing_platforms = [p for p in REQUIRED_PLATFORMS if p not in artifacts]
@@ -509,20 +626,50 @@ def parse_and_validate_manifest(manifest_bytes, now_ts):
     return m
 
 
-def parse_http_date(headers, header_name, label, required):
+def parse_http_date(headers, header_name, label, required, pick="min"):
     values = headers.get_all(header_name) or []
     if not values:
         if required:
             raise CheckFailure(f"{label}: missing {header_name} header")
         return None
-    raw = values[-1].strip()
-    try:
-        dt = email.utils.parsedate_to_datetime(raw)
-    except (TypeError, ValueError) as err:
-        raise CheckFailure(f"{label}: malformed {header_name} header {raw!r}: {err}")
-    if dt is None or dt.tzinfo is None:
-        raise CheckFailure(f"{label}: {header_name} header lacks timezone: {raw!r}")
-    return int(dt.timestamp())
+    parsed = []
+    for raw_val in values:
+        raw = raw_val.strip()
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError) as err:
+            raise CheckFailure(f"{label}: malformed {header_name} header {raw!r}: {err}")
+        if dt is None or dt.tzinfo is None:
+            raise CheckFailure(f"{label}: {header_name} header lacks timezone: {raw!r}")
+        parsed.append(int(dt.timestamp()))
+    return max(parsed) if pick == "max" else min(parsed)
+
+
+def split_cache_control(raw_header):
+    parts = []
+    buf = []
+    in_quotes = False
+    escape = False
+    for ch in raw_header:
+        if escape:
+            buf.append(ch)
+            escape = False
+            continue
+        if in_quotes and ch == "\\":
+            buf.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            continue
+        if ch == "," and not in_quotes:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
 
 
 def parse_cache_ttl(headers, label):
@@ -531,63 +678,83 @@ def parse_cache_ttl(headers, label):
         return DEFAULT_CACHE_TTL
 
     ttls = []
+    swrs = []
     explicit_uncached = False
     for raw_header in values:
-        for part in raw_header.split(","):
-            token = part.strip().lower()
+        for part in split_cache_control(raw_header):
+            token = part.strip()
             if not token:
                 continue
             if "=" in token:
                 k, v = token.split("=", 1)
-                k = k.strip()
+                k = k.strip().lower()
                 v = v.strip()
                 if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
                     v = v[1:-1]
                 if k in ("max-age", "s-maxage"):
-                    if not DIGITS_RE.match(v):
+                    if not DIGITS_RE.fullmatch(v):
                         raise CheckFailure(
                             f"{label}: malformed Cache-Control {k}={v!r}"
                         )
                     ttls.append(int(v))
+                elif k == "stale-while-revalidate":
+                    if not DIGITS_RE.fullmatch(v):
+                        raise CheckFailure(
+                            f"{label}: malformed Cache-Control {k}={v!r}"
+                        )
+                    swrs.append(int(v))
             else:
-                if token in ("no-store", "no-cache"):
+                if token.lower() in ("no-store", "no-cache"):
                     explicit_uncached = True
 
+    swr_extra = max(swrs) if swrs else 0
     if ttls:
-        return max(ttls)
+        return max(ttls) + swr_extra
     if explicit_uncached:
         return 0
-    return DEFAULT_CACHE_TTL
+    return DEFAULT_CACHE_TTL + swr_extra
 
 
-def check_cache_freshness(json_headers, sig_headers, local_now):
-    ttl_json = parse_cache_ttl(json_headers, "manifest.json")
-    ttl_sig = parse_cache_ttl(sig_headers, "manifest.json.sig")
-    cache_ttl = max(ttl_json, ttl_sig)
-
-    require_dates = cache_ttl > 0
-    date_json = parse_http_date(json_headers, "Date", "manifest.json", require_dates)
-    date_sig = parse_http_date(sig_headers, "Date", "manifest.json.sig", require_dates)
-    lm_json = parse_http_date(
-        json_headers, "Last-Modified", "manifest.json", require_dates
+def compute_now_ref(json_headers, sig_headers, local_now, require_dates):
+    date_json = parse_http_date(
+        json_headers, "Date", "manifest.json", require_dates, pick="min"
     )
-    lm_sig = parse_http_date(
-        sig_headers, "Last-Modified", "manifest.json.sig", require_dates
+    date_sig = parse_http_date(
+        sig_headers, "Date", "manifest.json.sig", require_dates, pick="min"
     )
-
     now_candidates = [local_now]
     if date_json is not None:
         now_candidates.append(date_json)
     if date_sig is not None:
         now_candidates.append(date_sig)
-    now_ref = min(now_candidates)
+    return min(now_candidates)
+
+
+def check_cache_freshness(json_headers, sig_headers, local_now, min_deployed_at=None):
+    ttl_json = parse_cache_ttl(json_headers, "manifest.json")
+    ttl_sig = parse_cache_ttl(sig_headers, "manifest.json.sig")
+    cache_ttl = max(ttl_json, ttl_sig)
+
+    require_dates = cache_ttl > 0
+    now_ref = compute_now_ref(json_headers, sig_headers, local_now, require_dates)
+    lm_json = parse_http_date(
+        json_headers, "Last-Modified", "manifest.json", require_dates, pick="max"
+    )
+    lm_sig = parse_http_date(
+        sig_headers, "Last-Modified", "manifest.json.sig", require_dates, pick="max"
+    )
 
     lm_candidates = [x for x in (lm_json, lm_sig) if x is not None]
-    deployed_at = max(lm_candidates) if lm_candidates else None
-    if deployed_at is not None and deployed_at > now_ref + 60:
+    header_deployed_at = max(lm_candidates) if lm_candidates else None
+    if header_deployed_at is not None and header_deployed_at > now_ref + 60:
         raise CheckFailure(
-            f"Last-Modified ({deployed_at}) is ahead of reference clock ({now_ref})"
+            f"Last-Modified ({header_deployed_at}) is ahead of reference clock ({now_ref})"
         )
+
+    effective_candidates = list(lm_candidates)
+    if min_deployed_at is not None:
+        effective_candidates.append(min_deployed_at)
+    deployed_at = max(effective_candidates) if effective_candidates else None
 
     if cache_ttl > 0:
         elapsed = now_ref - deployed_at
@@ -595,7 +762,7 @@ def check_cache_freshness(json_headers, sig_headers, local_now):
             remaining = cache_ttl - elapsed
             raise CheckFailure(
                 f"manifest {want_version} is live, but CDN cache max-age={cache_ttl}s has "
-                f"{remaining}s remaining (elapsed {elapsed}s since Last-Modified)",
+                f"{remaining}s remaining (elapsed {elapsed}s since deploy/Last-Modified)",
                 retry_hint=max(1, remaining),
             )
         return cache_ttl, elapsed
@@ -604,69 +771,110 @@ def check_cache_freshness(json_headers, sig_headers, local_now):
     return 0, elapsed
 
 
-def verify_artifacts_reachable(artifacts):
+def verify_artifacts_reachable(artifacts, deadline_mono=None):
     for platform, art in artifacts.items():
         try:
-            headers, _ = http_request(art["url"], "HEAD")
+            headers, _ = http_request(art["url"], "HEAD", deadline_mono=deadline_mono)
         except CheckFailure as err:
             raise CheckFailure(f"artifact {platform}: {err}")
-        cl_raw = headers.get("Content-Length")
-        if cl_raw is None or not DIGITS_RE.match(cl_raw.strip()):
-            raise CheckFailure(
-                f"artifact {platform}: HEAD response missing numeric Content-Length"
-            )
-        got_size = int(cl_raw.strip())
+        got_size = parse_content_length(headers, f"artifact {platform}", required=True)
         if got_size != art["size"]:
             raise CheckFailure(
                 f"artifact {platform}: HEAD Content-Length {got_size} != manifest size {art['size']}"
             )
 
 
-def check_once():
+def check_once(deadline_mono=None, min_deployed_at=None):
     local_now = int(time.time())
     json_headers, manifest_bytes = http_request(
-        f"{manifest_base}/manifest.json", "GET", max_bytes=MAX_MANIFEST_BYTES
+        f"{manifest_base}/manifest.json",
+        "GET",
+        max_bytes=MAX_MANIFEST_BYTES,
+        deadline_mono=deadline_mono,
     )
     sig_headers, sig_bytes = http_request(
-        f"{manifest_base}/manifest.json.sig", "GET", max_bytes=SIGNATURE_BYTES
+        f"{manifest_base}/manifest.json.sig",
+        "GET",
+        max_bytes=SIGNATURE_BYTES,
+        deadline_mono=deadline_mono,
     )
     verify_ed25519(manifest_bytes, sig_bytes)
-    manifest = parse_and_validate_manifest(manifest_bytes, local_now)
-    cache_ttl, elapsed = check_cache_freshness(json_headers, sig_headers, local_now)
-    verify_artifacts_reachable(manifest["artifacts"])
+    try:
+        observed_ref = compute_now_ref(json_headers, sig_headers, local_now, False)
+    except CheckFailure:
+        observed_ref = local_now
+    manifest = parse_and_validate_manifest(manifest_bytes, local_now, observed_ref)
+    verify_artifacts_reachable(manifest["artifacts"], deadline_mono=deadline_mono)
+    cache_ttl, elapsed = check_cache_freshness(
+        json_headers, sig_headers, local_now, min_deployed_at=min_deployed_at
+    )
     return manifest, cache_ttl, elapsed
 
 
-deadline = time.monotonic() + timeout_secs
-attempt = 0
-while True:
-    attempt += 1
+def main():
     try:
-        manifest, cache_ttl, elapsed = check_once()
+        validate_pubkey_hex(pubkey_hex, pubkey_label)
+    except ValueError as err:
+        print(f"check-update-manifest: {err}", file=sys.stderr)
+        sys.exit(2)
+
+    if not CHANNEL_RE.fullmatch(expected_channel):
         print(
-            f"ok: River desktop v{want_version} is visible on {manifest_base}/manifest.json "
-            f"(sequence={manifest['sequence']}, cache max-age={cache_ttl}s elapsed={elapsed}s, "
-            f"platforms={','.join(manifest['artifacts'].keys())})"
-        )
-        sys.exit(0)
-    except CheckFailure as err:
-        if not wait_mode:
-            print(f"check-update-manifest: {err}", file=sys.stderr)
-            sys.exit(1)
-        left = deadline - time.monotonic()
-        if left <= 0:
-            print(
-                f"check-update-manifest: timed out after {timeout_secs}s waiting for "
-                f"v{want_version}: {err}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        sleep_for = min(interval_secs, left)
-        if err.retry_hint is not None:
-            sleep_for = min(sleep_for, err.retry_hint)
-        print(
-            f"check-update-manifest: waiting ({err}); next check in {sleep_for:.0f}s",
+            f"check-update-manifest: invalid channel {expected_channel!r} (expected 1..32 lowercase ASCII letters)",
             file=sys.stderr,
         )
-        time.sleep(sleep_for)
+        sys.exit(2)
+
+    try:
+        parse_origin(f"{manifest_base}/manifest.json")
+    except CheckFailure as err:
+        print(f"check-update-manifest: invalid RIVER_MANIFEST_URL: {err}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        preflight_openssl()
+    except RuntimeError as err:
+        print(f"check-update-manifest: {err}", file=sys.stderr)
+        sys.exit(2)
+
+    deadline = time.monotonic() + timeout_secs if wait_mode else None
+    last_old_seen_at = None
+    while True:
+        try:
+            manifest, cache_ttl, elapsed = check_once(
+                deadline_mono=deadline, min_deployed_at=last_old_seen_at
+            )
+            print(
+                f"ok: River desktop v{want_version} is visible on {manifest_base}/manifest.json "
+                f"(sequence={manifest['sequence']}, cache max-age={cache_ttl}s elapsed={elapsed}s, "
+                f"platforms={','.join(manifest['artifacts'].keys())})"
+            )
+            sys.exit(0)
+        except CheckFailure as err:
+            if isinstance(err, OldVersionFailure):
+                if last_old_seen_at is None or err.observed_at > last_old_seen_at:
+                    last_old_seen_at = err.observed_at
+            if not wait_mode:
+                print(f"check-update-manifest: {err}", file=sys.stderr)
+                sys.exit(1)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                print(
+                    f"check-update-manifest: timed out after {timeout_secs}s waiting for "
+                    f"v{want_version}: {err}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            sleep_for = min(interval_secs, left)
+            if err.retry_hint is not None:
+                sleep_for = min(sleep_for, err.retry_hint)
+            print(
+                f"check-update-manifest: waiting ({err}); next check in {sleep_for:.0f}s",
+                file=sys.stderr,
+            )
+            time.sleep(sleep_for)
+
+
+if __name__ == "__main__":
+    main()
 PY
