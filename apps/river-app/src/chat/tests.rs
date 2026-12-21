@@ -9662,8 +9662,65 @@ mod context_menu_fallback {
         assert!(rt.state.popup_menu.is_none(), "outside click closes menu");
         assert!(rt.popup_menu().is_none(), "outside click resolves popup");
 
-        // Keyboard navigation (Down + Enter) triggers Paste without firing history_arrow.
+        // Keyboard navigation in the fallback menu:
+        // When spellcheck is on, Rune marks Spellcheck `.checked(true)`, so rune-kit's fallback
+        // menu puts initial focus on Spellcheck. Stepping Up twice from Spellcheck (past
+        // Select All) reaches Paste with spellcheck still on.
         board.set_text("!");
+        assert!(rt.state.chat.spellcheck);
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.key(KeyEvent {
+            key: rune::Key::Down,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: rune::Key::Up,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: rune::Key::Up,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert!(rt.state.chat.spellcheck);
+        assert_eq!(rt.state.chat.composer.text, "unchanged!");
+        rt.update(|s, _| s.chat.composer = rune::TextEdit::new("unchanged"));
+        rt.frame(1.0 / 60.0);
+
+        // Down + Enter from the default checked Spellcheck item toggles Spellcheck off.
+        right_click(&mut rt, cx, cy);
+        assert!(rt.state.popup_menu.is_some());
+        rt.key(KeyEvent {
+            key: rune::Key::Down,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(rt.state.popup_menu.is_none());
+        assert!(rt.popup_menu().is_none());
+        assert!(!rt.state.chat.spellcheck);
+        assert_eq!(rt.state.chat.composer.text, "unchanged");
+
+        // With spellcheck off (no checked item), Down + Enter selects and triggers Paste without
+        // firing history_arrow.
         right_click(&mut rt, cx, cy);
         assert!(rt.state.popup_menu.is_some());
         rt.key(KeyEvent {
@@ -9681,6 +9738,8 @@ mod context_menu_fallback {
         assert!(rt.state.popup_menu.is_none());
         assert!(rt.popup_menu().is_none());
         assert_eq!(rt.state.chat.composer.text, "unchanged!");
+        rt.update(|s, _| s.chat.set_spellcheck(true));
+        rt.frame(1.0 / 60.0);
 
         // Ctrl+Q / Cmd+Q with a tray (`background.is_some()`) is accepted by `spec().on_key`
         // (calling `tx.quit()`) even while the fallback menu is open, whereas without a tray it

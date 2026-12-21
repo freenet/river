@@ -317,16 +317,27 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             ),
             DialogKind::Import => unreachable!("handled above"),
         };
-    let field = |key: &str, label: &str, placeholder: &str, edit: &rune::TextEdit, get: Get| {
-        TextInput::new(edit)
+    let field = |key: &str,
+                 label: &str,
+                 placeholder: &str,
+                 edit: &rune::TextEdit,
+                 prose: bool,
+                 get: Get| {
+        let el = TextInput::new(edit)
             .label(label.to_owned())
             .placeholder(placeholder.to_owned())
             .width(None)
+            .spellcheck(prose && chat.spellcheck)
             .on_edit(get)
             .on_submit(move |s: &mut RiverApp, _| submit(s))
             .build(k)
             .key(key.to_owned())
-            .w_full()
+            .w_full();
+        if prose {
+            super::with_spellcheck_menu(el, chat)
+        } else {
+            el
+        }
     };
     let mut body = DialogSpec::new(key, title, |s: &mut RiverApp| s.chat.close_dialog())
         .subtitle(description)
@@ -341,6 +352,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     "Room name",
                     "Room name",
                     &chat.form.name,
+                    true,
                     |s| &mut s.chat.form.name,
                 ))
                 .child(field(
@@ -348,6 +360,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     "Your nickname",
                     "Your nickname in this room",
                     &chat.form.nickname,
+                    false,
                     |s| &mut s.chat.form.nickname,
                 ))
                 .child(
@@ -461,6 +474,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     "Your nickname",
                     "Leave empty for a generated nickname",
                     &chat.form.nickname,
+                    false,
                     |s| &mut s.chat.form.nickname,
                 ));
             } else if !matches!(
@@ -474,6 +488,7 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     "Your nickname",
                     "Your nickname in this room",
                     &chat.form.nickname,
+                    false,
                     |s| &mut s.chat.form.nickname,
                 ));
             }

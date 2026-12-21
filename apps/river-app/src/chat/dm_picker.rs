@@ -353,11 +353,12 @@ pub(super) fn dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             st::SMALL_STRONG,
             p.text_muted,
         ));
-        list = list.child(
+        list = list.child(super::with_spellcheck_menu(
             TextInput::new(&chat.dm.invite.picker.note)
                 .label("Personal note (optional)")
                 .placeholder("e.g. Thought you would enjoy this room")
                 .width(None)
+                .spellcheck(chat.spellcheck)
                 .on_edit(|s: &mut RiverApp| &mut s.chat.dm.invite.picker.note)
                 .on_submit(|s: &mut RiverApp, _| {
                     s.chat.invite_send();
@@ -365,7 +366,8 @@ pub(super) fn dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("dm-invite-note")
                 .w_full(),
-        );
+            chat,
+        ));
         let chars = chat.dm.invite.picker.note.text.chars().count();
         if let Some(why) = over {
             list = list.child(
