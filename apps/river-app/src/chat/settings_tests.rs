@@ -143,6 +143,23 @@ fn press(rt: &mut Runtime<RiverApp>, key: &str) {
     settle(rt);
 }
 
+/// Scroll `pane_key` down until `key` sits inside its visible bounds before pressing it.
+fn scroll_into_view_and_press(rt: &mut Runtime<RiverApp>, pane_key: &str, key: &str) {
+    let pane = find(rt, pane_key);
+    let pane_cx = pane.rect[0] + pane.rect[2] * 0.5;
+    let pane_cy = pane.rect[1] + pane.rect[3] * 0.5;
+    let pane_bottom = pane.rect[1] + pane.rect[3];
+    for _ in 0..20 {
+        let el = find(rt, key);
+        if el.rect[1] + el.rect[3] <= pane_bottom {
+            break;
+        }
+        rt.wheel(pane_cx, pane_cy, -200.0);
+        settle(rt);
+    }
+    press(rt, key);
+}
+
 fn key(rt: &mut Runtime<RiverApp>, key: Key) {
     rt.key(KeyEvent {
         key,
@@ -1028,12 +1045,13 @@ fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shel
         find(&rt, "settings-graphics-status").text.as_deref(),
         Some("Drawing on the GPU")
     );
-    press(&mut rt, "settings-graphics-cpu");
+    // Multi-dictionary setups wrap the spellcheck language row and push Graphics below the fold.
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-cpu");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Cpu));
     assert_eq!(rt.state.chat.graphics(), Some(Cpu));
-    press(&mut rt, "settings-graphics-gpu");
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-gpu");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Gpu));
-    press(&mut rt, "settings-graphics-auto");
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-auto");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Automatic));
 }
 
@@ -2175,9 +2193,12 @@ fn settings_dictionary_buttons_toggle_and_respect_disabled_state() {
     rt.state.chat.set_spellcheck_languages(vec![sole.clone()]);
     let _ = rt.state.chat.take_spellcheck_languages_dirty();
     let mut rt = render(rt.state, WINDOW_SIZE);
-    if rune::spell::languages() == vec![sole.clone()] {
-        press(&mut rt, &format!("settings-spellcheck-lang-{sole}"));
-        assert_eq!(rt.state.chat.spellcheck_languages, vec![sole]);
-        assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
-    }
+    assert_eq!(
+        rune::spell::languages(),
+        vec![sole.clone()],
+        "selecting sole dictionary updates active rune::spell languages"
+    );
+    press(&mut rt, &format!("settings-spellcheck-lang-{sole}"));
+    assert_eq!(rt.state.chat.spellcheck_languages, vec![sole]);
+    assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
 }
