@@ -23,6 +23,13 @@ run-name: >-
 #      Windows PC, then publishes the draft with "Set as the latest release"
 #      UNTICKED (or make_latest=false through the API or `gh release edit
 #      --draft=false --latest=false`). The workflow cannot enforce that.
+#   5. Sign and merge the update manifest (manifest.json + manifest.json.sig) in
+#      freenet/web so installed copies see the update, and bump $ver on the
+#      freenet.org download chooser (.claude/rules/desktop-release.md steps 5-6).
+#   6. Wait until `apps/scripts/check-update-manifest.sh --wait <version>` exits 0
+#      before announcing the release (or publishing re-keyed pointer records):
+#      published GitHub release assets are NOT enough while freenet.org still
+#      serves or CDN-caches the previous manifest.
 #
 # `verify` (apps/desktop/packaging/verify-release.sh, tested by
 # scripts/tests/verify-release-test.sh in build.yml) refuses the tag unless it
