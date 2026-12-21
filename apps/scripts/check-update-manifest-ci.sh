@@ -58,7 +58,7 @@ root = sys.argv[1]
 port_file = sys.argv[2]
 cfg_path = os.path.join(root, "_headers.json")
 state_lock = threading.Lock()
-state = {"manifest_gets": 0, "dropped": 0, "phase_entered_at": {}}
+state = {"manifest_gets": 0, "dropped": 0}
 
 
 def fmt_date(ts):
@@ -76,6 +76,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _begin(self, code):
+        self.send_response_only(code)
+        self.send_header("Server", "river-manifest-ci/1")
+
     def _serve(self, send_body):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -86,7 +90,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state["reset_token"] = cfg.get("reset_token")
                 state["manifest_gets"] = 0
                 state["dropped"] = 0
-                state["phase_entered_at"] = {}
 
             drop_count = int(cfg.get("drop_first", 0))
             if state["dropped"] < drop_count and path == "/manifest.json":
@@ -105,21 +108,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             phases = cfg.get("phases") or []
             active_cfg = cfg
-            for idx, ph in enumerate(phases):
+            for ph in phases:
                 max_poll = ph.get("up_to_poll")
                 if max_poll is None or poll_num <= int(max_poll):
-                    if idx not in state["phase_entered_at"]:
-                        state["phase_entered_at"][idx] = int(time.time())
                     active_cfg = dict(cfg)
                     active_cfg.update(ph)
-                    if active_cfg.get("last_modified") == "phase_entry":
-                        active_cfg["last_modified"] = state["phase_entered_at"][idx]
                     break
 
         redirects = active_cfg.get("redirects", {})
         if path in redirects:
             target = redirects[path]
-            self.send_response(302)
+            self._begin(302)
             self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
@@ -129,7 +128,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         status_overrides = active_cfg.get("status", {})
         if path in status_overrides:
             code = int(status_overrides[path])
-            self.send_response(code)
+            self._begin(code)
             self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -139,7 +138,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         rel = alt_files.get(path, path.lstrip("/"))
         fs_path = os.path.join(root, rel) if not os.path.isabs(rel) else rel
         if not os.path.isfile(fs_path):
-            self.send_response(404)
+            self._begin(404)
             self.send_header("Date", fmt_date(active_cfg.get("date", time.time())))
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -150,7 +149,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         now_ts = active_cfg.get("date", time.time())
         per_file = active_cfg.get("files", {}).get(path, {})
-        self.send_response(200)
+        self._begin(200)
         if not per_file.get("omit_date", active_cfg.get("omit_date", False)):
             self.send_header("Date", fmt_date(per_file.get("date", now_ts)))
         if not per_file.get("omit_last_modified", active_cfg.get("omit_last_modified", False)):
@@ -159,6 +158,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cc = per_file.get("cache_control", active_cfg.get("cache_control", "max-age=600"))
         if cc is not None:
             self.send_header("Cache-Control", cc)
+        age = per_file.get("age", active_cfg.get("age"))
+        if age is not None:
+            self.send_header("Age", str(age))
         extra_cl = per_file.get("extra_content_length")
         cl = per_file.get("content_length", len(data))
         if cl is not None:
@@ -167,7 +169,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(extra_cl))
         self.end_headers()
         if send_body:
-            self.wfile.write(data)
+            drip_ms = per_file.get("drip_delay_ms", active_cfg.get("drip_delay_ms"))
+            if drip_ms:
+                drip_limit = int(per_file.get("drip_max_bytes", active_cfg.get("drip_max_bytes", len(data))))
+                for b in data[:drip_limit]:
+                    try:
+                        self.wfile.write(bytes([b]))
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(float(drip_ms) / 1000.0)
+            else:
+                self.wfile.write(data)
 
     def do_GET(self):
         self._serve(True)
@@ -358,9 +371,17 @@ set_headers '{"date": now, "last_modified": now - 900, "cache_control": "max-age
 run_check -- 9.9.9
 expect_fail "malformed Cache-Control max-age refused" 1 "cache-control|max-age"
 
+set_headers '{"date": now, "last_modified": now - 900, "cache_control": "no-store, ext=\"unclosed, max-age=3600"}'
+run_check -- 9.9.9
+expect_fail "unclosed quote in Cache-Control header refused" 1 "malformed Cache-Control"
+
 set_headers '{"date": now, "omit_last_modified": True, "cache_control": "max-age=600"}'
 run_check -- 9.9.9
 expect_fail "missing Last-Modified refused when cache TTL > 0" 1 "last-modified"
+
+set_headers '{"omit_date": True, "last_modified": now - 900, "cache_control": "max-age=600"}'
+run_check -- 9.9.9
+expect_fail "missing Date header refused when cache TTL > 0" 1 "missing Date"
 
 set_headers '{"date": now, "last_modified": now + 3600, "cache_control": "max-age=600"}'
 run_check -- 9.9.9
@@ -427,7 +448,21 @@ raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json
 run_check -- 9.9.9
 expect_fail "signed non-canonical JSON refused" 1 "canonical"
 
-# Signed canonical JSON with trailing newline inside min_supported (must match manifest.rs refusal).
+# Signed canonical JSON with trailing newline inside version and min_supported (must match manifest.rs refusal).
+sign_release 9.9.9
+python3 -I -c '
+import json, os, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["version"] = "9.9.9\n"
+tmp = p + ".tmp"
+open(tmp, "wb").write(json.dumps(m, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+os.replace(tmp, p)
+' "$work/www/manifest.json"
+raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
+run_check -- 9.9.9
+expect_fail "trailing newline in manifest version field refused" 1 "malformed version"
+
 sign_release 9.9.9
 python3 -I -c '
 import json, os, sys
@@ -440,7 +475,7 @@ os.replace(tmp, p)
 ' "$work/www/manifest.json"
 raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
-expect_fail "trailing newline in manifest version field refused" 1 "version|malformed"
+expect_fail "trailing newline in manifest min_supported field refused" 1 "malformed version"
 
 # Expired manifest signed by the real key.
 now_s="$(date +%s)"
@@ -555,43 +590,103 @@ for bad_url in (
         pass
     else:
         raise AssertionError(f"expected parse_origin to reject {bad_url!r}")
-print("url/redirect table checks passed")
+
+for disallowed_gh_host in (
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "avatars.githubusercontent.com",
+    "codeload.github.com",
+):
+    dst = parse_origin(f"https://{disallowed_gh_host}/blob")
+    assert not redirect_allowed(gh, dst), f"expected github.com -> {disallowed_gh_host} refused"
+
+parse_content_length = ns["parse_content_length"]
+
+class FakeHeaders:
+    def __init__(self, vals):
+        self._vals = vals
+    def get_all(self, _name):
+        return self._vals
+
+assert parse_content_length(FakeHeaders([]), "lbl", required=False) is None
+assert parse_content_length(FakeHeaders(["14", "14"]), "lbl", required=True) == 14
+assert parse_content_length(FakeHeaders(["14, 14"]), "lbl", required=True) == 14
+
+for bad_cl in (
+    ["14", "999"],
+    ["14, 999"],
+    [""],
+    ["   "],
+    ["14, , 14"],
+    ["14,"],
+    [",14"],
+):
+    try:
+        parse_content_length(FakeHeaders(bad_cl), "lbl", required=False)
+    except CheckFailure:
+        pass
+    else:
+        raise AssertionError(f"expected parse_content_length to reject {bad_cl!r}")
+print("url/redirect and Content-Length table checks passed")
 PY
 then
     code=0
 else
     code=1
 fi
-expect_ok "production github.com -> githubusercontent redirect allowlist & origin unit checks"
+expect_ok "production github.com -> githubusercontent redirect allowlist & Content-Length unit checks"
 
 # 7. --wait mode:
-#    a) times out cleanly on older live version;
-#    b) recovers from abrupt mid-request disconnect (RemoteDisconnected);
-#    c) deterministically handles old version -> transient .sig skew -> cache max-age countdown
-#       anchored to the last poll that saw the old version (even when new file's Last-Modified was
-#       stamped earlier during the Pages build).
+#    a) times out cleanly on older live version while preserving the actual failure reason;
+#    b) fails fast immediately when verified live manifest is already newer than requested;
+#    c) aborts slow-drip body trickle promptly at --timeout deadline;
+#    d) recovers from abrupt mid-request disconnect (RemoteDisconnected);
+#    e) deterministically handles old version (even with RFC 9111 stale Date + Age) -> transient
+#       .sig skew -> cache max-age countdown anchored to the latest pre-rollover poll;
+#    f) deterministically anchors cache max-age countdown when --wait starts mid-rollover on .sig skew.
 sign_release 9.9.8
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600"}'
 run_check -- --wait --interval 1 --timeout 1 9.9.9
-expect_fail "--wait times out when live manifest stays on older version" 1 "9\\.9\\.8|timed out"
+expect_fail "--wait times out preserving actual older-version failure reason" 1 "timed out.*9\\.9\\.8"
 
 sign_release 9.9.9
+set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600"}'
+set +e
+timeout 5 env RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
+    RIVER_UPDATE_PUBKEY_FILE="$work/pub" \
+    RIVER_ALLOW_LOOPBACK_HTTP=1 \
+    "$script" --wait --interval 5 --timeout 30 9.9.8 > "$work/out.log" 2>&1
+code=$?
+set -e
+expect_fail "--wait fails fast when verified live manifest is already newer" 1 "already newer than requested 9\\.9\\.8"
+
+set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "files": {"/manifest.json": {"drip_delay_ms": 150, "drip_max_bytes": 45}}}'
+set +e
+timeout 5 env RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
+    RIVER_UPDATE_PUBKEY_FILE="$work/pub" \
+    RIVER_ALLOW_LOOPBACK_HTTP=1 \
+    "$script" --wait --interval 1 --timeout 2 9.9.9 > "$work/out.log" 2>&1
+code=$?
+set -e
+expect_fail "--wait aborts slow-drip body trickle at deadline" 1 "timed out"
+
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "drop_first": 1}'
 run_check -- --wait --interval 1 --timeout 10 9.9.9
 expect_ok "--wait recovers cleanly from transient server disconnect" "9\\.9\\.9"
 
 sign_release_into "$work/www/v998" 9.9.8
 sign_release_into "$work/www/v999" 9.9.9
-# Poll 1: serves 9.9.8 at Date=now.
-# Poll 2: serves 9.9.9 manifest.json paired with 9.9.8 .sig (deterministic transient CDN skew).
-# Poll 3+: serves 9.9.9 pair with Cache-Control: max-age=3, BUT Last-Modified stamped 10s earlier
-#          (simulating GitHub Pages build timestamp predating go-live). Because poll 1 witnessed
-#          9.9.8 still live at ~now, poll 3 must STILL wait out max-age=3 from the observed
-#          pre-rollover timestamp rather than passing immediately from the build mtime!
+# Explicit server Date per poll makes Poll 3's elapsed math 100% deterministic (zero fractional-second
+# race): Poll 1 serves 9.9.8 with stale RFC 9111 Date=now-300 + Age=300; Poll 2 serves 9.9.9 JSON with
+# 9.9.8 .sig at Date=now+1 (advancing anchor to now+1); Poll 3 serves coherent 9.9.9 at Date=now+2
+# with Last-Modified=now-20 and max-age=4 (so elapsed is deterministically (now+2)-(now+1)=1s, 3s remaining);
+# Poll 4+ serves live Date so the 4s cache window completes naturally.
 set_headers '{
     "phases": [
         {
             "up_to_poll": 1,
+            "date": now - 300,
+            "age": 300,
             "last_modified": now - 605,
             "cache_control": "max-age=600",
             "serve_from": {
@@ -601,7 +696,46 @@ set_headers '{
         },
         {
             "up_to_poll": 2,
-            "last_modified": now - 10,
+            "date": now + 1,
+            "last_modified": now - 20,
+            "cache_control": "max-age=4",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v998/manifest.json.sig"
+            }
+        },
+        {
+            "up_to_poll": 3,
+            "date": now + 2,
+            "last_modified": now - 20,
+            "cache_control": "max-age=4",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v999/manifest.json.sig"
+            }
+        },
+        {
+            "up_to_poll": None,
+            "last_modified": now - 20,
+            "cache_control": "max-age=4",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v999/manifest.json.sig"
+            }
+        }
+    ]
+}'
+run_check -- --wait --interval 1 --timeout 20 9.9.9
+expect_ok "--wait succeeds after deterministic .sig skew" "signature did not verify"
+expect_ok "--wait anchors cache countdown to latest pre-rollover poll past earlier build Last-Modified" "CDN cache max-age=4s has 3s remaining \\(elapsed 1s"
+
+# Starting --wait mid-rollover directly on .json/.sig skew (without ever seeing 9.9.8) must also anchor.
+set_headers '{
+    "phases": [
+        {
+            "up_to_poll": 1,
+            "date": now,
+            "last_modified": now - 20,
             "cache_control": "max-age=3",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
@@ -609,8 +743,18 @@ set_headers '{
             }
         },
         {
+            "up_to_poll": 2,
+            "date": now + 1,
+            "last_modified": now - 20,
+            "cache_control": "max-age=3",
+            "serve_from": {
+                "/manifest.json": "v999/manifest.json",
+                "/manifest.json.sig": "v999/manifest.json.sig"
+            }
+        },
+        {
             "up_to_poll": None,
-            "last_modified": now - 10,
+            "last_modified": now - 20,
             "cache_control": "max-age=3",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
@@ -619,9 +763,8 @@ set_headers '{
         }
     ]
 }'
-run_check -- --wait --interval 1 --timeout 15 9.9.9
-expect_ok "--wait succeeds after deterministic .sig skew" "signature did not verify"
-expect_ok "--wait anchors cache countdown to observed pre-rollover timestamp past earlier build Last-Modified" "CDN cache max-age=3s"
+run_check -- --wait --interval 1 --timeout 20 9.9.9
+expect_ok "--wait started mid-rollover on .sig skew anchors cache countdown" "CDN cache max-age=3s has 2s remaining \\(elapsed 1s"
 
 # 8. CLI, pubkey (placeholder + small-order points), and openssl preflight fail fast with exit 2
 #    even when --wait is passed.
@@ -638,6 +781,10 @@ expect_fail "all-zero placeholder pubkey fails fast with exit 2" 2 "placeholder|
 printf '01%062d\n' 0 > "$work/identity-pub"
 run_check RIVER_UPDATE_PUBKEY_FILE="$work/identity-pub" -- --wait --timeout 30 9.9.9
 expect_fail "small-order Ed25519 identity pubkey fails fast with exit 2" 2 "small-order|pubkey"
+
+printf '02%062d\n' 0 > "$work/offcurve-pub"
+run_check RIVER_UPDATE_PUBKEY_FILE="$work/offcurve-pub" -- --wait --timeout 3 9.9.9
+expect_fail "off-curve Ed25519 pubkey fails fast with exit 2" 2 "curve|pubkey"
 
 mkdir -p "$work/fakebin"
 cat > "$work/fakebin/openssl" <<'FAKE'
