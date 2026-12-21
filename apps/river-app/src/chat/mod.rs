@@ -90,6 +90,42 @@ pub mod zoom;
 pub(super) type CopySlot = std::rc::Rc<std::cell::RefCell<Option<(String, String)>>>;
 
 pub use background::{BackgroundHost, BackgroundUi, GraphicsChoice};
+
+/// Wire the app-wide spellcheck flag and context-menu handlers onto a prose field (or its
+/// wrapper) so only fields that check spelling offer Spellcheck in their context menu.
+///
+/// For `rune::text_input` elements this sets `.spellcheck(chat.spellcheck)` directly; `rune_kit`
+/// `TextInput` / `TextArea` wrappers also need `.spellcheck(chat.spellcheck)` before `.build(k)`
+/// so the inner input receives the flag.
+pub(super) fn with_spellcheck_menu(el: rune::El, chat: &Chat) -> rune::El {
+    el.spellcheck(chat.spellcheck)
+        .on_spellcheck(chat.spellcheck, |s: &mut crate::RiverApp, on, _| {
+            s.chat.set_spellcheck(on);
+        })
+        .on_spellcheck_languages(|s: &mut crate::RiverApp, tags, _| {
+            s.chat.set_spellcheck_languages(tags);
+        })
+}
+
+/// Serializes tests that change process-wide `rune::spell` language selection and resets it to
+/// system defaults (`&[]`) when dropped.
+#[cfg(test)]
+pub(crate) struct SpellLangGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl SpellLangGuard {
+    pub(crate) fn acquire() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SpellLangGuard {
+    fn drop(&mut self) {
+        rune::spell::set_languages(&[]);
+    }
+}
 /// The link room details shares for a public room, for the join dialog's tests.
 #[cfg(test)]
 pub(crate) use details::public_room_link as details_public_room_link;
@@ -97,6 +133,10 @@ pub use diagnostics::{DiagnosticsUi, LogHost, LogState};
 pub use dm_model::DmArrival;
 /// The preference key of [`Chat::private_previews`], unchanged from before it had a switch.
 pub const PREVIEWS_PREF: &str = "notification_previews";
+/// The preference key of [`Chat::spellcheck`]: whether prose fields check spelling.
+pub const SPELLCHECK_PREF: &str = "spellcheck";
+/// The preference key of [`Chat::spellcheck_languages`]: chosen dictionary tags (empty = system).
+pub const SPELLCHECK_LANGUAGES_PREF: &str = "spellcheck_languages";
 
 pub use dnd::{DndUi, Schedule as DndSchedule, Settings as DndSettings};
 pub use quick_reply::{MAX_REPLY_CHARS, ReplyRefusal};
@@ -533,6 +573,12 @@ pub struct Chat {
     /// Light, dark or the system's appearance, kept per device ([`style::Mode`]).
     theme: style::Mode,
     theme_dirty: bool,
+    /// Whether prose inputs check spelling (`SPELLCHECK_PREF`, on by default).
+    pub spellcheck: bool,
+    spellcheck_dirty: bool,
+    /// Chosen dictionary tags (`SPELLCHECK_LANGUAGES_PREF`, empty = follow system languages).
+    pub spellcheck_languages: Vec<String>,
+    spellcheck_languages_dirty: bool,
     /// Whether the keyboard shortcuts page is open ([`shortcuts`]).
     pub shortcuts_open: bool,
     /// Direct messages: the rail's threads, the open thread and what has been read
@@ -624,6 +670,16 @@ impl Chat {
         std::mem::swap(&mut self.dnd, &mut old.dnd);
         std::mem::swap(&mut self.private_previews, &mut old.private_previews);
         std::mem::swap(&mut self.previews_dirty, &mut old.previews_dirty);
+        std::mem::swap(&mut self.spellcheck, &mut old.spellcheck);
+        std::mem::swap(&mut self.spellcheck_dirty, &mut old.spellcheck_dirty);
+        std::mem::swap(
+            &mut self.spellcheck_languages,
+            &mut old.spellcheck_languages,
+        );
+        std::mem::swap(
+            &mut self.spellcheck_languages_dirty,
+            &mut old.spellcheck_languages_dirty,
+        );
         // The Discover reader is not the node's: it reaches whichever node the link uses at
         // its next connection (it closes on close). Its index is Atlas's signed list, the same
         // from any node, and kept so a reopen that finds it unchanged still shows it.
@@ -634,6 +690,34 @@ impl Chat {
     /// The appearance to save, once, if it changed since the last call.
     pub fn take_theme_dirty(&mut self) -> Option<&'static str> {
         std::mem::take(&mut self.theme_dirty).then_some(self.theme.name())
+    }
+
+    /// Turn spell checking on or off for prose inputs, marking it to save once.
+    pub fn set_spellcheck(&mut self, on: bool) {
+        if on != self.spellcheck {
+            self.spellcheck = on;
+            self.spellcheck_dirty = true;
+        }
+    }
+
+    /// The spellcheck toggle to save, once, if it changed since the last call.
+    pub fn take_spellcheck_dirty(&mut self) -> Option<bool> {
+        std::mem::take(&mut self.spellcheck_dirty).then_some(self.spellcheck)
+    }
+
+    /// Keep and apply the chosen spellcheck dictionary tags, marking them to save once.
+    pub fn set_spellcheck_languages(&mut self, tags: Vec<String>) {
+        rune::spell::set_languages(&tags);
+        if tags != self.spellcheck_languages {
+            self.spellcheck_languages = tags;
+            self.spellcheck_languages_dirty = true;
+        }
+    }
+
+    /// The chosen dictionary tags to save, once, if they changed since the last call.
+    pub fn take_spellcheck_languages_dirty(&mut self) -> Option<&[String]> {
+        std::mem::take(&mut self.spellcheck_languages_dirty)
+            .then_some(self.spellcheck_languages.as_slice())
     }
 
     /// The notification mode of the room keyed `room`.
@@ -891,6 +975,10 @@ impl Chat {
             zoom: Default::default(),
             theme: Default::default(),
             theme_dirty: false,
+            spellcheck: true,
+            spellcheck_dirty: false,
+            spellcheck_languages: Vec::new(),
+            spellcheck_languages_dirty: false,
             shortcuts_open: false,
             dm: Default::default(),
             discover: Default::default(),

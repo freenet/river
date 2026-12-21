@@ -203,11 +203,12 @@ jobs:
 
       # Rune loads libxkbcommon and libwayland-client via dlopen at run time; the -dev
       # packages are retained here to pull the runtime .so.0 libraries and match
-      # release-desktop.yml, and mesa-vulkan-drivers lets the headless renderer run with no GPU.
+      # release-desktop.yml, mesa-vulkan-drivers lets the headless renderer run with no GPU,
+      # and hunspell-en-us + hunspell-fr exercise spellcheck and multi-dictionary tests.
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers hunspell-en-us hunspell-fr
 
       # apps/rust-toolchain.toml pins the compiler; this installs it.
       - name: Install toolchain

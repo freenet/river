@@ -143,6 +143,23 @@ fn press(rt: &mut Runtime<RiverApp>, key: &str) {
     settle(rt);
 }
 
+/// Scroll `pane_key` down until `key` sits inside its visible bounds before pressing it.
+fn scroll_into_view_and_press(rt: &mut Runtime<RiverApp>, pane_key: &str, key: &str) {
+    let pane = find(rt, pane_key);
+    let pane_cx = pane.rect[0] + pane.rect[2] * 0.5;
+    let pane_cy = pane.rect[1] + pane.rect[3] * 0.5;
+    let pane_bottom = pane.rect[1] + pane.rect[3];
+    for _ in 0..20 {
+        let el = find(rt, key);
+        if el.rect[1] + el.rect[3] <= pane_bottom {
+            break;
+        }
+        rt.wheel(pane_cx, pane_cy, -200.0);
+        settle(rt);
+    }
+    press(rt, key);
+}
+
 fn key(rt: &mut Runtime<RiverApp>, key: Key) {
     rt.key(KeyEvent {
         key,
@@ -1028,12 +1045,13 @@ fn graphics_is_in_appearance_only_where_the_shell_offers_it_and_reaches_the_shel
         find(&rt, "settings-graphics-status").text.as_deref(),
         Some("Drawing on the GPU")
     );
-    press(&mut rt, "settings-graphics-cpu");
+    // Multi-dictionary setups wrap the spellcheck language row and push Graphics below the fold.
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-cpu");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Cpu));
     assert_eq!(rt.state.chat.graphics(), Some(Cpu));
-    press(&mut rt, "settings-graphics-gpu");
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-gpu");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Gpu));
-    press(&mut rt, "settings-graphics-auto");
+    scroll_into_view_and_press(&mut rt, "settings-pane", "settings-graphics-auto");
     assert_eq!(*host.cpu.lock().unwrap(), Some(Automatic));
 }
 
@@ -1766,4 +1784,437 @@ fn the_source_button_opens_the_repository_in_the_browser() {
         rt.take_url_requests(),
         vec!["https://github.com/freenet/river".to_owned()]
     );
+}
+
+#[test]
+fn the_spellcheck_switch_is_on_by_default_explains_itself_and_is_saved_once() {
+    let mut s = connected();
+    s.chat.settings.open_at(Section::Appearance);
+    let mut rt = render(s, WINDOW_SIZE);
+    let sw = find(&rt, "settings-spellcheck");
+    assert_eq!(sw.role, "switch");
+    assert!(rt.state.chat.spellcheck, "spellcheck starts enabled");
+    assert!(shows(&rt, "Marks misspelled words in messages"));
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), None);
+    press(&mut rt, "settings-spellcheck");
+    assert!(!rt.state.chat.spellcheck);
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), Some(false));
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), None);
+    press(&mut rt, "settings-spellcheck");
+    assert!(rt.state.chat.spellcheck);
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), Some(true));
+}
+
+#[test]
+fn keep_device_settings_preserves_spellcheck_and_languages() {
+    let _guard = super::SpellLangGuard::acquire();
+    let mut old = super::Chat::new(
+        super::Source::Node(super::LinkStatus::Loading),
+        vec![],
+        0,
+        0,
+        0,
+    );
+    old.set_spellcheck(false);
+    old.set_spellcheck_languages(vec!["en-US".to_owned()]);
+    let mut next = super::Chat::new(
+        super::Source::Node(super::LinkStatus::Loading),
+        vec![],
+        0,
+        0,
+        0,
+    );
+    next.keep_device_settings(&mut old);
+    assert!(!next.spellcheck);
+    assert_eq!(next.take_spellcheck_dirty(), Some(false));
+    assert_eq!(next.spellcheck_languages, vec!["en-US".to_owned()]);
+    assert_eq!(
+        next.take_spellcheck_languages_dirty(),
+        Some(&["en-US".to_owned()][..])
+    );
+}
+
+#[test]
+fn spellcheck_dictionary_helpers_and_linux_note() {
+    assert!(
+        super::settings::spellcheck_note_text(true, true)
+            .contains("No Hunspell dictionaries were found"),
+        "Linux without dictionaries explains how to install Hunspell"
+    );
+    assert!(
+        super::settings::spellcheck_note_text(false, true).contains("Right-click a marked word"),
+        "with dictionaries installed, note points to right-click suggestions"
+    );
+    assert!(
+        super::settings::spellcheck_note_text(true, false).contains("Right-click a marked word"),
+        "non-Linux does not show Linux Hunspell package instructions"
+    );
+
+    assert!(!super::settings::show_language_buttons(&[], &[]));
+    assert!(!super::settings::show_language_buttons(
+        &["en-US".into()],
+        &["en-US".into()]
+    ));
+    assert!(super::settings::show_language_buttons(
+        &["en-GB".into()],
+        &[]
+    ));
+    assert!(super::settings::show_language_buttons(
+        &["en-US".into(), "fr-FR".into()],
+        &["en-US".into()]
+    ));
+
+    assert!(super::settings::language_button_disabled(false, false, 2));
+    assert!(super::settings::language_button_disabled(true, true, 1));
+    assert!(!super::settings::language_button_disabled(true, true, 2));
+    assert!(!super::settings::language_button_disabled(true, false, 1));
+
+    let added = super::settings::toggle_spellcheck_language(&["en-US".into()], "fr-FR");
+    assert_eq!(added, vec!["en-US".to_owned(), "fr-FR".to_owned()]);
+    let removed = super::settings::toggle_spellcheck_language(&added, "en-US");
+    assert_eq!(removed, vec!["fr-FR".to_owned()]);
+}
+
+#[test]
+fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
+    let _guard = super::SpellLangGuard::acquire();
+    let has_dicts = !rune::spell::available_languages().is_empty();
+    let misspelling = "xyzzyq";
+    let warm_spellcheck = || {
+        if !has_dicts && !cfg!(target_os = "macos") {
+            return;
+        }
+        // On Windows rune-spell checks words on a background thread whose DONE queue is shared
+        // across parallel test threads; on macOS `available_languages()` is empty while
+        // NSSpellChecker checks words. Warm the worker so the probe word is resolved before
+        // opening field menus, nudging generation if another test drained the shared DONE queue.
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(if has_dicts { 5 } else { 2 });
+        // Wait past cold dictionary parse before nudging generation if a parallel test drained DONE.
+        let mut next_nudge = start + std::time::Duration::from_secs(2);
+        while rune::spell::misspelled(misspelling, None).is_empty() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                assert!(
+                    !has_dicts,
+                    "spellcheck worker did not flag {misspelling:?} within 5s"
+                );
+                break;
+            }
+            if has_dicts && now >= next_nudge {
+                rune::spell::set_languages(&["zz-retry".to_owned()]);
+                rune::spell::set_languages(&[]);
+                next_nudge = now + std::time::Duration::from_secs(2);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    warm_spellcheck();
+    let checks_words = !rune::spell::misspelled(misspelling, None).is_empty();
+    fn open_field_menu(rt: &mut Runtime<RiverApp>, key: &str) -> rune::PopupMenu {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.popup_menu()
+            .cloned()
+            .unwrap_or_else(|| panic!("secondary click on {key} did not open a field menu"))
+    }
+    let type_and_select_misspelling = |rt: &mut Runtime<RiverApp>, target: &str| {
+        let select_all = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        press(rt, target);
+        rt.key(select_all.clone());
+        settle(rt);
+        key(rt, Key::Text(misspelling.into()));
+        rt.key(select_all);
+        settle(rt);
+    };
+    let select_misspelling = |edit: &mut rune::TextEdit| {
+        edit.text = misspelling.to_owned();
+        edit.anchor = 0;
+        edit.focus = misspelling.len();
+    };
+
+    // 1. Room composer: starts checked, checks spelling, toggles off and back on through menu.
+    let mut s = connected();
+    select_misspelling(&mut s.chat.composer);
+    let mut rt = render(s, WINDOW_SIZE);
+    let menu = open_field_menu(&mut rt, "composer-field");
+    let item = menu.find("spellcheck").expect("composer offers Spellcheck");
+    assert!(item.is_checked());
+    if checks_words {
+        assert!(
+            menu.find("learn-spelling").is_some(),
+            "composer checks misspelled word when spellcheck is on"
+        );
+    }
+    rt.resolve_popup(Some("spellcheck")).expect("toggle off");
+    settle(&mut rt);
+    assert!(!rt.state.chat.spellcheck);
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), Some(false));
+
+    let menu = open_field_menu(&mut rt, "composer-field");
+    assert!(
+        !menu
+            .find("spellcheck")
+            .expect("still offered when off")
+            .is_checked()
+    );
+    assert!(
+        menu.find("learn-spelling").is_none(),
+        "composer does not mark misspelled words when spellcheck is off"
+    );
+    rt.resolve_popup(Some("spellcheck")).expect("toggle on");
+    settle(&mut rt);
+    assert!(rt.state.chat.spellcheck);
+    assert_eq!(rt.state.chat.take_spellcheck_dirty(), Some(true));
+
+    // When multiple dictionaries are installed, picking one from the field menu saves it.
+    let available = rune::spell::available_languages();
+    if available.len() > 1 {
+        let menu = open_field_menu(&mut rt, "composer-field");
+        let pick = available
+            .iter()
+            .find(|tag| !rune::spell::languages().contains(tag))
+            .unwrap_or(&available[1])
+            .clone();
+        assert!(menu.find(&format!("language-{pick}")).is_some());
+        rt.resolve_popup(Some(&format!("language-{pick}")))
+            .expect("pick language");
+        settle(&mut rt);
+        assert!(
+            rt.state.chat.take_spellcheck_languages_dirty().is_some(),
+            "picking a language marks spellcheck_languages dirty"
+        );
+        rune::spell::set_languages(&[]);
+        if checks_words {
+            warm_spellcheck();
+        }
+    }
+
+    // 2. DM composer.
+    let mut s = connected();
+    s.chat.apply_dms(super::dm_model::DmSnapshot {
+        room_keys: example::dm_room_keys(),
+        hydrated: true,
+        ..Default::default()
+    });
+    s.chat.apply_dms(example::dm_snapshot());
+    assert!(s.chat.open_dm("town-square", example::DM_PEER));
+    let mut rt = render(s, WINDOW_SIZE);
+    type_and_select_misspelling(&mut rt, "dm-composer-field");
+    let dm_menu = open_field_menu(&mut rt, "dm-composer-field");
+    assert!(
+        dm_menu.find("spellcheck").is_some(),
+        "DM composer offers Spellcheck"
+    );
+    if checks_words {
+        assert!(
+            dm_menu.find("learn-spelling").is_some(),
+            "DM composer checks misspelled word"
+        );
+    }
+
+    // 3. DM invite personal note.
+    let mut s = connected();
+    s.chat.source = super::Source::Node(super::LinkStatus::Live);
+    let room = s.chat.room().expect("room").key.clone();
+    let peer = s
+        .chat
+        .room()
+        .and_then(|r| r.members.iter().find(|m| m.nickname == "Jonas"))
+        .expect("Jonas")
+        .full_id
+        .to_string();
+    assert!(s.chat.open_invite_picker(&room, &peer));
+    let mut rt = render(s, WINDOW_SIZE);
+    type_and_select_misspelling(&mut rt, "dm-invite-note");
+    let note_menu = open_field_menu(&mut rt, "dm-invite-note");
+    assert!(
+        note_menu.find("spellcheck").is_some(),
+        "DM invite note offers Spellcheck"
+    );
+    if checks_words {
+        assert!(
+            note_menu.find("learn-spelling").is_some(),
+            "DM invite note checks misspelled word"
+        );
+    }
+
+    // 4. Room details name & description (pick an owned room so inputs are editable).
+    let mut s = connected();
+    let owned = s
+        .chat
+        .rooms()
+        .iter()
+        .find(|r| {
+            r.members
+                .iter()
+                .any(|m| m.id == r.me && m.role == super::Role::Owner)
+        })
+        .expect("example data includes a room owned by self")
+        .key
+        .clone();
+    s.chat.select(&owned);
+    s.chat.open_details();
+    if let Some(d) = &mut s.chat.details {
+        d.editing_description = true;
+        select_misspelling(&mut d.name);
+        select_misspelling(&mut d.description);
+    }
+    let mut rt = render(s, WINDOW_SIZE);
+    let details_name_menu = open_field_menu(&mut rt, "details-name-input");
+    assert!(
+        details_name_menu.find("spellcheck").is_some(),
+        "details room name offers Spellcheck"
+    );
+    if checks_words {
+        assert!(
+            details_name_menu.find("learn-spelling").is_some(),
+            "details room name checks misspelled word"
+        );
+    }
+    rt.resolve_popup(None).ok();
+    settle(&mut rt);
+    let details_desc_menu = open_field_menu(&mut rt, "details-description-input");
+    assert!(
+        details_desc_menu.find("spellcheck").is_some(),
+        "details room description offers Spellcheck"
+    );
+    if checks_words {
+        assert!(
+            details_desc_menu.find("learn-spelling").is_some(),
+            "details room description checks misspelled word"
+        );
+    }
+
+    // 5. Create room: room-name offers Spellcheck and checks spelling, room-nickname does not.
+    let mut s = connected();
+    s.chat.source = super::Source::Node(super::LinkStatus::Live);
+    s.chat.open_dialog(super::DialogKind::Create);
+    select_misspelling(&mut s.chat.form.name);
+    let mut rt = render(s, WINDOW_SIZE);
+    let room_name_menu = open_field_menu(&mut rt, "room-name");
+    assert!(
+        room_name_menu.find("spellcheck").is_some(),
+        "create room name offers Spellcheck"
+    );
+    if checks_words {
+        assert!(
+            room_name_menu.find("learn-spelling").is_some(),
+            "create room name checks misspelled word"
+        );
+    }
+    rt.resolve_popup(None).ok();
+    settle(&mut rt);
+    assert!(
+        open_field_menu(&mut rt, "room-nickname")
+            .find("spellcheck")
+            .is_none(),
+        "create room nickname must not offer Spellcheck"
+    );
+
+    // 6. Join room invite code + nickname and message search do not offer Spellcheck.
+    let mut s = connected();
+    s.chat.source = super::Source::Node(super::LinkStatus::Live);
+    s.chat.open_dialog(super::DialogKind::Join);
+    s.chat.form.code = rune::TextEdit::new("join-code-that-shows-nickname");
+    let mut rt = render(s, WINDOW_SIZE);
+    assert!(
+        open_field_menu(&mut rt, "invite-code")
+            .find("spellcheck")
+            .is_none(),
+        "invite code must not offer Spellcheck"
+    );
+    rt.resolve_popup(None).ok();
+    settle(&mut rt);
+    assert!(
+        open_field_menu(&mut rt, "join-nickname")
+            .find("spellcheck")
+            .is_none(),
+        "join room nickname must not offer Spellcheck"
+    );
+
+    let mut s = connected();
+    assert!(s.chat.search_chord());
+    let mut rt = render(s, WINDOW_SIZE);
+    assert!(
+        open_field_menu(&mut rt, "search-input")
+            .find("spellcheck")
+            .is_none(),
+        "search input must not offer Spellcheck"
+    );
+}
+
+#[test]
+fn settings_dictionary_buttons_toggle_and_respect_disabled_state() {
+    let _guard = super::SpellLangGuard::acquire();
+    let available = rune::spell::available_languages();
+    let active = rune::spell::languages();
+    if !super::settings::show_language_buttons(&available, &active) {
+        return;
+    }
+
+    let mut s = connected();
+    s.chat.settings.open_at(Section::Appearance);
+    let mut rt = render(s, WINDOW_SIZE);
+    assert!(
+        rt.find("settings-spellcheck-languages").is_some(),
+        "dictionary button row should render when show_language_buttons is true"
+    );
+    for tag in &available {
+        assert!(
+            rt.find(&format!("settings-spellcheck-lang-{tag}"))
+                .is_some(),
+            "missing dictionary button for {tag}"
+        );
+    }
+
+    if let Some(unselected) = available.iter().find(|tag| !active.contains(tag)).cloned() {
+        press(&mut rt, &format!("settings-spellcheck-lang-{unselected}"));
+        assert!(
+            rt.state.chat.spellcheck_languages.contains(&unselected),
+            "clicking {unselected} selects it"
+        );
+        assert!(
+            rt.state.chat.take_spellcheck_languages_dirty().is_some(),
+            "clicking {unselected} marks spellcheck_languages dirty"
+        );
+        assert!(
+            rune::spell::languages().contains(&unselected),
+            "clicking {unselected} updates active rune::spell languages"
+        );
+    }
+
+    // Turning spellcheck off disables dictionary buttons so pressing one is a no-op.
+    press(&mut rt, "settings-spellcheck");
+    assert!(!rt.state.chat.spellcheck);
+    let _ = rt.state.chat.take_spellcheck_languages_dirty();
+    let before = rt.state.chat.spellcheck_languages.clone();
+    let first_tag = &available[0];
+    press(&mut rt, &format!("settings-spellcheck-lang-{first_tag}"));
+    assert_eq!(rt.state.chat.spellcheck_languages, before);
+    assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
+
+    // Turning spellcheck back on with a single active dictionary keeps that sole button disabled.
+    press(&mut rt, "settings-spellcheck");
+    let sole = available[0].clone();
+    rt.state.chat.set_spellcheck_languages(vec![sole.clone()]);
+    let _ = rt.state.chat.take_spellcheck_languages_dirty();
+    let mut rt = render(rt.state, WINDOW_SIZE);
+    assert_eq!(
+        rune::spell::languages(),
+        vec![sole.clone()],
+        "selecting sole dictionary updates active rune::spell languages"
+    );
+    press(&mut rt, &format!("settings-spellcheck-lang-{sole}"));
+    assert_eq!(rt.state.chat.spellcheck_languages, vec![sole]);
+    assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
 }

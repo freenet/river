@@ -73,6 +73,9 @@ Debian and Ubuntu, libxkbcommon-x11 on Fedora and Arch) and libwayland-client (i
 on most desktops) and a GPU driver with Vulkan support. It also loads libfontconfig.so.1
 (package libfontconfig1 on Debian and Ubuntu, fontconfig on Fedora and Arch) to find your
 system fonts; without it River still starts, with fewer fonts to fall back on.
+Spellcheck uses installed system Hunspell dictionaries (such as hunspell-en-us on
+Debian and Ubuntu, hunspell-en_us on Arch, or hunspell-en-US on Fedora, in /usr/share/hunspell or
+~/.local/share/hunspell); without a dictionary River starts normally without spellcheck.
 
 Source: https://github.com/freenet/river
 EOF

@@ -602,11 +602,117 @@ fn appearance_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
         .child(rule(p))
         .child(size)
         .child(rule(p))
+        .child(spellcheck_group(chat, p, k))
+        .child(rule(p))
         .child(shortcuts);
     if let Some(cpu) = super::background::graphics_row(chat, p, k) {
         section = section.child(rule(p)).child(cpu);
     }
     section
+}
+
+/// Explanatory line under Settings > Appearance > Check spelling.
+///
+/// `rune-spell` scans Linux Hunspell directories once per process launch, so the missing-dictionary
+/// hint directs users to restart River after installing a dictionary package.
+pub(super) fn spellcheck_note_text(available_empty: bool, is_linux: bool) -> &'static str {
+    if available_empty && is_linux {
+        "Marks misspelled words in messages, room names and descriptions, and invite notes. No Hunspell dictionaries were found on this computer (for example, install hunspell-en-us on Debian or Ubuntu and restart River). Saved on this device."
+    } else {
+        "Marks misspelled words in messages, room names and descriptions, and invite notes. Right-click a marked word for suggestions. Saved on this device."
+    }
+}
+
+/// Whether Settings > Appearance should show the dictionary toggle buttons.
+///
+/// Shown when multiple dictionaries exist, or when a single installed dictionary was not
+/// auto-selected for the current system locale (so the user can still opt into it).
+pub(super) fn show_language_buttons(available: &[String], active: &[String]) -> bool {
+    !available.is_empty() && (available.len() > 1 || active.is_empty())
+}
+
+/// Whether a dictionary button is disabled (spellcheck is off, or it is the sole active language).
+pub(super) fn language_button_disabled(
+    spellcheck: bool,
+    selected: bool,
+    active_len: usize,
+) -> bool {
+    !spellcheck || (selected && active_len == 1)
+}
+
+/// Toggle `tag` in `current` active languages. The first click copies the active system list and
+/// pins an explicit selection (matching Rune's field menu and Chromium).
+pub(super) fn toggle_spellcheck_language(current: &[String], tag: &str) -> Vec<String> {
+    let mut next = current.to_vec();
+    match next.iter().position(|t| t == tag) {
+        Some(idx) => {
+            next.remove(idx);
+        }
+        None => next.push(tag.to_owned()),
+    }
+    next
+}
+
+fn spellcheck_group(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
+    let available = rune::spell::available_languages();
+    // Buttons toggle against `rune::spell::languages()` (matching Rune's field menu), so any
+    // previously saved tag whose dictionary was later uninstalled is dropped on the next toggle.
+    let active = rune::spell::languages();
+    let note_text = spellcheck_note_text(available.is_empty(), cfg!(target_os = "linux"));
+    let toggle = setting_row(
+        "settings-spellcheck-row",
+        label("Check spelling", st::BODY, p.text),
+        Some(
+            label(note_text, st::SMALL, p.text_muted)
+                .wrap()
+                .w_full()
+                .key("settings-spellcheck-note"),
+        ),
+        Switch::new(chat.spellcheck)
+            .label("Check spelling")
+            .hide_label()
+            .on_toggle(|s: &mut RiverApp| s.chat.set_spellcheck(!s.chat.spellcheck))
+            .build(k)
+            .key("settings-spellcheck"),
+        p,
+    );
+    let mut group = col()
+        .key("settings-spellcheck-group")
+        .w_full()
+        .gap(8.0)
+        .child(toggle);
+    if show_language_buttons(&available, &active) {
+        let mut langs = row()
+            .key("settings-spellcheck-languages")
+            .gap(6.0)
+            .flex_wrap();
+        for tag in &available {
+            let selected = active.contains(tag);
+            let disabled = language_button_disabled(chat.spellcheck, selected, active.len());
+            let tag_click = tag.clone();
+            let current = active.clone();
+            let mut btn = Button::new(rune::spell::language_name(tag))
+                .variant(if selected {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(disabled);
+            if !disabled {
+                btn = btn.on_press(move |s: &mut RiverApp| {
+                    let next = toggle_spellcheck_language(&current, &tag_click);
+                    s.chat.set_spellcheck_languages(next);
+                });
+            }
+            langs = langs.child(
+                btn.build(k)
+                    .checked(selected)
+                    .key(format!("settings-spellcheck-lang-{tag}")),
+            );
+        }
+        group = group.child(langs);
+    }
+    group
 }
 
 /// Where River's source is.

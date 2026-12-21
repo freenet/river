@@ -21,7 +21,8 @@ Get the latest prebuilt release from **[freenet.org/river/#desktop](https://free
 - **Linux (x86_64):** Run the one-line installer from
   [freenet.org/river/#desktop](https://freenet.org/river/#desktop), or download the `.tar.gz`
   tarball. Needs a Vulkan-capable GPU driver; `libfontconfig1` (`fontconfig` on Fedora/Arch) is
-  recommended for system fallback fonts.
+  recommended for system fallback fonts, and installed system Hunspell dictionaries (for example
+  `hunspell-en-us` on Debian/Ubuntu, `hunspell-en_us` on Arch, or `hunspell-en-US` on Fedora) enable spellcheck.
 
 Each release, with its `SHA256SUMS.txt`, is a GitHub release under a `river-desktop-v<version>`
 tag; [freenet.org/river/#desktop](https://freenet.org/river/#desktop) links the current one. (The

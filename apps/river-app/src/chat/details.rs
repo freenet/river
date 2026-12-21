@@ -759,6 +759,7 @@ fn badge(p: &Palette) -> El {
 /// The description, rendered as markdown (links open as in messages), under its heading. The
 /// owner has a pencil beside the heading that turns it into the text area.
 fn description_section(
+    chat: &Chat,
     room: &Room,
     form: &DetailsForm,
     editable: bool,
@@ -805,17 +806,19 @@ fn description_section(
         section = section.child(head);
     }
     if editable && form.editing_description {
-        return section.child(
+        return section.child(super::with_spellcheck_menu(
             TextArea::new(&form.description)
                 .label("Room Description".to_owned())
                 .placeholder("Optional room description".to_owned())
                 .width(None)
                 .auto_grow(2, 4)
+                .spellcheck(chat.spellcheck)
                 .on_edit(|s: &mut RiverApp| &mut s.chat.details.as_mut().expect("open").description)
                 .build(k)
                 .key("details-description-input")
                 .w_full(),
-        );
+            chat,
+        ));
     }
     let key = format!("details-description-{}", room.key);
     let body = if desc.trim().is_empty() {
@@ -1439,18 +1442,22 @@ fn leave_button(k: &Kit) -> El {
 }
 
 /// The owner's name field.
-fn name_field(form: &DetailsForm, p: &Palette, k: &Kit) -> El {
+fn name_field(chat: &Chat, form: &DetailsForm, p: &Palette, k: &Kit) -> El {
     captioned(
         "Room Name".into(),
-        TextInput::new(&form.name)
-            .label("Room Name".to_owned())
-            .placeholder("Room name".to_owned())
-            .width(None)
-            .on_edit(|s: &mut RiverApp| &mut s.chat.details.as_mut().expect("open").name)
-            .on_submit(|s: &mut RiverApp, _| s.chat.submit_details())
-            .build(k)
-            .key("details-name-input")
-            .w_full(),
+        super::with_spellcheck_menu(
+            TextInput::new(&form.name)
+                .label("Room Name".to_owned())
+                .placeholder("Room name".to_owned())
+                .width(None)
+                .spellcheck(chat.spellcheck)
+                .on_edit(|s: &mut RiverApp| &mut s.chat.details.as_mut().expect("open").name)
+                .on_submit(|s: &mut RiverApp, _| s.chat.submit_details())
+                .build(k)
+                .key("details-name-input")
+                .w_full(),
+            chat,
+        ),
         p,
     )
 }
@@ -1551,9 +1558,9 @@ pub(super) fn details_modal(
         body = body.child(notice_text(NoticeKind::Warning, "details-blocked", why));
     }
     if editable {
-        body = body.child(name_field(form, &p, k));
+        body = body.child(name_field(chat, form, &p, k));
     }
-    body = body.child(description_section(room, form, editable, &p, k));
+    body = body.child(description_section(chat, room, form, editable, &p, k));
 
     // Who owns the room, by name, and a private room's secret version.
     let mut facts = col().key("details-facts").w_full().gap(8.0);

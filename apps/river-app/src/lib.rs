@@ -196,6 +196,18 @@ fn save_pref<T: serde::Serialize + ?Sized>(key: &str, value: &T) {
     }
 }
 
+/// Apply persisted spellcheck preferences to `chat` and `rune::spell` at startup.
+fn load_spellcheck(prefs: &rune::prefs::Prefs, chat: &mut chat::Chat) {
+    chat.spellcheck = prefs.get(chat::SPELLCHECK_PREF).unwrap_or(true);
+    let spell_langs: Vec<String> = prefs
+        .get(chat::SPELLCHECK_LANGUAGES_PREF)
+        .unwrap_or_default();
+    if !spell_langs.is_empty() {
+        rune::spell::set_languages(&spell_langs);
+    }
+    chat.spellcheck_languages = spell_langs;
+}
+
 fn merge_pref<T: serde::Serialize + ?Sized>(
     path: &std::path::Path,
     key: &str,
@@ -316,6 +328,7 @@ impl RiverApp {
                 .get::<String>(chat::style::MODE_PREF)
                 .unwrap_or_default(),
         );
+        load_spellcheck(&prefs, &mut chat);
         chat.node.choice = node;
         chat.node.notice = startup.notice;
         chat.node.problem = startup.problem;
@@ -681,6 +694,16 @@ impl RiverApp {
             && self.dnd_persist
         {
             save_pref(chat::style::MODE_PREF, mode);
+        }
+        if let Some(on) = self.chat.take_spellcheck_dirty()
+            && self.dnd_persist
+        {
+            save_pref(chat::SPELLCHECK_PREF, &on);
+        }
+        if let Some(langs) = self.chat.take_spellcheck_languages_dirty()
+            && self.dnd_persist
+        {
+            save_pref(chat::SPELLCHECK_LANGUAGES_PREF, langs);
         }
         let d = &self.chat.dnd;
         // The switch on means the schedule changes nothing, so nothing to wake for.
@@ -4420,6 +4443,133 @@ mod tests {
         fresh.load_theme(stored);
         assert_eq!(fresh.theme(), chat::style::Mode::Dark);
         assert_eq!(fresh.take_theme_dirty(), None, "loading is not a change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spellcheck and chosen dictionaries are written when they change and read back at start.
+    #[test]
+    fn the_spellcheck_settings_are_saved_and_read_back() {
+        let _guard = chat::SpellLangGuard::acquire();
+        let production = include_str!("lib.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the file's code");
+        assert!(
+            production.contains("save_pref(chat::SPELLCHECK_PREF, &on)"),
+            "sync_dnd must save the spellcheck toggle"
+        );
+        assert!(
+            production.contains("save_pref(chat::SPELLCHECK_LANGUAGES_PREF, langs)"),
+            "sync_dnd must save chosen spellcheck languages"
+        );
+        assert!(
+            production.contains("load_spellcheck(&prefs, &mut chat)"),
+            "init must call load_spellcheck"
+        );
+
+        let dir = std::env::temp_dir().join(format!("river-spell-pref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("prefs.json");
+
+        // Missing prefs default spellcheck to on and languages to empty without marking dirty.
+        let mut defaults = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        defaults.spellcheck = false;
+        load_spellcheck(&rune::prefs::Prefs::at(&path), &mut defaults);
+        assert!(
+            defaults.spellcheck,
+            "missing pref defaults spellcheck to on"
+        );
+        assert!(defaults.spellcheck_languages.is_empty());
+        assert_eq!(defaults.take_spellcheck_dirty(), None);
+        assert_eq!(defaults.take_spellcheck_languages_dirty(), None);
+
+        // Saved changes round-trip through merge_pref and load_spellcheck.
+        let mut c = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        assert!(c.spellcheck, "spellcheck starts enabled");
+        assert_eq!(c.take_spellcheck_dirty(), None);
+        c.set_spellcheck(true);
+        assert_eq!(c.take_spellcheck_dirty(), None, "same toggle is not dirty");
+        c.set_spellcheck(false);
+        let saved_on = c.take_spellcheck_dirty().expect("a change is saved");
+        assert!(!saved_on);
+        assert_eq!(c.take_spellcheck_dirty(), None);
+        c.set_spellcheck_languages(vec!["en-US".to_owned(), "fr-FR".to_owned()]);
+        let saved_langs = c
+            .take_spellcheck_languages_dirty()
+            .expect("a language change is saved")
+            .to_vec();
+        c.set_spellcheck_languages(saved_langs.clone());
+        assert_eq!(
+            c.take_spellcheck_languages_dirty(),
+            None,
+            "same languages are not dirty"
+        );
+        merge_pref(&path, chat::SPELLCHECK_PREF, &saved_on).expect("written");
+        merge_pref(&path, chat::SPELLCHECK_LANGUAGES_PREF, &saved_langs).expect("written");
+
+        rune::spell::set_languages(&[]);
+        let mut fresh = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        load_spellcheck(&rune::prefs::Prefs::at(&path), &mut fresh);
+        assert!(!fresh.spellcheck);
+        assert_eq!(
+            fresh.spellcheck_languages,
+            vec!["en-US".to_owned(), "fr-FR".to_owned()]
+        );
+        let available = rune::spell::available_languages();
+        let expected_active: Vec<String> = saved_langs
+            .iter()
+            .filter(|tag| available.iter().any(|a| a.eq_ignore_ascii_case(tag)))
+            .cloned()
+            .collect();
+        if !expected_active.is_empty() {
+            assert_eq!(
+                rune::spell::languages(),
+                expected_active,
+                "startup must apply saved languages to rune::spell"
+            );
+        }
+        assert_eq!(
+            fresh.take_spellcheck_dirty(),
+            None,
+            "loading is not a change"
+        );
+        assert_eq!(
+            fresh.take_spellcheck_languages_dirty(),
+            None,
+            "loading is not a change"
+        );
+
+        // Saved tags whose dictionaries were uninstalled remain intact without marking dirty.
+        let missing_tags = vec!["zz-NONE".to_owned()];
+        merge_pref(&path, chat::SPELLCHECK_LANGUAGES_PREF, &missing_tags).expect("written");
+        let mut uninstalled = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        load_spellcheck(&rune::prefs::Prefs::at(&path), &mut uninstalled);
+        assert_eq!(uninstalled.spellcheck_languages, missing_tags);
+        assert_eq!(uninstalled.take_spellcheck_languages_dirty(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
