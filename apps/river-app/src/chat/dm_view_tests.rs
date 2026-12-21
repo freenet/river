@@ -2228,9 +2228,12 @@ mod sending {
                 .rect
         };
         let (boxed, field) = (rect("dm-composer-input"), rect("dm-composer-field"));
+        // The field is as wide as the box whether or not its text fits, so the width check only
+        // guards the layout; the height is what shows the word wrapped. Unwrapped, it stays one
+        // 24-point line and the caret runs off the right edge with it.
         assert!(
             field[0] + field[2] <= boxed[0] + boxed[2] + 0.5,
-            "the text stays inside the box ({field:?} in {boxed:?})"
+            "the field is no wider than the box ({field:?} in {boxed:?})"
         );
         assert!(
             field[3] > 24.0 * 1.5,

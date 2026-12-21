@@ -247,9 +247,12 @@ fn a_long_unbroken_word_wraps_inside_the_composer() {
         assert_eq!(rt.state.chat.composer.text, url);
         let boxed = rect_of(&rt, "composer-input");
         let field = rect_of(&rt, "composer-field");
+        // The field is as wide as the box whether or not its text fits, so the width check only
+        // guards the layout; the height is what shows the word wrapped. Unwrapped, it stays one
+        // 24-point line and the caret runs off the right edge with it.
         assert!(
             field[0] + field[2] <= boxed[0] + boxed[2] + 0.5,
-            "{size:?}: the text stays inside the box ({field:?} in {boxed:?})"
+            "{size:?}: the field is no wider than the box ({field:?} in {boxed:?})"
         );
         assert!(
             field[3] > 24.0 * 1.5,
