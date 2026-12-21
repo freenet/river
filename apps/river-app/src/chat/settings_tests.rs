@@ -1880,23 +1880,36 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
     let _guard = super::SpellLangGuard::acquire();
     let has_dicts = !rune::spell::available_languages().is_empty();
     let misspelling = "xyzzyq";
-    if has_dicts || cfg!(target_os = "macos") {
-        // On Linux rune-spell loads Hunspell dictionaries and checks words on a background thread;
-        // on macOS `available_languages()` is intentionally empty while NSSpellChecker checks words.
-        // Warm the worker so the probe word is resolved before opening field menus.
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if has_dicts { 5 } else { 2 });
+    let warm_spellcheck = || {
+        if !has_dicts && !cfg!(target_os = "macos") {
+            return;
+        }
+        // On Windows rune-spell checks words on a background thread whose DONE queue is shared
+        // across parallel test threads; on macOS `available_languages()` is empty while
+        // NSSpellChecker checks words. Warm the worker so the probe word is resolved before
+        // opening field menus, nudging generation if another test drained the shared DONE queue.
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(if has_dicts { 5 } else { 2 });
+        // Wait past cold dictionary parse before nudging generation if a parallel test drained DONE.
+        let mut next_nudge = start + std::time::Duration::from_secs(2);
         while rune::spell::misspelled(misspelling, None).is_empty() {
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 assert!(
                     !has_dicts,
                     "spellcheck worker did not flag {misspelling:?} within 5s"
                 );
                 break;
             }
+            if has_dicts && now >= next_nudge {
+                rune::spell::set_languages(&["zz-retry".to_owned()]);
+                rune::spell::set_languages(&[]);
+                next_nudge = now + std::time::Duration::from_secs(2);
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-    }
+    };
+    warm_spellcheck();
     let checks_words = !rune::spell::misspelled(misspelling, None).is_empty();
     fn open_field_menu(rt: &mut Runtime<RiverApp>, key: &str) -> rune::PopupMenu {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
@@ -1981,6 +1994,9 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
             "picking a language marks spellcheck_languages dirty"
         );
         rune::spell::set_languages(&[]);
+        if checks_words {
+            warm_spellcheck();
+        }
     }
 
     // 2. DM composer.
