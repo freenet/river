@@ -274,6 +274,35 @@ fn a_press_on_the_composer_boxs_padding_focuses_the_editor() {
 }
 
 #[test]
+fn a_long_unbroken_word_wraps_inside_the_composer() {
+    // A pasted URL wider than the box: it used to run past the right edge and the caret
+    // went with it, out of sight, since the box only scrolls up and down.
+    for size in [WINDOW_SIZE, NARROW_SCENE_SIZE] {
+        let mut rt = render(connected(), size);
+        press(&mut rt, "composer-field");
+        let url = format!("https://example.com/{}", "a1b2c3d4".repeat(40));
+        key(&mut rt, Key::Text(url.clone()));
+        for i in 1..20 {
+            rt.frame(0.3 + f64::from(i) * 0.05);
+        }
+        assert_eq!(rt.state.chat.composer.text, url);
+        let boxed = rect_of(&rt, "composer-input");
+        let field = rect_of(&rt, "composer-field");
+        // The field is as wide as the box whether or not its text fits, so the width check only
+        // guards the layout; the height is what shows the word wrapped. Unwrapped, it stays one
+        // 24-point line and the caret runs off the right edge with it.
+        assert!(
+            field[0] + field[2] <= boxed[0] + boxed[2] + 0.5,
+            "{size:?}: the field is no wider than the box ({field:?} in {boxed:?})"
+        );
+        assert!(
+            field[3] > 24.0 * 1.5,
+            "{size:?}: the word wraps onto more lines ({field:?})"
+        );
+    }
+}
+
+#[test]
 fn a_draft_stays_in_the_room_it_was_typed_in() {
     let mut rt = render(connected(), WINDOW_SIZE);
     let texts_in = |rt: &Runtime<RiverApp>, key: &str| {
@@ -4573,7 +4602,9 @@ fn a_blocked_send_says_why_and_a_room_without_a_limit_blocks_nothing() {
     rt.frame(0.5);
     assert!(rt.state.chat.draft_size().is_none() && !rt.state.chat.over_limit());
     assert!(rt.find("byte-counter").is_none());
-    press(&mut rt, "composer-field");
+    // The box, not the field: 5000 letters wrap to far more lines than the box shows, so the
+    // field's middle is scrolled out of sight and a press there lands on the history instead.
+    press(&mut rt, "composer-input");
     key(&mut rt, Key::Enter);
     assert_eq!(sent(&mut rt).len(), 1, "no known limit, nothing to refuse");
 }

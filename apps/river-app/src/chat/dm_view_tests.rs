@@ -2207,6 +2207,39 @@ mod sending {
         let commands = format!("{:?}", rt.state.chat.queued_commands());
         assert!(!commands.contains("PLAINTEXT"), "{commands}");
     }
+
+    #[test]
+    fn a_long_unbroken_word_wraps_inside_the_box() {
+        // A pasted URL wider than the box breaks onto the next line instead of running past the
+        // right edge, where the box (which scrolls only up and down) would hide the caret.
+        let (mut rt, uid) = open_with("Jonas");
+        press(&mut rt, "dm-composer-field");
+        let url = format!("https://example.com/{}", "a1b2c3d4".repeat(40));
+        type_text(&mut rt, &url);
+        for i in 1..20 {
+            rt.frame(0.3 + f64::from(i) * 0.05);
+        }
+        assert_eq!(the_box(&rt, ROOM, &uid), url);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("no element {key}"))
+                .rect
+        };
+        let (boxed, field) = (rect("dm-composer-input"), rect("dm-composer-field"));
+        // The field is as wide as the box whether or not its text fits, so the width check only
+        // guards the layout; the height is what shows the word wrapped. Unwrapped, it stays one
+        // 24-point line and the caret runs off the right edge with it.
+        assert!(
+            field[0] + field[2] <= boxed[0] + boxed[2] + 0.5,
+            "the field is no wider than the box ({field:?} in {boxed:?})"
+        );
+        assert!(
+            field[3] > 24.0 * 1.5,
+            "the word wraps onto more lines ({field:?})"
+        );
+    }
 }
 
 /// Each composer scene draws what it is for: the thread, its composer, and the state it shows.

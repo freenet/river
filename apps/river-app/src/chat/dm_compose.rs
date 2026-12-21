@@ -710,8 +710,10 @@ pub(super) fn composer(chat: &Chat, p: &Palette, k: &Kit) -> El {
         .as_ref()
         .and_then(|key| chat.dm.compose.drafts.get(key))
         .unwrap_or(&empty);
+    // A word wider than the box breaks onto the next line, so the caret stays in view.
     let mut input = rune::text_input(edit, st::MESSAGE.lh(24.0))
         .key("dm-composer-field")
+        .wrap_anywhere()
         .w_full()
         .color(p.text)
         .placeholder(placeholder, p.text_muted)
