@@ -33,7 +33,7 @@ const RELEASE_PUBKEY: [u8; 32] = [
 
 /// The oldest Freenet release this installer will install. Raise it to the current Freenet
 /// release with each River app release (see the module comment).
-pub const MIN_INSTALL_VERSION: Version = Version(0, 2, 178);
+pub const MIN_INSTALL_VERSION: Version = Version(0, 2, 179);
 
 /// The oldest running Freenet node River works with. Raise it only when River needs something
 /// a newer node provides: nodes update over hours to days, and raising it ahead of that tells
@@ -500,14 +500,17 @@ mod tests {
         assert!(tag_from_latest_redirect("https://github.com/login").is_err());
         assert!(tag_from_latest_redirect(&format!(r"{base}v\..\x")).is_err());
         // The redirect must stay in this repository.
-        assert!(tag_from_latest_redirect("https://example.com/x/releases/tag/v0.2.160").is_err());
-        assert!(tag_from_latest_redirect(&format!("{REPO}-evil/releases/tag/v0.2.160")).is_err());
-        assert!(
-            tag_from_latest_redirect(
-                "https://github.com/someone/freenet-core/releases/tag/v0.2.160"
-            )
-            .is_err()
-        );
+        for wrong_origin in [
+            format!("https://example.com/x/releases/tag/v{floor}"),
+            format!("{REPO}-evil/releases/tag/v{floor}"),
+            format!("https://github.com/someone/freenet-core/releases/tag/v{floor}"),
+        ] {
+            assert_eq!(
+                tag_from_latest_redirect(&wrong_origin).err().as_deref(),
+                Some("unexpected latest-release redirect"),
+                "{wrong_origin} must be refused as a wrong-origin redirect"
+            );
+        }
     }
 
     #[test]
