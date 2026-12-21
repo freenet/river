@@ -1641,8 +1641,7 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             .color(p.text)
             .placeholder(placeholder, p.text_muted)
             .caret(p.text, k.selection())
-            .label("Message")
-            .spellcheck(chat.spellcheck),
+            .label("Message"),
         chat,
     );
     if can_send {

@@ -4556,6 +4556,20 @@ mod tests {
             None,
             "loading is not a change"
         );
+
+        // Saved tags whose dictionaries were uninstalled remain intact without marking dirty.
+        let missing_tags = vec!["zz-NONE".to_owned()];
+        merge_pref(&path, chat::SPELLCHECK_LANGUAGES_PREF, &missing_tags).expect("written");
+        let mut uninstalled = chat::Chat::new(
+            chat::Source::Node(chat::LinkStatus::Loading),
+            vec![],
+            0,
+            0,
+            0,
+        );
+        load_spellcheck(&rune::prefs::Prefs::at(&path), &mut uninstalled);
+        assert_eq!(uninstalled.spellcheck_languages, missing_tags);
+        assert_eq!(uninstalled.take_spellcheck_languages_dirty(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

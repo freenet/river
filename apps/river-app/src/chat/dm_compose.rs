@@ -720,7 +720,6 @@ pub(super) fn composer(chat: &Chat, p: &Palette, k: &Kit) -> El {
             .placeholder(placeholder, p.text_muted)
             .caret(p.text, k.selection())
             .label("Direct message")
-            .spellcheck(chat.spellcheck)
             .disabled(!editable),
         chat,
     );

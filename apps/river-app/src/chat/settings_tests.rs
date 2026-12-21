@@ -1862,18 +1862,24 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
     let _guard = super::SpellLangGuard::acquire();
     let has_dicts = !rune::spell::available_languages().is_empty();
     let misspelling = "xyzzyq";
-    if has_dicts {
-        // On Linux rune-spell loads Hunspell dictionaries and checks words on a background thread.
-        // Warm the worker so the word is resolved before opening field menus.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    if has_dicts || cfg!(target_os = "macos") {
+        // On Linux rune-spell loads Hunspell dictionaries and checks words on a background thread;
+        // on macOS `available_languages()` is intentionally empty while NSSpellChecker checks words.
+        // Warm the worker so the probe word is resolved before opening field menus.
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if has_dicts { 5 } else { 2 });
         while rune::spell::misspelled(misspelling, None).is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "spellcheck worker did not flag {misspelling:?} within 5s"
-            );
+            if std::time::Instant::now() >= deadline {
+                assert!(
+                    !has_dicts,
+                    "spellcheck worker did not flag {misspelling:?} within 5s"
+                );
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+    let checks_words = !rune::spell::misspelled(misspelling, None).is_empty();
     fn open_field_menu(rt: &mut Runtime<RiverApp>, key: &str) -> rune::PopupMenu {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
         rt.secondary_down(x, y);
@@ -1912,7 +1918,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
     let menu = open_field_menu(&mut rt, "composer-field");
     let item = menu.find("spellcheck").expect("composer offers Spellcheck");
     assert!(item.is_checked());
-    if has_dicts {
+    if checks_words {
         assert!(
             menu.find("learn-spelling").is_some(),
             "composer checks misspelled word when spellcheck is on"
@@ -1975,7 +1981,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
         dm_menu.find("spellcheck").is_some(),
         "DM composer offers Spellcheck"
     );
-    if has_dicts {
+    if checks_words {
         assert!(
             dm_menu.find("learn-spelling").is_some(),
             "DM composer checks misspelled word"
@@ -2001,7 +2007,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
         note_menu.find("spellcheck").is_some(),
         "DM invite note offers Spellcheck"
     );
-    if has_dicts {
+    if checks_words {
         assert!(
             note_menu.find("learn-spelling").is_some(),
             "DM invite note checks misspelled word"
@@ -2035,7 +2041,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
         details_name_menu.find("spellcheck").is_some(),
         "details room name offers Spellcheck"
     );
-    if has_dicts {
+    if checks_words {
         assert!(
             details_name_menu.find("learn-spelling").is_some(),
             "details room name checks misspelled word"
@@ -2048,7 +2054,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
         details_desc_menu.find("spellcheck").is_some(),
         "details room description offers Spellcheck"
     );
-    if has_dicts {
+    if checks_words {
         assert!(
             details_desc_menu.find("learn-spelling").is_some(),
             "details room description checks misspelled word"
@@ -2066,7 +2072,7 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
         room_name_menu.find("spellcheck").is_some(),
         "create room name offers Spellcheck"
     );
-    if has_dicts {
+    if checks_words {
         assert!(
             room_name_menu.find("learn-spelling").is_some(),
             "create room name checks misspelled word"
@@ -2095,14 +2101,12 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
     );
     rt.resolve_popup(None).ok();
     settle(&mut rt);
-    if rt.find("room-nickname").is_some() {
-        assert!(
-            open_field_menu(&mut rt, "room-nickname")
-                .find("spellcheck")
-                .is_none(),
-            "join room nickname must not offer Spellcheck"
-        );
-    }
+    assert!(
+        open_field_menu(&mut rt, "join-nickname")
+            .find("spellcheck")
+            .is_none(),
+        "join room nickname must not offer Spellcheck"
+    );
 
     let mut s = connected();
     assert!(s.chat.search_chord());
@@ -2113,4 +2117,67 @@ fn prose_fields_offer_spellcheck_in_field_menu_and_non_prose_fields_do_not() {
             .is_none(),
         "search input must not offer Spellcheck"
     );
+}
+
+#[test]
+fn settings_dictionary_buttons_toggle_and_respect_disabled_state() {
+    let _guard = super::SpellLangGuard::acquire();
+    let available = rune::spell::available_languages();
+    let active = rune::spell::languages();
+    if !super::settings::show_language_buttons(&available, &active) {
+        return;
+    }
+
+    let mut s = connected();
+    s.chat.settings.open_at(Section::Appearance);
+    let mut rt = render(s, WINDOW_SIZE);
+    assert!(
+        rt.find("settings-spellcheck-languages").is_some(),
+        "dictionary button row should render when show_language_buttons is true"
+    );
+    for tag in &available {
+        assert!(
+            rt.find(&format!("settings-spellcheck-lang-{tag}"))
+                .is_some(),
+            "missing dictionary button for {tag}"
+        );
+    }
+
+    if let Some(unselected) = available.iter().find(|tag| !active.contains(tag)).cloned() {
+        press(&mut rt, &format!("settings-spellcheck-lang-{unselected}"));
+        assert!(
+            rt.state.chat.spellcheck_languages.contains(&unselected),
+            "clicking {unselected} selects it"
+        );
+        assert!(
+            rt.state.chat.take_spellcheck_languages_dirty().is_some(),
+            "clicking {unselected} marks spellcheck_languages dirty"
+        );
+        assert!(
+            rune::spell::languages().contains(&unselected),
+            "clicking {unselected} updates active rune::spell languages"
+        );
+    }
+
+    // Turning spellcheck off disables dictionary buttons so pressing one is a no-op.
+    press(&mut rt, "settings-spellcheck");
+    assert!(!rt.state.chat.spellcheck);
+    let _ = rt.state.chat.take_spellcheck_languages_dirty();
+    let before = rt.state.chat.spellcheck_languages.clone();
+    let first_tag = &available[0];
+    press(&mut rt, &format!("settings-spellcheck-lang-{first_tag}"));
+    assert_eq!(rt.state.chat.spellcheck_languages, before);
+    assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
+
+    // Turning spellcheck back on with a single active dictionary keeps that sole button disabled.
+    press(&mut rt, "settings-spellcheck");
+    let sole = available[0].clone();
+    rt.state.chat.set_spellcheck_languages(vec![sole.clone()]);
+    let _ = rt.state.chat.take_spellcheck_languages_dirty();
+    let mut rt = render(rt.state, WINDOW_SIZE);
+    if rune::spell::languages() == vec![sole.clone()] {
+        press(&mut rt, &format!("settings-spellcheck-lang-{sole}"));
+        assert_eq!(rt.state.chat.spellcheck_languages, vec![sole]);
+        assert_eq!(rt.state.chat.take_spellcheck_languages_dirty(), None);
+    }
 }

@@ -655,6 +655,8 @@ pub(super) fn toggle_spellcheck_language(current: &[String], tag: &str) -> Vec<S
 
 fn spellcheck_group(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
     let available = rune::spell::available_languages();
+    // Buttons toggle against `rune::spell::languages()` (matching Rune's field menu), so any
+    // previously saved tag whose dictionary was later uninstalled is dropped on the next toggle.
     let active = rune::spell::languages();
     let note_text = spellcheck_note_text(available.is_empty(), cfg!(target_os = "linux"));
     let toggle = setting_row(
