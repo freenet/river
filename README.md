@@ -109,37 +109,66 @@ Your rooms, your identity in each one and your direct messages are kept by the F
 computer, not in the browser. Copying the node's data folder backs up all of them at once, along
 with the data of every other Freenet app you use.
 
-| System | Data folder |
+| System | Data folder, unless you chose another |
 |---|---|
 | Linux | `~/.local/share/freenet` |
 | macOS | `~/Library/Application Support/The-Freenet-Project-Inc.Freenet` |
 | Windows | `%LOCALAPPDATA%\The Freenet Project Inc\Freenet\data` |
 
-**To back up:**
+File managers hide some of these. Paste the path into the address bar on Windows, **Go > Go to
+Folder** in the macOS Finder, or Ctrl+L in most Linux file managers.
 
-1. Stop Freenet. On macOS and Windows, choose **Quit** from the Freenet icon in the menu bar or
-   system tray. On Linux, run `freenet service stop`, or `sudo systemctl stop freenet` if
-   `/etc/systemd/system/freenet.service` exists. A copy made while Freenet is running may be damaged.
+### Stop and start Freenet
+
+Stop Freenet before you copy or replace the folder. A copy made while it runs may be damaged.
+
+| How Freenet runs | Stop | Start |
+|---|---|---|
+| With a Freenet icon in the menu bar or system tray (macOS, Windows) | **Stop** in the icon's menu | **Start** in the same menu |
+| With no icon (Linux, some Macs) | `freenet service stop` | `freenet service start` |
+| Linux, if `/etc/systemd/system/freenet.service` exists | `sudo systemctl stop freenet` | `sudo systemctl start freenet` |
+| In a terminal, started by hand | Ctrl+C in that terminal | The command you used |
+
+To check that it has stopped, reload <http://127.0.0.1:7509/>. The page must no longer open.
+
+### Back up
+
+1. Stop Freenet.
 2. Copy the whole data folder somewhere safe. It contains your private keys, so anyone who has the
    copy can post as you.
-3. Start Freenet again.
+3. Start Freenet again, unless you are moving to another computer.
 
-**To restore, or to move to another computer with the same operating system:**
+### Restore, or move to another computer
 
-1. Install Freenet on the new computer, the same version or newer, and stop it as above.
+Use the same operating system on both computers.
+
+1. Install Freenet on the new computer, the same version or newer, then stop it.
 2. Rename its data folder (add `.old`), then put your copy in its place under the original name. Do
-   not merge the two folders: each is encrypted with its own key.
+   not merge the two folders: each is encrypted with its own key. Rooms you already joined on the new
+   computer will no longer be in River, so save them first with **Back up identity**.
 3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
    Freenet does not start if they are missing. Freenet writes a new one with the default settings.
 4. Start Freenet and open River. Your rooms are in the list, with the same identities.
+5. If you moved, keep Freenet off on the old computer, where it would otherwise start again at the
+   next login. Once you have made the copy, run `freenet service disable` there (with `sudo` and
+   `--system` for the systemd case in the table). Both computers would use the same network identity,
+   and a room you join on one would not appear on the other.
 
-After a move, do not start Freenet on the old computer again. Both copies would use the same network
-identity, and a room you join on one would not appear on the other.
+If the Linux service runs as another user (`User=` in `freenet.service`), the data folder is in that
+user's home folder, and the restored files must belong to that user.
 
-To move just one room, use **Back up identity** in River and import the token on the other computer.
-That also works if you use River on a website without installing Freenet, where there is no folder to
-copy. If you moved Freenet's master key to the system keychain or a systemd credential with
-`freenet secrets`, the folder alone cannot be restored on another computer: use the tokens.
+If you moved Freenet's master key to the system keychain or a systemd credential with
+`freenet secrets`, the folder does not contain that key and is not a complete backup. Use the tokens
+below.
+
+### Move one room, or leave a website
+
+To move one room, use **Back up identity** in River and import the token on the other computer.
+
+If you use River on a website without installing Freenet, there is no folder to copy. Use **Back up
+identity** for each room. Or install Freenet on your computer, then choose **Account > Move to my
+peer** in the Freenet bar on that website, which moves every room at once.
+
 `riverctl` keeps its own rooms, separate from River's: see [its README](cli/README.md).
 
 ## Command-line client (optional)

@@ -20,7 +20,7 @@
 //! not loaded for a new one. Here the decision is made against the stored slot itself, under
 //! the storage's compare-and-swap, so it does not depend on the list.
 
-use rune::{El, col};
+use rune::{El, col, row};
 use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextArea};
 
 use super::dialog_kit::{self as dk, DialogSpec, NoticeKind, notice_text};
@@ -344,20 +344,23 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         col()
             .key("export-all-rooms")
             .w_full()
-            .gap(4.0)
+            .gap(10.0)
             .child(
                 label(ALL_ROOMS_BACKUP, st::BODY, p.text_secondary)
                     .wrap()
                     .w_full(),
             )
+            // In a row, so the button is as wide as its text.
             .child(
-                Button::new(ALL_ROOMS_BACKUP_LINK)
-                    .variant(ButtonVariant::Outline)
-                    .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
-                        let _ = tx.open_url(ALL_ROOMS_BACKUP_URL);
-                    })
-                    .build(k)
-                    .key("export-all-rooms-link"),
+                row().child(
+                    Button::new(ALL_ROOMS_BACKUP_LINK)
+                        .variant(ButtonVariant::Outline)
+                        .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
+                            let _ = tx.open_url(ALL_ROOMS_BACKUP_URL);
+                        })
+                        .build(k)
+                        .key("export-all-rooms-link"),
+                ),
             ),
     );
     let mut buttons = vec![dk::quiet_button(

@@ -7092,7 +7092,11 @@ mod tests {
             rt.find("export-warning").is_some(),
             "the warning shows with the token"
         );
-        assert!(rt.find("export-all-rooms-link").is_some());
+        press(&mut rt, "export-all-rooms-link");
+        assert_eq!(
+            rt.take_url_requests(),
+            [chat::identity_texts::ALL_ROOMS_BACKUP_URL]
+        );
         assert!(rt.find("export-intro").is_some());
         assert_eq!(board.text(), None, "nothing is copied until the user asks");
         press(&mut rt, "export-copy");
