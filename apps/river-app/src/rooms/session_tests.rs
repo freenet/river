@@ -358,6 +358,7 @@ fn loaded(slots: Vec<StoredRoom>) -> Loaded {
     Loaded {
         listed: slots.len(),
         listed_rooms: slots.iter().map(|s| s.owner_vk).collect(),
+        archive: crate::rooms::carry::Archive::Skip,
         owed: Default::default(),
         slots,
         meta: StoredRoomsMeta::default(),
@@ -10478,22 +10479,88 @@ mod rekey {
         out
     }
 
-    /// Three predecessors (newest first): the real newest registry entry plus
-    /// two synthetic older generations, so multi-generation walk tests keep
-    /// exercising skipping, silence, and error boundaries even when the live
-    /// registry has fewer than three rows.
+    /// Three synthetic predecessors (newest first), so multi-generation walk
+    /// tests keep exercising skipping, silence, and error boundaries whatever
+    /// the live registry holds. None is a real row: below the real oldest
+    /// startup generation the synthetic ones would count as archived.
     fn three_predecessors() -> Vec<crate::rooms::carry::Predecessor> {
-        let real = predecessors()[0].clone();
         let make = |version: &str, rank: u32, seed: u8| crate::rooms::carry::Predecessor {
             version: version.to_owned(),
             key: DelegateKey::new([seed; 32], CodeHash::new([seed.wrapping_add(1); 32])),
             rank,
         };
         vec![
-            crate::rooms::carry::Predecessor { rank: 2, ..real },
+            make("V42", 2, 0xA2),
             make("V41", 1, 0xA1),
             make("V40", 0, 0xA0),
         ]
+    }
+
+    /// How often the node was asked anything of `delegate`.
+    fn asks_of(node: &FakeNode, delegate: &DelegateKey) -> usize {
+        node.with(|w| {
+            w.legacy_asks
+                .iter()
+                .filter(|(_, k, _)| k == delegate)
+                .count()
+        })
+    }
+
+    /// The real registry's V41: the newest generation that is not read at every start.
+    fn newest_archived() -> DelegateKey {
+        let v41 = predecessors().iter().find(|p| p.version == "V41");
+        v41.expect("V41 is registered").key.clone()
+    }
+
+    /// A user who last opened River before December 2026: their rooms come back, and the next
+    /// start does not look again.
+    #[test]
+    fn rooms_of_an_archived_generation_come_back_once() {
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let v41 = newest_archived();
+        node.with(|w| {
+            on_network(w, &[&a]);
+            let store = legacy_store(vec![(room_storage_key(&a.vk()), a.slot())]);
+            w.legacy.insert(v41.clone(), store);
+        });
+        let done = |w: &World| w.slots.contains_key(crate::rooms::carry::ARCHIVE_DONE_KEY);
+        let session = start(&node, "archived-once", quick());
+        session.wait_rooms("the room is back", |r, _, _| names(r) == ["A"]);
+        session.wait_until("the archive is marked read", || node.with(|w| done(w)));
+        session.wait_until("the carry is over", || carrying_done(&session));
+        drop(session);
+        let asked = asks_of(&node, &v41);
+        assert!(asked > 0);
+        let session = start(&node, "archived-again", quick());
+        session.wait_rooms("still there", |r, _, s| {
+            names(r) == ["A"] && s == LinkStatus::Live
+        });
+        session.wait_until("the carry is over", || carrying_done(&session));
+        assert_eq!(asks_of(&node, &v41), asked);
+    }
+
+    /// A user who has rooms is not asked for, and gets the missing one with "Look for rooms".
+    #[test]
+    fn looking_for_older_rooms_brings_a_missing_one_back() {
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let b = TestRoom::new(2, "B", 1, &["b1"]);
+        let v41 = newest_archived();
+        node.with(|w| {
+            on_network(w, &[&a, &b]);
+            w.slots.insert(room_storage_key(&a.vk()), a.slot());
+            let store = legacy_store(vec![(room_storage_key(&b.vk()), b.slot())]);
+            w.legacy.insert(v41.clone(), store);
+        });
+        let session = start(&node, "archived-look", quick());
+        session.wait_rooms("A is shown", |r, _, s| {
+            names(r) == ["A"] && s == LinkStatus::Live
+        });
+        session.wait_until("the carry is over", || carrying_done(&session));
+        assert_eq!(asks_of(&node, &v41), 0);
+        session.act(&a, Action::LookForOlderRooms);
+        session.wait_rooms("B is back", |r, _, _| names(r) == ["A", "B"]);
     }
 
     /// The regression: a node whose current chat delegate is empty (the delegate was re-keyed

@@ -4865,7 +4865,7 @@ mod tests {
         let body = &src[src
             .rfind("pub(crate) async fn fire_legacy_migration_request() -> bool {")
             .expect("fire_legacy_migration_request must exist")..];
-        assert!(body.contains("sweep_wave_plan(LEGACY_DELEGATES.len())"));
+        assert!(body.contains("sweep_wave_plan(&asked)"));
         assert!(
             body[body.find("async fn send_sweep_generation(").unwrap()..]
                 .matches("expect_sweep_answer(wave, key_bytes);")
@@ -4970,7 +4970,7 @@ mod tests {
     #[test]
     fn the_sweep_plan_is_newest_first_bounded_and_complete() {
         for n in [0usize, 1, 3, 4, 5, 33, 64] {
-            let plan = sweep_wave_plan(n);
+            let plan = sweep_wave_plan(&(0..n).collect::<Vec<_>>());
             let flat: Vec<usize> = plan.iter().flatten().copied().collect();
             assert_eq!(flat, (0..n).rev().collect::<Vec<_>>(), "n = {n}");
             assert!(plan
@@ -10593,6 +10593,61 @@ pub fn prune_dm_state_for_room(owner_vk: ed25519_dalek::VerifyingKey, new_member
     });
 }
 
+/// The direct messages the user's identity in room `owner_vk` sent, with its
+/// archive list: the only readable copy of them, which [`prune_dm_state_for_room`]
+/// deletes. `Err` while the stored ones have not been read.
+pub(crate) async fn sent_dms_of_room(owner_vk: VerifyingKey) -> Result<OutboundDmStore, String> {
+    use crate::components::direct_messages::{HIDDEN_DM_THREADS, OUTBOUND_DMS};
+    await_outbound_dms_hydration().await;
+    if !OUTBOUND_DMS_HYDRATED.load(Ordering::Acquire) {
+        return Err("your sent direct messages have not loaded yet".into());
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::util::defer(move || {
+        let _ = tx.send(OutboundDmStore {
+            entries: OUTBOUND_DMS
+                .peek()
+                .by_token
+                .iter()
+                .filter(|((room, _, _), _)| *room == owner_vk)
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+            hidden_threads: HIDDEN_DM_THREADS
+                .peek()
+                .iter()
+                .filter(|((room, _), _)| *room == owner_vk)
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+        });
+    });
+    rx.await
+        .map_err(|_| "your sent direct messages could not be read".into())
+}
+
+/// Put back what [`sent_dms_of_room`] gave, after the switch to the identity
+/// that sent it, and store it.
+pub(crate) async fn restore_sent_dms(sent: OutboundDmStore) -> Result<(), String> {
+    use crate::components::direct_messages::HIDDEN_DM_THREADS;
+    if sent.entries.is_empty() && sent.hidden_threads.is_empty() {
+        return Ok(());
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    // `defer` is FIFO: this runs after the prune the switch queued.
+    crate::util::defer(move || {
+        hydrate_outbound_dms_cache_now(sent.entries);
+        HIDDEN_DM_THREADS.with_mut(|hidden| {
+            for entry in sent.hidden_threads {
+                if let Ok(room) = VerifyingKey::from_bytes(&entry.room_owner_vk) {
+                    hidden.entry((room, entry.peer)).or_insert(entry);
+                }
+            }
+        });
+        let _ = tx.send(());
+    });
+    rx.await.map_err(|_| "interrupted".to_owned())?;
+    save_outbound_dms_to_delegate().await
+}
+
 fn create_chat_delegate_container() -> DelegateContainer {
     let delegate_bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
     let delegate_code = DelegateCode::from(delegate_bytes.to_vec());
@@ -11985,7 +12040,15 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // meanwhile. That attempt does its own read and its own sweep; this call
     // must not start, supersede or refuse anything.
     let attempt_at_read = LOAD_ATTEMPT_GEN.load(Ordering::Relaxed);
+    // Which archived generations this node holds. Unread: the sweep asks only
+    // the startup ones, so it must not conclude anything. The load ends as
+    // failed (Retry), not as "No rooms yet", and no marker is read or written.
+    let record_read = super::freenet_api::archived_recovery::ensure_loaded().await;
+    if record_read.is_err() {
+        mark_fetch_failure_if_current(attempt_at_read);
+    }
     if !super::legacy_sweep_marker::take_fresh_sweep_request()
+        && record_read.is_ok()
         && super::legacy_sweep_marker::marker_matches_now().await
     {
         info!("Legacy sweep already found nothing for this delegate set, skipping");
@@ -12022,10 +12085,13 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // this sweep as an earlier attempt's and starts its own.
     SWEEP_RUNNING_FOR.store(attempt.wrapping_add(1), Ordering::Relaxed);
     super::legacy_sweep_marker::begin_sweep(epoch, attempt);
+    // Registry indexes, oldest first: archived generations only once they were
+    // found on this node (`freenet_api::archived_recovery`).
+    let asked = super::freenet_api::archived_recovery::asked_generations();
 
     info!(
         "Attempting to migrate data from {} legacy delegate(s)",
-        LEGACY_DELEGATES.len()
+        asked.len()
     );
 
     // freenet/river#397 Codex review 9 (P1): distinguish a TRANSPORT failure (a
@@ -12058,7 +12124,7 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // rest go out from a background task holding a load worker, so the load
     // stays `Loading` (not "No rooms yet") while older generations may still
     // answer.
-    let mut waves = sweep_wave_plan(LEGACY_DELEGATES.len()).into_iter();
+    let mut waves = sweep_wave_plan(&asked).into_iter();
     let Some(first) = waves.next() else {
         stop_sweep(epoch, false);
         return true;
@@ -12284,10 +12350,11 @@ pub(crate) fn sweep_continuation(latest: bool, attempt_current: bool) -> SweepNe
     }
 }
 
-/// The sweep's waves: generation indexes, newest first, at most
-/// [`SWEEP_WAVE_GENERATIONS`] per wave, every generation exactly once. Pure.
-pub(crate) fn sweep_wave_plan(generations: usize) -> Vec<Vec<usize>> {
-    let newest_first: Vec<usize> = (0..generations).rev().collect();
+/// The sweep's waves over `asked` (registry indexes, oldest first): newest
+/// first, at most [`SWEEP_WAVE_GENERATIONS`] per wave, every one exactly once.
+/// Pure.
+pub(crate) fn sweep_wave_plan(asked: &[usize]) -> Vec<Vec<usize>> {
+    let newest_first: Vec<usize> = asked.iter().rev().copied().collect();
     newest_first
         .chunks(SWEEP_WAVE_GENERATIONS)
         .map(<[usize]>::to_vec)

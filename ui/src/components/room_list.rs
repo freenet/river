@@ -11,6 +11,7 @@ use crate::components::app::chat_delegate::{
     retry_rooms_load, save_rooms_to_delegate, RoomsLoadState, ROOMS_LOAD_STATE,
 };
 use crate::components::app::document_title::{room_badge, RoomBadge};
+use crate::components::app::freenet_api::archived_recovery::look_again;
 use crate::components::app::freenet_api::error_report::ErrorReport;
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
 use crate::components::app::{MobileView, CREATE_ROOM_MODAL, CURRENT_ROOM, MOBILE_VIEW, ROOMS};
@@ -567,7 +568,7 @@ pub fn RoomList() -> Element {
                                 r#type: "button",
                                 "data-testid": "room-list-empty-older-rooms",
                                 class: "px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
-                                onclick: move |_| retry_rooms_load(),
+                                onclick: move |_| look_again(),
                                 span { "Look for rooms from older versions" }
                             }
                         }
@@ -591,9 +592,9 @@ pub fn RoomList() -> Element {
                                 r#type: "button",
                                 "data-testid": "room-list-empty-older-rooms",
                                 class: "mt-1 px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
-                                // Clears the "nothing found" marker and sweeps
-                                // the older delegate versions again (a Retry).
-                                onclick: move |_| retry_rooms_load(),
+                                // Asks every older delegate version on this
+                                // node, whatever an earlier look concluded.
+                                onclick: move |_| look_again(),
                                 span { "Look for rooms from older versions" }
                             }
                         }
@@ -953,6 +954,8 @@ pub fn RoomList() -> Element {
             // 2026-05-16). Hidden when empty so it doesn't clutter the
             // first-load experience.
             DmRailSection {}
+
+            crate::components::older_rooms::OlderRooms { offer_button: room_count > 0 }
 
             // Bottom actions: visible, quiet and outlined, since they are how
             // a newcomer joins a room or restores an identity.

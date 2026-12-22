@@ -416,6 +416,30 @@ fn identity_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
             .key("settings-import-id"),
         p,
     );
+    let older = setting_row(
+        "settings-older-rooms-row",
+        label("Rooms from older versions", st::BODY, p.text),
+        Some(
+            label(
+                "Look for rooms an earlier version of River left on this computer.",
+                st::SMALL,
+                p.text_muted,
+            )
+            .wrap()
+            .w_full()
+            .key("settings-older-rooms-note"),
+        ),
+        Button::new("Look for rooms")
+            .variant(ButtonVariant::Outline)
+            .disabled(!can)
+            .on_press(|s: &mut RiverApp| {
+                s.chat.close_settings();
+                s.chat.look_for_older_rooms();
+            })
+            .build(k)
+            .key("settings-older-rooms"),
+        p,
+    );
     let reason = (!can).then(|| {
         label(
             "Not available while the app shows example rooms.",
@@ -486,6 +510,7 @@ fn identity_section(chat: &super::Chat, p: &Palette, k: &Kit) -> El {
         .gap(14.0)
         .children(reason)
         .child(import)
+        .child(older)
         .child(export)
 }
 

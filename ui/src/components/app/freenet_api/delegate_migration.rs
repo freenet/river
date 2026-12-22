@@ -260,6 +260,8 @@ pub(crate) fn is_migration_bookkeeping_key(key: &[u8]) -> bool {
     is_migration_marker_key(key)
         || is_reserved_key(key)
         || key == WALK_CADENCE_KEY
+        || key == super::archived_recovery::ARCHIVED_RECORD_KEY
+        || key.starts_with(super::archived_recovery::DESKTOP_ARCHIVED_PREFIX)
         || key == TOPUP_WINDOW_KEY
         || key == SHORT_INDEX_KEY
         || key == KEY_INDEX_STORAGE_KEY
@@ -517,13 +519,25 @@ pub(crate) fn note_legacy_delegate_not_installed(key: &DelegateKey) {
     }
 }
 
+/// Forget what the node said about `keys`, before asking them again.
+pub(crate) fn forget_not_installed(keys: &[DelegateKey]) {
+    let mut known = not_installed();
+    for key in keys {
+        if let Ok(bytes) = <[u8; 32]>::try_from(key.bytes()) {
+            known.remove(&bytes);
+        }
+    }
+}
+
+/// Whether the node has said, typed, that `key` is not installed.
+pub(crate) fn was_not_installed(key: &DelegateKey) -> bool {
+    <[u8; 32]>::try_from(key.bytes()).is_ok_and(|k| not_installed().contains(&k))
+}
+
 /// Classify a probe that got no reply: not installed if the node said so (typed)
 /// since the pre-warm began, else plain silence.
 fn silent_verdict(predecessor: &DelegateKey) -> Prewarmed {
-    let typed_missing = <[u8; 32]>::try_from(predecessor.bytes())
-        .map(|k| not_installed().contains(&k))
-        .unwrap_or(false);
-    if typed_missing {
+    if was_not_installed(predecessor) {
         Prewarmed::NotInstalled
     } else {
         Prewarmed::Silent
@@ -1053,6 +1067,9 @@ pub(crate) enum RecoveredItem {
     /// The viewer's avatar colour seed (`crate::avatar_salt`). Carried to
     /// the successor so palettes survive a re-key; the earliest seed wins.
     AvatarSeed(crate::avatar_salt::AvatarSeedRecord),
+    /// An identity the user replaced with an older one, or the messages sent
+    /// under it (`archived_recovery::is_kept_key`): carried unchanged.
+    KeptIdentity,
     /// Migration bookkeeping (this module's markers, the crate's journal, the
     /// cadence counter: a future predecessor's store carries them) — never
     /// imported, never a failure. `fetch_secrets` already withholds them.
@@ -1093,6 +1110,9 @@ pub(crate) fn classify_recovered(key: &[u8], value: &[u8]) -> RecoveredItem {
             Ok(slot) => RecoveredItem::Room(vk, slot),
             Err(e) => RecoveredItem::Undecodable("room slot", e.to_string()),
         };
+    }
+    if super::archived_recovery::is_kept_key(key) {
+        return RecoveredItem::KeptIdentity;
     }
     if key == crate::avatar_salt::AVATAR_SEED_STORAGE_KEY {
         // A seed that does not decode is skipped, not rejected: a permanent
@@ -1327,6 +1347,7 @@ impl RiverImportSeam for LiveImportSeam {
                     chat_delegate::mark_room_rejoined(vk);
                 }
             }
+            super::archived_recovery::refresh_offers();
             let _ = tx.send(result);
         });
         rx.await
@@ -1810,7 +1831,7 @@ pub(crate) fn read_marker_pair(done: Option<&[u8]>, wip: Option<&[u8]>) -> Optio
 /// Store `value` under `key` on the CURRENT delegate (`successor`) and await the
 /// delegate's acknowledgement. `Err` on a refusal, a mismatched reply, or
 /// silence: a store is durable only once the delegate says so.
-async fn put_current<C: RiverDelegateChannel>(
+pub(crate) async fn put_current<C: RiverDelegateChannel>(
     channel: &C,
     successor: &DelegateKey,
     key: Vec<u8>,
@@ -1841,7 +1862,7 @@ async fn put_current<C: RiverDelegateChannel>(
 /// GET `key` from the CURRENT delegate. Three-way: the value, a definitive
 /// absence, or `Err` for silence, a transport fault or a mismatched reply —
 /// never `Ok(None)` for a read that did not establish an answer.
-async fn get_current<C: RiverDelegateChannel>(
+pub(crate) async fn get_current<C: RiverDelegateChannel>(
     channel: &C,
     successor: &DelegateKey,
     key: Vec<u8>,
@@ -1969,6 +1990,27 @@ impl<C: RiverDelegateChannel, S: RiverImportSeam> SuccessorSecretsIo
                     self.found_seed = Some(record);
                 }
                 ItemWrite::AlreadyAuthoritative
+            }
+            // The key names the room and the identity, so a copy the successor
+            // already holds is the same identity: never overwritten.
+            RecoveredItem::KeptIdentity => {
+                match get_current(self.channel, &self.successor, item.key.to_vec()).await {
+                    Ok(Some(_)) => ItemWrite::AlreadyAuthoritative,
+                    Ok(None) => {
+                        match put_current(
+                            self.channel,
+                            &self.successor,
+                            item.key.to_vec(),
+                            item.value,
+                        )
+                        .await
+                        {
+                            Ok(()) => ItemWrite::Written,
+                            Err(e) => ItemWrite::retryable(e),
+                        }
+                    }
+                    Err(e) => ItemWrite::retryable(e),
+                }
             }
             // Never imported, never a failure: the successor's state stands.
             RecoveredItem::MigrationMarker | RecoveredItem::Unrecognized => {
@@ -4410,6 +4452,34 @@ mod tests {
             .with_delegate(&pred_key(1), DelegateSim::default())
             .with_delegate(&pred_key(2), gen2)
             .with_delegate(&successor_key(), successor)
+    }
+
+    /// A re-key carries an identity the user set aside, and its messages: the
+    /// successor's own copy stands, and a missing one is written.
+    #[test]
+    fn a_kept_identity_is_carried_to_the_successor() {
+        use super::super::archived_recovery::{kept_dms_key, kept_identity_key};
+        let vk = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        for key in [kept_identity_key(&vk, &vk), kept_dms_key(&vk, &vk)] {
+            for (held, want) in [
+                (None, b"old".to_vec()),
+                (Some(b"new".to_vec()), b"new".to_vec()),
+            ] {
+                let mut gen2 = DelegateSim::default();
+                gen2.store.insert(key.clone(), b"old".to_vec());
+                let mut successor = DelegateSim::default();
+                if let Some(held) = held {
+                    successor.store.insert(key.clone(), held);
+                }
+                let channel = MockChannel::default()
+                    .with_delegate(&pred_key(0), DelegateSim::default())
+                    .with_delegate(&pred_key(1), DelegateSim::default())
+                    .with_delegate(&pred_key(2), gen2)
+                    .with_delegate(&successor_key(), successor);
+                walk_and_carry(&channel);
+                assert_eq!(channel.stored(&successor_key(), &key), Some(want));
+            }
+        }
     }
 
     /// The avatar seed is the one key the walk copies that is not room

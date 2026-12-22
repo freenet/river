@@ -721,9 +721,17 @@ impl Task {
                 self.step = Step::Slot;
             } else if c.walked() {
                 self.step = Step::Done;
-                if c.stopped.is_some() || c.held() > 0 {
+                if c.stopped.is_some() || c.held() > 0 || c.left_in_old_form().is_some() {
                     let why = carry_failure(c);
                     self.fail(why, true);
+                } else if c.asked_in_vain() {
+                    self.fail(
+                        "No earlier version of River has rooms on this computer that are missing \
+                         from your list. To get back an earlier identity in a room you already \
+                         have, open River in your browser and choose “Look for rooms from older \
+                         versions”.",
+                        false,
+                    );
                 }
             }
             return;
@@ -1046,10 +1054,17 @@ impl Work {
     }
 
     /// Carry rooms over from earlier chat delegates ([`super::carry`]), unless that is under way.
-    pub fn carry(&mut self, carry: Carry) {
+    pub fn carry(&mut self, mut carry: Carry) {
         if self.tasks.iter().any(|t| t.is_carry() && t.running()) {
             return;
         }
+        // One that failed is done again by this one, with what it still had to undo.
+        for task in &mut self.tasks {
+            if let Kind::Carry(earlier) = &mut task.kind {
+                carry.take_unranks(earlier);
+            }
+        }
+        self.tasks.retain(|t| !t.is_carry());
         self.push(Kind::Carry(Box::new(carry)), Step::Walk);
     }
 
@@ -2867,8 +2882,15 @@ fn carry_failure(c: &Carry) -> String {
         (1, Some(why)) => format!("1 room from an earlier version can't be read ({why}). "),
         (n, Some(why)) => format!("{n} rooms from an earlier version can't be read ({why}, ...). "),
     };
+    let old_form = match c.left_in_old_form() {
+        Some(version) => format!(
+            "An earlier version ({version}) has rooms stored in a form only River in the browser can \
+             bring back. "
+        ),
+        None => String::new(),
+    };
     format!(
-        "{carried}{stopped}{held}What helps: open River in your browser once on this computer's \
+        "{carried}{stopped}{held}{old_form}What helps: open River in your browser once on this computer's \
          Freenet (it can carry these rooms over), then Try again here."
     )
 }

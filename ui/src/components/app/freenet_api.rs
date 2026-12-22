@@ -3,6 +3,7 @@
 //! Handles WebSocket communication with Freenet network, manages room subscriptions,
 //! and processes state updates.
 
+pub mod archived_recovery;
 pub mod backward_probe;
 pub mod connection_manager;
 pub mod connection_watchdog;

@@ -10,6 +10,7 @@ pub mod invite_click_interceptor;
 pub(crate) mod loading_dots;
 pub mod members;
 pub mod mention_click_interceptor;
+pub(crate) mod older_rooms;
 pub mod room_list;
 pub mod scroll_to_latest;
 pub mod toast;

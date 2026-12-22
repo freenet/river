@@ -44,11 +44,13 @@ use dioxus::prelude::*;
 use freenet_migrate::{DelegateLineageEntry, JournalStatus};
 use freenet_stdlib::prelude::DelegateKey;
 
+#[cfg(test)]
+use super::delegate_migration::river_delegate_lineage;
 use super::delegate_migration::{
     begin_with, carry_found_seed_with, log_migration_report, note_sweep_import_with,
-    read_walk_cadence, river_delegate_lineage, store_walk_cadence, top_up_in_window_with,
-    walk_with, LiveImportSeam, NodeDelegateChannel, RiverDelegateChannel, RiverImportSeam,
-    SweepWrite, TopUpOutcome, TopUpWindow,
+    read_walk_cadence, store_walk_cadence, top_up_in_window_with, walk_with, LiveImportSeam,
+    NodeDelegateChannel, RiverDelegateChannel, RiverImportSeam, SweepWrite, TopUpOutcome,
+    TopUpWindow,
 };
 use crate::components::app::chat_delegate;
 
@@ -133,10 +135,13 @@ fn session() -> std::sync::MutexGuard<'static, JournalSession> {
 static JOURNAL_OPS: LazyLock<futures::lock::Mutex<()>> =
     LazyLock::new(|| futures::lock::Mutex::new(()));
 
-/// The lineage every journal operation is given: the generated legacy registry,
-/// oldest first, generation = registry index (the sweep's merge-rank scale).
-static LINEAGE: LazyLock<Vec<DelegateLineageEntry>> =
-    LazyLock::new(|| river_delegate_lineage(chat_delegate::legacy_delegate_pairs()));
+/// The lineage every journal operation is given: the registered generations this
+/// node is asked about (`archived_recovery`), oldest first, generation =
+/// registry index (the sweep's merge-rank scale). Not a constant: finding an
+/// archived generation on this node adds it.
+fn lineage() -> Vec<DelegateLineageEntry> {
+    super::archived_recovery::asked_lineage()
+}
 
 /// The user chose to import an identity despite a journal that does not read
 /// clean (see [`import_gate`]). Per page load, never stored.
@@ -221,8 +226,8 @@ pub(crate) fn walk_may_restore_rooms(s: &JournalSession) -> bool {
 /// through the same version counter a real walk bumps (freenet/river#802).
 #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
 pub(crate) fn test_set_walk_restoring(on: bool) {
-    let status = freenet_migrate::MigrationJournal::new_pending(&LINEAGE).status(
-        &LINEAGE,
+    let status = freenet_migrate::MigrationJournal::new_pending(&lineage()).status(
+        &lineage(),
         &freenet_migrate::JournalBinding::new(&super::delegate_migration::river_secret_policy(), 0),
     );
     update_session(move |s| {
@@ -569,6 +574,8 @@ static LOAD_ARMED: AtomicBool = AtomicBool::new(false);
 /// calls for it. Called once the current delegate has answered its room
 /// listing, so it exists on the node. Idempotent within a page load.
 pub(crate) fn start_journal_load() {
+    // Before the once-per-page guard: a run that failed is tried again here.
+    super::archived_recovery::on_load_begun();
     if LOAD_ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -617,7 +624,7 @@ pub(crate) fn start_journal_load() {
         // walk (which the #761 cadence may be skipping this load).
         let plan = load_plan(
             decision,
-            LINEAGE
+            lineage()
                 .iter()
                 .max_by_key(|e| e.generation)
                 .is_some_and(|newest| newest_resolved(&status, newest)),
@@ -634,6 +641,19 @@ pub(crate) fn start_journal_load() {
     });
 }
 
+/// [`walk_may_restore_rooms`] of this page load.
+pub(crate) fn walk_may_restore_rooms_now() -> bool {
+    walk_may_restore_rooms(&session())
+}
+
+/// The lineage changed (an archived generation was found on this node) or the
+/// user asked to look again: the next load attempt runs `begin` again, with a
+/// fresh walk budget.
+pub(crate) fn rearm_for_new_lineage() {
+    WALKS_THIS_LOAD.store(0, Ordering::Relaxed);
+    LOAD_ARMED.store(false, Ordering::Relaxed);
+}
+
 /// Run `begin` under the journal lock and record its answer. `None` on failure.
 async fn begin_locked() -> Option<JournalStatus> {
     let _ops = JOURNAL_OPS.lock().await;
@@ -642,10 +662,17 @@ async fn begin_locked() -> Option<JournalStatus> {
 
 /// `begin` with the journal lock already held.
 async fn begin_unlocked() -> Option<JournalStatus> {
+    // Which archived generations this node holds decides the lineage. Beginning
+    // without knowing would report an interrupted import from one as complete.
+    if let Err(e) = super::archived_recovery::ensure_loaded().await {
+        warn!("migration journal: begin failed (the archived-generation record is unread: {e})");
+        update_session(JournalSession::on_begin_err);
+        return None;
+    }
     let result = begin_with(
         &NodeDelegateChannel,
         chat_delegate::current_delegate_key(),
-        &LINEAGE,
+        &lineage(),
     )
     .await;
     match result {
@@ -711,7 +738,7 @@ pub(crate) async fn gate_sweep_import(responding: &DelegateKey, items: Option<u3
         note_sweep_import_with(
             &NodeDelegateChannel,
             chat_delegate::current_delegate_key(),
-            &LINEAGE,
+            &lineage(),
             responding.bytes(),
             items,
         )
@@ -985,7 +1012,7 @@ async fn run_work_locked(attempt: u32, work: DriverWork) {
         &NodeDelegateChannel,
         || LiveImportSeam::new(attempt),
         chat_delegate::current_delegate_key(),
-        &LINEAGE,
+        &lineage(),
         work,
         |seed| {
             crate::util::safe_spawn_local(async move {
