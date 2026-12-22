@@ -603,10 +603,7 @@ impl SwitchIo for FakeSwitch {
         Ok(self.store.borrow().get(&key).cloned())
     }
     async fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
-        let empty = cbor(&OutboundDmStore::default()).unwrap();
-        self.step(if key.starts_with(KEPT_DMS_PREFIX) && value == empty {
-            "clear dms"
-        } else if key.starts_with(KEPT_DMS_PREFIX) {
+        self.step(if key.starts_with(KEPT_DMS_PREFIX) {
             "keep dms"
         } else {
             "keep identity"
@@ -730,8 +727,7 @@ fn sent_messages_survive_a_switch_back_that_could_not_restore_them() {
     assert_eq!(io.kept_texts(1), ["from new"]);
     io.switch(1).unwrap();
     assert_eq!(io.texts(), ["from new"]);
-    // Shown again, so deleting one there deletes the only copy.
-    assert!(io.kept_texts(1).is_empty());
+    assert_eq!(io.kept_texts(1), ["from new"]);
 }
 
 /// The switch was not saved, the messages were set aside, and the user reloads
@@ -744,7 +740,10 @@ fn messages_kept_under_the_identity_in_use_are_shown_again() {
     let io = io.failing("");
     block_on(restore_stranded(&io, vk(OWNER)));
     assert_eq!(io.texts(), ["from new"]);
-    assert!(io.kept_texts(1).is_empty());
+    // The next load finds nothing missing, and stores nothing.
+    let io = io.failing("");
+    block_on(restore_stranded(&io, vk(OWNER)));
+    assert_eq!(*io.log.borrow(), ["get", "read dms"]);
 }
 
 /// The offer can still show after the user imported that identity by hand, or

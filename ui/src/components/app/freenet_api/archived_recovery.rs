@@ -280,6 +280,9 @@ struct State {
     desktop_carried: bool,
     /// Whether the first list of this page load named no stored rooms.
     listed_no_rooms: Option<bool>,
+    /// The current delegate holds messages set aside by a switch, so a switch
+    /// may have been cut short.
+    listed_kept: bool,
     /// Identities replaced earlier, as stored under [`KEPT_IDENTITY_PREFIX`].
     kept: Vec<(VerifyingKey, RoomData)>,
 }
@@ -340,9 +343,11 @@ pub(crate) async fn ensure_loaded() -> Result<(), String> {
 pub(crate) fn note_listed(keys: &[ChatDelegateKey]) {
     let any = |prefix: &[u8]| keys.iter().any(|k| k.as_bytes().starts_with(prefix));
     let desktop = any(DESKTOP_ARCHIVED_PREFIX);
+    let kept = any(KEPT_DMS_PREFIX);
     let no_rooms = !any(b"room:") && !any(b"rooms_data");
     with_state(|s| {
         s.desktop_carried |= desktop;
+        s.listed_kept |= kept;
         s.listed_no_rooms.get_or_insert(no_rooms);
     });
 }
@@ -762,9 +767,11 @@ async fn run() {
         let forced = with_state(|s| std::mem::take(&mut s.forced));
         let mut outcome = Outcome::Failed;
         if ensure_loaded().await.is_ok() {
-            let (asked, review) =
-                with_state(|s| (s.asked, s.record.as_ref().is_some_and(|r| r.review)));
-            if forced || (review && !asked) {
+            let (asked, review, kept) = with_state(|s| {
+                let review = s.record.as_ref().is_some_and(|r| r.review);
+                (s.asked, review, s.listed_kept)
+            });
+            if forced || ((review || kept) && !asked) {
                 load_kept_identities().await;
                 crate::util::defer(refresh_offers);
             }
@@ -1105,11 +1112,14 @@ pub(crate) async fn switch_with<IO: SwitchIo>(
     let still_kept = kept_dms(io, &owner, &current_identity)
         .await
         .map_err(unchanged)?;
+    let mut to_keep = sent;
+    let missing = missing_dms(&to_keep, still_kept);
+    to_keep.entries.extend(missing.entries);
     let replaced = crate::components::members::identity_copy(&current);
     let slot = cbor(&RoomSlot::Present(Box::new(replaced.clone()))).map_err(unchanged)?;
     io.put(
         kept_dms_key(&owner, &current_identity),
-        cbor(&join_dms(sent, still_kept)).map_err(unchanged)?,
+        cbor(&to_keep).map_err(unchanged)?,
     )
     .await
     .map_err(unchanged)?;
@@ -1117,15 +1127,13 @@ pub(crate) async fn switch_with<IO: SwitchIo>(
         .await
         .map_err(unchanged)?;
     io.adopt(current_identity, old).await?;
-    let any = !to_restore.entries.is_empty() || !to_restore.hidden_threads.is_empty();
+    // The kept copy stays: were it cleared, a room save or a second client that
+    // puts the other identity back would take the last readable copy with it.
     let restored = io.restore_dms(to_restore).await;
     io.save_rooms().await.map_err(not_saved)?;
-    match restored {
-        // In the ordinary store again, where deleting one must delete it.
-        Ok(()) if any => clear_kept_dms(io, &owner, &identity).await,
-        Ok(()) => {}
-        // Left under the kept key: `restore_stranded_dms` or a later switch.
-        Err(e) => warn!("archived generations: could not restore sent direct messages ({e})"),
+    if let Err(e) = restored {
+        // `restore_stranded_dms` tries again on the next load.
+        warn!("archived generations: could not restore sent direct messages ({e})");
     }
     Ok(Some(replaced))
 }
@@ -1141,33 +1149,20 @@ async fn kept_dms<IO: SwitchIo>(
     }
 }
 
-/// Lost, this costs a repeated restore.
-async fn clear_kept_dms<IO: SwitchIo>(io: &IO, owner: &VerifyingKey, identity: &VerifyingKey) {
-    if let Ok(empty) = cbor(&OutboundDmStore::default()) {
-        let _ = io.put(kept_dms_key(owner, identity), empty).await;
+/// The messages only `kept` has. Its archived threads are not compared: the
+/// user may have opened one again since.
+fn missing_dms(live: &OutboundDmStore, kept: OutboundDmStore) -> OutboundDmStore {
+    let id = |e: &river_core::chat_delegate::OutboundDmEntry| {
+        (e.room_owner_vk, e.recipient, e.purge_token)
+    };
+    OutboundDmStore {
+        entries: kept
+            .entries
+            .into_iter()
+            .filter(|k| !live.entries.iter().any(|l| id(l) == id(k)))
+            .collect(),
+        hidden_threads: vec![],
     }
-}
-
-/// `live` and what only `kept` has.
-fn join_dms(mut live: OutboundDmStore, kept: OutboundDmStore) -> OutboundDmStore {
-    for entry in kept.entries {
-        let same = |e: &river_core::chat_delegate::OutboundDmEntry| {
-            (e.room_owner_vk, e.recipient, e.purge_token)
-                == (entry.room_owner_vk, entry.recipient, entry.purge_token)
-        };
-        if !live.entries.iter().any(same) {
-            live.entries.push(entry);
-        }
-    }
-    for thread in kept.hidden_threads {
-        let same = |t: &river_core::chat_delegate::HiddenDmThreadEntry| {
-            (t.room_owner_vk, t.peer) == (thread.room_owner_vk, thread.peer)
-        };
-        if !live.hidden_threads.iter().any(same) {
-            live.hidden_threads.push(thread);
-        }
-    }
-    live
 }
 
 /// Show again the sent messages kept under the identity a room uses NOW: a
@@ -1180,12 +1175,15 @@ pub(crate) async fn restore_stranded<IO: SwitchIo>(io: &IO, owner: VerifyingKey)
         return;
     };
     // The stored ones are read first, or restoring would replace them.
-    if kept.entries.is_empty() && kept.hidden_threads.is_empty() || io.sent_dms().await.is_err() {
+    let Ok(live) = io.sent_dms().await else {
+        return;
+    };
+    let missing = missing_dms(&live, kept);
+    if missing.entries.is_empty() {
         return;
     }
-    match io.restore_dms(kept).await {
-        Ok(()) => clear_kept_dms(io, &owner, &identity).await,
-        Err(e) => warn!("archived generations: could not restore sent direct messages ({e})"),
+    if let Err(e) = io.restore_dms(missing).await {
+        warn!("archived generations: could not restore sent direct messages ({e})");
     }
 }
 
@@ -1276,6 +1274,8 @@ async fn switch_live(owner: VerifyingKey, identity: VerifyingKey) -> Result<(), 
     });
     let Some(replaced) = switch_with(&LiveSwitch(owner), owner, old).await? else {
         crate::util::defer(refresh_after_decision);
+        // The first press may have failed before this.
+        read_active_again();
         return Ok(());
     };
     let replaced_identity = replaced.self_verifying_key();
