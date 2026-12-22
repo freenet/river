@@ -275,6 +275,43 @@ fn the_rail_lists_the_thread_and_a_press_opens_it_in_the_main_pane() {
     assert!(rt.find("composer").is_none());
 }
 
+/// Direct messages, and an invitation's note, are in the softened dark message colour; the
+/// names beside them keep the brighter one.
+#[test]
+fn direct_message_text_is_softer_than_names_in_the_dark_theme() {
+    let mut f = conversation();
+    f.compose(PEER, ME, T0 + 7200, &invite("come and join us"));
+    let mut rt = app();
+    give(&mut rt, f.snapshot(true));
+    press(&mut rt, &row_key());
+    // The last match: the rail previews some of the same words before the thread.
+    let color_of = |text: &str| {
+        rt.elements()
+            .into_iter()
+            .rfind(|e| e.text.as_deref().is_some_and(|t| t.contains(text)))
+            .and_then(|e| e.text_color)
+            .unwrap_or_else(|| panic!("{text:?} is drawn"))
+    };
+    let message = rune::color::hex("#d4d4d8").unwrap();
+    for text in [
+        "first from the peer",
+        "my answer",
+        "last from the peer",
+        "come and join us",
+    ] {
+        assert_eq!(color_of(text), message, "{text}");
+    }
+    let bright = rune::color::hex("#f0f0f2").unwrap();
+    let size = super::style::NAME.size;
+    for name in ["Priya", "Invitation"] {
+        let named = rt.elements().into_iter().rfind(|e| {
+            e.text.as_deref() == Some(name) && e.text_style.as_ref().is_some_and(|t| t.size == size)
+        });
+        let color = named.and_then(|e| e.text_color);
+        assert_eq!(color, Some(bright), "{name}");
+    }
+}
+
 #[test]
 fn back_and_escape_return_to_the_room_and_a_dialog_takes_escape_first() {
     let mut rt = app();

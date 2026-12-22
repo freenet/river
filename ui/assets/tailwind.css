@@ -45,6 +45,11 @@
   --color-border: #e0e0e4;
   --color-border-hover: #d0d0d4;
   --color-text: #1a1a1a;
+  /* The text of room messages and DMs. Its own token because the dark theme
+     softens it (full-strength text glares there) and nothing else. The desktop
+     app copies both values (`Palette::message` in apps/river-app). Pinned by
+     message-contrast.spec.ts. */
+  --color-text-message: #1a1a1a;
   --color-text-muted: #6b6b6b;
   --color-text-quote: #5c5c5c;
   --color-text-inverse: #ffffff;
@@ -99,6 +104,7 @@
     --color-border: #2a2a2e;
     --color-border-hover: #3a3a3e;
     --color-text: #f0f0f2;
+    --color-text-message: #d4d4d8;
     --color-text-muted: #9a9a9e;
     --color-text-quote: #b4b4b9;
     --color-text-inverse: #1a1a1a;
@@ -135,6 +141,7 @@
 @utility bg-error-bg { background-color: var(--color-error-bg); }
 
 @utility text-text { color: var(--color-text); }
+@utility text-text-message { color: var(--color-text-message); }
 @utility text-text-muted { color: var(--color-text-muted); }
 @utility text-text-quote { color: var(--color-text-quote); }
 @utility text-text-secondary { color: var(--color-text-secondary); }

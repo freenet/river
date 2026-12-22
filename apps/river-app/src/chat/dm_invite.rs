@@ -333,7 +333,7 @@ pub(super) fn card(
             col()
                 .key(format!("dm-invite-note-{key}"))
                 .w_full()
-                .child(plain(note.to_owned(), p.text)),
+                .child(plain(note.to_owned(), p.message)),
         );
     }
     let Some((_, target)) = received else {

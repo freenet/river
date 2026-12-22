@@ -1550,7 +1550,7 @@ pub(super) fn message_body(m: &Message, p: &Palette, k: &Kit) -> El {
     let mut body = rune::rich(content, spans)
         .key(super::message_copy::BODY_KEY)
         .font(st::MESSAGE)
-        .color(p.text)
+        .color(p.message)
         .w_full()
         .max_w(BODY_MAX_W)
         .selectable(true);
@@ -1573,7 +1573,7 @@ fn markdown_body(m: &Message, p: &Palette, k: &Kit) -> Option<El> {
         &m.md,
         true,
         st::MESSAGE,
-        p.text,
+        p.message,
         format!("md-{}", m.key),
         p,
         k,

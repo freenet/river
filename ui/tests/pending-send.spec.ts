@@ -1,5 +1,5 @@
 import { test, expect, Locator, Page } from "@playwright/test";
-import { chips, clickFooter, committedRow, openInlinePicker, openOwnMessageEdit, openRoomWithComposer, openRoomWithTarget, press, reactionChoices, reactTo, selectListedRoom, sendCommitted, settle, submitMessage } from "./example-room";
+import { chips, clickFooter, colourOf, committedRow, openInlinePicker, openOwnMessageEdit, openRoomWithComposer, openRoomWithTarget, press, reactionChoices, reactTo, resolveColor, selectListedRoom, sendCommitted, settle, submitMessage } from "./example-room";
 import { callRiverTest } from "./river-test";
 
 // An own message is signed by the chat delegate, which can take seconds. The
@@ -323,6 +323,10 @@ async function expectFailedNotice(page: Page, text: string, reply: string | null
   const notice = failedNotice(page);
   await expect(notice, "the failed send is shown beside the notice").toBeVisible();
   await expect(notice.getByTestId("failed-send-text")).toHaveText(text);
+  // In the message colour, which differs from other text in the dark theme only.
+  await page.emulateMedia({ colorScheme: "dark" });
+  expect(await colourOf(notice.getByTestId("failed-send-text"))).toEqual(await resolveColor(page, "var(--color-text-message)"));
+  await page.emulateMedia({ colorScheme: null });
   if (reply === null) {
     await expect(notice.getByTestId("failed-send-reply")).toHaveCount(0);
   } else {

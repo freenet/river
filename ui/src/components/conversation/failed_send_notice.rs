@@ -97,7 +97,7 @@ pub fn FailedSendNotice(
                     }
                     p {
                         "data-testid": "failed-send-text",
-                        class: "max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] select-text text-text",
+                        class: "max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] select-text text-text-message",
                         "{row.text}"
                     }
                     div { class: "mt-2 flex items-start gap-3",

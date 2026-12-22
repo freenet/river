@@ -5533,7 +5533,7 @@ fn MessageGroupComponent(
                                                     class: if held_state.is_some() {
                                                         "msg-body text-[15px] leading-[22px] text-text-muted max-w-[76ch]"
                                                     } else {
-                                                        "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]"
+                                                        "msg-body text-[15px] leading-[22px] text-text-message max-w-[76ch]"
                                                     },
                                                     div {
                                                         class: "prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere]",
