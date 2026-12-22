@@ -377,6 +377,8 @@ pub(crate) fn mention_member(url: &str) -> Option<&str> {
 fn style(p: &Palette, k: &Kit, font: rune::tok::TextStyle, color: Color) -> MarkdownStyle {
     MarkdownStyle::from_kit(k)
         .text(color)
+        // The kit gives a table's header row a colour of its own unless told otherwise.
+        .table_header_text(color)
         .muted(p.text_muted)
         .link(p.accent)
         .link_underline(p.accent_line)

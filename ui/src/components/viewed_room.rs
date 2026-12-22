@@ -877,7 +877,7 @@ fn PublicRoomView(
                                 span { class: "text-xs text-text-muted", "{line.when}" }
                             }
                             div {
-                                class: "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]",
+                                class: "msg-body text-[15px] leading-[22px] text-text-message max-w-[76ch]",
                                 // As in the joined room: paragraph and link styles, and a long
                                 // URL breaks instead of leaving the column.
                                 div {
@@ -898,7 +898,7 @@ fn PublicRoomView(
                         }
                         div { class: "msg-content relative min-w-0",
                             div { class: "text-xs text-text-muted mb-0.5", "You, waiting to join" }
-                            div { class: "msg-body text-[15px] leading-[22px] text-text whitespace-pre-wrap break-words", "{text}" }
+                            div { class: "msg-body text-[15px] leading-[22px] text-text-message whitespace-pre-wrap break-words", "{text}" }
                             // The delay, said once and quietly.
                             div {
                                 class: "mt-0.5 text-xs text-text-muted",

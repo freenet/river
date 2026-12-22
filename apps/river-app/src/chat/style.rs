@@ -29,6 +29,8 @@ pub struct Palette {
     /// Over the conversation behind a panel that covers it.
     pub scrim: Color,
     pub text: Color,
+    /// The text of room messages and direct messages: softer than `text` in the dark theme.
+    pub message: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
     pub quote: Color,
@@ -175,6 +177,7 @@ fn dark() -> Palette {
             a: 0.5,
         },
         text: hex("#f0f0f2"),
+        message: hex("#d4d4d8"),
         text_secondary: hex("#b4b4bb"),
         text_muted: hex("#9a9a9e"),
         quote: hex("#b4b4b9"),
@@ -231,8 +234,9 @@ fn light() -> Palette {
             b: 0.0,
             a: 0.35,
         },
-        // --color-text, -text-secondary, -text-muted, -text-quote
+        // --color-text, -text-message, -text-secondary, -text-muted, -text-quote
         text: hex("#1a1a1a"),
+        message: hex("#1a1a1a"),
         text_secondary: hex("#484850"),
         text_muted: hex("#6b6b6b"),
         quote: hex("#5c5c5c"),
@@ -317,9 +321,11 @@ mod tests {
         assert_eq!(l.bg, rune::color::hex("#ffffff").unwrap());
         assert_eq!(l.rail, rune::color::hex("#f4f4f6").unwrap());
         assert_eq!(l.text, rune::color::hex("#1a1a1a").unwrap());
+        assert_eq!(l.message, l.text);
         assert_eq!(l.warning_text, rune::color::hex("#8a5800").unwrap());
         assert_eq!(d.bg, rune::color::hex("#141416").unwrap());
         assert_eq!(d.text, rune::color::hex("#f0f0f2").unwrap());
+        assert_eq!(d.message, rune::color::hex("#d4d4d8").unwrap());
     }
 
     #[test]
@@ -329,6 +335,7 @@ mod tests {
             let min = 4.5;
             for (name, fg) in [
                 ("text", p.text),
+                ("message", p.message),
                 ("text_secondary", p.text_secondary),
                 ("text_muted", p.text_muted),
                 ("quote", p.quote),
@@ -354,6 +361,8 @@ mod tests {
                 ("danger on danger_bg", p.danger, p.danger_bg),
                 ("accent on accent_soft", p.accent, p.accent_soft),
                 ("accent on own_row", p.accent, p.own_row),
+                ("message on own_row", p.message, p.own_row),
+                ("message on own_row_hover", p.message, p.own_row_hover),
             ] {
                 let c = contrast(fg, bg);
                 assert!(c >= min, "dark={dark}: {name} is {c:.2}:1");

@@ -7941,6 +7941,102 @@ fn a_large_dm_thread_virtualizes_and_updates_invite_cards_live() {
     );
 }
 
+/// The dark theme softens message text (#d4d4d8) and keeps names and other text at #f0f0f2; the
+/// light theme draws both the same.
+#[test]
+fn message_text_is_softer_than_names_in_the_dark_theme_only() {
+    use super::style::Mode;
+    struct RestoreDark;
+    impl Drop for RestoreDark {
+        fn drop(&mut self) {
+            super::style::set_dark(true);
+        }
+    }
+    let _restore_dark = RestoreDark;
+    let mut rt = node_rooms(|rooms| {
+        let r = &mut rooms[0];
+        let template = r.messages.last().unwrap().clone();
+        let other = r.members.iter().find(|m| m.id != r.me).unwrap().id;
+        r.messages.clear();
+        r.joins.clear();
+        for (i, (author, text, md)) in [
+            (other, "plain from them", ""),
+            (r.me, "plain from me", ""),
+            (other, "marked from them", "marked from **them**"),
+            (r.me, "marked from me", "marked from **me**"),
+            (other, "a table", "| table header |\n|---|\n| table cell |"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut m = template.clone();
+            m.key = format!("soft-{i}");
+            m.id = template.id + 1 + i as u32;
+            m.author = author;
+            m.time = template.time + i as u32;
+            m.text = text.into();
+            m.md = md.into();
+            m.reactions.clear();
+            m.reply_to = None;
+            r.messages.push(m);
+        }
+    });
+    let color_of = |rt: &Runtime<RiverApp>, text: &str| {
+        let found: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.text.as_deref() == Some(text))
+            .map(|e| e.text_color.expect("text has a colour"))
+            .collect();
+        assert_eq!(found.len(), 1, "{text:?} is drawn once");
+        found[0]
+    };
+    let other_name = {
+        let r = rt.state.chat.room().unwrap();
+        r.members
+            .iter()
+            .find(|m| m.id != r.me)
+            .unwrap()
+            .nickname
+            .clone()
+    };
+    for (mode, message, name) in [
+        (Mode::Dark, "#d4d4d8", "#f0f0f2"),
+        (Mode::Light, "#1a1a1a", "#1a1a1a"),
+    ] {
+        rt.update(|s, _| s.chat.set_theme(mode));
+        // Colours fade from one theme to the other.
+        settle(&mut rt);
+        let message = rune::color::hex(message).unwrap();
+        for text in [
+            "plain from them",
+            "plain from me",
+            "marked from them",
+            "marked from me",
+            "table header",
+            "table cell",
+        ] {
+            assert_eq!(color_of(&rt, text), message, "{mode:?}: {text}");
+        }
+        let name_color = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.text.as_deref() == Some(other_name.as_str())
+                    && e.text_style
+                        .as_ref()
+                        .is_some_and(|t| t.size == super::style::NAME.size)
+            })
+            .and_then(|e| e.text_color)
+            .expect("the sender's name is drawn");
+        assert_eq!(
+            name_color,
+            rune::color::hex(name).unwrap(),
+            "{mode:?}: name"
+        );
+    }
+}
+
 #[test]
 fn theme_toggle_and_authority_switch_invalidate_memoized_and_virtualized_rows() {
     struct RestoreDark;

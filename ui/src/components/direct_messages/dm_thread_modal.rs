@@ -1648,7 +1648,7 @@ fn DmRow(
             rsx! {
                 div {
                     "data-testid": "dm-body",
-                    class: "prose prose-sm max-w-[76ch] text-[15px] leading-[22px] text-text break-words",
+                    class: "prose prose-sm max-w-[76ch] text-[15px] leading-[22px] text-text-message break-words",
                     dangerous_inner_html: "{body_html}",
                 }
             }
@@ -1872,7 +1872,7 @@ fn DmSentInviteCard(sent: SentInviteData) -> Element {
                 span { "Invitation sent" }
             }
             if let Some(msg) = note.as_ref() {
-                div { class: "text-sm text-text whitespace-pre-wrap break-words", "{msg}" }
+                div { class: "text-sm text-text-message whitespace-pre-wrap break-words", "{msg}" }
             }
         }
     }
