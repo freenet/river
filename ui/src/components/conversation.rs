@@ -4075,7 +4075,7 @@ pub fn Conversation() -> Element {
                             "Delete Message?"
                         }
                         p { class: "text-text-muted text-[13px] mb-4",
-                            "This action cannot be undone. The message will be permanently deleted."
+                            "{DELETE_MESSAGE_WARNING}"
                         }
                         if let (Some(room_vk), Some(msg_id)) = (
                             CURRENT_ROOM.peek().owner_key,
@@ -4110,6 +4110,11 @@ pub fn Conversation() -> Element {
         }
     }
 }
+
+/// The delete dialog's explanation. Deleting hides the message; its bytes stay
+/// in the room state until the room's message limit drops them, and members
+/// keep whatever they already received (freenet/river#821).
+const DELETE_MESSAGE_WARNING: &str = "This action cannot be undone. The message will be hidden for everyone in this room. A copy stays in the room's data until newer messages push it out, and members may keep copies of their own.";
 
 /// Position of an open reactor list. Stored as one signal so the flip, the
 /// anchor, and the caps update together.
@@ -6054,6 +6059,19 @@ fn MessageGroupComponent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// freenet/river#821: a deleted message is hidden, not erased. Its bytes
+    /// stay in the room state, so the dialog must not promise otherwise.
+    #[test]
+    fn the_delete_dialog_does_not_promise_erasure() {
+        assert!(!DELETE_MESSAGE_WARNING.contains("permanently"));
+        assert!(!DELETE_MESSAGE_WARNING.contains("  "));
+        assert!(DELETE_MESSAGE_WARNING.contains("hidden for everyone"));
+        assert!(DELETE_MESSAGE_WARNING.contains("stays in the room's data"));
+        let prod = crate::util::source_scan::production_only(include_str!("conversation.rs"));
+        assert!(!prod.contains("permanently deleted"));
+        assert!(prod.contains("{DELETE_MESSAGE_WARNING}"));
+    }
 
     #[test]
     fn chip_context_menu_is_suppressed_for_a_finger_or_pen_press_only() {

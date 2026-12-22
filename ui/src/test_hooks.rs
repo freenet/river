@@ -1685,6 +1685,7 @@ pub fn install_test_hooks() {
                             retry_count: 0,
                             room_secrets: Vec::new(),
                             get_budget: Default::default(),
+                            user_initiated: true,
                         },
                     )
                 });

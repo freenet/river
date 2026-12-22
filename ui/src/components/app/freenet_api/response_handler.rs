@@ -1953,11 +1953,7 @@ fn hydrate_loaded_rooms_with_authority(
         CurrentRoomRestore::Restore => {
             let saved_room_key = saved_key.expect("Restore implies saved_key present");
             info!("Restoring current room selection from delegate");
-            crate::util::defer(move || {
-                *CURRENT_ROOM.write() = CurrentRoom {
-                    owner_key: Some(saved_room_key),
-                };
-            });
+            crate::util::defer(move || apply_deferred_current_room_restore(saved_room_key));
         }
         CurrentRoomRestore::SkipNoSavedKey => {}
         CurrentRoomRestore::SkipTombstoned => {
@@ -2626,6 +2622,23 @@ pub(crate) fn decide_current_room_restore(
         return CurrentRoomRestore::SkipTombstoned;
     }
     CurrentRoomRestore::Restore
+}
+
+/// Apply a delegate `current_room_key` restore inside a deferred callback,
+/// re-checking `CURRENT_ROOM` right before writing so a selection made between
+/// `decide_current_room_restore` and the deferred tick (such as a user click or
+/// `finish_invite_join`) is never overwritten (freenet/river#557).
+fn apply_deferred_current_room_restore(saved_room_key: ed25519_dalek::VerifyingKey) {
+    if CURRENT_ROOM
+        .try_peek()
+        .map_or(true, |r| r.owner_key.is_some())
+    {
+        info!("Skipping deferred current-room restore: a room was selected before restore ran");
+        return;
+    }
+    *CURRENT_ROOM.write() = CurrentRoom {
+        owner_key: Some(saved_room_key),
+    };
 }
 
 /// Short, cheap fingerprint of a `DelegateKey` for logs.
@@ -3482,6 +3495,30 @@ mod tests {
             ),
             CurrentRoomRestore::SkipTombstoned,
         );
+    }
+
+    /// freenet/river#557 / #255 TOCTOU regression: if a room was selected
+    /// after `decide_current_room_restore` ran but before the deferred restore
+    /// executed, the deferred write must not overwrite it.
+    #[test]
+    fn deferred_current_room_restore_does_not_overwrite_selection_made_in_flight() {
+        use dioxus::prelude::*;
+        let selected = ed25519_dalek::SigningKey::from_bytes(&[80u8; 32]).verifying_key();
+        let saved = ed25519_dalek::SigningKey::from_bytes(&[81u8; 32]).verifying_key();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            CURRENT_ROOM.with_mut(|c| c.owner_key = None);
+            apply_deferred_current_room_restore(saved);
+            assert_eq!(CURRENT_ROOM.peek().owner_key, Some(saved));
+
+            CURRENT_ROOM.with_mut(|c| c.owner_key = Some(selected));
+            apply_deferred_current_room_restore(saved);
+            assert_eq!(
+                CURRENT_ROOM.peek().owner_key,
+                Some(selected),
+                "in-flight selection must survive a queued delegate restore"
+            );
+        });
     }
 
     /// User-selection gate fires even when the saved room is also

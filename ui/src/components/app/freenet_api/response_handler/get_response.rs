@@ -14,7 +14,9 @@ use crate::components::app::freenet_api::room_synchronizer::{
 };
 use crate::components::app::notifications::mark_initial_sync_complete;
 use crate::components::app::sync_info::{RoomSyncStatus, SYNC_INFO};
-use crate::components::app::{CURRENT_ROOM, PENDING_INVITES, ROOMS, WEB_API};
+use crate::components::app::{
+    MobileView, CURRENT_ROOM, MOBILE_VIEW, PENDING_INVITES, ROOMS, WEB_API,
+};
 use crate::constants::ROOM_CONTRACT_WASM;
 use crate::invites::{InviteNotFoundStep, PendingRoomStatus};
 use crate::room_data::RoomData;
@@ -295,17 +297,10 @@ pub async fn handle_get_response(
                     });
                 });
 
-                // Clear the now-moot pending invite. Mark it Subscribed so the
-                // modal's terminal-success path (`render_subscribed_state`)
-                // closes it and persistently dismisses the invitation, matching
-                // a normal completed accept.
-                crate::util::defer(move || {
-                    PENDING_INVITES.with_mut(|pending| {
-                        if let Some(join) = pending.map.get_mut(&owner_vk) {
-                            join.status = PendingRoomStatus::Subscribed;
-                        }
-                    });
-                });
+                // Clear the now-moot pending invite. Close the modal, and open
+                // the room if the user clicked Accept or has nothing else open,
+                // matching a normal completed accept (freenet/river#557).
+                crate::util::defer(move || finish_invite_join(owner_vk));
 
                 return Ok(());
             }
@@ -899,23 +894,7 @@ pub async fn handle_get_response(
                     crate::components::app::sync_info::invite_put_sent(owner_vk, put_state);
                 });
 
-                // Close the invitation modal by updating PENDING_INVITES directly.
-                // PENDING_INVITES is a GlobalSignal — writing to it re-renders the modal.
-                crate::util::defer(move || {
-                    PENDING_INVITES.with_mut(|pending| {
-                        if let Some(join) = pending.map.get_mut(&owner_vk) {
-                            join.status = PendingRoomStatus::Subscribed;
-                            info!(
-                                "Marked invitation as Subscribed for {:?}",
-                                MemberId::from(owner_vk)
-                            );
-                        }
-                    });
-                    crate::public_room::close();
-                    CURRENT_ROOM.with_mut(|current_room| {
-                        current_room.owner_key = Some(owner_vk);
-                    });
-                });
+                crate::util::defer(move || finish_invite_join(owner_vk));
 
                 {
                     // Migrate the signing key to delegate for this new room
@@ -2161,6 +2140,37 @@ pub(crate) fn build_state_for_put(
     Ok((state, Some(auth_join)))
 }
 
+/// An invitation's join completed: close its dialog, and open the room if the
+/// user asked for the join or has nothing else open (including startup before
+/// a saved room has loaded from the delegate). A join River resumed by itself
+/// must not replace what the user is reading (freenet/river#557); the room
+/// still appears in the room list. Call from a deferred context.
+fn finish_invite_join(owner_vk: ed25519_dalek::VerifyingKey) {
+    // PENDING_INVITES is a GlobalSignal: writing to it re-renders the dialog.
+    let finished = PENDING_INVITES.with_mut(|pending| pending.finish_join(&owner_vk));
+    if finished.is_some() {
+        info!(
+            "Marked invitation as Subscribed for {:?}",
+            MemberId::from(owner_vk)
+        );
+    }
+    let user_asked = finished.unwrap_or(false);
+    if !user_asked && crate::public_room::main_pane_in_use() {
+        info!("Resumed join finished in the background; leaving the open room alone");
+        return;
+    }
+    // Already in a deferred context: close the pane synchronously so
+    // main_pane_in_use(), clearing VIEWED_ROOM/DISCOVER_OPEN, and selecting
+    // CURRENT_ROOM happen in the same tick.
+    crate::public_room::close_now();
+    CURRENT_ROOM.with_mut(|current_room| {
+        current_room.owner_key = Some(owner_vk);
+    });
+    if user_asked {
+        *MOBILE_VIEW.write() = MobileView::Chat;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3135,7 +3145,200 @@ mod tests {
             retry_count: 0,
             room_secrets: vec![],
             get_budget: Default::default(),
+            user_initiated: true,
         }
+    }
+
+    /// freenet/river#557: which room is open after an invitation's join
+    /// completes. Drives the real `finish_invite_join` against the signals.
+    #[test]
+    fn a_finished_join_opens_its_room_only_when_asked_or_nothing_is_open() {
+        use crate::discover_view::DISCOVER_OPEN;
+        use dioxus::prelude::*;
+        let key = |n: u8| SigningKey::from_bytes(&[n; 32]).verifying_key();
+        let (joined, reading) = (key(70), key(71));
+        // Returns the open room, and whether Discover is still open.
+        let run = |user_initiated: bool, open: Option<_>, discover: bool| {
+            let dom = VirtualDom::new(|| rsx! {});
+            dom.in_scope(ScopeId::ROOT, || {
+                let mut join = pending_join(joined);
+                join.status = PendingRoomStatus::Subscribing;
+                join.user_initiated = user_initiated;
+                PENDING_INVITES.with_mut(|p| p.map.insert(joined, join));
+                CURRENT_ROOM.with_mut(|c| c.owner_key = open);
+                *DISCOVER_OPEN.write() = discover;
+                finish_invite_join(joined);
+                assert_eq!(
+                    PENDING_INVITES.read().map[&joined].status,
+                    PendingRoomStatus::Subscribed,
+                    "the dialog closes either way"
+                );
+                (CURRENT_ROOM.peek().owner_key, *DISCOVER_OPEN.peek())
+            })
+        };
+        // The user clicked Accept: they are taken to the room.
+        assert_eq!(run(true, Some(reading), false), (Some(joined), false));
+        assert_eq!(run(true, None, false), (Some(joined), false));
+        assert_eq!(run(true, None, true), (Some(joined), false));
+        // River resumed the join: what they are reading stays open.
+        assert_eq!(run(false, Some(reading), false), (Some(reading), false));
+        assert_eq!(run(false, None, true), (None, true));
+        // Nothing is open, so the joined room is better than a blank pane.
+        assert_eq!(run(false, None, false), (Some(joined), false));
+    }
+
+    /// freenet/river#557: a background join leaves a viewed public room open,
+    /// while a user-initiated join closes the viewer and opens the joined room.
+    #[test]
+    fn viewed_public_room_stays_open_for_background_join_and_closes_for_clicked_join() {
+        use crate::public_room::{viewed_from_param, VIEWED_ROOM};
+        use dioxus::prelude::*;
+        let bg_joined = SigningKey::from_bytes(&[72u8; 32]).verifying_key();
+        let clicked_joined = SigningKey::from_bytes(&[79u8; 32]).verifying_key();
+        let viewed = SigningKey::from_bytes(&[73u8; 32]).verifying_key();
+        let viewed_param = bs58::encode(viewed.as_bytes()).into_string();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let mut join = pending_join(bg_joined);
+            join.user_initiated = false;
+            PENDING_INVITES.with_mut(|p| p.map.insert(bg_joined, join));
+            *VIEWED_ROOM.write() = Some(viewed_from_param(&viewed_param));
+            finish_invite_join(bg_joined);
+            assert!(VIEWED_ROOM.peek().is_some());
+            assert_eq!(CURRENT_ROOM.peek().owner_key, None);
+
+            PENDING_INVITES
+                .with_mut(|p| p.map.insert(clicked_joined, pending_join(clicked_joined)));
+            finish_invite_join(clicked_joined);
+            assert!(VIEWED_ROOM.peek().is_none());
+            assert_eq!(CURRENT_ROOM.peek().owner_key, Some(clicked_joined));
+        });
+    }
+
+    /// A late completion with no pending join entry leaves an open room alone.
+    #[test]
+    fn finish_invite_join_without_pending_entry_leaves_open_room_alone() {
+        use dioxus::prelude::*;
+        let unknown = SigningKey::from_bytes(&[83u8; 32]).verifying_key();
+        let reading = SigningKey::from_bytes(&[84u8; 32]).verifying_key();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            CURRENT_ROOM.with_mut(|r| r.owner_key = Some(reading));
+            finish_invite_join(unknown);
+            assert_eq!(CURRENT_ROOM.peek().owner_key, Some(reading));
+        });
+    }
+
+    /// Retry on the error dialog is a click, so the room opens when it lands.
+    #[test]
+    fn retry_after_an_error_counts_as_a_click() {
+        let room = SigningKey::from_bytes(&[76u8; 32]).verifying_key();
+        let missing = SigningKey::from_bytes(&[82u8; 32]).verifying_key();
+        let mut join = pending_join(room);
+        join.status = PendingRoomStatus::Error("no answer".into());
+        join.user_initiated = false;
+        let mut pending = crate::invites::PendingInvites::default();
+        pending.map.insert(room, join);
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        assert!(pending.retry_from_error(&room, &tx));
+        assert_eq!(pending.finish_join(&room), Some(true));
+        assert_eq!(pending.finish_join(&room), Some(false));
+        assert_eq!(pending.finish_join(&missing), None);
+    }
+
+    #[test]
+    fn a_second_response_does_not_switch_rooms_again() {
+        use dioxus::prelude::*;
+        let joined = SigningKey::from_bytes(&[74u8; 32]).verifying_key();
+        let reading = SigningKey::from_bytes(&[75u8; 32]).verifying_key();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            PENDING_INVITES.with_mut(|p| p.map.insert(joined, pending_join(joined)));
+            finish_invite_join(joined);
+            assert_eq!(CURRENT_ROOM.peek().owner_key, Some(joined));
+            CURRENT_ROOM.with_mut(|c| c.owner_key = Some(reading));
+            finish_invite_join(joined);
+            assert_eq!(CURRENT_ROOM.peek().owner_key, Some(reading));
+        });
+    }
+
+    #[test]
+    fn a_clicked_join_switches_mobile_view_to_chat() {
+        use dioxus::prelude::*;
+        let clicked = SigningKey::from_bytes(&[77u8; 32]).verifying_key();
+        let resumed = SigningKey::from_bytes(&[78u8; 32]).verifying_key();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            PENDING_INVITES.with_mut(|p| p.map.insert(clicked, pending_join(clicked)));
+            *MOBILE_VIEW.write() = MobileView::Rooms;
+            finish_invite_join(clicked);
+            assert_eq!(*MOBILE_VIEW.peek(), MobileView::Chat);
+
+            let mut bg = pending_join(resumed);
+            bg.user_initiated = false;
+            PENDING_INVITES.with_mut(|p| p.map.insert(resumed, bg));
+            CURRENT_ROOM.with_mut(|c| c.owner_key = None);
+            *MOBILE_VIEW.write() = MobileView::Rooms;
+            finish_invite_join(resumed);
+            assert_eq!(
+                *MOBILE_VIEW.peek(),
+                MobileView::Rooms,
+                "a background join must not switch the active mobile panel"
+            );
+        });
+    }
+
+    #[test]
+    fn only_the_accept_controls_count_as_a_click() {
+        let production = |src: &str| -> String {
+            crate::util::source_scan::production_only(src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let app = production(include_str!("../../../app.rs"));
+        assert_eq!(app.matches("accept_invitation(").count(), 1);
+        assert!(app.contains("accept_invitation(invitation,nickname,false);"));
+        let modal = production(include_str!(
+            "../../../room_list/receive_invitation_modal.rs"
+        ));
+        assert_eq!(
+            modal.matches("nickname.read().clone(),true);").count(),
+            2,
+            "Enter and the Accept button"
+        );
+        let get = production(include_str!("get_response.rs"));
+        assert_eq!(
+            get.matches("defer(move||finish_invite_join(owner_vk));")
+                .count(),
+            2,
+            "both already-member refresh and normal join finish through finish_invite_join"
+        );
+        assert!(
+            !get.contains("PendingRoomStatus::Subscribed"),
+            "production code in get_response.rs must set Subscribed only via PendingInvites::finish_join"
+        );
+        let count_current_room_writes = |src: &str| {
+            src.matches("CURRENT_ROOM.with_mut(").count()
+                + src.matches("CURRENT_ROOM.write(").count()
+                + src.matches("CURRENT_ROOM.try_write(").count()
+                + src.matches("CURRENT_ROOM.set(").count()
+        };
+        assert_eq!(
+            count_current_room_writes(&get),
+            1,
+            "only finish_invite_join selects a room"
+        );
+        let handler = production(include_str!("../response_handler.rs"));
+        assert!(
+            handler.contains("defer(move||apply_deferred_current_room_restore(saved_room_key));"),
+            "delegate restore must apply CURRENT_ROOM through apply_deferred_current_room_restore"
+        );
+        assert_eq!(
+            count_current_room_writes(&handler),
+            1,
+            "only apply_deferred_current_room_restore writes CURRENT_ROOM in response_handler.rs"
+        );
     }
 
     type Tx = futures::channel::mpsc::UnboundedSender<

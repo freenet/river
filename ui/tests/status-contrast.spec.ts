@@ -109,7 +109,7 @@ for (const scheme of ["light", "dark"] as const) {
       await own.scrollIntoViewIfNeeded();
       await clickFooter(page, own, "message-delete-button");
       await page.mouse.move(0, 0);
-      await expectReadable(page.getByText("This action cannot be undone.", { exact: false }), "the delete note");
+      await expectReadable(page.getByText("A copy stays in the room's data", { exact: false }), "the delete note");
       await expectReadable(page.getByRole("button", { name: "Delete", exact: true }), "Delete on its fill");
     });
 
