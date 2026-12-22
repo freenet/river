@@ -87,7 +87,7 @@ fn OlderIdentityOffer(offer: Offer) -> Element {
             class: "rounded-lg border border-border p-2.5 space-y-2 text-xs text-text",
             p { "{line}" }
             p { class: "text-text-muted",
-                "If you switch, River keeps your current identity, with the direct messages you sent under it. To switch back, look for rooms from older versions again. Close River in other tabs first."
+                "If you switch, River keeps your current identity, with the direct messages you sent under it. To switch back, look for rooms from older versions again. Close River in other tabs, and the River desktop app, first."
             }
             if let Some(error) = error.read().as_ref() {
                 p { role: "alert", class: "text-red-500", "{error}" }

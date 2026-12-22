@@ -303,6 +303,47 @@ fn a_silent_generation_withholds_the_older_ones_for_a_few_loads_only() {
     assert_eq!(io.run(false), Outcome::NotNeeded);
 }
 
+/// Found and withheld is remembered: the node may be busy again on the load that
+/// gives up on the silent one.
+#[test]
+fn a_withheld_generation_is_not_forgotten() {
+    let (mute, older) = (askable()[10], askable()[2]);
+    let first = record_after(None, &[older], &[mute], false, 1);
+    assert!(first.active.is_empty());
+    let second = record_after(Some(first), &[], &[mute, older], false, 2);
+    assert!(second.active.is_empty());
+    let third = record_after(Some(second), &[], &[mute, older], false, 3);
+    assert!(third.done && third.held.is_empty());
+    assert_eq!(third.active, [older]);
+}
+
+/// Pressing the button does not hurry the give-up, and a later question starts
+/// counting afresh.
+#[test]
+fn only_loads_count_towards_giving_up_on_a_silent_generation() {
+    let mute = [askable()[10]];
+    let mut record = None;
+    for _ in 0..2 * MAX_OPEN_LOADS {
+        record = Some(record_after(record, &[], &mute, true, 1));
+    }
+    assert!(!record.unwrap().done);
+    let given_up = Record {
+        done: true,
+        open_loads: MAX_OPEN_LOADS,
+        ..Default::default()
+    };
+    assert!(!record_after(Some(given_up), &[], &mute, false, 2).done);
+}
+
+/// A timeout is not an absence.
+#[test]
+fn only_a_typed_missing_counts_as_absent() {
+    assert_eq!(answer(false, false), Answer::Silent);
+    assert_eq!(answer(false, true), Answer::Missing);
+    assert_eq!(answer(true, false), Answer::Installed);
+    assert_eq!(answer(true, true), Answer::Installed);
+}
+
 #[test]
 fn a_silent_generation_that_answers_later_is_read_with_the_older_ones() {
     let (slow, older) = (askable()[10], askable()[2]);
@@ -562,7 +603,10 @@ impl SwitchIo for FakeSwitch {
         Ok(self.store.borrow().get(&key).cloned())
     }
     async fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
-        self.step(if key.starts_with(KEPT_DMS_PREFIX) {
+        let empty = cbor(&OutboundDmStore::default()).unwrap();
+        self.step(if key.starts_with(KEPT_DMS_PREFIX) && value == empty {
+            "clear dms"
+        } else if key.starts_with(KEPT_DMS_PREFIX) {
             "keep dms"
         } else {
             "keep identity"
@@ -598,12 +642,15 @@ impl SwitchIo for FakeSwitch {
 #[test]
 fn a_switch_and_back_loses_no_identity_and_no_sent_message() {
     let io = FakeSwitch::new(1, "from new");
-    let replaced = block_on(switch_with(&io, vk(OWNER), room_as(2))).unwrap();
+    let replaced = block_on(switch_with(&io, vk(OWNER), room_as(2)))
+        .unwrap()
+        .unwrap();
     assert_eq!(replaced.self_verifying_key(), Some(vk(1)));
     assert_eq!(
         *io.log.borrow(),
         [
             "read dms",
+            "get",
             "get",
             "keep dms",
             "keep identity",
@@ -649,6 +696,69 @@ fn a_switch_is_refused_when_the_identity_changed_meanwhile() {
     assert_eq!(io.log.borrow().last(), Some(&"adopt"));
 }
 
+impl FakeSwitch {
+    /// The next step named `fails` fails; the log starts over.
+    fn failing(self, fails: &'static str) -> Self {
+        self.log.borrow_mut().clear();
+        FakeSwitch { fails, ..self }
+    }
+    fn switch(&self, seed: u8) -> Result<(), String> {
+        block_on(switch_with(self, vk(OWNER), room_as(seed))).map(|_| ())
+    }
+    /// The texts under `seed`'s kept key.
+    fn kept_texts(&self, seed: u8) -> Vec<String> {
+        let store = block_on(kept_dms(self, &vk(OWNER), &vk(seed))).unwrap();
+        store.entries.into_iter().map(|e| e.plaintext).collect()
+    }
+    fn texts(&self) -> Vec<String> {
+        let dms = self.dms.borrow();
+        dms.entries.iter().map(|e| e.plaintext.clone()).collect()
+    }
+}
+
+/// The kept copy is the only readable one until it is shown and stored again,
+/// so no later switch may replace it with less.
+#[test]
+fn sent_messages_survive_a_switch_back_that_could_not_restore_them() {
+    let io = FakeSwitch::new(1, "from new");
+    io.switch(2).unwrap();
+    let io = io.failing("restore dms");
+    io.switch(1).unwrap();
+    assert!(io.texts().is_empty(), "the user reloads now");
+    let io = io.failing("");
+    io.switch(2).unwrap();
+    assert_eq!(io.kept_texts(1), ["from new"]);
+    io.switch(1).unwrap();
+    assert_eq!(io.texts(), ["from new"]);
+    // Shown again, so deleting one there deletes the only copy.
+    assert!(io.kept_texts(1).is_empty());
+}
+
+/// The switch was not saved, the messages were set aside, and the user reloads
+/// as the identity they had.
+#[test]
+fn messages_kept_under_the_identity_in_use_are_shown_again() {
+    let io = FakeSwitch::new(1, "from new").failing("save rooms");
+    assert!(io.switch(2).is_err());
+    *io.room.borrow_mut() = room_as(1);
+    let io = io.failing("");
+    block_on(restore_stranded(&io, vk(OWNER)));
+    assert_eq!(io.texts(), ["from new"]);
+    assert!(io.kept_texts(1).is_empty());
+}
+
+/// The offer can still show after the user imported that identity by hand, or
+/// after a switch that was not saved: pressing it must not drop messages.
+#[test]
+fn switching_to_the_identity_in_use_only_saves() {
+    let io = FakeSwitch::new(1, "from new");
+    assert!(block_on(switch_with(&io, vk(OWNER), room_as(1)))
+        .unwrap()
+        .is_none());
+    assert_eq!(*io.log.borrow(), ["save rooms"]);
+    assert_eq!(io.texts(), ["from new"]);
+}
+
 /// A switch that could not be stored must not look finished.
 #[test]
 fn a_switch_that_was_not_saved_says_so() {
@@ -681,6 +791,7 @@ fn the_hooks_are_in_place() {
     let walk = include_str!("delegate_migration.rs");
     let sweep = include_str!("../chat_delegate.rs");
     let marker = include_str!("../legacy_sweep_marker.rs");
+    let members = include_str!("../../members.rs");
     let start = body(journal, "pub(crate) fn start_journal_load() {", "\n}\n");
     assert!(
         start.find("archived_recovery::on_load_begun()").unwrap()
@@ -722,7 +833,19 @@ fn the_hooks_are_in_place() {
             sweep,
             "if record_read.is_err() { mark_fetch_failure_if_current(",
         ),
+        ("unread marker", sweep, "&& record_read.is_ok()"),
         ("marker", marker, "asked_pairs()"),
+        (
+            "refused switch",
+            members,
+            "if !may_refuse { crate::components::app::chat_delegate::mark_identity_source",
+        ),
+        (
+            "joined meanwhile",
+            own,
+            "rooms_empty || wanted_with_rooms()",
+        ),
+        ("stranded messages", own, "restore_stranded_dms().await;"),
         (
             "late answers",
             handler,

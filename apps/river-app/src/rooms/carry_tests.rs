@@ -1320,3 +1320,29 @@ fn rooms_only_in_the_old_single_blob_are_said_not_marked_done() {
     assert_eq!(old_form(&[], vec![], vec![0xa0]), said);
     assert_eq!(old_form(&[1], vec![], vec![0xa0]), done);
 }
+
+/// A newer blob's word that a room was left stands against an older blob that still has it, and a
+/// room held back is said on its own.
+#[test]
+fn a_blob_room_left_later_or_held_back_is_not_said_twice() {
+    let rooms_data = |b: Vec<u8>| store(vec![(b"rooms_data".to_vec(), b)]);
+    let stores = Stores::from([
+        (41, store(vec![(key(3), b"not a slot".to_vec())])),
+        (20, rooms_data(blob(&[1, 3], &[2]))),
+        (10, rooms_data(blob(&[1, 2], &[]))),
+    ]);
+    let mut carry = archived_carry(&[42, 41, 20, 10], 1, vec![key(1)], Archive::Read);
+    walk_reads(&mut carry, &stores, &[]);
+    assert_eq!((carry.held(), carry.left_in_old_form()), (1, None));
+}
+
+/// A walk that replaces a failed one first takes out the rank that one still had to.
+#[test]
+fn a_new_walk_finishes_what_a_failed_one_had_to_undo() {
+    let room = parse_room_storage_key(&key(1)).unwrap();
+    let mut failed = archived_carry(&[42], 1, vec![], Archive::Skip);
+    failed.unranks.push((room, [7; 32]));
+    let mut next = archived_carry(&[42], 1, vec![], Archive::Skip);
+    next.take_unranks(&mut failed);
+    assert!(matches!(next.write(), Some(Write::RemoveRank(r, d)) if r == room && d == [7; 32]));
+}

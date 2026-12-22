@@ -526,6 +526,44 @@ mod tests {
         }
     }
 
+    /// An old copy may hold the user's name and record only in its room state,
+    /// which both rewrites drop: they are taken out first.
+    #[test]
+    fn a_shrunk_copy_keeps_the_users_own_record() {
+        use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+        use river_core::room_state::privacy::SealedBytes;
+        let me = ed25519_dalek::SigningKey::from_bytes(&[62; 32]);
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[61; 32]).verifying_key();
+        let mut room = crate::room_data::test_minimal_room_data(owner);
+        room.self_sk = Some(me.clone());
+        room.self_vk = Some(me.verifying_key());
+        let info = AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: (&me.verifying_key()).into(),
+                version: 0,
+                preferred_nickname: SealedBytes::public(b"Zenith".to_vec()),
+                deputies: vec![],
+                kem_public_key: None,
+            },
+            &me,
+        );
+        room.room_state.member_info.member_info = vec![info.clone()];
+
+        let slot = compacted_slot_bytes(&room).unwrap();
+        let RoomSlot::Present(shrunk) = ciborium::from_reader(&slot[..]).unwrap() else {
+            panic!("still present");
+        };
+        assert_eq!(shrunk.self_member_info, Some(info.clone()));
+
+        let blob = Rooms {
+            map: std::collections::HashMap::from([(owner, room)]),
+            ..empty_rooms()
+        };
+        let (bytes, _) = plan_blob(&blob, &HashSet::from([owner.to_bytes()]));
+        let shrunk: Rooms = ciborium::from_reader(&bytes.unwrap()[..]).unwrap();
+        assert_eq!(shrunk.map[&owner].self_member_info, Some(info));
+    }
+
     #[test]
     fn compaction_drops_only_the_room_snapshot() {
         let room = full_room(&owner_sk(), 3);
