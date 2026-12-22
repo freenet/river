@@ -85,6 +85,7 @@ async function urlPlacement(page: Page, scroller: string) {
 // freenet/river#1121: the first post swaps the read-only view for the member's.
 // The messages must not jump sideways or change width when it does.
 test("on a wide window the messages stay where they are when the first post joins", async ({ page }) => {
+  const panics = panicsOf(page);
   await page.setViewportSize({ width: 1920, height: 1080 });
   await openRoom(page, "open");
   const before = await urlPlacement(page, "viewed-room-messages");
@@ -103,6 +104,7 @@ test("on a wide window the messages stay where they are when the first post join
   const after = await urlPlacement(page, "chat-scroll-container");
   expect.soft(Math.abs(after.fromCentre - before.fromCentre), "the message did not move sideways").toBeLessThanOrEqual(1);
   expect.soft(Math.abs(after.width - before.width), "nor change its measure").toBeLessThanOrEqual(1);
+  expect(panics).toEqual([]);
 });
 
 test("typing starts the proof quietly, and the first message makes the visitor a member", async ({ page }) => {

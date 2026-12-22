@@ -1128,13 +1128,69 @@ fn resume_request(owner_vk: &VerifyingKey) -> freenet_stdlib::client_api::Contra
     crate::components::app::freenet_api::room_synchronizer::subscribe_get_request(owner_vk)
 }
 
+/// How long after a [`resume`] request each repeat waits for an answer. A node
+/// that has just restarted may have no peers to ask yet.
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+const RESUME_RETRY_AFTER: [std::time::Duration; 3] = [
+    LOOKUP_RETRY_AFTER,
+    std::time::Duration::from_secs(20),
+    std::time::Duration::from_secs(60),
+];
+
+/// Bumped by every [`resume`], so an earlier one's repeats stop.
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+static RESUME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set by [`resume`] until the viewed room's state arrives.
+static RESUME_UNANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether to repeat a resume: it is the current one, nothing has answered it,
+/// and its room is still on screen. Pure, so it is unit-tested.
+#[cfg_attr(feature = "no-sync", allow(dead_code))]
+fn resume_again(
+    m: Option<&Mirror>,
+    owner_vk: &VerifyingKey,
+    current: bool,
+    unanswered: bool,
+) -> bool {
+    current
+        && unanswered
+        && m.is_some_and(|m| {
+            &m.owner_vk == owner_vk && matches!(m.status, ViewedRoomStatus::Public(_))
+        })
+}
+
 /// Pick a shown public room up again after a reconnect (freenet/river#1003).
-/// The room stays on screen; the answer replaces it through [`route`].
+/// The room stays on screen; the answer replaces it through [`route`]. A
+/// NotFound or an error changes nothing on screen, so a request that brings no
+/// state is repeated a few times.
 #[cfg(not(feature = "no-sync"))]
 pub fn resume(owner_vk: VerifyingKey) {
+    use std::sync::atomic::Ordering;
+    note_subscribed_view(owner_vk);
+    let generation = RESUME_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    RESUME_UNANSWERED.store(true, Ordering::SeqCst);
+    crate::util::safe_spawn_local(async move {
+        send_resume(owner_vk);
+        for wait in RESUME_RETRY_AFTER {
+            crate::util::sleep(wait).await;
+            if !resume_again(
+                mirror().as_ref(),
+                &owner_vk,
+                RESUME_GEN.load(Ordering::SeqCst) == generation,
+                RESUME_UNANSWERED.load(Ordering::SeqCst),
+            ) {
+                return;
+            }
+            send_resume(owner_vk);
+        }
+    });
+}
+
+#[cfg(not(feature = "no-sync"))]
+fn send_resume(owner_vk: VerifyingKey) {
     use crate::components::app::WEB_API;
     use freenet_stdlib::client_api::ClientRequest;
-    note_subscribed_view(owner_vk);
     crate::util::safe_spawn_local(async move {
         let request = ClientRequest::ContractOp(resume_request(&owner_vk));
         if let Some(web_api) = WEB_API.write().as_mut() {
@@ -1274,7 +1330,12 @@ fn deliver(id: &ContractInstanceId, answer: Answer) -> bool {
 fn deliver_now(id: &ContractInstanceId, answer: Answer) -> bool {
     let m = mirror();
     let ours = m.as_ref().is_some_and(|m| is_ours(&m.owner_vk, id));
-    deliver_with(m.as_ref(), ours, id, answer, &mut Live)
+    let is_state = matches!(answer, Answer::State(_));
+    let claimed = deliver_with(m.as_ref(), ours, id, answer, &mut Live);
+    if claimed && is_state {
+        RESUME_UNANSWERED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    claimed
 }
 
 /// Route a GET response. `true` if it was the viewer's, which the caller must
@@ -2036,6 +2097,47 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_resume_replaces_the_shown_room_and_asks_for_nothing_more() {
+        let shown = ViewedRoomStatus::Public(Box::new(state_with(PrivacyMode::Public)));
+        let m = mirror_for(&key(), true, shown.clone());
+        let mut newer = state_with(PrivacyMode::Public);
+        let mut config = newer.configuration.configuration.clone();
+        config.configuration_version += 1;
+        newer.configuration =
+            AuthorizedConfigurationV1::new(config, &SigningKey::from_bytes(&[7u8; 32]));
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&newer, &mut bytes).unwrap();
+        let mut fx = Recorder::default();
+        assert!(deliver_with(
+            Some(&m),
+            false,
+            &m.id,
+            Answer::State(&bytes),
+            &mut fx
+        ));
+        assert_eq!(fx.statuses, vec![classify_state(Some(newer))]);
+        assert_ne!(fx.statuses[0], shown, "premise: the state is newer");
+        assert_eq!((fx.subscribed, fx.refetched), (0, 0));
+    }
+
+    #[test]
+    fn a_resume_is_repeated_only_while_unanswered_and_its_room_is_on_screen() {
+        let (vk, other) = (key(), SigningKey::from_bytes(&[9u8; 32]).verifying_key());
+        let public = ViewedRoomStatus::Public(Box::new(state_with(PrivacyMode::Public)));
+        let m = mirror_for(&vk, true, public);
+        assert!(resume_again(Some(&m), &vk, true, true));
+        assert!(!resume_again(Some(&m), &vk, true, false), "answered");
+        assert!(!resume_again(Some(&m), &vk, false, true), "a later resume");
+        assert!(!resume_again(Some(&m), &other, true, true), "another room");
+        assert!(!resume_again(None, &vk, true, true), "closed");
+        let private = mirror_for(&vk, true, ViewedRoomStatus::InviteOnly);
+        assert!(
+            !resume_again(Some(&private), &vk, true, true),
+            "private now"
+        );
+    }
+
+    #[test]
     fn a_delta_for_a_public_view_refetches_and_a_non_viewed_id_is_not_claimed() {
         let vk = key();
         let public = ViewedRoomStatus::Public(Box::new(state_with(PrivacyMode::Public)));
@@ -2153,7 +2255,8 @@ mod tests {
         // Every write of the selection in a file has its own close, so a file
         // with two of them (notifications.rs) cannot lose one unnoticed. Not
         // listed: response_handler.rs, which restores the saved selection at
-        // startup and leaves a room opened by link on screen.
+        // startup and leaves a room opened by link on screen; public_join.rs,
+        // whose `submit` closes the viewer; and this file's own redirect.
         for (rel, selections) in [
             ("components/room_list.rs", 1),
             ("components/app/notifications.rs", 2),

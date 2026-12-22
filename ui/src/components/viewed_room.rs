@@ -45,11 +45,34 @@ pub(crate) fn rooms_loaded() -> bool {
         .unwrap_or(false)
 }
 
+/// Notices the socket coming up, and keeps that until the pane has acted on it:
+/// a pass that stops early at a busy signal leaves it for the re-run.
+#[derive(Default)]
+struct ConnectEdge {
+    connected: std::cell::Cell<bool>,
+    owed: std::cell::Cell<bool>,
+}
+
+impl ConnectEdge {
+    /// Record the socket's state. `true` when it has just come up.
+    fn note(&self, connected: bool) -> bool {
+        let came_up = connected && !self.connected.replace(connected);
+        self.connected.set(connected);
+        self.owed.set(connected && (came_up || self.owed.get()));
+        came_up
+    }
+
+    /// Whether a connect is still to be acted on; it no longer is afterwards.
+    fn take(&self) -> bool {
+        self.owed.replace(false)
+    }
+}
+
 #[component]
 pub fn ViewedRoomPane() -> Element {
     // Fetch once connected; the answer subscribes once the room is known to be
     // public. After each reconnect, fetch and subscribe again.
-    let last_connected = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+    let connects = use_hook(|| std::rc::Rc::new(ConnectEdge::default()));
     let asked = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
     // The short link whose resolver GET this pane has sent.
     let resolve_asked: std::rc::Rc<std::cell::Cell<Option<ShortHandle>>> =
@@ -63,9 +86,8 @@ pub fn ViewedRoomPane() -> Element {
                 return;
             }
         };
-        let just_connected = connected && !last_connected.replace(connected);
         // Only the lookup's first connect: a reconnect is not part of its timing.
-        if just_connected && !asked.get() {
+        if connects.note(connected) && !asked.get() {
             crate::public_room::lookup_log("ws open");
         }
         if connected {
@@ -81,12 +103,7 @@ pub fn ViewedRoomPane() -> Element {
                 Err(_) => crate::util::signal_guard::schedule_nudge(),
             }
         }
-        if !connected {
-            last_connected.set(false);
-        }
         let Ok(viewed) = VIEWED_ROOM.try_read() else {
-            // The re-run must still see this connect, or it never resumes.
-            last_connected.set(false);
             crate::util::signal_guard::schedule_nudge();
             return;
         };
@@ -120,13 +137,13 @@ pub fn ViewedRoomPane() -> Element {
         let owner_vk = *owner_vk;
         let ours = match ROOMS.try_read() {
             Ok(rooms) => rooms.map.contains_key(&owner_vk),
+            // Not known yet: decided by the re-run, which still sees the connect.
             Err(_) => {
-                last_connected.set(false);
                 crate::util::signal_guard::schedule_nudge();
-                true
+                return;
             }
         };
-        match fetch_action(connected, just_connected, asked.get(), ours, status) {
+        match fetch_action(connected, connects.take(), asked.get(), ours, status) {
             Some(FetchAction::Get) => {
                 asked.set(true);
                 request_fetch(owner_vk);
@@ -1573,6 +1590,26 @@ pub(crate) fn JoinComposer(
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn a_reconnect_survives_a_busy_signal_and_a_busy_signal_is_not_a_reconnect() {
+        let edge = ConnectEdge::default();
+        assert!(!edge.note(false) && !edge.take(), "not connected");
+        // The pass that sees the connect stops at a busy signal: no `take`.
+        assert!(edge.note(true));
+        assert!(!edge.note(true), "the re-run is not a second connect");
+        assert!(edge.take(), "but still has the first to act on");
+        // Steady connection: passes that stop early owe nothing afterwards.
+        edge.note(true);
+        edge.note(true);
+        assert!(!edge.take(), "no reconnect happened");
+        // Dropped before it was acted on: only the next connect counts.
+        edge.note(false);
+        edge.note(true);
+        edge.note(false);
+        assert!(!edge.take());
+        assert!(edge.note(true) && edge.take());
+    }
 
     #[test]
     fn a_full_window_that_drops_the_oldest_still_counts_as_changed() {

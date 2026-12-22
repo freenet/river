@@ -194,8 +194,8 @@ pub struct Submission {
     /// apply to a newer state can confirm the room kept all of them.
     pub member_vk: VerifyingKey,
     pub message_ids: Vec<river_core::room_state::message::MessageId>,
-    /// The proof and the first message's time, to ask a newer state why it
-    /// dropped them.
+    /// The proof and when this was built, to ask a newer state why it dropped
+    /// them.
     pub entry: AuthorizedProvisionalMember,
     pub sent_at: SystemTime,
 }
@@ -795,6 +795,17 @@ impl Machine {
         Action::Solve(self.generation)
     }
 
+    /// The room refused what was about to be posted. A proof the policy no longer
+    /// accepts is solved again, keeping the messages; anything else ends the join
+    /// and hands them back.
+    pub fn refused(&mut self, generation: u64, failure: JoinFailure) -> Action {
+        if failure == JoinFailure::PolicyChanged {
+            return self.restart_solving(generation);
+        }
+        self.fail(generation, failure);
+        Action::Nothing
+    }
+
     pub fn fail(&mut self, generation: u64, failure: JoinFailure) {
         if !self.is_current(generation) {
             return;
@@ -931,10 +942,21 @@ fn is_current(generation: u64) -> bool {
 }
 
 fn fail(generation: u64, failure: JoinFailure) {
-    if let JoinFailure::Internal(detail) = &failure {
+    log_detail(&failure);
+    step(|m| m.fail(generation, failure));
+}
+
+/// [`Machine::refused`], from either check in [`submit`].
+fn refused(generation: u64, owner_vk: VerifyingKey, failure: JoinFailure) {
+    log_detail(&failure);
+    let action = step(|m| m.refused(generation, failure));
+    act(action, owner_vk);
+}
+
+fn log_detail(failure: &JoinFailure) {
+    if let JoinFailure::Internal(detail) = failure {
         dioxus::logger::tracing::warn!("public join failed: {detail}");
     }
-    step(|m| m.fail(generation, failure));
 }
 
 /// The proof each room last admitted this session, so a member the room pruned
@@ -1681,13 +1703,7 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
         crate::util::get_current_system_time(),
     ) {
         Ok(s) => s,
-        Err(JoinFailure::PolicyChanged) => {
-            // The proof no longer passes: solve again, keeping the messages,
-            // instead of dropping the visitor into an error.
-            let action = step(|m| m.restart_solving(generation));
-            return act(action, owner_vk);
-        }
-        Err(f) => return fail(generation, f),
+        Err(f) => return refused(generation, owner_vk, f),
     };
 
     if !is_current(generation) {
@@ -1711,15 +1727,9 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
         } else {
             insert_member_room(owner_vk, signing_key, submission)
         };
-        match applied {
-            Ok(()) => {}
-            // As above: the policy moved just before the post, so solve again.
-            Err(JoinFailure::PolicyChanged) => {
-                let action = step(|m| m.restart_solving(generation));
-                return act(action, owner_vk);
-            }
-            // The messages go back to the composer; nothing was posted.
-            Err(f) => return fail(generation, f),
+        if let Err(f) = applied {
+            // Nothing was posted.
+            return refused(generation, owner_vk, f);
         }
         remember_entry(owner_vk, entry, solved_bits);
         step(|m| m.succeed(generation));
@@ -3205,6 +3215,29 @@ mod tests {
             ));
         });
         assert_eq!(failure, JoinFailure::AlreadyMember);
+    }
+
+    #[test]
+    fn a_refusal_for_a_changed_policy_solves_again_and_any_other_ends_the_join() {
+        for (failure, solves) in [
+            (JoinFailure::PolicyChanged, true),
+            (JoinFailure::Banned, false),
+            (JoinFailure::RoomFull, false),
+        ] {
+            let (a, mut m) = (vk(1), Machine::new());
+            let Action::Solve(g) = m.send(a, "kept", limits(), fresh()) else {
+                panic!()
+            };
+            m.solved(g, some_entry());
+            let action = m.refused(g, failure.clone());
+            assert_eq!(matches!(action, Action::Solve(_)), solves, "{failure:?}");
+            if solves {
+                assert_eq!(m.ui().queued_for(&a), vec!["kept".to_string()]);
+            } else {
+                assert_eq!(m.ui().phase_for(&a), JoinPhase::Failed(failure));
+                assert_eq!(m.take_returned(&a), Some("kept".to_string()));
+            }
+        }
     }
 
     #[test]
