@@ -10593,6 +10593,61 @@ pub fn prune_dm_state_for_room(owner_vk: ed25519_dalek::VerifyingKey, new_member
     });
 }
 
+/// The direct messages the user's identity in room `owner_vk` sent, with its
+/// archive list: the only readable copy of them, which [`prune_dm_state_for_room`]
+/// deletes. `Err` while the stored ones have not been read.
+pub(crate) async fn sent_dms_of_room(owner_vk: VerifyingKey) -> Result<OutboundDmStore, String> {
+    use crate::components::direct_messages::{HIDDEN_DM_THREADS, OUTBOUND_DMS};
+    await_outbound_dms_hydration().await;
+    if !OUTBOUND_DMS_HYDRATED.load(Ordering::Acquire) {
+        return Err("your sent direct messages have not loaded yet".into());
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::util::defer(move || {
+        let _ = tx.send(OutboundDmStore {
+            entries: OUTBOUND_DMS
+                .peek()
+                .by_token
+                .iter()
+                .filter(|((room, _, _), _)| *room == owner_vk)
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+            hidden_threads: HIDDEN_DM_THREADS
+                .peek()
+                .iter()
+                .filter(|((room, _), _)| *room == owner_vk)
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+        });
+    });
+    rx.await
+        .map_err(|_| "your sent direct messages could not be read".into())
+}
+
+/// Put back what [`sent_dms_of_room`] gave, after the switch to the identity
+/// that sent it, and store it.
+pub(crate) async fn restore_sent_dms(sent: OutboundDmStore) -> Result<(), String> {
+    use crate::components::direct_messages::HIDDEN_DM_THREADS;
+    if sent.entries.is_empty() && sent.hidden_threads.is_empty() {
+        return Ok(());
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    // `defer` is FIFO: this runs after the prune the switch queued.
+    crate::util::defer(move || {
+        hydrate_outbound_dms_cache_now(sent.entries);
+        HIDDEN_DM_THREADS.with_mut(|hidden| {
+            for entry in sent.hidden_threads {
+                if let Ok(room) = VerifyingKey::from_bytes(&entry.room_owner_vk) {
+                    hidden.entry((room, entry.peer)).or_insert(entry);
+                }
+            }
+        });
+        let _ = tx.send(());
+    });
+    rx.await.map_err(|_| "interrupted".to_owned())?;
+    save_outbound_dms_to_delegate().await
+}
+
 fn create_chat_delegate_container() -> DelegateContainer {
     let delegate_bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
     let delegate_code = DelegateCode::from(delegate_bytes.to_vec());
@@ -11985,11 +12040,15 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // meanwhile. That attempt does its own read and its own sweep; this call
     // must not start, supersede or refuse anything.
     let attempt_at_read = LOAD_ATTEMPT_GEN.load(Ordering::Relaxed);
-    // Which archived generations this node holds. Unread: only the startup ones
-    // are swept, and the journal's `begin` fails for the same reason, so no
-    // import is recorded as complete.
-    let _ = super::freenet_api::archived_recovery::ensure_loaded().await;
+    // Which archived generations this node holds. Unread: the sweep asks only
+    // the startup ones, so it must not conclude anything. The load ends as
+    // failed (Retry), not as "No rooms yet", and no marker is read or written.
+    let record_read = super::freenet_api::archived_recovery::ensure_loaded().await;
+    if record_read.is_err() {
+        mark_fetch_failure_if_current(attempt_at_read);
+    }
     if !super::legacy_sweep_marker::take_fresh_sweep_request()
+        && record_read.is_ok()
         && super::legacy_sweep_marker::marker_matches_now().await
     {
         info!("Legacy sweep already found nothing for this delegate set, skipping");

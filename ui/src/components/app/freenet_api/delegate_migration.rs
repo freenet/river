@@ -1067,8 +1067,8 @@ pub(crate) enum RecoveredItem {
     /// The viewer's avatar colour seed (`crate::avatar_salt`). Carried to
     /// the successor so palettes survive a re-key; the earliest seed wins.
     AvatarSeed(crate::avatar_salt::AvatarSeedRecord),
-    /// An identity the user replaced with an older one
-    /// (`archived_recovery::KEPT_IDENTITY_PREFIX`): carried unchanged.
+    /// An identity the user replaced with an older one, or the messages sent
+    /// under it (`archived_recovery::is_kept_key`): carried unchanged.
     KeptIdentity,
     /// Migration bookkeeping (this module's markers, the crate's journal, the
     /// cadence counter: a future predecessor's store carries them) — never
@@ -1111,7 +1111,7 @@ pub(crate) fn classify_recovered(key: &[u8], value: &[u8]) -> RecoveredItem {
             Err(e) => RecoveredItem::Undecodable("room slot", e.to_string()),
         };
     }
-    if key.starts_with(super::archived_recovery::KEPT_IDENTITY_PREFIX) {
+    if super::archived_recovery::is_kept_key(key) {
         return RecoveredItem::KeptIdentity;
     }
     if key == crate::avatar_salt::AVATAR_SEED_STORAGE_KEY {
@@ -4452,6 +4452,34 @@ mod tests {
             .with_delegate(&pred_key(1), DelegateSim::default())
             .with_delegate(&pred_key(2), gen2)
             .with_delegate(&successor_key(), successor)
+    }
+
+    /// A re-key carries an identity the user set aside, and its messages: the
+    /// successor's own copy stands, and a missing one is written.
+    #[test]
+    fn a_kept_identity_is_carried_to_the_successor() {
+        use super::super::archived_recovery::{kept_dms_key, kept_identity_key};
+        let vk = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        for key in [kept_identity_key(&vk, &vk), kept_dms_key(&vk, &vk)] {
+            for (held, want) in [
+                (None, b"old".to_vec()),
+                (Some(b"new".to_vec()), b"new".to_vec()),
+            ] {
+                let mut gen2 = DelegateSim::default();
+                gen2.store.insert(key.clone(), b"old".to_vec());
+                let mut successor = DelegateSim::default();
+                if let Some(held) = held {
+                    successor.store.insert(key.clone(), held);
+                }
+                let channel = MockChannel::default()
+                    .with_delegate(&pred_key(0), DelegateSim::default())
+                    .with_delegate(&pred_key(1), DelegateSim::default())
+                    .with_delegate(&pred_key(2), gen2)
+                    .with_delegate(&successor_key(), successor);
+                walk_and_carry(&channel);
+                assert_eq!(channel.stored(&successor_key(), &key), Some(want));
+            }
+        }
     }
 
     /// The avatar seed is the one key the walk copies that is not room

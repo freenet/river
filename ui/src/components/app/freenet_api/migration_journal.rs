@@ -574,6 +574,8 @@ static LOAD_ARMED: AtomicBool = AtomicBool::new(false);
 /// calls for it. Called once the current delegate has answered its room
 /// listing, so it exists on the node. Idempotent within a page load.
 pub(crate) fn start_journal_load() {
+    // Before the once-per-page guard: a run that failed is tried again here.
+    super::archived_recovery::on_load_begun();
     if LOAD_ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -585,7 +587,6 @@ pub(crate) fn start_journal_load() {
             LOAD_ARMED.store(false, Ordering::Relaxed);
             return;
         };
-        super::archived_recovery::on_load_begun();
         let decision = {
             let _ops = JOURNAL_OPS.lock().await;
             let channel = NodeDelegateChannel;
@@ -638,6 +639,11 @@ pub(crate) fn start_journal_load() {
             poke_topup();
         }
     });
+}
+
+/// [`walk_may_restore_rooms`] of this page load.
+pub(crate) fn walk_may_restore_rooms_now() -> bool {
+    walk_may_restore_rooms(&session())
 }
 
 /// The lineage changed (an archived generation was found on this node) or the

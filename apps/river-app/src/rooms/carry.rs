@@ -92,7 +92,8 @@
 //!
 //! **What is left to the web UI.** This app never writes freenet-migrate's journal or its
 //! markers, so a browser tab's journaled walk still runs as it would have, and merges over what
-//! was carried here (the same rooms at the same ranks, so they converge). What only that walk
+//! was carried here (the same rooms at the same ranks, so they converge). For the archived
+//! generations the web UI takes the marks below as its reason to read them too. What only that walk
 //! does: folding older generations' other fields into the winning copy (`own_purges`,
 //! `invitation_secrets`, read markers), merging `rooms_meta`'s room order, the single-blob
 //! `rooms_data` era, and the sent-message store (`outbound_dms`, with the archive list). For a
@@ -541,9 +542,14 @@ pub struct Carry {
     asked: bool,
     /// The walk went into the archived generations.
     in_archive: bool,
-    /// The newest archived version that keeps its rooms only in the single-blob form, which this
-    /// app does not carry.
-    blob_in: Option<String>,
+    /// The rooms archived versions keep in the single-blob form, which this app does not carry, by
+    /// slot key, with the newest version that has each; the rooms such a blob says were left; and
+    /// the newest version whose blob does not decode.
+    blob_rooms: BTreeMap<Vec<u8>, String>,
+    blob_left: HashSet<Vec<u8>>,
+    blob_unread: Option<String>,
+    /// What [`Self::left_in_old_form`] says, decided when the walk ends.
+    old_form: Option<String>,
     /// The marks still to store ([`ARCHIVE_PENDING_KEY`], [`ARCHIVE_DONE_KEY`]), and the one
     /// being stored.
     mark_pending: bool,
@@ -565,7 +571,10 @@ impl Carry {
             archive: Archive::Skip,
             asked: false,
             in_archive: false,
-            blob_in: None,
+            blob_rooms: BTreeMap::new(),
+            blob_left: HashSet::new(),
+            blob_unread: None,
+            old_form: None,
             mark_pending: false,
             mark_done: false,
             marking: false,
@@ -612,11 +621,48 @@ impl Carry {
         self.asked && self.carried == 0 && self.tombstones == 0
     }
 
-    /// An archived version keeps rooms in a form this app can't carry, and nothing newer held
-    /// any: the web UI can bring them back.
+    /// The archived version that keeps a room in a form this app can't carry, when nothing else
+    /// settles that room: the web UI can bring it back.
     pub fn left_in_old_form(&self) -> Option<&str> {
-        let nothing_newer = self.found.is_empty() && self.carried == 0 && self.tombstones == 0;
-        self.blob_in.as_deref().filter(|_| nothing_newer)
+        self.old_form.as_deref()
+    }
+
+    /// [`Self::left_in_old_form`], from what the walk read. A room counts as settled when the
+    /// current store holds its key, or a per-room copy or tombstone of it was found (or held back,
+    /// which is said on its own).
+    fn find_old_form(&self) -> Option<String> {
+        let settled = |k: &Vec<u8>| {
+            self.current.contains(k) || self.found.contains_key(k) || self.held.contains_key(k)
+        };
+        let stranded = self.blob_rooms.iter().find(|(k, _)| !settled(k));
+        stranded.map(|(_, version)| version.clone()).or_else(|| {
+            let nothing_else = self.found.is_empty() && self.current.is_empty();
+            self.blob_unread.clone().filter(|_| nothing_else)
+        })
+    }
+
+    /// Note the rooms of an archived version's single blob.
+    fn read_blob(&mut self, value: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Blob {
+            map: HashMap<ed25519_dalek::VerifyingKey, serde::de::IgnoredAny>,
+            #[serde(default)]
+            removed_rooms: HashSet<ed25519_dalek::VerifyingKey>,
+        }
+        let version = self.preds[self.at].version.clone();
+        let Ok(blob) = ciborium::de::from_reader::<Blob, _>(value) else {
+            self.blob_unread.get_or_insert(version);
+            return;
+        };
+        for key in blob.map.keys().map(room_storage_key) {
+            if !self.blob_left.contains(&key) {
+                self.blob_rooms
+                    .entry(key)
+                    .or_insert_with(|| version.clone());
+            }
+        }
+        self.blob_left
+            .extend(blob.removed_rooms.iter().map(room_storage_key));
     }
 
     /// What to ask next, or `None` once the walk is over.
@@ -664,6 +710,7 @@ impl Carry {
 
     fn end_walk(&mut self) {
         self.writes = self.found.keys().cloned().collect();
+        self.old_form = self.find_old_form();
         if self.in_archive {
             self.mark_pending = !self.writes.is_empty();
             self.mark_done =
@@ -705,6 +752,11 @@ impl Carry {
         }
         self.stopped = Some((version, why));
         self.end_walk();
+    }
+
+    /// Take over the ranks an earlier walk still has to take out of `rooms_meta`.
+    pub fn take_unranks(&mut self, earlier: &mut Carry) {
+        self.unranks.append(&mut earlier.unranks);
     }
 
     /// How many rooms (not tombstones) the walk found to carry and has not written yet.
@@ -915,16 +967,11 @@ impl Carry {
                     }
                     _ => {}
                 }
-                if value.is_some()
+                if let Some(value) = value
                     && key == FIXED_KEYS[0]
                     && self.at >= self.archive_from
-                    && self.blob_in.is_none()
-                    && !self
-                        .listed
-                        .iter()
-                        .any(|k| parse_room_storage_key(k).is_some())
                 {
-                    self.blob_in = Some(self.preds[self.at].version.clone());
+                    self.read_blob(value);
                 }
                 keys.pop_front();
                 if keys.is_empty() {
@@ -1204,7 +1251,10 @@ impl Carry {
         // The ranks still to take out stay: they are taken out first.
         self.unranking = false;
         self.in_archive = false;
-        self.blob_in = None;
+        self.blob_rooms.clear();
+        self.blob_left.clear();
+        self.blob_unread = None;
+        self.old_form = None;
         self.mark_pending = false;
         self.mark_done = false;
         self.marking = false;

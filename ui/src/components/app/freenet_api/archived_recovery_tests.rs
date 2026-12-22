@@ -18,11 +18,29 @@ struct FakeIo {
     installed: HashSet<[u8; 32]>,
     silent: HashMap<[u8; 32], u32>,
     down: bool,
-    store_fails: bool,
+    /// The store from this one on (counted from 0) is refused.
+    store_fails_from: Option<usize>,
+    /// The user turns this identity down while the generations are asked.
+    declines_meanwhile: Option<[u8; 32]>,
     now: u64,
+    record: RefCell<Option<Record>>,
     asked: RefCell<Vec<[u8; 32]>>,
     waves: RefCell<Vec<usize>>,
     stored: RefCell<Vec<Record>>,
+}
+
+impl FakeIo {
+    fn with(self, record: Record) -> Self {
+        *self.record.borrow_mut() = Some(record);
+        self
+    }
+    fn run(&self, forced: bool) -> Outcome {
+        block_on(drive(self, forced))
+    }
+    fn active(&self) -> HashSet<[u8; 32]> {
+        let record = self.record.borrow();
+        record.iter().flat_map(|r| r.active.clone()).collect()
+    }
 }
 
 impl ArchiveIo for FakeIo {
@@ -32,6 +50,11 @@ impl ArchiveIo for FakeIo {
     async fn probe(&self, targets: &[DelegateKey]) -> Result<Vec<Answer>, String> {
         if self.down {
             return Err("down".into());
+        }
+        if let (Some(id), Some(r)) = (self.declines_meanwhile, self.record.borrow_mut().as_mut()) {
+            if !r.declined.contains(&id) {
+                r.declined.push(id);
+            }
         }
         self.waves.borrow_mut().push(targets.len());
         Ok(targets
@@ -50,16 +73,32 @@ impl ArchiveIo for FakeIo {
             })
             .collect())
     }
-    async fn store(&self, record: &Record) -> Result<(), String> {
-        if self.store_fails {
+    fn record(&self) -> Option<Record> {
+        self.record.borrow().clone()
+    }
+    async fn update(&self, change: impl FnOnce(Option<Record>) -> Record) -> Result<(), String> {
+        if self
+            .store_fails_from
+            .is_some_and(|n| self.stored.borrow().len() >= n)
+        {
             return Err("refused".into());
         }
-        self.stored.borrow_mut().push(record.clone());
+        let new = change(self.record());
+        self.stored.borrow_mut().push(new.clone());
+        *self.record.borrow_mut() = Some(new);
         Ok(())
     }
     async fn sleep(&self, _ms: u64) {}
     fn now_ms(&self) -> u64 {
         self.now
+    }
+}
+
+/// A finished run that made `activated` generations active.
+fn finished(activated: usize) -> Outcome {
+    Outcome::Asked {
+        activated,
+        finished: true,
     }
 }
 
@@ -151,21 +190,21 @@ fn only_startup_generations_are_asked_until_an_archived_one_is_active() {
 #[test]
 fn a_new_user_is_asked_once_and_never_again_on_the_next_load() {
     let io = new_user();
-    let (outcome, record) = block_on(drive(&io, None, false));
-    assert_eq!(outcome, Outcome::Asked { found: 0 });
+    assert_eq!(io.run(false), finished(0));
     assert_eq!(io.asked.borrow().len(), 34, "one request each");
     assert!(io.waves.borrow().iter().all(|n| *n <= PROBE_WAVE));
-    let record = record.unwrap();
+    let record = io.record().unwrap();
     assert!(record.done && record.active.is_empty());
-    assert_eq!(io.stored.borrow().as_slice(), [record.clone()]);
+    // Open first, so a tab closed now is still asked for, then settled.
+    assert_eq!(*io.stored.borrow(), [Record::default(), record.clone()]);
 
     let next = FakeIo {
         now: io.now + DAY_MS,
         ..new_user()
-    };
-    let (outcome, after) = block_on(drive(&next, Some(record.clone()), false));
-    assert_eq!(outcome, Outcome::NotNeeded);
-    assert_eq!(after, Some(record));
+    }
+    .with(record.clone());
+    assert_eq!(next.run(false), Outcome::NotNeeded);
+    assert_eq!(next.record(), Some(record));
     assert!(next.asked.borrow().is_empty() && next.stored.borrow().is_empty());
 }
 
@@ -176,9 +215,8 @@ fn every_askable_generation_is_found_when_installed() {
             installed: HashSet::from([key]),
             ..new_user()
         };
-        let (outcome, record) = block_on(drive(&io, None, false));
-        assert_eq!(outcome, Outcome::Asked { found: 1 });
-        assert_eq!(record.unwrap().active, [key]);
+        assert_eq!(io.run(false), finished(1));
+        assert_eq!(io.active(), HashSet::from([key]));
     }
 }
 
@@ -189,14 +227,27 @@ fn a_user_with_rooms_is_not_asked_unless_they_ask() {
         installed: HashSet::from([askable()[5]]),
         ..new_user()
     };
-    assert_eq!(
-        block_on(drive(&io, None, false)),
-        (Outcome::NotNeeded, None)
-    );
-    assert!(io.asked.borrow().is_empty());
-    let (outcome, record) = block_on(drive(&io, None, true));
-    assert_eq!(outcome, Outcome::Asked { found: 1 });
-    assert_eq!(record.unwrap().active, [askable()[5]]);
+    assert_eq!(io.run(false), Outcome::NotNeeded);
+    assert!(io.asked.borrow().is_empty() && io.record().is_none());
+    assert_eq!(io.run(true), finished(1));
+    assert_eq!(io.active(), HashSet::from([askable()[5]]));
+}
+
+/// The tab closed half way, and the user joined a room before the next load.
+#[test]
+fn a_run_cut_short_is_finished_although_there_are_rooms_by_now() {
+    let cut = FakeIo {
+        down: true,
+        ..new_user()
+    };
+    assert_eq!(cut.run(false), Outcome::Failed);
+    let next = FakeIo {
+        rooms_empty: Some(false),
+        installed: HashSet::from([askable()[5]]),
+        ..new_user()
+    }
+    .with(cut.record().expect("an open record"));
+    assert_eq!(next.run(false), finished(1));
 }
 
 #[test]
@@ -206,9 +257,9 @@ fn an_unsettled_load_asks_nothing() {
         ..new_user()
     };
     for forced in [false, true] {
-        assert_eq!(block_on(drive(&io, None, forced)), (Outcome::Failed, None));
+        assert_eq!(io.run(forced), Outcome::Failed);
     }
-    assert!(io.asked.borrow().is_empty());
+    assert!(io.asked.borrow().is_empty() && io.record().is_none());
 }
 
 /// A slow generation is waited for before anything older is activated.
@@ -220,60 +271,118 @@ fn a_generation_silent_at_first_is_asked_again() {
         silent: HashMap::from([(slow, 2)]),
         ..new_user()
     };
-    let (outcome, record) = block_on(drive(&io, None, false));
-    assert_eq!(outcome, Outcome::Asked { found: 2 });
-    let record = record.unwrap();
-    assert!(record.done);
-    assert_eq!(io.stored.borrow().len(), 1, "recorded once, with both");
-    assert_eq!(
-        HashSet::from_iter(record.active),
-        HashSet::from([slow, older])
-    );
+    assert_eq!(io.run(false), finished(2));
+    assert_eq!(io.stored.borrow().len(), 2, "recorded once, with both");
+    assert_eq!(io.active(), HashSet::from([slow, older]));
 }
 
+/// freenet/river#770: the silent one may hold the tombstone of a room an older
+/// one still has, so nothing older is read until it answers or is given up on.
 #[test]
-fn a_generation_that_stays_silent_is_asked_on_a_few_loads_only() {
-    let mute = askable()[10];
+fn a_silent_generation_withholds_the_older_ones_for_a_few_loads_only() {
+    let (newer, mute, older) = (askable()[30], askable()[10], askable()[2]);
     let io = FakeIo {
-        // Rooms were found meanwhile: an open record is still settled.
-        rooms_empty: Some(false),
+        installed: HashSet::from([newer, older]),
         silent: HashMap::from([(mute, u32::MAX)]),
         ..new_user()
     };
-    let mut record = Some(Record {
-        active: vec![askable()[2]],
-        ..Default::default()
-    });
-    let mut loads = 0;
-    loop {
-        let (outcome, after) = block_on(drive(&io, record, false));
-        record = after;
-        if outcome == Outcome::NotNeeded {
-            break;
-        }
-        loads += 1;
+    for load in 1..MAX_OPEN_LOADS {
+        let outcome = io.run(false);
+        let activated = usize::from(load == 1);
+        assert_eq!(
+            outcome,
+            Outcome::Asked {
+                activated,
+                finished: false
+            }
+        );
+        assert_eq!(io.active(), HashSet::from([newer]), "load {load}");
     }
-    assert_eq!(loads, MAX_OPEN_LOADS);
-    let record = record.unwrap();
-    assert!(record.done);
-    assert_eq!(record.active, [askable()[2]], "what was found stays");
+    assert_eq!(io.run(false), finished(1));
+    assert_eq!(io.active(), HashSet::from([newer, older]));
+    assert_eq!(io.run(false), Outcome::NotNeeded);
+}
+
+#[test]
+fn a_silent_generation_that_answers_later_is_read_with_the_older_ones() {
+    let (slow, older) = (askable()[10], askable()[2]);
+    let io = FakeIo {
+        // Rooms were found meanwhile: an open record is still settled.
+        rooms_empty: Some(false),
+        installed: HashSet::from([slow, older]),
+        silent: HashMap::from([(slow, PROBE_ROUNDS)]),
+        ..new_user()
+    }
+    .with(Record::default());
+    io.run(false);
+    assert!(io.active().is_empty());
+    assert_eq!(io.run(false), finished(2));
 }
 
 /// The record is durable before anything is imported.
 #[test]
 fn nothing_is_activated_when_the_answer_cannot_be_recorded() {
-    for io in [
-        FakeIo {
-            store_fails: true,
+    for store_fails_from in [0, 1] {
+        let io = FakeIo {
+            store_fails_from: Some(store_fails_from),
             installed: HashSet::from([askable()[7]]),
             ..new_user()
-        },
-        FakeIo {
-            down: true,
-            ..new_user()
-        },
-    ] {
-        assert_eq!(block_on(drive(&io, None, false)), (Outcome::Failed, None));
+        };
+        assert_eq!(io.run(false), Outcome::Failed);
+        assert!(io.active().is_empty());
+    }
+}
+
+/// "Keep the current one", pressed while a run is still asking.
+#[test]
+fn a_decision_made_during_a_run_is_kept() {
+    let io = FakeIo {
+        declines_meanwhile: Some([9; 32]),
+        ..new_user()
+    }
+    .with(Record::default());
+    assert_eq!(io.run(false), finished(0));
+    assert_eq!(io.record().unwrap().declined, [[9; 32]]);
+
+    // And while the record itself is being stored.
+    let before = Record {
+        review: true,
+        ..Default::default()
+    };
+    let live = Record {
+        review: false,
+        declined: vec![[9; 32]],
+        ..Default::default()
+    };
+    let new = Record {
+        done: true,
+        active: vec![[1; 32]],
+        ..before.clone()
+    };
+    let merged = keep_decisions(Some(before), Some(live), new);
+    assert!(merged.done && !merged.review);
+    assert_eq!(
+        (merged.active, merged.declined),
+        (vec![[1; 32]], vec![[9; 32]])
+    );
+}
+
+/// A failed run must not import: what it found may not be recorded.
+#[test]
+fn what_a_run_shows_and_whether_it_reads_the_generations() {
+    let open = Outcome::Asked {
+        activated: 0,
+        finished: false,
+    };
+    assert_eq!(look_result(Outcome::Failed, true), LookStatus::Failed);
+    assert_eq!(look_result(open, true), LookStatus::Failed);
+    assert_eq!(look_result(finished(0), true), LookStatus::Found);
+    assert_eq!(look_result(finished(0), false), LookStatus::Nothing);
+    for forced in [false, true] {
+        assert!(!reload_after(Outcome::Failed, forced));
+        assert!(reload_after(finished(1), forced));
+        assert_eq!(reload_after(finished(0), forced), forced);
+        assert_eq!(reload_after(Outcome::NotNeeded, forced), forced);
     }
 }
 
@@ -301,11 +410,11 @@ fn looking_again_offers_what_was_turned_down_and_keeps_what_was_found() {
         declined: vec![[9; 32]],
         ..Default::default()
     };
-    let after = record_after(Some(before.clone()), &[[2; 32]], 0, true, 5);
+    let after = record_after(Some(before.clone()), &[[2; 32]], &[], true, 5);
     assert_eq!(after.active, [[1; 32], [2; 32]]);
     assert!(after.declined.is_empty() && after.done);
     assert_eq!(after.open_loads, 0);
-    let after = record_after(Some(before), &[], 0, false, 5);
+    let after = record_after(Some(before), &[], &[], false, 5);
     assert_eq!(after.declined, [[9; 32]]);
 }
 
@@ -361,5 +470,277 @@ fn a_rekey_carries_kept_identities_and_not_the_record() {
             classify_recovered(key, b"any"),
             RecoveredItem::MigrationMarker
         ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switching identity
+// ---------------------------------------------------------------------------
+
+fn vk(seed: u8) -> VerifyingKey {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key()
+}
+
+const OWNER: u8 = 60;
+
+/// The user's copy of the room, as identity `seed`.
+fn room_as(seed: u8) -> RoomData {
+    let mut room = crate::room_data::test_minimal_room_data(vk(OWNER));
+    room.self_sk = Some(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]));
+    room.self_vk = Some(vk(seed));
+    room
+}
+
+fn sent(text: &str, seed: u8) -> OutboundDmStore {
+    let id = river_core::room_state::member::MemberId::from(&vk(seed));
+    OutboundDmStore {
+        entries: vec![river_core::chat_delegate::OutboundDmEntry {
+            room_owner_vk: vk(OWNER).to_bytes(),
+            sender: id,
+            recipient: id,
+            purge_token: river_core::room_state::direct_messages::PurgeToken([seed; 16]),
+            timestamp: 1,
+            plaintext: text.to_owned(),
+        }],
+        hidden_threads: vec![],
+    }
+}
+
+/// A scripted environment for one switch. `fails` names the step that fails.
+struct FakeSwitch {
+    room: RefCell<RoomData>,
+    dms: RefCell<OutboundDmStore>,
+    store: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
+    fails: &'static str,
+    /// Another identity takes the room just before the switch.
+    raced_by: Option<u8>,
+    log: RefCell<Vec<&'static str>>,
+}
+
+impl FakeSwitch {
+    fn new(seed: u8, text: &str) -> Self {
+        FakeSwitch {
+            room: RefCell::new(room_as(seed)),
+            dms: RefCell::new(sent(text, seed)),
+            store: RefCell::default(),
+            fails: "",
+            raced_by: None,
+            log: RefCell::default(),
+        }
+    }
+    fn step(&self, name: &'static str) -> Result<(), String> {
+        self.log.borrow_mut().push(name);
+        if self.fails == name {
+            return Err(format!("{name} failed"));
+        }
+        Ok(())
+    }
+    fn identity(&self) -> VerifyingKey {
+        self.room.borrow().self_verifying_key().unwrap()
+    }
+    /// The identity stored under its kept key, read as a later load would.
+    fn kept(&self, seed: u8) -> Option<VerifyingKey> {
+        let store = self.store.borrow();
+        let bytes = store.get(&kept_identity_key(&vk(OWNER), &vk(seed)))?;
+        match ciborium::from_reader::<RoomSlot, _>(&bytes[..]).unwrap() {
+            RoomSlot::Present(room) => room.signing_key().map(|k| k.verifying_key()),
+            _ => None,
+        }
+    }
+}
+
+impl SwitchIo for FakeSwitch {
+    async fn current(&self) -> Option<RoomData> {
+        Some(self.room.borrow().clone())
+    }
+    async fn sent_dms(&self) -> Result<OutboundDmStore, String> {
+        self.step("read dms")?;
+        Ok(self.dms.borrow().clone())
+    }
+    async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+        self.step("get")?;
+        Ok(self.store.borrow().get(&key).cloned())
+    }
+    async fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
+        self.step(if key.starts_with(KEPT_DMS_PREFIX) {
+            "keep dms"
+        } else {
+            "keep identity"
+        })?;
+        self.store.borrow_mut().insert(key, value);
+        Ok(())
+    }
+    async fn adopt(&self, replaced: VerifyingKey, old: RoomData) -> Result<(), String> {
+        if let Some(seed) = self.raced_by {
+            *self.room.borrow_mut() = room_as(seed);
+        }
+        self.step("adopt")?;
+        if self.identity() != replaced {
+            return Err("changed meanwhile".into());
+        }
+        *self.room.borrow_mut() = old;
+        // As the live one: a changed identity drops the room's sent messages.
+        *self.dms.borrow_mut() = OutboundDmStore::default();
+        Ok(())
+    }
+    async fn restore_dms(&self, sent: OutboundDmStore) -> Result<(), String> {
+        self.step("restore dms")?;
+        self.dms.borrow_mut().entries.extend(sent.entries);
+        Ok(())
+    }
+    async fn save_rooms(&self) -> Result<(), String> {
+        self.step("save rooms")
+    }
+}
+
+/// The replaced identity and its messages are durable before the switch, and
+/// switching back brings both back.
+#[test]
+fn a_switch_and_back_loses_no_identity_and_no_sent_message() {
+    let io = FakeSwitch::new(1, "from new");
+    let replaced = block_on(switch_with(&io, vk(OWNER), room_as(2))).unwrap();
+    assert_eq!(replaced.self_verifying_key(), Some(vk(1)));
+    assert_eq!(
+        *io.log.borrow(),
+        [
+            "read dms",
+            "get",
+            "keep dms",
+            "keep identity",
+            "adopt",
+            "restore dms",
+            "save rooms"
+        ]
+    );
+    assert_eq!((io.identity(), io.kept(1)), (vk(2), Some(vk(1))));
+    assert!(io.dms.borrow().entries.is_empty());
+
+    *io.dms.borrow_mut() = sent("from old", 2);
+    block_on(switch_with(&io, vk(OWNER), replaced)).unwrap();
+    assert_eq!((io.identity(), io.kept(2)), (vk(1), Some(vk(2))));
+    assert_eq!(*io.dms.borrow(), sent("from new", 1));
+
+    block_on(switch_with(&io, vk(OWNER), room_as(2))).unwrap();
+    assert_eq!(*io.dms.borrow(), sent("from old", 2));
+}
+
+#[test]
+fn a_switch_whose_backup_fails_changes_nothing() {
+    for fails in ["read dms", "get", "keep dms", "keep identity"] {
+        let io = FakeSwitch {
+            fails,
+            ..FakeSwitch::new(1, "from new")
+        };
+        assert!(block_on(switch_with(&io, vk(OWNER), room_as(2))).is_err());
+        assert_eq!(io.log.borrow().last(), Some(&fails));
+        assert_eq!(io.identity(), vk(1), "{fails}");
+        assert_eq!(*io.dms.borrow(), sent("from new", 1), "{fails}");
+    }
+}
+
+#[test]
+fn a_switch_is_refused_when_the_identity_changed_meanwhile() {
+    let io = FakeSwitch {
+        raced_by: Some(3),
+        ..FakeSwitch::new(1, "from new")
+    };
+    assert!(block_on(switch_with(&io, vk(OWNER), room_as(2))).is_err());
+    assert_eq!(io.identity(), vk(3), "not overwritten: it is not backed up");
+    assert_eq!(io.log.borrow().last(), Some(&"adopt"));
+}
+
+/// A switch that could not be stored must not look finished.
+#[test]
+fn a_switch_that_was_not_saved_says_so() {
+    let io = FakeSwitch {
+        fails: "save rooms",
+        ..FakeSwitch::new(1, "from new")
+    };
+    let error = block_on(switch_with(&io, vk(OWNER), room_as(2))).err();
+    assert!(error.is_some_and(|e| e.contains("could not store")));
+    assert_eq!(io.kept(1), Some(vk(1)));
+}
+
+// ---------------------------------------------------------------------------
+// The hooks
+// ---------------------------------------------------------------------------
+
+/// The calls that make all of the above run live in code that needs a browser
+/// and a node. Without any one of them the suite would pass and a returning
+/// user would see "No rooms yet" again (or a new user the old flood).
+#[test]
+fn the_hooks_are_in_place() {
+    fn body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let from = src.find(start).unwrap_or_else(|| panic!("no {start}"));
+        let len = src[from..].find(end).unwrap_or(src.len() - from);
+        &src[from..from + len]
+    }
+    let own = include_str!("archived_recovery.rs");
+    let journal = include_str!("migration_journal.rs");
+    let handler = include_str!("response_handler.rs");
+    let walk = include_str!("delegate_migration.rs");
+    let sweep = include_str!("../chat_delegate.rs");
+    let marker = include_str!("../legacy_sweep_marker.rs");
+    let start = body(journal, "pub(crate) fn start_journal_load() {", "\n}\n");
+    assert!(
+        start.find("archived_recovery::on_load_begun()").unwrap()
+            < start.find("LOAD_ARMED").unwrap(),
+        "a run that failed must be tried again on a reconnect"
+    );
+    for (what, src, needle) in [
+        ("asked", own, "archive_boundary(), &active_generations()"),
+        ("settled", own, "chat_delegate::room_set_complete("),
+        ("offers", own, ".filter(|d| worth_offering("),
+        (
+            "reload",
+            body(own, "async fn run() {", "\n}\n"),
+            "read_active_again();",
+        ),
+        (
+            "sweep",
+            body(own, "fn read_active_again() {", "\n}\n"),
+            "s.sweep_wanted = true",
+        ),
+        (
+            "rearm",
+            body(own, "fn read_active_again() {", "\n}\n"),
+            "rearm_for_new_lineage(); chat_delegate::retry_rooms_load();",
+        ),
+        ("lineage", journal, "archived_recovery::asked_lineage()"),
+        (
+            "begin",
+            journal,
+            "if let Err(e) = super::archived_recovery::ensure_loaded().await {",
+        ),
+        (
+            "generations",
+            sweep,
+            "archived_recovery::asked_generations()",
+        ),
+        (
+            "unread record",
+            sweep,
+            "if record_read.is_err() { mark_fetch_failure_if_current(",
+        ),
+        ("marker", marker, "asked_pairs()"),
+        (
+            "late answers",
+            handler,
+            "archived_recovery::is_unasked_archived(",
+        ),
+        ("button", handler, "archived_recovery::take_sweep_wanted()"),
+        ("desktop", handler, "archived_recovery::note_listed("),
+        (
+            "swept offers",
+            handler,
+            "defer(super::archived_recovery::refresh_offers)",
+        ),
+        ("walked offers", walk, "archived_recovery::refresh_offers()"),
+    ] {
+        let squeeze = |s: &str| s.split_whitespace().collect::<String>().replace(",)", ")");
+        assert!(
+            squeeze(src).contains(&squeeze(needle)),
+            "{what}: `{needle}` is gone"
+        );
     }
 }

@@ -10496,6 +10496,73 @@ mod rekey {
         ]
     }
 
+    /// How often the node was asked anything of `delegate`.
+    fn asks_of(node: &FakeNode, delegate: &DelegateKey) -> usize {
+        node.with(|w| {
+            w.legacy_asks
+                .iter()
+                .filter(|(_, k, _)| k == delegate)
+                .count()
+        })
+    }
+
+    /// The real registry's V41: the newest generation that is not read at every start.
+    fn newest_archived() -> DelegateKey {
+        let v41 = predecessors().iter().find(|p| p.version == "V41");
+        v41.expect("V41 is registered").key.clone()
+    }
+
+    /// A user who last opened River before December 2026: their rooms come back, and the next
+    /// start does not look again.
+    #[test]
+    fn rooms_of_an_archived_generation_come_back_once() {
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let v41 = newest_archived();
+        node.with(|w| {
+            on_network(w, &[&a]);
+            let store = legacy_store(vec![(room_storage_key(&a.vk()), a.slot())]);
+            w.legacy.insert(v41.clone(), store);
+        });
+        let done = |w: &World| w.slots.contains_key(crate::rooms::carry::ARCHIVE_DONE_KEY);
+        let session = start(&node, "archived-once", quick());
+        session.wait_rooms("the room is back", |r, _, _| names(r) == ["A"]);
+        session.wait_until("the archive is marked read", || node.with(|w| done(w)));
+        session.wait_until("the carry is over", || carrying_done(&session));
+        drop(session);
+        let asked = asks_of(&node, &v41);
+        assert!(asked > 0);
+        let session = start(&node, "archived-again", quick());
+        session.wait_rooms("still there", |r, _, s| {
+            names(r) == ["A"] && s == LinkStatus::Live
+        });
+        session.wait_until("the carry is over", || carrying_done(&session));
+        assert_eq!(asks_of(&node, &v41), asked);
+    }
+
+    /// A user who has rooms is not asked for, and gets the missing one with "Look for rooms".
+    #[test]
+    fn looking_for_older_rooms_brings_a_missing_one_back() {
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let b = TestRoom::new(2, "B", 1, &["b1"]);
+        let v41 = newest_archived();
+        node.with(|w| {
+            on_network(w, &[&a, &b]);
+            w.slots.insert(room_storage_key(&a.vk()), a.slot());
+            let store = legacy_store(vec![(room_storage_key(&b.vk()), b.slot())]);
+            w.legacy.insert(v41.clone(), store);
+        });
+        let session = start(&node, "archived-look", quick());
+        session.wait_rooms("A is shown", |r, _, s| {
+            names(r) == ["A"] && s == LinkStatus::Live
+        });
+        session.wait_until("the carry is over", || carrying_done(&session));
+        assert_eq!(asks_of(&node, &v41), 0);
+        session.act(&a, Action::LookForOlderRooms);
+        session.wait_rooms("B is back", |r, _, _| names(r) == ["A", "B"]);
+    }
+
     /// The regression: a node whose current chat delegate is empty (the delegate was re-keyed
     /// and only the web UI's walk would carry the rooms) and whose earlier delegates hold the
     /// rooms. Before #889 the app showed an empty list.

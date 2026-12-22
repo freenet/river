@@ -16,7 +16,10 @@
 //!   been found to hold ([`Record::active`]).
 //! * When a load settles with no rooms at all, each archived generation gets ONE
 //!   `ListRequest`, in the background ([`drive`]). The load state is not
-//!   touched, so a new user keeps seeing "No rooms yet".
+//!   touched, so a new user keeps seeing "No rooms yet". A user who HAS rooms is
+//!   not asked for automatically: an old generation can still hold a room they
+//!   left before leaving was recorded (freenet/river#770), and importing it
+//!   unasked would bring it back. They have the button below.
 //! * A generation that answers at all is installed here. It is made active,
 //!   durably, BEFORE anything is read from it, and the load runs again. From
 //!   then on it is an ordinary predecessor: the same sweep, ranked merge,
@@ -31,11 +34,12 @@
 //! # What an answer means
 //!
 //! Only "it answered" activates a generation, and only a typed "missing
-//! delegate" counts as absent. Silence is neither. Silent generations are asked
-//! again ([`PROBE_ROUNDS`]) before anything older is activated, because a newer
-//! one may hold the tombstone of a room an older one still has
-//! (freenet/river#770). If some stay silent the record is left open and the next
-//! loads ask again, rooms or not, at most [`MAX_OPEN_LOADS`] times.
+//! delegate" counts as absent. Silence is neither. A silent generation is asked
+//! again ([`PROBE_ROUNDS`]), and while it stays silent nothing OLDER is
+//! activated, because it may hold the tombstone of a room an older one still has
+//! (freenet/river#770). The record is left open and the next loads ask again,
+//! rooms or not. After [`MAX_OPEN_LOADS`] such loads the silent one is given up
+//! on, so it cannot withhold the older ones for good.
 //!
 //! # Two identities for one room
 //!
@@ -43,8 +47,10 @@
 //! identity there. The ranked merge keeps it (the current delegate outranks
 //! every older generation), so recovery never replaces it. The merge notes the
 //! identity it did not take (`MergeRanks::displaced`), and [`refresh_offers`]
-//! offers it in the rail. Switching saves the identity it replaces first
-//! ([`KEPT_IDENTITY_PREFIX`]), so neither is ever lost.
+//! offers it in the rail. Switching ([`switch_with`]) stores the identity it
+//! replaces first ([`KEPT_IDENTITY_PREFIX`]), and the direct messages sent under
+//! it ([`KEPT_DMS_PREFIX`], the only readable copy of them), so switching back
+//! brings both back.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +61,7 @@ use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
 use freenet_migrate::DelegateLineageEntry;
 use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+use river_core::chat_delegate::{ChatDelegateKey, OutboundDmStore};
 use river_core::room_state::privacy::SealedBytes;
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +122,15 @@ pub(crate) const DESKTOP_ARCHIVED_PREFIX: &[u8] = b"__river_app_archived_walk__"
 /// User data: a re-key carries it (`RecoveredItem::KeptIdentity`).
 pub(crate) const KEPT_IDENTITY_PREFIX: &[u8] = b"river_kept_identity:";
 
+/// Storage-key prefix of the direct messages sent under such an identity, keyed
+/// the same way and holding an [`OutboundDmStore`]. Also carried by a re-key.
+pub(crate) const KEPT_DMS_PREFIX: &[u8] = b"river_kept_dms:";
+
+/// Whether `key` holds something [`switch_identity`] kept for the user.
+pub(crate) fn is_kept_key(key: &[u8]) -> bool {
+    key.starts_with(KEPT_IDENTITY_PREFIX) || key.starts_with(KEPT_DMS_PREFIX)
+}
+
 /// Archived generations asked at once: one request each, so this is the size of
 /// one startup sweep wave (`SWEEP_WAVE_GENERATIONS` times three requests).
 const PROBE_WAVE: usize = 12;
@@ -129,6 +145,10 @@ pub(crate) const RECHECK_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The longest a run waits for the load to settle.
 const SETTLE_MAX_MS: u64 = 180_000;
 const SETTLE_POLL_MS: u64 = 500;
+/// Polls in a row that see a load ended without the whole room set.
+const STUCK_POLLS: u32 = 4;
+/// How long after a load an undecided offer that did not come back is given up.
+const REVIEW_GRACE_MS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
 // Which generations are asked
@@ -251,6 +271,10 @@ struct State {
     /// load that finds something (which loads again) would use up
     /// [`MAX_OPEN_LOADS`] by itself.
     asked: bool,
+    /// The current delegate holds the desktop app's marks: it carried rooms from
+    /// an archived generation, and left what only this UI carries (sent direct
+    /// messages, room order, read markers).
+    desktop_carried: bool,
     /// Identities replaced earlier, as stored under [`KEPT_IDENTITY_PREFIX`].
     kept: Vec<(VerifyingKey, RoomData)>,
 }
@@ -258,6 +282,10 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 /// One reader of the record at a time: two would share one correlation key.
 static RECORD_READ: LazyLock<futures::lock::Mutex<()>> =
+    LazyLock::new(|| futures::lock::Mutex::new(()));
+/// One writer of the record at a time, for the same reason, and so an older
+/// snapshot never lands after a newer one.
+static RECORD_WRITE: LazyLock<futures::lock::Mutex<()>> =
     LazyLock::new(|| futures::lock::Mutex::new(()));
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -303,6 +331,16 @@ pub(crate) async fn ensure_loaded() -> Result<(), String> {
     Ok(())
 }
 
+/// What the current delegate listed in this load.
+pub(crate) fn note_listed(keys: &[ChatDelegateKey]) {
+    if keys
+        .iter()
+        .any(|k| k.as_bytes().starts_with(DESKTOP_ARCHIVED_PREFIX))
+    {
+        with_state(|s| s.desktop_carried = true);
+    }
+}
+
 /// Take the request to sweep the asked generations over a non-empty room set.
 pub(crate) fn take_sweep_wanted() -> bool {
     with_state(|s| std::mem::take(&mut s.sweep_wanted))
@@ -333,28 +371,38 @@ pub(crate) enum Answer {
     Silent,
 }
 
-/// Whether a settled load asks the archived generations. Pure.
+/// Whether a settled load asks the archived generations. `wanted`: it has no
+/// rooms, or the desktop app carried some and left the rest. Pure.
 pub(crate) fn probe_wanted(
     record: Option<&Record>,
-    rooms_empty: bool,
+    wanted: bool,
     forced: bool,
     now_ms: u64,
 ) -> bool {
     match record {
         _ if forced => true,
-        None => rooms_empty,
-        // Something stayed silent: it may hold a newer copy of what was found.
+        None => wanted,
+        // Not finished: a tab closed half way, or a generation that stayed
+        // silent and may hold a newer copy of what was found.
         Some(r) if !r.done => true,
-        Some(r) => rooms_empty && now_ms.saturating_sub(r.checked_at_ms) >= RECHECK_AFTER_MS,
+        Some(r) => wanted && now_ms.saturating_sub(r.checked_at_ms) >= RECHECK_AFTER_MS,
     }
 }
 
-/// The record after a run that found `found` installed and left `silent`
-/// generations unanswered. Pure.
+/// How new an archived generation is: its registry index.
+fn age(key: &[u8; 32]) -> usize {
+    legacy_delegate_pairs()
+        .iter()
+        .position(|(k, _)| k == key)
+        .unwrap_or(0)
+}
+
+/// The record after a run that found `found` installed and got no answer from
+/// `silent`. Pure.
 pub(crate) fn record_after(
     before: Option<Record>,
     found: &[[u8; 32]],
-    silent: usize,
+    silent: &[[u8; 32]],
     forced: bool,
     now_ms: u64,
 ) -> Record {
@@ -362,31 +410,43 @@ pub(crate) fn record_after(
     if forced {
         // The user is looking again: offer what they once turned down.
         record.declined.clear();
-        record.open_loads = 0;
+        if record.done {
+            record.open_loads = 0;
+        }
     }
+    if !silent.is_empty() {
+        record.open_loads = record.open_loads.saturating_add(1);
+    }
+    record.done = silent.is_empty() || record.open_loads >= MAX_OPEN_LOADS;
+    let newest_silent = silent.iter().map(age).max();
     for key in found {
-        if !record.active.contains(key) {
+        // Held back: see "What an answer means" in the module docs.
+        let held = !record.done && newest_silent.is_some_and(|silent| age(key) < silent);
+        if !held && !record.active.contains(key) {
             record.active.push(*key);
         }
     }
     record.checked_at_ms = now_ms;
-    if silent > 0 {
-        record.open_loads = record.open_loads.saturating_add(1);
-    }
-    record.done = silent == 0 || record.open_loads >= MAX_OPEN_LOADS;
     record
 }
 
 /// What a run reads from and does to its environment ([`LiveIo`]; scripted in
 /// the tests).
 pub(crate) trait ArchiveIo {
-    /// Wait for the load to settle: `Some(no rooms)`, or `None` if it did not,
-    /// or the current room set is not known complete.
+    /// Wait for the load to settle: `Some(nothing here yet)` (see
+    /// [`probe_wanted`]), or `None` if it did not, or the current room set is
+    /// not known complete.
     fn settled(&self, forced: bool) -> impl Future<Output = Option<bool>>;
     /// Ask `targets` for their key index, all at once. `Err`: the connection is
     /// down.
     fn probe(&self, targets: &[DelegateKey]) -> impl Future<Output = Result<Vec<Answer>, String>>;
-    fn store(&self, record: &Record) -> impl Future<Output = Result<(), String>>;
+    /// The record as it is now.
+    fn record(&self) -> Option<Record>;
+    /// Change the record, durably. `Err`: not stored, and nothing changed.
+    fn update(
+        &self,
+        change: impl FnOnce(Option<Record>) -> Record,
+    ) -> impl Future<Output = Result<(), String>>;
     fn sleep(&self, ms: u64) -> impl Future<Output = ()>;
     fn now_ms(&self) -> u64;
 }
@@ -397,28 +457,31 @@ pub(crate) enum Outcome {
     /// Nothing was asked.
     NotNeeded,
     /// The load did not settle, or the connection or a store failed. Nothing
-    /// changed; a later load tries again.
+    /// became active; a later load tries again.
     Failed,
-    /// Every question was asked; `found` generations became active.
-    Asked { found: usize },
+    /// Every question was asked; `activated` generations became active, and
+    /// `finished` says none is still waited for.
+    Asked { activated: usize, finished: bool },
 }
 
 /// One run: decide, ask, record. The caller sweeps again when it should.
-pub(crate) async fn drive<IO: ArchiveIo>(
-    io: &IO,
-    before: Option<Record>,
-    forced: bool,
-) -> (Outcome, Option<Record>) {
-    let Some(rooms_empty) = io.settled(forced).await else {
-        return (Outcome::Failed, before);
+pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
+    let Some(wanted) = io.settled(forced).await else {
+        return Outcome::Failed;
     };
-    if !probe_wanted(before.as_ref(), rooms_empty, forced, io.now_ms()) {
-        return (Outcome::NotNeeded, before);
+    let before = io.record();
+    if !probe_wanted(before.as_ref(), wanted, forced, io.now_ms()) {
+        return Outcome::NotNeeded;
     }
-    let active = before
-        .as_ref()
-        .map(|r| r.active.clone())
-        .unwrap_or_default();
+    if before.is_none() {
+        // An open record, so a user who closes the tab now, or joins a room
+        // before the next load, is still asked for.
+        if let Err(e) = io.update(Option::unwrap_or_default).await {
+            warn!("archived generations: could not open the record ({e}); a later load asks");
+            return Outcome::Failed;
+        }
+    }
+    let active = before.map(|r| r.active).unwrap_or_default();
     let mut unanswered = probe_targets(legacy_delegate_pairs(), &active);
     info!(
         "archived generations: asking {} older chat delegates once, in the background",
@@ -438,7 +501,7 @@ pub(crate) async fn drive<IO: ArchiveIo>(
                 Ok(answers) => answers,
                 Err(e) => {
                     warn!("archived generations: asking failed ({e}); a later load asks again");
-                    return (Outcome::Failed, before);
+                    return Outcome::Failed;
                 }
             };
             for (i, target) in wave.iter().enumerate() {
@@ -451,26 +514,29 @@ pub(crate) async fn drive<IO: ArchiveIo>(
         }
         unanswered = silent;
     }
-    let record = record_after(
-        before.clone(),
-        &found,
-        unanswered.len(),
-        forced,
-        io.now_ms(),
-    );
+    let silent: Vec<[u8; 32]> = unanswered
+        .iter()
+        .filter_map(|key| key.bytes().try_into().ok())
+        .collect();
     info!(
         "archived generations: {} hold a store on this node, {} did not answer",
         found.len(),
-        unanswered.len()
+        silent.len()
     );
     // Durable before anything is imported: the journal entries of a generation
     // that is not in the record are invisible to the next load.
-    match io.store(&record).await {
-        Ok(()) => (Outcome::Asked { found: found.len() }, Some(record)),
-        Err(e) => {
-            warn!("archived generations: could not record the answer ({e}); not importing");
-            (Outcome::Failed, before)
-        }
+    let now_ms = io.now_ms();
+    if let Err(e) = io
+        .update(|live| record_after(live, &found, &silent, forced, now_ms))
+        .await
+    {
+        warn!("archived generations: could not record the answer ({e}); not importing");
+        return Outcome::Failed;
+    }
+    let after = io.record().unwrap_or_default();
+    Outcome::Asked {
+        activated: after.active.len().saturating_sub(active.len()),
+        finished: after.done,
     }
 }
 
@@ -479,20 +545,32 @@ struct LiveIo;
 impl ArchiveIo for LiveIo {
     async fn settled(&self, forced: bool) -> Option<bool> {
         let mut waited = 0;
+        let (mut stuck, mut retried) = (0, false);
         loop {
             // Signals are read inside `defer` (dioxus-signal-safety.md).
             let (tx, rx) = futures::channel::oneshot::channel();
             crate::util::defer(move || {
                 let state = *chat_delegate::ROOMS_LOAD_STATE.peek();
-                let resolved = state == RoomsLoadState::Loaded
-                    || (forced && state == RoomsLoadState::LoadFailed);
-                let ready = resolved
-                    && chat_delegate::pending_load_workers() == 0
+                let over = matches!(state, RoomsLoadState::Loaded | RoomsLoadState::LoadFailed)
+                    && chat_delegate::pending_load_workers() == 0;
+                let ready = over
+                    && state == RoomsLoadState::Loaded
                     && chat_delegate::room_set_complete(chat_delegate::current_load_attempt());
-                let _ = tx.send(ready.then(|| ROOMS.peek().map.is_empty()));
+                let _ = tx.send((over, ready.then(|| ROOMS.peek().map.is_empty())));
             });
-            if let Ok(Some(rooms_empty)) = rx.await {
-                return Some(rooms_empty);
+            let (over, ready) = rx.await.unwrap_or_default();
+            if let Some(rooms_empty) = ready {
+                return Some(rooms_empty || with_state(|s| s.desktop_carried));
+            }
+            // A load that ended without the whole room set does not get better
+            // by waiting. The user is waiting: load again once, then say so.
+            stuck = if over { stuck + 1 } else { 0 };
+            if forced && stuck >= STUCK_POLLS {
+                if retried {
+                    return None;
+                }
+                (stuck, retried) = (0, true);
+                chat_delegate::retry_rooms_load();
             }
             if waited >= SETTLE_MAX_MS {
                 return None;
@@ -544,8 +622,25 @@ impl ArchiveIo for LiveIo {
         Ok(futures::future::join_all(answers).await)
     }
 
-    async fn store(&self, record: &Record) -> Result<(), String> {
-        store_record(record).await
+    fn record(&self) -> Option<Record> {
+        with_state(|s| s.record.clone())
+    }
+
+    async fn update(&self, change: impl FnOnce(Option<Record>) -> Record) -> Result<(), String> {
+        let _one = RECORD_WRITE.lock().await;
+        let before = self.record();
+        let new = change(before.clone());
+        store_record(&new).await?;
+        let changed_meanwhile = with_state(|s| {
+            let merged = keep_decisions(before, s.record.take(), new.clone());
+            let changed = merged != new;
+            s.record = Some(merged);
+            changed
+        });
+        if changed_meanwhile {
+            crate::util::safe_spawn_local(persist_record());
+        }
+        Ok(())
     }
 
     async fn sleep(&self, ms: u64) {
@@ -554,6 +649,34 @@ impl ArchiveIo for LiveIo {
 
     fn now_ms(&self) -> u64 {
         crate::components::app::sync_info::now_ms() as u64
+    }
+}
+
+/// `new`, made from `before`, with what the user decided meanwhile (`live`). Pure.
+pub(crate) fn keep_decisions(before: Option<Record>, live: Option<Record>, new: Record) -> Record {
+    let before = before.unwrap_or_default();
+    let live = live.unwrap_or_default();
+    let mut merged = new;
+    for identity in live.declined {
+        if !before.declined.contains(&identity) && !merged.declined.contains(&identity) {
+            merged.declined.push(identity);
+        }
+    }
+    if live.review != before.review {
+        merged.review = live.review;
+    }
+    merged
+}
+
+/// Store the record as it is when its turn comes. A lost store costs a repeated
+/// offer, never data.
+async fn persist_record() {
+    let _one = RECORD_WRITE.lock().await;
+    let Some(record) = with_state(|s| s.record.clone()) else {
+        return;
+    };
+    if let Err(e) = store_record(&record).await {
+        warn!("archived generations: could not store the record ({e})");
     }
 }
 
@@ -582,7 +705,8 @@ fn set_look_status(status: LookStatus) {
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Called once a load's journal has begun (so the record is loaded).
+/// Called when a load lists the current delegate, on every load attempt: a run
+/// that failed is tried again after a reconnect or a Retry.
 pub(crate) fn on_load_begun() {
     if !RUNNING.swap(true, Ordering::Relaxed) {
         crate::util::safe_spawn_local(run());
@@ -600,42 +724,35 @@ pub(crate) fn look_again() {
 async fn run() {
     loop {
         let forced = with_state(|s| std::mem::take(&mut s.forced));
-        let outcome = if ensure_loaded().await.is_ok() {
-            if forced {
+        let mut outcome = Outcome::Failed;
+        if ensure_loaded().await.is_ok() {
+            let (asked, review) =
+                with_state(|s| (s.asked, s.record.as_ref().is_some_and(|r| r.review)));
+            if forced || (review && !asked) {
                 load_kept_identities().await;
+                crate::util::defer(refresh_offers);
             }
-            let (before, asked) = with_state(|s| (s.record.clone(), s.asked));
-            if asked && !forced {
+            outcome = if asked && !forced {
                 Outcome::NotNeeded
             } else {
-                let (outcome, record) = drive(&LiveIo, before, forced).await;
-                if let Outcome::Asked { .. } = outcome {
-                    with_state(|s| {
-                        s.record = record;
-                        s.asked = true;
-                    });
+                drive(&LiveIo, forced).await
+            };
+            if outcome != Outcome::Failed {
+                let first = with_state(|s| !std::mem::replace(&mut s.asked, true));
+                if first && review {
+                    crate::util::safe_spawn_local(close_stale_review());
                 }
-                outcome
             }
-        } else {
-            Outcome::Failed
-        };
-        let found = matches!(outcome, Outcome::Asked { found } if found > 0);
-        let any_active = !active_generations().is_empty();
-        if forced {
-            set_look_status(match outcome {
-                Outcome::Failed => LookStatus::Failed,
-                _ if any_active => LookStatus::Found,
-                _ => LookStatus::Nothing,
-            });
         }
-        if found || forced {
+        if forced {
+            let any = !active_generations().is_empty() || with_state(|s| !s.kept.is_empty());
+            set_look_status(look_result(outcome, any));
+        }
+        if reload_after(outcome, forced) {
             // Read the asked generations with the ordinary load: over an empty
             // room set it sweeps by itself, over a non-empty one only because
             // of `sweep_wanted`.
-            with_state(|s| s.sweep_wanted = true);
-            super::migration_journal::rearm_for_new_lineage();
-            chat_delegate::retry_rooms_load();
+            read_active_again();
         }
         if !with_state(|s| s.forced) {
             break;
@@ -646,6 +763,49 @@ async fn run() {
     if with_state(|s| s.forced) {
         on_load_begun();
     }
+}
+
+/// What the button says about a run it started. Pure.
+fn look_result(outcome: Outcome, any_older_data: bool) -> LookStatus {
+    match outcome {
+        Outcome::Failed
+        | Outcome::Asked {
+            finished: false, ..
+        } => LookStatus::Failed,
+        _ if any_older_data => LookStatus::Found,
+        _ => LookStatus::Nothing,
+    }
+}
+
+/// Whether the asked generations are read (again) after a run. Not after a
+/// failed one: what it would import may not be recorded. Pure.
+fn reload_after(outcome: Outcome, forced: bool) -> bool {
+    match outcome {
+        Outcome::Failed => false,
+        Outcome::Asked { activated, .. } => forced || activated > 0,
+        Outcome::NotNeeded => forced,
+    }
+}
+
+/// Load again, sweeping the asked generations even over rooms already loaded.
+fn read_active_again() {
+    with_state(|s| s.sweep_wanted = true);
+    super::migration_journal::rearm_for_new_lineage();
+    chat_delegate::retry_rooms_load();
+}
+
+/// An offer can go away without a decision: the user left the room, or imported
+/// that identity by hand. Then nothing brings it back, and the active
+/// generations must not be read on every load for it.
+async fn close_stale_review() {
+    crate::util::sleep(std::time::Duration::from_millis(REVIEW_GRACE_MS)).await;
+    crate::util::defer(|| {
+        if chat_delegate::pending_load_workers() == 0
+            && !super::migration_journal::walk_may_restore_rooms_now()
+        {
+            refresh_after_decision();
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -768,41 +928,49 @@ fn own_name(room: &RoomData) -> Option<String> {
     ))
 }
 
-/// Change the record and store it in the background, if there is one and the
-/// change is one. A lost store costs a repeated offer, never data.
+/// Change the record (if there is one) and store it in the background.
 fn set_record(change: impl FnOnce(&mut Record)) {
     let changed = with_state(|s| {
-        let record = s.record.as_mut()?;
-        let before = record.clone();
-        change(record);
-        (*record != before).then(|| record.clone())
+        s.record.as_mut().is_some_and(|record| {
+            let before = record.clone();
+            change(record);
+            *record != before
+        })
     });
-    if let Some(record) = changed {
-        crate::util::safe_spawn_local(async move {
-            if let Err(e) = store_record(&record).await {
-                warn!("archived generations: could not store the record ({e})");
-            }
-        });
+    if changed {
+        crate::util::safe_spawn_local(persist_record());
+    }
+}
+
+fn add_declined(record: &mut Record, identity: &VerifyingKey) {
+    let identity = identity.to_bytes();
+    if !record.declined.contains(&identity) {
+        record.declined.push(identity);
     }
 }
 
 /// The user keeps their current identity: stop offering `identity`.
 pub(crate) fn decline(identity: VerifyingKey) {
-    set_record(|r| {
-        if !r.declined.contains(&identity.to_bytes()) {
-            r.declined.push(identity.to_bytes());
-        }
-    });
+    set_record(|r| add_declined(r, &identity));
     crate::util::defer(refresh_after_decision);
 }
 
-/// The stored key of a kept identity.
-pub(crate) fn kept_identity_key(owner: &VerifyingKey, identity: &VerifyingKey) -> Vec<u8> {
-    let mut key = KEPT_IDENTITY_PREFIX.to_vec();
+fn kept_key(prefix: &[u8], owner: &VerifyingKey, identity: &VerifyingKey) -> Vec<u8> {
+    let mut key = prefix.to_vec();
     key.extend_from_slice(bs58::encode(owner.to_bytes()).into_string().as_bytes());
     key.push(b':');
     key.extend_from_slice(bs58::encode(identity.to_bytes()).into_string().as_bytes());
     key
+}
+
+/// The stored key of a kept identity.
+pub(crate) fn kept_identity_key(owner: &VerifyingKey, identity: &VerifyingKey) -> Vec<u8> {
+    kept_key(KEPT_IDENTITY_PREFIX, owner, identity)
+}
+
+/// The stored key of the direct messages sent under a kept identity.
+pub(crate) fn kept_dms_key(owner: &VerifyingKey, identity: &VerifyingKey) -> Vec<u8> {
+    kept_key(KEPT_DMS_PREFIX, owner, identity)
 }
 
 /// Read the identities replaced earlier, so the user can switch back.
@@ -834,53 +1002,176 @@ async fn load_kept_identities() {
     with_state(|s| s.kept = kept);
 }
 
-/// Switch room `owner` to the older `identity`. The identity it replaces is
-/// stored FIRST, and the switch happens only once the delegate confirms that
-/// store, so the user never has fewer identities than before.
+/// What a switch reads from and does to its environment ([`LiveSwitch`];
+/// scripted in the tests).
+pub(crate) trait SwitchIo {
+    /// The user's copy of the room now.
+    fn current(&self) -> impl Future<Output = Option<RoomData>>;
+    /// The direct messages sent in the room under the current identity.
+    fn sent_dms(&self) -> impl Future<Output = Result<OutboundDmStore, String>>;
+    fn get(&self, key: Vec<u8>) -> impl Future<Output = Result<Option<Vec<u8>>, String>>;
+    /// Durable once `Ok`.
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> impl Future<Output = Result<(), String>>;
+    /// Use `old` in the room, unless its identity is no longer `replaced`.
+    fn adopt(
+        &self,
+        replaced: VerifyingKey,
+        old: RoomData,
+    ) -> impl Future<Output = Result<(), String>>;
+    /// Show `sent` again, and store it with the other sent messages.
+    fn restore_dms(&self, sent: OutboundDmStore) -> impl Future<Output = Result<(), String>>;
+    /// Store the room set as it is now. Durable once `Ok`.
+    fn save_rooms(&self) -> impl Future<Output = Result<(), String>>;
+}
+
+fn cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Switch room `owner` to the identity in `old`. Everything about the identity
+/// it replaces is stored FIRST, and the switch happens only once the delegate
+/// confirmed that, so the user never has fewer identities, or fewer readable
+/// messages, than before. Returns the replaced identity's copy.
+pub(crate) async fn switch_with<IO: SwitchIo>(
+    io: &IO,
+    owner: VerifyingKey,
+    old: RoomData,
+) -> Result<RoomData, String> {
+    let identity = old
+        .self_verifying_key()
+        .ok_or("The older identity has no private key.")?;
+    let current = io
+        .current()
+        .await
+        .ok_or("That room is no longer in your list.")?;
+    let current_identity = current
+        .self_verifying_key()
+        .ok_or("River can't tell which identity you use in that room.")?;
+    let unchanged = |e: String| format!("Nothing was changed: {e}");
+    let sent = io.sent_dms().await.map_err(unchanged)?;
+    // Read before the switch: failing after it would leave them behind.
+    let to_restore = match io
+        .get(kept_dms_key(&owner, &identity))
+        .await
+        .map_err(unchanged)?
+    {
+        Some(bytes) => ciborium::from_reader::<OutboundDmStore, _>(&bytes[..])
+            .map_err(|e| unchanged(e.to_string()))?,
+        None => OutboundDmStore::default(),
+    };
+    let replaced = crate::components::members::identity_copy(&current);
+    let slot = cbor(&RoomSlot::Present(Box::new(replaced.clone()))).map_err(unchanged)?;
+    io.put(
+        kept_dms_key(&owner, &current_identity),
+        cbor(&sent).map_err(unchanged)?,
+    )
+    .await
+    .map_err(unchanged)?;
+    io.put(kept_identity_key(&owner, &current_identity), slot)
+        .await
+        .map_err(unchanged)?;
+    io.adopt(current_identity, old).await?;
+    let restored = io.restore_dms(to_restore).await;
+    io.save_rooms().await.map_err(|e| {
+        format!("You are switched, but River could not store that yet ({e}). Keep River open.")
+    })?;
+    if let Err(e) = restored {
+        // Still stored under the kept key; the next switch or look finds them.
+        warn!("archived generations: could not restore sent direct messages ({e})");
+    }
+    Ok(replaced)
+}
+
+struct LiveSwitch(VerifyingKey);
+
+impl SwitchIo for LiveSwitch {
+    async fn current(&self) -> Option<RoomData> {
+        let owner = self.0;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        crate::util::defer(move || {
+            let _ = tx.send(ROOMS.peek().map.get(&owner).cloned());
+        });
+        rx.await.ok().flatten()
+    }
+    async fn sent_dms(&self) -> Result<OutboundDmStore, String> {
+        chat_delegate::sent_dms_of_room(self.0).await
+    }
+    async fn get(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+        let successor = chat_delegate::current_delegate_key();
+        get_current(&NodeDelegateChannel, &successor, key).await
+    }
+    async fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
+        let successor = chat_delegate::current_delegate_key();
+        put_current(&NodeDelegateChannel, &successor, key, &value).await
+    }
+    async fn adopt(&self, replaced: VerifyingKey, old: RoomData) -> Result<(), String> {
+        crate::components::members::adopt_older_identity(self.0, replaced, old).await
+    }
+    async fn restore_dms(&self, sent: OutboundDmStore) -> Result<(), String> {
+        chat_delegate::restore_sent_dms(sent).await
+    }
+    async fn save_rooms(&self) -> Result<(), String> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match chat_delegate::save_rooms_to_delegate().await {
+                Err(_) if tries < 3 => {
+                    crate::util::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+
+/// Claim the one switch that may run at a time (a second press of the button
+/// would collide with the first). Released when [`switch_identity`] returns.
+pub(crate) fn claim_switch() -> bool {
+    !SWITCHING.swap(true, Ordering::Relaxed)
+}
+
+/// Switch room `owner` to the older `identity`. Call after [`claim_switch`].
 pub(crate) async fn switch_identity(
     owner: VerifyingKey,
     identity: VerifyingKey,
 ) -> Result<(), String> {
+    let result = switch_live(owner, identity).await;
+    SWITCHING.store(false, Ordering::Relaxed);
+    result
+}
+
+async fn switch_live(owner: VerifyingKey, identity: VerifyingKey) -> Result<(), String> {
     let old = candidates()
         .into_iter()
         .find(|(o, room)| *o == owner && room.self_verifying_key() == Some(identity))
         .map(|(_, room)| crate::components::members::identity_copy(&room))
         .ok_or("River no longer has that identity to hand. Look for older rooms again.")?;
-    let (tx, rx) = futures::channel::oneshot::channel();
-    crate::util::defer(move || {
-        let _ = tx.send(ROOMS.peek().map.get(&owner).cloned());
+    let was_kept = with_state(|s| {
+        s.kept
+            .iter()
+            .any(|(o, room)| *o == owner && room.self_verifying_key() == Some(identity))
     });
-    let current = rx
-        .await
-        .ok()
-        .flatten()
-        .ok_or("That room is no longer in your list.")?;
-    let current_identity = current
-        .self_verifying_key()
-        .ok_or("River can't tell which identity you use in that room.")?;
-    let replaced = crate::components::members::identity_copy(&current);
-    let mut bytes = Vec::new();
-    ciborium::into_writer(&RoomSlot::Present(Box::new(replaced.clone())), &mut bytes)
-        .map_err(|e| format!("Could not save your current identity: {e}"))?;
-    put_current(
-        &NodeDelegateChannel,
-        &chat_delegate::current_delegate_key(),
-        kept_identity_key(&owner, &current_identity),
-        &bytes,
-    )
-    .await
-    .map_err(|e| format!("Could not save your current identity, so nothing was changed: {e}"))?;
+    let replaced = switch_with(&LiveSwitch(owner), owner, old).await?;
+    let replaced_identity = replaced.self_verifying_key();
     with_state(|s| {
         s.kept
-            .retain(|(o, room)| *o != owner || room.self_verifying_key() != Some(current_identity));
+            .retain(|(o, room)| *o != owner || room.self_verifying_key() != replaced_identity);
         s.kept.push((owner, replaced));
-        // Known, and one press away: not offered again by itself.
-        if let Some(r) = s.record.as_mut() {
-            r.declined.push(current_identity.to_bytes());
-        }
     });
-    crate::components::members::adopt_older_identity(owner, current_identity, old).await?;
+    // Known, and one press away: not offered again by itself.
+    if let Some(identity) = replaced_identity {
+        set_record(|r| add_declined(r, &identity));
+    }
     crate::util::defer(refresh_after_decision);
+    if !was_kept {
+        // The messages sent under it were refused while the other identity was
+        // in use. They are still in the generation it came from.
+        read_active_again();
+    }
     Ok(())
 }
 

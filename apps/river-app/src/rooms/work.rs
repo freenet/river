@@ -1054,11 +1054,16 @@ impl Work {
     }
 
     /// Carry rooms over from earlier chat delegates ([`super::carry`]), unless that is under way.
-    pub fn carry(&mut self, carry: Carry) {
+    pub fn carry(&mut self, mut carry: Carry) {
         if self.tasks.iter().any(|t| t.is_carry() && t.running()) {
             return;
         }
-        // One that failed is done again by this one.
+        // One that failed is done again by this one, with what it still had to undo.
+        for task in &mut self.tasks {
+            if let Kind::Carry(earlier) = &mut task.kind {
+                carry.take_unranks(earlier);
+            }
+        }
         self.tasks.retain(|t| !t.is_carry());
         self.push(Kind::Carry(Box::new(carry)), Step::Walk);
     }
@@ -2879,8 +2884,8 @@ fn carry_failure(c: &Carry) -> String {
     };
     let old_form = match c.left_in_old_form() {
         Some(version) => format!(
-            "Your rooms from an earlier version ({version}) are stored in a form only River in the \
-             browser can bring back. "
+            "An earlier version ({version}) has rooms stored in a form only River in the browser can \
+             bring back. "
         ),
         None => String::new(),
     };

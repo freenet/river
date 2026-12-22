@@ -3385,6 +3385,7 @@ fn complete_identity_import(
     commit_identity(
         owner_key,
         new_sk,
+        false,
         move |rooms| {
             Some(match rooms.map.get_mut(&owner_key) {
                 // OVERWRITE: swap the identity in place, KEEP room_state.
@@ -3448,10 +3449,11 @@ type AppliedIdentity = Option<(
 /// room set, and everything an identity change needs around it happens here (the
 /// source rank, the leave tombstone, the heal, the DM prune, the save and the
 /// delegate's signing key). `done` runs in the same deferred step, with whether
-/// `apply` took effect.
+/// `apply` took effect. `may_refuse`: `apply` checks the room first.
 fn commit_identity(
     owner_key: VerifyingKey,
     new_sk: SigningKey,
+    may_refuse: bool,
     apply: impl FnOnce(&mut crate::room_data::Rooms) -> AppliedIdentity + 'static,
     done: impl FnOnce(bool) + 'static,
 ) {
@@ -3467,7 +3469,12 @@ fn commit_identity(
     // conflicts by source rank (freenet/river#527), and a legacy response can
     // land in the window between this call and the swap; marking here means
     // such a response loses the conflict instead of undoing the import.
-    crate::components::app::chat_delegate::mark_identity_source_authoritative(room_key_bytes);
+    //
+    // Not when `apply` may still refuse: that would freeze whatever identity a
+    // running migration has reached. Ranked with the swap instead, below.
+    if !may_refuse {
+        crate::components::app::chat_delegate::mark_identity_source_authoritative(room_key_bytes);
+    }
 
     // Defer signal mutations to a clean execution context to prevent RefCell
     // re-entrant borrow panics.
@@ -3500,6 +3507,9 @@ fn commit_identity(
                 return;
             };
             applied = true;
+            crate::components::app::chat_delegate::mark_identity_source_authoritative(
+                room_key_bytes,
+            );
             identity_changed = changed;
             pending_member_info_heal = heal;
             // Importing is an explicit rejoin: clear any leave tombstone and
@@ -3654,6 +3664,7 @@ fn adopt_identity_copy(
     existing.invite_chain = old.invite_chain;
     existing.self_member_info = old.self_member_info;
     existing.self_nickname = old.self_nickname;
+    existing.own_purges = old.own_purges;
     // As in `swap_room_identity_in_place`: nothing the replaced identity could
     // decrypt is carried over.
     existing.secrets.clear();
@@ -3683,6 +3694,7 @@ pub(crate) async fn adopt_older_identity(
     commit_identity(
         owner,
         new_sk,
+        true,
         move |rooms| {
             let existing = rooms.map.get_mut(&owner)?;
             if existing.self_verifying_key() != Some(replaced)
@@ -4177,12 +4189,6 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
 #[cfg(test)]
 mod tests {
 
-    /// freenet/river#1219: what the identity-import dialog shows for each
-    /// combination of load, journal, stall clock and in-flight load work. The
-    /// rule that matters: every state that disables Import either clears by
-    /// itself or offers an action. "Loading" offers Retry once the per-attempt
-    /// wait has run out AND nothing is left in flight, or once the ceiling has
-    /// passed whatever is in flight.
     /// Taking an older identity and then switching back restores both exactly,
     /// and never touches the room's own state.
     #[test]
@@ -4220,6 +4226,12 @@ mod tests {
         assert_eq!(live.self_nickname.as_deref(), Some("New"));
     }
 
+    /// freenet/river#1219: what the identity-import dialog shows for each
+    /// combination of load, journal, stall clock and in-flight load work. The
+    /// rule that matters: every state that disables Import either clears by
+    /// itself or offers an action. "Loading" offers Retry once the per-attempt
+    /// wait has run out AND nothing is left in flight, or once the ceiling has
+    /// passed whatever is in flight.
     #[test]
     fn import_wait_per_state() {
         use super::{import_wait, ImportWait};
@@ -4579,6 +4591,28 @@ mod tests {
             member_vk: *invitee_vk,
         };
         AuthorizedMember::new(member, inviter_sk)
+    }
+
+    /// An old copy of a room may keep the user's membership record and name only
+    /// in its room state. A backup, and a copy the cleanup shrinks, drop the
+    /// state, so they take both out first.
+    #[test]
+    fn an_identity_copy_keeps_what_only_the_room_state_held() {
+        let owner_sk = SigningKey::from_bytes(&[61; 32]);
+        let me = SigningKey::from_bytes(&[62; 32]);
+        let mut room = crate::room_data::test_minimal_room_data(owner_sk.verifying_key());
+        room.self_sk = Some(me.clone());
+        room.self_vk = Some(me.verifying_key());
+        let member = authorized_member(&owner_sk, &me.verifying_key());
+        room.room_state.members.members = vec![member.clone()];
+        let info = signed_member_info(&me, "Zenith", vec![]);
+        room.room_state.member_info.member_info = vec![info.clone()];
+        assert!(room.self_authorized_member.is_none() && room.self_member_info.is_none());
+
+        let copy = identity_copy(&room);
+        assert_eq!(copy.self_authorized_member, Some(member));
+        assert_eq!(copy.self_member_info, Some(info));
+        assert!(copy.room_state.members.members.is_empty());
     }
 
     /// A signed `member_info` record with a chosen nickname and deputy list.

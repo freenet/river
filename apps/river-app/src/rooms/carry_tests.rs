@@ -1267,20 +1267,56 @@ fn an_archived_generation_that_cannot_be_read_leaves_the_walk_open() {
     assert!(!writes.iter().any(|w| is_mark(w, ARCHIVE_DONE_KEY)));
 }
 
+/// The `rooms_data` of an earlier River: the rooms `rooms`, and the ones left.
+fn blob(rooms: &[u8], left: &[u8]) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Blob {
+        map: HashMap<VerifyingKey, u8>,
+        removed_rooms: HashSet<VerifyingKey>,
+    }
+    let vk = |n: &u8| parse_room_storage_key(&key(*n)).unwrap();
+    cbor(&Blob {
+        map: rooms.iter().map(|n| (vk(n), 0)).collect(),
+        removed_rooms: left.iter().map(vk).collect(),
+    })
+}
+
+/// A walk of a store whose current keys are `current`, over V41 holding `newer` and V20 holding
+/// `old` as its single blob: what it says is left, and whether it is marked done.
+fn old_form(current: &[u8], newer: Vec<(Vec<u8>, Vec<u8>)>, old: Vec<u8>) -> (bool, bool) {
+    let stores = Stores::from([
+        (41, store(newer)),
+        (20, store(vec![(b"rooms_data".to_vec(), old)])),
+    ]);
+    let current = current.iter().map(|n| key(*n)).collect();
+    let mut carry = archived_carry(&[42, 41, 20], 1, current, Archive::Read);
+    walk_reads(&mut carry, &stores, &[]);
+    let writes = all_writes(&mut carry);
+    let left = carry.left_in_old_form().map(str::to_owned);
+    assert!(left.is_none() || left.as_deref() == Some(carry.preds[2].version.as_str()));
+    (
+        left.is_some(),
+        writes.iter().any(|w| is_mark(w, ARCHIVE_DONE_KEY)),
+    )
+}
+
+/// A room only a single blob holds is said, and the archive is not marked read, whatever else was
+/// found. One that is settled elsewhere is not: that was a false failure, with no way out.
 #[test]
 fn rooms_only_in_the_old_single_blob_are_said_not_marked_done() {
-    let blob = store(vec![(b"rooms_data".to_vec(), vec![0xa0])]);
-    let stores = Stores::from([(20, blob.clone())]);
-    let mut carry = archived_carry(&[42, 20], 1, vec![], Archive::IfNoRooms);
-    walk_reads(&mut carry, &stores, &[]);
-    assert_eq!(
-        carry.left_in_old_form(),
-        Some(carry.preds[1].version.as_str())
-    );
-    assert!(!carry.writes_left(), "asked again next time");
-    // A newer generation that holds rooms carried the blob's rooms already.
-    let stores = Stores::from([(20, blob), (41, store(vec![(key(1), slot(1, 7))]))]);
-    let mut carry = archived_carry(&[42, 41, 20], 1, vec![], Archive::IfNoRooms);
-    walk_reads(&mut carry, &stores, &[]);
-    assert_eq!(carry.left_in_old_form(), None);
+    let (said, done) = ((true, false), (false, true));
+    assert_eq!(old_form(&[], vec![], blob(&[1], &[])), said);
+    // A newer generation holds one of the two, or only the tombstone of another room.
+    let room = |n| (key(n), slot(n, 7));
+    assert_eq!(old_form(&[], vec![room(1)], blob(&[1, 2], &[])), said);
+    let left = (key(3), tombstone());
+    assert_eq!(old_form(&[], vec![left], blob(&[2], &[])), said);
+    // Every room is found newer, in the current store, or was left.
+    assert_eq!(old_form(&[], vec![room(1)], blob(&[1], &[])), done);
+    assert_eq!(old_form(&[1], vec![], blob(&[1], &[2])), done);
+    let left = (key(1), tombstone());
+    assert_eq!(old_form(&[], vec![left], blob(&[1], &[])), done);
+    // One that does not decode says nothing about a user who has rooms.
+    assert_eq!(old_form(&[], vec![], vec![0xa0]), said);
+    assert_eq!(old_form(&[1], vec![], vec![0xa0]), done);
 }

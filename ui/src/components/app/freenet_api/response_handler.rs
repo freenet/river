@@ -578,7 +578,9 @@ impl ResponseHandler {
                                             // processing match still runs for every
                                             // response, so swallow these here rather
                                             // than warning "unexpected key".
-                                        } else if is_migration_bookkeeping_key(key.as_bytes()) {
+                                        } else if is_migration_bookkeeping_key(key.as_bytes())
+                                            || super::archived_recovery::is_kept_key(key.as_bytes())
+                                        {
                                             // Crate-walk per-predecessor markers. Like the
                                             // per-room keys above, these are consumed by the
                                             // awaiting walk via the pending-request registry;
@@ -647,6 +649,7 @@ impl ResponseHandler {
                                                 });
                                             }
                                         } else {
+                                            super::archived_recovery::note_listed(&keys);
                                             note_current_list_response();
                                             // One room load per attempt: a second
                                             // ListResponse (a re-list after

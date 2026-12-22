@@ -158,7 +158,7 @@ pub(crate) fn plan_blob(
     let mut rewritten = blob.clone();
     for owner in &compact {
         if let Some(room) = rewritten.map.get_mut(owner) {
-            room.room_state = Default::default();
+            *room = crate::components::members::identity_copy(room);
         }
     }
     let mut bytes = Vec::new();
@@ -171,8 +171,11 @@ pub(crate) fn plan_blob(
 /// Encode a compacted `Present` slot for `room`.
 fn compacted_slot_bytes(room: &RoomData) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&RoomSlot::Present(Box::new(compact_room(room))), &mut bytes)
-        .ok()?;
+    ciborium::ser::into_writer(
+        &RoomSlot::Present(Box::new(crate::components::members::identity_copy(room))),
+        &mut bytes,
+    )
+    .ok()?;
     Some(bytes)
 }
 

@@ -5,7 +5,7 @@
 use dioxus::prelude::*;
 
 use crate::components::app::freenet_api::archived_recovery::{
-    decline, look_again, switch_identity, LookStatus, Offer, LOOK_STATUS, OFFERS,
+    claim_switch, decline, look_again, switch_identity, LookStatus, Offer, LOOK_STATUS, OFFERS,
 };
 
 /// What the rail says about a look, if anything. Pure.
@@ -49,7 +49,7 @@ pub(crate) fn OlderRooms(offer_button: bool) -> Element {
         div { class: "px-3 pt-2 space-y-2 flex-shrink-0",
             for offer in offers {
                 OlderIdentityOffer {
-                    key: "{bs58::encode(offer.identity.to_bytes()).into_string()}",
+                    key: "{bs58::encode(offer.owner.to_bytes()).into_string()}:{bs58::encode(offer.identity.to_bytes()).into_string()}",
                     offer,
                 }
             }
@@ -87,7 +87,7 @@ fn OlderIdentityOffer(offer: Offer) -> Element {
             class: "rounded-lg border border-border p-2.5 space-y-2 text-xs text-text",
             p { "{line}" }
             p { class: "text-text-muted",
-                "If you switch, River keeps your current identity and you can switch back. Direct messages you sent under it in this room stop showing here. Close River in other tabs first."
+                "If you switch, River keeps your current identity, with the direct messages you sent under it. To switch back, look for rooms from older versions again. Close River in other tabs first."
             }
             if let Some(error) = error.read().as_ref() {
                 p { role: "alert", class: "text-red-500", "{error}" }
@@ -99,9 +99,16 @@ fn OlderIdentityOffer(offer: Offer) -> Element {
                     class: "px-2.5 py-1 rounded-lg bg-accent text-white hover:opacity-90 disabled:opacity-50",
                     disabled: *busy.read(),
                     onclick: move |_| {
+                        if !claim_switch() {
+                            return;
+                        }
                         crate::util::defer(move || {
-                            busy.set(true);
-                            error.set(None);
+                            if let Ok(mut b) = busy.try_write() {
+                                *b = true;
+                            }
+                            if let Ok(mut slot) = error.try_write() {
+                                *slot = None;
+                            }
                         });
                         crate::util::safe_spawn_local(async move {
                             let result = switch_identity(owner, identity).await;

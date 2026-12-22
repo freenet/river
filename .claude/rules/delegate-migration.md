@@ -65,6 +65,14 @@ instead:
   the current delegate BEFORE anything is read from it, and is an ordinary
   predecessor from then on. The answer is recorded, so the next load asks
   nothing. The desktop app reads them in its carry under the same condition.
+- While one stays silent nothing older is made active: it may hold the tombstone
+  of a room an older one still has (river#770). It is given up on after
+  `MAX_OPEN_LOADS` loads.
+- A user who has rooms is asked for only when they press "Look for rooms from
+  older versions". An identity they replaced is offered, never swapped in;
+  switching keeps the other one, and its sent direct messages, under
+  `river_kept_identity:` and `river_kept_dms:`. Those are user data: a re-key
+  must carry them.
 - To make startup cheaper later, move the boundary in BOTH places. Do not
   delete rows, and do not lower `MIN_WORKING_FLOOR` in
   `scripts/legacy-delegate-gate.sh`.
