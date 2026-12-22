@@ -1407,7 +1407,7 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                 onkeydown: move |evt: KeyboardEvent| {
                     if evt.key() == Key::Enter && !accept_disabled {
                         evt.prevent_default();
-                        accept_invitation(inv_for_enter.clone(), nickname.read().clone());
+                        accept_invitation(inv_for_enter.clone(), nickname.read().clone(), true);
                     }
                 },
                 placeholder: "Your name (e.g. Alex)"
@@ -1446,7 +1446,7 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                 class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                 disabled: accept_disabled,
                 onclick: move |_| {
-                    accept_invitation(inv_for_accept.clone(), nickname.read().clone());
+                    accept_invitation(inv_for_accept.clone(), nickname.read().clone(), true);
                 },
                 "Accept"
             }
@@ -1473,7 +1473,11 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
 /// `pub(crate)` so the reload-recovery path in `app.rs` can auto-resume a
 /// subscription that was in flight when the page was reloaded (#218), reusing
 /// the exact same accept flow the Accept button uses.
-pub(crate) fn accept_invitation(inv: Invitation, nickname: String) {
+///
+/// `user_initiated` is `true` for a click on Accept and `false` for a resume.
+/// Only a join the user asked for takes them away from what they are reading
+/// (freenet/river#557).
+pub(crate) fn accept_invitation(inv: Invitation, nickname: String, user_initiated: bool) {
     // Guard against re-accepting an invite to a room the user is ALREADY in.
     // Each invitation carries a freshly generated `invitee_signing_key`, so a
     // second accept would add another member entry (a new MemberId) for the
@@ -1583,6 +1587,13 @@ pub(crate) fn accept_invitation(inv: Invitation, nickname: String) {
 
     // Add to pending invites
     PENDING_INVITES.with_mut(|pending_invites| {
+        // `App` can run the resume on a later render of the page on which the
+        // user clicked Accept. That replaces the join but keeps the click.
+        let user_initiated = user_initiated
+            || pending_invites
+                .map
+                .get(&room_owner)
+                .is_some_and(|join| join.user_initiated);
         pending_invites.map.insert(
             room_owner,
             PendingRoomJoin {
@@ -1594,6 +1605,7 @@ pub(crate) fn accept_invitation(inv: Invitation, nickname: String) {
                 retry_count: 0,
                 room_secrets: room_secrets.clone(),
                 get_budget: Default::default(),
+                user_initiated,
             },
         );
     });
@@ -1735,6 +1747,7 @@ mod tests {
                         retry_count: 0,
                         room_secrets: vec![],
                         get_budget: Default::default(),
+                        user_initiated: true,
                     },
                 )
             });
@@ -1793,6 +1806,7 @@ mod tests {
                     room_secrets: vec![],
                 },
                 "short".into(),
+                true,
             );
             assert!(JOIN_NICKNAME_REFUSALS.read().get(&room).is_none());
             assert_eq!(
@@ -1803,6 +1817,50 @@ mod tests {
                     .map(|j| j.preferred_nickname.clone()),
                 Some("short".to_string())
             );
+        });
+    }
+
+    fn test_invitation(seed: u8) -> Invitation {
+        let room_sk = SigningKey::from_bytes(&[seed; 32]);
+        let room = room_sk.verifying_key();
+        let invitee_sk = SigningKey::from_bytes(&[seed + 1; 32]);
+        let invitee = AuthorizedMember::new(
+            river_core::room_state::member::Member {
+                owner_member_id: MemberId::from(room),
+                invited_by: MemberId::from(room),
+                member_vk: invitee_sk.verifying_key(),
+            },
+            &room_sk,
+        );
+        Invitation {
+            room,
+            invitee_signing_key: invitee_sk,
+            invitee,
+            room_secrets: vec![],
+        }
+    }
+
+    /// freenet/river#557: a click is remembered on the join. `App` re-runs the
+    /// resume on a later render of the same page load, while the clicked join
+    /// is still in flight; that must not turn it into a background join, or
+    /// the user who clicked Accept is never taken to the room.
+    #[test]
+    fn a_resume_of_a_clicked_join_keeps_the_click() {
+        reset_storage();
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let asked = |room: &VerifyingKey| PENDING_INVITES.read().map[room].user_initiated;
+
+            let resumed = test_invitation(60);
+            accept_invitation(resumed.clone(), "Alex".into(), false);
+            assert!(!asked(&resumed.room), "a resume is not a click");
+            accept_invitation(resumed.clone(), "Alex".into(), true);
+            assert!(asked(&resumed.room), "a click after a resume counts");
+
+            let clicked = test_invitation(62);
+            accept_invitation(clicked.clone(), "Alex".into(), true);
+            accept_invitation(clicked.clone(), "Alex".into(), false);
+            assert!(asked(&clicked.room), "the resume must keep the click");
         });
     }
 
@@ -1858,6 +1916,7 @@ mod tests {
                 retry_count: 0,
                 room_secrets: vec![],
                 get_budget: Default::default(),
+                user_initiated: true,
             },
         );
         let mut refusals = std::collections::HashMap::new();

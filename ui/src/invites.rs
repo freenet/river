@@ -68,6 +68,18 @@ impl PendingInvites {
         Some(join.retry_count)
     }
 
+    /// The join for `vk` completed: mark it `Subscribed`. Returns `None` if no
+    /// pending join exists for `vk` (for example, a late duplicate response),
+    /// or `Some(user_initiated)` telling whether the user asked for the join.
+    /// Each click answers `Some(true)` once, so a second GET response for the
+    /// same join does not move a user who has since opened another room
+    /// (freenet/river#557).
+    pub(crate) fn finish_join(&mut self, vk: &VerifyingKey) -> Option<bool> {
+        let join = self.map.get_mut(vk)?;
+        join.status = PendingRoomStatus::Subscribed;
+        Some(std::mem::take(&mut join.user_initiated))
+    }
+
     /// The error modal's Retry: re-queue the invitation with a fresh GET
     /// budget and ask the synchronizer for one pass, which sends the GET.
     /// On a fresh profile nothing else runs `process_rooms`, so without the
@@ -89,6 +101,7 @@ impl PendingInvites {
             return false;
         };
         join.status = PendingRoomStatus::PendingSubscription;
+        join.user_initiated = true;
         join.get_budget.restart();
         if let Err(e) = tx.unbounded_send(
             crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage::ProcessRooms,
@@ -135,6 +148,10 @@ pub struct PendingRoomJoin {
     pub room_secrets: Vec<(u32, [u8; 32])>,
     /// How many GETs this invitation has sent on its own, and since when.
     pub get_budget: InviteGetBudget,
+    /// The user clicked Accept (or Retry) and has not been taken to the room
+    /// yet. `false` for a join River resumed by itself, which must not switch
+    /// the room the user is reading (freenet/river#557).
+    pub user_initiated: bool,
 }
 
 /// Bounds the GETs an invitation sends without the user asking: at most
@@ -294,6 +311,7 @@ impl std::fmt::Debug for PendingRoomJoin {
                 &format_args!("<{} room secret(s) redacted>", self.room_secrets.len()),
             )
             .field("get_budget", &self.get_budget)
+            .field("user_initiated", &self.user_initiated)
             .finish()
     }
 }

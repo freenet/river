@@ -577,7 +577,7 @@ pub fn App() -> Element {
                         info!("Recovered pending invitation with saved nickname; auto-resuming subscription");
                         receive_invitation.set(Some(invitation.clone()));
                         crate::util::defer(move || {
-                            accept_invitation(invitation, nickname);
+                            accept_invitation(invitation, nickname, false);
                         });
                     }
                 }

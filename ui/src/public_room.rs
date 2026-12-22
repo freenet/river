@@ -667,7 +667,7 @@ pub fn open_from_discover(owner_key_b58: &str) {
 /// What a `?room=` value opens: the room (waiting for the network), a short
 /// link being resolved, or the reason it was refused. Records what the response
 /// handlers match on.
-fn viewed_from_param(raw: &str) -> ViewedRoom {
+pub(crate) fn viewed_from_param(raw: &str) -> ViewedRoom {
     match parse_room_link(raw) {
         Ok(RoomLink::Key(owner_vk)) => viewed_for_owner(owner_vk),
         Ok(RoomLink::Handle(handle)) => {
@@ -851,8 +851,20 @@ pub fn redirect_to_member_room(owner: VerifyingKey) {
     });
 }
 
+/// Whether the main pane shows something the user opened: a room of theirs, a
+/// public room, or Discover. A signal that cannot be read counts as in use, so
+/// background work leaves the pane alone.
+pub(crate) fn main_pane_in_use() -> bool {
+    let room = crate::components::app::CURRENT_ROOM
+        .try_peek()
+        .map_or(true, |r| r.owner_key.is_some());
+    let viewed = VIEWED_ROOM.try_peek().map_or(true, |v| v.is_some());
+    let discover = DISCOVER_OPEN.try_peek().map_or(true, |open| *open);
+    room || viewed || discover
+}
+
 /// The body of [`close`], for a caller already in a deferred context.
-fn close_now() {
+pub(crate) fn close_now() {
     crate::public_join::reset();
     set_mirror(None);
     crate::short_resolve::end();
@@ -2257,16 +2269,28 @@ mod tests {
         // listed: response_handler.rs, which restores the saved selection at
         // startup and leaves a room opened by link on screen; public_join.rs,
         // whose `submit` closes the viewer; and this file's own redirect.
-        for (rel, selections) in [
-            ("components/room_list.rs", 1),
-            ("components/app/notifications.rs", 2),
+        // Only get_response.rs calls `close_now()` directly because its
+        // callers are already inside `defer()`; event handlers must use
+        // `close()`.
+        for (rel, selections, close_call) in [
+            ("components/room_list.rs", 1, "public_room::close()"),
+            ("components/app/notifications.rs", 2, "public_room::close()"),
             (
                 "components/app/freenet_api/response_handler/get_response.rs",
                 1,
+                "public_room::close_now()",
             ),
-            ("components/members.rs", 1),
-            ("components/room_list/edit_room_modal.rs", 1),
-            ("components/room_list/create_room_modal.rs", 1),
+            ("components/members.rs", 1, "public_room::close()"),
+            (
+                "components/room_list/edit_room_modal.rs",
+                1,
+                "public_room::close()",
+            ),
+            (
+                "components/room_list/create_room_modal.rs",
+                1,
+                "public_room::close()",
+            ),
         ] {
             let source = handler_source(rel);
             let count = |needle: &str| source.matches(needle).count();
@@ -2276,7 +2300,7 @@ mod tests {
                 "{rel}: the places that change the selected room"
             );
             assert_eq!(
-                count("public_room::close()"),
+                count(close_call),
                 selections,
                 "{rel} changes the selected room and must close the read-only viewer each time"
             );
