@@ -281,6 +281,9 @@ fn the_screens_say_what_the_web_ui_says() {
     let web = include_str!("../../../../ui/src/components/members.rs").replace("\r\n", "\n");
     assert!(web.contains(t::EXPORT_INTRO));
     assert!(web.contains(t::EXPORT_WARNING));
+    assert!(web.contains(t::ALL_ROOMS_BACKUP));
+    assert!(web.contains(t::ALL_ROOMS_BACKUP_LINK));
+    assert!(web.contains(t::ALL_ROOMS_BACKUP_URL));
     assert!(web.contains(t::IMPORT_INTRO));
     assert!(web.contains(t::REPLACE_WARNING.replace('\u{2014}', "\\u{2014}").as_str()));
     assert!(web.contains(t::REPLACE_SESSIONS_WARNING));

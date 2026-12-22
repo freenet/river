@@ -2350,6 +2350,14 @@ pub(crate) const BACKUP_HINT_NEWCOMER: &str =
 /// without it, and that making it changes nothing.
 pub(crate) const BACKUP_EXPLAINER: &str = "This backup is for this room only. Copy the token and import it in another River client (UI or riverctl) to keep posting as the same member, on a new device or if your node's data is lost. Without it you would join again as a new member, and your earlier messages may show under your old identity, as a different member. Making a backup does not sign you out.";
 
+/// Below the token, or below the reason there is none: every room at once is a copy of the
+/// node's data folder, which needs no token (freenet/river#1247). The desktop app repeats these
+/// three word for word (`apps/river-app/src/chat/identity.rs`).
+const ALL_ROOMS_BACKUP: &str =
+    "To back up every room at once, copy your Freenet node's data folder.";
+const ALL_ROOMS_BACKUP_LINK: &str = "How to back up everything";
+const ALL_ROOMS_BACKUP_URL: &str = "https://freenet.org/configuration/#back-up-and-restore";
+
 /// The hint under the Back up identity button for `room_data`, from what an
 /// export of it would do: a token gets the member hint, a newcomer's refusal
 /// gets the newcomer hint, any other refusal (banned, no key stored) gets
@@ -2667,6 +2675,18 @@ fn ExportIdentityModal(is_active: Signal<bool>) -> Element {
                         "data-testid": refusal_testid,
                         class: "text-[13px] text-text mb-3",
                         "{why.message()}"
+                    }
+                }
+                p {
+                    "data-testid": "export-identity-all-rooms",
+                    class: "text-[13px] text-text-muted mt-3",
+                    "{ALL_ROOMS_BACKUP} "
+                    a {
+                        class: "text-accent hover:underline",
+                        href: ALL_ROOMS_BACKUP_URL,
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        "{ALL_ROOMS_BACKUP_LINK}"
                     }
                 }
                 div { class: "flex justify-end gap-3 mt-4",

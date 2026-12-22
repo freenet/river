@@ -1,4 +1,4 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Locator, Page } from "@playwright/test";
 import { waitForApp, panicsOf } from "./example-room";
 import { callRiverTest } from "./river-test";
 
@@ -11,6 +11,16 @@ import { callRiverTest } from "./river-test";
 const NEWCOMER_TEXT =
   "You joined this room without an invitation, so you are a newcomer here. " +
   "You can back up your identity once a member sponsors you.";
+// Every room at once is a copy of the node's data folder, not a token (freenet/river#1247).
+async function expectAllRoomsBackupLink(dialog: Locator) {
+  await expect(dialog.getByTestId("export-identity-all-rooms")).toHaveText(
+    "To back up every room at once, copy your Freenet node's data folder. How to back up everything",
+  );
+  const link = dialog.getByRole("link", { name: "How to back up everything" });
+  await expect(link).toHaveAttribute("href", "https://freenet.org/configuration/#back-up-and-restore");
+  await expect(link).toHaveAttribute("target", "_blank");
+  await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+}
 const NOT_A_TOKEN_TEXT =
   "This is not a River identity token. A token starts with the line -----BEGIN RIVER IDENTITY-----.";
 
@@ -61,6 +71,7 @@ test.describe("newcomer Back up identity and Import ID", () => {
         "Making a backup does not sign you out.",
     );
     await expect(dialog).toContainText("This token contains your private key.");
+    await expectAllRoomsBackupLink(dialog);
     await expect(dialog).not.toContainText("reinstall");
     expect(panics).toEqual([]);
   });
@@ -78,6 +89,8 @@ test.describe("newcomer Back up identity and Import ID", () => {
     await expect(dialog.getByTestId("export-identity-token")).toHaveCount(0);
     await expect(dialog.getByRole("textbox")).toHaveCount(0);
     await expect(dialog).not.toContainText("private key");
+    // A newcomer has no token yet, but the folder copy keeps their rooms too.
+    await expectAllRoomsBackupLink(dialog);
 
     // Once sponsored, the same dialog has a token and Copy.
     await dialog.getByRole("button", { name: "Close" }).click();
