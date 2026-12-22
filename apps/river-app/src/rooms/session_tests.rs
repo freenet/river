@@ -358,6 +358,7 @@ fn loaded(slots: Vec<StoredRoom>) -> Loaded {
     Loaded {
         listed: slots.len(),
         listed_rooms: slots.iter().map(|s| s.owner_vk).collect(),
+        archive: crate::rooms::carry::Archive::Skip,
         owed: Default::default(),
         slots,
         meta: StoredRoomsMeta::default(),
@@ -10478,19 +10479,18 @@ mod rekey {
         out
     }
 
-    /// Three predecessors (newest first): the real newest registry entry plus
-    /// two synthetic older generations, so multi-generation walk tests keep
-    /// exercising skipping, silence, and error boundaries even when the live
-    /// registry has fewer than three rows.
+    /// Three synthetic predecessors (newest first), so multi-generation walk
+    /// tests keep exercising skipping, silence, and error boundaries whatever
+    /// the live registry holds. None is a real row: below the real oldest
+    /// startup generation the synthetic ones would count as archived.
     fn three_predecessors() -> Vec<crate::rooms::carry::Predecessor> {
-        let real = predecessors()[0].clone();
         let make = |version: &str, rank: u32, seed: u8| crate::rooms::carry::Predecessor {
             version: version.to_owned(),
             key: DelegateKey::new([seed; 32], CodeHash::new([seed.wrapping_add(1); 32])),
             rank,
         };
         vec![
-            crate::rooms::carry::Predecessor { rank: 2, ..real },
+            make("V42", 2, 0xA2),
             make("V41", 1, 0xA1),
             make("V40", 0, 0xA0),
         ]

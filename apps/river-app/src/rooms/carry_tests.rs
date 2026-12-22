@@ -223,19 +223,23 @@ fn me(seed: u8) -> Option<VerifyingKey> {
 fn the_registry_parses_newest_first_with_every_row() {
     let list = predecessors();
     let rows = REGISTRY_TOML.matches("[[entry]]").count();
-    assert_eq!(list.len(), rows);
-    assert_eq!(list.last().unwrap().version, "V42");
+    // Every row but the dead ones, whose WASM runs on no supported node.
+    assert_eq!(list.len(), rows - KNOWN_DEAD.len());
+    assert_eq!(list.last().unwrap().version, "V1");
+    for dead in ["V3", "V9", "V14", "V16"] {
+        assert!(list.iter().all(|p| p.version != dead), "{dead} is dead");
+    }
     // The newest row is first, and it is the newest version in the file.
     let newest: u32 = list[0].version.trim_start_matches('V').parse().unwrap();
     for p in list {
         let n: u32 = p.version.trim_start_matches('V').parse().unwrap();
         assert!(n <= newest);
     }
-    // V42's key bytes match the registry entry.
-    assert_eq!(
-        list.last().unwrap().key.bytes()[..4],
-        [0xd3, 0x91, 0x66, 0x58]
-    );
+    // The archive begins right after V42, whose key bytes match the registry entry.
+    let from = archive_start(list);
+    assert_eq!(list[from - 1].version, "V42");
+    assert_eq!(list[from - 1].key.bytes()[..4], [0xd3, 0x91, 0x66, 0x58]);
+    assert_eq!(list[from].version, "V41");
     // None is the delegate this build carries.
     assert!(
         list.iter()
@@ -1143,4 +1147,140 @@ fn a_rank_added_before_try_again_is_taken_out_when_the_room_turned_out_to_be_ano
     same.checked(Some(&slot(1, 11)));
     same.written(false);
     assert!(same.write().is_none(), "the same copy keeps its rank");
+}
+
+// ---------------------------------------------------------------------------
+// The archived generations (backlog: rooms last opened before December 2026)
+// ---------------------------------------------------------------------------
+
+/// A walk over `ns` (newest first) whose generations from the `from`th on are archived.
+fn archived_carry(ns: &[u8], from: usize, current: Vec<Vec<u8>>, archive: Archive) -> Carry {
+    let empty = current.is_empty();
+    let mut carry = Carry::new(preds(ns), current, empty).archive(archive);
+    carry.archive_from = from;
+    carry
+}
+
+/// Every write, in order, the store empty.
+fn all_writes(carry: &mut Carry) -> Vec<Write> {
+    let mut out = Vec::new();
+    while carry.writes_left() {
+        let write = carry.write().expect("a write while writes are left");
+        if let Write::Check(_) = write {
+            carry.checked(None);
+        }
+        carry.written(!matches!(write, Write::Check(_)));
+        out.push(write);
+    }
+    out
+}
+
+fn is_mark(write: &Write, mark: &[u8]) -> bool {
+    matches!(write, Write::Slot(k, _) if k == mark)
+}
+
+#[test]
+fn an_empty_store_brings_back_the_rooms_of_an_archived_generation() {
+    let stores = Stores::from([(41, store(vec![(key(1), slot(1, 7))]))]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    let writes = all_writes(&mut carry);
+    // The pending mark goes before anything of theirs, the done mark after everything.
+    assert!(is_mark(&writes[0], ARCHIVE_PENDING_KEY));
+    assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
+    assert!(
+        writes
+            .iter()
+            .any(|w| matches!(w, Write::Slot(k, _) if *k == key(1)))
+    );
+    assert_eq!(carry.carried, 1);
+}
+
+#[test]
+fn rooms_anywhere_newer_keep_the_archived_generations_unread() {
+    let stores = Stores::from([
+        (42, store(vec![(key(1), slot(1, 7))])),
+        (41, store(vec![(key(2), slot(2, 7))])),
+    ]);
+    // In V42.
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    let writes = all_writes(&mut carry);
+    assert_eq!(carry.carried, 1);
+    assert!(!writes.iter().any(|w| is_mark(w, ARCHIVE_DONE_KEY)));
+    // In the current store.
+    let mut carry = archived_carry(&[42, 41], 1, vec![key(3)], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    assert_eq!(carry.rooms_found(), 1, "V42's room only");
+}
+
+#[test]
+fn a_new_user_asks_the_archived_generations_once() {
+    let stores = Stores::from([]);
+    let mut carry = archived_carry(&[42, 41, 40], 1, vec![], Archive::IfNoRooms);
+    while let Some(ask) = carry.next_ask() {
+        assert!(carry.not_installed(ask.delegate()));
+    }
+    assert_eq!(carry.not_installed, 3);
+    let writes = all_writes(&mut carry);
+    assert_eq!(writes.len(), 1);
+    assert!(is_mark(&writes[0], ARCHIVE_DONE_KEY));
+    let _ = stores;
+
+    assert_eq!(Archive::at_start([ARCHIVE_DONE_KEY]), Archive::Skip);
+    let mut carry = archived_carry(&[42, 41, 40], 1, vec![], Archive::Skip);
+    while let Some(ask) = carry.next_ask() {
+        carry.not_installed(ask.delegate());
+    }
+    assert_eq!(carry.not_installed, 1, "V42 only");
+    assert!(!carry.writes_left());
+}
+
+#[test]
+fn a_walk_cut_short_goes_on_although_the_store_holds_a_room_by_now() {
+    let marks: [&[u8]; 2] = [ARCHIVE_PENDING_KEY, b"room:x"];
+    assert_eq!(Archive::at_start(marks), Archive::Read);
+    assert_eq!(
+        Archive::at_start([ARCHIVE_PENDING_KEY, ARCHIVE_DONE_KEY]),
+        Archive::Skip
+    );
+    assert_eq!(Archive::at_start([]), Archive::IfNoRooms);
+    let stores = Stores::from([(41, store(vec![(key(1), slot(1, 7)), (key(2), slot(2, 7))]))]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![key(1)], Archive::Read);
+    walk_reads(&mut carry, &stores, &[]);
+    let writes = all_writes(&mut carry);
+    assert_eq!(carry.carried, 1, "the room not written yet");
+    assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
+}
+
+#[test]
+fn an_archived_generation_that_cannot_be_read_leaves_the_walk_open() {
+    let stores = Stores::from([
+        (41, store(vec![(key(1), slot(1, 7))])),
+        (40, store(vec![(key(2), slot(2, 7))])),
+    ]);
+    let mut carry = archived_carry(&[42, 41, 40], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[(40, Fault::Unreadable)]);
+    assert!(carry.stopped.is_some());
+    let writes = all_writes(&mut carry);
+    assert!(is_mark(&writes[0], ARCHIVE_PENDING_KEY));
+    assert!(!writes.iter().any(|w| is_mark(w, ARCHIVE_DONE_KEY)));
+}
+
+#[test]
+fn rooms_only_in_the_old_single_blob_are_said_not_marked_done() {
+    let blob = store(vec![(b"rooms_data".to_vec(), vec![0xa0])]);
+    let stores = Stores::from([(20, blob.clone())]);
+    let mut carry = archived_carry(&[42, 20], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    assert_eq!(
+        carry.left_in_old_form(),
+        Some(carry.preds[1].version.as_str())
+    );
+    assert!(!carry.writes_left(), "asked again next time");
+    // A newer generation that holds rooms carried the blob's rooms already.
+    let stores = Stores::from([(20, blob), (41, store(vec![(key(1), slot(1, 7))]))]);
+    let mut carry = archived_carry(&[42, 41, 20], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    assert_eq!(carry.left_in_old_form(), None);
 }

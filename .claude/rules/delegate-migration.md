@@ -48,6 +48,29 @@ repo root. This file is the **only** place migration entries are managed.
 local gate that fails the build when the generated table comes out empty.
 CI reads the TOML directly for validation.
 
+## Archived generations: never prune a row to save requests
+
+Pruning rows from `legacy_delegates.toml` strands every user whose rooms are
+still under them: river#1195 dropped V1-V41 to spare new users 114 failing
+requests, and anyone who last opened River before December 2026 came back with
+no rooms and no identity. The rows were restored; the cost is avoided this way
+instead:
+
+- Generations before `OLDEST_STARTUP_GENERATION` (V42) are ARCHIVED
+  (`ui/src/components/app/freenet_api/archived_recovery.rs`; the desktop app has
+  the same boundary in `apps/river-app/src/rooms/carry.rs`, and a test compares
+  the two). The sweep, journal and walk skip them.
+- When a web load settles with no rooms, each archived generation gets ONE
+  `ListRequest`, in the background. One that answers is recorded as active in
+  the current delegate BEFORE anything is read from it, and is an ordinary
+  predecessor from then on. The answer is recorded, so the next load asks
+  nothing. The desktop app reads them in its carry under the same condition.
+- To make startup cheaper later, move the boundary in BOTH places. Do not
+  delete rows, and do not lower `MIN_WORKING_FLOOR` in
+  `scripts/legacy-delegate-gate.sh`.
+- A generation the release gate lists as `dead` belongs in both `KNOWN_DEAD`
+  lists (a test compares them with the manifest).
+
 ## Single Source of Truth: `common/legacy_room_contracts.toml`
 
 The room contract has its own registry, `common/legacy_room_contracts.toml`,

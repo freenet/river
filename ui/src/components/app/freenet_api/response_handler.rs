@@ -342,6 +342,18 @@ impl ResponseHandler {
                                 if completed {
                                     info!("Completed pending delegate request");
                                 }
+                                // An archived generation is only ever asked by
+                                // the one-question probe, whose waiter was just
+                                // completed. A late or repeated answer must not
+                                // start an import the migration journal does
+                                // not know about.
+                                if is_legacy_delegate
+                                    && super::archived_recovery::is_unasked_archived(
+                                        responding_delegate.bytes(),
+                                    )
+                                {
+                                    continue;
+                                }
 
                                 // Process the response based on its type
                                 match response {
@@ -1215,6 +1227,11 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             //   the next session re-probes once — the SAME bounded, harmless cost
             //   the existing empty-legacy path already pays. No data loss, no
             //   spam loop.
+            // An archived generation just found on this node, or a user asking to
+            // look again, sweeps over rooms already loaded too
+            // (`archived_recovery`). Taken after the wait above, which is what
+            // reads the archived-generation record.
+            let sweep_wanted = !had_fetch_error && super::archived_recovery::take_sweep_wanted();
             if action.recover && arm_legacy_migration_recovery() {
                 info!("Prior migration was interrupted — re-running to recover any stranded rooms");
                 // Mark the attempt before anything fires, so the legacy answers
@@ -1224,6 +1241,10 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                 // Background re-fill: the initial per-room load already resolved
                 // the display state to `Loaded` above, so recovery must NOT write
                 // the load state (recovery = true) — see freenet/river#397 review.
+                migrate_current_blob_to_per_room(true).await;
+            } else if sweep_wanted {
+                info!("Reading older generations again, over the rooms already loaded");
+                mark_recovery_sweep(worker.attempt());
                 migrate_current_blob_to_per_room(true).await;
             }
         }
@@ -2132,6 +2153,9 @@ fn hydrate_loaded_rooms_with_authority(
             }
         });
     });
+    // After the merge above (`defer` is FIFO): an older identity it did not take
+    // may be worth offering.
+    crate::util::defer(super::archived_recovery::refresh_offers);
 
     // Migrate signing keys to delegate for each loaded room.
     //

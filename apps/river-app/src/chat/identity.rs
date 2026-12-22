@@ -217,6 +217,11 @@ impl Chat {
         );
     }
 
+    /// Read the rooms earlier versions of River left on this computer again.
+    pub fn look_for_older_rooms(&mut self) {
+        self.emit(String::new(), Action::LookForOlderRooms);
+    }
+
     /// The user confirmed replacing: import the token the warning was raised for.
     pub fn confirm_replace(&mut self) {
         let Some(confirm) = self.form.replace.take() else {

@@ -70,6 +70,32 @@ pub struct MergeRanks {
     /// sets that flag and clears the `ROOM_SLOT_STATE` cache entry so the
     /// content-hash skip cannot suppress the write.
     pub resurrected: std::collections::HashSet<RoomKey>,
+    /// Identities a conflict did NOT settle on, by (room, verifying key): the
+    /// only in-memory trace of a private key the user may still want, since the
+    /// losing copy is dropped. Read by `archived_recovery`, which offers the
+    /// ones worth offering.
+    pub displaced: HashMap<(RoomKey, [u8; 32]), DisplacedIdentity>,
+}
+
+/// One identity a merge conflict did not settle on.
+#[derive(Clone)]
+pub struct DisplacedIdentity {
+    /// Rank of the source that held it.
+    pub rank: u32,
+    /// Rank of the source whose identity was kept instead.
+    pub kept_rank: u32,
+    /// That source's copy of the room.
+    pub room: Box<RoomData>,
+}
+
+/// The ranks only: `RoomData` holds private keys and must not reach a log.
+impl std::fmt::Debug for DisplacedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisplacedIdentity")
+            .field("rank", &self.rank)
+            .field("kept_rank", &self.kept_rank)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MergeRanks {
@@ -92,6 +118,26 @@ impl MergeRanks {
             .copied()
             .unwrap_or(SOURCE_RANK_AUTHORITATIVE);
         incoming_rank > tomb
+    }
+
+    /// Note the identity in `room`, held by a source of rank `rank`, which lost
+    /// to one from a source of rank `kept_rank`. The newest copy of each stays.
+    fn note_displaced(&mut self, room: &RoomData, rank: u32, kept_rank: u32) {
+        let Some(identity) = room.self_sk.as_ref().map(|sk| sk.verifying_key()) else {
+            return;
+        };
+        let key = (room.owner_vk.to_bytes(), identity.to_bytes());
+        if self.displaced.get(&key).is_some_and(|d| d.rank > rank) {
+            return;
+        }
+        self.displaced.insert(
+            key,
+            DisplacedIdentity {
+                rank,
+                kept_rank,
+                room: Box::new(room.clone()),
+            },
+        );
     }
 }
 
@@ -3209,6 +3255,7 @@ impl Rooms {
                                  (freenet/river#414, #527)",
                                 source_rank, local_rank
                             );
+                            ranks.note_displaced(&room_data, source_rank, local_rank);
                             continue;
                         }
                         IdentityChoice::AdoptIncoming => {
@@ -3219,6 +3266,7 @@ impl Rooms {
                                  that merely answered first (freenet/river#527)",
                                 source_rank, local_rank
                             );
+                            ranks.note_displaced(existing, local_rank, source_rank);
                             adopt_incoming_identity = true;
                         }
                     }
@@ -4359,6 +4407,42 @@ mod tests {
         let mut rooms = empty_rooms_for_merge();
         rooms.map.insert(vk, room);
         rooms
+    }
+
+    /// An identity conflict drops one copy: whichever answers first, the older
+    /// identity is noted, with the ranks, so it can be offered to the user.
+    #[test]
+    fn the_identity_a_conflict_drops_is_noted_in_either_order() {
+        let owner = SigningKey::from_bytes(&[92u8; 32]).verifying_key();
+        let (old_sk, new_sk) = (
+            SigningKey::from_bytes(&[93u8; 32]),
+            SigningKey::from_bytes(&[94u8; 32]),
+        );
+        let holding = |sk: &SigningKey| {
+            let mut room = test_minimal_room_data(owner);
+            room.self_sk = Some(sk.clone());
+            rooms_holding(owner, room)
+        };
+        for older_first in [true, false] {
+            let mut order = vec![(&old_sk, 3u32), (&new_sk, 50u32)];
+            if !older_first {
+                order.reverse();
+            }
+            let mut local = empty_rooms_for_merge();
+            let mut ranks = MergeRanks::default();
+            for (sk, rank) in order {
+                local
+                    .merge_from_source(holding(sk), rank, MergeAuthority::OlderSnapshot, &mut ranks)
+                    .expect("merges");
+            }
+            let kept = local.map[&owner].self_sk.as_ref().unwrap();
+            assert_eq!(kept.to_bytes(), new_sk.to_bytes());
+            assert_eq!(ranks.displaced.len(), 1, "older first: {older_first}");
+            let noted = &ranks.displaced[&(owner.to_bytes(), old_sk.verifying_key().to_bytes())];
+            assert_eq!((noted.rank, noted.kept_rank), (3, 50));
+            let sk = noted.room.self_sk.as_ref().unwrap();
+            assert_eq!(sk.to_bytes(), old_sk.to_bytes());
+        }
     }
 
     /// Two copies of a room loaded from the delegate, one on the owner's

@@ -39,11 +39,12 @@ use std::sync::Mutex;
 use futures::future::{select, Either};
 use river_core::chat_delegate::{ChatDelegateKey, ChatDelegateRequestMsg, ChatDelegateResponseMsg};
 
+use super::freenet_api::archived_recovery::asked_pairs;
 use super::freenet_api::delegate_migration::is_migration_bookkeeping_key;
 
 use super::chat_delegate::{
-    await_delegate_response, current_delegate_key, enqueue_delegate_request, legacy_delegate_pairs,
-    send_delegate_request, OUTBOUND_DMS_STORAGE_KEY, ROOMS_STORAGE_KEY,
+    await_delegate_response, current_delegate_key, enqueue_delegate_request, send_delegate_request,
+    OUTBOUND_DMS_STORAGE_KEY, ROOMS_STORAGE_KEY,
 };
 
 /// The current delegate's storage key for the marker. A bookkeeping key: never
@@ -305,19 +306,16 @@ fn with_ledger(f: impl FnOnce(&mut SweepLedger)) {
     }
 }
 
+/// The generation's place among the ones the sweep asks.
 fn generation_of(delegate: &[u8]) -> Option<usize> {
-    legacy_delegate_pairs()
+    asked_pairs()
         .iter()
         .position(|(key, _)| key.as_slice() == delegate)
 }
 
 /// A sweep starts: forget the previous one's evidence.
 pub(crate) fn begin_sweep(epoch: u64, attempt: u32) {
-    *LEDGER.lock().unwrap() = Some(SweepLedger::new(
-        epoch,
-        attempt,
-        legacy_delegate_pairs().len(),
-    ));
+    *LEDGER.lock().unwrap() = Some(SweepLedger::new(epoch, attempt, asked_pairs().len()));
 }
 
 /// The sweep sent every wave it plans to.
@@ -422,7 +420,7 @@ pub(crate) fn write_marker_if_sweep_proved_empty(
 }
 
 fn current_fingerprint() -> String {
-    fingerprint_for(current_delegate_key().bytes(), legacy_delegate_pairs())
+    fingerprint_for(current_delegate_key().bytes(), &asked_pairs())
 }
 
 /// [`fingerprint`] over the generated registry (`(key, code hash)` pairs).
@@ -597,7 +595,7 @@ mod tests {
     /// dropping either would let a marker outlive a re-key.
     #[test]
     fn the_real_fingerprint_covers_the_registry_and_the_current_delegate() {
-        let registry = legacy_delegate_pairs();
+        let registry = crate::components::app::chat_delegate::legacy_delegate_pairs();
         assert!(!registry.is_empty(), "the generated registry is not empty");
         let current = [7u8; 32];
         let full = fingerprint_for(&current, registry);
@@ -618,7 +616,7 @@ mod tests {
         let src = include_str!("legacy_sweep_marker.rs");
         let body = fn_body(src, "fn current_fingerprint() -> String {");
         assert!(body.contains("current_delegate_key().bytes()"));
-        assert!(body.contains("legacy_delegate_pairs()"));
+        assert!(body.contains("asked_pairs()"));
         let body = fn_body(src, "fn fingerprint_for(");
         assert!(body.contains("registry.iter().map(|(k, _)| *k)"));
         assert!(body.contains("fingerprint(current, &legacy)"));
@@ -1026,7 +1024,7 @@ mod tests {
         let arm = &list[start..];
         let arm = &arm[..arm.find("RoomListDisplay::LoadFailed").unwrap()];
         assert!(arm.contains("Look for rooms from older versions"));
-        assert!(arm.contains("onclick: move |_| retry_rooms_load()"));
+        assert!(arm.contains("onclick: move |_| look_again()"));
         // `retry_rooms_load` asks for a fresh sweep (ignore and remove the
         // marker), clears the session guard, then re-runs the load.
         let body = fn_body(

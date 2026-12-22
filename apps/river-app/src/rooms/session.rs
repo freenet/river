@@ -976,7 +976,7 @@ fn follow_on(
         rooms
             .outbox
             .work
-            .carry(super::carry::Carry::new(preds, current, empty));
+            .carry(super::carry::Carry::new(preds, current, empty).archive(loaded.archive));
     }
     rooms.replace(loaded);
     rooms.update_required = watching.watch.is_stale();
@@ -1734,6 +1734,8 @@ struct Loaded {
     listed: usize,
     /// Those keys' rooms, by owner (tombstones included).
     listed_rooms: Vec<VerifyingKey>,
+    /// Whether the archived chat delegates still have to be read ([`super::carry::Archive`]).
+    archive: super::carry::Archive,
     /// The earlier room-contract keys each room's slot still owes a merge from (the web UI's
     /// `rekey_merge.owed`), by owner.
     owed: HashMap<VerifyingKey, Vec<freenet_stdlib::prelude::ContractKey>>,
@@ -1752,6 +1754,7 @@ impl Loaded {
             store_missing: true,
             listed: 0,
             listed_rooms: Vec::new(),
+            archive: super::carry::Archive::Skip,
             owed: HashMap::new(),
             unreadable: 0,
             dms: DmRead::NotListed,
@@ -1771,6 +1774,7 @@ struct Loader {
     /// `None` for a key the delegate has no value for).
     wanted: Option<Wanted>,
     rooms: Vec<VerifyingKey>,
+    archive: super::carry::Archive,
 }
 
 enum Step {
@@ -1785,6 +1789,7 @@ impl Loader {
             Loader {
                 wanted: None,
                 rooms: Vec::new(),
+                archive: super::carry::Archive::Skip,
             },
             vec![Read::List],
         )
@@ -1793,6 +1798,7 @@ impl Loader {
     fn on_answer(&mut self, answer: ChatDelegateResponseMsg) -> Step {
         match (&mut self.wanted, answer) {
             (None, ChatDelegateResponseMsg::ListResponse { keys }) => {
+                self.archive = super::carry::Archive::at_start(keys.iter().map(|k| k.as_bytes()));
                 let plan = plan(keys.iter().map(|k| k.as_bytes()));
                 let mut wanted: Wanted = plan
                     .rooms
@@ -1887,6 +1893,7 @@ impl Loader {
             store_missing: false,
             listed: self.rooms.len(),
             listed_rooms: self.rooms.clone(),
+            archive: self.archive,
             owed,
             unreadable,
             dms,
@@ -2254,6 +2261,8 @@ struct Rooms {
     register_first: bool,
     /// Carrying rooms over from earlier chat delegates was started this run.
     carry_started: bool,
+    /// The rooms the store listed at the last read (tombstones included).
+    listed_rooms: Vec<VerifyingKey>,
     /// Rooms stored under an earlier room-contract key, followed under the current one: the
     /// earlier key, by owner.
     rekeyed: HashMap<VerifyingKey, freenet_stdlib::prelude::ContractKey>,
@@ -2491,6 +2500,7 @@ impl Rooms {
         // cache takes the read, but trusts "the key was not listed" only from a list that named
         // rooms (the same distrust as the room list below: an empty list can be a failed read).
         if !loaded.store_missing {
+            self.listed_rooms.clone_from(&loaded.listed_rooms);
             let authoritative = loaded.listed > 0;
             let began = self
                 .dm_read_began
@@ -3770,6 +3780,14 @@ impl Rooms {
                 self.outbox
                     .work
                     .import_identity(&token, replace, &|vk| shown.contains(vk));
+                true
+            }
+            Action::LookForOlderRooms => {
+                let current = self.listed_rooms.iter().map(room_storage_key);
+                let preds = super::carry::predecessors().to_vec();
+                self.outbox
+                    .work
+                    .carry(super::carry::Carry::new(preds, current, self.list.is_empty()).asked());
                 true
             }
             Action::RetryWork { id } => {

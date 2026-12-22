@@ -261,6 +261,9 @@ pub enum Action {
         token: super::identity::IdentityToken,
         replace: bool,
     },
+    /// Read every earlier chat delegate again, the archived ones included, and carry over the
+    /// rooms the store does not hold ([`super::carry`]). `room` is empty.
+    LookForOlderRooms,
     /// Send a direct message to the member `peer` of the command's room ([`super::dm_send`]).
     /// `peer` is River's FULL member id, never the `uid` label (40 bits, which a member can
     /// grind to match another's). The session answers it, by `ticket`, with
@@ -419,6 +422,7 @@ impl std::fmt::Debug for Action {
                 .finish(),
             Action::CancelShortLink => f.write_str("CancelShortLink"),
             Action::ExportId => f.write_str("ExportId"),
+            Action::LookForOlderRooms => f.write_str("LookForOlderRooms"),
             Action::ImportId { replace, .. } => f
                 .debug_struct("ImportId")
                 .field("token", &"<hidden>")
@@ -739,6 +743,7 @@ impl Action {
                 | Action::FlushReads
                 | Action::LeaveRoom
                 | Action::ImportId { .. }
+                | Action::LookForOlderRooms
         )
     }
 }
@@ -3847,6 +3852,7 @@ impl Outbox {
             | Action::LeaveRoom
             | Action::ExportId
             | Action::ImportId { .. }
+            | Action::LookForOlderRooms
             | Action::SendDm { .. }
             | Action::PurgeDm { .. }
             | Action::SendInviteDm { .. }

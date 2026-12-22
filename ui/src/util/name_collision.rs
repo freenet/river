@@ -1620,6 +1620,8 @@ mod tests {
             ("room_list/dm_rail_section.rs", 2),
             ("app/notifications.rs", 1),
             ("viewed_room.rs", 2),
+            // The user's own two names in the older-identity question.
+            ("app/freenet_api/archived_recovery.rs", 1),
         ]);
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/components");
         let mut dirs = vec![root.clone()];

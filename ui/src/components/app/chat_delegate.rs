@@ -4865,7 +4865,7 @@ mod tests {
         let body = &src[src
             .rfind("pub(crate) async fn fire_legacy_migration_request() -> bool {")
             .expect("fire_legacy_migration_request must exist")..];
-        assert!(body.contains("sweep_wave_plan(LEGACY_DELEGATES.len())"));
+        assert!(body.contains("sweep_wave_plan(&asked)"));
         assert!(
             body[body.find("async fn send_sweep_generation(").unwrap()..]
                 .matches("expect_sweep_answer(wave, key_bytes);")
@@ -4970,7 +4970,7 @@ mod tests {
     #[test]
     fn the_sweep_plan_is_newest_first_bounded_and_complete() {
         for n in [0usize, 1, 3, 4, 5, 33, 64] {
-            let plan = sweep_wave_plan(n);
+            let plan = sweep_wave_plan(&(0..n).collect::<Vec<_>>());
             let flat: Vec<usize> = plan.iter().flatten().copied().collect();
             assert_eq!(flat, (0..n).rev().collect::<Vec<_>>(), "n = {n}");
             assert!(plan
@@ -11985,6 +11985,10 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // meanwhile. That attempt does its own read and its own sweep; this call
     // must not start, supersede or refuse anything.
     let attempt_at_read = LOAD_ATTEMPT_GEN.load(Ordering::Relaxed);
+    // Which archived generations this node holds. Unread: only the startup ones
+    // are swept, and the journal's `begin` fails for the same reason, so no
+    // import is recorded as complete.
+    let _ = super::freenet_api::archived_recovery::ensure_loaded().await;
     if !super::legacy_sweep_marker::take_fresh_sweep_request()
         && super::legacy_sweep_marker::marker_matches_now().await
     {
@@ -12022,10 +12026,13 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // this sweep as an earlier attempt's and starts its own.
     SWEEP_RUNNING_FOR.store(attempt.wrapping_add(1), Ordering::Relaxed);
     super::legacy_sweep_marker::begin_sweep(epoch, attempt);
+    // Registry indexes, oldest first: archived generations only once they were
+    // found on this node (`freenet_api::archived_recovery`).
+    let asked = super::freenet_api::archived_recovery::asked_generations();
 
     info!(
         "Attempting to migrate data from {} legacy delegate(s)",
-        LEGACY_DELEGATES.len()
+        asked.len()
     );
 
     // freenet/river#397 Codex review 9 (P1): distinguish a TRANSPORT failure (a
@@ -12058,7 +12065,7 @@ pub(crate) async fn fire_legacy_migration_request() -> bool {
     // rest go out from a background task holding a load worker, so the load
     // stays `Loading` (not "No rooms yet") while older generations may still
     // answer.
-    let mut waves = sweep_wave_plan(LEGACY_DELEGATES.len()).into_iter();
+    let mut waves = sweep_wave_plan(&asked).into_iter();
     let Some(first) = waves.next() else {
         stop_sweep(epoch, false);
         return true;
@@ -12284,10 +12291,11 @@ pub(crate) fn sweep_continuation(latest: bool, attempt_current: bool) -> SweepNe
     }
 }
 
-/// The sweep's waves: generation indexes, newest first, at most
-/// [`SWEEP_WAVE_GENERATIONS`] per wave, every generation exactly once. Pure.
-pub(crate) fn sweep_wave_plan(generations: usize) -> Vec<Vec<usize>> {
-    let newest_first: Vec<usize> = (0..generations).rev().collect();
+/// The sweep's waves over `asked` (registry indexes, oldest first): newest
+/// first, at most [`SWEEP_WAVE_GENERATIONS`] per wave, every one exactly once.
+/// Pure.
+pub(crate) fn sweep_wave_plan(asked: &[usize]) -> Vec<Vec<usize>> {
+    let newest_first: Vec<usize> = asked.iter().rev().copied().collect();
     newest_first
         .chunks(SWEEP_WAVE_GENERATIONS)
         .map(<[usize]>::to_vec)

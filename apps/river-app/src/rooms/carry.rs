@@ -138,6 +138,15 @@ pub struct Predecessor {
     pub rank: u32,
 }
 
+impl Predecessor {
+    fn key_bytes(&self) -> &[u8; 32] {
+        self.key
+            .bytes()
+            .try_into()
+            .expect("a delegate key is 32 bytes")
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Registry {
     entry: Vec<Row>,
@@ -160,6 +169,65 @@ fn hex32(s: &str) -> Result<[u8; 32], String> {
             .map_err(|_| format!("{s:?} is not hex"))?;
     }
     Ok(out)
+}
+
+/// The oldest generation read at every start: V42 (2026-12-03). Everything before it is ARCHIVED
+/// (the web UI's `archived_recovery::OLDEST_STARTUP_GENERATION`).
+const OLDEST_STARTUP_GENERATION: &str =
+    "d39166581bb0a449ab02f4f0206de646df67c14c4f24aded4ec637d9aff016f7";
+
+/// Generations whose WASM runs on no supported node (V3, V9, V14, V16): nothing can be read from
+/// them, and one that is installed would stop the walk (the web UI's
+/// `archived_recovery::KNOWN_DEAD`).
+const KNOWN_DEAD: [&str; 4] = [
+    "1da41b5e49067bce3804a52ea7b1b7bbdffd326a4c734e00a946ed23ec41dab6",
+    "0ed1d5ba6d50bfe5d3f4b4698fc07eba6f2d5a91d06b45a84a7501b13c32f697",
+    "3a4de0aca4a094e1df9a6e0ab623724e836d4e77b53d083654741b88a44bbe19",
+    "0f7e89d3dc05585816092e195382bedaa7aaf02cc3d759b9763470dd4b9b19eb",
+];
+
+/// Marks in the current store (presence is the whole message) that the archived generations are
+/// being carried, stored before the first room of theirs, so a quit half way is picked up again
+/// although the store is no longer empty; and that they were read to the end.
+pub const ARCHIVE_PENDING_KEY: &[u8] = b"__river_app_archived_walk__:pending";
+pub const ARCHIVE_DONE_KEY: &[u8] = b"__river_app_archived_walk__:done";
+
+/// Whether a walk goes on into the archived generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Archive {
+    /// No: they were read before.
+    Skip,
+    /// Only when neither the current store nor a newer generation holds a room.
+    IfNoRooms,
+    /// Yes: the user asked, or an earlier walk of them was cut short.
+    Read,
+}
+
+impl Archive {
+    /// What a start does, given every key the current store lists.
+    pub fn at_start<'a>(listed: impl IntoIterator<Item = &'a [u8]>) -> Archive {
+        let (mut done, mut pending) = (false, false);
+        for key in listed {
+            done |= key == ARCHIVE_DONE_KEY;
+            pending |= key == ARCHIVE_PENDING_KEY;
+        }
+        if done {
+            Archive::Skip
+        } else if pending {
+            Archive::Read
+        } else {
+            Archive::IfNoRooms
+        }
+    }
+}
+
+/// Where the archived generations begin in `preds` (newest first).
+fn archive_start(preds: &[Predecessor]) -> usize {
+    let oldest = hex32(OLDEST_STARTUP_GENERATION).expect("64 hex digits");
+    preds
+        .iter()
+        .position(|p| p.key.bytes() == oldest)
+        .map_or(preds.len(), |i| i + 1)
 }
 
 /// The predecessors in a registry, NEWEST first (the registry lists them oldest first).
@@ -193,6 +261,11 @@ pub fn predecessors() -> &'static [Predecessor] {
         // Never this build's own delegate (a registry row committed before the WASM swap, or a
         // revert): its answers are the current store's, not an earlier one's.
         list.retain(|p| &p.key != super::delegate::chat_delegate_key());
+        list.retain(|p| {
+            !KNOWN_DEAD
+                .iter()
+                .any(|d| hex32(d).as_ref() == Ok(p.key_bytes()))
+        });
         list
     })
 }
@@ -461,6 +534,21 @@ pub struct Carry {
     pub list_was_empty: bool,
     /// When the walk sent its first request ([`super::work::WALK_BUDGET`]).
     pub began: Option<std::time::Instant>,
+    /// Where the archived generations begin in `preds`, and whether the walk goes there.
+    archive_from: usize,
+    archive: Archive,
+    /// The user asked for this walk, so it says when it found nothing.
+    asked: bool,
+    /// The walk went into the archived generations.
+    in_archive: bool,
+    /// The newest archived version that keeps its rooms only in the single-blob form, which this
+    /// app does not carry.
+    blob_in: Option<String>,
+    /// The marks still to store ([`ARCHIVE_PENDING_KEY`], [`ARCHIVE_DONE_KEY`]), and the one
+    /// being stored.
+    mark_pending: bool,
+    mark_done: bool,
+    marking: bool,
 }
 
 impl Carry {
@@ -471,7 +559,16 @@ impl Carry {
         current: impl IntoIterator<Item = Vec<u8>>,
         list_was_empty: bool,
     ) -> Carry {
+        let archive_from = archive_start(&preds);
         Carry {
+            archive_from,
+            archive: Archive::Skip,
+            asked: false,
+            in_archive: false,
+            blob_in: None,
+            mark_pending: false,
+            mark_done: false,
+            marking: false,
             preds,
             at: 0,
             phase: Phase::List,
@@ -496,6 +593,30 @@ impl Carry {
             list_was_empty,
             began: None,
         }
+    }
+
+    /// Whether this walk goes into the archived generations ([`Archive::Skip`] unless set).
+    pub fn archive(mut self, archive: Archive) -> Carry {
+        self.archive = archive;
+        self
+    }
+
+    /// A walk the user asked for: every generation, whatever was read before.
+    pub fn asked(mut self) -> Carry {
+        self.asked = true;
+        self.archive(Archive::Read)
+    }
+
+    /// The user asked, and there was nothing to carry.
+    pub fn asked_in_vain(&self) -> bool {
+        self.asked && self.carried == 0 && self.tombstones == 0
+    }
+
+    /// An archived version keeps rooms in a form this app can't carry, and nothing newer held
+    /// any: the web UI can bring them back.
+    pub fn left_in_old_form(&self) -> Option<&str> {
+        let nothing_newer = self.found.is_empty() && self.carried == 0 && self.tombstones == 0;
+        self.blob_in.as_deref().filter(|_| nothing_newer)
     }
 
     /// What to ask next, or `None` once the walk is over.
@@ -524,6 +645,18 @@ impl Carry {
         self.phase = Phase::List;
         self.listed.clear();
         self.provenance.clear();
+        if self.at == self.archive_from && self.at < self.preds.len() {
+            self.in_archive = match self.archive {
+                Archive::Skip => false,
+                Archive::IfNoRooms => {
+                    self.list_was_empty && self.rooms_found() == 0 && self.held.is_empty()
+                }
+                Archive::Read => true,
+            };
+            if !self.in_archive {
+                self.at = self.preds.len();
+            }
+        }
         if self.walked() {
             self.end_walk();
         }
@@ -531,6 +664,11 @@ impl Carry {
 
     fn end_walk(&mut self) {
         self.writes = self.found.keys().cloned().collect();
+        if self.in_archive {
+            self.mark_pending = !self.writes.is_empty();
+            self.mark_done =
+                self.stopped.is_none() && self.held.is_empty() && self.left_in_old_form().is_none();
+        }
     }
 
     /// Stop the walk at the predecessor being read: it could not be read (`why`).
@@ -777,6 +915,17 @@ impl Carry {
                     }
                     _ => {}
                 }
+                if value.is_some()
+                    && key == FIXED_KEYS[0]
+                    && self.at >= self.archive_from
+                    && self.blob_in.is_none()
+                    && !self
+                        .listed
+                        .iter()
+                        .any(|k| parse_room_storage_key(k).is_some())
+                {
+                    self.blob_in = Some(self.preds[self.at].version.clone());
+                }
                 keys.pop_front();
                 if keys.is_empty() {
                     self.read_rooms();
@@ -891,6 +1040,21 @@ impl Carry {
             self.unranking = true;
             return Some(Write::RemoveRank(room, delegate));
         }
+        // Before any room from an archived generation; and once nothing is left to write.
+        if self.writing.is_none() {
+            let last = self.writes.is_empty();
+            let mark = if self.mark_pending {
+                Some(ARCHIVE_PENDING_KEY)
+            } else if self.mark_done && last {
+                Some(ARCHIVE_DONE_KEY)
+            } else {
+                None
+            };
+            if let Some(mark) = mark {
+                self.marking = true;
+                return Some(Write::Slot(mark.to_vec(), vec![1]));
+            }
+        }
         if self.writing.is_none() {
             self.writing = self.writes.pop_front();
             self.write_step = WriteStep::Check;
@@ -966,6 +1130,13 @@ impl Carry {
             }
             return;
         }
+        if std::mem::take(&mut self.marking) {
+            // In the order `write` gives them.
+            if !std::mem::take(&mut self.mark_pending) {
+                self.mark_done = false;
+            }
+            return;
+        }
         let Some(key) = self.writing.clone() else {
             return;
         };
@@ -1011,7 +1182,11 @@ impl Carry {
 
     /// Whether writes remain.
     pub fn writes_left(&self) -> bool {
-        self.writing.is_some() || !self.writes.is_empty() || !self.unranks.is_empty()
+        self.writing.is_some()
+            || !self.writes.is_empty()
+            || !self.unranks.is_empty()
+            || self.mark_pending
+            || self.mark_done
     }
 
     /// Start again (Try again): read every predecessor again. What was written stays written
@@ -1028,6 +1203,11 @@ impl Carry {
         self.writing = None;
         // The ranks still to take out stay: they are taken out first.
         self.unranking = false;
+        self.in_archive = false;
+        self.blob_in = None;
+        self.mark_pending = false;
+        self.mark_done = false;
+        self.marking = false;
         self.not_installed = 0;
         self.began = None;
     }
