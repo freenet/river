@@ -150,6 +150,7 @@ Use the same operating system on both computers.
 3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
    Freenet does not start if they are missing. Freenet writes a new one with the default settings.
 4. Start Freenet and open River. Your rooms are in the list, with the same identities.
+   If you saved rooms in step 1, import them now with **Import ID**.
 
 If the Linux service runs as another user (`User=` in `freenet.service`), the data folder is in that
 user's home folder, and the restored files must belong to that user.
@@ -161,11 +162,12 @@ If you moved Freenet's master key to the system keychain or a systemd credential
 ### Keep Freenet off on the old computer
 
 After a move, do not run Freenet on both computers. They would use the same network identity, and a
-room you join on one would not appear on the other. Freenet starts by itself when you log in, so turn
-that off on the old computer. None of these steps deletes your data:
+room you join on one would not appear on the other. Freenet starts by itself when you log in or
+start the computer, so turn that off on the old one. None of these steps deletes your data:
 
-- **Mac with a Freenet icon in the menu bar:** untick **Launch at Login** in its menu, then choose
-  **Quit**.
+- **Mac with a Freenet icon in the menu bar:** choose **Quit** in its menu, then run
+  `rm ~/Library/LaunchAgents/org.freenet.Freenet.plist` in Terminal. That file is what starts Freenet
+  at login.
 - **Linux, if `/etc/systemd/system/freenet.service` exists:** run
   `sudo systemctl disable --now freenet`.
 - **Windows, other Linux computers, and Macs with no icon:** run
@@ -180,9 +182,9 @@ identity** for each room.
 
 To move every room at once, install Freenet on your computer and, **before you open River there**,
 choose **Account > Move to my peer** in the Freenet bar on the website and confirm on the page that
-opens. If River on your computer already has rooms, the moved ones do not appear in its list, so use
-**Back up identity** instead. Keep the website's access key until you have seen all your rooms in
-River on your computer.
+opens. If you have already opened River on your computer, even with no rooms in it, the moved rooms do
+not appear in its list, so use **Back up identity** for each room instead. Keep the website's access
+key until you have seen all your rooms in River on your computer.
 
 `riverctl` keeps its own rooms, separate from River's: see [its README](cli/README.md).
 
