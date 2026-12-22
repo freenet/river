@@ -4,7 +4,8 @@
  * middle instead of hugging the left with an empty band on the right. The
  * text stays left-aligned inside it. Applied to the history's content (the
  * scroller itself stays panel-wide, so its scrollbar is at the panel's
- * edge), Latest's frame and the composer. Narrower panels are as before.
+ * edge), Latest's frame and the composer, and to the same parts of a public
+ * room viewed before joining (`viewed_room.rs`). Narrower panels are as before.
  *
  * `ch` depends on the font size and, in practice, on the engine's rounding
  * at that size, so the column computes it at the body's own 15px; its

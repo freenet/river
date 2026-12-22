@@ -68,6 +68,43 @@ test("the composer is enabled and Send before admission queues, then posts exact
   expect(panics).toEqual([]);
 });
 
+// Where the fixture's bare-URL message, which both views show, sits in its scroller.
+// `fromCentre` is measured from the middle of the client area, so a scrollbar only
+// one of the two views needs does not count as a move.
+async function urlPlacement(page: Page, scroller: string) {
+  const link = page.getByTestId(scroller).locator('a[href^="https://example.com/"]');
+  await expect(link).toBeVisible();
+  return link.evaluate((a, testid) => {
+    const pane = a.closest(`[data-testid="${testid}"]`)!;
+    const p = pane.getBoundingClientRect();
+    const r = a.getBoundingClientRect();
+    return { fromCentre: r.left - (p.left + pane.clientWidth / 2), width: r.width };
+  }, scroller);
+}
+
+// freenet/river#1121: the first post swaps the read-only view for the member's.
+// The messages must not jump sideways or change width when it does.
+test("on a wide window the messages stay where they are when the first post joins", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await openRoom(page, "open");
+  const before = await urlPlacement(page, "viewed-room-messages");
+  const row = (await page.getByTestId("viewed-room-message").first().boundingBox())!;
+  const pane = (await page.getByTestId("viewed-room-messages").boundingBox())!;
+  const composer = (await page.getByTestId("viewed-room-composer").boundingBox())!;
+  const send = (await page.getByTestId("viewed-room-send").boundingBox())!;
+  // Soft, so a missing column still gets as far as measuring the jump.
+  expect.soft(row.x - pane.x, "the messages sit in a centred column").toBeGreaterThan(50);
+  expect.soft(composer.x, "the composer starts inside the column").toBeGreaterThanOrEqual(row.x);
+  expect.soft(send.x + send.width, "and ends inside it").toBeLessThanOrEqual(row.x + row.width);
+
+  await page.getByTestId("viewed-room-composer").fill("Hello from a wide window");
+  await sendFirst(page);
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  const after = await urlPlacement(page, "chat-scroll-container");
+  expect.soft(Math.abs(after.fromCentre - before.fromCentre), "the message did not move sideways").toBeLessThanOrEqual(1);
+  expect.soft(Math.abs(after.width - before.width), "nor change its measure").toBeLessThanOrEqual(1);
+});
+
 test("typing starts the proof quietly, and the first message makes the visitor a member", async ({ page }) => {
   const panics = panicsOf(page);
   await openRoom(page, "open");

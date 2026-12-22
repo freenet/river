@@ -285,7 +285,8 @@ only because nothing outside the root scrolls, which is why `html, body` are
 box. Do not drop either rule in a layout edit.
 
 The conversation column (`.conversation-column` in `main.css`: the
-history's content, Latest's frame and the composer) is capped at what a row
+history's content, Latest's frame and the composer, and the same parts of the
+read-only view of a public room, `viewed_room.rs`) is capped at what a row
 needs and centred on a wide window. That is horizontal only: every line in a
 row is already bounded by the body's measure, so no row's height changes
 with the panel's width beyond the cap (`message-rows.spec.ts`, "centring

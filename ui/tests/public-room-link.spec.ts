@@ -150,8 +150,14 @@ test("an invitation in the URL wins over room", async ({ page }) => {
 test("a link in a public message is rendered as a link", async ({ page }) => {
   const key = await keyOf(page, "public");
   await openLink(page, key);
-  await expect(page.getByTestId("viewed-room-messages")).toBeVisible();
-  // Messages go through the same renderer as the member view: no raw markup shows.
+  // The fixture has a message that is only a URL. Messages go through the same
+  // renderer as the member view: it is a link, and no raw markup shows.
+  const link = page.getByTestId("viewed-room-message").locator('a[href^="https://example.com/"]');
+  await expect(link).toBeVisible();
+  await expect(link).toContainText("https://example.com/");
+  // It is long and unbreakable: it wraps inside its message, at every width.
+  const overflow = await page.getByTestId("viewed-room-messages").evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(overflow, "no sideways scrolling").toBeLessThanOrEqual(0);
   await expect(page.getByTestId("viewed-room-messages")).not.toContainText("<p>");
 });
 

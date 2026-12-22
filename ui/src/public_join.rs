@@ -194,6 +194,10 @@ pub struct Submission {
     /// apply to a newer state can confirm the room kept all of them.
     pub member_vk: VerifyingKey,
     pub message_ids: Vec<river_core::room_state::message::MessageId>,
+    /// The proof and the first message's time, to ask a newer state why it
+    /// dropped them.
+    pub entry: AuthorizedProvisionalMember,
+    pub sent_at: SystemTime,
 }
 
 /// [`build_submission_many`] for one message.
@@ -312,6 +316,8 @@ pub fn build_submission_many(
         nickname: nickname.to_string(),
         member_vk,
         message_ids,
+        entry: entry.clone(),
+        sent_at: now,
     })
 }
 
@@ -1705,9 +1711,15 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
         } else {
             insert_member_room(owner_vk, signing_key, submission)
         };
-        if let Err(f) = applied {
+        match applied {
+            Ok(()) => {}
+            // As above: the policy moved just before the post, so solve again.
+            Err(JoinFailure::PolicyChanged) => {
+                let action = step(|m| m.restart_solving(generation));
+                return act(action, owner_vk);
+            }
             // The messages go back to the composer; nothing was posted.
-            return fail(generation, f);
+            Err(f) => return fail(generation, f),
         }
         remember_entry(owner_vk, entry, solved_bits);
         step(|m| m.succeed(generation));
@@ -1737,7 +1749,8 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
 /// must still hold the entry and every message afterwards. A newer joiner, a ban
 /// or a policy change can make its own cleanup drop ours, and then the join did
 /// not happen. There is no fallback to the state the submission was built from:
-/// that would overwrite what arrived meanwhile.
+/// that would overwrite what arrived meanwhile. The failure is the room's own
+/// reason where it gives one ([`live_refusal`]), else a full room.
 fn apply_to_live(
     live: &ChatRoomStateV1,
     owner_vk: &VerifyingKey,
@@ -1746,7 +1759,10 @@ fn apply_to_live(
     let params = ChatRoomParametersV1 { owner: *owner_vk };
     let mut next = live.clone();
     next.apply_delta(live, &params, &Some(submission.delta.clone()))
-        .map_err(|e| JoinFailure::Internal(format!("{e:?}")))?;
+        .map_err(|e| {
+            live_refusal(live, owner_vk, submission)
+                .unwrap_or_else(|| JoinFailure::Internal(format!("{e:?}")))
+        })?;
     let holds_messages = submission
         .message_ids
         .iter()
@@ -1757,10 +1773,44 @@ fn apply_to_live(
         .iter()
         .any(|e| e.provisional.member_vk == submission.member_vk);
     if !holds_messages || !holds_entry {
-        return Err(JoinFailure::RoomFull);
+        return Err(live_refusal(live, owner_vk, submission).unwrap_or(JoinFailure::RoomFull));
     }
     next.recent_messages.rebuild_actions_state();
     Ok(next)
+}
+
+/// Why `live` will not take a submission it admitted when it was built, asked
+/// of the room's own admission status. `None`: nothing about this person or the
+/// policy explains it, which in practice leaves the space (the pool, the quota
+/// or the author's own share of it is held by newer messages).
+fn live_refusal(
+    live: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    submission: &Submission,
+) -> Option<JoinFailure> {
+    let params = ChatRoomParametersV1 { owner: *owner_vk };
+    match admission_status(
+        live,
+        &params,
+        &submission.member_vk,
+        Some(&submission.entry),
+        submission.sent_at,
+    ) {
+        AdmissionStatus::Banned => Some(JoinFailure::Banned),
+        // Someone's invitation landed first.
+        AdmissionStatus::Member => Some(JoinFailure::AlreadyMember),
+        AdmissionStatus::NeedsAdmission { reason, .. } => match reason {
+            NeedsAdmissionReason::Shadowed => Some(JoinFailure::Shadowed),
+            NeedsAdmissionReason::PolicyChanged(_) if !offers_join(live) => {
+                Some(JoinFailure::NotOpen)
+            }
+            NeedsAdmissionReason::PolicyChanged(_) => Some(JoinFailure::PolicyChanged),
+            NeedsAdmissionReason::RoomFull
+            | NeedsAdmissionReason::Pruned
+            | NeedsAdmissionReason::NeverAdmitted => None,
+        },
+        AdmissionStatus::Owner | AdmissionStatus::Provisional => None,
+    }
 }
 
 /// The member room for a completed join: the viewed state as it is now with
@@ -3082,6 +3132,79 @@ mod tests {
             apply_to_live(&live, &owner_vk, &sub).unwrap_err(),
             JoinFailure::RoomFull
         );
+    }
+
+    /// `live` is the room as it is when a submission built against `state`
+    /// reaches it; the result is what the person is told.
+    fn refused_by_live(
+        seed: u8,
+        change: impl FnOnce(&mut ChatRoomStateV1, MemberId),
+    ) -> JoinFailure {
+        let state = room(PrivacyMode::Public, Some(policy(2, 2)));
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let (owner_vk, entry) = solved(&state, &sk);
+        let now = SystemTime::now();
+        let sub = build_submission(&state, &owner_vk, &sk, &entry, "mine", "Me", now)
+            .expect("admits against the snapshot");
+        let mut live = state.clone();
+        change(&mut live, MemberId::from(&sk.verifying_key()));
+        apply_to_live(&live, &owner_vk, &sub).expect_err("the room drops the entry")
+    }
+
+    #[test]
+    fn a_ban_that_lands_before_the_post_is_told_as_a_ban_not_a_full_room() {
+        let failure = refused_by_live(52, |live, target| {
+            let owner_vk = owner().verifying_key();
+            live.provisional.bans.push(AuthorizedProvisionalBan::new(
+                &owner_vk,
+                ProvisionalBan {
+                    banned_by: MemberId::from(&owner_vk),
+                    banned_at: SystemTime::now().into(),
+                    target,
+                },
+                &owner(),
+            ));
+        });
+        assert_eq!(failure, JoinFailure::Banned);
+        assert!(!failure.retryable(), "trying again cannot help");
+    }
+
+    #[test]
+    fn a_policy_change_that_lands_before_the_post_is_told_as_one() {
+        let failure = refused_by_live(53, |live, _| {
+            let mut moved = policy(2, 2);
+            moved.pow = Some(PowPolicy {
+                difficulty_bits: 2,
+                epoch: 10,
+            });
+            live.configuration = room(PrivacyMode::Public, Some(moved)).configuration;
+        });
+        assert_eq!(failure, JoinFailure::PolicyChanged);
+    }
+
+    #[test]
+    fn a_room_that_closes_before_the_post_is_told_as_closed() {
+        let failure = refused_by_live(54, |live, _| {
+            live.configuration = room(PrivacyMode::Public, None).configuration;
+        });
+        assert_eq!(failure, JoinFailure::NotOpen);
+    }
+
+    #[test]
+    fn an_invitation_that_lands_before_the_post_is_told_as_membership() {
+        use river_core::room_state::member::{AuthorizedMember, Member};
+        let failure = refused_by_live(55, |live, _| {
+            let owner_id = MemberId::from(&owner().verifying_key());
+            live.members.members.push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: owner_id,
+                    invited_by: owner_id,
+                    member_vk: SigningKey::from_bytes(&[55u8; 32]).verifying_key(),
+                },
+                &owner(),
+            ));
+        });
+        assert_eq!(failure, JoinFailure::AlreadyMember);
     }
 
     #[test]

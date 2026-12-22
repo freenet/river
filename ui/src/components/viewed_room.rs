@@ -12,8 +12,8 @@ use crate::components::icons::{
 use crate::components::room_list::receive_invitation_modal::invitation_accept_disabled;
 use crate::public_join::{self, offers_join, JoinPhase, JOIN};
 use crate::public_room::{
-    close, composer_note, fetch_action, request_fetch, request_subscribe, retry, retry_handle,
-    waiting_hint, FetchAction, ViewedRoom, ViewedRoomStatus, VIEWED_ROOM,
+    close, composer_note, fetch_action, request_fetch, resume, retry, retry_handle, waiting_hint,
+    FetchAction, ViewedRoom, ViewedRoomStatus, VIEWED_ROOM,
 };
 use crate::short_handle::ShortHandle;
 use crate::short_resolve;
@@ -47,8 +47,8 @@ pub(crate) fn rooms_loaded() -> bool {
 
 #[component]
 pub fn ViewedRoomPane() -> Element {
-    // Fetch once connected and the user's own rooms have loaded; subscribe once
-    // the room is known to be public, and again after each reconnect.
+    // Fetch once connected; the answer subscribes once the room is known to be
+    // public. After each reconnect, fetch and subscribe again.
     let last_connected = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
     let asked = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
     // The short link whose resolver GET this pane has sent.
@@ -85,6 +85,8 @@ pub fn ViewedRoomPane() -> Element {
             last_connected.set(false);
         }
         let Ok(viewed) = VIEWED_ROOM.try_read() else {
+            // The re-run must still see this connect, or it never resumes.
+            last_connected.set(false);
             crate::util::signal_guard::schedule_nudge();
             return;
         };
@@ -119,6 +121,7 @@ pub fn ViewedRoomPane() -> Element {
         let ours = match ROOMS.try_read() {
             Ok(rooms) => rooms.map.contains_key(&owner_vk),
             Err(_) => {
+                last_connected.set(false);
                 crate::util::signal_guard::schedule_nudge();
                 true
             }
@@ -128,7 +131,7 @@ pub fn ViewedRoomPane() -> Element {
                 asked.set(true);
                 request_fetch(owner_vk);
             }
-            Some(FetchAction::Subscribe) => request_subscribe(owner_vk),
+            Some(FetchAction::Resume) => resume(owner_vk),
             None => {}
         }
     });
@@ -858,7 +861,12 @@ fn PublicRoomView(
                             }
                             div {
                                 class: "msg-body text-[15px] leading-[22px] text-text max-w-[76ch]",
-                                dangerous_inner_html: "{line.html}",
+                                // As in the joined room: paragraph and link styles, and a long
+                                // URL breaks instead of leaving the column.
+                                div {
+                                    class: "prose prose-sm dark:prose-invert max-w-none [overflow-wrap:anywhere]",
+                                    dangerous_inner_html: "{line.html}",
+                                }
                             }
                         }
                     }
