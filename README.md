@@ -15,6 +15,7 @@ server model, that traffic is a bill someone has to pay.
 - [Why not Matrix, Discord, or Signal?](#why-not-matrix-discord-or-signal)
 - [Features](#features)
 - [Getting started](#getting-started)
+- [Back up or move your rooms](#back-up-or-move-your-rooms)
 - [Command-line client (optional)](#command-line-client-optional)
 - [Building from source](#building-from-source)
 - [Access control](#access-control)
@@ -101,6 +102,45 @@ There is no River server to sign up for and no account to create. Pick whichever
 
 From River you can create your own rooms and share their invite links. To join someone else's room
 you need an invitation from a current member.
+
+## Back up or move your rooms
+
+Your rooms, your identity in each one and your direct messages are kept by the Freenet node on your
+computer, not in the browser. Copying the node's data folder backs up all of them at once, along
+with the data of every other Freenet app you use.
+
+| System | Data folder |
+|---|---|
+| Linux | `~/.local/share/freenet` |
+| macOS | `~/Library/Application Support/The-Freenet-Project-Inc.Freenet` |
+| Windows | `%LOCALAPPDATA%\The Freenet Project Inc\Freenet\data` |
+
+**To back up:**
+
+1. Stop Freenet. On macOS and Windows, choose **Quit** from the Freenet icon in the menu bar or
+   system tray. On Linux, run `freenet service stop`, or `sudo systemctl stop freenet` if
+   `/etc/systemd/system/freenet.service` exists. A copy made while Freenet is running may be damaged.
+2. Copy the whole data folder somewhere safe. It contains your private keys, so anyone who has the
+   copy can post as you.
+3. Start Freenet again.
+
+**To restore, or to move to another computer with the same operating system:**
+
+1. Install Freenet on the new computer, the same version or newer, and stop it as above.
+2. Rename its data folder (add `.old`), then put your copy in its place under the original name. Do
+   not merge the two folders: each is encrypted with its own key.
+3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
+   Freenet does not start if they are missing. Freenet writes a new one with the default settings.
+4. Start Freenet and open River. Your rooms are in the list, with the same identities.
+
+After a move, do not start Freenet on the old computer again. Both copies would use the same network
+identity, and a room you join on one would not appear on the other.
+
+To move just one room, use **Back up identity** in River and import the token on the other computer.
+That also works if you use River on a website without installing Freenet, where there is no folder to
+copy. If you moved Freenet's master key to the system keychain or a systemd credential with
+`freenet secrets`, the folder alone cannot be restored on another computer: use the tokens.
+`riverctl` keeps its own rooms, separate from River's: see [its README](cli/README.md).
 
 ## Command-line client (optional)
 

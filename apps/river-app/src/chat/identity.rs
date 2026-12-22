@@ -79,6 +79,14 @@ impl std::fmt::Debug for ReplaceConfirm {
 pub const EXPORT_WARNING: &str = "\u{26a0} This token contains your private key. Treat it like a password and do not share it publicly.";
 /// The web UI's explanation above the token.
 pub const EXPORT_INTRO: &str = "This backup is for this room only. Copy the token and import it in another River client (UI or riverctl) to keep posting as the same member, on a new device or if your node's data is lost. Without it you would join again as a new member, and your earlier messages may show under your old identity, as a different member. Making a backup does not sign you out.";
+/// The web UI's line about backing up every room, word for word (freenet/river#1247). Shown with
+/// or without a token: it is about the node's data folder, not this room's token.
+pub const ALL_ROOMS_BACKUP: &str =
+    "To back up every room at once, copy your Freenet node's data folder.";
+/// What the button beside it says, as the web UI's link.
+pub const ALL_ROOMS_BACKUP_LINK: &str = "How to back up everything";
+/// Where that goes: the steps for each system on freenet.org.
+pub const ALL_ROOMS_BACKUP_URL: &str = "https://freenet.org/configuration/#back-up-and-restore";
 /// The web UI's import explanation.
 pub const IMPORT_INTRO: &str = "Paste a River identity token exported from another client.";
 /// The web UI's first replace warning.
@@ -332,6 +340,26 @@ pub(super) fn export_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             );
         }
     }
+    body = body.child(
+        col()
+            .key("export-all-rooms")
+            .w_full()
+            .gap(4.0)
+            .child(
+                label(ALL_ROOMS_BACKUP, st::BODY, p.text_secondary)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                Button::new(ALL_ROOMS_BACKUP_LINK)
+                    .variant(ButtonVariant::Outline)
+                    .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
+                        let _ = tx.open_url(ALL_ROOMS_BACKUP_URL);
+                    })
+                    .build(k)
+                    .key("export-all-rooms-link"),
+            ),
+    );
     let mut buttons = vec![dk::quiet_button(
         k,
         "Close",

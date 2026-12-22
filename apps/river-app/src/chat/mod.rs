@@ -34,8 +34,8 @@ mod identity;
 /// What the identity dialogs say and hold, for tests that pin them to the web UI's.
 pub mod identity_texts {
     pub use super::identity::{
-        EXPORT_INTRO, EXPORT_WARNING, IMPORT_INTRO, REPLACE_SESSIONS_WARNING, REPLACE_WARNING,
-        Secret,
+        ALL_ROOMS_BACKUP, ALL_ROOMS_BACKUP_LINK, ALL_ROOMS_BACKUP_URL, EXPORT_INTRO,
+        EXPORT_WARNING, IMPORT_INTRO, REPLACE_SESSIONS_WARNING, REPLACE_WARNING, Secret,
     };
 }
 #[cfg(test)]

@@ -7092,6 +7092,7 @@ mod tests {
             rt.find("export-warning").is_some(),
             "the warning shows with the token"
         );
+        assert!(rt.find("export-all-rooms-link").is_some());
         assert!(rt.find("export-intro").is_some());
         assert_eq!(board.text(), None, "nothing is copied until the user asks");
         press(&mut rt, "export-copy");
@@ -7152,6 +7153,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("export-error").is_some());
         assert!(rt.find("export-token").is_none());
+        // The way to back up every room does not need this room's token (freenet/river#1247).
+        assert!(rt.find("export-all-rooms-link").is_some());
         // freenet/river#1218: no Copy, and no warning about a token there is not.
         assert!(rt.find("export-copy").is_none(), "no Copy without a token");
         assert!(rt.find("export-warning").is_none());
