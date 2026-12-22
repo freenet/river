@@ -129,7 +129,8 @@ Stop Freenet before you copy or replace the folder. A copy made while it runs ma
 | Linux, if `/etc/systemd/system/freenet.service` exists | `sudo systemctl stop freenet` | `sudo systemctl start freenet` |
 | In a terminal, started by hand | Ctrl+C in that terminal | The command you used |
 
-To check that it has stopped, reload <http://127.0.0.1:7509/>. The page must no longer open.
+To check that it has stopped, reload <http://127.0.0.1:7509/> (or your own port, if you changed it).
+The page must no longer open.
 
 ### Back up
 
@@ -142,32 +143,46 @@ To check that it has stopped, reload <http://127.0.0.1:7509/>. The page must no 
 
 Use the same operating system on both computers.
 
-1. Install Freenet on the new computer, the same version or newer, then stop it.
+1. Install Freenet on the new computer, the same version or newer. If River there already has rooms,
+   save them now with **Back up identity**: they will not be in the restored copy. Then stop Freenet.
 2. Rename its data folder (add `.old`), then put your copy in its place under the original name. Do
-   not merge the two folders: each is encrypted with its own key. Rooms you already joined on the new
-   computer will no longer be in River, so save them first with **Back up identity**.
+   not merge the two folders: each is encrypted with its own key.
 3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
    Freenet does not start if they are missing. Freenet writes a new one with the default settings.
 4. Start Freenet and open River. Your rooms are in the list, with the same identities.
-5. If you moved, keep Freenet off on the old computer, where it would otherwise start again at the
-   next login. Once you have made the copy, run `freenet service disable` there (with `sudo` and
-   `--system` for the systemd case in the table). Both computers would use the same network identity,
-   and a room you join on one would not appear on the other.
 
 If the Linux service runs as another user (`User=` in `freenet.service`), the data folder is in that
 user's home folder, and the restored files must belong to that user.
 
 If you moved Freenet's master key to the system keychain or a systemd credential with
-`freenet secrets`, the folder does not contain that key and is not a complete backup. Use the tokens
-below.
+`freenet secrets`, the folder does not contain that key and is not a complete backup. Use
+**Back up identity** for each room instead.
+
+### Keep Freenet off on the old computer
+
+After a move, do not run Freenet on both computers. They would use the same network identity, and a
+room you join on one would not appear on the other. Freenet starts by itself when you log in, so turn
+that off on the old computer. None of these steps deletes your data:
+
+- **Mac with a Freenet icon in the menu bar:** untick **Launch at Login** in its menu, then choose
+  **Quit**.
+- **Linux, if `/etc/systemd/system/freenet.service` exists:** run
+  `sudo systemctl disable --now freenet`.
+- **Windows, other Linux computers, and Macs with no icon:** run
+  `freenet service uninstall --keep-data`.
 
 ### Move one room, or leave a website
 
 To move one room, use **Back up identity** in River and import the token on the other computer.
 
 If you use River on a website without installing Freenet, there is no folder to copy. Use **Back up
-identity** for each room. Or install Freenet on your computer, then choose **Account > Move to my
-peer** in the Freenet bar on that website, which moves every room at once.
+identity** for each room.
+
+To move every room at once, install Freenet on your computer and, **before you open River there**,
+choose **Account > Move to my peer** in the Freenet bar on the website and confirm on the page that
+opens. If River on your computer already has rooms, the moved ones do not appear in its list, so use
+**Back up identity** instead. Keep the website's access key until you have seen all your rooms in
+River on your computer.
 
 `riverctl` keeps its own rooms, separate from River's: see [its README](cli/README.md).
 
