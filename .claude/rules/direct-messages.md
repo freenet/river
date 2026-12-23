@@ -413,6 +413,33 @@ plaintext in the chat delegate.
   owed until a write ends well; if writes never work (a value this build cannot read, a value too
   big for one more entry) it holds for the session and the failure is only logged, as the saved
   text's is.
+- **"Move to my peer"** (`ui/src/components/app/moved_dms.rs`): the node keeps the peer's
+  `outbound_dms` when both sides have one, so River on the website (`web.freenet.org`,
+  `try.freenet.org`) also stores the sent texts under `outbound_dms_from_website`, after every
+  `outbound_dms` save. A load there brings the copy up to date from the STORED `outbound_dms` and
+  never writes `outbound_dms`: a tab's memory can be behind another tab's save, and before this no
+  load saved it. River on a peer never writes the copy: when its delegate lists one, the load adds
+  it to the stored `outbound_dms` by compare-and-swap, merges it into the cache, and only then
+  deletes it. Sent DMs that do not decode are left alone. The copy holds the newest 256 KiB of
+  texts and no archive entries (freenet/river#776). Limits:
+  - the website user must have opened this build before the move, and the peer's node must have
+    freenet-core #6923 (an older one stores the copy but does not list it);
+  - a hosted node under another host name writes no copy;
+  - the native app does not take the copy: the web UI must load once on the peer;
+  - a second move brings newer texts only once the peer has taken the first copy (one it cannot
+    decode stays, and blocks later ones);
+  - a tab open on the peer since before the move, or one that saves while it is still loading as
+    another tab takes the copy, can overwrite the merged store, as any two tabs can (the import page
+    says to reload);
+  - two website tabs can leave the copy one save behind until the next save or load, and one the
+    delegate refused or did not answer stays behind until a load stores it;
+  - near a full website quota, the copy can be what a later save is refused for;
+  - texts sent under an identity the peer's room does not use are dropped, even when the peer keeps
+    that identity to switch back to (`river_kept_identity:`): they are not added to its
+    `river_kept_dms:`. So are texts of the identity a user switches away from before the peer has
+    merged the copy;
+  - texts a switch on the website set aside are not in the copy. They move in their own
+    `river_kept_dms:` key, and the node keeps the peer's when both sides have that key.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).

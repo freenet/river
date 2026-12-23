@@ -60,9 +60,9 @@
 //!    not decode or whose two reads disagree, refuses a listing that disagrees
 //!    with it, refuses an absent index while a fixed key (`rooms_data`,
 //!    `outbound_dms`) is present (every registered generation writes the index
-//!    on every store), and refuses a listed key that answers "no value" (River
-//!    has never sent a `DeleteRequest` in production, and the re-keyed delegate
-//!    updates the index before removing a value, so a listed key with no value
+//!    on every store), and refuses a listed key that answers "no value" (the
+//!    delegates before the re-keyed one were never sent a `DeleteRequest`, and
+//!    it updates the index before removing a value, so a listed key with no value
 //!    can only be a read fault). The fixed keys are still probed directly.
 //! 3. **Never invent a second merge.** The writer routes every recovered room
 //!    through `Rooms::merge_from_source` at the generation's source rank with
@@ -1097,6 +1097,14 @@ pub(crate) fn classify_recovered(key: &[u8], value: &[u8]) -> RecoveredItem {
         return match ciborium::from_reader::<OutboundDmStore, _>(value) {
             Ok(store) => RecoveredItem::OutboundDms(Box::new(store)),
             Err(e) => RecoveredItem::Undecodable("outbound_dms", e.to_string()),
+        };
+    }
+    if key == super::super::moved_dms::MOVED_DMS_STORAGE_KEY {
+        // Sent DMs a move brought to a predecessor and no load there merged.
+        // Skipped, not rejected, when unreadable, like the avatar seed below.
+        return match ciborium::from_reader::<OutboundDmStore, _>(value) {
+            Ok(store) => RecoveredItem::OutboundDms(Box::new(store)),
+            Err(_) => RecoveredItem::Unrecognized,
         };
     }
     if key == ROOMS_META_KEY {
@@ -2810,6 +2818,12 @@ pub(crate) mod tests_support {
         pub(crate) cas_interleave: Option<(Vec<u8>, Vec<u8>)>,
         /// Every plain store is refused with this error (nothing is written).
         pub(crate) store_error: Option<String>,
+        /// The same for every compare-and-swap.
+        pub(crate) cas_error: Option<String>,
+        /// Another session writes before every compare-and-swap.
+        pub(crate) cas_always_conflicts: bool,
+        /// The same as `store_error`, for every delete.
+        pub(crate) delete_error: Option<String>,
         /// A plain store's acknowledgement names this key instead of the one
         /// stored (a mis-correlated answer).
         pub(crate) store_ack_key: Option<Vec<u8>>,
@@ -3041,8 +3055,13 @@ pub(crate) mod tests_support {
                         *sim.generations.entry(k.clone()).or_default() += 1;
                         sim.store.insert(k, v);
                     }
+                    if sim.cas_always_conflicts {
+                        *sim.generations.entry(kb.clone()).or_default() += 1;
+                    }
                     let current = sim.generations.get(&kb).copied().unwrap_or(0);
-                    let result = if current == expected_generation {
+                    let result = if let Some(e) = sim.cas_error.clone() {
+                        CasStoreResult::Failed(e)
+                    } else if current == expected_generation {
                         sim.store.insert(kb.clone(), value);
                         sim.generations.insert(kb, current + 1);
                         CasStoreResult::Stored {
@@ -3058,6 +3077,22 @@ pub(crate) mod tests_support {
                         key,
                         result,
                     }))
+                }
+                ChatDelegateRequestMsg::DeleteRequest { key } => {
+                    let kb = key.as_bytes().to_vec();
+                    self.log.borrow_mut().push((
+                        target.bytes().to_vec(),
+                        format!("delete:{}", String::from_utf8_lossy(&kb)),
+                    ));
+                    if sim.silent {
+                        return Ok(None);
+                    }
+                    let result = sim.delete_error.clone().map_or(Ok(()), Err);
+                    if result.is_ok() {
+                        sim.store.remove(&kb);
+                        sim.generations.remove(&kb);
+                    }
+                    Ok(Some(ChatDelegateResponseMsg::DeleteResponse { key, result }))
                 }
                 other => Err(format!("mock: unsupported request {}", crate::components::app::freenet_api::response_handler::describe_delegate_request(&other))),
             }
@@ -3533,6 +3568,17 @@ mod tests {
         assert!(matches!(
             classify_recovered(OUTBOUND_DMS_STORAGE_KEY, &cbor(&OutboundDmStore::default())),
             RecoveredItem::OutboundDms(_)
+        ));
+        // The copy a move brought (`moved_dms`), still in a peer's old delegate.
+        let copy_key = super::super::super::moved_dms::MOVED_DMS_STORAGE_KEY;
+        assert!(matches!(
+            classify_recovered(copy_key, &cbor(&OutboundDmStore::default())),
+            RecoveredItem::OutboundDms(_)
+        ));
+        // Optional, so an unreadable one must not block an identity import.
+        assert!(matches!(
+            classify_recovered(copy_key, b"not cbor at all"),
+            RecoveredItem::Unrecognized
         ));
         assert!(matches!(
             classify_recovered(&pred_done_marker_key(&pred_key(0)), b"1"),
@@ -4732,8 +4778,8 @@ mod tests {
     }
 
     /// A listed key answering "no value" is a read fault, never a skip
-    /// (freenet/river#763's decision on a stale index entry): River has never
-    /// sent a `DeleteRequest` in production, and the re-keyed delegate updates
+    /// (freenet/river#763's decision on a stale index entry): the delegates
+    /// before the re-keyed one were never sent a `DeleteRequest`, and it updates
     /// the index before removing a value, so no deployed or future generation
     /// can hold a stale entry. Skipping it would let a failed read of one room
     /// certify the rest as everything the predecessor held.

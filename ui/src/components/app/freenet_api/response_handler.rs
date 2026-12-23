@@ -30,6 +30,7 @@ use crate::components::app::chat_delegate::{
     LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest, RoomsLoadState,
     OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
 };
+use crate::components::app::moved_dms::{self, MOVED_DMS_STORAGE_KEY};
 use crate::components::app::notifications::mark_initial_sync_complete;
 use crate::components::app::sync_info::SYNC_INFO;
 use crate::components::app::{CURRENT_ROOM, ROOMS};
@@ -578,6 +579,9 @@ impl ResponseHandler {
                                             // processing match still runs for every
                                             // response, so swallow these here rather
                                             // than warning "unexpected key".
+                                        } else if key.as_bytes() == MOVED_DMS_STORAGE_KEY {
+                                            // Consumed by the awaiting `moved_dms` task
+                                            // or migration walk, like the keys above.
                                         } else if is_migration_bookkeeping_key(key.as_bytes())
                                             || super::archived_recovery::is_kept_key(key.as_bytes())
                                         {
@@ -661,8 +665,10 @@ impl ResponseHandler {
                                                 request_outbound_dms_once();
                                                 // And the journal `begin` (#763).
                                                 start_journal_load();
+                                                let listed = moved_dms::Listed::from_keys(&keys);
                                                 crate::util::safe_spawn_local(async move {
                                                     load_rooms_per_room(keys).await;
+                                                    moved_dms::after_room_load(listed).await;
                                                 });
                                             } else {
                                                 info!("Ignoring a second room list for this load attempt");
@@ -1048,8 +1054,8 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                     },
                     Ok(ChatDelegateResponseMsg::GetResponse { value: None, .. }) => {
                         // Listed in the index but no value: a FETCH FAILURE
-                        // (freenet/river#763 review A1). River has never sent
-                        // a DeleteRequest, and the delegate indexes a key only
+                        // (freenet/river#763 review A1). River never deletes a
+                        // room key, and the delegate indexes a key only
                         // after storing it, so a listed key with no value is a
                         // read fault (freenet-core#5857 reports one as "not
                         // found"), never a deleted room.

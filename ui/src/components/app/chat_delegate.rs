@@ -1603,7 +1603,7 @@ mod tests {
             .find("load_rooms_per_room(keys).await;")
             .expect("current-delegate ListResponse branch must exist");
         assert!(
-            rh.get(current_list.saturating_sub(800)..current_list)
+            rh.get(current_list.saturating_sub(900)..current_list)
                 .unwrap()
                 .contains("note_current_list_response();"),
             "the current delegate's ListResponse must clear the outstanding marker"
@@ -10306,6 +10306,13 @@ pub async fn save_outbound_dms_to_delegate() -> Result<(), String> {
     .await
 }
 
+/// Keep this session's outbound-DM saves waiting until the guard is dropped,
+/// after any in flight has finished. For code that changes the stored value
+/// itself: a save snapshots memory first, so one in flight could undo it.
+pub(crate) async fn hold_outbound_dm_saves() -> futures::lock::MutexGuard<'static, ()> {
+    OUTBOUND_DMS_SAVE_STATE.mutex.lock().await
+}
+
 async fn do_save_outbound_dms_to_delegate() -> Result<(), String> {
     use crate::components::direct_messages::{HIDDEN_DM_THREADS, OUTBOUND_DMS};
 
@@ -10351,15 +10358,20 @@ async fn do_save_outbound_dms_to_delegate() -> Result<(), String> {
     };
 
     match send_delegate_request(request).await {
-        Ok(ChatDelegateResponseMsg::StoreResponse { result, .. }) => result,
-        Ok(other) => Err(format!(
-            "Unexpected response: {}",
-            crate::components::app::freenet_api::response_handler::describe_delegate_response(
-                &other
-            )
-        )),
-        Err(e) => Err(e),
+        Ok(ChatDelegateResponseMsg::StoreResponse { result, .. }) => result?,
+        Ok(other) => {
+            return Err(format!(
+                "Unexpected response: {}",
+                crate::components::app::freenet_api::response_handler::describe_delegate_response(
+                    &other
+                )
+            ))
+        }
+        Err(e) => return Err(e),
     }
+
+    crate::components::app::moved_dms::after_save(&store.entries).await;
+    Ok(())
 }
 
 /// Insert a freshly-sent outbound DM into the in-memory cache and
