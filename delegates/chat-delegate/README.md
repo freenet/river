@@ -53,6 +53,7 @@ Clients must use text keys: River encodes room keys and predecessor keys as base
 | `rooms_meta` | Current room, notification modes, room order | Same as above |
 | `rooms_data` | The legacy single-blob room list | Nothing now. The UI reads it to migrate |
 | `outbound_dms` | `OutboundDmStore`: plaintext of DMs the user sent, and archived threads | `save_outbound_dms_to_delegate`, by `StoreRequest` |
+| `outbound_dms_from_website` | A copy of those texts that "Move to my peer" carries to a peer | `moved_dms.rs` on the website, by `StoreRequest`. A peer deletes it once merged |
 | `river_avatar_colour_seed_v1` | This device's avatar colour seed | `avatar_salt.rs`, by CAS |
 | `\0freenet-migrate-journal/v1` | The migration journal (`MIGRATION_JOURNAL_KEY`) | `store_journal` in `delegate_migration.rs` |
 | `__migrate_pred_done__:<hex>`, `__migrate_pred_wip__:<hex>` | Per-predecessor migration markers | The migration walk. The in-progress marker goes by CAS |
@@ -94,7 +95,7 @@ sequenceDiagram
 Two tabs that write the same key can no longer overwrite each other: the stale one gets `Conflict` and merges.
 
 A delete removes the envelope, so a re-created key starts again at generation 1.
-River's UI never sends `DeleteRequest`, so no CAS key meets this today.
+River's UI sends `DeleteRequest` only for keys it never writes by CAS, so none meets this today.
 The module docs in `src/versioning.rs` say what a delete-safe CAS would need.
 
 ## Crash safety

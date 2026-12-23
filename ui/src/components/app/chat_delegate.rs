@@ -10256,18 +10256,6 @@ async fn await_outbound_dms_hydration() {
     record_hydration_wait_outcome(hydrated, &OUTBOUND_DMS_SAVED_BEFORE_HYDRATION);
 }
 
-/// Whether [`OUTBOUND_DMS`] holds the stored sent DMs, waiting for them as a
-/// save does. For a caller that gives up on `false` rather than saving.
-pub(crate) async fn outbound_dms_hydrated() -> bool {
-    await_flag_with_bound(
-        &OUTBOUND_DMS_HYDRATED,
-        &OUTBOUND_DMS_HYDRATION_REQUEST,
-        OUTBOUND_DMS_HYDRATION_POLL_INTERVAL,
-        OUTBOUND_DMS_HYDRATION_MAX_POLLS,
-    )
-    .await
-}
-
 /// Set when a DM save gave up waiting for hydration; consumed by
 /// [`mark_outbound_dms_hydrated`], which then runs one catch-up save.
 static OUTBOUND_DMS_SAVED_BEFORE_HYDRATION: AtomicBool = AtomicBool::new(false);
@@ -10318,37 +10306,29 @@ pub async fn save_outbound_dms_to_delegate() -> Result<(), String> {
     .await
 }
 
-/// The cached sent DMs in a stable order, which keeps the saved blob
-/// byte-identical across runs when no entries changed, so a save that's a
-/// no-op on disk doesn't churn the delegate's "modified" bookkeeping.
-fn sorted_entries(
-    cache: &crate::components::direct_messages::OutboundDmsCache,
-) -> Vec<OutboundDmEntry> {
-    let mut entries: Vec<OutboundDmEntry> = cache.by_token.values().cloned().collect();
-    entries.sort_by(|a, b| {
-        a.room_owner_vk
-            .cmp(&b.room_owner_vk)
-            .then_with(|| a.recipient.cmp(&b.recipient))
-            .then_with(|| a.purge_token.0.cmp(&b.purge_token.0))
-    });
-    entries
-}
-
-/// The sent DMs a save would store now, or `None` while they are being written.
-pub(crate) fn outbound_dm_entries() -> Option<Vec<OutboundDmEntry>> {
-    let cache = crate::components::direct_messages::OUTBOUND_DMS
-        .try_read()
-        .ok()?;
-    Some(sorted_entries(&cache))
+/// Keep this session's outbound-DM saves waiting until the guard is dropped,
+/// after any in flight has finished. For code that changes the stored value
+/// itself: a save snapshots memory first, so one in flight could undo it.
+pub(crate) async fn hold_outbound_dm_saves() -> futures::lock::MutexGuard<'static, ()> {
+    OUTBOUND_DMS_SAVE_STATE.mutex.lock().await
 }
 
 async fn do_save_outbound_dms_to_delegate() -> Result<(), String> {
-    use crate::components::app::freenet_api::delegate_migration::NodeDelegateChannel;
-    use crate::components::app::moved_dms;
     use crate::components::direct_messages::{HIDDEN_DM_THREADS, OUTBOUND_DMS};
 
     let store = {
-        let entries = sorted_entries(&OUTBOUND_DMS.read());
+        let cache = OUTBOUND_DMS.read();
+        let mut entries: Vec<OutboundDmEntry> = cache.by_token.values().cloned().collect();
+        // Stable order keeps the saved blob byte-identical across runs
+        // when no entries changed, so a save that's a no-op on disk
+        // doesn't churn the delegate's "modified" bookkeeping.
+        entries.sort_by(|a, b| {
+            a.room_owner_vk
+                .cmp(&b.room_owner_vk)
+                .then_with(|| a.recipient.cmp(&b.recipient))
+                .then_with(|| a.purge_token.0.cmp(&b.purge_token.0))
+        });
+        drop(cache);
 
         // Snapshot the hide-list (#261) under its own guard, then sort
         // for the same byte-identity rationale.
@@ -10390,14 +10370,7 @@ async fn do_save_outbound_dms_to_delegate() -> Result<(), String> {
         Err(e) => return Err(e),
     }
 
-    // Best-effort: the DMs are saved, and the next load retries the copy.
-    if moved_dms::on_website() {
-        let copied =
-            moved_dms::store_copy(&NodeDelegateChannel, &CHAT_DELEGATE_KEY, &store.entries).await;
-        if let Err(e) = copied {
-            warn!("Could not store the sent-DM copy for a move: {}", e);
-        }
-    }
+    crate::components::app::moved_dms::after_save(&store.entries).await;
     Ok(())
 }
 

@@ -18,13 +18,15 @@
 //! Only the texts are copied. Archived threads are not: un-archiving leaves no
 //! record, so merging another store's archives could undo it (freenet/river#776).
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dioxus::logger::tracing::{info, warn};
 use freenet_stdlib::prelude::DelegateKey;
 use river_core::chat_delegate::{
-    ChatDelegateKey, ChatDelegateRequestMsg, ChatDelegateResponseMsg, OutboundDmEntry,
-    OutboundDmStore,
+    CasStoreResult, ChatDelegateKey, ChatDelegateRequestMsg, ChatDelegateResponseMsg,
+    OutboundDmEntry, OutboundDmStore, OUTBOUND_DMS_STORAGE_KEY,
 };
 
 use super::chat_delegate;
@@ -41,7 +43,10 @@ const WEBSITE_HOSTS: [&str; 2] = ["web.freenet.org", "try.freenet.org"];
 /// The most the copy may take. The website gives each user 4 MiB for
 /// everything, and the copy must not crowd out the rooms; past this the oldest
 /// texts are left out of it.
-const MAX_COPY_BYTES: usize = 512 * 1024;
+const MAX_COPY_BYTES: usize = 256 * 1024;
+
+/// Tries at the merge before leaving it to the next load.
+const CAS_ATTEMPTS: usize = 5;
 
 fn is_website_host(host: &str) -> bool {
     WEBSITE_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
@@ -67,9 +72,21 @@ fn encode(entries: Vec<OutboundDmEntry>) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Whether a delegate's key list names the copy.
-pub(crate) fn is_listed(keys: &[ChatDelegateKey]) -> bool {
-    keys.iter().any(|k| k.as_bytes() == MOVED_DMS_STORAGE_KEY)
+/// Which of the two keys the current delegate lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Listed {
+    sent_dms: bool,
+    copy: bool,
+}
+
+impl Listed {
+    pub(crate) fn from_keys(keys: &[ChatDelegateKey]) -> Self {
+        let has = |key: &[u8]| keys.iter().any(|k| k.as_bytes() == key);
+        Self {
+            sent_dms: has(OUTBOUND_DMS_STORAGE_KEY),
+            copy: has(MOVED_DMS_STORAGE_KEY),
+        }
+    }
 }
 
 /// The copy to store for `entries`: the newest that fit in `max_bytes`, in
@@ -95,6 +112,10 @@ fn encode_copy(entries: &[OutboundDmEntry], max_bytes: usize) -> Result<Vec<u8>,
     }
     let kept = entries.iter().zip(keep).filter(|(_, keep)| *keep);
     encode(kept.map(|(e, _)| e.clone()).collect())
+}
+
+fn sent_dms_key() -> ChatDelegateKey {
+    ChatDelegateKey::new(OUTBOUND_DMS_STORAGE_KEY.to_vec())
 }
 
 fn copy_key() -> ChatDelegateKey {
@@ -131,15 +152,14 @@ async fn read_copy<C: RiverDelegateChannel>(
     }
 }
 
-/// Store the website's copy of `entries`.
-pub(crate) async fn store_copy<C: RiverDelegateChannel>(
+async fn store_copy<C: RiverDelegateChannel>(
     channel: &C,
     delegate: &DelegateKey,
-    entries: &[OutboundDmEntry],
+    value: Vec<u8>,
 ) -> Result<(), String> {
     let request = ChatDelegateRequestMsg::StoreRequest {
         key: copy_key(),
-        value: encode_copy(entries, MAX_COPY_BYTES)?,
+        value,
     };
     match ask(channel, delegate, request).await? {
         ChatDelegateResponseMsg::StoreResponse { result, .. } => result,
@@ -147,25 +167,122 @@ pub(crate) async fn store_copy<C: RiverDelegateChannel>(
     }
 }
 
-/// Whether the stored copy is not the one `entries` call for: never written, or
-/// left behind by a failed write or a tab on an older build.
-async fn copy_is_stale<C: RiverDelegateChannel>(
-    channel: &C,
-    delegate: &DelegateKey,
-    entries: &[OutboundDmEntry],
-) -> Result<bool, String> {
-    let stored = read_copy(channel, delegate).await?;
-    Ok(stored != Some(encode_copy(entries, MAX_COPY_BYTES)?))
+fn decode(bytes: &[u8]) -> Result<OutboundDmStore, String> {
+    ciborium::from_reader(bytes).map_err(|e| format!("cannot read the stored sent DMs: {e}"))
 }
 
-/// Merge the copy a move brought to this peer, then delete it. `merge_and_save`
-/// must return `Ok` only once the merged texts are stored: after that the copy
-/// is gone. Any failure leaves the copy for the next load. Returns how many
-/// texts the copy held, or `None` if there was none.
+/// The stored `outbound_dms` and its generation, for a compare-and-swap.
+async fn read_sent_dms<C: RiverDelegateChannel>(
+    channel: &C,
+    delegate: &DelegateKey,
+) -> Result<(Option<Vec<u8>>, u64), String> {
+    let request = ChatDelegateRequestMsg::GetVersionedRequest {
+        key: sent_dms_key(),
+    };
+    match ask(channel, delegate, request).await? {
+        ChatDelegateResponseMsg::GetVersionedResponse {
+            key,
+            value,
+            generation,
+        } if key == sent_dms_key() => Ok((value, generation)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Bring the website's copy up to date: it is missing for a user who sent no
+/// DM since this shipped, and outdated after a failed write or a save from a
+/// tab on an older build. Works from the stored texts, not this tab's memory,
+/// which another tab may have moved past, and never writes `outbound_dms`.
+async fn refresh_copy<C: RiverDelegateChannel>(
+    channel: &C,
+    delegate: &DelegateKey,
+) -> Result<(), String> {
+    let (Some(sent), _) = read_sent_dms(channel, delegate).await? else {
+        return Ok(());
+    };
+    let wanted = encode_copy(&decode(&sent)?.entries, MAX_COPY_BYTES)?;
+    if read_copy(channel, delegate).await?.as_ref() == Some(&wanted) {
+        return Ok(());
+    }
+    store_copy(channel, delegate, wanted).await
+}
+
+/// Add `moved` to `entries`, keeping the newer of two for one message. Returns
+/// whether anything changed.
+fn add_entries(entries: &mut Vec<OutboundDmEntry>, moved: &[OutboundDmEntry]) -> bool {
+    let id = |e: &OutboundDmEntry| (e.room_owner_vk, e.recipient, e.purge_token);
+    let mut at: HashMap<_, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (id(e), i))
+        .collect();
+    let mut changed = false;
+    for entry in moved {
+        match at.get(&id(entry)) {
+            Some(&i) if entries[i].timestamp >= entry.timestamp => continue,
+            Some(&i) => entries[i] = entry.clone(),
+            None => {
+                at.insert(id(entry), entries.len());
+                entries.push(entry.clone());
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Add `moved` to the stored `outbound_dms` by compare-and-swap, so a save by
+/// another tab in between is merged with, not overwritten. A value that cannot
+/// be read is left alone.
+async fn add_to_sent_dms<C: RiverDelegateChannel>(
+    channel: &C,
+    delegate: &DelegateKey,
+    sent_dms_listed: bool,
+    moved: &[OutboundDmEntry],
+) -> Result<(), String> {
+    let (mut value, mut generation) = read_sent_dms(channel, delegate).await?;
+    for _ in 0..CAS_ATTEMPTS {
+        let mut store = match &value {
+            Some(bytes) => decode(bytes)?,
+            None if sent_dms_listed => return Err("the stored sent DMs did not read back".into()),
+            None => OutboundDmStore::default(),
+        };
+        if !add_entries(&mut store.entries, moved) {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&store, &mut bytes).map_err(|e| format!("encode: {e}"))?;
+        let request = ChatDelegateRequestMsg::CasStoreRequest {
+            key: sent_dms_key(),
+            value: bytes,
+            expected_generation: generation,
+        };
+        match ask(channel, delegate, request).await? {
+            ChatDelegateResponseMsg::CasStoreResponse { result, .. } => match result {
+                CasStoreResult::Stored { .. } => return Ok(()),
+                CasStoreResult::Conflict {
+                    current_generation,
+                    current_value,
+                } => {
+                    value = current_value;
+                    generation = current_generation;
+                }
+                CasStoreResult::Failed(e) => return Err(e),
+            },
+            other => return Err(unexpected(&other)),
+        }
+    }
+    Err("the stored sent DMs kept changing".to_string())
+}
+
+/// Merge the copy a move brought to this peer into the stored sent DMs and
+/// `show` it in this session, then delete it. Any failure leaves the copy for
+/// the next load. Returns how many texts it held, or `None` if there was none.
 async fn take_copy<C, F, Fut>(
     channel: &C,
     delegate: &DelegateKey,
-    merge_and_save: F,
+    sent_dms_listed: bool,
+    show: F,
 ) -> Result<Option<usize>, String>
 where
     C: RiverDelegateChannel,
@@ -175,11 +292,12 @@ where
     let Some(bytes) = read_copy(channel, delegate).await? else {
         return Ok(None);
     };
-    let entries = ciborium::from_reader::<OutboundDmStore, _>(&bytes[..])
-        .map_err(|e| format!("cannot read the copy: {e}"))?
-        .entries;
-    let count = entries.len();
-    merge_and_save(entries).await?;
+    let moved = decode(&bytes)?.entries;
+    let count = moved.len();
+    add_to_sent_dms(channel, delegate, sent_dms_listed, &moved).await?;
+    // Before the delete: this session's next save writes what it holds in
+    // memory, so the texts must be there too.
+    show(moved).await?;
     let request = ChatDelegateRequestMsg::DeleteRequest { key: copy_key() };
     match ask(channel, delegate, request).await? {
         ChatDelegateResponseMsg::DeleteResponse { result, .. } => result?,
@@ -188,9 +306,34 @@ where
     Ok(Some(count))
 }
 
-/// Merge `entries` into this session's sent DMs and save them.
-async fn merge_and_save(entries: Vec<OutboundDmEntry>) -> Result<(), String> {
-    // The save reads the merged texts, so wait for the deferred merge to run.
+/// What a load does: the website refreshes the copy, a peer takes it.
+async fn on_load<C, F, Fut>(
+    website: bool,
+    listed: Listed,
+    channel: &C,
+    delegate: &DelegateKey,
+    show: F,
+) -> Result<Option<usize>, String>
+where
+    C: RiverDelegateChannel,
+    F: FnOnce(Vec<OutboundDmEntry>) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    match (website, listed) {
+        (true, Listed { sent_dms: true, .. }) => {
+            refresh_copy(channel, delegate).await?;
+            Ok(None)
+        }
+        (false, Listed { copy: true, .. }) => {
+            take_copy(channel, delegate, listed.sent_dms, show).await
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Merge `entries` into this session's sent DMs, dropping any the user has
+/// deleted or sent under an identity since replaced. Returns once it has run.
+async fn show_in_session(entries: Vec<OutboundDmEntry>) -> Result<(), String> {
     let (tx, rx) = futures::channel::oneshot::channel();
     crate::util::defer(move || {
         chat_delegate::hydrate_outbound_dms_cache_now(entries);
@@ -198,60 +341,85 @@ async fn merge_and_save(entries: Vec<OutboundDmEntry>) -> Result<(), String> {
         let _ = tx.send(());
     });
     rx.await
-        .map_err(|_| "the merge was dropped before it ran".to_string())?;
-    chat_delegate::save_outbound_dms_to_delegate().await
+        .map_err(|_| "the merge was dropped before it ran".to_string())
 }
 
-/// Run once per load, after the rooms: the merge drops texts sent under an
-/// identity the user has since replaced, which it can only tell from the room.
-/// `copy_listed` is whether the current delegate lists the copy.
-pub(crate) async fn after_room_load(copy_listed: bool) {
-    let website = on_website();
-    if !website && !copy_listed {
-        return;
-    }
-    // Before then the texts in memory are not yet the stored ones.
-    if !chat_delegate::outbound_dms_hydrated().await {
-        return;
-    }
+/// Run once per load attempt, after the rooms, which tell which texts were
+/// sent under a replaced identity.
+pub(crate) async fn after_room_load(listed: Listed) {
+    let _saves = chat_delegate::hold_outbound_dm_saves().await;
     let delegate = chat_delegate::current_delegate_key();
-    if website {
-        let Some(entries) = chat_delegate::outbound_dm_entries() else {
-            return;
-        };
-        if entries.is_empty() && !copy_listed {
-            return;
-        }
-        match copy_is_stale(&NodeDelegateChannel, &delegate, &entries).await {
-            // The ordinary save writes the copy too, in order with other saves.
-            Ok(true) => {
-                if let Err(e) = chat_delegate::save_outbound_dms_to_delegate().await {
-                    warn!("Could not refresh the sent-DM copy for a move: {}", e);
-                }
-            }
-            Ok(false) => {}
-            Err(e) => warn!("Could not check the sent-DM copy for a move: {}", e),
-        }
-    } else {
-        match take_copy(&NodeDelegateChannel, &delegate, merge_and_save).await {
-            Ok(Some(count)) => info!("Merged {} sent DMs moved from the website", count),
-            Ok(None) => {}
-            Err(e) => warn!("Sent DMs moved from the website are not merged yet: {}", e),
-        }
+    let website = on_website();
+    match on_load(
+        website,
+        listed,
+        &NodeDelegateChannel,
+        &delegate,
+        show_in_session,
+    )
+    .await
+    {
+        Ok(Some(count)) => info!("Merged {} sent DMs moved from the website", count),
+        Ok(None) => {}
+        Err(e) => warn!("The sent-DM copy for a move is not up to date: {}", e),
+    }
+}
+
+/// Set when the delegate did not store a copy, which it may not for the rest of
+/// the session (a full quota). An unanswered store holds the save for 10 s, so
+/// only the next load tries again.
+static COPY_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// After each `outbound_dms` save, which `entries` were the texts of: store the
+/// website's copy. Best-effort, since the texts themselves are saved.
+pub(crate) async fn after_save(entries: &[OutboundDmEntry]) {
+    let delegate = chat_delegate::current_delegate_key();
+    copy_after_save(
+        on_website(),
+        &COPY_REFUSED,
+        &NodeDelegateChannel,
+        &delegate,
+        entries,
+    )
+    .await;
+}
+
+async fn copy_after_save<C: RiverDelegateChannel>(
+    website: bool,
+    refused: &AtomicBool,
+    channel: &C,
+    delegate: &DelegateKey,
+    entries: &[OutboundDmEntry],
+) {
+    if !website || refused.load(Ordering::Relaxed) {
+        return;
+    }
+    let stored = match encode_copy(entries, MAX_COPY_BYTES) {
+        Ok(value) => store_copy(channel, delegate, value).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stored {
+        refused.store(true, Ordering::Relaxed);
+        warn!("Could not store the sent-DM copy for a move: {}", e);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::chat_delegate::OUTBOUND_DMS_STORAGE_KEY;
     use super::super::freenet_api::delegate_migration::tests_support::{
         successor_key, DelegateSim, MockChannel,
     };
     use super::*;
     use futures::executor::block_on;
+    use river_core::chat_delegate::HiddenDmThreadEntry;
     use river_core::room_state::direct_messages::PurgeToken;
     use river_core::room_state::member::MemberId;
     use std::cell::RefCell;
+
+    const BOTH: Listed = Listed {
+        sent_dms: true,
+        copy: true,
+    };
 
     fn entry(token: u8, timestamp: u64, text: &str) -> OutboundDmEntry {
         OutboundDmEntry {
@@ -264,21 +432,49 @@ mod tests {
         }
     }
 
-    fn encode(entries: Vec<OutboundDmEntry>) -> Vec<u8> {
-        super::encode(entries).unwrap()
+    fn encode(entries: &[OutboundDmEntry]) -> Vec<u8> {
+        super::encode(entries.to_vec()).unwrap()
     }
 
     fn texts(bytes: &[u8]) -> Vec<String> {
-        ciborium::from_reader::<OutboundDmStore, _>(bytes)
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|e| e.plaintext)
-            .collect()
+        let entries = decode(bytes).unwrap().entries;
+        entries.into_iter().map(|e| e.plaintext).collect()
     }
 
-    fn store(channel: &MockChannel, key: &[u8]) -> Option<Vec<u8>> {
-        channel.stored(&successor_key(), key)
+    fn channel() -> MockChannel {
+        MockChannel::default().with_delegate(&successor_key(), DelegateSim::default())
+    }
+
+    fn channel_holding(sent: &[OutboundDmEntry], copy: Option<&[OutboundDmEntry]>) -> MockChannel {
+        let channel = channel();
+        channel.put(&successor_key(), OUTBOUND_DMS_STORAGE_KEY, &encode(sent));
+        if let Some(copy) = copy {
+            channel.put(&successor_key(), MOVED_DMS_STORAGE_KEY, &encode(copy));
+        }
+        channel
+    }
+
+    fn sent(channel: &MockChannel) -> Option<Vec<u8>> {
+        channel.stored(&successor_key(), OUTBOUND_DMS_STORAGE_KEY)
+    }
+
+    fn copy(channel: &MockChannel) -> Option<Vec<u8>> {
+        channel.stored(&successor_key(), MOVED_DMS_STORAGE_KEY)
+    }
+
+    fn load(website: bool, listed: Listed, channel: &MockChannel) -> Result<Option<usize>, String> {
+        let show = |_| async { Ok(()) };
+        block_on(on_load(website, listed, channel, &successor_key(), show))
+    }
+
+    fn save_on(website: bool, refused: &AtomicBool, channel: &MockChannel, e: &[OutboundDmEntry]) {
+        block_on(copy_after_save(
+            website,
+            refused,
+            channel,
+            &successor_key(),
+            e,
+        ));
     }
 
     /// What the node does on "Move to my peer": a secret the peer has is kept,
@@ -286,138 +482,208 @@ mod tests {
     /// derives from what is stored).
     fn move_to_peer(website: &MockChannel, peer: &MockChannel) {
         for key in [OUTBOUND_DMS_STORAGE_KEY, MOVED_DMS_STORAGE_KEY] {
-            if let (Some(value), None) = (store(website, key), store(peer, key)) {
+            let moving = website.stored(&successor_key(), key);
+            if let (Some(value), None) = (moving, peer.stored(&successor_key(), key)) {
                 peer.put(&successor_key(), key, &value);
             }
         }
     }
 
-    /// River's merge on the peer, reduced to its effect on the store.
-    async fn merge_on_peer(
-        peer: &MockChannel,
-        entries: Vec<OutboundDmEntry>,
-    ) -> Result<(), String> {
-        let own = store(peer, OUTBOUND_DMS_STORAGE_KEY).unwrap();
-        let mut all = ciborium::from_reader::<OutboundDmStore, _>(&own[..])
-            .unwrap()
-            .entries;
-        all.extend(entries);
-        peer.put(&successor_key(), OUTBOUND_DMS_STORAGE_KEY, &encode(all));
-        Ok(())
-    }
-
-    fn channel() -> MockChannel {
-        MockChannel::default().with_delegate(&successor_key(), DelegateSim::default())
-    }
-
     /// The bug (backlog #569): DMs sent from River in both places.
     #[test]
     fn a_move_keeps_the_dms_sent_from_both_places() {
-        let (website, peer) = (channel(), channel());
-        let sent_there = vec![entry(1, 10, "from the website")];
-        website.put(
-            &successor_key(),
-            OUTBOUND_DMS_STORAGE_KEY,
-            &encode(sent_there.clone()),
+        let first = entry(1, 10, "from the website");
+        let website = channel_holding(std::slice::from_ref(&first), None);
+        save_on(
+            true,
+            &AtomicBool::new(false),
+            &website,
+            std::slice::from_ref(&first),
         );
-        block_on(store_copy(&website, &successor_key(), &sent_there)).unwrap();
-        peer.put(
-            &successor_key(),
-            OUTBOUND_DMS_STORAGE_KEY,
-            &encode(vec![entry(2, 20, "from the peer")]),
-        );
+        let peer = channel_holding(&[entry(2, 20, "from the peer")], None);
 
         move_to_peer(&website, &peer);
-        let took = block_on(take_copy(&peer, &successor_key(), |e| {
-            merge_on_peer(&peer, e)
-        }));
-
-        assert_eq!(took, Ok(Some(1)));
+        assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
         assert_eq!(
-            texts(&store(&peer, OUTBOUND_DMS_STORAGE_KEY).unwrap()),
+            texts(&sent(&peer).unwrap()),
             ["from the peer", "from the website"]
         );
-        assert_eq!(store(&peer, MOVED_DMS_STORAGE_KEY), None);
+        assert_eq!(copy(&peer), None);
 
-        // A second move brings what was sent on the website since.
-        let more = vec![entry(1, 10, "from the website"), entry(4, 40, "later")];
-        block_on(store_copy(&website, &successor_key(), &more)).unwrap();
+        // A second move brings what was sent on the website since, once each.
+        let both = [first, entry(4, 40, "later")];
+        save_on(true, &AtomicBool::new(false), &website, &both);
         move_to_peer(&website, &peer);
-        let seen = RefCell::new(0);
-        block_on(take_copy(&peer, &successor_key(), |e| {
-            *seen.borrow_mut() = e.len();
-            merge_on_peer(&peer, e)
-        }))
-        .unwrap();
-        assert_eq!(*seen.borrow(), 2);
+        assert_eq!(load(false, BOTH, &peer), Ok(Some(2)));
+        assert_eq!(
+            texts(&sent(&peer).unwrap()),
+            ["from the peer", "from the website", "later"]
+        );
     }
 
-    /// Deleting the copy before the merge is stored would lose the texts.
+    /// A tab whose memory is behind the store must not write that memory: on
+    /// the website, a load writes the copy only, from what is stored.
     #[test]
-    fn the_copy_stays_until_the_merge_is_stored() {
+    fn a_load_on_the_website_writes_only_the_copy_from_what_is_stored() {
+        let old = entry(1, 10, "a");
+        let stored = [old.clone(), entry(2, 20, "b")];
+        for before in [None, Some(std::slice::from_ref(&old)), Some(&stored[..])] {
+            let website = channel_holding(&stored, before);
+            assert_eq!(load(true, BOTH, &website), Ok(None));
+            assert_eq!(sent(&website), Some(encode(&stored)));
+            assert_eq!(copy(&website), Some(encode(&stored)));
+            let writes = usize::from(before != Some(&stored[..]));
+            assert_eq!(website.requests_to_successor("store:"), writes);
+            assert_eq!(website.requests_to_successor("cas:"), 0);
+        }
+        // Texts the user has deleted leave the copy too.
+        let website = channel_holding(&[], Some(&stored));
+        load(true, BOTH, &website).unwrap();
+        assert_eq!(copy(&website), Some(encode(&[])));
+    }
+
+    /// Sent DMs this build cannot read, or that did not read back, are neither
+    /// overwritten nor taken for "none".
+    #[test]
+    fn unreadable_sent_dms_change_nothing() {
+        let moved = [entry(1, 10, "text")];
+        for website in [true, false] {
+            let bad = channel_holding(&[], Some(&moved));
+            bad.put(&successor_key(), OUTBOUND_DMS_STORAGE_KEY, b"not cbor");
+            assert!(load(website, BOTH, &bad).is_err());
+            assert_eq!(sent(&bad), Some(b"not cbor".to_vec()));
+            assert_eq!(copy(&bad), Some(encode(&moved)));
+
+            let missing = channel();
+            missing.put(&successor_key(), MOVED_DMS_STORAGE_KEY, &encode(&moved));
+            assert_eq!(load(website, BOTH, &missing).is_err(), !website);
+            assert_eq!(sent(&missing), None);
+            assert_eq!(copy(&missing), Some(encode(&moved)));
+        }
+    }
+
+    #[test]
+    fn a_peer_with_no_sent_dms_takes_the_copy() {
         let peer = channel();
-        let copy = encode(vec![entry(1, 10, "text")]);
-        peer.put(&successor_key(), MOVED_DMS_STORAGE_KEY, &copy);
+        let moved = [entry(1, 10, "text")];
+        peer.put(&successor_key(), MOVED_DMS_STORAGE_KEY, &encode(&moved));
+        let listed = Listed {
+            sent_dms: false,
+            copy: true,
+        };
+        assert_eq!(load(false, listed, &peer), Ok(Some(1)));
+        assert_eq!(sent(&peer), Some(encode(&moved)));
+        assert_eq!(copy(&peer), None);
+    }
 
-        let result = block_on(take_copy(&peer, &successor_key(), |_| async {
-            assert!(store(&peer, MOVED_DMS_STORAGE_KEY).is_some());
-            Err("the save failed".to_string())
-        }));
+    /// Another tab saves between this load's read and its write.
+    #[test]
+    fn the_merge_keeps_a_save_made_meanwhile_and_the_peers_archive() {
+        let peer = channel_holding(&[], Some(&[entry(1, 10, "moved")]));
+        let mut other_tab = Vec::new();
+        let store = OutboundDmStore {
+            entries: vec![entry(2, 20, "meanwhile")],
+            hidden_threads: vec![HiddenDmThreadEntry {
+                room_owner_vk: [1; 32],
+                peer: MemberId(freenet_scaffold::util::FastHash(3)),
+                hidden_at_ts: 5,
+            }],
+        };
+        ciborium::ser::into_writer(&store, &mut other_tab).unwrap();
+        peer.delegates
+            .borrow_mut()
+            .get_mut(successor_key().bytes())
+            .unwrap()
+            .cas_interleave = Some((OUTBOUND_DMS_STORAGE_KEY.to_vec(), other_tab));
 
-        assert!(result.is_err());
-        assert_eq!(store(&peer, MOVED_DMS_STORAGE_KEY), Some(copy));
+        assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
+        let stored = sent(&peer).unwrap();
+        assert_eq!(texts(&stored), ["meanwhile", "moved"]);
+        assert_eq!(decode(&stored).unwrap().hidden_threads.len(), 1);
+    }
+
+    #[test]
+    fn the_newer_text_of_one_message_wins() {
+        let mut held = vec![entry(1, 10, "old"), entry(2, 20, "new")];
+        assert!(add_entries(
+            &mut held,
+            &[entry(1, 11, "newer"), entry(2, 19, "older")]
+        ));
+        let now: Vec<_> = held.iter().map(|e| e.plaintext.as_str()).collect();
+        assert_eq!(now, ["newer", "new"]);
+        let same = held.clone();
+        assert!(!add_entries(&mut held, &same));
+    }
+
+    /// The copy goes only after the texts are both stored and in memory: the
+    /// session's next save writes its memory.
+    #[test]
+    fn the_copy_is_deleted_last() {
+        let peer = channel_holding(&[], Some(&[entry(1, 10, "text")]));
+        let shown = RefCell::new(0);
+        let show = |e: Vec<OutboundDmEntry>| {
+            *shown.borrow_mut() = e.len();
+            assert_eq!(texts(&sent(&peer).unwrap()), ["text"]);
+            assert!(copy(&peer).is_some());
+            async { Err("the merge was dropped".to_string()) }
+        };
+        assert!(block_on(on_load(false, BOTH, &peer, &successor_key(), show)).is_err());
+        assert_eq!(*shown.borrow(), 1);
+        assert!(copy(&peer).is_some());
+        // The next load finishes, without storing the text twice.
+        assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
+        assert_eq!(texts(&sent(&peer).unwrap()), ["text"]);
+        assert_eq!(copy(&peer), None);
     }
 
     #[test]
     fn a_copy_this_build_cannot_read_is_left_alone() {
-        let peer = channel();
+        let peer = channel_holding(&[], None);
         peer.put(&successor_key(), MOVED_DMS_STORAGE_KEY, b"not cbor");
-        let result = block_on(take_copy(&peer, &successor_key(), |_| async {
-            panic!("nothing to merge")
-        }));
-        assert!(result.is_err());
-        assert!(store(&peer, MOVED_DMS_STORAGE_KEY).is_some());
+        assert!(load(false, BOTH, &peer).is_err());
+        assert_eq!(copy(&peer), Some(b"not cbor".to_vec()));
+        assert_eq!(sent(&peer), Some(encode(&[])));
     }
 
     #[test]
-    fn no_copy_and_no_answer_merge_nothing() {
+    fn a_load_with_nothing_to_do_asks_the_delegate_nothing() {
+        let channel = channel_holding(&[entry(1, 10, "a")], None);
+        let only = |sent_dms, copy| Listed { sent_dms, copy };
+        for (website, listed) in [
+            (false, only(true, false)),
+            (false, only(false, false)),
+            (true, only(false, false)),
+            (true, only(false, true)),
+        ] {
+            assert_eq!(load(website, listed, &channel), Ok(None));
+        }
+        assert_eq!(channel.requests_to_successor(""), 0);
+        // An unanswered request is an error, not "nothing there".
+        channel.silence(&successor_key(), true);
+        assert!(load(true, BOTH, &channel).is_err());
+        assert!(load(false, BOTH, &channel).is_err());
+    }
+
+    /// A peer must never write the copy: the node would then keep the peer's
+    /// on the next move, which is the bug this fixes.
+    #[test]
+    fn only_the_website_writes_the_copy_and_stops_once_refused() {
+        let entries = [entry(1, 10, "a")];
         let peer = channel();
-        let never = |_| async { panic!("nothing to merge") };
-        assert_eq!(
-            block_on(take_copy(&peer, &successor_key(), never)),
-            Ok(None)
-        );
-        peer.silence(&successor_key(), true);
-        assert!(block_on(take_copy(&peer, &successor_key(), never)).is_err());
-        assert!(block_on(copy_is_stale(&peer, &successor_key(), &[])).is_err());
-        assert!(block_on(store_copy(&peer, &successor_key(), &[])).is_err());
-    }
+        save_on(false, &AtomicBool::new(false), &peer, &entries);
+        assert_eq!(peer.requests_to_successor(""), 0);
 
-    #[test]
-    fn a_missing_or_outdated_copy_is_stale() {
-        let website = channel();
-        let old = [entry(1, 10, "a")];
-        let new = [entry(1, 10, "a"), entry(2, 20, "b")];
-        let stale =
-            |e: &[OutboundDmEntry]| block_on(copy_is_stale(&website, &successor_key(), e)).unwrap();
-        assert!(stale(&old));
-        block_on(store_copy(&website, &successor_key(), &old)).unwrap();
-        assert!(!stale(&old));
-        assert!(stale(&new));
-        // Texts the user no longer has must leave the copy too.
-        assert!(stale(&[]));
-    }
-
-    #[test]
-    fn a_refused_store_is_an_error() {
-        let website = MockChannel::default().with_delegate(
+        let full = MockChannel::default().with_delegate(
             &successor_key(),
             DelegateSim {
                 store_error: Some("quota".to_string()),
                 ..Default::default()
             },
         );
-        assert!(block_on(store_copy(&website, &successor_key(), &[])).is_err());
+        let refused = AtomicBool::new(false);
+        save_on(true, &refused, &full, &entries);
+        save_on(true, &refused, &full, &entries);
+        assert_eq!(full.requests_to_successor("store:"), 1);
     }
 
     #[test]
@@ -437,17 +703,31 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_is_found_in_a_key_list() {
-        let key = |k: &[u8]| ChatDelegateKey::new(k.to_vec());
-        assert!(is_listed(&[key(b"rooms_meta"), key(MOVED_DMS_STORAGE_KEY)]));
-        assert!(!is_listed(&[
-            key(b"rooms_meta"),
-            key(OUTBOUND_DMS_STORAGE_KEY)
-        ]));
+    fn the_listed_keys_are_told_apart() {
+        let keys = |ks: &[&[u8]]| -> Vec<_> {
+            ks.iter()
+                .map(|k| ChatDelegateKey::new(k.to_vec()))
+                .collect()
+        };
+        let listed = |ks: &[&[u8]]| Listed::from_keys(&keys(ks));
+        assert_eq!(
+            listed(&[b"rooms_meta", OUTBOUND_DMS_STORAGE_KEY]),
+            Listed {
+                sent_dms: true,
+                copy: false
+            }
+        );
+        assert_eq!(
+            listed(&[MOVED_DMS_STORAGE_KEY, b"rooms_meta"]),
+            Listed {
+                sent_dms: false,
+                copy: true
+            }
+        );
     }
 
     #[test]
-    fn only_the_website_hosts_write_the_copy() {
+    fn the_website_is_told_by_its_exact_host() {
         for host in ["web.freenet.org", "try.freenet.org", "Web.Freenet.org"] {
             assert!(is_website_host(host), "{host}");
         }
@@ -463,27 +743,46 @@ mod tests {
         }
     }
 
-    /// The parts that need a browser: the save writes the copy after
-    /// `outbound_dms`, and a load takes a listed copy once the rooms are loaded.
+    /// The lines that need a browser or its signals to run.
     #[test]
     fn the_copy_is_wired_into_the_save_and_the_load() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let delegate_src = strip(include_str!("chat_delegate.rs"));
-        let start = delegate_src
-            .find(&strip("async fn do_save_outbound_dms_to_delegate()"))
-            .unwrap();
-        let save = &delegate_src[start..];
-        let save = &save[..save.find("pubfnsave_outbound_dm_now(").unwrap()];
-        let primary = save.find("send_delegate_request(request).await").unwrap();
-        let copy = save.find("moved_dms::store_copy(").unwrap();
-        assert!(primary < copy);
-        assert!(save.contains("moved_dms::on_website()"));
+        let between = |src: &str, from: &str, to: &str| {
+            let (from, to) = (strip(from), strip(to));
+            let start = src.find(&from).unwrap_or_else(|| panic!("{from}"));
+            let end = src[start..].find(&to).unwrap_or_else(|| panic!("{to}"));
+            src[start..start + end].to_string()
+        };
+        let production = |src: &str| strip(src.split("\nmod tests {").next().unwrap());
 
-        let handler = include_str!("freenet_api/response_handler.rs");
-        let handler = strip(handler.split("mod tests {").next().unwrap());
+        let save = between(
+            &strip(include_str!("chat_delegate.rs")),
+            "async fn do_save_outbound_dms_to_delegate()",
+            "pub fn save_outbound_dm_now(",
+        );
+        let primary = save.find("send_delegate_request(request).await").unwrap();
+        let copy = save.find("moved_dms::after_save(&store.entries).await;");
+        assert!(primary < copy.unwrap());
+
+        let handler = production(include_str!("freenet_api/response_handler.rs"));
         assert!(handler.contains(&strip(
-            "load_rooms_per_room(keys).await;
-             moved_dms::after_room_load(moved_copy).await;"
+            "let listed = moved_dms::Listed::from_keys(&keys);
+             crate::util::safe_spawn_local(async move {
+                 load_rooms_per_room(keys).await;
+                 moved_dms::after_room_load(listed).await;"
         )));
+
+        let here = production(include_str!("moved_dms.rs"));
+        let load = between(
+            &here,
+            "pub(crate) async fn after_room_load(",
+            "static COPY_REFUSED",
+        );
+        assert!(load.contains(&strip(
+            "{ let _saves = chat_delegate::hold_outbound_dm_saves().await;"
+        )));
+        assert!(load.contains(&strip("let website = on_website(); match on_load(website,")));
+        let show = between(&here, "async fn show_in_session(", "/// Run once per load");
+        assert!(show.contains("rx.await"));
     }
 }

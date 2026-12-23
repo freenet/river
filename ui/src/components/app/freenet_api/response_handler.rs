@@ -665,10 +665,10 @@ impl ResponseHandler {
                                                 request_outbound_dms_once();
                                                 // And the journal `begin` (#763).
                                                 start_journal_load();
-                                                let moved_copy = moved_dms::is_listed(&keys);
+                                                let listed = moved_dms::Listed::from_keys(&keys);
                                                 crate::util::safe_spawn_local(async move {
                                                     load_rooms_per_room(keys).await;
-                                                    moved_dms::after_room_load(moved_copy).await;
+                                                    moved_dms::after_room_load(listed).await;
                                                 });
                                             } else {
                                                 info!("Ignoring a second room list for this load attempt");
@@ -1054,8 +1054,8 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                     },
                     Ok(ChatDelegateResponseMsg::GetResponse { value: None, .. }) => {
                         // Listed in the index but no value: a FETCH FAILURE
-                        // (freenet/river#763 review A1). River has never sent
-                        // a DeleteRequest, and the delegate indexes a key only
+                        // (freenet/river#763 review A1). River never deletes a
+                        // room key, and the delegate indexes a key only
                         // after storing it, so a listed key with no value is a
                         // read fault (freenet-core#5857 reports one as "not
                         // found"), never a deleted room.

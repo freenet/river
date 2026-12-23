@@ -4767,8 +4767,8 @@ mod tests {
     }
 
     /// A listed key answering "no value" is a read fault, never a skip
-    /// (freenet/river#763's decision on a stale index entry): River has never
-    /// sent a `DeleteRequest` in production, and the re-keyed delegate updates
+    /// (freenet/river#763's decision on a stale index entry): the delegates
+    /// before the re-keyed one were never sent a `DeleteRequest`, and it updates
     /// the index before removing a value, so no deployed or future generation
     /// can hold a stale entry. Skipping it would let a failed read of one room
     /// certify the rest as everything the predecessor held.

@@ -416,11 +416,17 @@ plaintext in the chat delegate.
 - **"Move to my peer"** (`ui/src/components/app/moved_dms.rs`): the node keeps the peer's
   `outbound_dms` when both sides have one, so River on the website (`web.freenet.org`,
   `try.freenet.org`) also stores the sent texts under `outbound_dms_from_website`, after every
-  `outbound_dms` save and, if missing or outdated, on load. River on a peer never writes that key:
-  when its delegate lists it, the load merges it into the cache after the rooms, saves, and only
-  then deletes it. The copy holds the newest 512 KiB of texts and no archive entries
-  (freenet/river#776). A website user must have opened this build before the move for the copy to
-  exist.
+  `outbound_dms` save. A load there brings the copy up to date from the STORED `outbound_dms` and
+  never writes `outbound_dms`: a tab's memory can be behind another tab's save, and before this no
+  load saved it. River on a peer never writes the copy: when its delegate lists one, the load adds
+  it to the stored `outbound_dms` by compare-and-swap, merges it into the cache, and only then
+  deletes it. Sent DMs that do not decode are left alone. The copy holds the newest 256 KiB of
+  texts and no archive entries (freenet/river#776). Limits: the website user must have opened this
+  build before the move; a hosted node under another host name writes no copy; a second move brings
+  newer texts only once River on the peer has taken the first copy; a tab open on the peer since
+  before the move can overwrite the merged store with its next save, as any two tabs can (the
+  import page says to reload); texts sent under an identity the peer's room does not use are
+  dropped.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).
