@@ -2818,6 +2818,12 @@ pub(crate) mod tests_support {
         pub(crate) cas_interleave: Option<(Vec<u8>, Vec<u8>)>,
         /// Every plain store is refused with this error (nothing is written).
         pub(crate) store_error: Option<String>,
+        /// The same for every compare-and-swap.
+        pub(crate) cas_error: Option<String>,
+        /// Another session writes before every compare-and-swap.
+        pub(crate) cas_always_conflicts: bool,
+        /// The same as `store_error`, for every delete.
+        pub(crate) delete_error: Option<String>,
         /// A plain store's acknowledgement names this key instead of the one
         /// stored (a mis-correlated answer).
         pub(crate) store_ack_key: Option<Vec<u8>>,
@@ -3049,8 +3055,13 @@ pub(crate) mod tests_support {
                         *sim.generations.entry(k.clone()).or_default() += 1;
                         sim.store.insert(k, v);
                     }
+                    if sim.cas_always_conflicts {
+                        *sim.generations.entry(kb.clone()).or_default() += 1;
+                    }
                     let current = sim.generations.get(&kb).copied().unwrap_or(0);
-                    let result = if current == expected_generation {
+                    let result = if let Some(e) = sim.cas_error.clone() {
+                        CasStoreResult::Failed(e)
+                    } else if current == expected_generation {
                         sim.store.insert(kb.clone(), value);
                         sim.generations.insert(kb, current + 1);
                         CasStoreResult::Stored {
@@ -3076,12 +3087,12 @@ pub(crate) mod tests_support {
                     if sim.silent {
                         return Ok(None);
                     }
-                    sim.store.remove(&kb);
-                    sim.generations.remove(&kb);
-                    Ok(Some(ChatDelegateResponseMsg::DeleteResponse {
-                        key,
-                        result: Ok(()),
-                    }))
+                    let result = sim.delete_error.clone().map_or(Ok(()), Err);
+                    if result.is_ok() {
+                        sim.store.remove(&kb);
+                        sim.generations.remove(&kb);
+                    }
+                    Ok(Some(ChatDelegateResponseMsg::DeleteResponse { key, result }))
                 }
                 other => Err(format!("mock: unsupported request {}", crate::components::app::freenet_api::response_handler::describe_delegate_request(&other))),
             }

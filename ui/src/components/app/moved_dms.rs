@@ -290,6 +290,11 @@ where
     Fut: Future<Output = Result<(), String>>,
 {
     let Some(bytes) = read_copy(channel, delegate).await? else {
+        // Listed, but another tab has taken it since. This session may have
+        // read the sent DMs before that, and its next save writes its memory.
+        if let (Some(sent), _) = read_sent_dms(channel, delegate).await? {
+            show(decode(&sent)?.entries).await?;
+        }
         return Ok(None);
     };
     let moved = decode(&bytes)?.entries;
@@ -310,6 +315,7 @@ where
 async fn on_load<C, F, Fut>(
     website: bool,
     listed: Listed,
+    refused: &AtomicBool,
     channel: &C,
     delegate: &DelegateKey,
     show: F,
@@ -322,6 +328,7 @@ where
     match (website, listed) {
         (true, Listed { sent_dms: true, .. }) => {
             refresh_copy(channel, delegate).await?;
+            refused.store(false, Ordering::Relaxed);
             Ok(None)
         }
         (false, Listed { copy: true, .. }) => {
@@ -350,24 +357,26 @@ pub(crate) async fn after_room_load(listed: Listed) {
     let _saves = chat_delegate::hold_outbound_dm_saves().await;
     let delegate = chat_delegate::current_delegate_key();
     let website = on_website();
-    match on_load(
+    let result = on_load(
         website,
         listed,
+        &COPY_REFUSED,
         &NodeDelegateChannel,
         &delegate,
         show_in_session,
     )
-    .await
-    {
+    .await;
+    match result {
         Ok(Some(count)) => info!("Merged {} sent DMs moved from the website", count),
         Ok(None) => {}
         Err(e) => warn!("The sent-DM copy for a move is not up to date: {}", e),
     }
 }
 
-/// Set when the delegate did not store a copy, which it may not for the rest of
-/// the session (a full quota). An unanswered store holds the save for 10 s, so
-/// only the next load tries again.
+/// Set when the delegate did not store a copy, which it may go on refusing (a
+/// full quota). An unanswered store holds the save for 10 s, so saves then skip
+/// the copy until a load, which a reconnect also starts, has brought it up to
+/// date.
 static COPY_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// After each `outbound_dms` save, which `entries` were the texts of: store the
@@ -454,6 +463,11 @@ mod tests {
         channel
     }
 
+    fn with_sim(channel: &MockChannel, change: impl FnOnce(&mut DelegateSim)) {
+        let mut delegates = channel.delegates.borrow_mut();
+        change(delegates.get_mut(successor_key().bytes()).unwrap());
+    }
+
     fn sent(channel: &MockChannel) -> Option<Vec<u8>> {
         channel.stored(&successor_key(), OUTBOUND_DMS_STORAGE_KEY)
     }
@@ -463,8 +477,18 @@ mod tests {
     }
 
     fn load(website: bool, listed: Listed, channel: &MockChannel) -> Result<Option<usize>, String> {
+        load_with(website, listed, &AtomicBool::new(false), channel)
+    }
+
+    fn load_with(
+        website: bool,
+        listed: Listed,
+        refused: &AtomicBool,
+        channel: &MockChannel,
+    ) -> Result<Option<usize>, String> {
         let show = |_| async { Ok(()) };
-        block_on(on_load(website, listed, channel, &successor_key(), show))
+        let delegate = successor_key();
+        block_on(on_load(website, listed, refused, channel, &delegate, show))
     }
 
     fn save_on(website: bool, refused: &AtomicBool, channel: &MockChannel, e: &[OutboundDmEntry]) {
@@ -590,11 +614,9 @@ mod tests {
             }],
         };
         ciborium::ser::into_writer(&store, &mut other_tab).unwrap();
-        peer.delegates
-            .borrow_mut()
-            .get_mut(successor_key().bytes())
-            .unwrap()
-            .cas_interleave = Some((OUTBOUND_DMS_STORAGE_KEY.to_vec(), other_tab));
+        with_sim(&peer, |sim| {
+            sim.cas_interleave = Some((OUTBOUND_DMS_STORAGE_KEY.to_vec(), other_tab))
+        });
 
         assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
         let stored = sent(&peer).unwrap();
@@ -627,13 +649,66 @@ mod tests {
             assert!(copy(&peer).is_some());
             async { Err("the merge was dropped".to_string()) }
         };
-        assert!(block_on(on_load(false, BOTH, &peer, &successor_key(), show)).is_err());
+        let refused = AtomicBool::new(false);
+        let delegate = successor_key();
+        assert!(block_on(on_load(false, BOTH, &refused, &peer, &delegate, show)).is_err());
         assert_eq!(*shown.borrow(), 1);
         assert!(copy(&peer).is_some());
         // The next load finishes, without storing the text twice.
         assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
         assert_eq!(texts(&sent(&peer).unwrap()), ["text"]);
         assert_eq!(copy(&peer), None);
+    }
+
+    /// The peer's store is full, or keeps changing: the texts are not there, so
+    /// the copy must stay.
+    #[test]
+    fn the_copy_stays_when_the_merge_is_not_stored() {
+        let own = [entry(2, 20, "own")];
+        let moved = [entry(1, 10, "moved")];
+        let changes: [fn(&mut DelegateSim); 2] = [
+            |sim| sim.cas_error = Some("quota".to_string()),
+            |sim| sim.cas_always_conflicts = true,
+        ];
+        for change in changes {
+            let peer = channel_holding(&own, Some(&moved));
+            with_sim(&peer, change);
+            assert!(load(false, BOTH, &peer).is_err());
+            assert_eq!(sent(&peer), Some(encode(&own)));
+            assert_eq!(copy(&peer), Some(encode(&moved)));
+        }
+    }
+
+    #[test]
+    fn a_refused_delete_is_finished_by_the_next_load() {
+        let peer = channel_holding(&[], Some(&[entry(1, 10, "text")]));
+        with_sim(&peer, |sim| sim.delete_error = Some("no".to_string()));
+        assert!(load(false, BOTH, &peer).is_err());
+        assert!(copy(&peer).is_some());
+        with_sim(&peer, |sim| sim.delete_error = None);
+        assert_eq!(load(false, BOTH, &peer), Ok(Some(1)));
+        assert_eq!(texts(&sent(&peer).unwrap()), ["text"]);
+        assert_eq!(copy(&peer), None);
+    }
+
+    /// Two tabs load after a move and the other one takes the copy first. This
+    /// one may hold the sent DMs from before the merge.
+    #[test]
+    fn a_copy_another_tab_took_still_reaches_this_session() {
+        let merged = [entry(2, 20, "own"), entry(1, 10, "moved")];
+        let peer = channel_holding(&merged, None);
+        let shown = RefCell::new(Vec::new());
+        let show = |e: Vec<OutboundDmEntry>| {
+            shown
+                .borrow_mut()
+                .extend(e.into_iter().map(|e| e.plaintext));
+            async { Ok(()) }
+        };
+        let refused = AtomicBool::new(false);
+        let delegate = successor_key();
+        let took = block_on(on_load(false, BOTH, &refused, &peer, &delegate, show));
+        assert_eq!(took, Ok(None));
+        assert_eq!(*shown.borrow(), ["own", "moved"]);
     }
 
     #[test]
@@ -684,6 +759,21 @@ mod tests {
         save_on(true, &refused, &full, &entries);
         save_on(true, &refused, &full, &entries);
         assert_eq!(full.requests_to_successor("store:"), 1);
+
+        // A load that cannot store it either leaves saves skipping it; one that
+        // can lets them write it again.
+        full.put(
+            &successor_key(),
+            OUTBOUND_DMS_STORAGE_KEY,
+            &encode(&entries),
+        );
+        assert!(load_with(true, BOTH, &refused, &full).is_err());
+        assert!(refused.load(Ordering::Relaxed));
+        with_sim(&full, |sim| sim.store_error = None);
+        load_with(true, BOTH, &refused, &full).unwrap();
+        let more = [entries[0].clone(), entry(2, 20, "b")];
+        save_on(true, &refused, &full, &more);
+        assert_eq!(copy(&full), Some(encode(&more)));
     }
 
     #[test]
@@ -781,8 +871,26 @@ mod tests {
         assert!(load.contains(&strip(
             "{ let _saves = chat_delegate::hold_outbound_dm_saves().await;"
         )));
-        assert!(load.contains(&strip("let website = on_website(); match on_load(website,")));
+        assert!(load.contains(&strip(
+            "let website = on_website(); let result = on_load( website, listed, &COPY_REFUSED,"
+        )));
+        let save = between(
+            &here,
+            "pub(crate) async fn after_save(",
+            "async fn copy_after_save",
+        );
+        assert!(save.contains(&strip("copy_after_save( on_website(), &COPY_REFUSED,")));
+        let host = between(&here, "pub(crate) fn on_website()", "fn encode(");
+        assert!(host.contains("w.location().hostname().ok()"));
+        assert!(host.contains("host.is_some_and(|host|is_website_host(&host))"));
         let show = between(&here, "async fn show_in_session(", "/// Run once per load");
-        assert!(show.contains("rx.await"));
+        let steps = [
+            "hydrate_outbound_dms_cache_now(entries);",
+            "prune_outbound_dms_for_purges();",
+            "tx.send(());",
+            "rx.await",
+        ]
+        .map(|step| show.find(step).unwrap_or_else(|| panic!("{step}")));
+        assert!(steps.is_sorted());
     }
 }

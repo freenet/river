@@ -421,12 +421,18 @@ plaintext in the chat delegate.
   load saved it. River on a peer never writes the copy: when its delegate lists one, the load adds
   it to the stored `outbound_dms` by compare-and-swap, merges it into the cache, and only then
   deletes it. Sent DMs that do not decode are left alone. The copy holds the newest 256 KiB of
-  texts and no archive entries (freenet/river#776). Limits: the website user must have opened this
-  build before the move; a hosted node under another host name writes no copy; a second move brings
-  newer texts only once River on the peer has taken the first copy; a tab open on the peer since
-  before the move can overwrite the merged store with its next save, as any two tabs can (the
-  import page says to reload); texts sent under an identity the peer's room does not use are
-  dropped.
+  texts and no archive entries (freenet/river#776). Limits:
+  - the website user must have opened this build before the move, and the peer's node must have
+    freenet-core #6923 (an older one stores the copy but does not list it);
+  - a hosted node under another host name writes no copy;
+  - the native app does not take the copy: the web UI must load once on the peer;
+  - a second move brings newer texts only once the peer has taken the first copy (one it cannot
+    decode stays, and blocks later ones);
+  - a tab open on the peer since before the move can overwrite the merged store with its next save,
+    as any two tabs can (the import page says to reload);
+  - two website tabs can leave the copy one save behind until the next save or load;
+  - near a full website quota, the copy can be what a later save is refused for;
+  - texts sent under an identity the peer's room does not use are dropped.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).

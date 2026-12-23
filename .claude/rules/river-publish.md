@@ -401,7 +401,7 @@ added to prevent.
 
 **`outbound_dms_from_website`** (the copy "Move to my peer" carries, see
 `direct-messages.md`) has no fixed probe and no sweep arm: the website's
-`outbound_dms` holds the same texts and more. The crate walk merges one a
+`outbound_dms` normally holds the same texts and more. The crate walk merges one a
 move left in a peer's predecessor, as sent DMs; an unreadable one is skipped.
 
 **The deliberate exception: `river_avatar_colour_seed_v1`** (the per-device

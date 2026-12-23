@@ -982,7 +982,7 @@ impl Carry {
             }
             Phase::Rooms(mut rooms) => {
                 let Some(value) = value else {
-                    // Listed, with no value: a read fault (River never deletes a stored key).
+                    // Listed, with no value: a read fault (River never deletes a room key).
                     return self.stop("a room key it lists answered no value".into());
                 };
                 self.decide(key, value);
