@@ -60,9 +60,9 @@
 //!    not decode or whose two reads disagree, refuses a listing that disagrees
 //!    with it, refuses an absent index while a fixed key (`rooms_data`,
 //!    `outbound_dms`) is present (every registered generation writes the index
-//!    on every store), and refuses a listed key that answers "no value" (River
-//!    has never sent a `DeleteRequest` in production, and the re-keyed delegate
-//!    updates the index before removing a value, so a listed key with no value
+//!    on every store), and refuses a listed key that answers "no value" (the
+//!    delegates before the re-keyed one were never sent a `DeleteRequest`, and
+//!    it updates the index before removing a value, so a listed key with no value
 //!    can only be a read fault). The fixed keys are still probed directly.
 //! 3. **Never invent a second merge.** The writer routes every recovered room
 //!    through `Rooms::merge_from_source` at the generation's source rank with
@@ -1097,6 +1097,14 @@ pub(crate) fn classify_recovered(key: &[u8], value: &[u8]) -> RecoveredItem {
         return match ciborium::from_reader::<OutboundDmStore, _>(value) {
             Ok(store) => RecoveredItem::OutboundDms(Box::new(store)),
             Err(e) => RecoveredItem::Undecodable("outbound_dms", e.to_string()),
+        };
+    }
+    if key == super::super::moved_dms::MOVED_DMS_STORAGE_KEY {
+        // Sent DMs a move brought to a predecessor and no load there merged.
+        // Skipped, not rejected, when unreadable, like the avatar seed below.
+        return match ciborium::from_reader::<OutboundDmStore, _>(value) {
+            Ok(store) => RecoveredItem::OutboundDms(Box::new(store)),
+            Err(_) => RecoveredItem::Unrecognized,
         };
     }
     if key == ROOMS_META_KEY {
@@ -3059,6 +3067,22 @@ pub(crate) mod tests_support {
                         result,
                     }))
                 }
+                ChatDelegateRequestMsg::DeleteRequest { key } => {
+                    let kb = key.as_bytes().to_vec();
+                    self.log.borrow_mut().push((
+                        target.bytes().to_vec(),
+                        format!("delete:{}", String::from_utf8_lossy(&kb)),
+                    ));
+                    if sim.silent {
+                        return Ok(None);
+                    }
+                    sim.store.remove(&kb);
+                    sim.generations.remove(&kb);
+                    Ok(Some(ChatDelegateResponseMsg::DeleteResponse {
+                        key,
+                        result: Ok(()),
+                    }))
+                }
                 other => Err(format!("mock: unsupported request {}", crate::components::app::freenet_api::response_handler::describe_delegate_request(&other))),
             }
         }
@@ -3533,6 +3557,17 @@ mod tests {
         assert!(matches!(
             classify_recovered(OUTBOUND_DMS_STORAGE_KEY, &cbor(&OutboundDmStore::default())),
             RecoveredItem::OutboundDms(_)
+        ));
+        // The copy a move brought (`moved_dms`), still in a peer's old delegate.
+        let copy_key = super::super::super::moved_dms::MOVED_DMS_STORAGE_KEY;
+        assert!(matches!(
+            classify_recovered(copy_key, &cbor(&OutboundDmStore::default())),
+            RecoveredItem::OutboundDms(_)
+        ));
+        // Optional, so an unreadable one must not block an identity import.
+        assert!(matches!(
+            classify_recovered(copy_key, b"not cbor at all"),
+            RecoveredItem::Unrecognized
         ));
         assert!(matches!(
             classify_recovered(&pred_done_marker_key(&pred_key(0)), b"1"),

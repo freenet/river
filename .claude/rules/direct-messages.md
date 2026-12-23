@@ -413,6 +413,14 @@ plaintext in the chat delegate.
   owed until a write ends well; if writes never work (a value this build cannot read, a value too
   big for one more entry) it holds for the session and the failure is only logged, as the saved
   text's is.
+- **"Move to my peer"** (`ui/src/components/app/moved_dms.rs`): the node keeps the peer's
+  `outbound_dms` when both sides have one, so River on the website (`web.freenet.org`,
+  `try.freenet.org`) also stores the sent texts under `outbound_dms_from_website`, after every
+  `outbound_dms` save and, if missing or outdated, on load. River on a peer never writes that key:
+  when its delegate lists it, the load merges it into the cache after the rooms, saves, and only
+  then deletes it. The copy holds the newest 512 KiB of texts and no archive entries
+  (freenet/river#776). A website user must have opened this build before the move for the copy to
+  exist.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).

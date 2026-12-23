@@ -399,6 +399,11 @@ Missing any of these leaves the new key orphaned across delegate rebuilds —
 exactly the bug the per-room `ListRequest` legacy probe (freenet/river#345) was
 added to prevent.
 
+**`outbound_dms_from_website`** (the copy "Move to my peer" carries, see
+`direct-messages.md`) has no fixed probe and no sweep arm: the website's
+`outbound_dms` holds the same texts and more. The crate walk merges one a
+move left in a peer's predecessor, as sent DMs; an unreadable one is skipped.
+
 **The deliberate exception: `river_avatar_colour_seed_v1`** (the per-device
 avatar colour seed, `ui/src/avatar_salt.rs`). It is carried by the crate walk
 ONLY, and best-effort:
