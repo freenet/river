@@ -7,6 +7,7 @@
 //! marker shows "NEW · SENDING…" as soon as the press is taken (the web UI also toasts
 //! "Sponsoring NAME…"), one [`Action::Sponsor`] goes out (the outbox signs it as it sends),
 //! and a press on a marker already on its way does nothing, so a double click sends one.
+//! Once it goes through, they are a member: the marker goes, and nothing is left to dismiss.
 
 use river_core::room_state::admission::sponsor::nearly_full_text;
 use rune::{El, col, row};

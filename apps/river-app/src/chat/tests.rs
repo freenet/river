@@ -918,7 +918,6 @@ fn a_message_on_its_way_and_one_that_failed_say_so() {
             entry: 9,
             text: "Your reaction couldn't be sent. Freenet refused it: no".into(),
             retry: true,
-            info: false,
         }];
     });
     assert!(shows(&rt, "Sending…"));
@@ -11326,26 +11325,6 @@ fn the_newcomers_prompt_stays_while_the_member_search_is_open() {
     let key = format!("newcomer-mark-waiting-{id}");
     press(&mut rt, &key);
     assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
-}
-
-#[test]
-fn a_kept_sponsorship_is_one_muted_line_with_only_dismiss() {
-    let apply = crate::SCENES
-        .iter()
-        .find(|(n, _)| *n == "chat-sponsored")
-        .expect("the scene")
-        .1;
-    let mut s = RiverApp::detached();
-    apply(&mut s);
-    let rt = render(s, WINDOW_SIZE);
-    assert!(shows(&rt, "Sponsored Quill."));
-    assert!(rt.find("notice-1").is_some());
-    assert!(rt.find("retry-1").is_none(), "nothing to retry");
-    let notice = element(&rt, "notice-1");
-    let dismiss = element(&rt, "dismiss-1");
-    // One line: Dismiss beside the text, not under it.
-    assert!(notice.rect[3] < 40.0, "{:?}", notice.rect);
-    assert!(dismiss.rect[0] > notice.rect[0] + notice.rect[2] / 2.0);
 }
 
 #[test]

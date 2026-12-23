@@ -149,17 +149,6 @@ pub fn held_in(room: &LiveRoom, record: &AuthorizedMember) -> bool {
         .is_some_and(|m| m.member.member_vk == record.member.member_vk)
 }
 
-/// Whether `room` holds `record` itself as the newcomer's member record: our sponsorship, not
-/// another member's of the same key.
-pub fn ours_in(room: &LiveRoom, record: &AuthorizedMember) -> bool {
-    room.stored
-        .room_state
-        .members
-        .members_by_member_id()
-        .get(&record.member.id())
-        .is_some_and(|m| *m == record)
-}
-
 /// `room` with `record` applied, or why the room would not take it.
 pub fn applied(room: &LiveRoom, record: &AuthorizedMember) -> Result<LiveRoom, String> {
     let mut next = room.clone();
