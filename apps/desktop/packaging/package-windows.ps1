@@ -58,9 +58,10 @@ permission: press the button in the app to open a page in your browser, on your
 Freenet node's own address (not River), and choose Allow there.
 If you used River in your web browser on this computer before, your rooms from
 earlier versions come over by themselves. If some are missing, open Settings and
-choose "Look for rooms". A few very old rooms, and your earlier name in a room you
-have since rejoined, come back only if you open River in the browser on this
-computer.
+choose "Look for rooms"; this can also bring back rooms you left long ago. A few
+very old rooms, and your earlier name in a room you have since rejoined, come back
+only through River in the browser: open it on this computer and choose "Look for
+rooms from older versions".
 
 Source: https://github.com/freenet/river
 "@ | Set-Content -Path (Join-Path $dir 'README.txt') -Encoding utf8

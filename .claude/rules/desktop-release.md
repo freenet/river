@@ -34,7 +34,7 @@ The workflow creates the release as a **draft**. A maintainer publishes it.
 | `MIN_INSTALL_VERSION` | Oldest Freenet the installer installs | **Every desktop release**, to the current Freenet release. It is the only thing stopping someone who can edit GitHub releases (but not sign them) from steering new users to an old signed release |
 | `MIN_NODE_VERSION` | Oldest running node River accepts | Only when River needs something newer. Nodes update over hours to days, so raising it early tells people with a working node that theirs is too old |
 
-The tests derive from both constants, so raising either needs no test change. Reading rooms needs app grants (freenet-core v0.2.156), and `MIN_NODE_VERSION` deliberately stays below that: an older node passes setup and then shows a "Freenet needs an update" screen for the rooms, rather than failing setup for a node that otherwise works.
+The tests derive from both constants, so raising either needs no test change. Reading rooms needs app grants (freenet-core v0.2.156), so `MIN_NODE_VERSION` is 0.2.156: an older node would connect and then be unusable, and saying so at once is kinder.
 
 The installer ties a release's signed checksums to its tag by finding `Freenet-<version>.dmg` in them, on every platform (`check_manifest_version` in `release.rs`). If freenet-core stops shipping that DMG, River refuses every release until that check changes.
 
@@ -71,7 +71,7 @@ The `verify` job runs `apps/desktop/packaging/verify-release.sh`, tested by `scr
 | `ui/public/contracts/` is byte-identical to the latest `chore(publish): bump webapp contract version` commit on main's first-parent history | The app compiles in the chat delegate and room contract WASM and reads and writes the user's rooms under their keys, so it must carry exactly what the live web UI carries (it carries rooms forward from EARLIER keys, never to newer ones) |
 | Both WASMs' BLAKE3 hashes match `pointer-records.toml` | Same |
 
-If the WASM changed since the last UI publish, publish the UI first. The release notes record the published web UI version and both hashes, and list what the app does not do yet (direct messages, moderation, nickname edits, room upgrades).
+If the WASM changed since the last UI publish, publish the UI first. The release notes record the published web UI version and both hashes, and say what the app can do and which old rooms still need River in the browser.
 
 ## Re-keying publishes
 
