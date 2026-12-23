@@ -122,6 +122,10 @@ Folder** in the macOS Finder, or Ctrl+L in most Linux file managers.
 
 Stop Freenet before you copy or replace the folder. A copy made while it runs may be damaged.
 
+If you have the River desktop app, quit it first (**Quit** in its tray icon's menu, or **Quit
+River** in its settings), because closing the window may leave it running. Keep it closed while
+Freenet is stopped: opening it can start Freenet.
+
 | How Freenet runs | Stop | Start |
 |---|---|---|
 | With a Freenet icon in the menu bar or system tray (macOS, Windows) | **Stop** in the icon's menu | **Start** in the same menu |
@@ -136,38 +140,51 @@ The page must no longer open.
 
 1. Stop Freenet.
 2. Copy the whole data folder somewhere safe. It contains your private keys, so anyone who has the
-   copy can post as you.
+   copy can act as you.
 3. Start Freenet again, unless you are moving to another computer.
 
-### Restore, or move to another computer
-
-Use the same operating system on both computers.
-
-1. Install Freenet on the new computer, the same version or newer. If River there already has rooms,
-   save them now with **Back up identity**: they will not be in the restored copy. Then stop Freenet.
-2. Rename its data folder (add `.old`), then put your copy in its place under the original name. Do
-   not merge the two folders: each is encrypted with its own key.
-3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
-   Freenet does not start if they are missing. Freenet writes a new one with the default settings.
-4. Start Freenet and open River. Your rooms are in the list, with the same identities.
-   If you saved rooms in step 1, import them now with **Import ID**.
-
-If the Linux service runs as another user (`User=` in `freenet.service`), the data folder is in that
-user's home folder, and the restored files must belong to that user.
+Make a fresh copy now and then. A newer River may not be able to read a very old one.
 
 If you moved Freenet's master key to the system keychain or a systemd credential with
 `freenet secrets`, the folder does not contain that key and is not a complete backup. Use
-**Back up identity** for each room instead.
+**Back up identity** for each room instead. That covers River rooms only, not the data of other apps.
+
+### Restore, or move to another computer
+
+Use the same operating system on both computers. Keep your copy, the old computer's data and the
+`.old` folder from step 2 until you have seen your rooms on the new one.
+
+1. Install Freenet on the new computer, the same version or newer. If River there already has rooms,
+   save them now with **Back up identity**: they will not be in the restored copy. The same goes for
+   anything you have saved in other Freenet apps there. Then stop Freenet.
+2. Rename its data folder (add `.old`), then copy your backup into its place under the original
+   name. Do not merge the two folders: each is encrypted with its own key.
+3. On macOS, delete `config.toml` from the restored folder. It names folders on the old computer, and
+   Freenet does not start if they are missing. Freenet writes a new one with the default settings, so
+   set again anything you had changed, such as an upload limit or telemetry.
+4. Start Freenet and open River. Your rooms are in the list, with the same identities.
+5. If you saved rooms in step 1, import only the ones that are not in the list, with **Import ID**
+   (in the River desktop app, **Settings > Identity > Import identity**). Importing a room that is
+   already there replaces your identity from the old computer.
+
+If the Linux service runs as another user (`User=` in `freenet.service`), the data folder is in that
+user's home folder, and the restored files must belong to that user.
 
 ### Keep Freenet off on the old computer
 
 After a move, do not run Freenet on both computers. They would use the same network identity, and a
 room you join on one would not appear on the other. Freenet starts by itself when you log in or
-start the computer, so turn that off on the old one. None of these steps deletes your data:
+start the computer, so turn that off on the old one. None of these steps deletes your data.
+
+If the old computer has the River desktop app, first untick **Start River when I log in** (in its
+tray icon's menu or its settings), then quit it, and do not open it there again. Otherwise it can
+start Freenet.
+
+Then:
 
 - **Mac with a Freenet icon in the menu bar:** choose **Quit** in its menu, then run
-  `rm ~/Library/LaunchAgents/org.freenet.Freenet.plist` in Terminal. That file is what starts Freenet
-  at login.
+  `rm -f ~/Library/LaunchAgents/org.freenet.Freenet.plist` in Terminal. That file is what starts
+  Freenet at login.
 - **Linux, if `/etc/systemd/system/freenet.service` exists:** run
   `sudo systemctl disable --now freenet`.
 - **Windows, other Linux computers, and Macs with no icon:** run
