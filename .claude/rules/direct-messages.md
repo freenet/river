@@ -434,8 +434,12 @@ plaintext in the chat delegate.
   - two website tabs can leave the copy one save behind until the next save or load, and one the
     delegate refused or did not answer stays behind until a load stores it;
   - near a full website quota, the copy can be what a later save is refused for;
-  - texts sent under an identity the peer's room does not use are dropped. The node keeps the peer's
-    entry for that room too, so River has no other identity to offer there.
+  - texts sent under an identity the peer's room does not use are dropped, even when the peer keeps
+    that identity to switch back to (`river_kept_identity:`): they are not added to its
+    `river_kept_dms:`. So are texts of the identity a user switches away from before the peer has
+    merged the copy;
+  - texts a switch on the website set aside are not in the copy. They move in their own
+    `river_kept_dms:` key, and the node keeps the peer's when both sides have that key.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).
