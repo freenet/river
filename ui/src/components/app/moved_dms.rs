@@ -578,6 +578,13 @@ mod tests {
             assert_eq!(sent(&bad), Some(b"not cbor".to_vec()));
             assert_eq!(copy(&bad), Some(encode(&moved)));
 
+            // Another tab took the copy first.
+            let taken = channel();
+            taken.put(&successor_key(), OUTBOUND_DMS_STORAGE_KEY, b"not cbor");
+            assert!(load(website, BOTH, &taken).is_err());
+            assert_eq!(sent(&taken), Some(b"not cbor".to_vec()));
+            assert_eq!(copy(&taken), None);
+
             let missing = channel();
             missing.put(&successor_key(), MOVED_DMS_STORAGE_KEY, &encode(&moved));
             assert_eq!(load(website, BOTH, &missing).is_err(), !website);

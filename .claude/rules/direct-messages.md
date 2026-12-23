@@ -428,11 +428,14 @@ plaintext in the chat delegate.
   - the native app does not take the copy: the web UI must load once on the peer;
   - a second move brings newer texts only once the peer has taken the first copy (one it cannot
     decode stays, and blocks later ones);
-  - a tab open on the peer since before the move can overwrite the merged store with its next save,
-    as any two tabs can (the import page says to reload);
-  - two website tabs can leave the copy one save behind until the next save or load;
+  - a tab open on the peer since before the move, or one that saves while it is still loading as
+    another tab takes the copy, can overwrite the merged store, as any two tabs can (the import page
+    says to reload);
+  - two website tabs can leave the copy one save behind until the next save or load, and one the
+    delegate refused or did not answer stays behind until a load stores it;
   - near a full website quota, the copy can be what a later save is refused for;
-  - texts sent under an identity the peer's room does not use are dropped.
+  - texts sent under an identity the peer's room does not use are dropped. The node keeps the peer's
+    entry for that room too, so River has no other identity to offer there.
 - **CLI side**: persists the same `OutboundDmStore` shape into
   `outbound_dms.json` in the riverctl data dir (consistent with
   `rooms.json`'s plaintext-on-disk threat model).
