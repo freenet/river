@@ -163,21 +163,10 @@ fn one_press_sends_one_member_record_the_contract_takes() {
     );
     assert!(next(&mut o, &room).is_none(), "one at a time");
     assert!(o.answered(&mut room, Ok(())));
-    // Taken and held: done, and said in one line of information, nothing to retry.
+    // Taken and held: done, with nothing left to dismiss. The member list shows it.
+    assert!(o.is_empty(), "nothing is left behind");
     let view = o.view(&room, &minutes);
-    assert_eq!(view.notices.len(), 1, "{:?}", view.notices);
-    assert_eq!(view.notices[0].text, "Sponsored Nell.");
-    assert!(view.notices[0].info);
-    assert!(!view.notices[0].retry);
-    assert!(next(&mut o, &room).is_none(), "the notice sends nothing");
-    assert!(o.command(
-        &room,
-        Action::Discard {
-            entry: view.notices[0].entry
-        }
-    ));
-    assert!(o.is_empty(), "dismissed");
-    let view = o.view(&room, &minutes);
+    assert!(view.notices.is_empty(), "{:?}", view.notices);
     assert!(view.newcomers.is_empty(), "a member now, not a newcomer");
     assert!(view.members.iter().any(|m| m.nickname == "Nell"));
 }
@@ -283,17 +272,22 @@ fn ban_in_room_bans(w: &World, room: &mut LiveRoom, who: &SigningKey) {
         ));
 }
 
-/// Ann's sponsorship of the newcomer's key, reaching the room before ours.
-fn sponsored_by_ann(w: &World, room: &mut LiveRoom) {
-    let theirs = AuthorizedMember::new(
+/// `by`'s sponsorship of the newcomer's key, reaching the room.
+fn sponsored_by(w: &World, room: &mut LiveRoom, by: &SigningKey) {
+    let record = AuthorizedMember::new(
         Member {
             owner_member_id: id(w.owner()),
-            invited_by: id(&w.ann),
+            invited_by: id(by),
             member_vk: newcomer().verifying_key(),
         },
-        &w.ann,
+        by,
     );
-    room.apply_delta(super::delta(&theirs)).unwrap();
+    room.apply_delta(super::delta(&record)).unwrap();
+}
+
+/// Ann's sponsorship of the newcomer's key, reaching the room before ours.
+fn sponsored_by_ann(w: &World, room: &mut LiveRoom) {
+    sponsored_by(w, room, &w.ann);
 }
 
 #[test]
@@ -367,8 +361,14 @@ fn a_failed_sponsorship_of_someone_another_member_sponsored_is_dropped() {
     a_failed_sponsorship_is_dropped_once(sponsored_by_ann);
 }
 
+/// The node's answer was a refusal, but the record the room then shows is ours all the same.
 #[test]
-fn our_sponsorship_the_network_brings_in_before_the_answer_says_so_once() {
+fn a_failed_sponsorship_the_room_has_after_all_is_dropped() {
+    a_failed_sponsorship_is_dropped_once(|w, room| sponsored_by(w, room, w.owner()));
+}
+
+#[test]
+fn our_sponsorship_the_network_brings_in_before_the_answer_leaves_no_notice() {
     let w = World::new();
     let mut room = w.room(open_state(&w, 200), w.owner());
     let mut o = outbox();
@@ -378,18 +378,18 @@ fn our_sponsorship_the_network_brings_in_before_the_answer_says_so_once() {
     room.apply_delta(delta).unwrap();
     assert!(o.reconcile(&mut room));
     let notices = o.view(&room, &minutes).notices;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(notices[0].text, "Sponsored Nell.");
-    assert!(notices[0].info);
-    // The answer that follows says nothing twice.
+    assert!(notices.is_empty(), "{notices:?}");
+    // Nor does the answer that follows.
     o.answered(&mut room, Ok(()));
-    assert_eq!(o.view(&room, &minutes).notices.len(), 1);
+    let notices = o.view(&room, &minutes).notices;
+    assert!(notices.is_empty(), "{notices:?}");
+    assert!(o.is_empty());
 }
 
 #[test]
-fn a_sponsorship_taken_after_another_members_landed_does_not_claim_it() {
+fn a_sponsorship_taken_after_another_members_landed_leaves_no_notice() {
     // Ours goes out; Ann's record of the same key reaches the room first; then the node takes
-    // ours. The room keeps Ann's, so "Sponsored Nell." is not said: it is said only for ours.
+    // ours. The room keeps Ann's.
     let w = World::new();
     let mut room = w.room(open_state(&w, 200), w.owner());
     let mut o = outbox();
@@ -418,7 +418,7 @@ fn a_sponsorship_taken_after_another_members_landed_does_not_claim_it() {
     // The room keeps the record it had (the contract does not replace a member's record).
     assert!(kept == anns, "Ann's record is the room's");
     let notices = o.view(&room, &minutes).notices;
-    assert!(notices.is_empty(), "nothing claims it: {notices:?}");
+    assert!(notices.is_empty(), "{notices:?}");
     assert!(o.is_empty());
     assert!(o.view(&room, &minutes).newcomers.is_empty());
 }

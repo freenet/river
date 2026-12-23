@@ -2905,19 +2905,6 @@ pub const SCENES: &[Scene] = &[
     ("chat-sponsor-inert", |s| {
         sponsor_scene(s, || chat::model::NewcomerMark::Inert)
     }),
-    // A sponsorship the node took and the room kept: one muted line above the composer.
-    ("chat-sponsored", |s| {
-        sponsor_scene(s, || chat::model::NewcomerMark::Sponsor);
-        s.chat.edit_rooms(|rooms| {
-            rooms[0].newcomers.retain(|n| n.name != "Quill");
-            rooms[0].notices.push(chat::model::Notice {
-                entry: 1,
-                text: "Sponsored Quill.".into(),
-                retry: false,
-                info: true,
-            });
-        });
-    }),
     // A deputy's info dialog: the Deputy tag and who appointed them. In the example room Jonas
     // is the owner's deputy, so the author line and the members list show him too.
     ("chat-deputy", |s| {
@@ -3070,7 +3057,6 @@ pub const SCENES: &[Scene] = &[
                            contract rejected the update."
                         .into(),
                     retry: true,
-                    info: false,
                 });
             },
             |c| c.close_member(),

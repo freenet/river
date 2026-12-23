@@ -260,9 +260,6 @@ pub struct Notice {
     pub text: String,
     /// Whether Retry can send it again (not when what it acted on is gone).
     pub retry: bool,
-    /// Information, not a trouble: something that went through ("Sponsored NAME."), shown
-    /// muted with only Dismiss.
-    pub info: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
