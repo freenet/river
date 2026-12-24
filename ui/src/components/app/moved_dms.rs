@@ -48,18 +48,27 @@ const MAX_COPY_BYTES: usize = 256 * 1024;
 /// Tries at the merge before leaving it to the next load.
 const CAS_ATTEMPTS: usize = 5;
 
-fn is_website_host(host: &str) -> bool {
-    WEBSITE_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
+/// The entry of `WEBSITE_HOSTS` that `host` names, if any.
+fn listed_website_host(host: &str) -> Option<&'static str> {
+    WEBSITE_HOSTS
+        .into_iter()
+        .find(|h| h.eq_ignore_ascii_case(host))
 }
 
-/// Whether this page is River on the website. The app runs in a sandboxed
-/// iframe with an opaque origin, but its location still names the host.
-pub(crate) fn on_website() -> bool {
+/// The website host this page is on, or `None` on an installed node. The app
+/// runs in a sandboxed iframe with an opaque origin, but its location still
+/// names the host.
+pub(crate) fn website_host() -> Option<&'static str> {
     #[cfg(target_arch = "wasm32")]
     let host = web_sys::window().and_then(|w| w.location().hostname().ok());
     #[cfg(not(target_arch = "wasm32"))]
     let host: Option<String> = None;
-    host.is_some_and(|host| is_website_host(&host))
+    host.and_then(|host| listed_website_host(&host))
+}
+
+/// Whether this page is River on the website.
+pub(crate) fn on_website() -> bool {
+    website_host().is_some()
 }
 
 fn encode(entries: Vec<OutboundDmEntry>) -> Result<Vec<u8>, String> {
@@ -825,8 +834,12 @@ mod tests {
 
     #[test]
     fn the_website_is_told_by_its_exact_host() {
-        for host in ["web.freenet.org", "try.freenet.org", "Web.Freenet.org"] {
-            assert!(is_website_host(host), "{host}");
+        for (host, listed) in [
+            ("web.freenet.org", "web.freenet.org"),
+            ("try.freenet.org", "try.freenet.org"),
+            ("Web.Freenet.org", "web.freenet.org"),
+        ] {
+            assert_eq!(listed_website_host(host), Some(listed));
         }
         for host in [
             "127.0.0.1",
@@ -836,7 +849,7 @@ mod tests {
             "web.freenet.org.example.com",
             "xweb.freenet.org",
         ] {
-            assert!(!is_website_host(host), "{host}");
+            assert_eq!(listed_website_host(host), None, "{host}");
         }
     }
 
@@ -887,9 +900,12 @@ mod tests {
             "async fn copy_after_save",
         );
         assert!(save.contains(&strip("copy_after_save( on_website(), &COPY_REFUSED,")));
-        let host = between(&here, "pub(crate) fn on_website()", "fn encode(");
+        let host = between(&here, "pub(crate) fn website_host()", "fn encode(");
         assert!(host.contains("w.location().hostname().ok()"));
-        assert!(host.contains("host.is_some_and(|host|is_website_host(&host))"));
+        assert!(host.contains("host.and_then(|host|listed_website_host(&host))"));
+        assert!(host.contains(&strip(
+            "fn on_website() -> bool { website_host().is_some() }"
+        )));
         let show = between(&here, "async fn show_in_session(", "/// Run once per load");
         let steps = [
             "hydrate_outbound_dms_cache_now(entries);",

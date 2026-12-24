@@ -1455,7 +1455,9 @@ type MessageGroupsValue = Rc<(
 ///   link only on the resolved screen would hide their one concrete next step
 ///   for exactly as long as they need it. On the website it goes to /try/,
 ///   whose button opens the room there: the quickstart button opens River on
-///   localhost:7509, a dead end for a visitor without Freenet.
+///   localhost:7509, a dead end for a visitor without Freenet. `host` tells
+///   /try/ which hostname to open, because the browser keeps one identity per
+///   hostname and `noreferrer` hides where the visitor came from.
 /// * The connection pill. On mobile the rooms rail is `display:none`, so this
 ///   is the only copy of it a phone user can see (Bug #5, Ivvor 2026-05-17).
 ///   It matters most in the unresolved states: a node that never connects
@@ -1468,10 +1470,9 @@ type MessageGroupsValue = Rc<(
 /// One component so the three unresolved arms and the Welcome arm cannot drift.
 #[component]
 fn NoRoomFooter() -> Element {
-    let invite_href = if crate::components::app::moved_dms::on_website() {
-        "https://freenet.org/try/"
-    } else {
-        "https://freenet.org/quickstart#invite-form"
+    let invite_href = match crate::components::app::moved_dms::website_host() {
+        Some(host) => format!("https://freenet.org/try/?host={host}"),
+        None => "https://freenet.org/quickstart#invite-form".to_string(),
     };
     rsx! {
         p { class: "text-text-muted mt-3",
