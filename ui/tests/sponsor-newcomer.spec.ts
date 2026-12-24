@@ -376,6 +376,24 @@ test("a reply to an UPDATE sent before the record does not end the sponsorship",
   await expect(page.getByTestId("toast-message")).toHaveText(/^Sponsored .+\.$/);
 });
 
+/// Click `jump`, keeping every highlight it starts. A highlight lasts two seconds and
+/// a busy machine can take longer than that to look for it, so it is recorded in
+/// the page, from before the click, for `expectTargetInViewAndHighlighted`.
+async function clickJump(page: Page, jump: Locator) {
+  await page.evaluate(() => {
+    const started: { row: Element; animation: Animation }[] = [];
+    (window as any).__startedHighlights = started;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (keyframes, options) {
+      const animation = animate.call(this, keyframes, options);
+      if (animation.id === "reply-highlight") started.push({ row: this, animation });
+      return animation;
+    };
+  });
+  await jump.click();
+}
+
+/// After `clickJump`: `target` is in view and was highlighted.
 async function expectTargetInViewAndHighlighted(page: Page, target: Locator) {
   await expect(target).toBeVisible();
   const inView = async () => {
@@ -386,7 +404,12 @@ async function expectTargetInViewAndHighlighted(page: Page, target: Locator) {
   };
   await expect.poll(inView).toBe(true);
   await expect.poll(() =>
-    target.evaluate((el) => el.getAnimations().some((a) => a.id === "reply-highlight")),
+    // "idle" is a cancelled highlight; one that ran to its end is "finished".
+    target.evaluate((el) =>
+      (window as any).__startedHighlights.some(
+        (h: { row: Element; animation: Animation }) => h.row === el && h.animation.playState !== "idle",
+      ),
+    ),
   ).toBe(true);
   // Guard against a delayed restore_reading_anchor moving the view back after reveal.
   await page.waitForTimeout(250);
@@ -416,7 +439,7 @@ test("waiting list shows Jump to message when a newcomer has a visible message o
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
   await expect(jump).toHaveText("Jump to message");
   await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveCount(0);
-  await jump.click();
+  await clickJump(page, jump);
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expectTargetInViewAndHighlighted(page, committedRow(page, "In-window newcomer message"));
   expect(panics).toEqual([]);
@@ -439,7 +462,7 @@ test("waiting list shows Jump to message when a newcomer has a visible message, 
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
   await expect(jump).toHaveText("Jump to message");
   await expect(prompt(page).getByTestId("newcomer-waiting-no-messages")).toHaveCount(0);
-  await jump.click();
+  await clickJump(page, jump);
   await expect(page.getByTestId("discover")).toHaveCount(0);
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expectTargetInViewAndHighlighted(page, target);
@@ -453,8 +476,13 @@ test("waiting list explains when a newcomer has no visible messages after deleti
   await clickFooter(page, row, "message-delete-button");
   const modal = page.locator("#delete-message-modal");
   await expect(modal).toBeVisible();
+  const signs = await callRiverTest(page, "messageSignsRecorded");
   await modal.getByRole("button", { name: "Delete" }).click();
   await expect(row).toHaveCount(0);
+  // The row goes at once, while the delete is still being signed. A room whose
+  // identity changes drops what the old one had not finished signing (and says so),
+  // so switch only once the delete is in the room.
+  await expect.poll(() => callRiverTest(page, "messageSignsRecorded"), { message: "the delete is signed" }).toBe(signs + 1);
 
   expect(await callRiverTest(page, "actAsFixtureOwner")).toBe(true);
   await openMembers(page);
@@ -494,7 +522,7 @@ test("waiting list Jump works from a held older range and leaves arrival-followi
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
   await expect(jump).toHaveText("Jump to message");
-  await jump.click();
+  await clickJump(page, jump);
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expect.poll(() => withheld(page)).toBe(0);
   await expectTargetInViewAndHighlighted(page, committedRow(page, "Held range newcomer"));
@@ -540,7 +568,7 @@ test("waiting list Jump to bottommost message while at the end keeps end hold ac
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
   await expect(jump).toHaveText("Jump to message");
-  await jump.click();
+  await clickJump(page, jump);
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expectTargetInViewAndHighlighted(page, target);
   const afterJumpScrollTop = await scroller.evaluate((el) => el.scrollTop);
