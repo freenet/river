@@ -1450,10 +1450,12 @@ type MessageGroupsValue = Rc<(
 /// The two affordances the no-room screen must offer in EVERY load state
 /// (freenet/river#509).
 ///
-/// * The #159 quickstart invite link. A brand-new user has `room_count == 0`,
+/// * The #159 invite link. A brand-new user has `room_count == 0`,
 ///   so they are in an unresolved state for the whole load window; putting the
 ///   link only on the resolved screen would hide their one concrete next step
-///   for exactly as long as they need it.
+///   for exactly as long as they need it. On the website it goes to /try/,
+///   whose button opens the room there: the quickstart button opens River on
+///   localhost:7509, a dead end for a visitor without Freenet.
 /// * The connection pill. On mobile the rooms rail is `display:none`, so this
 ///   is the only copy of it a phone user can see (Bug #5, Ivvor 2026-05-17).
 ///   It matters most in the unresolved states: a node that never connects
@@ -1466,11 +1468,16 @@ type MessageGroupsValue = Rc<(
 /// One component so the three unresolved arms and the Welcome arm cannot drift.
 #[component]
 fn NoRoomFooter() -> Element {
+    let invite_href = if crate::components::app::moved_dms::on_website() {
+        "https://freenet.org/try/"
+    } else {
+        "https://freenet.org/quickstart#invite-form"
+    };
     rsx! {
         p { class: "text-text-muted mt-3",
             a {
                 class: "text-accent hover:underline",
-                href: "https://freenet.org/quickstart#invite-form",
+                href: invite_href,
                 target: "_blank",
                 rel: "noopener noreferrer",
                 "Click here to get an invitation to room \"Freenet Official\""
