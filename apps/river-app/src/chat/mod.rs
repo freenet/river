@@ -422,6 +422,11 @@ pub struct Chat {
     /// Read positions reported with no sink to take them (tests): kept apart from `outgoing`,
     /// which holds what the user asked for.
     pub reported: Vec<Command>,
+    /// The header shows the open room's whole description, not one line of it.
+    pub description_open: bool,
+    /// The full height the header's description was last laid out at, and the room (by key)
+    /// it is of. Reported by the header, which hides what does not fit.
+    description_h: (String, f32),
     /// The composer's emoji picker is open, and on which category.
     pub emoji_open: bool,
     pub emoji_category: usize,
@@ -931,6 +936,8 @@ impl Chat {
             window_front: false,
             read_sent: HashMap::new(),
             reported: Vec::new(),
+            description_open: false,
+            description_h: Default::default(),
             emoji_open: false,
             emoji_category: 0,
             mention_sel: (String::new(), 0),
@@ -1426,6 +1433,7 @@ impl Chat {
         // A reply, edit or deletion belongs to the room it was started in.
         self.cancel();
         self.emoji_open = false;
+        self.description_open = false;
         // The new room's history reports where it stands once laid out.
         self.at_bottom = true;
         // A member's dialog, and the details dialog, belong to the room they were opened in.
@@ -1774,6 +1782,7 @@ impl Chat {
             self.member_search.open,
             self.search.is_some(),
             self.emoji_open,
+            self.description_open,
             self.form.replace.is_some(),
             self.form.confirming_open,
             self.details.as_ref().is_some_and(|d| d.editing_description),
@@ -1921,7 +1930,19 @@ impl Chat {
     pub fn toggle_emoji(&mut self) {
         self.emoji_open = !self.emoji_open;
         // The expanded description and the picker together would crowd a short window.
-        if self.emoji_open {}
+        if self.emoji_open {
+            self.description_open = false;
+        }
+    }
+
+    /// Show the open room's whole description in the header, or one line of it again. Whole, it
+    /// takes the height the emoji picker or the search panel would.
+    pub fn toggle_description(&mut self) {
+        self.description_open = !self.description_open;
+        if self.description_open {
+            self.emoji_open = false;
+            self.drop_search();
+        }
     }
 
     /// Put `emoji` into the composer at the caret (in place of the selection) and give the

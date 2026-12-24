@@ -107,6 +107,12 @@ pub static CHEVRON_DOWN: Icon = Icon {
     body: r#"<path d="M3.5 6 8 10.5 12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static CHEVRON_UP: Icon = Icon {
+    name: "river-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M3.5 10.5 8 6 12.5 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// A gear with eight teeth and a hub: the settings button. (The first version, a circle with
 /// eight short spokes, read as a brightness control.)
 pub static GEAR: Icon = Icon {

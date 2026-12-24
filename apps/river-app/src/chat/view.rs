@@ -9,7 +9,7 @@ use rune::tok::TextStyle;
 use rune::{Color, Cx, El, GrowthSpec, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, ScrollBar, ScrollBarStyle, TextInput};
 
-use super::conversation::{avatar, conversation, mention_overlay, picker_overlay};
+use super::conversation::{Heights, avatar, conversation, mention_overlay, picker_overlay};
 use super::dialog_kit::{self as dk, DialogSpec};
 use super::icons;
 use super::member_modal::Imitations;
@@ -115,7 +115,13 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     if let Some(form) = &chat.details {
         super::details::details_modal(chat, room, form, narrow, win_h, &k, &mut layer);
     }
-    screen = screen.child(conversation(chat, room, narrow, win_h, field_h, &p, &k));
+    let heights = Heights {
+        window: win_h,
+        field: field_h,
+        composer: cx.layout_with("composer", |r| r[3]).unwrap_or(100.0),
+        title: cx.layout_with("room-title", |r| r[3]).unwrap_or(0.0),
+    };
+    screen = screen.child(conversation(chat, room, narrow, heights, &p, &k));
     picker_overlay(chat, room, &p, &k, &mut layer);
     mention_overlay(chat, &k, &mut layer);
     super::shortcodes::shortcode_overlay(chat, &k, &mut layer);

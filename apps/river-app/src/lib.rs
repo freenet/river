@@ -2508,6 +2508,30 @@ pub const SCENES: &[Scene] = &[
         connect(s);
         chat::example::long_title_room(&mut s.chat, chat::example::LONG_TITLE);
     }),
+    // A room description of several lines: one line of it with the control, then all of it.
+    ("chat-description", |s| {
+        connect(s);
+        chat::example::describe_room(&mut s.chat, chat::example::LONG_DESCRIPTION);
+    }),
+    ("chat-description-open", |s| {
+        connect(s);
+        chat::example::describe_room(&mut s.chat, chat::example::LONG_DESCRIPTION);
+        s.chat.toggle_description();
+    }),
+    ("chat-narrow-description", |s| {
+        connect(s);
+        chat::example::describe_room(&mut s.chat, chat::example::LONG_DESCRIPTION);
+    }),
+    ("chat-narrow-description-open", |s| {
+        connect(s);
+        chat::example::describe_room(&mut s.chat, chat::example::LONG_DESCRIPTION);
+        s.chat.toggle_description();
+    }),
+    // One line too long for the header.
+    ("chat-narrow-description-line", |s| {
+        connect(s);
+        chat::example::describe_room(&mut s.chat, chat::example::LONG_DESCRIPTION_LINE);
+    }),
     // Scenes named `*narrow*` are rendered at a narrow size (`--size 820x720`, see
     // `.github/workflows/apps.yml`): the layout follows the window's width, which a scene
     // cannot set. At the default size they look like the wide layout.

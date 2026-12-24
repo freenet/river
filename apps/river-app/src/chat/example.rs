@@ -678,6 +678,38 @@ pub const LONG_TITLE: &str = "The Freenet Community Lounge: announcements, suppo
 
 /// Rename the selected room to `name`, for the long-title scenes and tests.
 pub fn long_title_room(chat: &mut super::Chat, name: &str) {
+    edit_selected(chat, |r| r.name = name.to_owned());
+}
+
+/// A room description of several paragraphs, taller than the header lets it grow.
+pub const LONG_DESCRIPTION: &str = "Welcome to the **Freenet** lounge. Start with the [guide](https://freenet.org/quickstart).
+
+House rules:
+
+- Be kind, and assume the other person means well.
+- Keep support questions in the support room, where the people who can answer them look first and where the next person with the same question will find the answer.
+- No advertising.
+
+Releases are announced here first. If something breaks after an update, say which version you run and what you saw.
+
+The room is moderated by volunteers in several time zones, so an answer can take a few hours.
+
+Logs are not kept outside the room.
+
+Thanks for being here.";
+
+/// A description of one line, too long for a narrow window's header.
+pub const LONG_DESCRIPTION_LINE: &str = "The public room for everyone using Freenet: announcements, support questions, release chatter and general conversation. Be kind, and read the pinned guide before asking for help.";
+
+/// Give the selected room the description `desc`, for the description scenes.
+pub fn describe_room(chat: &mut super::Chat, desc: &str) {
+    edit_selected(chat, |r| {
+        r.description = desc.to_owned();
+        r.details.description_source = desc.to_owned();
+    });
+}
+
+fn edit_selected(chat: &mut super::Chat, edit: impl Fn(&mut Room)) {
     let selected = chat.room().map(|r| r.key.clone());
     let rooms: Vec<_> = chat
         .rooms()
@@ -685,7 +717,7 @@ pub fn long_title_room(chat: &mut super::Chat, name: &str) {
         .cloned()
         .map(|mut r| {
             if Some(&r.key) == selected.as_ref() {
-                r.name = name.to_owned();
+                edit(&mut r);
             }
             r
         })

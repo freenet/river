@@ -499,11 +499,17 @@ fn prepare_rendered_uncached(src: &str, keep_breaks: bool) -> Option<String> {
     if !is_cheap(&src) || has_image(&src) {
         return None;
     }
-    super::links::prepare(&src)
+    // As `render` draws it: a message leaves HTML out, a description shows it as text.
+    if keep_breaks {
+        super::links::prepare(&src)
+    } else {
+        super::links::prepare_showing_html(&src)
+    }
 }
 
 /// Markdown for `src` under `key`. `keep_breaks` is true for messages. `None` when the text
 /// cannot be made safe to draw as markdown (see `links::prepare`): show it as plain text.
+/// `header` is true for the description in the conversation's header.
 #[allow(clippy::too_many_arguments)] // one call site per kind of text; a struct would only rename them
 pub fn render(
     src: &str,
@@ -513,7 +519,7 @@ pub fn render(
     key: String,
     p: &Palette,
     k: &Kit,
-    selectable: bool,
+    header: bool,
 ) -> Option<El> {
     let src = prepare_rendered(src, keep_breaks)?;
     let (accent, soft, line, muted) = (p.accent, p.accent_soft, p.accent_line, p.text_muted);
@@ -566,9 +572,15 @@ pub fn render(
             )
             // Text can be selected and copied. A message drawn in the history joins the history's
             // selection group (conversation.rs), so a drag can run on into the next message.
-            // The header's line is a press target (it opens the room details), and a press
+            // The header's one line is a press target (it opens the room details), and a press
             // on selectable text starts a selection instead.
-            .selectable(selectable)
+            .selectable(!header)
+            // A long address in the header breaks to the next line, where the control that
+            // shows the whole description reveals it, rather than running on past the edge.
+            .wrap_anywhere(header)
+            // A description (the text whose breaks are not kept) shows what looks like HTML, as
+            // in "/nick <name>". Markdown leaves it out, and nothing would say it was there.
+            .html_as_text(!keep_breaks)
             .render(&style(p, k, font, color))
             .key(key),
     )
@@ -744,7 +756,7 @@ mod tests {
                 "k".into(),
                 &p,
                 &k,
-                true,
+                false,
             )
         };
         assert!(draw("hello [a](https://example.com/)").is_some());
