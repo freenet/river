@@ -11,8 +11,9 @@ import { waitForApp } from "./example-room";
 const INVITE_HREF = "https://freenet.org/quickstart#invite-form";
 // The quickstart button opens River on localhost:7509, which a visitor to the
 // website without Freenet does not have. The /try/ button opens it on the
-// website.
-const WEBSITE_INVITE_HREF = "https://freenet.org/try/";
+// website, at the hostname in `host`: the browser keeps one identity per
+// hostname, so the visitor must return to the one they came from.
+const WEBSITE_INVITE_HREF = "https://freenet.org/try/?host=";
 
 /// Serve the build under test at `origin`, so the app sees that hostname.
 async function serveAt(page: Page, origin: string, baseURL: string) {
@@ -59,7 +60,7 @@ test.describe("Welcome screen invite link (issue #159)", { tag: "@chromium-only"
     }) => {
       const origin = `https://${host}`;
       await serveAt(page, origin, baseURL!);
-      await expectInviteLink(page, `${origin}/`, WEBSITE_INVITE_HREF);
+      await expectInviteLink(page, `${origin}/`, WEBSITE_INVITE_HREF + host);
     });
   }
 
