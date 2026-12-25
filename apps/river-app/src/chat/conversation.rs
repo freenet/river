@@ -210,18 +210,22 @@ fn description(chat: &Chat, room: &Room, heights: Heights, p: &Palette, k: &Kit)
     let md = |src: &str| markdown::render(src, false, st::SMALL, p.text_muted, key, p, k, true);
     // The first line that says something: a description may start with a blank line.
     let (first, rest) = first_line(desc);
-    // Text after the first line is hidden whatever the width. (Unless the first line cannot be
-    // drawn as markdown: then the words of the whole description are the one line.)
+    // Text after the first line is hidden whatever the width. When the first line cannot be drawn
+    // as markdown, the words of the whole description are the one line: links do not work there,
+    // and its lines run together, so a description of several lines has the chevron too.
     let (text, more_lines) = if open {
         let whole = Some(desc).filter(|d| markdown::is_cheap(d)).and_then(md);
         (whole.unwrap_or_else(|| plain(desc.to_owned(), p)), true)
     } else {
         let line = markdown::header_inline(first)
             .filter(|line| markdown::is_cheap(line))
-            .and_then(md);
+            .and_then(|line| md(&line));
         match line {
-            Some(line) => (line, says_something(rest)),
-            None => (plain(one_line(desc), p), false),
+            Some(line) => (line, hides_text(desc, first, rest)),
+            None => {
+                let several = desc.trim().contains(['\n', '\r']);
+                (plain(one_line(desc), p), several)
+            }
         }
     };
     // The text is laid out at its full height inside a box that cuts it, and reports that
@@ -327,12 +331,23 @@ fn description(chat: &Chat, room: &Room, heights: Heights, p: &Palette, k: &Kit)
 
 /// The words of the whole description as one line.
 fn one_line(desc: &str) -> String {
-    if markdown::is_cheap(desc) && links::has_definitions(desc) {
-        // Markdown draws nothing for `[label]: address`, so this keeps the text as written, as
-        // the open description does.
-        desc.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Markdown draws nothing for `[label]: address`, so a text with one is kept as written, as
+    // the open description does. An image is drawn as its words, and can be such a label.
+    let defines = markdown::is_cheap(desc) && {
+        let words = markdown::images_to_text(desc);
+        markdown::is_cheap(&words) && links::has_definitions(&words)
+    };
+    let joined = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = if defines {
+        String::new()
     } else {
-        markdown::strip(desc)
+        joined(&markdown::strip(desc))
+    };
+    // Nor does it draw words after an opening code fence, which may be all there is.
+    if words.is_empty() {
+        joined(desc)
+    } else {
+        words
     }
 }
 
@@ -341,15 +356,25 @@ fn plain(text: String, p: &Palette) -> El {
     label(text, st::SMALL, p.text_muted).wrap_anywhere()
 }
 
-/// The first line of `desc` with text on it, trimmed, and everything after that line.
+/// The first line of `desc` with text on it, and everything after that line. The line keeps its
+/// indent, which can make it code.
 fn first_line(desc: &str) -> (&str, &str) {
-    let desc = desc.trim_start();
+    let blank = desc.len() - desc.trim_start().len();
+    let start = desc[..blank].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let desc = &desc[start..];
     let (first, rest) = desc.split_once('\n').unwrap_or((desc, ""));
-    (first.trim(), rest)
+    (first.trim_end(), rest)
 }
 
-/// Whether `text` has anything to read: more than blank lines, a rule, the underline of a
-/// heading or an empty list item.
+/// Whether `rest`, the lines of `desc` after `first`, has text the header's one line leaves out.
+/// Symbols alone may be markup (a rule) or text (`+++`): they are text when markdown draws them.
+fn hides_text(desc: &str, first: &str, rest: &str) -> bool {
+    says_something(rest)
+        || (!rest.trim().is_empty() && markdown::strip(desc) != markdown::strip(first))
+}
+
+/// Whether `text` surely has something to read: more than the symbols that can be a rule, the
+/// underline of a heading or an empty list item.
 fn says_something(text: &str) -> bool {
     text.chars()
         .any(|c| !c.is_whitespace() && !matches!(c, '=' | '-' | '*' | '_' | '#' | '>' | '+'))

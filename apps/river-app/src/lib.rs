@@ -2220,11 +2220,10 @@ pub const SCENES: &[Scene] = &[
             .replace_text("Sounds good, I'll bring the slides. ".repeat(29));
         s.chat.composer.focused = true;
     }),
-    // Scrolled away from the newest message, so Latest shows. (The scene states it: the
-    // history reports where it stands only once it is drawn.)
+    // Scrolled away from the newest message, so Latest shows.
     ("chat-latest", |s| {
         connect(s);
-        s.chat.at_bottom = false;
+        chat::example::scroll_to_oldest(&mut s.chat);
     }),
     ("chat-empty-room", |s| {
         connect(s);
@@ -4997,6 +4996,18 @@ mod tests {
             .find(|l| l.contains("--snap"))
             .expect("apps.yml renders scenes with --snap");
         assert!(snap.contains("\"${size[@]}\""), "{snap}");
+    }
+
+    /// Some of what a screen draws follows a measurement of its first frame (the button after a
+    /// long room description), so a snapshot of that frame alone leaves it out.
+    #[test]
+    fn ci_lets_every_snapshot_settle() {
+        const WORKFLOW: &str = include_str!("../../../.github/workflows/apps.yml");
+        let snaps: Vec<_> = WORKFLOW.lines().filter(|l| l.contains("--snap ")).collect();
+        assert!(!snaps.is_empty(), "apps.yml renders scenes with --snap");
+        for snap in snaps {
+            assert!(snap.contains(" --settle"), "{snap}");
+        }
     }
 
     fn render_access(access: Access) -> Runtime<RiverApp> {

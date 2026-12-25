@@ -283,9 +283,11 @@ jobs:
             # get it here. Keep this equal to NARROW_SCENE_SIZE in
             # apps/river-app/src/lib.rs, whose scene_size() makes the same
             # choice and is what the narrow_scenes_are_named_narrow test checks.
+            # --settle: a control that follows a measurement of the first frame
+            # (the arrow after a long room description) is drawn after it.
             size=()
             case "$scene" in *narrow*) size=(--size 820x720) ;; esac
-            ./target/debug/river --snap "snapshots/$scene.png" --scene "$scene" --scale 2 "${size[@]}"
+            ./target/debug/river --snap "snapshots/$scene.png" --scene "$scene" --scale 2 --settle "${size[@]}"
             test -s "snapshots/$scene.png"
           done
 
@@ -293,11 +295,11 @@ jobs:
           # screen, a dialog, a warning and a setup card, for review. Each must
           # differ from its dark render.
           for scene in chat chat-settings-appearance chat-settings-about chat-similar-name not-installed-node-warning; do
-            ./target/debug/river --snap "snapshots/light-$scene.png" --scene "$scene" --scale 2 --theme light
+            ./target/debug/river --snap "snapshots/light-$scene.png" --scene "$scene" --scale 2 --settle --theme light
             test -s "snapshots/light-$scene.png"
             # rune treats any --theme other than "light" as dark, so a light render
             # that is byte-identical to the dark one did not render light.
-            ./target/debug/river --snap "snapshots/dark-$scene.png" --scene "$scene" --scale 2 --theme dark
+            ./target/debug/river --snap "snapshots/dark-$scene.png" --scene "$scene" --scale 2 --settle --theme dark
             test -s "snapshots/dark-$scene.png"
             # (`! cmp` would not fail the step: set -e ignores a negated command.)
             if cmp -s "snapshots/light-$scene.png" "snapshots/dark-$scene.png"; then

@@ -1805,6 +1805,159 @@ fn a_link_definition_in_a_description_can_be_read() {
     }
 }
 
+/// What is drawn, without the invisible direction marks put around words that look like addresses.
+fn drawn(rt: &Runtime<RiverApp>) -> String {
+    texts(rt).join("\n").replace(['\u{2066}', '\u{2069}'], "")
+}
+
+#[test]
+fn an_indented_first_line_is_code_in_the_header() {
+    let code = "**not bold** [a](https://freenet.org/only-here)";
+    for indent in [
+        "    ",
+        "\t",
+        "  \t",
+        "\n\n    ",
+        "\r\n     ",
+        "\r    ",
+        " \n\t",
+    ] {
+        let desc = format!("{indent}{code}");
+        let rt = described(&desc, WINDOW_SIZE);
+        assert!(drawn(&rt).contains(code), "{desc:?}");
+        assert!(
+            rt.find("https://freenet.org/only-here").is_none(),
+            "{desc:?}"
+        );
+        assert!(description_toggle(&rt).is_none(), "{desc:?}");
+    }
+    // Less of an indent is only space.
+    for indent in [" ", "   ", "\n   "] {
+        let desc = format!("{indent}{code}");
+        let rt = described(&desc, WINDOW_SIZE);
+        assert!(
+            rt.find("https://freenet.org/only-here").is_some(),
+            "{desc:?}"
+        );
+    }
+}
+
+/// A description whose first line is not header markdown is drawn as the words of all its lines,
+/// where links do not work: the control leads to the ones that do.
+#[test]
+fn a_short_description_drawn_as_words_has_the_control_for_its_links() {
+    for first in [
+        "```\ncode\n```",
+        "| a | b |\n|---|---|\n| c | d |",
+        "<b>Hi</b>",
+        "![a cat](https://freenet.org/cat.png)",
+        "`code` first",
+        "    indented",
+    ] {
+        for size in DESCRIPTION_SIZES {
+            let desc = format!("{first}\n\n[a](https://freenet.org/only-here)");
+            let mut rt = described(&desc, size);
+            assert!(description_toggle(&rt).is_some(), "{size:?} {desc:?}");
+            press(&mut rt, "description-toggle");
+            press(&mut rt, "https://freenet.org/only-here");
+            assert_eq!(
+                rt.take_url_requests(),
+                ["https://freenet.org/only-here"],
+                "{size:?} {desc:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hidden_line_of_symbols_has_the_control() {
+    for (hidden, shown) in [
+        ("+++", "+++"),
+        ("===", "==="),
+        (r"\#", "#"),
+        ("    ***", "***"),
+        (r"\*\*\*", "***"),
+    ] {
+        let desc = format!("Welcome\n\n{hidden}");
+        let mut rt = described(&desc, WINDOW_SIZE);
+        assert!(description_toggle(&rt).is_some(), "{desc:?}");
+        press(&mut rt, "description-toggle");
+        assert!(texts(&rt).iter().any(|t| t.trim() == shown), "{desc:?}");
+    }
+    // Marks that draw no words hide none.
+    for marks in ["---", "***", "- - -", "#", "-", ">"] {
+        let desc = format!("Welcome\n\n{marks}");
+        let rt = described(&desc, WINDOW_SIZE);
+        assert!(description_toggle(&rt).is_none(), "{desc:?}");
+    }
+}
+
+/// Markdown draws nothing for these, so the one line shows them as they are written.
+#[test]
+fn a_description_markdown_leaves_out_is_shown_as_written() {
+    for desc in [
+        "[![cat](cat.png)]: https://river.example",
+        "``` the rules",
+        "~~~ the rules",
+        "---",
+    ] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(drawn(&rt).lines().any(|t| t == desc), "{desc:?}");
+    }
+}
+
+/// A block marker is dropped from the one line, but only one markdown reads as a marker, and never
+/// a number: a line may start with a year, a date or a telephone number.
+#[test]
+fn a_number_that_starts_a_description_is_shown() {
+    for desc in [
+        "1. Be kind",
+        "2025. godina",
+        "24. 12. 2025 Weihnachtsfeier",
+        "5551234567. call",
+        "7) seven",
+        "####### seven",
+    ] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(drawn(&rt).lines().any(|t| t == desc), "{desc:?}");
+        assert!(description_toggle(&rt).is_none(), "{desc:?}");
+    }
+    // Its links work.
+    let mut rt = described("1. Read [a](https://freenet.org/only-here)", WINDOW_SIZE);
+    press(&mut rt, "https://freenet.org/only-here");
+    assert_eq!(rt.take_url_requests(), ["https://freenet.org/only-here"]);
+}
+
+/// The words of code that opens with a blank line are on the one line that shows.
+#[test]
+fn the_words_of_several_lines_are_one_line() {
+    let costly = format!("\n\n    code\n{}", "[a] ".repeat(101));
+    for desc in ["```\n\ncode\nmore\n```", "`code`\rmore", costly.as_str()] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(
+            drawn(&rt).lines().any(|t| t.starts_with("code ")),
+            "{desc:?}"
+        );
+        assert!(description_toggle(&rt).is_some(), "{desc:?}");
+    }
+}
+
+/// Words that markdown leaves out of a description of several lines never take the control away.
+#[test]
+fn words_markdown_leaves_out_have_the_control() {
+    for desc in [
+        "``` the rules\ncode\n```",
+        "Welcome\n\n``` the rules\n```",
+        "a | b\n--|--\n1 | 2 | 3",
+        "| a |\n|---|\n| 1 | 2 |",
+        "`code`\n\n[![cat](cat.png)]: https://river.example",
+        "Welcome\n\n[![cat](cat.png)]: https://river.example",
+    ] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(description_toggle(&rt).is_some(), "{desc:?}");
+    }
+}
+
 /// A message drawn without its HTML shows the address a tag splits, so it is no link to
 /// another site.
 #[test]
@@ -2019,6 +2172,26 @@ fn settle(rt: &mut Runtime<RiverApp>) {
     for i in 1..=30 {
         rt.frame(10.0 + f64::from(i) * 0.05);
     }
+}
+
+/// CI draws a scene until it settles, by when the history has said where it stands: the scene of
+/// the Latest button has to be scrolled away from the newest message, not only say so.
+#[test]
+fn the_latest_scene_still_shows_the_button_once_it_settles() {
+    let (name, apply) = SCENES
+        .iter()
+        .find(|(name, _)| *name == "chat-latest")
+        .expect("the scene");
+    let mut state = RiverApp::detached();
+    apply(&mut state);
+    let mut rt = render(state, scene_size(name));
+    for i in 1..=10 {
+        rt.update(|s, tx| {
+            s.sync_unread(tx);
+        });
+        rt.frame(f64::from(i) * 0.05);
+    }
+    assert!(rt.find("latest").is_some());
 }
 
 /// The `uid` of the open room's member called `name`.

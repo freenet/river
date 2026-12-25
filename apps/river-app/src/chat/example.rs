@@ -701,6 +701,16 @@ Thanks for being here.";
 /// A description of one line, too long for a narrow window's header.
 pub const LONG_DESCRIPTION_LINE: &str = "The public room for everyone using Freenet: announcements, support questions, release chatter and general conversation. Be kind, and read the pinned guide before asking for help.";
 
+/// Scroll the selected room's history to its oldest message, for the scene of the Latest button.
+pub fn scroll_to_oldest(chat: &mut super::Chat) {
+    if let Some(room) = chat.room().map(|r| r.key.clone()) {
+        chat.scroll_memory.offsets.insert(room, 0.0);
+        chat.stage_restore();
+    }
+    // The history reports where it stands only once it is drawn.
+    chat.at_bottom = false;
+}
+
 /// Give the selected room the description `desc`, for the description scenes.
 pub fn describe_room(chat: &mut super::Chat, desc: &str) {
     edit_selected(chat, |r| {
