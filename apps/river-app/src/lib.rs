@@ -4999,6 +4999,18 @@ mod tests {
         assert!(snap.contains("\"${size[@]}\""), "{snap}");
     }
 
+    /// Some of what a screen draws follows a measurement of its first frame (the button after a
+    /// long room description), so a snapshot of that frame alone leaves it out.
+    #[test]
+    fn ci_lets_every_snapshot_settle() {
+        const WORKFLOW: &str = include_str!("../../../.github/workflows/apps.yml");
+        let snaps: Vec<_> = WORKFLOW.lines().filter(|l| l.contains("--snap ")).collect();
+        assert!(!snaps.is_empty(), "apps.yml renders scenes with --snap");
+        for snap in snaps {
+            assert!(snap.contains(" --settle"), "{snap}");
+        }
+    }
+
     fn render_access(access: Access) -> Runtime<RiverApp> {
         let mut state = RiverApp::detached();
         state.setup = Setup::Connected {

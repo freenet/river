@@ -399,8 +399,9 @@ fn thematic(t: &str) -> bool {
 /// item shows its words with their links, and a line that starts with bold text is not taken
 /// for a list. `None` for a line that is itself a block (fence, table, html, image) or empty.
 pub fn header_inline(line: &str) -> Option<&str> {
-    // Four spaces or a tab of indent make code, not prose.
-    if line.starts_with("    ") || line.starts_with('\t') {
+    // Four spaces of indent make code, not prose. A tab reaches the fourth column too.
+    let unindented = line.trim_start_matches(' ');
+    if line.len() - unindented.len() >= 4 || unindented.starts_with('\t') {
         return None;
     }
     let mut t = line.trim();
@@ -792,6 +793,7 @@ mod tests {
             "> -",
             "    indented code",
             "\tcode",
+            "  \tcode",
             "- | a | b |",
             "> | a |",
             "\r",
