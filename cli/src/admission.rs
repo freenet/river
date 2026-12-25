@@ -328,9 +328,10 @@ pub fn build_join(
     // Taken after the proof solve, which can run for minutes: a message
     // stamped before it would be older than the work that admits it.
     // Stamped by the send rule, like every message a client sends (freenet/river#1253).
+    let now = crate::signed_time::now();
     let message_time = crate::signed_time::send_time(
-        crate::signed_time::now(),
-        crate::signed_time::newest_message_time(room_state),
+        now,
+        crate::signed_time::newest_message_time(room_state, now),
     );
     let message = AuthorizedMessageV1::new(
         MessageV1 {
@@ -813,7 +814,7 @@ mod tests {
     #[test]
     fn the_join_message_is_stamped_after_the_newest_held_message() {
         let (mut state, params, owner) = open_room(6);
-        let ahead = crate::signed_time::now() + Duration::from_secs(30);
+        let ahead = crate::signed_time::now() + Duration::from_secs(15);
         state
             .recent_messages
             .messages
@@ -845,6 +846,48 @@ mod tests {
         .unwrap();
         let time: SystemTime = delta.recent_messages.unwrap()[0].message.time.into();
         assert_eq!(time, ahead + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn the_join_message_ignores_a_far_future_held_message() {
+        let (mut state, params, owner) = open_room(6);
+        let before = crate::signed_time::now();
+        let outlier = before + Duration::from_secs(3600);
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: params.owner_id(),
+                    author: params.owner_id(),
+                    time: outlier.into(),
+                    content: RoomMessageBody::public("far ahead".into()),
+                },
+                &owner,
+            ));
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let k = SigningKey::from_bytes(&[7; 32]);
+        let (delta, _) = build_join(
+            &storage,
+            &state,
+            &params.owner,
+            &k,
+            &JoinOptions {
+                nickname: "Ann",
+                text: "hello",
+                extra_bits: 0,
+                threads: 1,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let after = crate::signed_time::now();
+        let time: SystemTime = delta.recent_messages.unwrap()[0].message.time.into();
+        assert!(
+            time >= before && time <= after,
+            "join message should be stamped by our clock, not pulled to outlier: {time:?}"
+        );
     }
 
     /// `room join --pow` builds one delta that the room's own apply accepts,

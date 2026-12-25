@@ -1024,13 +1024,13 @@ fn a_reply_to_a_future_dated_message_sorts_after_it() {
             room_owner: MemberId::from(&room()),
             author: MemberId::from(&sk.verifying_key()),
             content: RoomMessageBody::public("question".into()),
-            time: (now + Duration::from_secs(30)).into(),
+            time: (now + Duration::from_secs(15)).into(),
         },
         &sk,
     );
     let mut state = ChatRoomStateV1::default();
     state.recent_messages.messages.push(target.clone());
-    let newest = crate::util::send_time::newest_message_time(&state);
+    let newest = crate::util::send_time::newest_message_time(&state, now.into());
 
     let reply_body =
         RoomMessageBody::reply("answer".into(), target.id(), "A".into(), "question".into());
@@ -1044,7 +1044,7 @@ fn a_reply_to_a_future_dated_message_sorts_after_it() {
     .expect("builds");
     assert_eq!(
         reply.time,
-        (now + Duration::from_secs(30) + Duration::from_millis(1)).into()
+        (now + Duration::from_secs(15) + Duration::from_millis(1)).into()
     );
     state
         .recent_messages
@@ -1088,20 +1088,25 @@ fn back_to_back_sends_against_one_state_are_stamped_in_order() {
             room_owner: MemberId::from(&room()),
             author: MemberId::from(&SigningKey::from_bytes(&[5u8; 32]).verifying_key()),
             content: RoomMessageBody::public("fast clock".into()),
-            time: (now + Duration::from_secs(30)).into(),
+            time: (now + Duration::from_secs(15)).into(),
         },
         &SigningKey::from_bytes(&[5u8; 32]),
     );
     let mut state = ChatRoomStateV1::default();
     state.recent_messages.messages.push(ahead);
-    let room_newest = crate::util::send_time::newest_message_time(&state);
+    let room_newest = crate::util::send_time::newest_message_time(&state, now.into());
 
     let dom = VirtualDom::new(|| rsx! {});
     dom.in_scope(ScopeId::ROOT, || {
         *OUTBOX.write() = Outbox::default();
         let mut stamps = Vec::new();
         for text in ["first", "second"] {
-            let newest = super::super::newest_for_send(&room(), &sk.verifying_key(), room_newest);
+            let newest = super::super::newest_for_send(
+                &room(),
+                &sk.verifying_key(),
+                room_newest,
+                now.into(),
+            );
             let (message, bytes, seal) = super::super::unsigned_message_at(
                 room(),
                 &sk.verifying_key(),
@@ -1124,6 +1129,101 @@ fn back_to_back_sends_against_one_state_are_stamped_in_order() {
         assert!(
             stamps[1] > stamps[0],
             "the second send ties or precedes the first: {stamps:?}"
+        );
+        *OUTBOX.write() = Outbox::default();
+    });
+}
+
+/// A message beyond `SEND_FUTURE_CAP` is ignored so it cannot pull later sends into the future.
+#[test]
+fn a_far_future_message_is_ignored_not_contagious() {
+    use river_core::room_state::message::AuthorizedMessageV1;
+    use river_core::room_state::ChatRoomStateV1;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+    let sk = author();
+    let other = SigningKey::from_bytes(&[5u8; 32]);
+    let outlier = AuthorizedMessageV1::new(
+        MessageV1 {
+            room_owner: MemberId::from(&room()),
+            author: MemberId::from(&other.verifying_key()),
+            content: RoomMessageBody::public("far future".into()),
+            time: (now + Duration::from_secs(3600)).into(),
+        },
+        &other,
+    );
+    let mut state = ChatRoomStateV1::default();
+    state.recent_messages.messages.push(outlier);
+    let newest = crate::util::send_time::newest_message_time(&state, now.into());
+    assert_eq!(newest, None);
+
+    let (reply, _bytes, _) = super::super::unsigned_message_at(
+        room(),
+        &sk.verifying_key(),
+        (RoomMessageBody::public("normal".into()), None),
+        now,
+        newest,
+    )
+    .expect("builds");
+    assert_eq!(reply.time, now.into());
+}
+
+/// A far-future queued outbox entry beyond `SEND_FUTURE_CAP` is ignored by `newest_for_send`
+/// so it neither pulls later sends into the future nor masks a valid near-future room message.
+#[test]
+fn newest_for_send_ignores_far_future_pending_entry() {
+    use river_core::room_state::message::AuthorizedMessageV1;
+    use river_core::room_state::ChatRoomStateV1;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+    let sk = author();
+    let other = SigningKey::from_bytes(&[5u8; 32]);
+    let near = AuthorizedMessageV1::new(
+        MessageV1 {
+            room_owner: MemberId::from(&room()),
+            author: MemberId::from(&other.verifying_key()),
+            content: RoomMessageBody::public("near future".into()),
+            time: (now + Duration::from_secs(10)).into(),
+        },
+        &other,
+    );
+    let mut state = ChatRoomStateV1::default();
+    state.recent_messages.messages.push(near);
+    let room_newest = crate::util::send_time::newest_message_time(&state, now.into());
+
+    let (outlier_msg, outlier_bytes, outlier_seal) = super::super::unsigned_message_at(
+        room(),
+        &sk.verifying_key(),
+        (RoomMessageBody::public("stale future pending".into()), None),
+        now + Duration::from_secs(3600),
+        None,
+    )
+    .expect("builds");
+
+    let dom = VirtualDom::new(|| rsx! {});
+    dom.in_scope(ScopeId::ROOT, || {
+        *OUTBOX.write() = Outbox::default();
+        OUTBOX.write().enqueue_sealed(
+            room(),
+            PendingKind::Send {
+                text: "stale future pending".into(),
+                reply: None,
+            },
+            sk.verifying_key(),
+            vec![(outlier_msg, outlier_bytes, outlier_seal)],
+        );
+        let newest =
+            super::super::newest_for_send(&room(), &sk.verifying_key(), room_newest, now.into());
+        assert_eq!(newest, Some((now + Duration::from_secs(10)).into()));
+        let (reply, _, _) = super::super::unsigned_message_at(
+            room(),
+            &sk.verifying_key(),
+            (RoomMessageBody::public("reply".into()), None),
+            now,
+            newest,
+        )
+        .expect("builds");
+        assert_eq!(
+            reply.time,
+            (now + Duration::from_secs(10) + Duration::from_millis(1)).into()
         );
         *OUTBOX.write() = Outbox::default();
     });

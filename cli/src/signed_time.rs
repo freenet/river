@@ -102,23 +102,35 @@ mod utc_datetime_tests {
 
 /// How far ahead of the sender's clock a stamp may be pushed.
 ///
-/// Deliberately larger than the display clamp in `ui/src/components/conversation.rs`
-/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s). A stamp more than 60 s ahead of real time shows with the "~"
-/// clamp mark, which is accurate: the stamp is ahead of real time. Five minutes is the bound on
-/// how far one future-dated or hostile message can drag every later send.
-pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(5 * 60);
+/// Kept strictly below the display clamp in `ui/src/components/conversation.rs`
+/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below `river-moderator`'s future-timestamp threshold
+/// (60 s), while still covering ordinary minor clock skew between participants. Any message more
+/// than `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken
+/// or hostile clock cannot pull later normal sends into the future.
+pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
+
+/// Latest timestamp (`whole_millis(now) + SEND_FUTURE_CAP`) that may influence a send at `now`.
+pub fn send_cap(now: SystemTime) -> river_core::SignedTime {
+    let now = whole_millis(now);
+    river_core::SignedTime::from(now.checked_add(SEND_FUTURE_CAP).unwrap_or(now))
+}
 
 /// The stamp for a message sent at `now`, given the newest message time the sender holds
-/// (freenet/river#1253): `max(now, newest + 1 ms)`, at most [`SEND_FUTURE_CAP`] past `now`.
-/// Without it a reply sorts above a message whose author's clock runs ahead, because the room
-/// orders by `(time, id)`. Whole milliseconds. The same function, with the same vectors, is in
-/// `ui/src/util/send_time.rs` and in the other native client; change all three together.
+/// (freenet/river#1253): `max(now, newest + 1 ms)` when `newest` is within [`SEND_FUTURE_CAP`]
+/// past `now`, and `now` if `newest` is further in the future. Without it a reply sorts above a
+/// message whose author's clock runs ahead, because the room orders by `(time, id)`. Whole
+/// milliseconds. The same function, with the same vectors, is in `ui/src/util/send_time.rs` and
+/// in the other native client; change all three together.
 pub fn send_time(now: SystemTime, newest_visible: Option<river_core::SignedTime>) -> SystemTime {
     let now = whole_millis(now);
     let Some(newest) = newest_visible else {
         return now;
     };
-    let cap = now + SEND_FUTURE_CAP;
+    let cap_st = send_cap(now);
+    if newest > cap_st {
+        return now;
+    }
+    let cap: SystemTime = cap_st.into();
     // Rounded down first, so the +1 ms is strictly after `newest` even for a sub-millisecond time.
     let after = newest
         .whole_millis()
@@ -131,15 +143,20 @@ pub fn send_time(now: SystemTime, newest_visible: Option<river_core::SignedTime>
     }
 }
 
-/// The largest message time in `state`.
+/// The largest message time in `state` that is at most [`SEND_FUTURE_CAP`] ahead of `now`.
+/// Messages further in the future are ignored so an outlier cannot mask a legitimate recent
+/// message or drag later sends forward.
 pub fn newest_message_time(
     state: &river_core::room_state::ChatRoomStateV1,
+    now: SystemTime,
 ) -> Option<river_core::SignedTime> {
+    let cap = send_cap(now);
     state
         .recent_messages
         .messages
         .iter()
         .map(|m| m.message.time)
+        .filter(|&t| t <= cap)
         .max()
 }
 
@@ -153,13 +170,14 @@ mod send_time_tests {
     /// `(now_ms, newest_ms, expected_ms)`. Identical in the web UI and the other native client.
     const VECTORS: &[(u64, Option<u64>, u64)] = &[
         (NOW, None, NOW),
-        (NOW, Some(NOW + 30_000), NOW + 30_001),
+        (NOW, Some(NOW + 15_000), NOW + 15_001),
         (NOW, Some(NOW - 5_000), NOW),
         (NOW, Some(NOW - 1), NOW),
         (NOW, Some(NOW), NOW + 1),
-        (NOW, Some(NOW + 3_600_000), NOW + 300_000),
-        (NOW, Some(NOW + 299_999), NOW + 300_000),
-        (NOW, Some(NOW + 300_000), NOW + 300_000),
+        (NOW, Some(NOW + 29_999), NOW + 30_000),
+        (NOW, Some(NOW + 30_000), NOW + 30_000),
+        (NOW, Some(NOW + 30_001), NOW),
+        (NOW, Some(NOW + 3_600_000), NOW),
     ];
 
     fn sys(ms: u64) -> SystemTime {
@@ -182,14 +200,56 @@ mod send_time_tests {
     }
 
     #[test]
-    fn a_sub_millisecond_newest_is_beaten_and_a_maximal_one_capped() {
+    fn a_sub_millisecond_newest_is_beaten_and_a_maximal_one_ignored() {
         let newest = SignedTime::new(NOW / 1000 + 10, 500_900_000).unwrap();
         let t = SignedTime::from(send_time(sys(NOW), Some(newest)));
         assert!(t > newest);
         assert_eq!(t, t.whole_millis());
+        assert_eq!(send_time(sys(NOW), Some(SignedTime::MAX)), sys(NOW));
+    }
+
+    #[test]
+    fn newest_message_time_ignores_far_future_outliers() {
+        use ed25519_dalek::SigningKey;
+        use river_core::room_state::member::MemberId;
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        use river_core::room_state::ChatRoomStateV1;
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let make = |t_ms: u64, text: &str| {
+            AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&sk.verifying_key()),
+                    author: MemberId::from(&sk.verifying_key()),
+                    time: signed(t_ms),
+                    content: RoomMessageBody::public(text.into()),
+                },
+                &sk,
+            )
+        };
+
+        let mut state = ChatRoomStateV1::default();
+        state
+            .recent_messages
+            .messages
+            .push(make(NOW + 3_600_000, "far future"));
+        assert_eq!(newest_message_time(&state, sys(NOW)), None);
         assert_eq!(
-            send_time(sys(NOW), Some(SignedTime::MAX)),
-            sys(NOW + 300_000)
+            send_time(sys(NOW), newest_message_time(&state, sys(NOW))),
+            sys(NOW)
+        );
+
+        state
+            .recent_messages
+            .messages
+            .push(make(NOW + 10_000, "near future"));
+        assert_eq!(
+            newest_message_time(&state, sys(NOW)),
+            Some(signed(NOW + 10_000))
+        );
+        assert_eq!(
+            send_time(sys(NOW), newest_message_time(&state, sys(NOW))),
+            sys(NOW + 10_001)
         );
     }
 }

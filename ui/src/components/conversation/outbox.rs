@@ -728,13 +728,15 @@ impl Outbox {
             .collect()
     }
 
-    /// The newest message time among `author`'s entries still waiting in `room`, which the room's
-    /// own state does not hold yet. A send is stamped after it, so two sends made before the first
-    /// lands keep their order (freenet/river#1253, `util::send_time`).
+    /// The newest message time among `author`'s entries still waiting in `room` at or below
+    /// `max_time`, which the room's own state does not hold yet. A send is stamped after it, so
+    /// two sends made before the first lands keep their order while entries beyond
+    /// `SEND_FUTURE_CAP` are ignored (freenet/river#1253, `util::send_time`).
     pub fn newest_pending_time(
         &self,
         room: &VerifyingKey,
         author: &VerifyingKey,
+        max_time: river_core::SignedTime,
     ) -> Option<river_core::SignedTime> {
         self.rooms
             .get(room)
@@ -742,6 +744,7 @@ impl Outbox {
             .flatten()
             .filter(|e| e.author_vk == *author)
             .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+            .filter(|&t| t <= max_time)
             .max()
     }
 

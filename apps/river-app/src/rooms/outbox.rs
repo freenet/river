@@ -2513,19 +2513,24 @@ impl Outbox {
     }
 
     /// The time a message (or edit, deletion, reaction) written in `room` now is stamped:
-    /// never earlier than the newest message the room holds here, or any message of this outbox
-    /// for the room that has not landed yet (`except`: entries being stamped again), so a reply
-    /// sorts after what it answers when the author's clock runs ahead and two sends made before
-    /// the first lands keep their order (freenet/river#1253, `signed_time::send_time`).
+    /// never earlier than the newest message within `SEND_FUTURE_CAP` that the room holds here,
+    /// or any message within `SEND_FUTURE_CAP` of this outbox for the room that has not landed
+    /// yet (`except`: entries being stamped again), so a reply sorts after what it answers when
+    /// the author's clock runs slightly ahead and two sends made before the first lands keep
+    /// their order while far-future outliers are ignored (freenet/river#1253,
+    /// `signed_time::send_time`).
     fn send_stamp(&self, room: &LiveRoom, except: &[u64]) -> SystemTime {
-        let held = crate::signed_time::newest_message_time(&room.stored.room_state);
+        let now = self.now();
+        let cap = crate::signed_time::send_cap(now);
+        let held = crate::signed_time::newest_message_time(&room.stored.room_state, now);
         let waiting = self
             .entries
             .iter()
             .filter(|e| e.room == room.stored.owner_vk && !except.contains(&e.id))
             .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+            .filter(|&t| t <= cap)
             .max();
-        crate::signed_time::send_time(self.now(), held.max(waiting))
+        crate::signed_time::send_time(now, held.max(waiting))
     }
 
     /// An outbox reading `clock`, connected: tests drive [`Self::next_update`] as a connection

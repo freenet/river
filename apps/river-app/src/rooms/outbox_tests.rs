@@ -7650,8 +7650,8 @@ fn room_with_future_message(f: &Fixture, ahead: u64) -> (LiveRoom, String) {
 #[test]
 fn a_reply_to_a_future_dated_message_is_stamped_after_it() {
     let f = Fixture::new();
-    let (room, target) = room_with_future_message(&f, 30);
-    let future_time = at(BASE + 30);
+    let (room, target) = room_with_future_message(&f, 15);
+    let future_time = at(BASE + 15);
     let mut outbox = outbox();
     let messages = sent(
         &mut outbox,
@@ -7674,9 +7674,9 @@ fn a_reply_to_a_future_dated_message_is_stamped_after_it() {
     );
 }
 
-/// A message far ahead moves the stamp only to five minutes past this clock.
+/// A message beyond `SEND_FUTURE_CAP` is ignored so it cannot drag later sends into the future.
 #[test]
-fn the_stamp_is_capped_five_minutes_ahead_of_this_clock() {
+fn a_message_far_ahead_is_ignored_and_stamped_by_the_clock() {
     let f = Fixture::new();
     let (room, target) = room_with_future_message(&f, 3600);
     let mut outbox = outbox();
@@ -7689,9 +7689,31 @@ fn the_stamp_is_capped_five_minutes_ahead_of_this_clock() {
         },
     );
     let t: SystemTime = messages[0].message.time.into();
-    let low = at(BASE + 300);
-    let high = at(BASE + 300 + 60);
-    assert!(t >= low && t < high, "stamped about clock + 5 min: {t:?}");
+    assert!(
+        t >= at(BASE) && t < at(BASE + 10),
+        "stamped by this clock, not pulled to the future outlier: {t:?}"
+    );
+}
+
+/// A far-future queued outbox entry beyond `SEND_FUTURE_CAP` (e.g. after a backward clock
+/// correction) is ignored by `send_stamp` so it neither pulls later sends ahead nor masks a
+/// valid near-future room message.
+#[test]
+fn a_far_future_queued_entry_is_ignored_in_favor_of_near_future_room_message() {
+    let f = Fixture::new();
+    let (room, _) = room_with_future_message(&f, 10);
+    let clock = Arc::new(AtomicU64::new(BASE + 3600));
+    let mut ob = outbox_at(&clock);
+    // Queue an entry while our clock is 1h fast.
+    assert!(ob.command(&room, say("queued while clock was fast")));
+    // Clock corrects back to BASE; next send should follow the +10s room message, not the +1h queued entry.
+    clock.store(BASE, Ordering::Relaxed);
+    assert!(ob.command(&room, say("after clock correction")));
+    let _first = next(&mut ob, &room, Instant::now()).expect("first delta");
+    assert!(ob.answered(&mut room.clone(), Ok(())));
+    let second = next(&mut ob, &room, Instant::now()).expect("second delta");
+    let times = message_times(&second);
+    assert_eq!(times, vec![at(BASE + 10) + Duration::from_millis(1)]);
 }
 
 /// Behind nobody: a message in a room with nothing ahead is stamped by the clock.
@@ -7710,7 +7732,7 @@ fn an_ordinary_send_is_stamped_by_the_clock() {
 #[test]
 fn back_to_back_sends_against_one_state_are_stamped_in_order() {
     let f = Fixture::new();
-    let (room, _) = room_with_future_message(&f, 30);
+    let (room, _) = room_with_future_message(&f, 15);
     let mut outbox = outbox();
     assert!(outbox.command(&room, say("first")));
     assert!(outbox.command(&room, say("second")));
