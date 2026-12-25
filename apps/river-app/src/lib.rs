@@ -2220,11 +2220,10 @@ pub const SCENES: &[Scene] = &[
             .replace_text("Sounds good, I'll bring the slides. ".repeat(29));
         s.chat.composer.focused = true;
     }),
-    // Scrolled away from the newest message, so Latest shows. (The scene states it: the
-    // history reports where it stands only once it is drawn.)
+    // Scrolled away from the newest message, so Latest shows.
     ("chat-latest", |s| {
         connect(s);
-        s.chat.at_bottom = false;
+        chat::example::scroll_to_oldest(&mut s.chat);
     }),
     ("chat-empty-room", |s| {
         connect(s);

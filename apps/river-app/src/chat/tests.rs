@@ -2174,6 +2174,26 @@ fn settle(rt: &mut Runtime<RiverApp>) {
     }
 }
 
+/// CI draws a scene until it settles, by when the history has said where it stands: the scene of
+/// the Latest button has to be scrolled away from the newest message, not only say so.
+#[test]
+fn the_latest_scene_still_shows_the_button_once_it_settles() {
+    let (name, apply) = SCENES
+        .iter()
+        .find(|(name, _)| *name == "chat-latest")
+        .expect("the scene");
+    let mut state = RiverApp::detached();
+    apply(&mut state);
+    let mut rt = render(state, scene_size(name));
+    for i in 1..=10 {
+        rt.update(|s, tx| {
+            s.sync_unread(tx);
+        });
+        rt.frame(f64::from(i) * 0.05);
+    }
+    assert!(rt.find("latest").is_some());
+}
+
 /// The `uid` of the open room's member called `name`.
 fn uid_of(rt: &Runtime<RiverApp>, name: &str) -> String {
     let room = rt.state.chat.room().unwrap();
