@@ -4,6 +4,13 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.37] - 2026-12-25
+
+### Fixed
+- Sending a message stamps it after the newest visible message when clocks skew
+  slightly, without letting a far-future message (more than 30 seconds ahead of
+  the local clock) pull later sends into the future (freenet/river#1255, #1290).
+
 ## [0.2.36] - 2026-12-11
 
 ### Fixed
