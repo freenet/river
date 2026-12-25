@@ -103,11 +103,17 @@ mod utc_datetime_tests {
 /// How far ahead of the sender's clock a stamp may be pushed.
 ///
 /// Kept strictly below the display clamp in `ui/src/components/conversation.rs`
-/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below moderation future-timestamp thresholds (60 s),
-/// while still covering ordinary minor clock skew between participants. Any message more than
-/// `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken or
-/// hostile clock cannot pull later normal sends into the future.
+/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below `river-moderator`'s future-timestamp threshold
+/// (60 s), while still covering ordinary minor clock skew between participants. Any message more
+/// than `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken
+/// or hostile clock cannot pull later normal sends into the future.
 pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
+
+/// Latest timestamp (`whole_millis(now) + SEND_FUTURE_CAP`) that may influence a send at `now`.
+pub fn send_cap(now: SystemTime) -> river_core::SignedTime {
+    let now = whole_millis(now);
+    river_core::SignedTime::from(now.checked_add(SEND_FUTURE_CAP).unwrap_or(now))
+}
 
 /// The stamp for a message sent at `now`, given the newest message time the sender holds
 /// (freenet/river#1253): `max(now, newest + 1 ms)` when `newest` is within [`SEND_FUTURE_CAP`]
@@ -120,10 +126,11 @@ pub fn send_time(now: SystemTime, newest_visible: Option<river_core::SignedTime>
     let Some(newest) = newest_visible else {
         return now;
     };
-    let cap = now.checked_add(SEND_FUTURE_CAP).unwrap_or(now);
-    if newest > river_core::SignedTime::from(cap) {
+    let cap_st = send_cap(now);
+    if newest > cap_st {
         return now;
     }
+    let cap: SystemTime = cap_st.into();
     // Rounded down first, so the +1 ms is strictly after `newest` even for a sub-millisecond time.
     let after = newest
         .whole_millis()
@@ -143,8 +150,7 @@ pub fn newest_message_time(
     state: &river_core::room_state::ChatRoomStateV1,
     now: SystemTime,
 ) -> Option<river_core::SignedTime> {
-    let now = whole_millis(now);
-    let cap = river_core::SignedTime::from(now.checked_add(SEND_FUTURE_CAP).unwrap_or(now));
+    let cap = send_cap(now);
     state
         .recent_messages
         .messages

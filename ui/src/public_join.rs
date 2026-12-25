@@ -260,8 +260,8 @@ pub fn build_submission_many(
     let mut record = MemberInfo::new_public(id, next_version, nickname.to_string());
     record.kem_public_key = river_core::pq_kem::published_kem_public_key(signing_key);
     let info = AuthorizedMemberInfo::new_with_member_key(record, signing_key);
-    // The first message is stamped by the send rule (never before the newest message held), the
-    // rest a millisecond apart after it (freenet/river#1253).
+    // The first message is stamped by the send rule (after the newest message held within
+    // SEND_FUTURE_CAP), the rest a millisecond apart after it (freenet/river#1253).
     let first_time = crate::util::send_time::send_time(
         now.into(),
         crate::util::send_time::newest_message_time(state, now.into()),
@@ -1992,7 +1992,7 @@ mod tests {
         use river_core::room_state::message::MessageV1;
         let mut state = room(PrivacyMode::Public, Some(policy(6, 2)));
         let now = SystemTime::now();
-        let ahead: river_core::SignedTime = (now + Duration::from_secs(30)).into();
+        let ahead: river_core::SignedTime = (now + Duration::from_secs(15)).into();
         let o = owner();
         state
             .recent_messages
@@ -2027,6 +2027,49 @@ mod tests {
             .map(|m| m.message.time)
             .collect();
         let first = ahead.whole_millis() + Duration::from_millis(1);
+        assert_eq!(times, vec![first, first + Duration::from_millis(1)]);
+    }
+
+    #[test]
+    fn the_first_messages_ignore_a_far_future_held_message() {
+        use river_core::room_state::message::MessageV1;
+        let mut state = room(PrivacyMode::Public, Some(policy(6, 2)));
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+        let outlier: river_core::SignedTime = (now + Duration::from_secs(3600)).into();
+        let o = owner();
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(
+                MessageV1 {
+                    room_owner: MemberId::from(&o.verifying_key()),
+                    author: MemberId::from(&o.verifying_key()),
+                    content: RoomMessageBody::public("far ahead".into()),
+                    time: outlier,
+                },
+                &o,
+            ));
+        let sk = SigningKey::from_bytes(&[13u8; 32]);
+        let (owner_vk, entry) = solved(&state, &sk);
+        let sub = build_submission_many(
+            &state,
+            &owner_vk,
+            &sk,
+            &entry,
+            &["one".to_string(), "two".to_string()],
+            "Visitor",
+            now,
+        )
+        .expect("admits");
+        let times: Vec<_> = sub
+            .delta
+            .recent_messages
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|m| m.message.time)
+            .collect();
+        let first: river_core::SignedTime = now.into();
         assert_eq!(times, vec![first, first + Duration::from_millis(1)]);
     }
 

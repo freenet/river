@@ -19,11 +19,17 @@ use std::time::Duration;
 /// How far ahead of the sender's clock a stamp may be pushed.
 ///
 /// Kept strictly below the display clamp in `ui/src/components/conversation.rs`
-/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below moderation future-timestamp thresholds (60 s),
-/// while still covering ordinary minor clock skew between participants. Any message more than
-/// `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken or
-/// hostile clock cannot pull later normal sends into the future.
+/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below `river-moderator`'s future-timestamp threshold
+/// (60 s), while still covering ordinary minor clock skew between participants. Any message more
+/// than `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken
+/// or hostile clock cannot pull later normal sends into the future.
 pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
+
+/// Latest timestamp (`whole_millis(now) + SEND_FUTURE_CAP`) that may influence a send at `now`.
+pub fn send_cap(now: SignedTime) -> SignedTime {
+    let now = now.whole_millis();
+    now.checked_add(SEND_FUTURE_CAP).unwrap_or(now)
+}
 
 /// The stamp for a message sent at `now`, given the newest message time the sender holds.
 /// Whole milliseconds.
@@ -35,7 +41,7 @@ pub fn send_time(now: SignedTime, newest_visible: Option<SignedTime>) -> SignedT
     let Some(newest) = newest_visible else {
         return now;
     };
-    let cap = now.checked_add(SEND_FUTURE_CAP).unwrap_or(now);
+    let cap = send_cap(now);
     if newest > cap {
         return now;
     }
@@ -55,8 +61,7 @@ pub fn send_time(now: SignedTime, newest_visible: Option<SignedTime>) -> SignedT
 /// Messages further in the future are ignored so an outlier cannot mask a legitimate recent
 /// message or drag later sends forward.
 pub fn newest_message_time(state: &ChatRoomStateV1, now: SignedTime) -> Option<SignedTime> {
-    let now = now.whole_millis();
-    let cap = now.checked_add(SEND_FUTURE_CAP).unwrap_or(now);
+    let cap = send_cap(now);
     state
         .recent_messages
         .messages

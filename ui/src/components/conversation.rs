@@ -406,10 +406,7 @@ fn newest_for_send(
     room_newest: Option<river_core::SignedTime>,
     now: river_core::SignedTime,
 ) -> Option<river_core::SignedTime> {
-    let now = now.whole_millis();
-    let cap = now
-        .checked_add(crate::util::send_time::SEND_FUTURE_CAP)
-        .unwrap_or(now);
+    let cap = crate::util::send_time::send_cap(now);
     let pending = match OUTBOX.try_peek() {
         Ok(outbox) => outbox.newest_pending_time(room, author_vk, cap),
         Err(_) => {

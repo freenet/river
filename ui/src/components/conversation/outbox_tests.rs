@@ -1166,3 +1166,65 @@ fn a_far_future_message_is_ignored_not_contagious() {
     .expect("builds");
     assert_eq!(reply.time, now.into());
 }
+
+/// A far-future queued outbox entry beyond `SEND_FUTURE_CAP` is ignored by `newest_for_send`
+/// so it neither pulls later sends into the future nor masks a valid near-future room message.
+#[test]
+fn newest_for_send_ignores_far_future_pending_entry() {
+    use river_core::room_state::message::AuthorizedMessageV1;
+    use river_core::room_state::ChatRoomStateV1;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
+    let sk = author();
+    let other = SigningKey::from_bytes(&[5u8; 32]);
+    let near = AuthorizedMessageV1::new(
+        MessageV1 {
+            room_owner: MemberId::from(&room()),
+            author: MemberId::from(&other.verifying_key()),
+            content: RoomMessageBody::public("near future".into()),
+            time: (now + Duration::from_secs(10)).into(),
+        },
+        &other,
+    );
+    let mut state = ChatRoomStateV1::default();
+    state.recent_messages.messages.push(near);
+    let room_newest = crate::util::send_time::newest_message_time(&state, now.into());
+
+    let (outlier_msg, outlier_bytes, outlier_seal) = super::super::unsigned_message_at(
+        room(),
+        &sk.verifying_key(),
+        (RoomMessageBody::public("stale future pending".into()), None),
+        now + Duration::from_secs(3600),
+        None,
+    )
+    .expect("builds");
+
+    let dom = VirtualDom::new(|| rsx! {});
+    dom.in_scope(ScopeId::ROOT, || {
+        *OUTBOX.write() = Outbox::default();
+        OUTBOX.write().enqueue_sealed(
+            room(),
+            PendingKind::Send {
+                text: "stale future pending".into(),
+                reply: None,
+            },
+            sk.verifying_key(),
+            vec![(outlier_msg, outlier_bytes, outlier_seal)],
+        );
+        let newest =
+            super::super::newest_for_send(&room(), &sk.verifying_key(), room_newest, now.into());
+        assert_eq!(newest, Some((now + Duration::from_secs(10)).into()));
+        let (reply, _, _) = super::super::unsigned_message_at(
+            room(),
+            &sk.verifying_key(),
+            (RoomMessageBody::public("reply".into()), None),
+            now,
+            newest,
+        )
+        .expect("builds");
+        assert_eq!(
+            reply.time,
+            (now + Duration::from_secs(10) + Duration::from_millis(1)).into()
+        );
+        *OUTBOX.write() = Outbox::default();
+    });
+}

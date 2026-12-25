@@ -1649,9 +1649,10 @@ pub(crate) fn author_member_id(signing_key: &SigningKey) -> MemberId {
 }
 
 /// The message `signing_key` sends in `room_state`: stamped by [`crate::signed_time::send_time`],
-/// never earlier than the newest message this client holds, so a reply sorts after what it
-/// answers when the author's clock runs ahead (freenet/river#1253). Every send, reply, edit,
-/// delete and reaction is built here.
+/// never earlier than the newest message this client holds within `SEND_FUTURE_CAP`, so a reply
+/// sorts after what it answers when the author's clock runs slightly ahead while ignoring
+/// far-future outliers (freenet/river#1253). Every send, reply, edit, delete and reaction is
+/// built here.
 pub(crate) fn new_message(
     room_state: &ChatRoomStateV1,
     room_owner_key: &VerifyingKey,

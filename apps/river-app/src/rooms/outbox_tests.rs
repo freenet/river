@@ -7695,6 +7695,27 @@ fn a_message_far_ahead_is_ignored_and_stamped_by_the_clock() {
     );
 }
 
+/// A far-future queued outbox entry beyond `SEND_FUTURE_CAP` (e.g. after a backward clock
+/// correction) is ignored by `send_stamp` so it neither pulls later sends ahead nor masks a
+/// valid near-future room message.
+#[test]
+fn a_far_future_queued_entry_is_ignored_in_favor_of_near_future_room_message() {
+    let f = Fixture::new();
+    let (room, _) = room_with_future_message(&f, 10);
+    let clock = Arc::new(AtomicU64::new(BASE + 3600));
+    let mut ob = outbox_at(&clock);
+    // Queue an entry while our clock is 1h fast.
+    assert!(ob.command(&room, say("queued while clock was fast")));
+    // Clock corrects back to BASE; next send should follow the +10s room message, not the +1h queued entry.
+    clock.store(BASE, Ordering::Relaxed);
+    assert!(ob.command(&room, say("after clock correction")));
+    let _first = next(&mut ob, &room, Instant::now()).expect("first delta");
+    assert!(ob.answered(&mut room.clone(), Ok(())));
+    let second = next(&mut ob, &room, Instant::now()).expect("second delta");
+    let times = message_times(&second);
+    assert_eq!(times, vec![at(BASE + 10) + Duration::from_millis(1)]);
+}
+
 /// Behind nobody: a message in a room with nothing ahead is stamped by the clock.
 #[test]
 fn an_ordinary_send_is_stamped_by_the_clock() {
