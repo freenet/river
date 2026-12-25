@@ -1482,23 +1482,433 @@ fn the_emoji_button_opens_a_picker_that_types_into_the_composer() {
     assert!(rt.find("emoji-panel").is_none());
 }
 
-#[test]
-fn a_description_with_a_link_is_markdown_on_one_line_with_no_more_button() {
+/// The example room with `desc` as its description, drawn at `size`.
+fn described(desc: &str, size: (f32, f32)) -> Runtime<RiverApp> {
     let mut state = connected();
-    state.chat.edit_rooms(|rooms| {
-        rooms[0].description =
-            "[Freenet](https://freenet.org) is the place.\nSecond line, with `code`.".into();
-    });
-    let rt = render(state, WINDOW_SIZE);
-    let key = format!("description-{}", rt.state.chat.room().unwrap().key);
-    assert!(
-        rt.find(&key).is_some(),
-        "the first line is drawn as markdown"
-    );
-    // The header never expands: the details dialog shows the whole description.
-    assert!(rt.find("description-toggle").is_none());
+    state
+        .chat
+        .edit_rooms(|rooms| rooms[0].description = desc.into());
+    let mut rt = render(state, size);
+    // The control follows a measurement of the line, so it may take a frame more.
+    rt.frame(0.1);
+    rt
+}
+
+/// The window sizes the header's description is checked at.
+const DESCRIPTION_SIZES: [(f32, f32); 3] = [WINDOW_SIZE, NARROW_SCENE_SIZE, (640.0, 480.0)];
+
+/// One line too long for any of `DESCRIPTION_SIZES`.
+fn long_line() -> String {
+    format!(
+        "{}and the last words.",
+        "Talk about anything here. ".repeat(20)
+    )
+}
+
+fn description_toggle(rt: &Runtime<RiverApp>) -> Option<rune::ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("description-toggle") && !e.exiting)
+}
+
+#[test]
+fn a_description_of_several_lines_shows_its_first_and_a_control_for_the_rest() {
+    for size in DESCRIPTION_SIZES {
+        let mut rt = described(
+            "[Freenet](https://freenet.org) is the place.\n\nSecond line, with `code`.",
+            size,
+        );
+        let key = format!("description-{}", rt.state.chat.room().unwrap().key);
+        assert!(rt.find(&key).is_some(), "the first line is markdown");
+        assert!(!shows(&rt, "Second line"));
+        let tops = |rt: &Runtime<RiverApp>| {
+            ["room-title", "notification-bell", "toggle-members"].map(|key| rect_of(rt, key)[1])
+        };
+        let (closed, closed_tops) = (rect_of(&rt, "room-header")[3], tops(&rt));
+        assert_eq!(
+            closed,
+            rect_of(&described("Fits.", size), "room-header")[3],
+            "{size:?}: the control does not make the header taller"
+        );
+        let toggle = description_toggle(&rt).expect("a control");
+        assert_eq!(toggle.role, "button");
+        assert_eq!(toggle.label.as_deref(), Some("Show the whole description"));
+        assert!(toggle.rect[2] >= 24.0 && toggle.rect[3] >= 24.0);
+        press(&mut rt, "description-toggle");
+        assert!(rt.find("room-details-dialog").is_none(), "{size:?}");
+        assert!(shows(&rt, "Second line"), "{size:?}");
+        settle(&mut rt);
+        assert!(rect_of(&rt, "room-header")[3] > closed, "{size:?}");
+        for (was, is) in closed_tops.into_iter().zip(tops(&rt)) {
+            assert!(
+                (was - is).abs() < 1.0,
+                "{size:?}: the name and buttons stay put ({closed_tops:?}, {:?})",
+                tops(&rt)
+            );
+        }
+        let toggle = description_toggle(&rt).expect("a control to close it");
+        assert_eq!(
+            toggle.label.as_deref(),
+            Some("Show less of the description")
+        );
+        press(&mut rt, "description-toggle");
+        assert!(!shows(&rt, "Second line"), "{size:?}");
+        settle(&mut rt);
+        assert_eq!(rect_of(&rt, "room-header")[3], closed, "{size:?}");
+    }
+}
+
+#[test]
+fn one_long_line_has_the_control_and_expands_to_all_of_it() {
+    let word = format!("https://freenet.org/{}", "a".repeat(400));
+    // The last is drawn as plain words: a line that opens with code is not header markdown.
+    let code = format!("`code` {}", long_line());
+    for desc in [long_line(), word, "W".repeat(400), code] {
+        for size in DESCRIPTION_SIZES {
+            let mut rt = described(&desc, size);
+            let shown = &desc[..12];
+            assert!(description_toggle(&rt).is_some(), "{size:?} {shown}");
+            let closed = rect_of(&rt, "description-open")[3];
+            assert!(closed <= 24.5, "{size:?} {shown}: one line, {closed}");
+            press(&mut rt, "description-toggle");
+            let open = rect_of(&rt, "description-open");
+            assert!(open[3] > closed + 10.0, "{size:?} {shown}: {open:?}");
+            let bell = rect_of(&rt, "notification-bell");
+            assert!(open[0] + open[2] <= bell[0], "{size:?} {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_description_that_fits_has_no_control() {
+    for desc in [
+        "",
+        "Be kind.",
+        "# Welcome",
+        "- one item",
+        "Use `code` and \u{1f600} here",
+        "See [Freenet](https://freenet.org).",
+        "\n\n  Padded with blank lines  \n\n",
+        "Welcome\n=======",
+        "`code` first",
+    ] {
+        for size in DESCRIPTION_SIZES {
+            let rt = described(desc, size);
+            assert!(description_toggle(&rt).is_none(), "{size:?} {desc:?}");
+        }
+    }
+}
+
+#[test]
+fn the_control_follows_the_window_width() {
+    let desc = "Talk about anything here, as long as it is kind. ".repeat(2);
+    let mut rt = described(&desc, (1600.0, 800.0));
+    assert!(description_toggle(&rt).is_none(), "it fits a wide window");
+    for (size, cut) in [
+        ((640.0, 480.0), true),
+        ((1600.0, 800.0), false),
+        ((640.0, 480.0), true),
+    ] {
+        rt.set_viewport(size, 1.0);
+        for i in 0..4 {
+            rt.frame(1.0 + f64::from(i) * 0.1);
+        }
+        assert_eq!(description_toggle(&rt).is_some(), cut, "{size:?}");
+    }
+}
+
+#[test]
+fn the_control_is_right_at_every_zoom() {
+    for percent in super::zoom::STEPS {
+        for (desc, cut) in [("Be kind.".to_owned(), false), (long_line(), true)] {
+            let mut state = connected();
+            state.chat.zoom.set(percent);
+            state
+                .chat
+                .edit_rooms(|rooms| rooms[0].description = desc.clone());
+            let mut rt = render(state, (1600.0, 1200.0));
+            settle(&mut rt);
+            assert_eq!(description_toggle(&rt).is_some(), cut, "{percent}% {desc}");
+        }
+    }
+}
+
+#[test]
+fn the_whole_description_scrolls_and_leaves_room_for_the_messages() {
+    let desc = format!("{}The very end.", "A paragraph of rules.\n\n".repeat(60));
+    for size in [
+        WINDOW_SIZE,
+        NARROW_SCENE_SIZE,
+        (640.0, 480.0),
+        (640.0, 300.0),
+    ] {
+        let mut rt = described(&desc, size);
+        press(&mut rt, "description-toggle");
+        let header = rect_of(&rt, "room-header");
+        assert!(
+            header[3] <= size.1 / 2.0,
+            "{size:?}: the header {header:?} leaves half the window"
+        );
+        let end = |rt: &Runtime<RiverApp>| {
+            rt.elements().into_iter().any(|e| {
+                e.text.as_deref() == Some("The very end.")
+                    && e.visible[2] > 0.0
+                    && e.visible[3] > 0.0
+            })
+        };
+        assert!(!end(&rt), "{size:?}: it is longer than the header shows");
+        // From the keyboard: the text is a stop of its own while it scrolls.
+        assert!(tab_to(&mut rt, "description-scroll"), "{size:?}");
+        key(&mut rt, Key::End);
+        for i in 0..60 {
+            rt.frame(1.0 + f64::from(i) * 0.05);
+        }
+        assert!(end(&rt), "{size:?}: End scrolls to the last line");
+    }
+}
+
+/// The height of the open room's history.
+fn history_h(rt: &Runtime<RiverApp>) -> f32 {
+    let key = format!("history-scroll-{}", rt.state.chat.room().unwrap().key);
+    rect_of(rt, &key)[3]
+}
+
+#[test]
+fn the_whole_description_leaves_room_beside_a_long_draft_and_name() {
+    for size in DESCRIPTION_SIZES {
+        let mut rt = described(super::example::LONG_DESCRIPTION, size);
+        rt.update(|s, _| {
+            super::example::long_title_room(&mut s.chat, super::example::LONG_TITLE);
+        });
+        rt.update(|s, _| s.chat.composer.replace_text(["line"; 8].join("\n")));
+        settle(&mut rt);
+        press(&mut rt, "description-toggle");
+        for i in 0..60 {
+            rt.frame(20.0 + f64::from(i) * 0.05);
+        }
+        let left = history_h(&rt);
+        assert!(
+            left >= super::search::HISTORY_MIN_H - 1.0,
+            "{size:?}: {left}"
+        );
+        assert!(rect_of(&rt, "description-scroll")[3] >= 50.0, "{size:?}");
+    }
+}
+
+#[test]
+fn the_whole_description_leaves_room_beside_the_composers_notes() {
+    for (size, lines) in [
+        ((640.0, 480.0), 1),
+        (NARROW_SCENE_SIZE, 8),
+        (WINDOW_SIZE, 8),
+    ] {
+        let mut state = connected();
+        state.chat.edit_rooms(|rooms| {
+            rooms[0].description = super::example::LONG_DESCRIPTION.into();
+            rooms[0].newcomer_note = Some("A note to a newcomer. ".repeat(12));
+        });
+        state
+            .chat
+            .composer
+            .replace_text(vec!["line"; lines].join("\n"));
+        let mut rt = render(state, size);
+        settle(&mut rt);
+        assert!(rt.find("newcomer-note").is_some());
+        press(&mut rt, "description-toggle");
+        for i in 0..60 {
+            rt.frame(20.0 + f64::from(i) * 0.05);
+        }
+        let left = history_h(&rt);
+        assert!(
+            left >= super::search::HISTORY_MIN_H - 1.0,
+            "{size:?}: {left}"
+        );
+    }
+}
+
+#[test]
+fn the_whole_description_and_the_search_panel_take_turns() {
+    let mut rt = described(super::example::LONG_DESCRIPTION, (640.0, 480.0));
+    press(&mut rt, "description-toggle");
+    assert!(rt.find("description-scroll").is_some());
+    rt.update(|s, _| assert!(s.chat.search_chord()));
+    settle(&mut rt);
+    assert!(rt.find("search-input").is_some());
     assert!(rt.find("description-scroll").is_none());
-    assert!(!shows(&rt, "Second line"));
+    assert!(history_h(&rt) >= super::search::HISTORY_MIN_H);
+    press(&mut rt, "description-toggle");
+    assert!(rt.state.chat.search.is_none());
+    assert!(rt.find("description-scroll").is_some());
+}
+
+#[test]
+fn a_press_on_the_whole_description_does_not_open_the_details() {
+    // One that fits and one that scrolls.
+    for desc in ["First.\n\nSecond line.", super::example::LONG_DESCRIPTION] {
+        let mut rt = described(desc, WINDOW_SIZE);
+        press(&mut rt, "description-toggle");
+        settle(&mut rt);
+        let r = rect_of(&rt, "description-scroll");
+        rt.pointer_down(r[0] + 6.0, r[1] + 8.0);
+        rt.pointer_up(r[0] + 6.0, r[1] + 8.0);
+        rt.frame(20.0);
+        assert!(rt.find("room-details-dialog").is_none(), "{desc}");
+    }
+}
+
+#[test]
+fn html_in_a_description_can_be_read() {
+    for desc in [
+        "Welcome\n\n<div>the rules</div>",
+        "Welcome\n\n<!-- the rules -->",
+        "Welcome\n\n</p>\nthe rules",
+        "Welcome\n\n- <div>the rules</div>",
+        "Welcome\n\n> <!-- the rules -->",
+        "Welcome\n\nUse <the rules> here",
+    ] {
+        let mut rt = described(desc, WINDOW_SIZE);
+        press(&mut rt, "description-toggle");
+        // Words that look like addresses are drawn between invisible direction marks.
+        let drawn = texts(&rt).join("\n").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(drawn.contains("the rules"), "{desc}");
+    }
+    // The room details show it too.
+    let mut rt = described("Type /nick <name> to begin", WINDOW_SIZE);
+    press(&mut rt, "description-open");
+    let shown = texts(&rt).iter().filter(|t| t.contains("<name>")).count();
+    assert_eq!(shown, 2, "in the header and in the dialog");
+    // In one line that fits there is no control, so the line itself has to show it.
+    let rt = described("Type /nick <name> to begin", WINDOW_SIZE);
+    assert!(shows(&rt, "<name>"));
+    assert!(description_toggle(&rt).is_none());
+    // Links beside it still work, and an address in angle brackets is a link, not HTML.
+    let mut rt = described("I <3 this\n\n<https://freenet.org/only-here>", WINDOW_SIZE);
+    press(&mut rt, "description-toggle");
+    press(&mut rt, "https://freenet.org/only-here");
+    assert_eq!(rt.take_url_requests(), ["https://freenet.org/only-here"]);
+}
+
+#[test]
+fn a_link_definition_in_a_description_can_be_read() {
+    for desc in [
+        "[Website]: https://river.example\nTalk here.",
+        "[Website]: https://river.example",
+        "`code` first\n\n[Website]: https://river.example",
+        "Talk here.\n\n[Website]: https://river.example",
+    ] {
+        let mut rt = described(desc, WINDOW_SIZE);
+        if description_toggle(&rt).is_some() {
+            press(&mut rt, "description-toggle");
+        }
+        let drawn = texts(&rt).join("\n").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(drawn.contains("[Website]: https://river.example"), "{desc}");
+    }
+}
+
+/// A message drawn without its HTML shows the address a tag splits, so it is no link to
+/// another site.
+#[test]
+fn a_message_cannot_name_one_site_and_open_another_with_html() {
+    for label in ["paypal.com<b></b>/login", "https:<!---->//paypal.com/login"] {
+        let mut state = connected();
+        state.chat.edit_rooms(|rooms| {
+            if let Some(m) = rooms[0].messages.last_mut() {
+                m.md = format!("Go to [{label}](https://evil.example/)");
+            }
+        });
+        let rt = render(state, WINDOW_SIZE);
+        assert!(rt.find("https://evil.example/").is_none(), "{label}");
+        let drawn = texts(&rt).join("\n").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(drawn.contains("paypal.com/login"), "{label}");
+    }
+}
+
+#[test]
+fn the_control_follows_the_room_and_its_edits() {
+    let mut rt = described(&long_line(), WINDOW_SIZE);
+    let rooms: Vec<String> = rt
+        .state
+        .chat
+        .rooms()
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    let mut now = 1.0;
+    let mut check = |rt: &mut Runtime<RiverApp>, cut: bool, what: &str| {
+        for _ in 0..4 {
+            now += 0.1;
+            rt.frame(now);
+        }
+        assert_eq!(description_toggle(rt).is_some(), cut, "{what}");
+    };
+    check(&mut rt, true, "long");
+    rt.update(|s, _| s.chat.select(&rooms[1]));
+    check(&mut rt, false, "another room, short");
+    rt.update(|s, _| s.chat.select(&rooms[0]));
+    check(&mut rt, true, "back");
+    rt.update(|s, _| {
+        s.chat
+            .edit_rooms(|rooms| rooms[0].description = "Short.".into())
+    });
+    check(&mut rt, false, "edited to a short one");
+    rt.update(|s, _| {
+        s.chat
+            .edit_rooms(|rooms| rooms[0].description = long_line())
+    });
+    check(&mut rt, true, "edited to a long one");
+}
+
+#[test]
+fn the_control_is_reached_and_pressed_from_the_keyboard() {
+    let mut rt = described("First.\n\nSecond line.", WINDOW_SIZE);
+    assert!(tab_to(&mut rt, "description-toggle"));
+    key(&mut rt, Key::Text(" ".into()));
+    rt.frame(0.4);
+    assert!(shows(&rt, "Second line."));
+    assert!(description_toggle(&rt).unwrap().focused, "it keeps focus");
+    key(&mut rt, Key::Text(" ".into()));
+    rt.frame(0.5);
+    assert!(!shows(&rt, "Second line."));
+}
+
+#[test]
+fn links_open_in_the_whole_description() {
+    let mut rt = described(
+        "First.\n\n- Read [Freenet](https://freenet.org/only-here) first.",
+        WINDOW_SIZE,
+    );
+    press(&mut rt, "description-toggle");
+    press(&mut rt, "https://freenet.org/only-here");
+    assert_eq!(rt.take_url_requests(), ["https://freenet.org/only-here"]);
+    assert!(rt.find("room-details-dialog").is_none());
+}
+
+#[test]
+fn the_whole_description_closes_with_the_room_and_makes_way_for_the_emoji_picker() {
+    let mut rt = described("First.\n\nSecond line.", WINDOW_SIZE);
+    let rooms: Vec<String> = rt
+        .state
+        .chat
+        .rooms()
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    press(&mut rt, "description-toggle");
+    assert!(shows(&rt, "Second line."));
+    rt.update(|s, _| s.chat.select(&rooms[1]));
+    rt.frame(0.5);
+    rt.update(|s, _| s.chat.select(&rooms[0]));
+    rt.frame(0.6);
+    rt.frame(0.7);
+    assert!(!shows(&rt, "Second line."), "one line again on return");
+    press(&mut rt, "description-toggle");
+    assert!(shows(&rt, "Second line."));
+    press(&mut rt, "emoji");
+    assert!(rt.find("emoji-panel").is_some());
+    assert!(!shows(&rt, "Second line."), "the picker needs the height");
+    press(&mut rt, "description-toggle");
+    assert!(shows(&rt, "Second line."));
+    assert!(rt.find("emoji-panel").is_none());
 }
 
 #[test]

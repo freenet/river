@@ -34,15 +34,39 @@ const BODY_MAX_W: f32 = 604.0;
 /// The history and composer column, centred on a wide window: the web UI's
 /// `.conversation-column` (`60px + 76ch + 24px`).
 const COLUMN_MAX_W: f32 = GUTTER + BODY_MAX_W + 24.0;
+/// The height the header's description is cut to while it is one line. Inline code and emoji
+/// make a line a little taller than plain words, so it counts as more than one line only from
+/// half as much again.
+const DESCRIPTION_LINE_H: f32 = 18.0;
+/// The tallest the whole description grows in the header before it scrolls (the web UI's
+/// `max-h-48`); a short window or a tall draft allows it less.
+const DESCRIPTION_MAX_H: f32 = 192.0;
+/// The least height the whole description gets: three lines, enough to scroll it by.
+const DESCRIPTION_MIN_H: f32 = 54.0;
+/// The height of the room's name while it is one line, as [`HEADER_H`] allows for.
+const TITLE_LINE_H: f32 = 24.0;
+/// The side of the square button that opens and closes the description.
+const DESCRIPTION_TOGGLE_W: f32 = 24.0;
 /// The most lines the composer grows to before it scrolls.
 const COMPOSER_MAX_LINES: usize = 8;
+
+/// Heights in the last frame, which say how much room the history can give up.
+#[derive(Clone, Copy)]
+pub(super) struct Heights {
+    pub window: f32,
+    /// The composer's text field, which grows with the draft.
+    pub field: f32,
+    /// All of the composer: the field, its box, and the notes and bars above it.
+    pub composer: f32,
+    /// The room's name in the header.
+    pub title: f32,
+}
 
 pub(super) fn conversation(
     chat: &Chat,
     room: &Room,
     narrow: bool,
-    win_h: f32,
-    field_h: f32,
+    heights: Heights,
     p: &Palette,
     k: &Kit,
 ) -> El {
@@ -56,10 +80,10 @@ pub(super) fn conversation(
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(header(chat, room, narrow, p, k))
+        .child(header(chat, room, narrow, heights, p, k))
         .child(hline(p));
     // Between the header and the history, which gives up the room.
-    if let Some(panel) = super::search::search_panel(chat, win_h, field_h, p, k) {
+    if let Some(panel) = super::search::search_panel(chat, heights.window, heights.field, p, k) {
         c = c.child(panel).child(hline(p));
     }
     c.child(history(chat, room, p, k))
@@ -68,7 +92,7 @@ pub(super) fn conversation(
 
 /// The room's name and description, and the members toggle. Like the web UI's header it spans
 /// the whole conversation pane, left-aligned, rather than the centred message column.
-fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
+fn header(chat: &Chat, room: &Room, narrow: bool, heights: Heights, p: &Palette, k: &Kit) -> El {
     let mut title = row().gap(8.0).center_y().min_w(0.0).child(
         // Up to two lines, then an ellipsis (freenet/river#1243). When it is cut short the hover
         // names the whole title, and still says what pressing it does, as the web UI's does.
@@ -102,36 +126,9 @@ fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut RiverApp| s.chat.open_details());
     let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(title);
-    // The description is markdown, shown as its first line (links work there); the details
-    // dialog shows all of it.
-    let desc = room.description.as_str();
-    // The first line that says something: a description may start with a blank line.
-    let first = desc
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    if !desc.is_empty() {
-        let key = format!("description-{}", room.key);
-        let rendered = markdown::header_inline(first)
-            .filter(|line| markdown::is_cheap(line))
-            .and_then(|line| {
-                markdown::render(line, false, st::SMALL, p.text_muted, key, p, k, false)
-            });
-        let line = match rendered {
-            Some(md) => md.max_h(18.0).clip_soft(0.0),
-            None => label(markdown::strip(desc), st::SMALL, p.text_muted).truncate(),
-        };
-        // A press on the text between links opens the dialog; a link keeps its own press.
-        info = info.child(
-            row()
-                .key("description-open")
-                .w_full()
-                .min_w(0.0)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut RiverApp| s.chat.open_details())
-                .child(line),
-        );
+    let described = !room.description.trim().is_empty();
+    if described {
+        info = info.child(description(chat, room, heights, p, k));
     }
     let open = chat.members_shown(narrow);
     let toggle = row()
@@ -179,20 +176,183 @@ fn header(chat: &Chat, room: &Room, narrow: bool, p: &Palette, k: &Kit) -> El {
                 }),
             )
     });
+    // The whole description makes the header tall: the name and the buttons then keep the
+    // places they have in a header of the usual height, where they are centred.
+    let tall = described && chat.description_open;
     let mut header = row()
         .key("room-header")
         .w_full()
         .min_h(HEADER_H)
-        .py(8.0)
+        .py(if tall { 10.0 } else { 8.0 })
         .pl(20.0)
         .pr(12.0)
         .gap(16.0)
-        .center_y()
         .child(info);
-    if let Some(bell) = bell {
-        header = header.child(bell);
+    header = if tall {
+        header.items_start()
+    } else {
+        header.center_y()
+    };
+    for button in bell.into_iter().chain([toggle]) {
+        header = header.child(button.mt(if tall { 6.0 } else { 0.0 }));
     }
-    header.child(toggle)
+    header
+}
+
+/// The header's description: one line of markdown (links work there), with a chevron after it
+/// when that hides any of the text. The chevron opens the whole description in place, wrapped,
+/// scrolling past a height so the messages stay on screen, as in the web UI
+/// (freenet/river#718). The room details dialog shows all of it too.
+fn description(chat: &Chat, room: &Room, heights: Heights, p: &Palette, k: &Kit) -> El {
+    let desc = room.description.as_str();
+    let open = chat.description_open;
+    let key = format!("description-{}", room.key);
+    let md = |src: &str| markdown::render(src, false, st::SMALL, p.text_muted, key, p, k, true);
+    // The first line that says something: a description may start with a blank line.
+    let (first, rest) = first_line(desc);
+    // Text after the first line is hidden whatever the width. (Unless the first line cannot be
+    // drawn as markdown: then the words of the whole description are the one line.)
+    let (text, more_lines) = if open {
+        let whole = Some(desc).filter(|d| markdown::is_cheap(d)).and_then(md);
+        (whole.unwrap_or_else(|| plain(desc.to_owned(), p)), true)
+    } else {
+        let line = markdown::header_inline(first)
+            .filter(|line| markdown::is_cheap(line))
+            .and_then(md);
+        match line {
+            Some(line) => (line, says_something(rest)),
+            None => (plain(one_line(desc), p), false),
+        }
+    };
+    // The text is laid out at its full height inside a box that cuts it, and reports that
+    // height: more than a line means the box hides some. The chevron's width is kept free
+    // whether or not it shows, so showing it cannot change what fits.
+    let measured = room.key.clone();
+    let text = col()
+        .key(format!("description-text-{}-{open}", room.key))
+        .w_full()
+        .child(text)
+        .on_layout_tx(move |s: &mut RiverApp, [_, _, _, h], tx: &mut rune::Tx| {
+            if s.chat.description_h.0 == measured && s.chat.description_h.1 == h {
+                // It only moved, as the open text does on every frame of a scroll.
+                tx.live_only();
+            } else {
+                s.chat.description_h = (measured.clone(), h);
+            }
+        });
+    let height = match &chat.description_h {
+        (of, h) if *of == room.key => *h,
+        _ => 0.0,
+    };
+    // The history keeps a readable height beside a tall composer or a name of two lines, down to
+    // the least height this text can be read in.
+    let spare = super::search::spare_h(heights.window, heights.composer) + DESCRIPTION_LINE_H
+        - (heights.title - TITLE_LINE_H).max(0.0);
+    let max_h = DESCRIPTION_MAX_H
+        .min(heights.window * 0.3)
+        .min(spare)
+        .max(DESCRIPTION_MIN_H);
+    let area = col().min_w(0.0).shrink();
+    let area = if open {
+        area.key("description-scroll")
+            .max_h(max_h)
+            .label("Room description")
+            // A stop for the keyboard only while there is something to scroll.
+            .focusable(height > max_h)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            // The faded edge says there is more to scroll to.
+            .scroll_edge_fade(24.0)
+            .child(text)
+            .scroll_bar(k)
+    } else {
+        area.key("description-line")
+            .max_h(DESCRIPTION_LINE_H)
+            .clip_soft(0.0)
+            .child(text)
+    };
+    let mut line = row()
+        .key("description-open")
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .child(area);
+    if !open {
+        // A press on the text between links opens the dialog; a link keeps its own press. The
+        // whole text is for reading and scrolling, so a press on it does nothing.
+        line = line
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut RiverApp| s.chat.open_details());
+    }
+    if open || more_lines || height > DESCRIPTION_LINE_H * 1.5 {
+        let name = if open {
+            "Show less of the description"
+        } else {
+            "Show the whole description"
+        };
+        line = line.child(
+            row()
+                .key("description-toggle")
+                .role("button")
+                .label(name)
+                .help(name)
+                .expanded(open)
+                .focusable(true)
+                .size(DESCRIPTION_TOGGLE_W, DESCRIPTION_TOGGLE_W)
+                // Centred on the first line, without making the header taller.
+                .my((DESCRIPTION_LINE_H - DESCRIPTION_TOGGLE_W) / 2.0)
+                .radius(6.0)
+                .center()
+                .hover(p.surface_hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RiverApp| s.chat.toggle_description())
+                .child(
+                    icon(
+                        if open {
+                            &icons::CHEVRON_UP
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                    )
+                    .color(p.text_secondary),
+                ),
+        );
+    } else {
+        line = line.child(el().size(DESCRIPTION_TOGGLE_W, 1.0));
+    }
+    line
+}
+
+/// The words of the whole description as one line.
+fn one_line(desc: &str) -> String {
+    if markdown::is_cheap(desc) && links::has_definitions(desc) {
+        // Markdown draws nothing for `[label]: address`, so this keeps the text as written, as
+        // the open description does.
+        desc.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        markdown::strip(desc)
+    }
+}
+
+/// The header's description where it cannot be drawn as markdown.
+fn plain(text: String, p: &Palette) -> El {
+    label(text, st::SMALL, p.text_muted).wrap_anywhere()
+}
+
+/// The first line of `desc` with text on it, trimmed, and everything after that line.
+fn first_line(desc: &str) -> (&str, &str) {
+    let desc = desc.trim_start();
+    let (first, rest) = desc.split_once('\n').unwrap_or((desc, ""));
+    (first.trim(), rest)
+}
+
+/// Whether `text` has anything to read: more than blank lines, a rule, the underline of a
+/// heading or an empty list item.
+fn says_something(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, '=' | '-' | '*' | '_' | '#' | '>' | '+'))
 }
 
 /// Estimated height in points of one unvisited row in the conversation history virtual list
@@ -1577,7 +1737,7 @@ fn markdown_body(m: &Message, p: &Palette, k: &Kit) -> Option<El> {
         format!("md-{}", m.key),
         p,
         k,
-        true,
+        false,
     )?;
     // The history is one selection group, so a drag from one message into another selects
     // across them as in a browser; the message's own group would end the selection at its edge.

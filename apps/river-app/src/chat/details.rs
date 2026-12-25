@@ -824,7 +824,7 @@ fn description_section(
     let body = if desc.trim().is_empty() {
         label("No description", st::BODY, p.text_muted)
     } else if markdown::is_cheap(desc) {
-        match markdown::render(desc, false, st::BODY, p.text, key, p, k, true) {
+        match markdown::render(desc, false, st::BODY, p.text, key, p, k, false) {
             Some(md) => md,
             None => label(desc.to_owned(), st::BODY, p.text)
                 .wrap()

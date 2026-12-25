@@ -395,6 +395,8 @@ impl Chat {
             return true;
         }
         self.emoji_open = false;
+        // The panel's size counts on a header of the usual height.
+        self.description_open = false;
         self.picker = None;
         self.members_overlay = false;
         // The box takes the keyboard: the composer must not keep it, or typed text would go to
@@ -611,12 +613,19 @@ impl Chat {
     }
 }
 
+/// The height a window `win_h` high can give to something between the header's usual height and
+/// the history, when its composer is `composer_h` high and the history keeps
+/// [`HISTORY_MIN_H`].
+pub fn spare_h(win_h: f32, composer_h: f32) -> f32 {
+    win_h - HEADER_AND_RULE_H - composer_h - HISTORY_MIN_H
+}
+
 /// How many result rows fit in a window `win_h` high whose composer field is `field_h` high
 /// (it grows with the draft, up to eight lines), while the history keeps [`HISTORY_MIN_H`]. At
 /// most [`VISIBLE_ROWS`]. Zero means there is only room for the box alone: the panel is then
 /// one line and the list is left out (Up, Down and Enter still work on it).
 pub fn visible_rows(win_h: f32, field_h: f32) -> usize {
-    let spare = win_h - HEADER_AND_RULE_H - (field_h + COMPOSER_EXTRA_H) - HISTORY_MIN_H;
+    let spare = spare_h(win_h, field_h + COMPOSER_EXTRA_H);
     (((spare - PANEL_CHROME_H) / ROW_H).floor().max(0.0) as usize).min(VISIBLE_ROWS)
 }
 

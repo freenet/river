@@ -72,8 +72,20 @@ pub(super) fn options() -> Options {
 /// `None` means the text is too complex to make safe (more than [`MAX_REWRITES`] rewrites, a
 /// result past [`MAX_OUTPUT_BYTES`], overlapping edits): the caller must show it as plain text,
 /// never as the unprepared markdown.
+///
+/// For text the widget draws without its HTML (a message). A link's label is checked as the
+/// reader will see it, so text drawn with its HTML needs [`prepare_showing_html`].
 pub fn prepare(src: &str) -> Option<String> {
-    let (edits, kept) = rewrites(src)?;
+    prepare_with(src, false)
+}
+
+/// [`prepare`] for text the widget draws with its HTML as text (a room's description).
+pub fn prepare_showing_html(src: &str) -> Option<String> {
+    prepare_with(src, true)
+}
+
+fn prepare_with(src: &str, html_drawn: bool) -> Option<String> {
+    let (edits, kept) = rewrites(src, html_drawn)?;
     if edits.is_empty() && !src.contains('|') {
         return Some(strip_label_format(src));
     }
@@ -143,7 +155,7 @@ fn link_dests(md: &str) -> Vec<String> {
 /// Whether `md` has a link reference definition (`[label]: dest`), which can turn any
 /// bracketed text, ours included, into a link elsewhere. (A footnote-style `[^x]:` line is not
 /// one here, since footnotes are off.)
-fn has_definitions(md: &str) -> bool {
+pub(super) fn has_definitions(md: &str) -> bool {
     Parser::new_ext(md, options())
         .reference_definitions()
         .iter()
@@ -184,8 +196,13 @@ struct Link {
     kind: LinkType,
     dest: String,
     title: String,
-    /// The label as the reader sees it: text, code and image alt text, a line break as `\n`.
+    /// The label as the reader sees it: text, code and image alt text, a line break as `\n`, and
+    /// HTML as it is written where `html_drawn`.
     text: String,
+    /// Whether the widget draws HTML as text (see [`prepare_showing_html`]).
+    html_drawn: bool,
+    /// Where in `text` the HTML is.
+    html: Vec<std::ops::Range<usize>>,
     /// Whether the label is nothing but text (no emphasis, code, image or break).
     plain_only: bool,
     /// Source range of the label's content.
@@ -200,13 +217,21 @@ struct Link {
 }
 
 impl Link {
-    fn new(range: std::ops::Range<usize>, kind: LinkType, dest: CowStr, title: CowStr) -> Self {
+    fn new(
+        range: std::ops::Range<usize>,
+        kind: LinkType,
+        dest: CowStr,
+        title: CowStr,
+        html_drawn: bool,
+    ) -> Self {
         Link {
             range,
             kind,
             dest: dest.into_string(),
             title: title.into_string(),
             text: String::new(),
+            html_drawn,
+            html: Vec::new(),
             plain_only: true,
             label_start: None,
             label_end: 0,
@@ -223,6 +248,12 @@ impl Link {
             Event::Text(t) => self.text.push_str(t),
             Event::Code(t) => {
                 self.text.push_str(t);
+                self.plain_only = false;
+            }
+            Event::InlineHtml(t) if self.html_drawn => {
+                let start = self.text.len();
+                self.text.push_str(t);
+                self.html.push(start..self.text.len());
                 self.plain_only = false;
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -243,12 +274,27 @@ impl Link {
             _ => self.plain_only = false,
         }
     }
+
+    /// The label without its HTML, when it has any drawn: a tag in the middle of an address
+    /// (`bank.<b></b>example/login`) must not keep the address from being recognised.
+    fn text_without_html(&self) -> Option<String> {
+        (!self.html.is_empty()).then(|| {
+            let mut out = String::with_capacity(self.text.len());
+            let mut at = 0;
+            for r in &self.html {
+                out.push_str(&self.text[at..r.start]);
+                at = r.end;
+            }
+            out.push_str(&self.text[at..]);
+            out
+        })
+    }
 }
 
 /// The edits `prepare` makes and the destinations of the links it leaves as written, `None`
 /// when there are more than [`MAX_REWRITES`] edits or the text has a reference definition
 /// (chat messages have none in practice, and one can redirect any `[bracketed]` text).
-fn rewrites(src: &str) -> Option<(Vec<Edit>, Vec<String>)> {
+fn rewrites(src: &str, html_drawn: bool) -> Option<(Vec<Edit>, Vec<String>)> {
     let lower = src.to_ascii_lowercase();
     if !src.contains(['[', '<'])
         && !lower.contains("freenet:")
@@ -303,7 +349,7 @@ fn rewrites(src: &str) -> Option<(Vec<Edit>, Vec<String>)> {
                 dest_url,
                 title,
                 ..
-            }) => link = Some(Link::new(range, link_type, dest_url, title)),
+            }) => link = Some(Link::new(range, link_type, dest_url, title, html_drawn)),
             Event::Start(Tag::Image { .. }) => in_image += 1,
             Event::End(TagEnd::Image) => in_image = in_image.saturating_sub(1),
             // The widget parses a paragraph that starts with `|` again, as a table, with its
@@ -393,39 +439,7 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
     {
         return Some(unlinked_md(label));
     }
-    // keep in sync with `finalize_anchors` (the node-destination step).
-    let title = (!l.title.is_empty()).then_some(l.title.as_str());
-    if let Some(dest_id) = node_destination(Some(&l.dest)) {
-        // A pasted absolute URL (its text IS the href) shows where it goes, so its label is not
-        // checked, unless its destination is unknown and something in it hides where it lands.
-        let bare = l.dest == label && has_scheme_and_authority(label);
-        let unlink = if bare {
-            (dest_id.is_none() && !plain_absolute_url(label))
-                || pasted_url_poses_before_its_path(label)
-                || title.is_some_and(|t| {
-                    label_contradicts_destination(t, None, &[], dest_id.clone())
-                        || label_rooms_contradict_destination(&[t], &l.dest)
-                })
-        } else {
-            let texts: Vec<&str> = std::iter::once(label)
-                .chain(title)
-                .chain(l.img_titles.iter().map(String::as_str))
-                .collect();
-            label_contradicts_destination(label, title, &l.img_titles, dest_id)
-                || label_rooms_contradict_destination(&texts, &l.dest)
-        };
-        if unlink {
-            return Some(unlinked_md(label));
-        }
-    } else if !(l.dest == label && has_scheme_and_authority(label))
-        && (label_contradicts_destination(label, title, &l.img_titles, None)
-            || label_names_another_host(label, &l.dest))
-    {
-        // Stricter than the web UI, which leaves such a link live: a label that names a
-        // contract (or a `freenet:` id) and a destination that is not on the node, as
-        // `[freenet:<A>](https://evil.example/)` with the id mangled, or a node URL as the
-        // label of an external page. Nothing here opens it on the node, so the label is a
-        // claim nothing backs: show it as text.
+    if misleads(l, label) || l.text_without_html().is_some_and(|t| misleads(l, &t)) {
         return Some(unlinked_md(label));
     }
     let new_dest = rewrite_dest(&l.dest);
@@ -445,6 +459,41 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
         return l.nested.then(|| link_md(&escape_md(label), dest));
     }
     Some(link_md(&new_label.unwrap_or_else(label_md), dest))
+}
+
+/// Whether `label`, a reading of the label of `l`, says the link goes somewhere it does not.
+fn misleads(l: &Link, label: &str) -> bool {
+    // keep in sync with `finalize_anchors` (the node-destination step).
+    let title = (!l.title.is_empty()).then_some(l.title.as_str());
+    if let Some(dest_id) = node_destination(Some(&l.dest)) {
+        // A pasted absolute URL (its text IS the href) shows where it goes, so its label is not
+        // checked, unless its destination is unknown and something in it hides where it lands.
+        let bare = l.dest == label && has_scheme_and_authority(label);
+        if bare {
+            (dest_id.is_none() && !plain_absolute_url(label))
+                || pasted_url_poses_before_its_path(label)
+                || title.is_some_and(|t| {
+                    label_contradicts_destination(t, None, &[], dest_id.clone())
+                        || label_rooms_contradict_destination(&[t], &l.dest)
+                })
+        } else {
+            let texts: Vec<&str> = std::iter::once(label)
+                .chain(title)
+                .chain(l.img_titles.iter().map(String::as_str))
+                .collect();
+            label_contradicts_destination(label, title, &l.img_titles, dest_id)
+                || label_rooms_contradict_destination(&texts, &l.dest)
+        }
+    } else {
+        // Stricter than the web UI, which leaves such a link live: a label that names a
+        // contract (or a `freenet:` id) and a destination that is not on the node, as
+        // `[freenet:<A>](https://evil.example/)` with the id mangled, or a node URL as the
+        // label of an external page. Nothing here opens it on the node, so the label is a
+        // claim nothing backs: show it as text.
+        !(l.dest == label && has_scheme_and_authority(label))
+            && (label_contradicts_destination(label, title, &l.img_titles, None)
+                || label_names_another_host(label, &l.dest))
+    }
 }
 
 /// Whether `label` names a host other than the host of `dest`, anywhere in its text:
@@ -1552,6 +1601,74 @@ mod tests {
             vec![(dest.to_owned(), label.to_owned())],
             "{md:?} -> {out:?}"
         );
+    }
+
+    /// The addresses no link to `evil.example` may name, with HTML written into them.
+    const POSING: &[&str] = &[
+        "paypal.com<b></b>/login",
+        "paypal.co<!---->m/login",
+        "https:<!---->//paypal.com/login",
+        "https:<x></x>//paypal.com",
+        "www<b></b>.paypal.com",
+    ];
+
+    /// A message leaves HTML out, so a tag in the middle of an address is not seen by the reader
+    /// and must not hide the address from the check.
+    #[test]
+    fn html_in_a_messages_label_cannot_hide_the_site_it_names() {
+        for label in POSING {
+            let out = prepare(&format!("[{label}](https://evil.example/)"));
+            assert!(link_dests(&out).is_empty(), "{label}: {out}");
+            assert!(!out.contains('<'), "drawn without its HTML: {out}");
+        }
+        let other = "U".repeat(RIVER_ID.len());
+        for label in [
+            format!("freenet:<!---->{RIVER_ID}"),
+            format!("freenet:{}<b></b>{}", &RIVER_ID[..9], &RIVER_ID[9..]),
+        ] {
+            for dest in [
+                "https://evil.example/",
+                &format!("/v1/contract/web/{other}/"),
+            ] {
+                let out = prepare(&format!("[{label}]({dest})"));
+                assert!(link_dests(&out).is_empty(), "{label} {dest}: {out}");
+            }
+        }
+        // HTML the reader does not see is no reason to take a link away.
+        for md in [
+            "[<b>docs</b>](https://freenet.org/)",
+            "[<img src=\"https://img.example/x.svg\"> build](https://freenet.org/)",
+        ] {
+            assert_eq!(prepare(md), md);
+        }
+    }
+
+    /// A room's description draws HTML as text, so there what it says is checked as well.
+    #[test]
+    fn html_in_a_descriptions_label_cannot_name_another_site() {
+        let prepare = |md: &str| prepare_showing_html(md).expect("prepared");
+        for label in [
+            "<!-- https://paypal.com/login -->",
+            "<?https://paypal.com/login?>",
+            "Sign in at <a href=\"https://paypal.com/login\">",
+            "<x title=\"paypal.com/login\">",
+        ]
+        .iter()
+        .chain(POSING)
+        {
+            let out = prepare(&format!("[{label}](https://evil.example/)"));
+            assert!(link_dests(&out).is_empty(), "{label}: {out}");
+        }
+        // Harmless HTML leaves the link alone, and a label that loses its link keeps its words.
+        for md in [
+            "[<b>docs</b>](https://freenet.org/)",
+            "[a<br/>b](https://freenet.org/)",
+        ] {
+            assert_eq!(prepare(md), md);
+        }
+        let out = prepare("See [<name> docs](docs/x)");
+        assert!(link_dests(&out).is_empty(), "{out}");
+        assert!(out.contains("name"), "{out}");
     }
 
     // ---- Share links ----
