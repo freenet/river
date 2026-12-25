@@ -3,6 +3,7 @@
 //! mention chips, plain text for input too costly to parse, and links that only ever open
 //! over http(s).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -395,10 +396,11 @@ fn thematic(t: &str) -> bool {
 }
 
 /// The inline markdown of a description's first line, for the header's one line: the line
-/// without the block marker that opens it (`#`, `-`, `*`, `+`, `>`, `1.`), so a heading or a list
+/// without the block marker that opens it (`#`, `-`, `*`, `+`, `>`), so a heading or a list
 /// item shows its words with their links, and a line that starts with bold text is not taken
-/// for a list. `None` for a line that is itself a block (fence, table, html, image) or empty.
-pub fn header_inline(line: &str) -> Option<&str> {
+/// for a list. The number of a list item is text to the reader (`2025. godina`), so it stays,
+/// escaped. `None` for a line that is itself a block (fence, table, html, image) or empty.
+pub fn header_inline(line: &str) -> Option<Cow<'_, str>> {
     // Four spaces of indent make code, not prose. A tab reaches the fourth column too.
     let unindented = line.trim_start_matches(' ');
     if line.len() - unindented.len() >= 4 || unindented.starts_with('\t') {
@@ -413,15 +415,14 @@ pub fn header_inline(line: &str) -> Option<&str> {
         rest.strip_prefix([' ', '\t']).map(str::trim_start)
     }
     loop {
-        let next = if let Some(rest) = t.strip_prefix('#') {
-            after(rest.trim_start_matches('#'))
+        let next = if t.starts_with('#') {
+            let rest = t.trim_start_matches('#');
+            // Seven are no heading.
+            (t.len() - rest.len() <= 6).then(|| after(rest)).flatten()
         } else if let Some(rest) = t.strip_prefix('>') {
             Some(rest.trim_start())
         } else if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
             after(rest)
-        } else if t.starts_with(|c: char| c.is_ascii_digit()) {
-            let digits = t.trim_start_matches(|c: char| c.is_ascii_digit());
-            digits.strip_prefix(['.', ')']).and_then(after)
         } else {
             None
         };
@@ -439,7 +440,18 @@ pub fn header_inline(line: &str) -> Option<&str> {
         && !thematic(line)
         && !thematic(t)
         && !t.starts_with(['`', '~', '<', '|', '!']))
-    .then_some(t)
+    .then(|| {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = t.len() - rest.len();
+        // Markdown takes at most nine digits for a list number.
+        let numbered =
+            (1..=9).contains(&digits) && rest.strip_prefix(['.', ')']).and_then(after).is_some();
+        if numbered {
+            format!(r"{}\{rest}", &t[..digits]).into()
+        } else {
+            t.into()
+        }
+    })
 }
 
 fn prepare_rendered(src: &str, keep_breaks: bool) -> Option<Rc<str>> {
@@ -762,7 +774,7 @@ mod tests {
 
     #[test]
     fn only_a_plain_line_is_a_header_description() {
-        let ok = |s| header_inline(s);
+        let ok = |s| header_inline(s).map(|t| &*t.into_owned().leak());
         assert_eq!(ok("The **public** room"), Some("The **public** room"));
         assert_eq!(
             ok("**Welcome** to [x](https://a.b)"),
@@ -776,7 +788,11 @@ mod tests {
         assert_eq!(ok("# Title"), Some("Title"));
         assert_eq!(ok("- a [x](https://a.b)"), Some("a [x](https://a.b)"));
         assert_eq!(ok("> q"), Some("q"));
-        assert_eq!(ok("1. a"), Some("a"));
+        // A number is text, so it stays.
+        assert_eq!(ok("1. a"), Some(r"1\. a"));
+        assert_eq!(ok("> 24) 12. a"), Some(r"24\) 12. a"));
+        assert_eq!(ok("1234567890. a"), Some("1234567890. a"));
+        assert_eq!(ok("####### a"), Some("####### a"));
         assert_eq!(ok("-5 degrees"), Some("-5 degrees"));
         for no in [
             "```",

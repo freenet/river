@@ -1813,7 +1813,15 @@ fn drawn(rt: &Runtime<RiverApp>) -> String {
 #[test]
 fn an_indented_first_line_is_code_in_the_header() {
     let code = "**not bold** [a](https://freenet.org/only-here)";
-    for indent in ["    ", "\t", "  \t", "\n\n    ", "\r\n     ", " \n\t"] {
+    for indent in [
+        "    ",
+        "\t",
+        "  \t",
+        "\n\n    ",
+        "\r\n     ",
+        "\r    ",
+        " \n\t",
+    ] {
         let desc = format!("{indent}{code}");
         let rt = described(&desc, WINDOW_SIZE);
         assert!(drawn(&rt).contains(code), "{desc:?}");
@@ -1895,6 +1903,42 @@ fn a_description_markdown_leaves_out_is_shown_as_written() {
     ] {
         let rt = described(desc, WINDOW_SIZE);
         assert!(drawn(&rt).lines().any(|t| t == desc), "{desc:?}");
+    }
+}
+
+/// A block marker is dropped from the one line, but only one markdown reads as a marker, and never
+/// a number: a line may start with a year, a date or a telephone number.
+#[test]
+fn a_number_that_starts_a_description_is_shown() {
+    for desc in [
+        "1. Be kind",
+        "2025. godina",
+        "24. 12. 2025 Weihnachtsfeier",
+        "5551234567. call",
+        "7) seven",
+        "####### seven",
+    ] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(drawn(&rt).lines().any(|t| t == desc), "{desc:?}");
+        assert!(description_toggle(&rt).is_none(), "{desc:?}");
+    }
+    // Its links work.
+    let mut rt = described("1. Read [a](https://freenet.org/only-here)", WINDOW_SIZE);
+    press(&mut rt, "https://freenet.org/only-here");
+    assert_eq!(rt.take_url_requests(), ["https://freenet.org/only-here"]);
+}
+
+/// The words of code that opens with a blank line are on the one line that shows.
+#[test]
+fn the_words_of_several_lines_are_one_line() {
+    let costly = format!("\n\n    code\n{}", "[a] ".repeat(101));
+    for desc in ["```\n\ncode\nmore\n```", "`code`\rmore", costly.as_str()] {
+        let rt = described(desc, WINDOW_SIZE);
+        assert!(
+            drawn(&rt).lines().any(|t| t.starts_with("code ")),
+            "{desc:?}"
+        );
+        assert!(description_toggle(&rt).is_some(), "{desc:?}");
     }
 }
 

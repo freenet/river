@@ -219,7 +219,7 @@ fn description(chat: &Chat, room: &Room, heights: Heights, p: &Palette, k: &Kit)
     } else {
         let line = markdown::header_inline(first)
             .filter(|line| markdown::is_cheap(line))
-            .and_then(md);
+            .and_then(|line| md(&line));
         match line {
             Some(line) => (line, hides_text(desc, first, rest)),
             None => {
@@ -337,14 +337,15 @@ fn one_line(desc: &str) -> String {
         let words = markdown::images_to_text(desc);
         markdown::is_cheap(&words) && links::has_definitions(&words)
     };
+    let joined = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let words = if defines {
         String::new()
     } else {
-        markdown::strip(desc)
+        joined(&markdown::strip(desc))
     };
     // Nor does it draw words after an opening code fence, which may be all there is.
-    if words.trim().is_empty() {
-        desc.split_whitespace().collect::<Vec<_>>().join(" ")
+    if words.is_empty() {
+        joined(desc)
     } else {
         words
     }

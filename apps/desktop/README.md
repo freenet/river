@@ -227,7 +227,7 @@ Debug builds can render a screen headless, with no node and no window:
 cargo build -p river-desktop
 ./target/debug/river --list-scenes
 ./target/debug/river --snap out.png --scene chat
-./target/debug/river --snap narrow.png --scene chat-narrow --size 820x720
+./target/debug/river --snap narrow.png --scene chat-narrow --size 820x720 --settle
 ```
 
 Release builds do not include `--snap` or `--list-scenes`. If rendering fails because there is no
