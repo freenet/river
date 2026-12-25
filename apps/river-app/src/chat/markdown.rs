@@ -227,8 +227,9 @@ fn strip_with_uncached(text: &str, keep_html: bool) -> String {
 /// after it in parentheses, the address, as in the web UI. The address is left out when it
 /// names a scheme other than http(s) (`data:`, `javascript:`) or holds a hidden character,
 /// and inside a link label, where a second host would make `links::prepare` unlink the link.
-/// An image with no words left is `image`. Raw HTML (`<img>`) is never drawn by the widget,
-/// so needs nothing here. The words are escaped, so they read back as text and cannot open
+/// An image with no words left is `image`. Raw HTML (`<img>`) is never fetched or rendered
+/// as an image (messages omit it, and descriptions draw it literally as text), so it needs
+/// nothing here. The words are escaped, so they read back as text and cannot open
 /// markup. A reference image's definition stays in the text, and `links::prepare` shows any
 /// text with a definition as plain text.
 pub(super) fn images_to_text(src: &str) -> std::borrow::Cow<'_, str> {
@@ -346,13 +347,14 @@ fn keep_line_breaks(text: &str) -> String {
 /// scheme (`file:`, `javascript:`, an app's own handler); none of those is opened.
 pub fn openable(url: &str) -> bool {
     let u = url.trim();
-    u.len() > 8
-        && (u
-            .get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-            || u.get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case("https://")))
-        && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+    let is_http = u
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || u.get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    is_http
+        && !u.chars().any(super::links::is_unsafe_dest_char)
+        && !super::links::has_unsafe_dest_authority(u)
 }
 
 /// The mention kind named by a chip link, `None` for any other link. A chip is
@@ -629,6 +631,19 @@ mod tests {
             "https://freenet.org/",
             "http://127.0.0.1:7509/x",
             "HTTPS://A.B/c",
+            "https://example.com/\u{1F389}",
+            "https://en.wikipedia.org/wiki/\u{2192}",
+            "https://example.com/a\u{2122}b",
+            "https://fa.wikipedia.org/wiki/\u{0645}\u{06CC}\u{200C}\u{062E}",
+            "https://\u{30D0}\u{30FC}\u{30B8}\u{30E7}\u{30F3}2.jp/",
+            "https://\u{30D1}\u{30BD}\u{30B3}\u{30F3}123.jp/",
+            "https://note\u{30CE}\u{30FC}\u{30C8}.jp/",
+            "https://www.note\u{30CE}\u{30FC}\u{30C8}.jp/",
+            "https://shop.abc\u{30CE}\u{30FC}\u{30C8}.jp/a",
+            "https://emojipedia.org/\u{2764}\u{FE0F}",
+            "https://github.com/x/y#\u{2699}\u{FE0F}-setup",
+            "https://e.org/1\u{FE0F}\u{20E3}",
+            "https://ja.wikipedia.org/wiki/\u{845B}\u{E0100}",
         ] {
             assert!(openable(ok), "{ok}");
         }
@@ -640,6 +655,49 @@ mod tests {
             "https://a b/",
             "https://a\u{0}b/",
             "//evil.example/",
+            "https:///evil.example/",
+            "https://paypal.com@evil.example/",
+            "https://evil.example\\x",
+            "https://evil.example/\u{202E}a",
+            "https://evil.example/\u{200B}a",
+            "https://evil\u{200C}.example/a",
+            "https://evil\u{200D}.example/a",
+            "https://\u{1F600}.example/a",
+            "https://\u{24DF}aypal.com/",
+            "https://evil.example/\u{3164}a",
+            "https://paypal.com\u{2044}login.evil.example/",
+            "https://paypal.com\u{30CE}login.evil.example/",
+            "https://paypal.com\u{FF1F}login.evil.example/",
+            "https://paypal.com\u{FF03}login.evil.example/",
+            "https://paypal.com\u{FF20}evil.example/",
+            "https://paypal.com\u{FE6B}evil.example/",
+            "https://paypal.com\u{0338}login.evil.example/",
+            "https://paypal.com\u{31D2}login.evil.example/",
+            "https://paypal.com.\u{30CE}login.evil.example/",
+            "https://evil\u{FE0F}.example/",
+            "https://evil\u{20E3}.example/",
+            "https://:80/",
+            "https://./",
+            "https://www./",
+            "https://[::1",
+            "https://example.com]",
+            "https://paypal.com[evil.example/",
+            "https://paypal.com]evil.example/",
+            "https://[]/",
+            "https://[not-ipv6]/",
+            "https://:/",
+            "https://evil.example:/",
+            "https://evil.example:abc/",
+            "https://a:b:c/",
+            "https://\u{3002}/",
+            "https://www\u{FF0E}/",
+            "https://paypal.com%2Flogin.evil.example/",
+            "https://paypal.com%40evil.example/",
+            "https://t.me\u{30CE}\u{0430}ccount.evil.example/",
+            "https://t.me\u{30CE}\u{30ED}\u{30B0}.evil.example/",
+            "https://\u{0440}\u{0430}ypal.com/login",
+            "https://paypal.com\u{0294}login.evil.example/",
+            "https://paypal.com\u{02D0}login.evil.example/",
             "freenet:abc",
             "",
         ] {

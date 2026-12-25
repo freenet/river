@@ -964,6 +964,70 @@ fn the_rail_badges_add_up_to_the_unread_total_even_for_the_open_thread() {
 }
 
 #[test]
+fn dm_thread_unlinks_spoofed_links_and_keeps_honest_links_clickable() {
+    let mut f = Fixture::new();
+    f.compose(
+        PEER,
+        ME,
+        T0,
+        b"check [https://paypal.com/login](https://evil.example/)",
+    );
+    f.compose(
+        PEER,
+        ME,
+        T0 + 60,
+        b"read [Freenet docs](https://freenet.org/docs)",
+    );
+    let mut rt = app();
+    give(&mut rt, f.snapshot(true));
+    press(&mut rt, &row_key());
+
+    let right_click_text = |rt: &mut Runtime<RiverApp>, needle: &str| {
+        let thread_box = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("dm-thread"))
+            .expect("dm-thread box")
+            .rect;
+        let el = rt
+            .elements()
+            .into_iter()
+            .rfind(|e| {
+                e.text.as_deref().is_some_and(|t| t.contains(needle))
+                    && e.rect[0] >= thread_box[0] - 1.0
+                    && e.rect[1] >= thread_box[1] - 1.0
+                    && e.rect[1] < thread_box[1] + thread_box[3]
+                    && e.rect[2] > 10.0
+                    && e.rect[3] > 6.0
+            })
+            .unwrap_or_else(|| panic!("rendered DM text containing {needle:?}"));
+        let (x, y) = (el.rect[0] + el.rect[2] / 2.0, el.rect[1] + el.rect[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+
+    right_click_text(&mut rt, "Freenet docs");
+    assert_eq!(
+        rt.state.chat.link_menu.as_ref().map(|(u, _)| u.as_str()),
+        Some("https://freenet.org/docs"),
+        "honest link in DM thread opens link_menu"
+    );
+    esc(&mut rt);
+    assert!(rt.state.chat.link_menu.is_none());
+
+    right_click_text(&mut rt, "https://paypal.com/login");
+    assert!(
+        rt.state.chat.link_menu.is_none(),
+        "spoofed link in DM thread must be unlinked"
+    );
+}
+
+#[test]
 fn escape_with_a_link_menu_open_in_a_thread_closes_only_the_menu() {
     let mut rt = app();
     give(&mut rt, conversation().snapshot(true));
