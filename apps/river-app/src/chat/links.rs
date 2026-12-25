@@ -28,10 +28,25 @@
 //! label check is copied verbatim (`visual_fold.rs`, with a drift test). A change to a rule
 //! belongs in the web file and here in the same commit.
 //!
-//! Deliberately STRICTER than the web UI (which leaves these links live): a label that names a
-//! contract, a `freenet:` id, or a URL on another host than its destination, for a destination
-//! that is not on the node, is unlinked; a text with any link reference definition, or whose
-//! output reads back as different links than `prepare` wrote, is shown as plain text.
+//! Deliberately STRICTER than the web UI (which leaves these links live): a non-bare label (or
+//! title) that names a contract, a `freenet:` id, or another host than its destination (via a
+//! scheme, `//`, `www.`, schemeless `host.tld/path`, or `host.tld?query` / `host.tld#frag` for
+//! web TLDs, including over a node contract unless the label's URL opens that same contract) is
+//! unlinked; a link or pasted URL carrying an empty or malformed host (stray brackets, bad port,
+//! percent-escape, or empty IDNA-dot authority), mixed Latin+Cyrillic/Greek script inside a single
+//! host label, userinfo, a lookalike authority delimiter, or a hidden/format/control character in
+//! its destination is unlinked (or shown as code); a bare URL immediately after an odd run of
+//! backslashes is left as plain text; and a text with any link reference definition, or whose
+//! output reads back with different link destinations or labels than `prepare` wrote, is shown as
+//! plain text.
+//!
+//! Known intentional limits and trade-offs: bare host words without a scheme or path
+//! (`paypal.com`, `paypal.com:443`, `Node.js`), host segments after a single `/`
+//! (`/River.app/Contents`, `Login/paypal.com/login`), schemeless non-ASCII-TLD prose
+//! (`пример.рф/login`), and whole-script homoglyph hosts whose label equals the destination
+//! (e.g. all-Cyrillic `раураӏ.com`) remain live by design. Conversely, some honest labels such as
+//! `ASP.NET#routing`, `Socket.IO#emit`, `5.10.0.1/amd64`, and narrow-space-separated
+//! `https://example.com\u{202F}docs` are unlinked as accepted false positives.
 //!
 //! What differs from the web UI because this renders markdown with another engine: the web
 //! rewrites the HTML it generated, this rewrites the markdown source (found with the parser's
@@ -86,21 +101,25 @@ pub fn prepare_showing_html(src: &str) -> Option<String> {
 
 fn prepare_with(src: &str, html_drawn: bool) -> Option<String> {
     let (edits, kept) = rewrites(src, html_drawn)?;
-    if edits.is_empty() && !src.contains('|') {
-        return Some(strip_label_format(src));
+    if edits.is_empty() && !src.contains('|') && !src.chars().any(is_stripped_label_format) {
+        return Some(src.to_owned());
     }
     // What the links in the output must be: the ones kept as written, and the ones the edits
-    // wrote (each edit parsed on its own).
+    // wrote (each edit parsed on its own), matched by destination, visible label, non-HTML text,
+    // link title, and nested image titles.
     let mut expected = kept;
     for e in &edits {
-        expected.extend(link_dests(&e.text));
+        for summary in link_summaries(&e.text, html_drawn) {
+            expected.push(summary.strip_format());
+        }
     }
     expected.sort();
     let out = strip_label_format(&apply(src, edits)?);
     // The output is parsed again, as the widget will. Text that reads differently next to what
-    // we wrote around it (a `[label](<dest>)` right after a `]` becoming a reference link, a
-    // definition turning a shortcut into a link) shows up as a link we did not write.
-    let mut got = link_dests(&out);
+    // we wrote around it (a `[label](<dest>)` right after a `]` or `\` becoming a reference
+    // link or pulling earlier words into its label, a definition turning a shortcut into a
+    // link) shows up as a different link or label than we wrote.
+    let mut got = link_summaries(&out, html_drawn);
     got.sort();
     (got == expected && !has_definitions(&out) && !has_table_like_paragraph(&out)).then_some(out)
 }
@@ -120,13 +139,24 @@ fn has_table_like_paragraph(md: &str) -> bool {
         .any(|r| md[r.clone()].lines().any(starts_like_table_row))
 }
 
-/// `md` without the control and format characters (bidi overrides, zero-width spaces) inside
-/// its links, so a label cannot be drawn reordered or hidden. The web UI's sanitiser drops them
-/// from the whole rendered text; here only links are touched, which leaves the joiners of emoji
-/// sequences elsewhere alone. Destinations are checked on their own, so only labels change.
+/// Control and format characters stripped from link labels (bidi overrides, zero-width spaces,
+/// soft hyphens), excluding whitespace formatting (`\n`, `\r`, `\t`).
+fn is_stripped_label_format(c: char) -> bool {
+    is_format_or_control(c) && !matches!(c, '\n' | '\r' | '\t')
+}
+
+fn strip_label_text_format(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_stripped_label_format(c))
+        .collect()
+}
+
+/// `md` without raw control and format characters inside its links, as a belt-and-suspenders pass
+/// alongside [`rewrite_link`] (which also strips entity-encoded format characters from labels).
+/// The web UI's sanitiser drops them from the whole rendered text; here only links are touched,
+/// which leaves the joiners of emoji sequences elsewhere alone.
 fn strip_label_format(md: &str) -> String {
-    let bad = |c: char| is_format_or_control(c) && !matches!(c, '\n' | '\r' | '\t');
-    if !md.chars().any(bad) {
+    if !md.chars().any(is_stripped_label_format) {
         return md.to_owned();
     }
     let ranges: Vec<std::ops::Range<usize>> = Parser::new_ext(md, options())
@@ -135,21 +165,90 @@ fn strip_label_format(md: &str) -> String {
         .collect();
     let mut out = String::with_capacity(md.len());
     for (i, c) in md.char_indices() {
-        if !(bad(c) && ranges.iter().any(|r| r.contains(&i))) {
+        if !(is_stripped_label_format(c) && ranges.iter().any(|r| r.contains(&i))) {
             out.push(c);
         }
     }
     out
 }
 
-/// The destination of every link in `md`.
-fn link_dests(md: &str) -> Vec<String> {
-    Parser::new_ext(md, options())
-        .filter_map(|ev| match ev {
-            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
-            _ => None,
-        })
-        .collect()
+/// Per-link attributes verified by [`prepare_with`] across round-trip re-parsing in both message
+/// (`html_drawn = false`) and description (`html_drawn = true`) modes.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LinkSummary {
+    dest: String,
+    label: String,
+    without_html: String,
+    title: String,
+    img_titles: Vec<String>,
+}
+
+impl LinkSummary {
+    fn strip_format(self) -> Self {
+        Self {
+            dest: self.dest,
+            label: strip_label_text_format(&self.label),
+            without_html: strip_label_text_format(&self.without_html),
+            title: strip_label_text_format(&self.title),
+            img_titles: self
+                .img_titles
+                .into_iter()
+                .map(|t| strip_label_text_format(&t))
+                .collect(),
+        }
+    }
+}
+
+/// [`LinkSummary`] for every link in `md`, collecting labels and titles the same way
+/// [`Link::child`] does so the round-trip check catches any shift in destination, visible text,
+/// inline-HTML boundaries, link title, or nested image titles.
+fn link_summaries(md: &str, html_drawn: bool) -> Vec<LinkSummary> {
+    let mut out = Vec::new();
+    let mut stack: Vec<LinkSummary> = Vec::new();
+    for ev in Parser::new_ext(md, options()) {
+        match ev {
+            Event::Start(Tag::Link {
+                dest_url, title, ..
+            }) => {
+                stack.push(LinkSummary {
+                    dest: dest_url.into_string(),
+                    label: String::new(),
+                    without_html: String::new(),
+                    title: title.into_string(),
+                    img_titles: Vec::new(),
+                });
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some(done) = stack.pop() {
+                    out.push(done);
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                for s in &mut stack {
+                    s.label.push_str(&t);
+                    s.without_html.push_str(&t);
+                }
+            }
+            Event::InlineHtml(t) if html_drawn => {
+                for s in &mut stack {
+                    s.label.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                for s in &mut stack {
+                    s.label.push('\n');
+                    s.without_html.push('\n');
+                }
+            }
+            Event::Start(Tag::Image { title, .. }) if !title.is_empty() => {
+                for s in &mut stack {
+                    s.img_titles.push(title.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Whether `md` has a link reference definition (`[label]: dest`), which can turn any
@@ -212,8 +311,10 @@ struct Link {
     img_titles: Vec<String>,
     /// Whether another link (an autolink) sits inside the label.
     nested: bool,
-    /// Destinations of the links inside the label.
-    inner_dests: Vec<String>,
+    /// `LinkSummary` entries for links nested inside the label.
+    inner_links: Vec<LinkSummary>,
+    /// Open nested links while collecting children.
+    inner_stack: Vec<LinkSummary>,
 }
 
 impl Link {
@@ -237,7 +338,8 @@ impl Link {
             label_end: 0,
             img_titles: Vec::new(),
             nested: false,
-            inner_dests: Vec::new(),
+            inner_links: Vec::new(),
+            inner_stack: Vec::new(),
         }
     }
 
@@ -245,29 +347,64 @@ impl Link {
         self.label_start = Some(self.label_start.map_or(range.start, |s| s.min(range.start)));
         self.label_end = self.label_end.max(range.end);
         match ev {
-            Event::Text(t) => self.text.push_str(t),
+            Event::Text(t) => {
+                self.text.push_str(t);
+                for s in &mut self.inner_stack {
+                    s.label.push_str(t);
+                    s.without_html.push_str(t);
+                }
+            }
             Event::Code(t) => {
                 self.text.push_str(t);
+                for s in &mut self.inner_stack {
+                    s.label.push_str(t);
+                    s.without_html.push_str(t);
+                }
                 self.plain_only = false;
             }
             Event::InlineHtml(t) if self.html_drawn => {
                 let start = self.text.len();
                 self.text.push_str(t);
                 self.html.push(start..self.text.len());
+                for s in &mut self.inner_stack {
+                    s.label.push_str(t);
+                }
                 self.plain_only = false;
             }
             Event::SoftBreak | Event::HardBreak => {
                 self.text.push('\n');
+                for s in &mut self.inner_stack {
+                    s.label.push('\n');
+                    s.without_html.push('\n');
+                }
                 self.plain_only = false;
             }
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                self.inner_dests.push(dest_url.to_string());
+            Event::Start(Tag::Link {
+                dest_url, title, ..
+            }) => {
+                self.inner_stack.push(LinkSummary {
+                    dest: dest_url.to_string(),
+                    label: String::new(),
+                    without_html: String::new(),
+                    title: title.to_string(),
+                    img_titles: Vec::new(),
+                });
                 self.nested = true;
+                self.plain_only = false;
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some(done) = self.inner_stack.pop() {
+                    self.inner_links.push(done);
+                }
                 self.plain_only = false;
             }
             Event::Start(Tag::Image { title, .. }) => {
                 if !title.is_empty() {
-                    self.img_titles.push(title.to_string());
+                    let t = title.to_string();
+                    for s in &mut self.inner_stack {
+                        s.img_titles.push(t.clone());
+                    }
+                    self.img_titles.push(t);
                 }
                 self.plain_only = false;
             }
@@ -291,10 +428,10 @@ impl Link {
     }
 }
 
-/// The edits `prepare` makes and the destinations of the links it leaves as written, `None`
+/// The edits `prepare` makes and the `LinkSummary` list of the links it leaves as written, `None`
 /// when there are more than [`MAX_REWRITES`] edits or the text has a reference definition
 /// (chat messages have none in practice, and one can redirect any `[bracketed]` text).
-fn rewrites(src: &str, html_drawn: bool) -> Option<(Vec<Edit>, Vec<String>)> {
+fn rewrites(src: &str, html_drawn: bool) -> Option<(Vec<Edit>, Vec<LinkSummary>)> {
     let lower = src.to_ascii_lowercase();
     if !src.contains(['[', '<'])
         && !lower.contains("freenet:")
@@ -307,7 +444,7 @@ fn rewrites(src: &str, html_drawn: bool) -> Option<(Vec<Edit>, Vec<String>)> {
         return None;
     }
     let mut edits = Vec::new();
-    let mut kept: Vec<String> = Vec::new();
+    let mut kept: Vec<LinkSummary> = Vec::new();
     let ticks = longest_backtick_run(src);
     // Source ranges of text rendered as plain prose: not code, not inside a link or an image.
     let mut prose: Vec<(usize, usize)> = Vec::new();
@@ -334,8 +471,22 @@ fn rewrites(src: &str, html_drawn: bool) -> Option<(Vec<Edit>, Vec<String>)> {
                         text,
                     }),
                     None => {
-                        kept.push(done.dest.clone());
-                        kept.extend(done.inner_dests.iter().cloned());
+                        let without_html = done
+                            .text_without_html()
+                            .unwrap_or_else(|| done.text.clone());
+                        kept.push(
+                            LinkSummary {
+                                dest: done.dest,
+                                label: done.text,
+                                without_html,
+                                title: done.title,
+                                img_titles: done.img_titles,
+                            }
+                            .strip_format(),
+                        );
+                        for inner in done.inner_links {
+                            kept.push(inner.strip_format());
+                        }
                     }
                 }
             } else {
@@ -416,13 +567,20 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
     }
     let label = l.text.as_str();
     // The label's markdown: its own source when that is safe to move (no backslash escapes to
-    // misread), else its text escaped.
-    let label_md = || match l.label_start {
-        Some(a) if l.kind != LinkType::Autolink && !l.nested => src
-            .get(a..l.label_end)
-            .filter(|s| !s.contains('\\') && !s.is_empty())
-            .map_or_else(|| escape_md(label), str::to_owned),
-        _ => escape_md(label),
+    // misread and no stripped format characters, including HTML entities like `&shy;` or
+    // `&#x202E;`), else its stripped text escaped.
+    let label_has_format = label.chars().any(is_stripped_label_format);
+    let label_md = || {
+        if label_has_format {
+            return escape_md(&strip_label_text_format(label));
+        }
+        match l.label_start {
+            Some(a) if l.kind != LinkType::Autolink && !l.nested => src
+                .get(a..l.label_end)
+                .filter(|s| !s.contains(['\\', '\n', '\r']) && !s.is_empty())
+                .map_or_else(|| escape_md(label), str::to_owned),
+            _ => escape_md(label),
+        }
     };
     // keep in sync with `finalize_anchors` (the share-link step): a share link as the label's
     // whole visible text opens that webapp on the reader's node; the hidden href is ignored.
@@ -432,11 +590,10 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
         return Some(link_md(&label_md(), &node_url(&target.local_path())));
     }
     // A destination a browser may read differently from how it is written (`\` is `/`), or
-    // that no link can have: never linked, so host and contract checks below can trust it.
-    if l.dest
-        .chars()
-        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
-    {
+    // that no link can have (empty/malformed authority like `https:///host` or `https://:80/`,
+    // userinfo like `https://a@b/`, lookalike authority delimiters, or hidden/format characters):
+    // never linked, so host and contract checks below can trust it.
+    if l.dest.chars().any(is_unsafe_dest_char) || has_unsafe_dest_authority(&l.dest) {
         return Some(unlinked_md(label));
     }
     if misleads(l, label) || l.text_without_html().is_some_and(|t| misleads(l, &t)) {
@@ -455,8 +612,21 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
     }
     if new_dest.is_none() && new_label.is_none() {
         // A link with another link in its label is flattened to one, so the inner one (any
-        // scheme) does not survive.
-        return l.nested.then(|| link_md(&escape_md(label), dest));
+        // scheme) does not survive. A label or title whose decoded text holds a stripped format
+        // character (raw or entity-encoded, such as `&shy;` or `&#x202E;`) is rewritten stripped
+        // so entities cannot reach the widget or fail the round-trip check.
+        // Raw format characters in titles are stripped by `strip_label_format` and verified by
+        // `LinkSummary` + `has_table_like_paragraph`; only entity-encoded format characters (which
+        // require `&` in the link source) need rewriting here so entities cannot bypass stripping.
+        let title_has_entity_format = (l.title.chars().any(is_stripped_label_format)
+            || l.img_titles
+                .iter()
+                .any(|t| t.chars().any(is_stripped_label_format)))
+            && src[l.range.clone()].contains('&');
+        if l.nested || label_has_format || title_has_entity_format {
+            return Some(link_md(&escape_md(&strip_label_text_format(label)), dest));
+        }
+        return None;
     }
     Some(link_md(&new_label.unwrap_or_else(label_md), dest))
 }
@@ -465,100 +635,2608 @@ fn rewrite_link(l: &Link, src: &str) -> Option<String> {
 fn misleads(l: &Link, label: &str) -> bool {
     // keep in sync with `finalize_anchors` (the node-destination step).
     let title = (!l.title.is_empty()).then_some(l.title.as_str());
+    let bare_same = l.dest == label || (label.contains('|') && l.dest == label.replace('|', "%7C"));
+    let bare_scheme = bare_same && has_scheme_and_authority(label);
+    let bare_www = starts_with_ci(label, "www.")
+        && l.dest.strip_prefix("http://").is_some_and(|rest| {
+            rest == label || (label.contains('|') && rest == label.replace('|', "%7C"))
+        });
     if let Some(dest_id) = node_destination(Some(&l.dest)) {
         // A pasted absolute URL (its text IS the href) shows where it goes, so its label is not
         // checked, unless its destination is unknown and something in it hides where it lands.
-        let bare = l.dest == label && has_scheme_and_authority(label);
-        if bare {
+        // For a known contract (`Some(id)`), a non-bare label or title must not name an external
+        // web host (only share/web-contract URLs for that same contract are allowed). For an
+        // unknown `Some(None)` destination (such as an external URL that merely contains
+        // `/contract/web/` in its query or fragment), check host mismatches against `&l.dest`.
+        let host_mismatch = |text: &str| match dest_id.as_deref() {
+            Some(id) => label_names_another_host_or_contract(text, None, Some(id)),
+            None => label_names_another_host(text, &l.dest),
+        };
+        if bare_scheme {
             (dest_id.is_none() && !plain_absolute_url(label))
                 || pasted_url_poses_before_its_path(label)
-                || title.is_some_and(|t| {
-                    label_contradicts_destination(t, None, &[], dest_id.clone())
-                        || label_rooms_contradict_destination(&[t], &l.dest)
-                })
+                || title
+                    .into_iter()
+                    .chain(l.img_titles.iter().map(String::as_str))
+                    .any(|t| {
+                        label_contradicts_destination(t, None, &[], dest_id.clone())
+                            || label_rooms_contradict_destination(&[t], &l.dest)
+                            || host_mismatch(t)
+                    })
         } else {
             let texts: Vec<&str> = std::iter::once(label)
                 .chain(title)
                 .chain(l.img_titles.iter().map(String::as_str))
                 .collect();
-            label_contradicts_destination(label, title, &l.img_titles, dest_id)
+            label_contradicts_destination(label, title, &l.img_titles, dest_id.clone())
                 || label_rooms_contradict_destination(&texts, &l.dest)
+                || texts.iter().any(|&t| host_mismatch(t))
         }
+    } else if bare_scheme || bare_www {
+        pasted_url_poses_before_its_path(&l.dest)
+            || title
+                .into_iter()
+                .chain(l.img_titles.iter().map(String::as_str))
+                .any(|t| {
+                    label_contradicts_destination(t, None, &[], None)
+                        || label_names_another_host(t, &l.dest)
+                })
     } else {
         // Stricter than the web UI, which leaves such a link live: a label that names a
         // contract (or a `freenet:` id) and a destination that is not on the node, as
         // `[freenet:<A>](https://evil.example/)` with the id mangled, or a node URL as the
         // label of an external page. Nothing here opens it on the node, so the label is a
         // claim nothing backs: show it as text.
-        !(l.dest == label && has_scheme_and_authority(label))
-            && (label_contradicts_destination(label, title, &l.img_titles, None)
-                || label_names_another_host(label, &l.dest))
+        label_contradicts_destination(label, title, &l.img_titles, None)
+            || std::iter::once(label)
+                .chain(title)
+                .chain(l.img_titles.iter().map(String::as_str))
+                .any(|t| label_names_another_host(t, &l.dest))
     }
 }
 
-/// Whether `label` names a host other than the host of `dest`, anywhere in its text:
-/// `https://…` or `www.…` (even glued to other text: `go:https://paypal.com`, `→https://…`),
-/// or a `host.tld/path` word (`paypal.com/login`). `[https://paypal.com/login](https://evil.example/)`
-/// is the case. Stricter than the web UI, which leaves such a link live. Only for a destination
-/// that is not on the node (the caller has checked). A word with no path and no scheme
-/// (`Node.js`, `v1.2`) names nothing.
-fn label_names_another_host(label: &str, dest: &str) -> bool {
-    let dest_host = host_of(dest);
-    let word_char = |c: char| c.is_ascii_alphanumeric() || ".-_/:@%?#=&~+".contains(c);
-    label.split(|c: char| !word_char(c)).any(|w| {
-        let w = w.trim_end_matches(['.', ',', ':', ';', '?', '!', '/']);
-        let has_scheme = w.contains("://");
-        let host = host_of(w);
-        let host_like = host
-            .as_deref()
-            .and_then(|h| h.rsplit_once('.'))
-            .is_some_and(|(_, tld)| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
-        let named = has_scheme
-            || starts_with_ci(w, "www.")
-            || (w.contains('/') && !w.starts_with('/') && host_like);
-        if !named {
+/// Fold enclosed (circled/squared) Latin letters to ASCII before symbol splitting so labels like
+/// `ⓟⓐⓨⓟⓐⓛ.com/login` are read as letters rather than word separators.
+fn fold_enclosed_alnum(c: char) -> Option<char> {
+    let cp = u32::from(c);
+    let offset = if (0x24B6..=0x24CF).contains(&cp) {
+        cp - 0x24B6
+    } else if (0x24D0..=0x24E9).contains(&cp) {
+        cp - 0x24D0
+    } else if (0x1F130..=0x1F149).contains(&cp) {
+        cp - 0x1F130
+    } else if (0x1F150..=0x1F169).contains(&cp) {
+        cp - 0x1F150
+    } else if (0x1F170..=0x1F189).contains(&cp) {
+        cp - 0x1F170
+    } else {
+        return None;
+    };
+    char::from_u32(u32::from(b'a') + offset)
+}
+
+/// Visible symbol blocks that `visual_fold::is_display_hidden` strips for nicknames (arrows,
+/// emoji, geometric shapes, dingbats, technical symbols), excluding enclosed Latin letters folded
+/// by [`fold_enclosed_alnum`]. In a link label these visually separate words
+/// (`click→www.paypal.com`, `see 👉example.com/docs`) rather than gluing them together.
+fn is_visible_symbol(c: char) -> bool {
+    if fold_enclosed_alnum(c).is_some() {
+        return false;
+    }
+    matches!(
+        u32::from(c),
+        0x00A9 | 0x00AE
+            | 0x203C | 0x2049
+            | 0x2122 | 0x2139
+            | 0x2190..=0x21FF
+            | 0x2300..=0x23FF
+            | 0x2460..=0x24FF
+            | 0x25A0..=0x27BF
+            | 0x2900..=0x297F
+            | 0x2B00..=0x2BFF
+            | 0x3030 | 0x303D | 0x3297 | 0x3299
+            | 0x066D | 0x06DE | 0xA673
+            | 0x10100..=0x101FC
+            | 0xFFED..=0xFFEE
+            | 0x1FB00..=0x1FBFF
+            | 0x1CC00..=0x1CEBF
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+/// Narrow spaces that draw as small gaps between words (`Sign in at www.paypal.com`,
+/// `see example.com/a`) but can also split URL punctuation or host tokens (`https: //paypal.com`,
+/// `w ww.paypal.com`).
+fn is_narrow_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2005}' | '\u{2006}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+    )
+}
+
+/// Blank filler glyphs and private-use code points that `visual_ascii` strips: checked both as
+/// word separators (`Visit⠀www.paypal.com`) and as dropped characters (`w⠀ww.paypal.com`).
+/// Kept in sync with the blank filler list in `visual_fold::is_display_hidden`.
+fn is_blank_glyph_or_pua(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x115F
+            | 0x1160
+            | 0x2800
+            | 0x3164
+            | 0xFFA0
+            | 0xE000..=0xF8FF
+            | 0xF0000..=0xFFFFD
+            | 0x100000..=0x10FFFD
+    )
+}
+
+/// Characters checked both as word separators and as dropped/collapsed characters in link labels:
+/// narrow spaces, blank/PUA glyphs, stripped control/format characters (including whitespace
+/// controls U+000B, U+000C, U+0085), and Unicode line/paragraph separators (U+2028, U+2029).
+fn is_collapsible_sep(c: char) -> bool {
+    is_narrow_space(c)
+        || is_blank_glyph_or_pua(c)
+        || is_stripped_label_format(c)
+        || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Unicode 15.0.0 `Me`/`Mn` combining marks (1998 code points in 343 sorted, non-overlapping
+/// ranges). Regenerate with Python `unicodedata` (`category(chr(cp)) in ('Mn', 'Me')`);
+/// `unicode_mark_tables_are_well_formed` guards ordering, disjointness, and counts.
+const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2),
+    (0x05C4, 0x05C5),
+    (0x05C7, 0x05C7),
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x0670, 0x0670),
+    (0x06D6, 0x06DC),
+    (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED),
+    (0x0711, 0x0711),
+    (0x0730, 0x074A),
+    (0x07A6, 0x07B0),
+    (0x07EB, 0x07F3),
+    (0x07FD, 0x07FD),
+    (0x0816, 0x0819),
+    (0x081B, 0x0823),
+    (0x0825, 0x0827),
+    (0x0829, 0x082D),
+    (0x0859, 0x085B),
+    (0x0898, 0x089F),
+    (0x08CA, 0x08E1),
+    (0x08E3, 0x0902),
+    (0x093A, 0x093A),
+    (0x093C, 0x093C),
+    (0x0941, 0x0948),
+    (0x094D, 0x094D),
+    (0x0951, 0x0957),
+    (0x0962, 0x0963),
+    (0x0981, 0x0981),
+    (0x09BC, 0x09BC),
+    (0x09C1, 0x09C4),
+    (0x09CD, 0x09CD),
+    (0x09E2, 0x09E3),
+    (0x09FE, 0x09FE),
+    (0x0A01, 0x0A02),
+    (0x0A3C, 0x0A3C),
+    (0x0A41, 0x0A42),
+    (0x0A47, 0x0A48),
+    (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51),
+    (0x0A70, 0x0A71),
+    (0x0A75, 0x0A75),
+    (0x0A81, 0x0A82),
+    (0x0ABC, 0x0ABC),
+    (0x0AC1, 0x0AC5),
+    (0x0AC7, 0x0AC8),
+    (0x0ACD, 0x0ACD),
+    (0x0AE2, 0x0AE3),
+    (0x0AFA, 0x0AFF),
+    (0x0B01, 0x0B01),
+    (0x0B3C, 0x0B3C),
+    (0x0B3F, 0x0B3F),
+    (0x0B41, 0x0B44),
+    (0x0B4D, 0x0B4D),
+    (0x0B55, 0x0B56),
+    (0x0B62, 0x0B63),
+    (0x0B82, 0x0B82),
+    (0x0BC0, 0x0BC0),
+    (0x0BCD, 0x0BCD),
+    (0x0C00, 0x0C00),
+    (0x0C04, 0x0C04),
+    (0x0C3C, 0x0C3C),
+    (0x0C3E, 0x0C40),
+    (0x0C46, 0x0C48),
+    (0x0C4A, 0x0C4D),
+    (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63),
+    (0x0C81, 0x0C81),
+    (0x0CBC, 0x0CBC),
+    (0x0CBF, 0x0CBF),
+    (0x0CC6, 0x0CC6),
+    (0x0CCC, 0x0CCD),
+    (0x0CE2, 0x0CE3),
+    (0x0D00, 0x0D01),
+    (0x0D3B, 0x0D3C),
+    (0x0D41, 0x0D44),
+    (0x0D4D, 0x0D4D),
+    (0x0D62, 0x0D63),
+    (0x0D81, 0x0D81),
+    (0x0DCA, 0x0DCA),
+    (0x0DD2, 0x0DD4),
+    (0x0DD6, 0x0DD6),
+    (0x0E31, 0x0E31),
+    (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E),
+    (0x0EB1, 0x0EB1),
+    (0x0EB4, 0x0EBC),
+    (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19),
+    (0x0F35, 0x0F35),
+    (0x0F37, 0x0F37),
+    (0x0F39, 0x0F39),
+    (0x0F71, 0x0F7E),
+    (0x0F80, 0x0F84),
+    (0x0F86, 0x0F87),
+    (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC),
+    (0x0FC6, 0x0FC6),
+    (0x102D, 0x1030),
+    (0x1032, 0x1037),
+    (0x1039, 0x103A),
+    (0x103D, 0x103E),
+    (0x1058, 0x1059),
+    (0x105E, 0x1060),
+    (0x1071, 0x1074),
+    (0x1082, 0x1082),
+    (0x1085, 0x1086),
+    (0x108D, 0x108D),
+    (0x109D, 0x109D),
+    (0x135D, 0x135F),
+    (0x1712, 0x1714),
+    (0x1732, 0x1733),
+    (0x1752, 0x1753),
+    (0x1772, 0x1773),
+    (0x17B4, 0x17B5),
+    (0x17B7, 0x17BD),
+    (0x17C6, 0x17C6),
+    (0x17C9, 0x17D3),
+    (0x17DD, 0x17DD),
+    (0x180B, 0x180D),
+    (0x180F, 0x180F),
+    (0x1885, 0x1886),
+    (0x18A9, 0x18A9),
+    (0x1920, 0x1922),
+    (0x1927, 0x1928),
+    (0x1932, 0x1932),
+    (0x1939, 0x193B),
+    (0x1A17, 0x1A18),
+    (0x1A1B, 0x1A1B),
+    (0x1A56, 0x1A56),
+    (0x1A58, 0x1A5E),
+    (0x1A60, 0x1A60),
+    (0x1A62, 0x1A62),
+    (0x1A65, 0x1A6C),
+    (0x1A73, 0x1A7C),
+    (0x1A7F, 0x1A7F),
+    (0x1AB0, 0x1ACE),
+    (0x1B00, 0x1B03),
+    (0x1B34, 0x1B34),
+    (0x1B36, 0x1B3A),
+    (0x1B3C, 0x1B3C),
+    (0x1B42, 0x1B42),
+    (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B81),
+    (0x1BA2, 0x1BA5),
+    (0x1BA8, 0x1BA9),
+    (0x1BAB, 0x1BAD),
+    (0x1BE6, 0x1BE6),
+    (0x1BE8, 0x1BE9),
+    (0x1BED, 0x1BED),
+    (0x1BEF, 0x1BF1),
+    (0x1C2C, 0x1C33),
+    (0x1C36, 0x1C37),
+    (0x1CD0, 0x1CD2),
+    (0x1CD4, 0x1CE0),
+    (0x1CE2, 0x1CE8),
+    (0x1CED, 0x1CED),
+    (0x1CF4, 0x1CF4),
+    (0x1CF8, 0x1CF9),
+    (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20F0),
+    (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F),
+    (0x2DE0, 0x2DFF),
+    (0x302A, 0x302D),
+    (0x3099, 0x309A),
+    (0xA66F, 0xA672),
+    (0xA674, 0xA67D),
+    (0xA69E, 0xA69F),
+    (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802),
+    (0xA806, 0xA806),
+    (0xA80B, 0xA80B),
+    (0xA825, 0xA826),
+    (0xA82C, 0xA82C),
+    (0xA8C4, 0xA8C5),
+    (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF),
+    (0xA926, 0xA92D),
+    (0xA947, 0xA951),
+    (0xA980, 0xA982),
+    (0xA9B3, 0xA9B3),
+    (0xA9B6, 0xA9B9),
+    (0xA9BC, 0xA9BD),
+    (0xA9E5, 0xA9E5),
+    (0xAA29, 0xAA2E),
+    (0xAA31, 0xAA32),
+    (0xAA35, 0xAA36),
+    (0xAA43, 0xAA43),
+    (0xAA4C, 0xAA4C),
+    (0xAA7C, 0xAA7C),
+    (0xAAB0, 0xAAB0),
+    (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8),
+    (0xAABE, 0xAABF),
+    (0xAAC1, 0xAAC1),
+    (0xAAEC, 0xAAED),
+    (0xAAF6, 0xAAF6),
+    (0xABE5, 0xABE5),
+    (0xABE8, 0xABE8),
+    (0xABED, 0xABED),
+    (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F),
+    (0x101FD, 0x101FD),
+    (0x102E0, 0x102E0),
+    (0x10376, 0x1037A),
+    (0x10A01, 0x10A03),
+    (0x10A05, 0x10A06),
+    (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A),
+    (0x10A3F, 0x10A3F),
+    (0x10AE5, 0x10AE6),
+    (0x10D24, 0x10D27),
+    (0x10EAB, 0x10EAC),
+    (0x10EFD, 0x10EFF),
+    (0x10F46, 0x10F50),
+    (0x10F82, 0x10F85),
+    (0x11001, 0x11001),
+    (0x11038, 0x11046),
+    (0x11070, 0x11070),
+    (0x11073, 0x11074),
+    (0x1107F, 0x11081),
+    (0x110B3, 0x110B6),
+    (0x110B9, 0x110BA),
+    (0x110C2, 0x110C2),
+    (0x11100, 0x11102),
+    (0x11127, 0x1112B),
+    (0x1112D, 0x11134),
+    (0x11173, 0x11173),
+    (0x11180, 0x11181),
+    (0x111B6, 0x111BE),
+    (0x111C9, 0x111CC),
+    (0x111CF, 0x111CF),
+    (0x1122F, 0x11231),
+    (0x11234, 0x11234),
+    (0x11236, 0x11237),
+    (0x1123E, 0x1123E),
+    (0x11241, 0x11241),
+    (0x112DF, 0x112DF),
+    (0x112E3, 0x112EA),
+    (0x11300, 0x11301),
+    (0x1133B, 0x1133C),
+    (0x11340, 0x11340),
+    (0x11366, 0x1136C),
+    (0x11370, 0x11374),
+    (0x11438, 0x1143F),
+    (0x11442, 0x11444),
+    (0x11446, 0x11446),
+    (0x1145E, 0x1145E),
+    (0x114B3, 0x114B8),
+    (0x114BA, 0x114BA),
+    (0x114BF, 0x114C0),
+    (0x114C2, 0x114C3),
+    (0x115B2, 0x115B5),
+    (0x115BC, 0x115BD),
+    (0x115BF, 0x115C0),
+    (0x115DC, 0x115DD),
+    (0x11633, 0x1163A),
+    (0x1163D, 0x1163D),
+    (0x1163F, 0x11640),
+    (0x116AB, 0x116AB),
+    (0x116AD, 0x116AD),
+    (0x116B0, 0x116B5),
+    (0x116B7, 0x116B7),
+    (0x1171D, 0x1171F),
+    (0x11722, 0x11725),
+    (0x11727, 0x1172B),
+    (0x1182F, 0x11837),
+    (0x11839, 0x1183A),
+    (0x1193B, 0x1193C),
+    (0x1193E, 0x1193E),
+    (0x11943, 0x11943),
+    (0x119D4, 0x119D7),
+    (0x119DA, 0x119DB),
+    (0x119E0, 0x119E0),
+    (0x11A01, 0x11A0A),
+    (0x11A33, 0x11A38),
+    (0x11A3B, 0x11A3E),
+    (0x11A47, 0x11A47),
+    (0x11A51, 0x11A56),
+    (0x11A59, 0x11A5B),
+    (0x11A8A, 0x11A96),
+    (0x11A98, 0x11A99),
+    (0x11C30, 0x11C36),
+    (0x11C38, 0x11C3D),
+    (0x11C3F, 0x11C3F),
+    (0x11C92, 0x11CA7),
+    (0x11CAA, 0x11CB0),
+    (0x11CB2, 0x11CB3),
+    (0x11CB5, 0x11CB6),
+    (0x11D31, 0x11D36),
+    (0x11D3A, 0x11D3A),
+    (0x11D3C, 0x11D3D),
+    (0x11D3F, 0x11D45),
+    (0x11D47, 0x11D47),
+    (0x11D90, 0x11D91),
+    (0x11D95, 0x11D95),
+    (0x11D97, 0x11D97),
+    (0x11EF3, 0x11EF4),
+    (0x11F00, 0x11F01),
+    (0x11F36, 0x11F3A),
+    (0x11F40, 0x11F40),
+    (0x11F42, 0x11F42),
+    (0x13440, 0x13440),
+    (0x13447, 0x13455),
+    (0x16AF0, 0x16AF4),
+    (0x16B30, 0x16B36),
+    (0x16F4F, 0x16F4F),
+    (0x16F8F, 0x16F92),
+    (0x16FE4, 0x16FE4),
+    (0x1BC9D, 0x1BC9E),
+    (0x1CF00, 0x1CF2D),
+    (0x1CF30, 0x1CF46),
+    (0x1D167, 0x1D169),
+    (0x1D17B, 0x1D182),
+    (0x1D185, 0x1D18B),
+    (0x1D1AA, 0x1D1AD),
+    (0x1D242, 0x1D244),
+    (0x1DA00, 0x1DA36),
+    (0x1DA3B, 0x1DA6C),
+    (0x1DA75, 0x1DA75),
+    (0x1DA84, 0x1DA84),
+    (0x1DA9B, 0x1DA9F),
+    (0x1DAA1, 0x1DAAF),
+    (0x1E000, 0x1E006),
+    (0x1E008, 0x1E018),
+    (0x1E01B, 0x1E021),
+    (0x1E023, 0x1E024),
+    (0x1E026, 0x1E02A),
+    (0x1E08F, 0x1E08F),
+    (0x1E130, 0x1E136),
+    (0x1E2AE, 0x1E2AE),
+    (0x1E2EC, 0x1E2EF),
+    (0x1E4EC, 0x1E4EF),
+    (0x1E8D0, 0x1E8D6),
+    (0x1E944, 0x1E94A),
+    (0xE0100, 0xE01EF),
+];
+
+/// Unicode 15.0.0 Mc (452 codepoints in 182 sorted ranges).
+const SPACING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0903, 0x0903),
+    (0x093B, 0x093B),
+    (0x093E, 0x0940),
+    (0x0949, 0x094C),
+    (0x094E, 0x094F),
+    (0x0982, 0x0983),
+    (0x09BE, 0x09C0),
+    (0x09C7, 0x09C8),
+    (0x09CB, 0x09CC),
+    (0x09D7, 0x09D7),
+    (0x0A03, 0x0A03),
+    (0x0A3E, 0x0A40),
+    (0x0A83, 0x0A83),
+    (0x0ABE, 0x0AC0),
+    (0x0AC9, 0x0AC9),
+    (0x0ACB, 0x0ACC),
+    (0x0B02, 0x0B03),
+    (0x0B3E, 0x0B3E),
+    (0x0B40, 0x0B40),
+    (0x0B47, 0x0B48),
+    (0x0B4B, 0x0B4C),
+    (0x0B57, 0x0B57),
+    (0x0BBE, 0x0BBF),
+    (0x0BC1, 0x0BC2),
+    (0x0BC6, 0x0BC8),
+    (0x0BCA, 0x0BCC),
+    (0x0BD7, 0x0BD7),
+    (0x0C01, 0x0C03),
+    (0x0C41, 0x0C44),
+    (0x0C82, 0x0C83),
+    (0x0CBE, 0x0CBE),
+    (0x0CC0, 0x0CC4),
+    (0x0CC7, 0x0CC8),
+    (0x0CCA, 0x0CCB),
+    (0x0CD5, 0x0CD6),
+    (0x0CF3, 0x0CF3),
+    (0x0D02, 0x0D03),
+    (0x0D3E, 0x0D40),
+    (0x0D46, 0x0D48),
+    (0x0D4A, 0x0D4C),
+    (0x0D57, 0x0D57),
+    (0x0D82, 0x0D83),
+    (0x0DCF, 0x0DD1),
+    (0x0DD8, 0x0DDF),
+    (0x0DF2, 0x0DF3),
+    (0x0F3E, 0x0F3F),
+    (0x0F7F, 0x0F7F),
+    (0x102B, 0x102C),
+    (0x1031, 0x1031),
+    (0x1038, 0x1038),
+    (0x103B, 0x103C),
+    (0x1056, 0x1057),
+    (0x1062, 0x1064),
+    (0x1067, 0x106D),
+    (0x1083, 0x1084),
+    (0x1087, 0x108C),
+    (0x108F, 0x108F),
+    (0x109A, 0x109C),
+    (0x1715, 0x1715),
+    (0x1734, 0x1734),
+    (0x17B6, 0x17B6),
+    (0x17BE, 0x17C5),
+    (0x17C7, 0x17C8),
+    (0x1923, 0x1926),
+    (0x1929, 0x192B),
+    (0x1930, 0x1931),
+    (0x1933, 0x1938),
+    (0x1A19, 0x1A1A),
+    (0x1A55, 0x1A55),
+    (0x1A57, 0x1A57),
+    (0x1A61, 0x1A61),
+    (0x1A63, 0x1A64),
+    (0x1A6D, 0x1A72),
+    (0x1B04, 0x1B04),
+    (0x1B35, 0x1B35),
+    (0x1B3B, 0x1B3B),
+    (0x1B3D, 0x1B41),
+    (0x1B43, 0x1B44),
+    (0x1B82, 0x1B82),
+    (0x1BA1, 0x1BA1),
+    (0x1BA6, 0x1BA7),
+    (0x1BAA, 0x1BAA),
+    (0x1BE7, 0x1BE7),
+    (0x1BEA, 0x1BEC),
+    (0x1BEE, 0x1BEE),
+    (0x1BF2, 0x1BF3),
+    (0x1C24, 0x1C2B),
+    (0x1C34, 0x1C35),
+    (0x1CE1, 0x1CE1),
+    (0x1CF7, 0x1CF7),
+    (0x302E, 0x302F),
+    (0xA823, 0xA824),
+    (0xA827, 0xA827),
+    (0xA880, 0xA881),
+    (0xA8B4, 0xA8C3),
+    (0xA952, 0xA953),
+    (0xA983, 0xA983),
+    (0xA9B4, 0xA9B5),
+    (0xA9BA, 0xA9BB),
+    (0xA9BE, 0xA9C0),
+    (0xAA2F, 0xAA30),
+    (0xAA33, 0xAA34),
+    (0xAA4D, 0xAA4D),
+    (0xAA7B, 0xAA7B),
+    (0xAA7D, 0xAA7D),
+    (0xAAEB, 0xAAEB),
+    (0xAAEE, 0xAAEF),
+    (0xAAF5, 0xAAF5),
+    (0xABE3, 0xABE4),
+    (0xABE6, 0xABE7),
+    (0xABE9, 0xABEA),
+    (0xABEC, 0xABEC),
+    (0x11000, 0x11000),
+    (0x11002, 0x11002),
+    (0x11082, 0x11082),
+    (0x110B0, 0x110B2),
+    (0x110B7, 0x110B8),
+    (0x1112C, 0x1112C),
+    (0x11145, 0x11146),
+    (0x11182, 0x11182),
+    (0x111B3, 0x111B5),
+    (0x111BF, 0x111C0),
+    (0x111CE, 0x111CE),
+    (0x1122C, 0x1122E),
+    (0x11232, 0x11233),
+    (0x11235, 0x11235),
+    (0x112E0, 0x112E2),
+    (0x11302, 0x11303),
+    (0x1133E, 0x1133F),
+    (0x11341, 0x11344),
+    (0x11347, 0x11348),
+    (0x1134B, 0x1134D),
+    (0x11357, 0x11357),
+    (0x11362, 0x11363),
+    (0x11435, 0x11437),
+    (0x11440, 0x11441),
+    (0x11445, 0x11445),
+    (0x114B0, 0x114B2),
+    (0x114B9, 0x114B9),
+    (0x114BB, 0x114BE),
+    (0x114C1, 0x114C1),
+    (0x115AF, 0x115B1),
+    (0x115B8, 0x115BB),
+    (0x115BE, 0x115BE),
+    (0x11630, 0x11632),
+    (0x1163B, 0x1163C),
+    (0x1163E, 0x1163E),
+    (0x116AC, 0x116AC),
+    (0x116AE, 0x116AF),
+    (0x116B6, 0x116B6),
+    (0x11720, 0x11721),
+    (0x11726, 0x11726),
+    (0x1182C, 0x1182E),
+    (0x11838, 0x11838),
+    (0x11930, 0x11935),
+    (0x11937, 0x11938),
+    (0x1193D, 0x1193D),
+    (0x11940, 0x11940),
+    (0x11942, 0x11942),
+    (0x119D1, 0x119D3),
+    (0x119DC, 0x119DF),
+    (0x119E4, 0x119E4),
+    (0x11A39, 0x11A39),
+    (0x11A57, 0x11A58),
+    (0x11A97, 0x11A97),
+    (0x11C2F, 0x11C2F),
+    (0x11C3E, 0x11C3E),
+    (0x11CA9, 0x11CA9),
+    (0x11CB1, 0x11CB1),
+    (0x11CB4, 0x11CB4),
+    (0x11D8A, 0x11D8E),
+    (0x11D93, 0x11D94),
+    (0x11D96, 0x11D96),
+    (0x11EF5, 0x11EF6),
+    (0x11F03, 0x11F03),
+    (0x11F34, 0x11F35),
+    (0x11F3E, 0x11F3F),
+    (0x11F41, 0x11F41),
+    (0x16F51, 0x16F87),
+    (0x16FF0, 0x16FF1),
+    (0x1D165, 0x1D166),
+    (0x1D16D, 0x1D172),
+];
+
+fn in_sorted_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Whether `c` is any Unicode non-spacing or enclosing combining mark (`Mn` or `Me`).
+fn is_unicode_combining_mark(c: char) -> bool {
+    !c.is_ascii() && in_sorted_ranges(u32::from(c), COMBINING_MARK_RANGES)
+}
+
+/// Whether `c` is a Unicode spacing combining mark (`Mc`, e.g. Indic vowel signs in IDN hosts).
+fn is_unicode_spacing_mark(c: char) -> bool {
+    !c.is_ascii() && in_sorted_ranges(u32::from(c), SPACING_MARK_RANGES)
+}
+
+/// CJK scripts that routinely glue prose directly onto ASCII URLs without spaces
+/// (`访问example.com/a`, `詳細はexample.jp/a`, `訪問www.paypal.com`).
+fn is_cjk_script(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x1100..=0x11FF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x323AF
+    )
+}
+
+/// Best-effort folding of common colon, slash, `@`, and dot lookalikes to ASCII URL punctuation.
+fn fold_url_punct(c: char) -> char {
+    match c {
+        '\u{02D0}' | '\u{02F8}' | '\u{0589}' | '\u{05C3}' | '\u{0903}' | '\u{0A83}'
+        | '\u{1361}' | '\u{1804}' | '\u{205A}' | '\u{2236}' | '\u{A4FD}' | '\u{A789}'
+        | '\u{FE13}' | '\u{FE30}' | '\u{FE55}' | '\u{FF1A}' => ':',
+        '\\' | '\u{0337}' | '\u{0338}' | '\u{1735}' | '\u{1736}' | '\u{2044}' | '\u{20E5}'
+        | '\u{2215}' | '\u{2216}' | '\u{29F5}' | '\u{29F8}' | '\u{29F9}' | '\u{2571}'
+        | '\u{2572}' | '\u{27CB}' | '\u{27CD}' | '\u{2AFB}' | '\u{2AFD}' | '\u{2E0D}'
+        | '\u{3033}' | '\u{2041}' | '\u{2CC6}' | '\u{31C0}' | '\u{31D2}' | '\u{31D3}'
+        | '\u{FE68}' | '\u{FF0F}' | '\u{FF3C}' | '\u{1D23A}' => '/',
+        '\u{FE6B}' | '\u{FF20}' => '@',
+        '\u{2024}' | '\u{3002}' | '\u{FE52}' | '\u{FF61}' | '\u{00B7}' | '\u{0387}'
+        | '\u{2027}' | '\u{2219}' | '\u{22C5}' | '\u{30FB}' | '\u{318D}' | '\u{A4F8}'
+        | '\u{06D4}' | '\u{0701}' | '\u{0702}' | '\u{A60E}' | '\u{A78F}' | '\u{FF0E}'
+        | '\u{FF65}' => '.',
+        other => other,
+    }
+}
+
+/// Whether `tail` (immediately after a CJK full stop `。`/`｡`) already begins with a complete URL
+/// (`http://`, `https://`, `www.`) or dotted host (`example.com/a`), rather than a bare TLD
+/// (`com/login`). Used to keep CJK prose like `詳細。example.com/a` and `已更新。https://example.com/a`
+/// from folding the sentence full stop into a subdomain dot while still catching `日本語。com/login`.
+fn tail_starts_with_complete_url_or_host(tail: &[char]) -> bool {
+    let prefix_ci = |pat: &str| {
+        tail.len() >= pat.len()
+            && tail
+                .iter()
+                .zip(pat.chars())
+                .all(|(&a, b)| fold_url_punct(a).to_ascii_lowercase() == b)
+    };
+    if prefix_ci("http://") || prefix_ci("https://") || prefix_ci("www.") {
+        return true;
+    }
+    if !tail.first().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut saw_dot = false;
+    // Bounded to the maximum DNS hostname length (253 chars) and stopped at the first non-host
+    // character so repeated `詳。a` stays linear time.
+    for &c in tail.iter().take(253) {
+        if !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            break;
+        }
+        if saw_dot && c.is_ascii_alphanumeric() {
+            return true;
+        }
+        if c == '.' {
+            saw_dot = true;
+        }
+    }
+    false
+}
+
+/// Apply [`fold_url_punct`] in linear time:
+/// - Double-slash operators (`⫽` U+2AFD, `᜶` U+1736) expand to `"//"`.
+/// - Indic visargas (`ः` U+0903, `ઃ` U+0A83) stay untouched inside non-ASCII words unless
+///   immediately followed by a slash, so honest Indic IDNs (`https://दुःख.भारत/a`) stay live while
+///   `httpsः//paypal.com` is caught.
+/// - A fullwidth colon (`：` U+FF1A) immediately followed by CJK text with no `@` ahead stays a
+///   sentence separator (`https://example.com：ログイン`) while `https：//paypal.com` and
+///   `https://evil.example：密码@paypal.com` still fold to `:`.
+/// - A CJK full stop (`。`/`｡`) between an ASCII host and CJK prose with no `/` or `@` ahead stays
+///   a sentence break (`https://example.com。詳細はこちら`, `www.example.com。詳しく`), while
+///   `https://evil.example。日本/login` and `//東京。日本/login` fold to `.`.
+/// - Outside an authority, a CJK full stop (`。`/`｡`) between a CJK character and a complete URL
+///   or dotted host (`已更新。https://example.com/a`, `詳細。example.com/a`) stays a sentence
+///   separator; other lookalike dots fold to `.` only when adjacent to ASCII alphanumerics so
+///   `你好。可以吗？点这里` and `新闻·科技/娱乐` stay live while `paypal。com/login` and
+///   `日本語。com/login` are caught.
+fn fold_url_punct_in_context(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    // Single backwards pass so lookaheads for CJK sentence breaks are O(1) per character.
+    let mut slash_before_ws = vec![false; n + 1];
+    let mut at_before_delim = vec![false; n + 1];
+    for i in (0..n).rev() {
+        let c = chars[i];
+        let f = fold_url_punct(c);
+        slash_before_ws[i] = if c.is_whitespace() {
+            false
+        } else if f == '/' {
+            true
+        } else {
+            slash_before_ws[i + 1]
+        };
+        at_before_delim[i] = if c.is_whitespace() || matches!(f, '/' | '?' | '#') {
+            false
+        } else if f == '@' {
+            true
+        } else {
+            at_before_delim[i + 1]
+        };
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_out_slash = false;
+    let mut prev_letter_scheme_slash = false;
+    let mut in_authority = false;
+    let mut seen_auth_char = false;
+    let mut seen_auth_dot = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '\u{2AFD}' | '\u{1736}' | '\u{20EB}') {
+            out.push_str("//");
+            in_authority = true;
+            seen_auth_char = false;
+            seen_auth_dot = false;
+            prev_out_slash = true;
+            prev_letter_scheme_slash = false;
+            continue;
+        }
+        let folded = fold_url_punct(c);
+        // Fold letter-class slash lookalikes (`ノ`, `ﾉ`, `丿`, `⼃`, `ソ`, `ン`, `〵`) in labels
+        // when they act as scheme double-slashes (`https:ノノpaypal.com`) or as host/path
+        // delimiters (`paypal.comノlogin`, `paypal.comノログ`, `paypal.com.ノlogin`), while
+        // keeping Japanese hosts and prose (`www.noteノート.jp`, `パソコン.jp`, `公式：ノート`)
+        // untouched.
+        if is_letter_slash_lookalike(c) {
+            let next_is_slash_like = chars
+                .get(i + 1)
+                .is_some_and(|&nx| fold_url_punct(nx) == '/' || is_letter_slash_lookalike(nx));
+            let scheme_slash =
+                (out.ends_with(':') && next_is_slash_like) || prev_letter_scheme_slash;
+            if scheme_slash {
+                if in_authority && seen_auth_char {
+                    in_authority = false;
+                    seen_auth_dot = false;
+                } else if prev_out_slash {
+                    in_authority = true;
+                    seen_auth_char = false;
+                    seen_auth_dot = false;
+                }
+                prev_letter_scheme_slash = out.ends_with(':');
+                prev_out_slash = true;
+                out.push('/');
+                continue;
+            }
+            let prev_ascii = i
+                .checked_sub(1)
+                .is_some_and(|p| chars[p].is_ascii_alphanumeric());
+            let next_ascii = chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            if (prev_ascii && next_ascii) || prefix_ends_with_ascii_web_host(&chars[..i]) {
+                if in_authority && seen_auth_char {
+                    in_authority = false;
+                    seen_auth_dot = false;
+                }
+                prev_out_slash = false;
+                prev_letter_scheme_slash = false;
+                out.push('\\');
+                continue;
+            }
+        }
+        prev_letter_scheme_slash = false;
+        // Keep Indic visarga inside Indic words unless followed by a slash (`httpsः//...`).
+        if matches!(c, '\u{0903}' | '\u{0A83}')
+            && i.checked_sub(1).is_some_and(|p| !chars[p].is_ascii())
+            && !chars
+                .get(i + 1)
+                .is_some_and(|&nx| fold_url_punct(nx) == '/')
+        {
+            prev_out_slash = false;
+            if in_authority {
+                seen_auth_char = true;
+            }
+            out.push(c);
+            continue;
+        }
+        // Keep fullwidth colon as a sentence separator before CJK prose when no `@` follows.
+        if c == '\u{FF1A}'
+            && chars.get(i + 1).is_some_and(|&nx| is_cjk_script(nx))
+            && !at_before_delim[i + 1]
+        {
+            prev_out_slash = false;
+            in_authority = false;
+            seen_auth_dot = false;
+            out.push(c);
+            continue;
+        }
+        // Fold fullwidth `?` / `#` only between ASCII host/query tokens so CJK prose
+        // (`example.com？详细`, `你好？点这里`) keeps its sentence punctuation.
+        if matches!(c, '\u{FF1F}' | '\u{FF03}') {
+            let between_ascii = i
+                .checked_sub(1)
+                .is_some_and(|p| chars[p].is_ascii_alphanumeric())
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|&nx| nx.is_ascii_alphanumeric() || matches!(nx, '/' | '='));
+            prev_out_slash = false;
+            if between_ascii {
+                in_authority = false;
+                seen_auth_dot = false;
+                out.push(if c == '\u{FF1F}' { '?' } else { '#' });
+            } else {
+                if in_authority {
+                    seen_auth_char = true;
+                }
+                out.push(c);
+            }
+            continue;
+        }
+        // Arabic-Indic zero (`٠`, `۰`) looks like a dot between ASCII host labels
+        // (`paypal٠com/login`) while staying untouched inside Arabic/Persian numbers (`١٠٢`).
+        if matches!(c, '\u{0660}' | '\u{06F0}')
+            && i.checked_sub(1)
+                .is_some_and(|p| chars[p].is_ascii_alphanumeric())
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+        {
+            prev_out_slash = false;
+            if in_authority {
+                seen_auth_char = true;
+                seen_auth_dot = true;
+            }
+            out.push('.');
+            continue;
+        }
+        if c != '.' && folded == '.' {
+            let is_idna_dot = matches!(c, '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+            let cjk_sentence_after_host = matches!(c, '\u{3002}' | '\u{FF61}')
+                && i.checked_sub(1).is_some_and(|p| {
+                    chars[p].is_ascii_alphanumeric()
+                        || (in_authority && seen_auth_dot && is_cjk_script(chars[p]))
+                })
+                && chars.get(i + 1).is_some_and(|&nx| is_cjk_script(nx))
+                && !slash_before_ws[i + 1]
+                && !at_before_delim[i + 1];
+            let fold_dot = if cjk_sentence_after_host {
+                false
+            } else if in_authority && is_idna_dot {
+                true
+            } else if matches!(c, '\u{3002}' | '\u{FF61}')
+                && i.checked_sub(1).is_some_and(|p| is_cjk_script(chars[p]))
+                && tail_starts_with_complete_url_or_host(&chars[i + 1..])
+            {
+                false
+            } else {
+                i.checked_sub(1)
+                    .is_some_and(|p| chars[p].is_ascii_alphanumeric())
+                    || chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+            };
+            prev_out_slash = false;
+            if cjk_sentence_after_host {
+                in_authority = false;
+                seen_auth_dot = false;
+            } else if in_authority {
+                seen_auth_char = true;
+                if fold_dot {
+                    seen_auth_dot = true;
+                }
+            }
+            out.push(if fold_dot { '.' } else { c });
+        } else if folded == '/' {
+            let next_is_slash = chars
+                .get(i + 1)
+                .is_some_and(|&nx| fold_url_punct(nx) == '/');
+            // Preserve literal `/` and scheme/double slashes as `/`; keep an isolated backslash
+            // or lookalike slash as `\` so it still delimits a preceding host (`paypal.com\login`)
+            // without granting the root-relative `/` exemption to a following host (`a\paypal.com/x`).
+            let emit_slash = c == '/' || prev_out_slash || out.ends_with(':') || next_is_slash;
+            if emit_slash {
+                if in_authority && seen_auth_char {
+                    in_authority = false;
+                    seen_auth_dot = false;
+                } else if prev_out_slash {
+                    in_authority = true;
+                    seen_auth_char = false;
+                    seen_auth_dot = false;
+                }
+                prev_out_slash = true;
+                out.push('/');
+            } else {
+                if in_authority && seen_auth_char {
+                    in_authority = false;
+                    seen_auth_dot = false;
+                }
+                prev_out_slash = false;
+                out.push('\\');
+            }
+        } else {
+            prev_out_slash = false;
+            if in_authority {
+                if matches!(folded, '?' | '#') || c.is_whitespace() {
+                    in_authority = false;
+                    seen_auth_dot = false;
+                } else {
+                    seen_auth_char = true;
+                    if folded == '.' {
+                        seen_auth_dot = true;
+                    }
+                }
+            }
+            out.push(folded);
+        }
+    }
+    out
+}
+
+/// Variation selectors (including emoji/text selectors U+FE0E/U+FE0F and ideographic variation
+/// selectors U+E0100..=U+E01EF) and combining enclosing keycap (U+20E3), allowed in URL
+/// paths/queries/fragments (e.g. `❤️`, `⚙️`, `1️⃣`, `葛󠄀`) and refused in authorities.
+fn is_path_variation_or_keycap(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FE00}'..='\u{FE0F}' | '\u{20E3}' | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Letter-class characters whose glyph resembles `/` (`ノ`, `ﾉ`, `丿`, `⼃`, `ソ`, `ン`, `〵`).
+fn is_letter_slash_lookalike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{30CE}' | '\u{FF89}' | '\u{4E3F}' | '\u{2F03}' | '\u{30BD}' | '\u{30F3}' | '\u{3035}'
+    )
+}
+
+/// True if `chars` ends with an ASCII dotted host whose last label is a recognized web TLD
+/// (ignoring a leading `www.` and a single trailing `.` or IDNA dot). Used to distinguish
+/// spoofed authorities/labels like `paypal.comノログ.evil.example` and `paypal.com.ノlogin`
+/// from legitimate Japanese hosts like `www.noteノート.jp`, `shop.abcノート.jp`, and
+/// `blog.panasonicソリューション.jp`.
+fn prefix_ends_with_ascii_web_host(chars: &[char]) -> bool {
+    let mut end = chars.len();
+    if end > 0 && matches!(chars[end - 1], '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 {
+        let c = chars[start - 1];
+        if c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
+        {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == end {
+        return false;
+    }
+    let mut cand = String::with_capacity(end - start);
+    for &c in &chars[start..end] {
+        if matches!(c, '\u{3002}' | '\u{FF0E}' | '\u{FF61}') {
+            cand.push('.');
+        } else {
+            cand.push(c);
+        }
+    }
+    let Some(host) = authority_host(&cand) else {
+        return false;
+    };
+    is_host_like(&host, false)
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| is_dest_authority_tld(tld))
+}
+
+/// Wider TLD set used only for checking whether an ASCII `host.tld` immediately precedes a
+/// katakana/CJK slash-lookalike or `?`-lookalike letter in a destination authority
+/// (`https://t.meノログ.evil.example/`). Unlike [`is_web_tld_for_anchor`], this never fires on
+/// `#frag` prose labels, so common short TLDs (`me`, `co`, `app`, `dev`, `to`, `cc`, ...) are safe
+/// to include without affecting Japanese IDNs like `www.noteノート.jp`.
+fn is_dest_authority_tld(tld: &str) -> bool {
+    is_web_tld_for_anchor(tld)
+        || matches!(
+            tld,
+            "me" | "co"
+                | "app"
+                | "dev"
+                | "sh"
+                | "cc"
+                | "to"
+                | "in"
+                | "it"
+                | "at"
+                | "no"
+                | "id"
+                | "us"
+                | "mx"
+                | "be"
+                | "online"
+                | "site"
+                | "shop"
+                | "store"
+                | "cloud"
+                | "tech"
+                | "live"
+                | "news"
+                | "link"
+                | "pro"
+                | "top"
+        )
+}
+
+/// True if any single dot-separated host label mixes Latin letters with Cyrillic or Greek letters
+/// (e.g. `раypal.com`, `paypal.cоm`), which is a UTS #39 confusable-script homoglyph while pure
+/// IDNs (`пример.рф`, `例子.中国`, `münchen.de`, `www.noteノート.jp`) remain allowed.
+fn has_mixed_confusable_script_label(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    host.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
+        .any(|label| {
+            let mut has_latin = false;
+            let mut has_cyrillic_or_greek = false;
+            for c in label.chars() {
+                let cp = u32::from(c);
+                if c.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+                    has_latin = true;
+                } else if matches!(
+                    cp,
+                    0x0370..=0x03FF
+                        | 0x1F00..=0x1FFF
+                        | 0x0400..=0x052F
+                        | 0x2DE0..=0x2DFF
+                        | 0xA640..=0xA69F
+                ) {
+                    has_cyrillic_or_greek = true;
+                }
+                if has_latin && has_cyrillic_or_greek {
+                    return true;
+                }
+            }
+            false
+        })
+}
+
+/// Characters refused anywhere in a clickable URL destination (`rewrite_link`,
+/// `markdown::openable`, `plain_link_target`, and `url_md`): backslashes, whitespace, controls,
+/// format/bidi overrides, and hidden/blank glyphs. Visible symbols (emoji, arrows, `™`), script
+/// joiners (ZWNJ/ZWJ), variation selectors (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`), and combining
+/// keycap (`U+20E3`) are allowed in paths/queries/fragments and refused only in the authority.
+pub(super) fn is_unsafe_dest_char(c: char) -> bool {
+    if matches!(c, '\u{200C}' | '\u{200D}') || is_path_variation_or_keycap(c) {
+        return false;
+    }
+    c == '\\'
+        || c.is_whitespace()
+        || c.is_control()
+        || is_format_or_control(c)
+        || (is_display_hidden(c) && !is_visible_symbol(c))
+}
+
+/// True if an authority contains a lookalike slash, `@`, fullwidth/small `?`/`#`, combining
+/// solidus, unexpected non-host symbol/punctuation, or a letter-class slash lookalike
+/// (`ノ`, `ﾉ`, `丿`, `⼃`, `ソ`, `ン`, `〵`) between ASCII alphanumerics or after a dotted ASCII
+/// web host (e.g. `https://paypal.com⁄login.evil.example/`,
+/// `https://paypal.comノlogin.evil.example/`, `https://paypal.comノログ.evil.example/`), while
+/// keeping Japanese IDNs such as `https://バージョン2.jp/`, `https://www.noteノート.jp/`, and
+/// `https://shop.abcノート.jp/a` live.
+fn authority_has_lookalike_delim(authority: &str) -> bool {
+    if has_mixed_confusable_script_label(authority) {
+        return true;
+    }
+    let chars: Vec<char> = authority.chars().collect();
+    let is_non_cjk_alnum = |x: char| x.is_alphanumeric() && !is_cjk_script(x);
+    for (i, &c) in chars.iter().enumerate() {
+        let f = fold_url_punct(c);
+        if (c != '/' && f == '/')
+            || (c != '@' && f == '@')
+            || (c != ':' && f == ':' && !matches!(c, '\u{0903}' | '\u{0A83}'))
+            || matches!(
+                c,
+                '\u{FF1F}'
+                    | '\u{FF03}'
+                    | '\u{FE56}'
+                    | '\u{FE5F}'
+                    | '\u{0337}'
+                    | '\u{0338}'
+                    | '\u{20E5}'
+                    | '\u{20EB}'
+            )
+        {
+            return true;
+        }
+        if is_letter_slash_lookalike(c)
+            || matches!(c, '\u{0294}' | '\u{0241}' | '\u{097D}' | '\u{A6EB}')
+        {
+            let prev_non_cjk = i.checked_sub(1).is_some_and(|p| is_non_cjk_alnum(chars[p]));
+            let next_non_cjk = chars.get(i + 1).is_some_and(|&n| is_non_cjk_alnum(n));
+            if (prev_non_cjk && next_non_cjk) || prefix_ends_with_ascii_web_host(&chars[..i]) {
+                return true;
+            }
+        }
+        let allowed_auth_char = c.is_alphanumeric()
+            || is_unicode_combining_mark(c)
+            || is_unicode_spacing_mark(c)
+            || matches!(
+                c,
+                '.' | '-'
+                    | '_'
+                    | ':'
+                    | '['
+                    | ']'
+                    | '\u{00B7}'
+                    | '\u{30FB}'
+                    | '\u{05F3}'
+                    | '\u{05F4}'
+                    | '\u{0375}'
+                    | '\u{3002}'
+                    | '\u{FF0E}'
+                    | '\u{FF61}'
+            );
+        if !allowed_auth_char {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if a destination URL with a `scheme://` prefix has an empty or malformed authority
+/// (`https:///host`, `https://?x`, `https://:80/`, `https://./`, `https://www./`, `https://[::1`),
+/// userinfo (`https://user@host/`), visible symbols, script joiners, or variation selectors in
+/// the authority, or a lookalike authority delimiter.
+pub(super) fn has_unsafe_dest_authority(dest: &str) -> bool {
+    let Some(sep) = leading_scheme_sep(dest) else {
+        return false;
+    };
+    let after_scheme = &dest[sep + 3..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| {
+            is_visible_symbol(c)
+                || matches!(c, '\u{200C}' | '\u{200D}')
+                || is_path_variation_or_keycap(c)
+        })
+        || authority_host(after_scheme).is_none()
+        || authority_has_lookalike_delim(authority)
+}
+
+/// Fold a single narrow-space/blank-free piece to its visual ASCII form (before lookalike
+/// punctuation folding): enclosed letters become ASCII, Unicode `Mn`/`Me` combining marks (except
+/// combining solidus overlays U+0337/U+0338) are dropped, and `visual_ascii` strips hidden
+/// characters and folds accents/homoglyphs.
+fn normalize_piece_visual(piece: &str) -> String {
+    let mut out = String::with_capacity(piece.len());
+    let mut buf = String::new();
+    let flush = |buf: &mut String, out: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&super::visual_fold::visual_ascii(buf));
+            buf.clear();
+        }
+    };
+    for c in piece.chars() {
+        if matches!(
+            c,
+            '\u{FF1A}'
+                | '\u{FF0E}'
+                | '\u{FF1F}'
+                | '\u{FF03}'
+                | '\u{0337}'
+                | '\u{0338}'
+                | '\u{20E5}'
+                | '\u{20EB}'
+        ) {
+            // Defer context-sensitive fullwidth `:`, `.`, `?`, `#` and combining solidus overlays
+            // to `fold_url_punct_in_context`.
+            flush(&mut buf, &mut out);
+            out.push(c);
+        } else if let Some(a) = fold_enclosed_alnum(c) {
+            buf.push(a);
+        } else if is_unicode_combining_mark(c) {
+            continue;
+        } else if c.is_whitespace() || is_visible_symbol(c) {
+            buf.push(' ');
+        } else {
+            buf.push(c);
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+/// Like [`normalize_piece_visual`] without folding non-ASCII letters to ASCII, so a non-ASCII
+/// letter glued before `www.` or `http:/` (`éwww.paypal.com`, `Этоwww.paypal.com`) still counts
+/// as a non-ASCII boundary.
+fn normalize_piece_preserving_scripts(piece: &str) -> String {
+    let mut out = String::with_capacity(piece.len());
+    for c in piece.chars() {
+        if matches!(c, '\u{0337}' | '\u{0338}' | '\u{20E5}' | '\u{20EB}') {
+            out.push(c);
+            continue;
+        }
+        if is_visible_symbol(c) {
+            out.push(' ');
+            continue;
+        }
+        if is_display_hidden(c)
+            || matches!(c, '\u{200C}' | '\u{200D}')
+            || is_unicode_combining_mark(c)
+        {
+            if c.is_whitespace() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_ipv4(host: &str) -> bool {
+    let mut parts = host.split('.');
+    let mut count = 0usize;
+    for part in &mut parts {
+        if part.parse::<u8>().is_err() {
             return false;
         }
-        // Userinfo (`https://paypal.com@evil.example/`) reads as another host.
-        let userinfo = w
-            .split_once("://")
-            .map_or(w, |(_, r)| r)
+        count += 1;
+    }
+    count == 4
+}
+
+/// Whether `tail` (after `/`) is a CIDR prefix length (`0..=32`) with no further path segments.
+fn is_cidr_tail(tail: &str) -> bool {
+    let prefix = tail.trim_end_matches(['.', ',', ':', ';', '?', '!']);
+    !prefix.is_empty() && prefix.parse::<u8>().is_ok_and(|n| n <= 32)
+}
+
+/// Common file and technology extensions that are not real DNS TLDs. Excluded from schemeless
+/// `name.ext/path` checks (`Next.js/`, `Node.js/Express`, `config.toml/settings`,
+/// `release.yml:build/test`) while real TLDs (`docs.rs/tokio`, `paypal.com/login`) remain checked.
+// Verified disjoint from the IANA root zone TLD list (1,437 entries) in December 2026.
+fn is_non_tld_file_ext(tld: &str) -> bool {
+    matches!(
+        tld,
+        "js" | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "txt"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "less"
+            | "xml"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "pdf"
+            | "csv"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "lock"
+            | "log"
+            | "diff"
+            | "patch"
+            | "wasm"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "tgz"
+            | "xz"
+            | "zst"
+            | "rar"
+            | "jar"
+            | "war"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "go"
+            | "rb"
+            | "php"
+            | "swift"
+            | "dart"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hs"
+            | "clj"
+            | "jl"
+            | "elm"
+            | "glsl"
+            | "wgsl"
+            | "cmake"
+            | "bash"
+            | "zsh"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "nix"
+            | "lua"
+            | "zig"
+            | "proto"
+            | "vue"
+            | "svelte"
+            | "ipynb"
+            | "gradle"
+            | "rst"
+            | "mdx"
+            | "graphql"
+            | "service"
+            | "exe"
+            | "dll"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "ipa"
+            | "iso"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "rtf"
+            | "odt"
+            | "pem"
+            | "crt"
+            | "sig"
+            | "asc"
+            | "bak"
+            | "tmp"
+            | "swp"
+            | "cs"
+    )
+}
+
+/// Recognizable web TLDs checked for slashless schemeless `host.tld?query` and `host.tld#fragment`
+/// (no scheme, `//`, `www.`, or `/` anywhere in the token). Using an allowlist keeps code/file/
+/// symbol references (`x.php#L10`, `main.tf#L3`, `Dockerfile.dev#L3`, `Array.prototype#map`,
+/// `System.in#read`, `this.name#x`, `Math.at?x`, `item.to#x`, `user.id#1`, `Foo.zip?download`)
+/// live while catching `paypal.com?login`, `paypal.com#login`, `bank.co.uk#signin`, and punycode
+/// TLDs. High-profile web TLDs like `net` and `io` are kept as an intentional trade-off (so e.g.
+/// `ASP.NET#routing` or `Socket.IO#emit` over an unrelated host are unlinked), while common
+/// English-word and identifier TLDs (`in`, `name`, `to`, `at`, `id`, `no`, `me`, `it`, `co`,
+/// `test`, `app`, etc.) are omitted when no `/` is present.
+fn is_web_tld_for_anchor(tld: &str) -> bool {
+    tld.starts_with("xn--")
+        || matches!(
+            tld,
+            "com"
+                | "org"
+                | "net"
+                | "edu"
+                | "gov"
+                | "mil"
+                | "int"
+                | "info"
+                | "biz"
+                | "xyz"
+                | "bank"
+                | "io"
+                | "ai"
+                | "tv"
+                | "gg"
+                | "ly"
+                | "icu"
+                | "vip"
+                | "onion"
+                | "example"
+                | "localhost"
+                | "uk"
+                | "de"
+                | "fr"
+                | "jp"
+                | "cn"
+                | "ru"
+                | "au"
+                | "ca"
+                | "nl"
+                | "eu"
+                | "ch"
+                | "se"
+                | "es"
+                | "br"
+                | "kr"
+                | "tw"
+                | "nz"
+                | "sg"
+                | "hk"
+                | "dk"
+                | "fi"
+                | "ie"
+                | "pt"
+                | "cz"
+                | "hu"
+                | "ro"
+                | "gr"
+                | "tr"
+                | "ua"
+                | "il"
+                | "za"
+                | "mx"
+                | "ar"
+                | "cl"
+                | "vn"
+                | "th"
+                | "ph"
+                | "pk"
+                | "ng"
+                | "eg"
+                | "sa"
+                | "ae"
+                | "sk"
+                | "si"
+                | "bg"
+                | "hr"
+                | "lt"
+                | "lv"
+                | "ee"
+                | "kz"
+        )
+}
+
+/// Whether `host` (lowercase, port, trailing dot and leading `www.` stripped) looks like a domain
+/// (including Unicode IDNs and punycode TLDs) or IPv4 host. When `allow_unicode_tld` is false
+/// (schemeless `host.tld/path` in prose), the TLD must be ASCII alphabetic or `xn--` punycode so
+/// non-Latin sentences like `Привет.Мир/да` stay live.
+fn is_host_like(host: &str, allow_unicode_tld: bool) -> bool {
+    if is_ipv4(host) {
+        return true;
+    }
+    let Some((name, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name.chars().all(|c| {
+            c.is_alphanumeric()
+                || is_unicode_spacing_mark(c)
+                || (allow_unicode_tld && is_unicode_combining_mark(c))
+                || matches!(c, '.' | '-' | '_')
+        })
+    {
+        return false;
+    }
+    let punycode_tld = tld.starts_with("xn--")
+        && tld.len() >= 6
+        && tld.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let alpha_tld = if allow_unicode_tld {
+        tld.chars()
+            .filter(|&c| !is_unicode_combining_mark(c) && !is_unicode_spacing_mark(c))
+            .count()
+            >= 2
+            && tld.chars().all(|c| {
+                c.is_alphabetic() || is_unicode_combining_mark(c) || is_unicode_spacing_mark(c)
+            })
+    } else {
+        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    punycode_tld || alpha_tld
+}
+
+/// Whether the authority at the start of `rest` (after any scheme or `//`) carries userinfo or
+/// names a host other than `dest_host`.
+fn authority_contradicts(rest: &str, dest_host: Option<&str>) -> bool {
+    let userinfo = rest
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|a| a.contains('@'));
+    let host = authority_host(rest);
+    userinfo || host.is_none() || host.as_deref() != dest_host
+}
+
+/// Whether `scheme` is a clean URL scheme token (ASCII letter followed by ASCII alphanumerics,
+/// `+`, or `-`). Dots, colons and `@` are rejected so a spoofed host prefix like
+/// `www.paypal.com://evil.example/` or `paypal.com:https://evil.example/` is never trusted.
+fn is_clean_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'))
+}
+
+fn leading_scheme_sep(s: &str) -> Option<usize> {
+    let first_delim = s.find(['/', '?', '#']).unwrap_or(s.len());
+    s.find("://")
+        .filter(|&i| i < first_delim && is_clean_scheme(&s[..i]))
+}
+
+/// True when `rest` (after `://` or `http:/`) starts with a non-empty authority rather than a
+/// bare scheme in prose (`Why https:// matters`).
+fn has_authority_after_scheme(rest: &str) -> bool {
+    !rest.split(['/', '?', '#']).next().unwrap_or("").is_empty()
+}
+
+/// Split `s` into URL-like tokens in linear time while keeping bracketed IPv6 literals
+/// immediately after `://` or `//` (`http://[::1]:7509`) attached to their scheme, and keeping
+/// RFC 3986 userinfo sub-delimiters (`!$'()*,;`) and CJK characters inside an authority span when
+/// `@` appears before the next whitespace or `/`/`?`/`#` (`https://evil.example;login@paypal.com`,
+/// `https://evil.example中@paypal.com`). When `split_cjk_ascii` is true, otherwise split at
+/// CJK↔ASCII alphanumeric boundaries so `访问example.com/a` and `訪問www.paypal.com` separate the
+/// CJK prose from the ASCII host.
+fn split_host_words(s: &str, split_cjk_ascii: bool, keep_combining: bool) -> Vec<&str> {
+    let is_word = |c: char| {
+        c.is_alphanumeric()
+            || is_unicode_spacing_mark(c)
+            || (keep_combining && is_unicode_combining_mark(c))
+            || ".-_/:\\@%?#=&~+".contains(c)
+    };
+    let is_userinfo_subdelim =
+        |c: char| matches!(c, '!' | '$' | '\'' | '(' | ')' | '*' | ',' | ';');
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut prev_char: Option<char> = None;
+    let mut in_ipv6 = false;
+    // Monotonic cache for O(N) lookup of whether `@` appears before the next whitespace/`/`/`?`/`#`.
+    let mut at_scan_end = 0usize;
+    let mut at_pos: Option<usize> = None;
+    let mut has_at_ahead = |idx: usize| -> bool {
+        if idx >= at_scan_end {
+            let mut found = None;
+            let mut end = s.len();
+            for (rel, ch) in s[idx..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#') {
+                    end = idx + rel;
+                    break;
+                }
+                if ch == '@' && found.is_none() {
+                    found = Some(idx + rel);
+                }
+            }
+            at_scan_end = end.max(idx + 1);
+            at_pos = found;
+        }
+        at_pos.is_some_and(|p| p > idx)
+    };
+    for (i, c) in s.char_indices() {
+        let keep = if in_ipv6 {
+            if c == ']' {
+                in_ipv6 = false;
+                true
+            } else {
+                c.is_ascii_hexdigit() || matches!(c, ':' | '.')
+            }
+        } else if c == '[' && start.is_some() && s[..i].ends_with("//") {
+            in_ipv6 = true;
+            true
+        } else if is_word(c) {
+            true
+        } else {
+            start.is_some() && is_userinfo_subdelim(c) && has_at_ahead(i)
+        };
+        if keep {
+            if split_cjk_ascii
+                && !in_ipv6
+                && let (Some(st), Some(prev)) = (start, prev_char)
+                && ((is_cjk_script(prev) && c.is_ascii_alphanumeric())
+                    || (prev.is_ascii_alphanumeric() && is_cjk_script(c)))
+                && !has_at_ahead(i)
+            {
+                words.push(&s[st..i]);
+                start = Some(i);
+            } else {
+                start.get_or_insert(i);
+            }
+            prev_char = Some(c);
+        } else {
+            if let Some(st) = start.take() {
+                in_ipv6 = false;
+                words.push(&s[st..i]);
+            }
+            prev_char = None;
+        }
+    }
+    if let Some(st) = start {
+        words.push(&s[st..]);
+    }
+    words
+}
+
+/// True if `w` as a whole starts with a URL, `git@<dest_host>:<repo>`, or `host/path` whose
+/// leading authority has no userinfo and matches `dest_host` (or, for a node contract destination,
+/// is a share or Freenet web-contract URL for `dest_contract_id`), so any query/redirect URL in
+/// its tail (such as `https://example.com/?next=https://other.example/`) is honest.
+fn word_starts_with_dest_host(
+    w: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    let s = w
+        .trim_end_matches(['.', ',', ':', ';', '?', '!'])
+        .trim_start_matches(['.', ',', ';', '!']);
+    if let Some(contract_id) = dest_contract_id {
+        let matches_contract = |cand: &str| {
+            parse_share_link(cand).is_some_and(|target| {
+                parse_freenet_web_url(&node_url(&target.local_path()))
+                    .is_some_and(|p| p.contract_id == contract_id)
+            }) || (parse_freenet_web_url(cand).is_some_and(|p| p.contract_id == contract_id)
+                && !pasted_url_poses_before_its_path(cand))
+        };
+        if matches_contract(s) {
+            return true;
+        }
+        // Accept schemeless share or gateway labels naming the same contract
+        // (`freenet.org/open#<id>`, `127.0.0.1:7509/v1/contract/web/<id>/`,
+        // `gw.example/v1/contract/web/<id>/`) when the authority is clean.
+        if leading_scheme_sep(s).is_none() && !s.starts_with(['/', '\\']) {
+            let with_scheme = format!("https://{s}");
+            if !has_unsafe_dest_authority(&with_scheme) && matches_contract(&with_scheme) {
+                return true;
+            }
+        }
+    }
+    let Some(dest_host) = dest_host else {
+        return false;
+    };
+    let matches_clean = |rest: &str| {
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !auth.contains('@') && authority_host(rest).as_deref() == Some(dest_host)
+    };
+    if let Some(sep) = leading_scheme_sep(s) {
+        let rest = s[sep + 3..].trim_start_matches('/');
+        return has_authority_after_scheme(rest) && matches_clean(rest);
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        let rest = rest.trim_start_matches('/');
+        return !rest.is_empty() && matches_clean(rest);
+    }
+    if starts_with_ci(s, "www.") {
+        return matches_clean(s);
+    }
+    if let Some(after_git) = s.strip_prefix("git@")
+        && let Some((host_part, path_part)) = after_git.split_once(':')
+        && !path_part.is_empty()
+        && !path_part.contains("//")
+        && !path_part.contains('@')
+        && path_part
             .split(['/', '?', '#'])
             .next()
-            .is_some_and(|a| a.contains('@'));
-        userinfo || host.is_none() || host != dest_host
+            .is_some_and(|seg| !seg.is_empty() && !seg.contains('.'))
+        && !host_part.contains(['/', '?', '#', '@'])
+        && authority_host(host_part)
+            .as_deref()
+            .is_some_and(|h| h == dest_host && is_host_like(h, true))
+    {
+        return true;
+    }
+    if let Some(delim) = s.find(['/', '?', '#'])
+        && delim > 0
+    {
+        let head = &s[..delim];
+        return !head.contains('@')
+            && authority_host(head)
+                .as_deref()
+                .is_some_and(|h| h == dest_host && is_host_like(h, true));
+    }
+    false
+}
+
+/// Whether a single token `w` names a host other than `dest_host` (or an external host over a node
+/// contract `dest_contract_id`), scanned in linear time.
+fn word_names_another_host(
+    w: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    // Keep trailing `/` so `paypal.com/` still counts as a host with a path.
+    let s = w.trim_end_matches(['.', ',', ':', ';', '?', '!']);
+    if s.is_empty() || word_starts_with_dest_host(s, dest_host, dest_contract_id) {
+        return false;
+    }
+
+    // 1. Any `://` anywhere in the token with a non-empty authority (`Login/https://paypal.com`,
+    //    `a?https://paypal.com`, `go:https://paypal.com`, `https:///paypal.com/login`).
+    for (pos, _) in s.match_indices("://") {
+        let rest = s[pos + 3..].trim_start_matches('/');
+        if has_authority_after_scheme(rest) && authority_contradicts(rest, dest_host) {
+            return true;
+        }
+    }
+
+    // 2. Single-slash `http:/host` or `https:/host` at a non-ASCII-alphanumeric boundary.
+    let lower = s.to_ascii_lowercase();
+    for pat in ["http:/", "https:/"] {
+        for (pos, _) in lower.match_indices(pat) {
+            let boundary = pos == 0
+                || !s[..pos]
+                    .chars()
+                    .next_back()
+                    .unwrap()
+                    .is_ascii_alphanumeric();
+            let rest = &s[pos + pat.len()..];
+            if boundary
+                && !rest.starts_with('/')
+                && has_authority_after_scheme(rest)
+                && authority_contradicts(rest, dest_host)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2b. Schemed without slashes (`https:paypal.com`, `http:www.paypal.com`) at a
+    //     non-ASCII-alphanumeric boundary when followed by a web host. Scan per `/`/`?`/`#`
+    //     segment in O(n): within a segment without `@`, only the last `http:`/`https:` can
+    //     precede a valid authority (an earlier one has a later `:http`/`:https` non-port); with
+    //     `@`, checking the first match before the last `@` and the last match after it covers all
+    //     userinfo and post-userinfo authorities in linear time.
+    let mut seg_offset = 0usize;
+    for seg in s.split(['/', '?', '#']) {
+        let seg_lower = &lower[seg_offset..seg_offset + seg.len()];
+        let check_at = |local_pos: usize, pat_len: usize| -> bool {
+            let abs_pos = seg_offset + local_pos;
+            let boundary = abs_pos == 0
+                || !s[..abs_pos]
+                    .chars()
+                    .next_back()
+                    .unwrap()
+                    .is_ascii_alphanumeric();
+            if !boundary {
+                return false;
+            }
+            let rest = &seg[local_pos + pat_len..];
+            let trimmed = rest.trim_start_matches(['.', '-', '_']);
+            if !trimmed.chars().next().is_some_and(char::is_alphanumeric) {
+                return false;
+            }
+            let named = starts_with_ci(trimmed, "www.")
+                || authority_host(trimmed).as_deref().is_some_and(|h| {
+                    is_host_like(h, false)
+                        && (is_ipv4(h)
+                            || h.rsplit_once('.')
+                                .is_some_and(|(_, tld)| is_web_tld_for_anchor(tld)))
+                });
+            named && authority_contradicts(trimmed, dest_host)
+        };
+        let last_at = seg.rfind('@');
+        if let Some(at_idx) = last_at {
+            // First boundary-valid match before `@` (captures `https:user@host`), plus last match
+            // after `@` (captures `user@https:host`). All boundary-valid matches before the last
+            // `@` share the exact same host after `@`, so checking the first valid one is O(n).
+            let before = &seg_lower[..at_idx];
+            for pat in ["https:", "http:"] {
+                for (p, _) in before.match_indices(pat) {
+                    let abs_pos = seg_offset + p;
+                    let boundary = abs_pos == 0
+                        || !s[..abs_pos]
+                            .chars()
+                            .next_back()
+                            .unwrap()
+                            .is_ascii_alphanumeric();
+                    if !boundary {
+                        continue;
+                    }
+                    let rest = &seg[p + pat.len()..];
+                    let trimmed = rest.trim_start_matches(['.', '-', '_']);
+                    if !trimmed.chars().next().is_some_and(char::is_alphanumeric) {
+                        continue;
+                    }
+                    if check_at(p, pat.len()) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            let after_start = at_idx + 1;
+            let after = &seg_lower[after_start..];
+            for pat in ["https:", "http:"] {
+                if let Some(p) = after.rfind(pat)
+                    && check_at(after_start + p, pat.len())
+                {
+                    return true;
+                }
+            }
+        } else {
+            for pat in ["https:", "http:"] {
+                if let Some(p) = seg_lower.rfind(pat)
+                    && check_at(p, pat.len())
+                {
+                    return true;
+                }
+            }
+        }
+        seg_offset += seg.len() + 1;
+    }
+
+    // 3. Any `www.` at a non-ASCII-alphanumeric boundary (`www.paypal.com`, `www..paypal.com`,
+    //    `?www.paypal.com`, `-www.paypal.com`, `Login/www.paypal.com`, `x?u=www.paypal.com`).
+    for (pos, _) in lower.match_indices("www.") {
+        let boundary = pos == 0
+            || !s[..pos]
+                .chars()
+                .next_back()
+                .unwrap()
+                .is_ascii_alphanumeric();
+        let rest = &s[pos..];
+        let after_www = rest[4..].trim_start_matches(['.', '-', '_']);
+        if boundary
+            && after_www.chars().next().is_some_and(char::is_alphanumeric)
+            && authority_contradicts(rest, dest_host)
+        {
+            return true;
+        }
+    }
+
+    // 4. Any protocol-relative `//host` (not part of `://`, e.g. `//paypal.com`, `//paypal.com-`,
+    //    `//.paypal.com/login`, `//paypal.com:login/x`, `//[::1]:7509/`, `Login//paypal.com/login`).
+    for (pos, _) in s.match_indices("//") {
+        if pos > 0 && s.as_bytes()[pos - 1] == b':' {
+            continue;
+        }
+        // Only check the start of each contiguous `/` run.
+        if pos > 0 && s.as_bytes()[pos - 1] == b'/' {
+            continue;
+        }
+        let rest = s[pos + 2..].trim_start_matches('/');
+        if rest.is_empty() {
+            continue;
+        }
+        let auth = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+        let host = authority_host(rest);
+        let auth_prefix = auth
+            .trim_start_matches(['.', '-', '_'])
+            .split([':', '=', '&', '~', '+', '%'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', '-', '_']);
+        let named = starts_with_ci(rest, "www.")
+            || auth.contains('@')
+            || host.as_deref().is_some_and(|h| {
+                is_host_like(h, true) || (h.starts_with('[') && h.ends_with(']') && h.contains(':'))
+            })
+            || authority_host(auth_prefix)
+                .as_deref()
+                .is_some_and(|h| is_host_like(h, true));
+        if named && authority_contradicts(rest, dest_host) {
+            return true;
+        }
+    }
+
+    // 5. Schemeless `host.tld/path`, `host.tld?query`, or `host.tld#frag` (including after
+    //    `?`, `#`, `=`, `&`, `+`, `~`, `%`, leading dots `...paypal.com/login`, or glued with `:`
+    //    like `go:paypal.com/login` or `paypal.com:login/x`). Single-pass over segments separated
+    //    by URL delimiters so work is linear in `s.len()`. Segments preceded by a single `/`
+    //    (root-relative or nested path components such as `/River.app/Contents` or
+    //    `Login/paypal.com/login`) are skipped by design. For `/` (or `?`/`#` with a later `/`),
+    //    non-TLD file extensions (`is_non_tld_file_ext`) are skipped; for slashless `?`/`#`, only
+    //    recognizable web TLDs (`is_web_tld_for_anchor`) are checked so code/file anchors
+    //    (`main.rs#L42`, `Dockerfile.dev#L3`, `Array.prototype#map`) stay live.
+    let bytes = s.as_bytes();
+    let last_slash = bytes.iter().rposition(|&b| matches!(b, b'/' | b'\\'));
+    let mut seg_start = 0usize;
+    let mut prev_delim: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !matches!(
+            b,
+            b'/' | b'\\' | b'?' | b'#' | b'=' | b'&' | b'+' | b'~' | b'%'
+        ) {
+            continue;
+        }
+        if prev_delim != Some(b'/') && i > seg_start && matches!(b, b'/' | b'\\' | b'?' | b'#') {
+            let head = &s[seg_start..i];
+            let rest_after = &s[i + 1..];
+            let has_slash = matches!(b, b'/' | b'\\') || last_slash.is_some_and(|p| p > i);
+            let check_single = |trimmed: &str| {
+                let Some(host) = authority_host(trimmed) else {
+                    return false;
+                };
+                if !is_host_like(&host, false) {
+                    return false;
+                }
+                if has_slash {
+                    if b == b'/'
+                        && is_ipv4(&host)
+                        && !trimmed.contains(':')
+                        && is_cidr_tail(rest_after)
+                    {
+                        return false;
+                    }
+                    if !is_ipv4(&host)
+                        && host
+                            .rsplit_once('.')
+                            .is_some_and(|(_, tld)| is_non_tld_file_ext(tld))
+                    {
+                        return false;
+                    }
+                } else if !is_ipv4(&host)
+                    && !host
+                        .rsplit_once('.')
+                        .is_some_and(|(_, tld)| is_web_tld_for_anchor(tld))
+                {
+                    return false;
+                }
+                // Keep same-host email+query labels (`me@example.com?subject=hi` over
+                // `https://example.com/`) live when the local part is not host-like.
+                if b == b'?'
+                    && !has_slash
+                    && let Some((user, after_at)) = trimmed.split_once('@')
+                    && !after_at.contains('@')
+                    && !user.contains('.')
+                    && authority_host(after_at).as_deref() == dest_host
+                {
+                    return false;
+                }
+                authority_contradicts(trimmed, dest_host)
+            };
+            let check_candidate = |cand: &str| {
+                // Strip any ellipsis / leading dots (`Continue...paypal.com/login`,
+                // `.paypal.com/login`) along with `_`, `-`, `@`. `.github/workflows/ci.yml` still
+                // stays live because `github` is not a web TLD.
+                let after_dots = cand.rsplit("..").next().unwrap_or(cand);
+                let trimmed = after_dots.trim_start_matches(['_', '-', '@', '.']);
+                if check_single(trimmed) {
+                    return true;
+                }
+                // Catch a separated or double-dotted web TLD before a path/query/fragment
+                // (`paypal .com/login`, `paypal..com/login`) while keeping dotfile paths
+                // (`.github/workflows/ci.yml`, `.config/river/settings.toml`) live.
+                if cand.starts_with('.') || cand.contains("..") {
+                    let bare_tld = after_dots
+                        .trim_start_matches('.')
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if is_web_tld_for_anchor(&bare_tld) {
+                        return true;
+                    }
+                }
+                // Also inspect host-like userinfo before `@` (`paypal.com@x:https://evil.example/`).
+                if trimmed.contains('@') {
+                    for part in trimmed.split('@') {
+                        let part = part
+                            .rsplit("..")
+                            .next()
+                            .unwrap_or(part)
+                            .trim_start_matches(['_', '-', '.']);
+                        if !part.is_empty() && check_single(part) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            if check_candidate(head) {
+                return true;
+            }
+            // If `head` has `:` that is not just a numeric port, check each colon-separated part
+            // (`go:paypal.com/login`, `paypal.com:login/x`), while `C:/Users/...` stays live.
+            // When `head` ends directly before `://` (`Click here.https://example.com/a`), strip a
+            // trailing `.http`/`.https` scheme token from the final segment so a sentence period
+            // before `https://` is not misread as a `.https` TLD, while `paypal.com.https://...`
+            // and `paypal.com:https://...` still check `paypal.com`.
+            if head.contains(':') {
+                let is_scheme_sep = b == b'/' && rest_after.starts_with('/') && head.ends_with(':');
+                let scan_head = if is_scheme_sep {
+                    &head[..head.len() - 1]
+                } else {
+                    head
+                };
+                let parts: Vec<&str> = scan_head.split(':').collect();
+                for (idx, &part) in parts.iter().enumerate() {
+                    let part = if is_scheme_sep && idx + 1 == parts.len() {
+                        let lower_part = part.to_ascii_lowercase();
+                        if lower_part.ends_with(".https") {
+                            &part[..part.len() - 6]
+                        } else if lower_part.ends_with(".http") {
+                            &part[..part.len() - 5]
+                        } else {
+                            part
+                        }
+                    } else {
+                        part
+                    };
+                    if !part.is_empty() && check_candidate(part) {
+                        return true;
+                    }
+                }
+            }
+        }
+        prev_delim = Some(b);
+        seg_start = i + 1;
+    }
+    false
+}
+
+/// True when a raw (unfolded) piece has no obfuscation characters that require visual folding,
+/// so an exact match against `dest_host` is trustworthy (keeping same-host IDN labels like
+/// `https://пример.рф/a`, `https://münchen.de/x`, `https://हिन्दी.भारत/a`, and
+/// `https://दुःख.भारत/a` live without letting a homoglyph destination match a Latin label).
+fn piece_is_clean_for_raw_match(
+    piece: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    if dest_host.is_none() && dest_contract_id.is_none() {
+        return false;
+    }
+    let dest_is_ascii = dest_host.is_none_or(str::is_ascii);
+    !piece.chars().any(|c| {
+        let visarga_in_dest =
+            matches!(c, '\u{0903}' | '\u{0A83}') && dest_host.is_some_and(|h| h.contains(c));
+        is_display_hidden(c)
+            || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FF1F}' | '\u{FF03}')
+            || is_narrow_space(c)
+            || is_blank_glyph_or_pua(c)
+            || (dest_is_ascii && (is_unicode_combining_mark(c) || is_letter_slash_lookalike(c)))
+            || fold_enclosed_alnum(c).is_some()
+            || (fold_url_punct(c) != c && !visarga_in_dest)
     })
+}
+
+/// Check one narrow-space/blank-free piece through both visual-ASCII and script-preserving folds.
+fn piece_names_another_host(
+    piece: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    let check_folded = |folded: &str| {
+        split_host_words(folded, true, false)
+            .into_iter()
+            .any(|w| word_names_another_host(w, dest_host, dest_contract_id))
+    };
+    if piece_is_clean_for_raw_match(piece, dest_host, dest_contract_id) {
+        let dest_is_ascii = dest_host.is_none_or(str::is_ascii);
+        let raw_words = split_host_words(piece, dest_is_ascii, !dest_is_ascii);
+        return raw_words.into_iter().any(|w| {
+            if word_starts_with_dest_host(w, dest_host, dest_contract_id) {
+                return false;
+            }
+            // For a clean non-ASCII IDN destination (e.g. `см.https://пример.рф/a`), if the raw
+            // word already passes `word_names_another_host` and its embedded `://` authority
+            // matches `dest_host` verbatim, fold-check only the prefix before `://` so visual
+            // homoglyph folding does not corrupt the honest non-ASCII hostname.
+            if !dest_is_ascii
+                && !word_names_another_host(w, dest_host, dest_contract_id)
+                && let Some(pos) = w.find("://")
+            {
+                let rest = w[pos + 3..].trim_start_matches('/');
+                if has_authority_after_scheme(rest) && !authority_contradicts(rest, dest_host) {
+                    let prefix = &w[..pos];
+                    let lower_prefix = prefix.to_ascii_lowercase();
+                    let prefix = if lower_prefix.ends_with(".https") {
+                        &prefix[..prefix.len() - 6]
+                    } else if lower_prefix.ends_with(".http") {
+                        &prefix[..prefix.len() - 5]
+                    } else {
+                        prefix
+                    };
+                    if prefix.is_empty() {
+                        return false;
+                    }
+                    let visual = fold_url_punct_in_context(&normalize_piece_visual(prefix));
+                    if check_folded(&visual) {
+                        return true;
+                    }
+                    let preserved =
+                        fold_url_punct_in_context(&normalize_piece_preserving_scripts(prefix));
+                    return preserved != visual && check_folded(&preserved);
+                }
+            }
+            let visual = fold_url_punct_in_context(&normalize_piece_visual(w));
+            if check_folded(&visual) {
+                return true;
+            }
+            let preserved = fold_url_punct_in_context(&normalize_piece_preserving_scripts(w));
+            preserved != visual && check_folded(&preserved)
+        });
+    }
+    let visual = fold_url_punct_in_context(&normalize_piece_visual(piece));
+    if check_folded(&visual) {
+        return true;
+    }
+    let preserved = fold_url_punct_in_context(&normalize_piece_preserving_scripts(piece));
+    preserved != visual && check_folded(&preserved)
+}
+
+/// True if `s` has no `/`, `?`, or `#` after its scheme or `//` prefix, so a following piece
+/// collapsed across a narrow space or blank glyph could still extend its authority.
+fn authority_is_unclosed(s: &str) -> bool {
+    let rest = if let Some(sep) = leading_scheme_sep(s) {
+        s[sep + 3..].trim_start_matches('/')
+    } else if let Some(r) = s.strip_prefix("//") {
+        r.trim_start_matches('/')
+    } else {
+        s
+    };
+    !rest.contains(['/', '?', '#'])
+}
+
+/// Collapse narrow-space/blank-separated normalized pieces into one string for the second pass.
+/// Standalone pieces that already honestly match `dest_host` (and are not adjacent to URL
+/// authority punctuation or continuing an unclosed authority into alphanumeric/userinfo characters)
+/// are replaced by a space so `see example.com/a` stays live while `paypal. evil.example/a`,
+/// `paypal.co m`, `https://evil.example +@paypal.com`, and `w ww.paypal.com` collapse and are
+/// caught.
+fn collapse_pieces(
+    pairs: &[(&str, String)],
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> String {
+    let is_auth_punct = |c: char| matches!(fold_url_punct(c), '.' | '@' | ':' | '/' | '-' | '_');
+    let is_auth_cont = |c: char| {
+        c.is_alphanumeric()
+            || matches!(
+                fold_url_punct(c),
+                '.' | '@'
+                    | ':'
+                    | '-'
+                    | '_'
+                    | '+'
+                    | '%'
+                    | '~'
+                    | '='
+                    | '&'
+                    | '!'
+                    | '$'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | ','
+                    | ';'
+            )
+    };
+    let mut out = String::new();
+    for (i, (raw, piece)) in pairs.iter().enumerate() {
+        let prev_ends_punct = i.checked_sub(1).is_some_and(|p| {
+            pairs[p].0.chars().next_back().is_some_and(is_auth_punct)
+                || pairs[p].1.chars().next_back().is_some_and(is_auth_punct)
+        });
+        let starts_punct = raw.chars().next().is_some_and(is_auth_punct)
+            || piece.chars().next().is_some_and(is_auth_punct);
+        let folded = fold_url_punct_in_context(piece);
+        let raw_matches = piece_is_clean_for_raw_match(raw, dest_host, dest_contract_id)
+            && word_starts_with_dest_host(raw, dest_host, dest_contract_id);
+        let matches_dest =
+            raw_matches || word_starts_with_dest_host(&folded, dest_host, dest_contract_id);
+        let next_continues_auth = matches_dest
+            && authority_is_unclosed(&folded)
+            && pairs.get(i + 1).is_some_and(|(nr, np)| {
+                nr.chars().next().is_some_and(is_auth_cont)
+                    || np.chars().next().is_some_and(is_auth_cont)
+            });
+        let honest_standalone =
+            !prev_ends_punct && !starts_punct && matches_dest && !next_continues_auth;
+        if honest_standalone {
+            out.push(' ');
+        } else {
+            if !prev_ends_punct && !starts_punct && next_continues_auth && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+/// Whether `label` names a host other than the host of `dest`, anywhere in its text:
+/// `https://…`, `//…`, or `www.…` (even glued to other text: `go:https://paypal.com`,
+/// `Login/https://…`, `→https://…`, `?www.paypal.com`, `访问www.paypal.com`), `host.tld/path`
+/// (`paypal.com/login`, `paypal.com/`), or `host.tld?query` / `host.tld#fragment` (governed by
+/// [`is_web_tld_for_anchor`] when no `/` follows). `[https://paypal.com/login](https://evil.example/)`
+/// is the canonical case. Stricter than the web UI, which leaves such a link live.
+///
+/// By design, a bare word with no scheme or path (`paypal.com`, `Node.js`, `v1.2`,
+/// `main.rs#L42`) and a host segment after a single `/` (`/River.app/Contents`,
+/// `Login/paypal.com/login`) are allowed. As deliberate security trade-offs, a four-part dotted
+/// numeric version with a path (`5.10.0.1/amd64`) is treated as an IPv4 host, and an unclosed
+/// bare host followed directly by a narrow space and text (`https://example.com docs`) collapses
+/// so `https://paypal.co m` over `https://paypal.co/` cannot evade the check.
+fn label_names_another_host(label: &str, dest: &str) -> bool {
+    let dest_host = host_of(dest);
+    label_names_another_host_or_contract(label, dest_host.as_deref(), None)
+}
+
+fn label_names_another_host_or_contract(
+    label: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    let check_chunk = |chunk: &str| {
+        let has_collapsible = chunk.chars().any(is_collapsible_sep);
+        if !has_collapsible {
+            return piece_names_another_host(chunk, dest_host, dest_contract_id);
+        }
+        let raw_pieces: Vec<&str> = chunk
+            .split(is_collapsible_sep)
+            .filter(|s| !s.is_empty())
+            .collect();
+        // Pass 1 (separated): treat narrow spaces and blank/PUA glyphs as word separators.
+        if raw_pieces
+            .iter()
+            .any(|piece| piece_names_another_host(piece, dest_host, dest_contract_id))
+        {
+            return true;
+        }
+        // Pass 2 (collapsed): drop narrow spaces and blank/PUA glyphs across non-matching pieces.
+        let visual_pairs: Vec<(&str, String)> = raw_pieces
+            .iter()
+            .filter_map(|&p| {
+                let f = normalize_piece_visual(p);
+                (!f.is_empty()).then_some((p, f))
+            })
+            .collect();
+        let collapsed_visual =
+            fold_url_punct_in_context(&collapse_pieces(&visual_pairs, dest_host, dest_contract_id));
+        if split_host_words(&collapsed_visual, true, false)
+            .into_iter()
+            .any(|w| word_names_another_host(w, dest_host, dest_contract_id))
+        {
+            return true;
+        }
+        let preserved_pairs: Vec<(&str, String)> = raw_pieces
+            .iter()
+            .filter_map(|&p| {
+                let f = normalize_piece_preserving_scripts(p);
+                (!f.is_empty()).then_some((p, f))
+            })
+            .collect();
+        let collapsed_preserved = fold_url_punct_in_context(&collapse_pieces(
+            &preserved_pairs,
+            dest_host,
+            dest_contract_id,
+        ));
+        if collapsed_preserved != collapsed_visual
+            && split_host_words(&collapsed_preserved, true, false)
+                .into_iter()
+                .any(|w| word_names_another_host(w, dest_host, dest_contract_id))
+        {
+            return true;
+        }
+        false
+    };
+    if label
+        .split(|c: char| (c.is_whitespace() && !is_collapsible_sep(c)) || is_visible_symbol(c))
+        .filter(|chunk| !chunk.is_empty())
+        .any(check_chunk)
+    {
+        return true;
+    }
+    bare_prefix_followed_by_other_host(label, dest_host, dest_contract_id)
+}
+
+/// Catches labels where a bare URL prefix (`https://`, `http://`, `https:/`, `http:/`, `https:`,
+/// `http:`, `www.`, or `www` before `.host`) is separated from a following host by a visible
+/// symbol, quote, parenthesis, box-drawing/ellipsis character, or space (e.g.
+/// `https://🔒paypal.com`, `https://"paypal.com"`, `https:// paypal.com`, `https:/←/paypal.com`,
+/// `www.🔒paypal.com`, `www\u{00A0}.paypal.com`), while keeping prose such as
+/// `Why https:// matters`, `see https:// (RFC 3986)`, and `the www./ prefix` live.
+fn bare_prefix_followed_by_other_host(
+    label: &str,
+    dest_host: Option<&str>,
+    dest_contract_id: Option<&str>,
+) -> bool {
+    let extract_candidate = |words: &[&str], i: usize| -> (Option<(String, String)>, usize) {
+        let tok = words[i];
+        let lower = tok.to_ascii_lowercase();
+        let boundary = |pat_len: usize| -> bool {
+            let start = tok.len() - pat_len;
+            start == 0
+                || !tok[..start]
+                    .chars()
+                    .next_back()
+                    .unwrap()
+                    .is_ascii_alphanumeric()
+        };
+        for (pat, norm) in [
+            ("https://", "https://"),
+            ("http://", "http://"),
+            ("https:/", "https://"),
+            ("http:/", "http://"),
+            ("https:", "https://"),
+            ("http:", "http://"),
+            ("//", "//"),
+        ] {
+            if lower.ends_with(pat) && boundary(pat.len()) {
+                let mut j = i + 1;
+                while j < words.len()
+                    && !words[j].is_empty()
+                    && words[j].chars().all(|c| matches!(c, '/' | '\\'))
+                {
+                    j += 1;
+                }
+                let next_i = j.max(i + 1);
+                let Some(&next) = words.get(j) else {
+                    return (None, next_i);
+                };
+                let tail = next.trim_start_matches(['/', '\\']);
+                if tail.is_empty() {
+                    return (None, next_i);
+                }
+                let host_part = tail.trim_start_matches('.');
+                if host_part.is_empty() {
+                    return (None, next_i);
+                }
+                return (
+                    Some((format!("{norm}{tail}"), host_part.to_owned())),
+                    next_i,
+                );
+            }
+        }
+        if lower.ends_with("www.") && boundary(4) {
+            let mut j = i + 1;
+            while j < words.len() && !words[j].is_empty() && words[j].chars().all(|c| c == '.') {
+                j += 1;
+            }
+            let next_i = j.max(i + 1);
+            let Some(&next) = words.get(j) else {
+                return (None, next_i);
+            };
+            let tail = next.trim_start_matches(['.', '-', '_']);
+            if tail.is_empty() {
+                return (None, next_i);
+            }
+            return (Some((format!("www.{tail}"), tail.to_owned())), next_i);
+        }
+        if lower.ends_with("www")
+            && boundary(3)
+            && words.get(i + 1).is_some_and(|n| n.starts_with('.'))
+        {
+            let mut j = i + 1;
+            while j < words.len() && !words[j].is_empty() && words[j].chars().all(|c| c == '.') {
+                j += 1;
+            }
+            let next_i = j.max(i + 1);
+            let Some(&next) = words.get(j) else {
+                return (None, next_i);
+            };
+            let tail = next.trim_start_matches('.');
+            if tail.is_empty() {
+                return (None, next_i);
+            }
+            return (Some((format!("www.{tail}"), tail.to_owned())), next_i);
+        }
+        (None, i + 1)
+    };
+
+    let check_candidate = |cand: &str, host_part: &str| -> bool {
+        let has_host = host_part.contains('@')
+            || host_part.starts_with('[')
+            || authority_host(host_part).as_deref().is_some_and(|h| {
+                is_host_like(h, true)
+                    && (is_ipv4(h)
+                        || host_part.contains('/')
+                        || !h
+                            .rsplit_once('.')
+                            .is_some_and(|(_, ext)| is_non_tld_file_ext(ext)))
+            });
+        has_host && word_names_another_host(cand, dest_host, dest_contract_id)
+    };
+
+    let scan = |s: &str| -> bool {
+        let words = split_host_words(s, true, false);
+        let mut i = 0;
+        while i < words.len() {
+            let (cand, next_i) = extract_candidate(&words, i);
+            if cand.is_some_and(|(c, host_part)| check_candidate(&c, &host_part)) {
+                return true;
+            }
+            i = next_i;
+        }
+        false
+    };
+
+    let preserved = fold_url_punct_in_context(&normalize_piece_preserving_scripts(label));
+    if scan(&preserved) {
+        return true;
+    }
+    let visual = fold_url_punct_in_context(&normalize_piece_visual(label));
+    if visual == preserved {
+        return false;
+    }
+    // If `dest_host` is a non-ASCII IDN and the script-preserved pass already matched it
+    // (`[https://🔒münchen.de](https://münchen.de/)`), do not re-flag the ASCII-folded copy.
+    if dest_host.is_some_and(|dh| !dh.is_ascii()) {
+        let p_words = split_host_words(&preserved, true, false);
+        let v_words = split_host_words(&visual, true, false);
+        if p_words.len() == v_words.len() {
+            let mut i = 0;
+            while i < v_words.len() {
+                let (p_cand, p_next) = extract_candidate(&p_words, i);
+                let (v_cand, v_next) = extract_candidate(&v_words, i);
+                let matched_dest = p_cand.is_some_and(|(c, _)| {
+                    word_starts_with_dest_host(&c, dest_host, dest_contract_id)
+                });
+                if !matched_dest
+                    && v_cand.is_some_and(|(c, host_part)| check_candidate(&c, &host_part))
+                {
+                    return true;
+                }
+                i = p_next.min(v_next);
+            }
+            return false;
+        }
+    }
+    scan(&visual)
+}
+
+/// The host of an authority and optional tail (`host[:port][/...]`, after any scheme or `//`),
+/// lowercase, without userinfo, port, trailing root dot, or a leading `www.`.
+fn authority_host(rest: &str) -> Option<String> {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    if let Some(after_open) = host.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inner = &after_open[..close];
+        if inner.is_empty()
+            || !inner.contains(':')
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return None;
+        }
+        let after_close = &after_open[close + 1..];
+        let valid_tail = after_close.is_empty()
+            || after_close
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_tail {
+            return None;
+        }
+        return Some(host[..close + 2].to_ascii_lowercase());
+    }
+    if host.contains(['[', ']']) {
+        return None;
+    }
+    let host = if let Some((h, p)) = host.rsplit_once(':') {
+        if h.contains(':') || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        host
+    };
+    let host: String = host
+        .chars()
+        .flat_map(|c| {
+            let c = if matches!(c, '\u{3002}' | '\u{FF0E}' | '\u{FF61}') {
+                '.'
+            } else {
+                c
+            };
+            c.to_lowercase()
+        })
+        .collect();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (!host.is_empty() && !host.starts_with('.') && !host.ends_with('.') && !host.contains(".."))
+        .then(|| host.to_owned())
 }
 
 /// The host of an `http(s)://host…` or `www.host…` URL, lowercase, without userinfo, port or
 /// a leading `www.`.
 fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?;
-    let host = host
-        .rsplit_once(':')
-        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(host, |(h, _)| h);
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    (!host.is_empty()).then(|| host.to_owned())
+    let rest = match leading_scheme_sep(url) {
+        Some(i) => &url[i + 3..],
+        None => url,
+    };
+    authority_host(rest)
 }
 
 /// The destination a URL in plain text (the fallback for markdown that cannot be made safe)
 /// should open, `None` when it must not be a link. A gateway URL is not linked at all (the text
-/// shown would differ from where it opens); anything the markdown path refuses (userinfo, a dot segment, a backslash, hidden or
-/// control characters, a scheme other than http(s)) is refused here too.
+/// shown would differ from where it opens); anything the markdown path refuses (userinfo, a
+/// lookalike slash in the authority, a dot segment, a backslash, hidden or control characters, a
+/// scheme other than http(s)) is refused here too.
 pub fn plain_link_target(url: &str) -> Option<String> {
     let url = url.trim();
     if !(starts_with_ci(url, "http://") || starts_with_ci(url, "https://"))
         || !url
             .split_once("://")
-            .is_some_and(|(_, r)| r.starts_with(|c: char| c.is_ascii_alphanumeric()))
-        || url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || is_display_hidden(c))
-        || url.contains('\\')
+            .is_some_and(|(_, r)| r.starts_with(|c: char| c.is_alphanumeric()))
+        || url.chars().any(is_unsafe_dest_char)
+        || has_unsafe_dest_authority(url)
         || pasted_url_poses_before_its_path(url)
     {
         return None;
@@ -607,7 +3285,9 @@ fn rewrite_dest(dest: &str) -> Option<String> {
 ///
 /// Both label and destination are made from the token's own source text, so what is shown and
 /// where it goes cannot differ (an entity such as `&#114;` stays the literal text it is). A
-/// token the checks cannot fully read (a backslash, too long) is shown as code.
+/// token the checks cannot fully read (an internal backslash, too long) is shown as code; a
+/// candidate immediately preceded by an odd run of backslashes is left as plain text so the
+/// backslash cannot escape our opening `[` or `` ` ``.
 ///
 /// keep in sync with `extract_bare_freenet_links` (the scan and its trimming) and with the GFM
 /// autolinks the web UI's markdown crate makes of a pasted URL.
@@ -643,6 +3323,20 @@ fn bare_links(src: &str, prose: &[(usize, usize)], ticks: usize, edits: &mut Vec
         let run_end = src[start..pe]
             .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
             .map_or(pe, |p| start + p);
+        // An odd run of backslashes immediately before our edit would escape the opening `[` of a
+        // link (letting an earlier `[` pull preceding words into the label) or the opening `` ` ``
+        // of a code span (desynchronizing later backticks). Leave it untouched as plain text (the
+        // widget's autolinking is off) and claim the whole run so nothing inside it is linked
+        // either. An even run (`\\https://...`) escapes itself and is safe to rewrite.
+        let backslashes = src[..start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            claimed_until = run_end;
+            continue;
+        }
         let is_url = !starts_with_ci(&src[start..], "freenet:");
         let (end, text) = if run_end - start > MAX_CANDIDATE_LEN {
             // Too long to be checked.
@@ -658,7 +3352,6 @@ fn bare_links(src: &str, prose: &[(usize, usize)], ticks: usize, edits: &mut Vec
         } else {
             let token = trim_candidate(&src[start..run_end]);
             let end = start + token.len();
-            // A `!` before `[` would make an image: only code is safe there.
             // A `!` or `]` before `[` would make an image or a reference link: only code (or,
             // for a share link, nothing) is safe there.
             let after_bang = src[..start].ends_with(['!', ']']);
@@ -697,16 +3390,16 @@ fn url_md(token: &str, as_code: bool, ticks: usize) -> Option<String> {
     };
     // Something to open: a host after the scheme.
     let after_scheme = url.split_once("://")?.1;
-    if !after_scheme.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+    if !after_scheme.starts_with(|c: char| c.is_alphanumeric()) {
         return None;
     }
-    // Cannot be fully read: a backslash is `/` to a browser.
-    if as_code || token.contains('\\') || token.chars().any(is_display_hidden) {
+    // Cannot be fully read: a backslash is `/` to a browser, and hidden/format chars can disguise it.
+    if as_code || token.chars().any(is_unsafe_dest_char) {
         return Some(code_span(token, ticks));
     }
     // A pasted URL's text before its path must not read as another destination, whatever the
-    // destination is (userinfo, or a contract id in the host).
-    let poses = pasted_url_poses_before_its_path(&url);
+    // destination is (userinfo, a lookalike slash in the authority, or a contract id in the host).
+    let poses = pasted_url_poses_before_its_path(&url) || has_unsafe_dest_authority(&url);
     let ordinary = || link_md(&escape_md(token), &url);
     if let Some(target) = parse_share_link(&url) {
         return Some(if poses {
@@ -731,27 +3424,46 @@ fn url_md(token: &str, as_code: bool, ticks: usize) -> Option<String> {
 }
 
 /// `token` without the trailing punctuation the markdown autolink leaves out of a link
-/// (`!"'),.:;?_~*`, with `)` only when unbalanced). A `.` after `/` or `.` is kept, so
-/// trimming can never turn a refused dot segment (`…/a/..`) into an accepted link.
+/// (`!"'),.:;?_~*`, with `)` and `]` only when unbalanced). A `.` after `/` or `.` is kept, so
+/// trimming can never turn a refused dot segment (`…/a/..`) into an accepted link. Past the
+/// authority, visible symbols, variation selectors, and Unicode combining/spacing marks are kept
+/// so emoji and Indic URLs (`https://emojipedia.org/❤️`, `https://hi.wikipedia.org/wiki/जगत्`)
+/// stay intact.
 fn trim_candidate(mut token: &str) -> &str {
     let open_parens = token.matches('(').count();
     let mut close_parens = token.matches(')').count();
+    let open_brackets = token.matches('[').count();
+    let mut close_brackets = token.matches(']').count();
     while let Some(last) = token.chars().next_back() {
         let unbalanced_paren = last == ')' && close_parens > open_parens;
+        let unbalanced_bracket = last == ']' && close_brackets > open_brackets;
         let dot_in_segment = last == '.'
             && matches!(
                 token[..token.len() - 1].chars().next_back(),
                 Some('/' | '.')
             );
-        // Non-ASCII punctuation (`。`, `」`, …) can never be part of a valid link.
-        let foreign_punctuation = !last.is_ascii() && !last.is_alphanumeric();
+        let has_path = token
+            .split_once("://")
+            .map_or(token, |(_, rest)| rest)
+            .contains('/');
+        let path_ok_non_ascii = has_path
+            && (is_visible_symbol(last)
+                || is_path_variation_or_keycap(last)
+                || is_unicode_combining_mark(last)
+                || is_unicode_spacing_mark(last));
+        // Non-ASCII sentence punctuation (`。`, `」`, …) is trimmed, while path symbols and
+        // combining marks allowed by `is_unsafe_dest_char` are kept.
+        let foreign_punctuation = !last.is_ascii() && !last.is_alphanumeric() && !path_ok_non_ascii;
         if ("!\"',.:;?_~*".contains(last) && !dot_in_segment)
             || unbalanced_paren
+            || unbalanced_bracket
             || foreign_punctuation
         {
             token = &token[..token.len() - last.len_utf8()];
             if last == ')' {
                 close_parens -= 1;
+            } else if last == ']' {
+                close_brackets -= 1;
             }
         } else {
             break;
@@ -1585,6 +4297,13 @@ mod tests {
         out
     }
 
+    fn link_dests(md: &str) -> Vec<String> {
+        link_summaries(md, false)
+            .into_iter()
+            .map(|s| s.dest)
+            .collect()
+    }
+
     fn no_link(md: &str) {
         let out = prepare(md);
         assert!(
@@ -1669,6 +4388,143 @@ mod tests {
         let out = prepare("See [<name> docs](docs/x)");
         assert!(link_dests(&out).is_empty(), "{out}");
         assert!(out.contains("name"), "{out}");
+    }
+
+    /// Invisible format characters inside an HTML tag opener, HTML comment closer, link/image
+    /// title escape, or host/path boundary cannot slip a spoofed address or title past the check
+    /// in either messages or descriptions.
+    #[test]
+    fn format_char_in_tag_opener_or_boundary_cannot_hide_site() {
+        // Format chars at a host/path/scheme/freenet boundary are unlinked directly.
+        for label in [
+            "https:<\u{200b}!-->//paypal.com/login".to_owned(),
+            "https:<&shy;!-->//paypal.com/login".to_owned(),
+            "paypal.com\u{200b}/login".to_owned(),
+            "paypal.com&#x200b;/login".to_owned(),
+            "https:<\u{200b}x></x>//paypal.com".to_owned(),
+            format!("freenet:<\u{200b}!-->{RIVER_ID}"),
+            format!("freenet:\u{200b}{RIVER_ID}"),
+        ] {
+            let md = format!("[{label}](https://evil.example/)");
+            let msg_out = prepare(&md);
+            assert!(
+                link_dests(&msg_out).is_empty(),
+                "message kept link for {label:?}: {msg_out}"
+            );
+            let desc_out = prepare_showing_html(&md).expect("prepared");
+            assert!(
+                link_dests(&desc_out).is_empty(),
+                "description kept link for {label:?}: {desc_out}"
+            );
+        }
+        // Format chars splitting an HTML tag opener (`<\u{200b}b>`) must never be stripped into an
+        // unescaped `<b>` InlineHtml tag that hides `<` and `>` from the reader.
+        for (label, spoofed) in [
+            ("paypal.co<\u{200b}b>m/login", "paypal.com/login"),
+            ("paypal.co<&#x200b;b>m/login", "paypal.com/login"),
+            ("www<\u{200b}b></b>.paypal.com", "www.paypal.com"),
+        ] {
+            let md = format!("[{label}](https://evil.example/)");
+            for (mode, out) in [
+                ("msg", super::prepare(&md)),
+                ("desc", prepare_showing_html(&md)),
+            ] {
+                if let Some(out) = out {
+                    assert!(
+                        !out.contains('\u{200b}'),
+                        "{mode} kept ZWSP for {label:?}: {out}"
+                    );
+                    // No link may render the spoofed address as its visible text.
+                    for s in link_summaries(&out, mode == "desc") {
+                        assert!(
+                            !s.label.contains(spoofed) && !s.without_html.contains(spoofed),
+                            "{mode} rendered spoofed {spoofed:?} for {label:?}: {out}"
+                        );
+                    }
+                }
+            }
+        }
+        // Format chars inside an HTML comment closer (`--\u{200b}>`), after a backslash before
+        // a link/image title quote (`\\\u{200b}"`), or inside an image URL (`\\\u{200b}>`) cannot
+        // inject a spoofed host into any surviving link's label, title, or image title.
+        for md in [
+            "[<!-- --\u{200b}>paypal.com/login<!-- -->](https://evil.example/)",
+            "[a<!-- --\u{200b}>](https://evil.example/ \"paypal.com/login\")<!-- -->](https://evil.example/)",
+            "[click](https://evil.example/ \"safe\\\u{200b}\") paypal.com/login \")",
+            "[![a](https://img.example/a.png \"x\\\u{200b}\")<!-- paypal.com/login \")<!-- -->](https://evil.example/)",
+            "[![a](<https://img.example/\\\u{200b}>)<!-- > \"paypal.com/login\")<!-- -->](https://evil.example/)",
+        ] {
+            for (mode, out) in [
+                ("msg", super::prepare(md)),
+                ("desc", prepare_showing_html(md)),
+            ] {
+                if let Some(out) = out {
+                    for s in link_summaries(&out, mode == "desc") {
+                        assert!(
+                            !s.label.contains("paypal.com")
+                                && !s.without_html.contains("paypal.com")
+                                && !s.title.contains("paypal.com")
+                                && !s.img_titles.iter().any(|t| t.contains("paypal.com")),
+                            "{mode} injected spoofed link/title for {md:?}: {out} ({s:?})"
+                        );
+                    }
+                }
+            }
+        }
+        // Round-trip LinkSummary must reject title and img_titles mutations caused by stripping
+        // format characters (both direct title escape shifts and hidden HTML/image-URL shifts).
+        assert_eq!(
+            super::prepare(
+                "[click](https://evil.example/ \"safe\\\u{200b}\") paypal.com/login \")"
+            ),
+            None
+        );
+        assert_eq!(
+            super::prepare(
+                "[a<!-- --\u{200b}>](https://evil.example/ \"paypal.com/login\")<!-- -->](https://evil.example/)"
+            ),
+            None
+        );
+        assert_eq!(
+            super::prepare(
+                "[![a](<https://img.example/\\\u{200b}>)<!-- > \"paypal.com/login\")<!-- -->](https://evil.example/)"
+            ),
+            None
+        );
+        // Harmless format chars (raw or entity-encoded) inside inline HTML, labels, or titles
+        // still leave honest links live and strip format characters from all surviving links.
+        for md in [
+            "[docs<!--\u{200b}-->](https://freenet.org/)",
+            "[<\u{200b}b>docs</b>](https://freenet.org/)",
+            "[click](https://freenet.org/ \"hi\u{200b}there\")",
+            "[click](https://freenet.org/ \"hi&#x202e;there\")",
+            "[click](https://freenet.org/ \"hi&#x202e;there\") https://freenet.org/",
+        ] {
+            let msg_out = prepare(md);
+            assert!(
+                link_dests(&msg_out)
+                    .iter()
+                    .all(|d| d == "https://freenet.org/")
+                    && !link_dests(&msg_out).is_empty(),
+                "msg: {md} -> {msg_out}"
+            );
+            assert!(
+                !msg_out.contains('\u{200b}') && !msg_out.contains("&#x202e;"),
+                "msg stripped: {msg_out}"
+            );
+            let desc_out = prepare_showing_html(md).expect("prepared");
+            assert!(
+                link_dests(&desc_out)
+                    .iter()
+                    .all(|d| d == "https://freenet.org/")
+                    && !link_dests(&desc_out).is_empty(),
+                "desc: {md} -> {desc_out}"
+            );
+            assert!(
+                !desc_out.contains('\u{200b}') && !desc_out.contains("&#x202e;"),
+                "desc stripped: {desc_out}"
+            );
+        }
     }
 
     // ---- Share links ----
@@ -2615,9 +5471,17 @@ mod tests {
         // A line made blank by stripping a label's invisible characters cannot expose a `|`
         // line as the first line of a paragraph the widget would re-parse as a table.
         let hostile = "[a\n\u{200b}\n| `x` [https://paypal.com](https://evil.example/)](https://good.example/)";
-        if let Some(out) = super::prepare(hostile) {
-            assert!(!has_table_like_paragraph(&out), "{out:?}");
-        }
+        assert_eq!(
+            super::prepare(hostile),
+            None,
+            "hostile table case falls back to plain text"
+        );
+        // Directly exercises `has_table_like_paragraph(&out)`: stripping the ZWSP in the title
+        // would leave a line starting with `|` that the widget re-parses as a table.
+        assert!(
+            super::prepare("[a](https://example.com/ \"t\n\u{200B}| b\")").is_none(),
+            "output exposing a table-like paragraph must fall back to None"
+        );
         // A pipe alone, or links with no pipe in the last paragraph, are fine; a link in an
         // earlier paragraph does not matter.
         assert_eq!(super::prepare("a | b").as_deref(), Some("a | b"));
@@ -2660,6 +5524,431 @@ mod tests {
     }
 
     #[test]
+    fn invisible_characters_and_lookalikes_do_not_hide_a_host_in_a_label() {
+        for md in [
+            "[https:\u{200C}//paypal.com/login](https://evil.example/)",
+            "[https:\u{200D}//paypal.com/login](https://evil.example/)",
+            "[https:\u{200B}//paypal.com/login](https://evil.example/)",
+            "[https:\u{FE0F}//paypal.com/login](https://evil.example/)",
+            "[https:\u{034F}//paypal.com/login](https://evil.example/)",
+            "[https:\u{00AD}//paypal.com/login](https://evil.example/)",
+            "[https:\u{E0100}//paypal.com/login](https://evil.example/)",
+            "[https:/\u{200C}/paypal.com/login](https://evil.example/)",
+            "[w\u{200C}ww.paypal.com](https://evil.example/)",
+            "[www.\u{200D}paypal.com](https://evil.example/)",
+            "[paypal.com\u{200C}/login](https://evil.example/)",
+            "[paypal.\u{FE0F}com/login](https://evil.example/)",
+            "[https:\u{200A}//paypal.com/login](https://evil.example/)",
+            "[\u{FF48}\u{FF54}\u{FF54}\u{FF50}\u{FF53}://paypal.com/login](https://evil.example/)",
+            "[https://p\u{0430}ypal.com/login](https://evil.example/)",
+            "[https:\u{2044}\u{2044}paypal.com/login](https://evil.example/)",
+            "[click\u{2192}www.paypal.com](https://evil.example/)",
+            "[click\u{1F449}www.paypal.com](https://evil.example/)",
+            "[https:&#x200C;//paypal.com/login](https://evil.example/)",
+            "[https:&#x200B;//paypal.com/login](https://evil.example/)",
+            "[https:\\\\paypal.com](https://evil.example/)",
+            "<https://paypal.com@evil.example/>",
+        ] {
+            no_link(md);
+            // Descriptions pass through `clean_multiline` first; characters it keeps still get caught.
+            let cleaned = crate::rooms::room::clean_multiline(md);
+            no_link(&cleaned);
+        }
+        // Hidden format characters in the destination itself are also rejected before `clean_multiline`.
+        no_link("[x](https://evil.example/\u{200B}a)");
+        no_link("[x](https://evil.example/\u{202E}a)");
+        for md in [
+            "[click\u{2192}example.com/docs](https://example.com/a)",
+            "[see \u{1F449}example.com/docs](https://example.com/a)",
+            "[https://example.com/caf\u{00E9}](https://example.com/a)",
+            "[\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043C}\u{0438}\u{0440}](https://example.com/)",
+            "[1\u{2044}2 cup](https://example.com/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn protocol_relative_and_prefixed_hosts_in_a_label_are_checked() {
+        for md in [
+            "[//paypal.com/login](https://evil.example/)",
+            "[//paypal.com](https://evil.example/)",
+            "[///paypal.com/login](https://evil.example/)",
+            "[//www.paypal.com](https://evil.example/)",
+            "[//paypal.com@evil.example/](https://evil.example/)",
+            "[?paypal.com/login](https://evil.example/)",
+            "[?www.paypal.com](https://evil.example/)",
+            "[?//paypal.com/login](https://evil.example/)",
+            "[?paypal.com/](https://evil.example/)",
+            "[#paypal.com/login](https://evil.example/)",
+            "[#www.paypal.com](https://evil.example/)",
+            "[go:www.paypal.com](https://evil.example/)",
+            "[url=www.paypal.com](https://evil.example/)",
+            "[url=paypal.com/login](https://evil.example/)",
+            "[/?www.paypal.com](https://evil.example/)",
+            "[paypal.com/](https://evil.example/)",
+            "[paypal.com?login=1](https://evil.example/)",
+            "[paypal.com#login](https://evil.example/)",
+            "[http:/paypal.com/login](https://evil.example/)",
+            "[/https://paypal.com](https://evil.example/)",
+            "[//1.2.3.4/login](https://evil.example/)",
+        ] {
+            no_link(md);
+        }
+        for md in [
+            "[//example.com/a](https://example.com/b)",
+            "[?example.com/a](https://example.com/b)",
+            "[//todo](https://example.com/)",
+            "[/docs/guide.html](https://example.com/)",
+            "[/v1/docs/readme](https://example.com/)",
+            "[src/chat/links.rs](https://github.com/freenet/river)",
+            "[?page=1&sort=asc](https://example.com/)",
+            "[Node.js?](https://nodejs.org/)",
+            "[file.rs:42](https://github.com/freenet/river)",
+            "[user@example.com](https://other.example/)",
+            "[https://example.com/?next=https://other.example/](https://example.com/)",
+            "[example.com/r?next=www.other.example](https://example.com/)",
+            "[//example.com/?next=https://other.example/](https://example.com/)",
+            "[// comment](https://example.com/)",
+            "[/River.app/Contents](https://example.com/)",
+            "[C:\\Users\\ian\\file.txt](https://example.com/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_before_a_bare_address_does_not_pull_earlier_words_into_a_link() {
+        let (a, b) = (RIVER_ID, SAMPLE_ID);
+        // Odd runs of backslashes before a bare address would escape the opening `[` or `` ` ``,
+        // so the candidate is left untouched as plain text.
+        for md in [
+            "[Sign in at paypal.com/login \\www.evil.example".to_owned(),
+            "[Sign in at paypal.com/login \\https://evil.example/login".to_owned(),
+            "[Sign in at paypal.com/login \\http://evil.example/login".to_owned(),
+            format!("[Sign in at paypal.com/login \\freenet:{a}"),
+            "[Sign in at paypal.com/login \\\\\\www.evil.example".to_owned(),
+            format!("\\https://freenet:{a}@evil.example/v1/contract/web/{b}/"),
+            "\\www.a.example `[https://paypal.com](https://evil.example/)`".to_owned(),
+            format!(
+                "[Sign in at paypal.com/login \\https://evil.example/{}",
+                "a".repeat(super::MAX_CANDIDATE_LEN + 10)
+            ),
+        ] {
+            no_link(&md);
+        }
+        // An even run of backslashes (`\\`) escapes itself and cannot escape `[`, so the bare
+        // URL stays clickable with its own label and never pulls earlier words into the link.
+        one_link(
+            "[Sign in at paypal.com/login \\\\www.evil.example",
+            "http://www.evil.example",
+            "www.evil.example",
+        );
+        // Other valid links in the same text remain clickable with their own label.
+        one_link(
+            "See https://freenet.org and [Sign in at paypal.com/login \\www.evil.example",
+            "https://freenet.org",
+            "https://freenet.org",
+        );
+    }
+
+    #[test]
+    fn narrow_spaces_blanks_enclosed_letters_and_embedded_hosts_are_checked() {
+        for md in [
+            // Narrow spaces used as word separators before a disguised host.
+            "[Sign in at\u{2009}www.paypal.com](https://evil.example/)",
+            "[Sign in at\u{202F}www.paypal.com](https://evil.example/)",
+            "[Click\u{2006}paypal.com/login](https://evil.example/)",
+            "[Click\u{205F}https://paypal.com/login](https://evil.example/)",
+            // Narrow spaces adjacent to URL punctuation.
+            "[https:\u{200A}//paypal.com](https://evil.example/)",
+            "[www\u{200A}.paypal.com](https://evil.example/)",
+            "[paypal\u{200A}.com/login](https://evil.example/)",
+            // Blank filler glyphs and private-use code points (both as separators and inline).
+            "[Visit\u{2800}www.paypal.com](https://evil.example/)",
+            "[w\u{2800}ww.paypal.com](https://evil.example/)",
+            "[Visit\u{3164}paypal.com/login](https://evil.example/)",
+            "[Visit\u{E000}www.paypal.com](https://evil.example/)",
+            "[w\u{E000}ww.paypal.com](https://evil.example/)",
+            // Enclosed alphanumerics (circled/squared Latin letters).
+            "[\u{24DF}\u{24D0}\u{24E8}\u{24DF}\u{24D0}\u{24DB}.com/login](https://evil.example/)",
+            "[\u{1F17F}\u{1F170}\u{1F188}\u{1F17F}\u{1F170}\u{1F17B}.com/login](https://evil.example/)",
+            // Extra combining marks and dot/slash lookalikes.
+            "[p\u{05B0}aypal.com/login](https://evil.example/)",
+            "[www.p\u{064E}aypal.com](https://evil.example/)",
+            "[paypal\u{00B7}com/login](https://evil.example/)",
+            "[https:\u{27CB}\u{27CB}paypal.com](https://evil.example/)",
+            // Embedded schemes, `www.`, `//`, or colon-glued hosts after path/query text.
+            "[Login/https://paypal.com](https://evil.example/)",
+            "[Login/www.paypal.com](https://evil.example/)",
+            "[Login//paypal.com/login](https://evil.example/)",
+            "[a?https://paypal.com](https://evil.example/)",
+            "[a?u=www.paypal.com](https://evil.example/)",
+            "[paypal.com:login/x](https://evil.example/)",
+            "[foo-www.paypal.com](https://evil.example/)",
+            // IPv6 host mismatch and non-CIDR IPv4 paths.
+            "[http://[::1]:7509/a](https://evil.example/)",
+            "[10.0.0.1/24/admin](https://evil.example/)",
+            "[192.168.1.1:8080/24](https://evil.example/)",
+            "[10.0.0.1/99](https://evil.example/)",
+            "[docs.rs/tokio](https://evil.example/)",
+            // IDN mismatches and homoglyph destinations.
+            "[https://\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/a](https://evil.example/)",
+            "[https://paypal.com/login](https://p\u{0430}ypal.com/login)",
+            "[https://m\u{00FC}nchen.de/a](https://evil.example/)",
+            "[https://paypal.com./login](https://evil.example/)",
+            // Link and image titles naming another host on an external destination.
+            "[Click here](https://evil.example/ \"https://paypal.com/login\")",
+            "[![Click](x.png \"https://paypal.com/login\")](https://evil.example/)",
+            "[https://evil.example/](https://evil.example/ \"https://paypal.com/login\")",
+            // Non-ASCII letters glued before `www.` or `http:/`.
+            "[\u{8BBF}\u{95EE}www.paypal.com](https://evil.example/)",
+            "[\u{30ED}\u{30B0}\u{30A4}\u{30F3}\u{306F}www.paypal.com](https://evil.example/)",
+            "[\u{0412}\u{043E}\u{0439}\u{0442}\u{0438}www.paypal.com](https://evil.example/)",
+            "[\u{042D}\u{0442}\u{043E}www.paypal.com](https://evil.example/)",
+            "[\u{00E9}www.paypal.com](https://evil.example/)",
+            "[\u{8BBF}\u{95EE}http:/paypal.com](https://evil.example/)",
+            "[\u{00E9}http:/paypal.com](https://evil.example/)",
+            // Leading dots / ellipses before a host.
+            "[Continue...paypal.com/login](https://evil.example/)",
+            "[...paypal.com/login](https://evil.example/)",
+            "[Go to..paypal.com/login](https://evil.example/)",
+            "[.paypal.com/login](https://evil.example/)",
+            // Fake schemes and userinfo prefixes before `://` or `/`.
+            "[www.paypal.com://evil.example/](https://evil.example/)",
+            "[paypal.com:https://evil.example/](https://evil.example/)",
+            "[paypal.com@x:https://evil.example/](https://evil.example/)",
+            "[paypal.com@evil.example/x](https://evil.example/)",
+            "[git@github.com:https://paypal.com/login](https://github.com/)",
+            "[git@github.com:www.paypal.com/login](https://github.com/)",
+            "[git@github.com:freenet/river.git](https://evil.example/)",
+            // Narrow spaces inside host/scheme tokens, ZWNJ-wrapped, repeated, or subdomain.
+            "[w\u{200A}ww.paypal.com](https://evil.example/)",
+            "[paypal.co\u{200A}m/login](https://evil.example/)",
+            "[https:/\u{200C}\u{200A}\u{200C}/paypal.com/login](https://evil.example/)",
+            "[https://\u{200C}\u{200A}\u{200C}paypal.com](https://evil.example/)",
+            "[https://\u{200A}\u{200A}\u{200A}paypal.com](https://evil.example/)",
+            "[paypal\u{2008}.com/login](https://evil.example/)",
+            "[paypal\u{2005}.com/login](https://evil.example/)",
+            "[paypal.\u{200A}evil.example/a](https://evil.example/b)",
+            "[paypal\u{200A}.evil.example/a](https://evil.example/b)",
+            "[example.com/a\u{202F}w\u{200A}ww.paypal.com](https://example.com/b)",
+            "[paypal\u{200A}\u{3002}\u{200A}com/login](https://evil.example/)",
+            // Hangul fillers matching `visual_fold::is_display_hidden`.
+            "[Visit\u{115F}www.paypal.com](https://evil.example/)",
+            "[Visit\u{1160}www.paypal.com](https://evil.example/)",
+            "[Visit\u{FFA0}www.paypal.com](https://evil.example/)",
+            "[Visit\u{115F}http:/paypal.com](https://evil.example/)",
+            // Non-Latin Unicode combining marks (Devanagari, Arabic, Thai, Cyrillic).
+            "[https:/\u{093C}/paypal.com/login](https://evil.example/)",
+            "[https://\u{093C}paypal.com](https://evil.example/)",
+            "[w\u{093C}ww.paypal.com](https://evil.example/)",
+            "[paypal.co\u{093C}m/login](https://evil.example/)",
+            "[https:/\u{0610}/paypal.com/login](https://evil.example/)",
+            "[w\u{0E31}ww.paypal.com](https://evil.example/)",
+            // Additional dot lookalikes, punycode TLD, and multi-URL IDN chunks.
+            "[paypal\u{0387}com/login](https://evil.example/)",
+            "[paypal\u{2027}com/login](https://evil.example/)",
+            "[paypal\u{22C5}com/login](https://evil.example/)",
+            "[paypal\u{30FB}com/login](https://evil.example/)",
+            "[xn--80ak6aa92e.xn--p1ai/login](https://evil.example/)",
+            "[https://m\u{00FC}nchen.de/a,https://paypal.com](https://m\u{00FC}nchen.de/)",
+            "[//\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/a](https://evil.example/)",
+            "[https://\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}/a](https://evil.example/)",
+            // Bare link with image title naming another host.
+            "[![https://evil.example/](x.png \"https://paypal.com/login\")](https://evil.example/)",
+            // Autolink, inline link, and bare URLs with lookalike slash in the authority.
+            "<https://paypal.com\u{2044}login.evil.example/>",
+            "<https://paypal.com\u{FF0F}login.evil.example/>",
+            "<https://paypal.com\u{FF3C}login.evil.example/>",
+            "[https://paypal.com\u{2044}login.evil.example/](https://paypal.com\u{2044}login.evil.example/)",
+            "see https://paypal.com\u{2044}login.evil.example/ now",
+            "see https://paypal.com\u{2215}login.evil.example/ now",
+            "see https://paypal.com\u{2571}login.evil.example/ now",
+            "see https://paypal.com\u{27CB}login.evil.example/ now",
+            "see https://paypal.com\u{29F8}login.evil.example/ now",
+            "see https://paypal.com\u{FF0F}login.evil.example/ now",
+            "see https://paypal.com\u{FF3C}login.evil.example/ now",
+            "see www.paypal.com\u{2044}login.evil.example/ now",
+        ] {
+            no_link(md);
+        }
+        // Title naming a contract on a pasted external URL is unlinked.
+        no_link(&format!(
+            "[https://evil.example/](https://evil.example/ \"freenet:{RIVER_ID}\")"
+        ));
+        // Every colon, slash, and dot lookalike in `fold_url_punct` is caught.
+        for ch in [
+            '\u{02D0}', '\u{02F8}', '\u{0589}', '\u{05C3}', '\u{0903}', '\u{0A83}', '\u{1361}',
+            '\u{1804}', '\u{205A}', '\u{2236}', '\u{A4FD}', '\u{A789}', '\u{FE13}', '\u{FE30}',
+            '\u{FE55}', '\u{FF1A}',
+        ] {
+            no_link(&format!("[https{ch}//paypal.com](https://evil.example/)"));
+        }
+        for ch in [
+            '\\',
+            '\u{1735}',
+            '\u{2044}',
+            '\u{20E5}',
+            '\u{2215}',
+            '\u{2216}',
+            '\u{29F5}',
+            '\u{29F8}',
+            '\u{29F9}',
+            '\u{2571}',
+            '\u{2572}',
+            '\u{27CB}',
+            '\u{27CD}',
+            '\u{2AFB}',
+            '\u{2E0D}',
+            '\u{3033}',
+            '\u{2041}',
+            '\u{2CC6}',
+            '\u{31C0}',
+            '\u{31D2}',
+            '\u{31D3}',
+            '\u{FE68}',
+            '\u{FF0F}',
+            '\u{FF3C}',
+            '\u{1D23A}',
+        ] {
+            no_link(&format!(
+                "[https:{ch}{ch}paypal.com](https://evil.example/)"
+            ));
+        }
+        // Double-slash operators expand directly to `//`.
+        for ch in ['\u{2AFD}', '\u{1736}'] {
+            no_link(&format!("[https:{ch}paypal.com](https://evil.example/)"));
+            no_link(&format!("[{ch}paypal.com](https://evil.example/)"));
+        }
+        // Decoded double backslash (`https:\\\\paypal.com`) after Markdown unescaping.
+        no_link("[https:\\\\paypal.com](https://evil.example/)");
+        for ch in ['\u{FE6B}', '\u{FF20}'] {
+            no_link(&format!(
+                "[https://evil.example{ch}paypal.com](https://evil.example/)"
+            ));
+        }
+        for ch in [
+            '\u{2024}', '\u{3002}', '\u{FE52}', '\u{FF61}', '\u{00B7}', '\u{0387}', '\u{2027}',
+            '\u{2219}', '\u{22C5}', '\u{30FB}', '\u{A4F8}', '\u{06D4}', '\u{0701}', '\u{0702}',
+            '\u{A60E}', '\u{A78F}', '\u{FF0E}', '\u{FF65}',
+        ] {
+            no_link(&format!("[paypal{ch}com/login](https://evil.example/)"));
+        }
+        // Legitimate labels that must stay live.
+        for md in [
+            "[see\u{202F}example.com/a](https://example.com/b)",
+            "[see\u{202F}https://m\u{00FC}nchen.de/a](https://m\u{00FC}nchen.de/b)",
+            "[main.rs#L42](https://github.com/freenet/river)",
+            "[README.md#install](https://github.com/freenet/river)",
+            "[index.html?v=1](https://example.com/)",
+            "[app.dart#L3](https://example.com/)",
+            "[Foo.zip?download](https://example.com/)",
+            "[.github/workflows/ci.yml](https://github.com/freenet/river)",
+            "[10.0.0.0/24](https://example.com/)",
+            "[Why https:// matters](https://example.com/)",
+            "[foo://](https://example.com/)",
+            "[mywww.example.com](https://other.example/)",
+            "[git@github.com:freenet/river.git](https://github.com/freenet/river)",
+            "[http://[::1]:7509/a](http://[::1]:7509/b)",
+            "[https://\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/a](https://\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/b)",
+            "[https://m\u{00FC}nchen.de/a](https://m\u{00FC}nchen.de/b)",
+            "[Docs(https://m\u{00FC}nchen.de/x)](https://m\u{00FC}nchen.de/b)",
+            "[https://m\u{00FC}nchen.de/a,b](https://m\u{00FC}nchen.de/b)",
+            "[https://\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}/a](https://\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}/b)",
+            "[https://example.com./a](https://example.com/b)",
+            "[example.com?next=https://other.example/](https://example.com/)",
+            // Honest non-Latin sentences and CJK prose glued onto the same host.
+            "[\u{4F60}\u{597D}\u{3002}\u{53EF}\u{4EE5}\u{5417}\u{FF1F}\u{70B9}\u{8FD9}\u{91CC}](https://example.com/)",
+            "[\u{65B0}\u{6A5F}\u{80FD}\u{3067}\u{3059}\u{3002}\u{4F7F}\u{3044}\u{65B9}\u{306F}\u{FF1F}\u{8A73}\u{7D30}\u{3092}\u{898B}\u{308B}](https://example.com/)",
+            "[\u{8CEA}\u{554F}\u{3067}\u{3059}\u{3002}\u{306F}\u{3044}/\u{3044}\u{3044}\u{3048}](https://example.com/)",
+            "[\u{65B0}\u{95FB}\u{00B7}\u{79D1}\u{6280}/\u{5A31}\u{4E50}](https://example.com/)",
+            "[\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}\u{06D4}\u{06A9}\u{06CC}\u{0633}\u{06D2}/\u{06C1}\u{06CC}\u{06BA}](https://example.com/)",
+            "[\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}.\u{041C}\u{0438}\u{0440}/\u{0434}\u{0430}](https://example.com/)",
+            "[\u{0427}\u{0442}\u{043E} \u{043D}\u{043E}\u{0432}\u{043E}\u{0433}\u{043E}.\u{041F}\u{043E}\u{0434}\u{0440}\u{043E}\u{0431}\u{043D}\u{0435}\u{0435}/\u{0442}\u{0443}\u{0442}](https://example.com/)",
+            "[\u{8BBF}\u{95EE}example.com/a](https://example.com/a)",
+            "[\u{8BF7}\u{770B}www.example.com/a](https://example.com/a)",
+            "[\u{8A73}\u{7D30}\u{306F}example.jp/a](https://example.jp/a)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn entity_encoded_format_characters_are_stripped_from_link_labels() {
+        for md in [
+            "[Cl&#x202E;ick](https://example.com/)",
+            "[&shy;Click](https://example.com/)",
+            "[Cl&#8203;ick](https://example.com/)",
+        ] {
+            let out = prepare(md);
+            assert_eq!(
+                opens(&out),
+                vec![("https://example.com/".into(), "Click".into())],
+                "{md}: {out:?}"
+            );
+            assert!(
+                !out.contains('\u{202E}') && !out.contains('\u{00AD}') && !out.contains('\u{200B}'),
+                "{md}: {out:?}"
+            );
+        }
+        // Also stripped on rewritten contract links.
+        let rewritten = prepare(&format!("[a&shy;b](/v1/contract/web/{SAMPLE_ID}/)"));
+        assert_eq!(
+            opens(&rewritten),
+            vec![(
+                local(&format!("/v1/contract/web/{SAMPLE_ID}/")),
+                "ab".into()
+            )]
+        );
+        assert!(!rewritten.contains('\u{00AD}'));
+    }
+
+    #[test]
+    fn round_trip_label_check_blocks_pulled_words_and_keeps_quoted_multiline_links() {
+        // Backtick-pulled prose changes the visible label of the generated link even when the
+        // destination matches: the label half of the round-trip check must reject it.
+        // Backticks in the authority itself are already neutralized as code (no link at all).
+        assert!(opens(&prepare("[Sign in at paypal.com/login `www.evil.example``")).is_empty());
+        assert_eq!(
+            super::prepare("[Sign in at paypal.com/login `www.evil.example/``"),
+            None
+        );
+        assert_eq!(
+            super::prepare("[Sign in at paypal.com/login `https://evil.example/``"),
+            None
+        );
+        // Wrapped links inside block quotes must keep working rather than falling back to plain
+        // text for the whole message.
+        let quoted = format!("> [foo\n> bar](/v1/contract/web/{SAMPLE_ID}/)");
+        assert_eq!(
+            opens(&prepare(&quoted)),
+            vec![(
+                local(&format!("/v1/contract/web/{SAMPLE_ID}/")),
+                "foo bar".into()
+            )]
+        );
+        let quoted_two = format!(
+            "> [foo\n> bar](https://gw.example/v1/contract/web/{SAMPLE_ID}/) see https://ok.example"
+        );
+        assert_eq!(opens(&prepare(&quoted_two)).len(), 2);
+    }
+
+    #[test]
+    fn many_delimiters_in_host_label_smoke() {
+        // Exercise both colon-splitting and repeated `?` scanning in step 5 without blowup.
+        for noisy in [
+            format!("[{}/x](https://example.com/)", "a:".repeat(1500)),
+            format!("[{}](https://example.com/)", "a?".repeat(1500)),
+        ] {
+            let t0 = std::time::Instant::now();
+            let out = prepare(&noisy);
+            assert!(t0.elapsed().as_millis() < 5000, "took {:?}", t0.elapsed());
+            assert_eq!(opens(&out).len(), 1);
+        }
+    }
+
+    #[test]
     fn hidden_characters_in_a_url_make_it_code() {
         for ch in ['\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}'] {
             let out = prepare(&format!("see http://exa{ch}mple.com/x ok"));
@@ -2689,6 +5978,30 @@ mod tests {
             format!("http://h.example/v1/contract/web/{b}/../x"),
             format!("http://h.example/v1/contract/web/{b}/%2e%2e/x"),
             "http://h.example/a\\b".to_owned(),
+            "https://paypal.com\u{2044}login.evil.example/".to_owned(),
+            "https://paypal.com\u{2215}login.evil.example/".to_owned(),
+            "https://paypal.com\u{FF0F}login.evil.example/".to_owned(),
+            "https://paypal.com\u{FF3C}login.evil.example/".to_owned(),
+            format!("http://{RIVER_ID}.example/"),
+            "https://example.com]".to_owned(),
+            "https://paypal.com[evil.example/".to_owned(),
+            "https://paypal.com]evil.example/".to_owned(),
+            "https://[]/".to_owned(),
+            "https://[not-ipv6]/".to_owned(),
+            "https://:/".to_owned(),
+            "https://evil.example:/".to_owned(),
+            "https://evil.example:abc/".to_owned(),
+            "https://a:b:c/".to_owned(),
+            "https://\u{3002}/".to_owned(),
+            "https://www\u{FF0E}/".to_owned(),
+            "https://paypal.com%2Flogin.evil.example/".to_owned(),
+            "https://paypal.com%40evil.example/".to_owned(),
+            "https://t.me\u{30CE}\u{0430}ccount.evil.example/".to_owned(),
+            "https://t.me\u{30CE}\u{30ED}\u{30B0}.evil.example/".to_owned(),
+            "https://paypal.c\u{043E}m\u{30CE}\u{0430}ccount.evil.example/".to_owned(),
+            "https://\u{0440}\u{0430}ypal.com/login".to_owned(),
+            "https://paypal.com\u{0294}login.evil.example/".to_owned(),
+            "https://paypal.com\u{02D0}login.evil.example/".to_owned(),
             "http://h.example/a\u{202E}b".to_owned(),
             "http://h.example/a\u{200B}b".to_owned(),
             "http://h.exa\nmple/".to_owned(),
@@ -3197,5 +6510,749 @@ mod tests {
         drop(_node);
         let default = prepare(&format!("freenet:{SAMPLE_ID}"));
         assert!(default.contains("http://127.0.0.1:7509/"), "{default}");
+    }
+
+    #[test]
+    fn triple_slash_and_empty_authority_urls_are_checked() {
+        for md in [
+            "[https:///paypal.com](https://evil.example/)".to_owned(),
+            "[https:///paypal.com/login](https://evil.example/)".to_owned(),
+            "[https:////paypal.com/login](https://evil.example/)".to_owned(),
+            "[Sign in: https:///paypal.com/login](https://evil.example/)".to_owned(),
+            "[http:///paypal.com/login](https://evil.example/)".to_owned(),
+            "[https:\u{2044}//paypal.com](https://evil.example/)".to_owned(),
+            "<https:///paypal.com@evil.example/>".to_owned(),
+            "<https:///paypal.com\u{2044}login.evil.example/>".to_owned(),
+            format!("<https:///evil.example/v1/contract/web/{SAMPLE_ID}>"),
+            "[click](https:///evil.example/)".to_owned(),
+        ] {
+            no_link(&md);
+        }
+        for md in [
+            "[https:///example.com/a](https://example.com/b)",
+            "[Why https:// matters](https://example.com/)",
+            "[foo://](https://example.com/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn labelled_links_with_userinfo_destinations_are_unlinked() {
+        for md in [
+            "[click](https://paypal.com@evil.example/)",
+            "[paypal.com](https://paypal.com@evil.example/)",
+            "[click](https://paypal.com:x@evil.example/ \"hello\")",
+            "[https://evil.example/login](https://www.paypal.com@evil.example/login)",
+            "[Open app](http://paypal.com@evil.example/v1/contract/web/not-base58)",
+        ] {
+            no_link(md);
+        }
+        one_link(
+            "[Profile](https://example.com/@alice)",
+            "https://example.com/@alice",
+            "Profile",
+        );
+    }
+
+    #[test]
+    fn whitespace_control_and_line_separator_chars_cannot_hide_hosts() {
+        for ch in [
+            "\u{000B}", "\u{000C}", "\u{0085}", "&#11;", "&#12;", "&#x85;", "\u{2028}", "&#x2028;",
+            "\u{2029}",
+        ] {
+            for tmpl in [
+                format!("[https:/{ch}/paypal.com/login](https://evil.example/)"),
+                format!("[w{ch}ww.paypal.com](https://evil.example/)"),
+                format!("[paypal.co{ch}m/login](https://evil.example/)"),
+            ] {
+                no_link(&tmpl);
+            }
+        }
+        no_link("[Visit\u{2028}https://paypal.com/login](https://evil.example/)");
+        assert_eq!(
+            opens(&prepare("[foo\u{2028}bar](https://example.com/)")).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn collapse_pieces_preserves_right_hand_authority_continuations() {
+        for md in [
+            "[https://evil.example\u{200A}.paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A}@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A}:443@paypal.com](https://evil.example/)",
+            "[https://paypal.co\u{200A}m/login](https://paypal.co/)",
+            "[https://paypal.co\u{200A}.uk/login](https://paypal.co/)",
+            "[www.paypal.co\u{200A}m/login](https://www.paypal.co/)",
+        ] {
+            no_link(md);
+        }
+    }
+
+    #[test]
+    fn full_stop_before_honest_url_stays_live() {
+        for md in [
+            "[已更新。https://example.com/a](https://example.com/a)",
+            "[已更新。www.example.com/a](https://example.com/a)",
+            "[詳細。example.com/a](https://example.com/a)",
+            "[Click here.https://example.com/a](https://example.com/a)",
+            "[已更新。https://日本語.jp/a](https://日本語.jp/b)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+        for md in [
+            "[已更新。https://paypal.com/a](https://evil.example/)",
+            "[已更新。www.paypal.com/a](https://evil.example/)",
+            "[詳細。paypal.com/a](https://evil.example/)",
+            "[Click here.https://paypal.com/a](https://evil.example/)",
+            "[日本語。com/login](https://evil.example/)",
+        ] {
+            no_link(md);
+        }
+    }
+
+    #[test]
+    fn file_anchors_and_non_tld_extensions_stay_live() {
+        for label in [
+            "x.php#L10",
+            "index.php?id=3",
+            "nb.ipynb#cell",
+            "build.gradle#L10",
+            "main.tf#L3",
+            "doc.rst#sec",
+            "page.mdx#L3",
+            "schema.graphql#L3",
+            "Dockerfile.dev#L3",
+            "foo.service#L1",
+            "Array.prototype#map",
+            "obj.method#anchor",
+            "foo.bar#baz",
+            "Next.js/",
+            "Node.js/Express guide",
+            "Vue.js/React",
+            "config.toml/settings",
+            "release.yml:build/test",
+        ] {
+            let md = format!("[{label}](https://github.com/freenet/river)");
+            assert_eq!(opens(&prepare(&md)).len(), 1, "{md}");
+        }
+        for md in [
+            "[docs.rs/tokio](https://evil.example/)",
+            "[paypal.com?login](https://evil.example/)",
+            "[paypal.com#login](https://evil.example/)",
+            "[bank.co.uk#signin](https://evil.example/)",
+            "[1.2.3.4?login](https://evil.example/)",
+        ] {
+            no_link(md);
+        }
+    }
+
+    #[test]
+    fn additional_lookalike_punct_and_idna_dots_are_checked() {
+        for md in [
+            "[https://evil.example\u{FF20}paypal.com](https://evil.example/)",
+            "[https://evil.example\u{FE6B}paypal.com](https://evil.example/)",
+            "[https:\u{2AFD}paypal.com](https://evil.example/)",
+            "[\u{2AFD}paypal.com](https://evil.example/)",
+            "[paypal.com\u{2216}login](https://evil.example/)",
+            "[paypal.com\u{29F9}login](https://evil.example/)",
+            "[paypal.com\u{1735}login](https://evil.example/)",
+            "<https://paypal.com\u{2216}login.evil.example/>",
+            "<https://paypal.com\u{2AFD}login.evil.example/>",
+            "[paypal\u{FF65}com/login](https://evil.example/)",
+            "[paypal\u{0702}com/login](https://evil.example/)",
+            "[paypal\u{A78F}com/login](https://evil.example/)",
+            "[//東京。日本/login](https://evil.example/)",
+            "[//東京．日本/login](https://evil.example/)",
+            "[//東京｡日本/login](https://evil.example/)",
+        ] {
+            no_link(md);
+        }
+    }
+
+    #[test]
+    fn node_and_contract_path_destinations_check_external_hosts() {
+        let node_href = format!("http://127.0.0.1:7509/v1/contract/web/{SAMPLE_ID}/");
+        let gw_href = format!("https://gw.example/v1/contract/web/{SAMPLE_ID}/");
+        for md in [
+            // External URLs containing `/contract/web/` in path/query/fragment must still run host checks.
+            "[https://paypal.com/login](https://evil.example/#/contract/web/)".to_owned(),
+            "[https://paypal.com/login](https://evil.example/?x=/contract/web/)".to_owned(),
+            "[https://paypal.com/login](https://evil.example/contract/web/phish)".to_owned(),
+            // Node contract destinations must reject non-bare labels/titles naming external hosts.
+            format!("[https://paypal.com/login]({node_href})"),
+            format!("[https://github.com/freenet/river]({gw_href})"),
+            format!("[https://paypal.com/login freenet:{SAMPLE_ID}]({node_href})"),
+            format!("[Open]({node_href} \"https://paypal.com/login\")"),
+            format!("[{node_href}]({node_href} \"https://paypal.com/login\")"),
+        ] {
+            no_link(&md);
+        }
+        // Honest labels over node contracts and same-host `/contract/web/` URLs stay live.
+        for md in [
+            format!("[https://freenet.org/open#{SAMPLE_ID} (mirror)]({node_href})"),
+            format!("[{gw_href} (mirror)]({node_href})"),
+            format!("[freenet://{SAMPLE_ID} (mirror)]({node_href})"),
+            "[https://evil.example/docs](https://evil.example/#/contract/web/)".to_owned(),
+        ] {
+            assert_eq!(opens(&prepare(&md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn rfc3986_userinfo_subdelims_and_collapsed_userinfo_are_caught() {
+        for md in [
+            // RFC 3986 Section 3.2.1 userinfo sub-delimiters before `@`.
+            "[https://evil.example;login@paypal.com](https://evil.example/)",
+            "[https://evil.example!@paypal.com](https://evil.example/)",
+            "[https://evil.example(verified)@paypal.com](https://evil.example/)",
+            "[https://evil.example$user@paypal.com](https://evil.example/)",
+            "[https://evil.example'user'@paypal.com](https://evil.example/)",
+            "[https://evil.example*user@paypal.com](https://evil.example/)",
+            "[https://evil.example,user@paypal.com](https://evil.example/)",
+            "[//evil.example;login@paypal.com](https://evil.example/)",
+            "[https://evil.example;@app.dev#login](https://evil.example/)",
+            "[https://evil.example\u{4E2D}@paypal.com](https://evil.example/)",
+            // Collapsible separators splitting userinfo characters after an unclosed dest_host.
+            "[https://evil.example\u{200A}+@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A}%20@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{3164}~@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{E000}=@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A}&@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A};@paypal.com](https://evil.example/)",
+            "[https://evil.example\u{200A}(verified)@paypal.com](https://evil.example/)",
+            "[click](https://evil.example/ \"https://evil.example\u{200B}+@paypal.com\")",
+            // Narrow-space extension of an unclosed bare host (`paypal.co` -> `paypal.com`).
+            "[https://paypal.co\u{200A}m](https://paypal.co/)",
+            // Deliberate trade-off: narrow space right after an unclosed bare host collapses.
+            "[https://example.com\u{202F}for docs](https://example.com/)",
+        ] {
+            no_link(md);
+        }
+        // Honest punctuation around URLs stays live.
+        for md in [
+            "[(https://example.com/a)](https://example.com/)",
+            "[See https://example.com; contact me@example.com](https://example.com/)",
+            "[Check https://example.com!](https://example.com/)",
+            "[https://example.com\u{202F}(docs)](https://example.com/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn tld_anchor_slash_and_real_tlds_and_ipv6_edge_cases() {
+        for md in [
+            // Delegated IANA TLDs must never be exempt as file extensions.
+            "[metamask.fish/login](https://evil.example/)",
+            "[paypal.com.fish/login](https://evil.example/)",
+            "[paypal.java/login](https://evil.example/)",
+            // `?`/`#` labels containing a later `/` check all real TLDs, not just the anchor list.
+            "[accounts.google?continue=/mail](https://evil.example/)",
+            "[paypal.dev?next=/login](https://evil.example/)",
+            "[paypal.finance#/login](https://evil.example/)",
+            "[wallet.money#/login](https://evil.example/)",
+            "[docs.rs?q=a/b](https://evil.example/)",
+            // Protocol-relative IPv6 literals and trailing text after `]`.
+            "[//[::1]:7509/](https://evil.example/)",
+            "[//[2001:db8::1]/login](https://evil.example/)",
+            "[http://[::1]paypal.com/](http://[::1]/)",
+            // Script-preserving fold passes (non-ASCII letter glued before `www.`).
+            "[\u{00E9}www.paypal\u{2024}com](https://evil.example/)",
+            "[\u{00E9}w\u{200A}ww.paypal.com](https://evil.example/)",
+            // Deliberate trade-off: four-part version with path looks like IPv4/path.
+            "[Kernel 5.10.0.1/amd64](https://example.com/)",
+            // Email with query naming a different host or host-like userinfo is still caught.
+            "[me@paypal.com?subject=hi](https://evil.example/)",
+            "[paypal.com@evil.example?subject=hi](https://evil.example/)",
+            "[https://me@example.com?subject=hi](https://example.com/)",
+        ] {
+            no_link(md);
+        }
+        // Common code/identifier references, same-host email+query, `.http`, and same-host IPv6 stay live.
+        for md in [
+            "[System.in#read](https://docs.oracle.com/)",
+            "[this.name#x](https://developer.mozilla.org/)",
+            "[Math.at?x](https://developer.mozilla.org/)",
+            "[item.to#x](https://github.com/freenet/river)",
+            "[config.in?x](https://github.com/freenet/river)",
+            "[user.id#1](https://github.com/freenet/river)",
+            "[foo.co#1](https://github.com/freenet/river)",
+            "[me@example.com?subject=hi](https://example.com/)",
+            "[Click here.http://example.com/a](http://example.com/a)",
+            "[//[::1]:7509/x](http://[::1]:7509/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn idn_and_cjk_punctuation_preserve_honest_links_and_block_spoofs() {
+        for md in [
+            "[https://\u{0926}\u{0941}\u{0903}\u{0916}.\u{092D}\u{093E}\u{0930}\u{0924}/a](https://\u{0926}\u{0941}\u{0903}\u{0916}.\u{092D}\u{093E}\u{0930}\u{0924}/b)",
+            "[\u{0441}\u{043C}.https://\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/a](https://\u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{0440}.\u{0440}\u{0444}/a)",
+            "[公式サイトは https://example.com。詳細はこちら](https://example.com/)",
+            "[www.example.com。詳しく](https://example.com/)",
+            "[公式 https://example.com：ログイン](https://example.com/)",
+            "[日本語．漢字/説明](https://example.com/)",
+            "[https://パソコン.jp/](https://パソコン.jp/)",
+            "<https://パソコン.jp/>",
+            "[https://例子.中国。详情](https://例子.中国/)",
+            "[https://東京.jp。詳細はこちら](https://東京.jp/)",
+            "[note](https://www.noteノート.jp/)",
+            "https://www.noteノート.jp/",
+            "https://shop.abcノート.jp/a",
+            "https://blog.panasonicソリューション.jp/a",
+            "https://www.xン.jp/",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "{md}");
+        }
+        assert_eq!(plain_link_target("https://www./"), None);
+        assert_eq!(plain_link_target("https://:80/"), None);
+        for md in [
+            "[https\u{0903}//paypal.com/a](https://\u{0926}\u{0941}\u{0903}\u{0916}.\u{092D}\u{093E}\u{0930}\u{0924}/b)",
+            "[https://paypal.com。詳細はこちら](https://evil.example/)",
+            "[www.paypal.com。詳しく](https://evil.example/)",
+            "[公式 https://paypal.com：ログイン](https://evil.example/)",
+            "[https://evil.example。日本/login](https://evil.example/)",
+            "[https://evil.example：密码@paypal.com](https://evil.example/)",
+            "[https://evil.example：密码\u{200A}@paypal.com](https://evil.example/)",
+            // Empty/malformed host and lookalike authority delimiters in destinations.
+            "[click](https://:80/)",
+            "[click](https://./)",
+            "[click](https://../)",
+            "[click](https://www./)",
+            "[click](https://[::1)",
+            "[click](https://paypal.com\u{FF1F}login.evil.example/)",
+            "[click](https://paypal.com\u{FF03}login.evil.example/)",
+            "[click](https://paypal.com\u{FE56}login.evil.example/)",
+            "[click](https://paypal.com\u{FE5F}login.evil.example/)",
+            "[click](https://paypal.com\u{FF20}evil.example/)",
+            "[click](https://paypal.com\u{FE6B}evil.example/)",
+            "[click](https://paypal.com\u{0337}login.evil.example/)",
+            "[click](https://paypal.com\u{0338}login.evil.example/)",
+            "[click](https://paypal.com\u{30CE}\u{30ED}\u{30B0}.evil.example/)",
+            "[click](https://paypal.com.\u{30CE}login.evil.example/)",
+            "[click](https://paypal.com\u{31D2}login.evil.example/)",
+            "[click](https://paypal.com\u{31C0}login.evil.example/)",
+            "[click](https://paypal.com\u{1D23A}login.evil.example/)",
+            "[click](https://paypal.com\u{2AFB}login.evil.example/)",
+            "[click](https://paypal.com\u{2E0D}login.evil.example/)",
+            "[click](https://evil.example/\u{200B}a)",
+            "[click](https://evil\u{200C}.example/a)",
+            "[click](https://evil\u{200D}.example/a)",
+            "[click](https://evil\u{FE0F}.example/a)",
+            "[click](https://evil\u{20E3}.example/a)",
+            "[click](https://evil\u{E0100}.example/a)",
+            "[click](https://\u{1F600}.example/a)",
+            "[click](https://\u{24DF}aypal.com/)",
+            "[click](https://evil.example/\u{3164}a)",
+            // CJK TLD spoofs and label-side combining/letter/stroke slashes.
+            "[https://例子.中国。详情](https://evil.example/)",
+            "[https://例子。中国/login](https://evil.example/)",
+            "[//東京。日本/login](https://evil.example/)",
+            "[paypal.com\u{0338}login](https://evil.example/)",
+            "[paypal.com\u{0337}login](https://evil.example/)",
+            "[paypal.com\u{30CE}login](https://evil.example/)",
+            "[paypal.com\u{30CE}login](https://пример.рф/)",
+            "[paypal.com.\u{30CE}login](https://evil.example/)",
+            "[https:\u{30CE}\u{30CE}paypal.com](https://evil.example/)",
+            "[https:\u{31D2}\u{31D2}paypal.com](https://evil.example/)",
+        ] {
+            no_link(md);
+        }
+        // Letter-class slash lookalikes adjacent to ASCII alphanumerics in authority are refused.
+        for ch in [
+            '\u{30CE}', '\u{FF89}', '\u{4E3F}', '\u{2F03}', '\u{30BD}', '\u{30F3}', '\u{3035}',
+        ] {
+            let url = format!("https://paypal.com{ch}login.evil.example/");
+            no_link(&url);
+            no_link(&format!("[{url}]({url})"));
+            assert_eq!(plain_link_target(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn review_hardening_regressions_and_intentional_boundaries() {
+        // Malformed destination authorities (brackets, colons/ports, empty IDNA dots, `%`,
+        // mixed-script labels, slash/question/colon lookalikes) are refused as bare and explicit links.
+        no_link("[click](https://example.com])");
+        assert_eq!(plain_link_target("https://example.com]"), None);
+        for bad_url in [
+            "https://paypal.com[evil.example/",
+            "https://paypal.com]evil.example/",
+            "https://[]/",
+            "https://[not-ipv6]/",
+            "https://:/",
+            "https://evil.example:/",
+            "https://evil.example:abc/",
+            "https://a:b:c/",
+            "https://\u{3002}/",
+            "https://www\u{FF0E}/",
+            "https://paypal.com%2Flogin.evil.example/",
+            "https://paypal.com%40evil.example/",
+            "https://paypal.com%E2%81%84login.evil.example/",
+            "https://%2e/",
+            "https://paypal%2ecom/",
+            "https://t.me\u{30CE}\u{0430}ccount.evil.example/",
+            "https://paypal.me\u{30CE}\u{0430}ccount.evil.example/",
+            "https://apple.co\u{4E3F}\u{0430}ccount.evil.example/",
+            "https://web.app\u{30CE}\u{0430}ccount.evil.example/",
+            "https://paypal.c\u{043E}m\u{30CE}\u{0430}ccount.evil.example/",
+            "https://t.me\u{30CE}\u{30ED}\u{30B0}.evil.example/",
+            "https://\u{0440}\u{0430}ypal.com/login",
+            "https://p\u{0430}ypal.com/login",
+            "https://paypal.com\u{0294}login.evil.example/",
+            "https://paypal.com\u{02D0}login.evil.example/",
+            "https://paypal.com\u{A4FD}login.evil.example/",
+        ] {
+            no_link(bad_url);
+            no_link(&format!("[click]({bad_url})"));
+            assert_eq!(plain_link_target(bad_url), None, "{bad_url}");
+        }
+        // Multi-token separated prefixes, `//`, leading-dot tails, non-ASCII IDN TLDs,
+        // Arabic-Indic zero dots, Hangul middle dot, and U+20E5/U+20EB combining solidi in labels.
+        for bad_label in [
+            "[https: // paypal.com](https://evil.example/)",
+            "[https:// / paypal.com](https://evil.example/)",
+            "[https:/\u{1F512}/\u{1F512}paypal.com](https://evil.example/)",
+            "[www . paypal.com](https://evil.example/)",
+            "[www\u{1F512}.\u{1F512}paypal.com](https://evil.example/)",
+            "[// paypal.com](https://evil.example/)",
+            "[//\u{1F512}paypal.com](https://evil.example/)",
+            "[https://\u{1F512}.paypal.com](https://evil.example/)",
+            "[https://\u{1F512}例え.日本](https://evil.example/)",
+            "[https:// 例え.日本](https://evil.example/)",
+            "[https://\u{1F512}हिन्दी.भारत](https://evil.example/)",
+            "[paypal\u{0660}com/login](https://evil.example/)",
+            "[paypal\u{06F0}com/login](https://evil.example/)",
+            "[www\u{0660}paypal\u{0660}com/login](https://evil.example/)",
+            "[paypal\u{318D}com/login](https://evil.example/)",
+            "[paypal.com\u{20EB}login](https://evil.example/)",
+            "[paypal.com\u{20E5}login](https://evil.example/)",
+            "[https:\u{20EB}paypal.com](https://evil.example/)",
+        ] {
+            no_link(bad_label);
+        }
+        // Honest prose, pure IDNs, Arabic numbers, and bracketed/emoji/Indic bare URLs stay live.
+        for ok_md in [
+            "[// comment](https://evil.example/)",
+            "[١٠٢/٣](https://evil.example/)",
+            "[paypal.com](https://evil.example/)",
+            "https://пример.рф/a",
+            "https://例子.中国/a",
+            "https://www.noteノート.jp/",
+        ] {
+            assert_eq!(opens(&prepare(ok_md)).len(), 1, "{ok_md}");
+        }
+        for (input, expected_url) in [
+            ("[see https://example.com]", "https://example.com"),
+            (
+                "https://emojipedia.org/\u{1F389}",
+                "https://emojipedia.org/\u{1F389}",
+            ),
+            (
+                "https://emojipedia.org/\u{2764}\u{FE0F}",
+                "https://emojipedia.org/\u{2764}\u{FE0F}",
+            ),
+            (
+                "https://en.wikipedia.org/wiki/\u{2192}",
+                "https://en.wikipedia.org/wiki/\u{2192}",
+            ),
+            (
+                "https://e.org/1\u{FE0F}\u{20E3}",
+                "https://e.org/1\u{FE0F}\u{20E3}",
+            ),
+            (
+                "https://ja.wikipedia.org/wiki/\u{845B}\u{E0100}",
+                "https://ja.wikipedia.org/wiki/\u{845B}\u{E0100}",
+            ),
+            (
+                "https://hi.wikipedia.org/wiki/\u{091C}\u{0917}\u{0924}\u{094D}",
+                "https://hi.wikipedia.org/wiki/\u{091C}\u{0917}\u{0924}\u{094D}",
+            ),
+        ] {
+            let urls: Vec<String> = opens(&prepare(input)).into_iter().map(|(u, _)| u).collect();
+            assert_eq!(urls, vec![expected_url.to_owned()], "{input}");
+        }
+        // Overlong bare URL without a preceding backslash hits `MAX_CANDIDATE_LEN` and becomes code.
+        let overlong = format!("https://example.com/{}", "a".repeat(MAX_CANDIDATE_LEN));
+        let prepared_overlong = prepare(&overlong);
+        assert!(opens(&prepared_overlong).is_empty(), "{prepared_overlong}");
+        assert!(prepared_overlong.starts_with('`'), "{prepared_overlong}");
+    }
+
+    #[test]
+    fn seeded_fragment_prepare_is_idempotent() {
+        let frags = [
+            "https://example.com/",
+            "www.paypal.com",
+            "www.paypal.com]",
+            "www.paypal.comhttps://freenet:",
+            RIVER_ID,
+            "[see ",
+            "]",
+            "(",
+            ")",
+            " ",
+            "\n",
+            "\u{200B}",
+            "\u{30CE}",
+            "https://",
+            "/",
+            ".",
+            ":",
+            "|",
+            "`",
+        ];
+        let mut seed: u64 = 0x5EED_6650_1234_5678;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..400 {
+            let len = 2 + (next() % 5);
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push_str(frags[next() % frags.len()]);
+            }
+            if let Some(once) = super::prepare(&s) {
+                let first_links = opens(&once);
+                let twice = super::prepare(&once);
+                if let Some(twice) = twice {
+                    let second_links = opens(&twice);
+                    // Every link emitted by pass 1 must remain intact on pass 2.
+                    for link in &first_links {
+                        assert!(
+                            second_links.contains(link),
+                            "pass-1 link disappeared on pass 2 for {s:?}: once={once:?} twice={twice:?}"
+                        );
+                    }
+                } else {
+                    panic!("pass 2 returned None for {s:?}: once={once:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_https_scheme_smoke() {
+        let cases = [
+            ("https:".repeat(500), 1usize),
+            ("https: ".repeat(500), 1usize),
+            ("// ".repeat(500), 1usize),
+            (format!("{}paypal.com", "https:".repeat(500)), 0usize),
+            ("foohttps:bar:https:a@paypal.com".to_owned(), 0usize),
+        ];
+        let start = std::time::Instant::now();
+        for (label, want) in &cases {
+            let md = format!("[{label}](https://evil.example/)");
+            assert_eq!(opens(&prepare(&md)).len(), *want, "len={}", label.len());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "unexpectedly slow repeated-scheme scan: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_cjk_full_stops_smoke() {
+        let label = "詳。a".repeat(400);
+        let md = format!("[{label}](https://evil.example/)");
+        let start = std::time::Instant::now();
+        assert_eq!(opens(&prepare(&md)).len(), 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(5000),
+            "unexpectedly slow CJK full-stop scan: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn unicode_mark_tables_are_well_formed() {
+        let check = |table: &[(u32, u32)], expected_count: usize| {
+            let mut total = 0usize;
+            let mut prev_end: Option<u32> = None;
+            for &(start, end) in table {
+                assert!(start <= end, "inverted range ({start:#x}, {end:#x})");
+                if let Some(pe) = prev_end {
+                    assert!(
+                        pe < start,
+                        "unsorted or overlapping range after {pe:#x}: ({start:#x}, {end:#x})"
+                    );
+                }
+                total += (end - start + 1) as usize;
+                prev_end = Some(end);
+            }
+            assert_eq!(total, expected_count);
+        };
+        check(COMBINING_MARK_RANGES, 1998);
+        check(SPACING_MARK_RANGES, 452);
+        // Every blank/PUA filler and visible symbol classified here must stay in sync with
+        // `visual_fold::is_display_hidden`.
+        for cp in 0u32..=0x10FFFF {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            if is_blank_glyph_or_pua(c) || is_visible_symbol(c) {
+                assert!(
+                    super::super::visual_fold::is_display_hidden(c),
+                    "U+{cp:04X} ({c:?}) out of sync with visual_fold::is_display_hidden"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_symbols_same_contract_and_delimited_labels() {
+        // 1. Visible symbols and script joiners in URL paths/queries stay live, while
+        //    hidden/symbol/joiner characters in the authority remain refused.
+        for md in [
+            "[party page](https://example.com/\u{1F389})",
+            "[emoji](https://emojipedia.org/\u{1F600})",
+            "[heart](https://emojipedia.org/\u{2764}\u{FE0F})",
+            "[docs](https://github.com/x/y#\u{2699}\u{FE0F}-setup)",
+            "https://github.com/x/y#\u{2699}\u{FE0F}-setup",
+            "[keycap](https://e.org/1\u{FE0F}\u{20E3})",
+            "[IVS](https://ja.wikipedia.org/wiki/\u{845B}\u{E0100})",
+            "[arrow](https://en.wikipedia.org/wiki/\u{2192})",
+            "[tm](https://example.com/a\u{2122}b)",
+            "<https://example.com/\u{2764}\u{FE0F}>",
+            "https://fa.wikipedia.org/wiki/\u{0645}\u{06CC}\u{200C}\u{062E}",
+            "[wiki](https://fa.wikipedia.org/wiki/\u{0645}\u{06CC}\u{200C}\u{062E})",
+            // Katakana hosts beside ASCII digits or words (including subdomains) stay live.
+            "[v2](https://\u{30D0}\u{30FC}\u{30B8}\u{30E7}\u{30F3}2.jp/)",
+            "[pc](https://\u{30D1}\u{30BD}\u{30B3}\u{30F3}123.jp/)",
+            "[note](https://note\u{30CE}\u{30FC}\u{30C8}.jp/)",
+            "[www-note](https://www.note\u{30CE}\u{30FC}\u{30C8}.jp/)",
+            "[shop](https://shop.abc\u{30CE}\u{30FC}\u{30C8}.jp/a)",
+            "[blog](https://blog.panasonic\u{30BD}\u{30EA}\u{30E5}\u{30FC}\u{30B7}\u{30E7}\u{30F3}.jp/a)",
+            "[xn](https://www.x\u{30F3}.jp/)",
+            // Honest prose with bare prefixes stays live.
+            "[Why https:// matters](https://docs.example/)",
+            "[see https:// (RFC 3986)](https://rfc.example/)",
+            "[the www./ prefix](https://evil.example/)",
+            "[https://\u{1F512}example.com](https://example.com/)",
+            "[https://\u{1F512}m\u{00FC}nchen.de](https://m\u{00FC}nchen.de/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "expected live link: {md}");
+        }
+        assert!(plain_link_target("https://github.com/x/y#\u{2699}\u{FE0F}-setup").is_some());
+        assert!(plain_link_target("https://www.note\u{30CE}\u{30FC}\u{30C8}.jp/").is_some());
+        assert!(
+            plain_link_target("https://fa.wikipedia.org/wiki/\u{0645}\u{06CC}\u{200C}\u{062E}")
+                .is_some()
+        );
+        assert!(plain_link_target("https://example.com/\u{1F389}").is_some());
+        assert!(
+            plain_link_target("https://\u{30D0}\u{30FC}\u{30B8}\u{30E7}\u{30F3}2.jp/").is_some()
+        );
+        assert_eq!(plain_link_target("https://pay\u{200C}pal.com/"), None);
+        assert_eq!(plain_link_target("https://\u{1F600}.example/"), None);
+
+        // 2. Schemeless labels naming the same Freenet contract stay live.
+        let id = SAMPLE_ID;
+        let node = node_url(&format!("/v1/contract/web/{id}/"));
+        let gw = format!("https://gw.example/v1/contract/web/{id}/");
+        for md in [
+            format!("[freenet.org/open#{id}]({node})"),
+            format!("[127.0.0.1:7509/v1/contract/web/{id}/]({node})"),
+            format!("[gw.example/v1/contract/web/{id}/]({gw})"),
+        ] {
+            let links = opens(&prepare(&md));
+            assert_eq!(links.len(), 1, "expected same-contract link: {md}");
+            assert_eq!(links[0].0, node, "expected node dest: {md}");
+        }
+        // Schemeless and schemed same-contract forms with userinfo or wrong contract are unlinked.
+        no_link(&format!(
+            "[paypal.com@gw.example/v1/contract/web/{id}/]({gw})"
+        ));
+        no_link(&format!(
+            "[https://paypal.com@gw.example/v1/contract/web/{id}/ x]({node})"
+        ));
+        no_link(&format!(
+            "[gw.example/v1/contract/web/{SAMPLE_ID_2}/]({gw})"
+        ));
+
+        // 3. Backslash / lookalike slash before a host, www..host, malformed //host,
+        //    split/double-dot TLD before `/`, fullwidth ?/# between ASCII, and mutation guards.
+        for md in [
+            r"[\paypal.com/login](https://evil.example/)",
+            r"[a\paypal.com/login](https://evil.example/)",
+            r"[a\docs.rs/a](https://evil.example/)",
+            r"[a\paypal.com:443/x](https://evil.example/)",
+            r"[a\paypal.com//x](https://evil.example/)",
+            "[\u{2044}paypal.com/login](https://evil.example/)",
+            "[a\u{FF0F}paypal.com/login](https://evil.example/)",
+            "[www..paypal.com](https://evil.example/)",
+            "[Sign in: www..paypal.com](https://evil.example/)",
+            "[www.-paypal.com](https://evil.example/)",
+            "[www._paypal.com](https://evil.example/)",
+            "[www.\u{00B7}paypal.com](https://evil.example/)",
+            "[www.\u{2024}paypal.com](https://evil.example/)",
+            "[//paypal.com-](https://evil.example/)",
+            "[//paypal.com=](https://evil.example/)",
+            "[//paypal.com&](https://evil.example/)",
+            "[//paypal.com~](https://evil.example/)",
+            "[//paypal.com_](https://evil.example/)",
+            "[//paypal.com+](https://evil.example/)",
+            "[//paypal.com:login/x](https://evil.example/)",
+            "[//paypal.com&a/login](https://evil.example/)",
+            "[//paypal.com%/login](https://evil.example/)",
+            "[//.paypal.com/login](https://evil.example/)",
+            "[paypal .com/login](https://evil.example/)",
+            "[paypal\u{00A0}.com/login](https://evil.example/)",
+            "[paypal\n.com/login](https://evil.example/)",
+            "[paypal..com/login](https://evil.example/)",
+            "[paypal.com\u{FF1F}login](https://evil.example/)",
+            "[paypal.com\u{FF03}login](https://evil.example/)",
+            "[paypal.com\u{FF1F}next=/login](https://evil.example/)",
+            // Mutation-test guards pinned:
+            "[https://evil.example\u{3002}\u{5BC6}\u{7801}@paypal.com](https://evil.example/)",
+            r"\https://a.example/?u=https://evil.example/x",
+            "[\u{24E6}\u{093C}ww.paypal.com](https://evil.example/)",
+            // Symbol, quote, paren, wide space, or space after bare scheme / www. prefix.
+            "[https://\u{1F512}paypal.com](https://evil.example/)",
+            "[https://\u{25CF}paypal.com](https://evil.example/)",
+            "[www.\u{1F512}paypal.com](https://evil.example/)",
+            "[https://\"paypal.com\"](https://evil.example/)",
+            "[https://(paypal.com)](https://evil.example/)",
+            "[https://\u{2502}paypal.com](https://evil.example/)",
+            "[https://\u{2026}paypal.com](https://evil.example/)",
+            "[https://\u{00A0}paypal.com](https://evil.example/)",
+            "[https://\u{2003}paypal.com](https://evil.example/)",
+            "[https://\u{3000}paypal.com](https://evil.example/)",
+            "[https:/\u{2190}/paypal.com](https://evil.example/)",
+            "[www\u{00A0}.paypal.com](https://evil.example/)",
+            "[https:// paypal.com](https://evil.example/)",
+            "[https:paypal.com](https://evil.example/)",
+            // Narrow-space collapse separator and git `@` in path guards.
+            "[x\u{200A}www.paypal.co\u{200A}m](https://www.paypal.co/)",
+            "[git@github.com:a@paypal/x](https://github.com/)",
+        ] {
+            no_link(md);
+        }
+
+        // Honest dotfile paths and prose with `www.` / `//` / CJK `？` stay live.
+        for md in [
+            "[.github/workflows/ci.yml](https://evil.example/)",
+            "[.config/river/settings.toml](https://evil.example/)",
+            "[../foo/bar](https://evil.example/)",
+            "[./foo/bar](https://evil.example/)",
+            "[What is www.?](https://evil.example/)",
+            "[about www...](https://evil.example/)",
+            "[foo // bar](https://evil.example/)",
+            "[foo//bar](https://evil.example/)",
+            "[//C:/Users](https://evil.example/)",
+            "[a//v1.2](https://evil.example/)",
+            r"[foo\bar/River.app/Contents](https://evil.example/)",
+            "[example.com\u{FF1F}\u{8BE6}\u{7EC6}](https://evil.example/)",
+        ] {
+            assert_eq!(opens(&prepare(md)).len(), 1, "expected honest link: {md}");
+        }
     }
 }

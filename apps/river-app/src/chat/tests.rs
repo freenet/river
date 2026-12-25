@@ -1823,6 +1823,35 @@ fn a_message_cannot_name_one_site_and_open_another_with_html() {
     }
 }
 
+/// A description drawn with its HTML as text shows the address inside a comment or tag, so
+/// `prepare_showing_html` must be used and the link is removed (in the header and details).
+#[test]
+fn a_description_cannot_name_one_site_and_open_another_with_html() {
+    for label in [
+        "<!-- https://paypal.com/login -->",
+        "paypal.com<b></b>/login",
+    ] {
+        let desc = format!("Welcome\n\n[{label}](https://evil.example/)");
+        let mut rt = described(&desc, WINDOW_SIZE);
+        press(&mut rt, "description-toggle");
+        assert!(
+            rt.find("https://evil.example/").is_none(),
+            "header: {label}"
+        );
+        let drawn = texts(&rt).join("\n").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(drawn.contains(label), "header: {label}");
+
+        let mut rt = described(&desc, WINDOW_SIZE);
+        press(&mut rt, "description-open");
+        assert!(
+            rt.find("https://evil.example/").is_none(),
+            "details: {label}"
+        );
+        let drawn = texts(&rt).join("\n").replace(['\u{2066}', '\u{2069}'], "");
+        assert!(drawn.contains(label), "details: {label}");
+    }
+}
+
 #[test]
 fn the_control_follows_the_room_and_its_edits() {
     let mut rt = described(&long_line(), WINDOW_SIZE);
