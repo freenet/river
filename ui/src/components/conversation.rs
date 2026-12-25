@@ -306,10 +306,10 @@ fn submit_action_now(
         (
             action_secret(room_data),
             room_data.signing_key().cloned(),
-            crate::util::send_time::newest_message_time(&room_data.room_state),
+            crate::util::send_time::newest_message_time(&room_data.room_state, acted_at.into()),
         )
     };
-    let newest = newest_for_send(&room, &author_vk, newest);
+    let newest = newest_for_send(&room, &author_vk, newest, acted_at.into());
     let seal_under = sealing_secret(&room, secret)?;
     let mut messages = Vec::with_capacity(actions.len());
     for action in actions {
@@ -404,9 +404,14 @@ fn newest_for_send(
     room: &ed25519_dalek::VerifyingKey,
     author_vk: &ed25519_dalek::VerifyingKey,
     room_newest: Option<river_core::SignedTime>,
+    now: river_core::SignedTime,
 ) -> Option<river_core::SignedTime> {
+    let now = now.whole_millis();
+    let cap = now
+        .checked_add(crate::util::send_time::SEND_FUTURE_CAP)
+        .unwrap_or(now);
     let pending = match OUTBOX.try_peek() {
-        Ok(outbox) => outbox.newest_pending_time(room, author_vk),
+        Ok(outbox) => outbox.newest_pending_time(room, author_vk, cap),
         Err(_) => {
             warn!("OUTBOX busy while stamping a send; ordering against queued sends is skipped");
             None
@@ -419,22 +424,11 @@ fn newest_for_send(
 /// will cover and, for a sealed body, what it was sealed from. `None`
 /// (logged) if it does not serialize.
 ///
-/// Stamped now, when the user acts, and never restamped: several messages
-/// made quickly keep their order however their signatures arrive. Never
-/// earlier than `newest` plus a millisecond (`util::send_time`,
-/// freenet/river#1253), so a reply sorts after what it answers.
-fn unsigned_message(
-    room: ed25519_dalek::VerifyingKey,
-    author_vk: &ed25519_dalek::VerifyingKey,
-    body: (RoomMessageBody, Option<SealInput>),
-    newest: Option<river_core::SignedTime>,
-) -> Option<NewMessage> {
-    unsigned_message_at(room, author_vk, body, get_current_system_time(), newest)
-}
-
-/// `unsigned_message`, stamped from `time`: when the user acted, for a message
-/// built a task later (`submit_action_now`). `newest` is the newest message
-/// time the room held when it was built.
+/// Stamped from `time` (when the user acted) and never restamped: several
+/// messages made quickly keep their order however their signatures arrive.
+/// Never earlier than `newest` plus a millisecond when `newest` is within
+/// `SEND_FUTURE_CAP` ahead of `time` (`util::send_time`, freenet/river#1253),
+/// so a reply sorts after what it answers.
 fn unsigned_message_at(
     room: ed25519_dalek::VerifyingKey,
     author_vk: &ed25519_dalek::VerifyingKey,
@@ -1731,7 +1725,7 @@ fn queue_message(
     // or identity change since the last render is seen. Only what a
     // send needs, and the borrow ends here, before the message is
     // built or queued.
-    let (identity, secret, max_size, newest) = {
+    let (identity, secret, max_size, now, newest) = {
         let Ok(rooms) = ROOMS.try_read() else {
             warn!("ROOMS signal busy while sending; the draft is kept");
             return Err("the room is busy, try again".to_string());
@@ -1749,6 +1743,7 @@ fn queue_message(
         if identity.author_vk != author {
             return Err("this room's identity changed, try again".to_string());
         }
+        let now = get_current_system_time();
         (
             identity,
             action_secret(room_data),
@@ -1757,7 +1752,8 @@ fn queue_message(
                 .configuration
                 .configuration
                 .max_message_size,
-            crate::util::send_time::newest_message_time(&room_data.room_state),
+            now,
+            crate::util::send_time::newest_message_time(&room_data.room_state, now.into()),
         )
     };
 
@@ -1818,8 +1814,10 @@ fn queue_message(
         ));
     }
 
-    let newest = newest_for_send(&current_room, &identity.author_vk, newest);
-    let Some(message) = unsigned_message(current_room, &identity.author_vk, content, newest) else {
+    let newest = newest_for_send(&current_room, &identity.author_vk, newest, now.into());
+    let Some(message) =
+        unsigned_message_at(current_room, &identity.author_vk, content, now, newest)
+    else {
         return Err("the message could not be encoded".to_string());
     };
 

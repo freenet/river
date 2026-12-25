@@ -2,9 +2,10 @@
 //!
 //! The room orders messages by `(time, id)`, and `time` is the sender's own clock. When the author
 //! of a message runs ahead of the person replying, the reply used to sort ABOVE what it answers.
-//! A sent message is therefore stamped `max(now, newest_visible + 1 ms)`, never more than
-//! [`SEND_FUTURE_CAP`] ahead of `now`, so one future-dated or hostile message cannot drag every
-//! later send forward.
+//! A sent message is therefore stamped `max(now, newest_visible + 1 ms)` when `newest_visible`
+//! is within [`SEND_FUTURE_CAP`] ahead of `now`. Messages further in the future are ignored (the
+//! stamp falls back to `now` rather than clamping to `now + SEND_FUTURE_CAP`), so one future-dated
+//! or hostile message cannot drag every later send forward.
 //!
 //! Client-only: nothing here is in the room contract. The desktop app
 //! (`apps/river-app/src/signed_time.rs`) and riverctl (`cli/src/signed_time.rs`) carry the same
@@ -17,20 +18,27 @@ use std::time::Duration;
 
 /// How far ahead of the sender's clock a stamp may be pushed.
 ///
-/// Deliberately larger than the display clamp in `ui/src/components/conversation.rs`
-/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s). A stamp more than 60 s ahead of real time shows with the "~"
-/// clamp mark, which is accurate: the stamp is ahead of real time. Five minutes is the bound on
-/// how far one future-dated or hostile message can drag every later send.
-pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(5 * 60);
+/// Kept strictly below the display clamp in `ui/src/components/conversation.rs`
+/// (`CLOCK_SKEW_TOLERANCE_SECS`, 60 s) and below moderation future-timestamp thresholds (60 s),
+/// while still covering ordinary minor clock skew between participants. Any message more than
+/// `SEND_FUTURE_CAP` ahead of `now` is ignored rather than clamped to the cap, so one broken or
+/// hostile clock cannot pull later normal sends into the future.
+pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
 
 /// The stamp for a message sent at `now`, given the newest message time the sender holds.
 /// Whole milliseconds.
+///
+/// If `newest_visible` is more than [`SEND_FUTURE_CAP`] ahead of `now`, it is ignored and `now`
+/// is returned rather than clamping to `now + SEND_FUTURE_CAP`.
 pub fn send_time(now: SignedTime, newest_visible: Option<SignedTime>) -> SignedTime {
     let now = now.whole_millis();
     let Some(newest) = newest_visible else {
         return now;
     };
     let cap = now.checked_add(SEND_FUTURE_CAP).unwrap_or(now);
+    if newest > cap {
+        return now;
+    }
     // Rounded down first, so the +1 ms is strictly after `newest` even for a sub-millisecond time.
     let after = newest
         .whole_millis()
@@ -43,13 +51,18 @@ pub fn send_time(now: SignedTime, newest_visible: Option<SignedTime>) -> SignedT
     }
 }
 
-/// The largest message time in `state`.
-pub fn newest_message_time(state: &ChatRoomStateV1) -> Option<SignedTime> {
+/// The largest message time in `state` that is at most [`SEND_FUTURE_CAP`] ahead of `now`.
+/// Messages further in the future are ignored so an outlier cannot mask a legitimate recent
+/// message or drag later sends forward.
+pub fn newest_message_time(state: &ChatRoomStateV1, now: SignedTime) -> Option<SignedTime> {
+    let now = now.whole_millis();
+    let cap = now.checked_add(SEND_FUTURE_CAP).unwrap_or(now);
     state
         .recent_messages
         .messages
         .iter()
         .map(|m| m.message.time)
+        .filter(|&t| t <= cap)
         .max()
 }
 
@@ -71,16 +84,17 @@ pub(crate) mod tests {
     pub(crate) const VECTORS: &[(u64, Option<u64>, u64)] = &[
         // (d) an empty room
         (NOW, None, NOW),
-        // (a) the sender's clock is behind: newest is 30 s ahead
-        (NOW, Some(NOW + 30_000), NOW + 30_001),
+        // (a) the sender's clock is behind: newest is 15 s ahead (within cap)
+        (NOW, Some(NOW + 15_000), NOW + 15_001),
         // (b) normal or ahead
         (NOW, Some(NOW - 5_000), NOW),
         (NOW, Some(NOW - 1), NOW),
         (NOW, Some(NOW), NOW + 1),
-        // (c) the cap
-        (NOW, Some(NOW + 3_600_000), NOW + 300_000),
-        (NOW, Some(NOW + 299_999), NOW + 300_000),
-        (NOW, Some(NOW + 300_000), NOW + 300_000),
+        // (c) cap boundary: within or at cap is honored up to cap; beyond cap is ignored
+        (NOW, Some(NOW + 29_999), NOW + 30_000),
+        (NOW, Some(NOW + 30_000), NOW + 30_000),
+        (NOW, Some(NOW + 30_001), NOW),
+        (NOW, Some(NOW + 3_600_000), NOW),
     ];
 
     fn ms(v: u64) -> SignedTime {
@@ -107,8 +121,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_maximal_newest_is_capped_not_overflowed() {
-        assert_eq!(send_time(ms(NOW), Some(SignedTime::MAX)), ms(NOW + 300_000));
+    fn a_maximal_newest_is_ignored_not_overflowed() {
+        assert_eq!(send_time(ms(NOW), Some(SignedTime::MAX)), ms(NOW));
     }
 
     fn message(sk: &ed25519_dalek::SigningKey, secs: u64, text: &str) -> AuthorizedMessageV1 {
@@ -123,6 +137,33 @@ pub(crate) mod tests {
             },
             sk,
         )
+    }
+
+    #[test]
+    fn newest_message_time_ignores_far_future_outliers() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let now_secs = NOW / 1000;
+        let mut state = ChatRoomStateV1::default();
+        state
+            .recent_messages
+            .messages
+            .push(message(&sk, now_secs + 3600, "far future"));
+        assert_eq!(newest_message_time(&state, ms(NOW)), None);
+        assert_eq!(
+            send_time(ms(NOW), newest_message_time(&state, ms(NOW))),
+            ms(NOW)
+        );
+
+        // A legitimate near-future message is still honored despite the far-future outlier.
+        state
+            .recent_messages
+            .messages
+            .push(message(&sk, now_secs + 10, "near future"));
+        assert_eq!(newest_message_time(&state, ms(NOW)), Some(ms(NOW + 10_000)));
+        assert_eq!(
+            send_time(ms(NOW), newest_message_time(&state, ms(NOW))),
+            ms(NOW + 10_001)
+        );
     }
 
     #[test]

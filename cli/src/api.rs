@@ -1658,13 +1658,14 @@ pub(crate) fn new_message(
     signing_key: &SigningKey,
     content: river_core::room_state::message::RoomMessageBody,
 ) -> river_core::room_state::message::MessageV1 {
+    let now = crate::signed_time::now();
     river_core::room_state::message::MessageV1 {
         room_owner: MemberId::from(*room_owner_key),
         author: author_member_id(signing_key),
         content,
         time: crate::signed_time::send_time(
-            crate::signed_time::now(),
-            crate::signed_time::newest_message_time(room_state),
+            now,
+            crate::signed_time::newest_message_time(room_state, now),
         )
         .into(),
     }
@@ -17412,7 +17413,7 @@ mod send_time_tests {
     /// sorts after it under the room's `(time, id)` order.
     #[test]
     fn a_reply_to_a_future_dated_message_sorts_after_it() {
-        let (mut state, target) = room_with_message_ahead(Duration::from_secs(30));
+        let (mut state, target) = room_with_message_ahead(Duration::from_secs(15));
         let sk = SigningKey::from_bytes(&[3u8; 32]);
         let reply = new_message(
             &state,
@@ -17437,7 +17438,7 @@ mod send_time_tests {
     }
 
     #[test]
-    fn a_message_far_ahead_moves_the_stamp_only_five_minutes() {
+    fn a_message_far_ahead_is_ignored_and_stamped_now() {
         let (state, _) = room_with_message_ahead(Duration::from_secs(3600));
         let before = SystemTime::now();
         let m = new_message(
@@ -17447,8 +17448,7 @@ mod send_time_tests {
             RoomMessageBody::public("x".into()),
         );
         let t: SystemTime = m.time.into();
-        assert!(t >= before + Duration::from_secs(299));
-        assert!(t <= SystemTime::now() + Duration::from_secs(301));
+        assert!(t + Duration::from_millis(1) >= before && t <= SystemTime::now());
     }
 
     #[test]

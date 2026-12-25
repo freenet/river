@@ -735,6 +735,7 @@ impl Outbox {
         &self,
         room: &VerifyingKey,
         author: &VerifyingKey,
+        max_time: river_core::SignedTime,
     ) -> Option<river_core::SignedTime> {
         self.rooms
             .get(room)
@@ -742,6 +743,7 @@ impl Outbox {
             .flatten()
             .filter(|e| e.author_vk == *author)
             .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+            .filter(|&t| t <= max_time)
             .max()
     }
 

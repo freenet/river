@@ -2518,14 +2518,20 @@ impl Outbox {
     /// sorts after what it answers when the author's clock runs ahead and two sends made before
     /// the first lands keep their order (freenet/river#1253, `signed_time::send_time`).
     fn send_stamp(&self, room: &LiveRoom, except: &[u64]) -> SystemTime {
-        let held = crate::signed_time::newest_message_time(&room.stored.room_state);
+        let now = crate::signed_time::whole_millis(self.now());
+        let cap = river_core::SignedTime::from(
+            now.checked_add(crate::signed_time::SEND_FUTURE_CAP)
+                .unwrap_or(now),
+        );
+        let held = crate::signed_time::newest_message_time(&room.stored.room_state, now);
         let waiting = self
             .entries
             .iter()
             .filter(|e| e.room == room.stored.owner_vk && !except.contains(&e.id))
             .flat_map(|e| e.messages.iter().map(|m| m.message.time))
+            .filter(|&t| t <= cap)
             .max();
-        crate::signed_time::send_time(self.now(), held.max(waiting))
+        crate::signed_time::send_time(now, held.max(waiting))
     }
 
     /// An outbox reading `clock`, connected: tests drive [`Self::next_update`] as a connection

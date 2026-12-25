@@ -7650,8 +7650,8 @@ fn room_with_future_message(f: &Fixture, ahead: u64) -> (LiveRoom, String) {
 #[test]
 fn a_reply_to_a_future_dated_message_is_stamped_after_it() {
     let f = Fixture::new();
-    let (room, target) = room_with_future_message(&f, 30);
-    let future_time = at(BASE + 30);
+    let (room, target) = room_with_future_message(&f, 15);
+    let future_time = at(BASE + 15);
     let mut outbox = outbox();
     let messages = sent(
         &mut outbox,
@@ -7674,9 +7674,9 @@ fn a_reply_to_a_future_dated_message_is_stamped_after_it() {
     );
 }
 
-/// A message far ahead moves the stamp only to five minutes past this clock.
+/// A message beyond `SEND_FUTURE_CAP` is ignored so it cannot drag later sends into the future.
 #[test]
-fn the_stamp_is_capped_five_minutes_ahead_of_this_clock() {
+fn a_message_far_ahead_is_ignored_and_stamped_by_the_clock() {
     let f = Fixture::new();
     let (room, target) = room_with_future_message(&f, 3600);
     let mut outbox = outbox();
@@ -7689,9 +7689,10 @@ fn the_stamp_is_capped_five_minutes_ahead_of_this_clock() {
         },
     );
     let t: SystemTime = messages[0].message.time.into();
-    let low = at(BASE + 300);
-    let high = at(BASE + 300 + 60);
-    assert!(t >= low && t < high, "stamped about clock + 5 min: {t:?}");
+    assert!(
+        t >= at(BASE) && t < at(BASE + 10),
+        "stamped by this clock, not pulled to the future outlier: {t:?}"
+    );
 }
 
 /// Behind nobody: a message in a room with nothing ahead is stamped by the clock.
@@ -7710,7 +7711,7 @@ fn an_ordinary_send_is_stamped_by_the_clock() {
 #[test]
 fn back_to_back_sends_against_one_state_are_stamped_in_order() {
     let f = Fixture::new();
-    let (room, _) = room_with_future_message(&f, 30);
+    let (room, _) = room_with_future_message(&f, 15);
     let mut outbox = outbox();
     assert!(outbox.command(&room, say("first")));
     assert!(outbox.command(&room, say("second")));

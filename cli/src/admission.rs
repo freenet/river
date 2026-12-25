@@ -328,9 +328,10 @@ pub fn build_join(
     // Taken after the proof solve, which can run for minutes: a message
     // stamped before it would be older than the work that admits it.
     // Stamped by the send rule, like every message a client sends (freenet/river#1253).
+    let now = crate::signed_time::now();
     let message_time = crate::signed_time::send_time(
-        crate::signed_time::now(),
-        crate::signed_time::newest_message_time(room_state),
+        now,
+        crate::signed_time::newest_message_time(room_state, now),
     );
     let message = AuthorizedMessageV1::new(
         MessageV1 {

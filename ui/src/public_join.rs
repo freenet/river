@@ -264,7 +264,7 @@ pub fn build_submission_many(
     // rest a millisecond apart after it (freenet/river#1253).
     let first_time = crate::util::send_time::send_time(
         now.into(),
-        crate::util::send_time::newest_message_time(state),
+        crate::util::send_time::newest_message_time(state, now.into()),
     );
     let messages: Vec<AuthorizedMessageV1> = texts
         .iter()
