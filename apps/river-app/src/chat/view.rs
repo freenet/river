@@ -1578,12 +1578,14 @@ fn build_member_row(chat: &Chat, room_key: &str, rows: &[usize], index: usize, d
     m.deputy_tooltip().hash(&mut h);
     imitated.as_ref().map(|i| i.text).hash(&mut h);
     format!("{:?}", room.newcomer(m.full_id)).hash(&mut h);
+    let hue = chat.avatar_hue(&room.key, m.full_id);
+    hue.hash(&mut h);
     rune::memo(format!("member-{}", m.id), h.finish(), || {
-        member_row_body(room, m, &imitations, &p)
+        member_row_body(room, m, hue, &imitations, &p)
     })
 }
 
-fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette) -> El {
+fn member_row_body(room: &Room, m: &Member, hue: u16, imitations: &Imitations, p: &Palette) -> El {
     let uid = m.full_id;
     let imitated = imitations.get(room, m.id);
     let mut r = row()
@@ -1603,7 +1605,7 @@ fn member_row_body(room: &Room, m: &Member, imitations: &Imitations, p: &Palette
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut RiverApp| s.chat.open_member_full(uid))
         .hover(p.surface)
-        .child(avatar(Some(m), m.id, 28.0))
+        .child(avatar(Some(m), hue, 28.0))
         .child(
             label(m.nickname.clone(), st::BODY, p.text_secondary)
                 .truncate()

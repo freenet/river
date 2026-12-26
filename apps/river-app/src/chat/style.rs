@@ -284,13 +284,10 @@ pub const GUTTER_TIME: TextStyle = TextStyle::new(11.0, 400.0);
 pub const BADGE: TextStyle = TextStyle::new(11.5, 700.0);
 pub const EMOJI: TextStyle = TextStyle::new(15.0, 400.0);
 
-/// A member's avatar disc and initials colours. The web UI hashes the member's key with a
-/// per-device salt and rounds the result to one of ten hues; this keeps the ten hues and the
-/// colours, and picks the hue from the member id.
-pub fn avatar_colors(id: u32) -> (Color, Color) {
-    // Multiplying by 7 (coprime with 10) gives consecutive ids different hues.
-    let hue = id.wrapping_mul(7) % 10;
-    let h = hue as f32 * 36.0;
+/// A member's avatar disc and initials colours, for the hue [`super::Chat::avatar_hue`] gives
+/// them.
+pub fn avatar_colors(hue: u16) -> (Color, Color) {
+    let h = f32::from(hue);
     if is_dark() {
         // The web UI's `--avatar-l`, `--avatar-c` and `--avatar-text-l` in each theme.
         (oklch(0.42, 0.07, h), oklch(0.93, 0.045, h))

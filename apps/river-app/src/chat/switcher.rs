@@ -475,13 +475,13 @@ fn result_row(chat: &Chat, hit: &Hit, i: usize, selected: bool, p: &Palette) -> 
             (room.name.clone(), None, "Room", chat.badge_of(room))
         }
         Target::Member(uid) => {
-            let Some(m) = chat.room().and_then(|r| r.member_by_uid(uid)) else {
+            let Some((room, m)) = chat.room().and_then(|r| Some((r, r.member_by_uid(uid)?))) else {
                 debug_assert!(false, "a switcher hit names a member who is gone");
                 return el().key(format!("switcher-row-{i}"));
             };
             (
                 m.shown_name(),
-                Some(avatar(Some(m), m.id, 24.0)),
+                Some(avatar(Some(m), chat.avatar_hue(&room.key, m.full_id), 24.0)),
                 "Member",
                 super::RoomBadge::default(),
             )

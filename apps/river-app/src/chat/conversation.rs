@@ -937,6 +937,7 @@ fn build_history_row(
             room.me.hash(&mut h);
             room.send_block.is_some().hash(&mut h);
             author_id.hash(&mut h);
+            author_hue(chat, room, author_member).hash(&mut h);
             if let Some(a) = author_member {
                 true.hash(&mut h);
                 a.nickname.hash(&mut h);
@@ -1113,9 +1114,10 @@ pub(super) fn day_divider_body(text: String, p: &Palette) -> El {
         .child(el().grow(1.0).h(1.0).fill(p.line))
 }
 
-pub(super) fn avatar(member: Option<&Member>, id: u32, size: f32) -> El {
+/// The disc with a member's initials, in the hue [`Chat::avatar_hue`] gives them.
+pub(super) fn avatar(member: Option<&Member>, hue: u16, size: f32) -> El {
     let name = member.map_or("?", |m| m.nickname.as_str());
-    let (bg, fg) = st::avatar_colors(id);
+    let (bg, fg) = st::avatar_colors(hue);
     el().size(size, size)
         .radius(size / 2.0)
         .center()
@@ -1125,6 +1127,11 @@ pub(super) fn avatar(member: Option<&Member>, id: u32, size: f32) -> El {
                 .font(TextStyle::new((size * 0.38).round(), 700.0))
                 .color(fg),
         )
+}
+
+/// The hue of a message's author. The view lists everyone who wrote, so there is one.
+fn author_hue(chat: &Chat, room: &Room, author: Option<&Member>) -> u16 {
+    chat.avatar_hue(&room.key, author.map_or(0, |m| m.full_id))
 }
 
 /// An outlined small-caps tag after a name ("OWNER").
@@ -1179,7 +1186,7 @@ fn group_el_body(
     let (mut face, mut name_row) = if continuation {
         (None, None)
     } else {
-        let mut face = avatar(author, author_id, AVATAR);
+        let mut face = avatar(author, author_hue(chat, room, author), AVATAR);
         if mine {
             // Your own avatar has a ring around it, outside the disc.
             let outer = AVATAR + 2.0 * (RING_GAP + RING_W);

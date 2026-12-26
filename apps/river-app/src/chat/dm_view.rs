@@ -1636,6 +1636,7 @@ fn build_dm_row(
             hydrated.hash(&mut h);
             chat.day_zero.hash(&mut h);
             dm_messages_sig(dms).hash(&mut h);
+            face_hue(chat, room_key, uid, dms[0].outgoing).hash(&mut h);
             rune::memo(row_key.clone(), h.finish(), || {
                 let body = group_el_body(chat, &shown, msgs, dms, continuation, hydrated, &p, &k);
                 if spaced {
@@ -1648,12 +1649,24 @@ fn build_dm_row(
     }
 }
 
-/// A face: the initials of `name` on a colour taken from `seed`.
-fn face(name: &str, seed: &str, ring: Option<rune::Color>) -> El {
-    let id = seed
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    let (bg, fg) = st::avatar_colors(id);
+/// The hue of the face beside a message in the thread with `uid` (`DmThread::peer_key`): the one
+/// the peer, or the user for a message of `mine`, has in the thread's room.
+fn face_hue(chat: &Chat, room_key: &str, uid: &str, mine: bool) -> u16 {
+    let full_id = if mine {
+        chat.rooms()
+            .iter()
+            .find(|r| r.key == room_key)
+            .and_then(|r| r.member(r.me))
+            .map(|m| m.full_id)
+    } else {
+        uid.parse().ok()
+    };
+    chat.avatar_hue(room_key, full_id.unwrap_or(0))
+}
+
+/// A face: the initials of `name` in the hue [`face_hue`] gives.
+fn face(name: &str, hue: u16, ring: Option<rune::Color>) -> El {
+    let (bg, fg) = st::avatar_colors(hue);
     let disc = el()
         .size(AVATAR, AVATAR)
         .radius(AVATAR / 2.0)
@@ -1702,8 +1715,8 @@ fn group_el_body(
         } else {
             shown.peer_name.as_str()
         };
-        let seed = if mine { "you" } else { shown.uid };
-        let face = face(name, seed, mine.then_some(p.accent));
+        let hue = face_hue(chat, shown.room, shown.uid, mine);
+        let face = face(name, hue, mine.then_some(p.accent));
         let name_row = row()
             .gap(8.0)
             .center_y()

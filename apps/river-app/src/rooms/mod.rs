@@ -52,6 +52,8 @@
 //! someone sent the user by signing a purge envelope, the same update ([`dm_purge`]). It archives
 //! a thread by editing `hidden_threads` of the same value, in the same write ([`dm_archive`]).
 
+#[cfg(test)]
+mod avatar_colour_tests;
 pub mod bans;
 pub mod carry;
 pub mod create;

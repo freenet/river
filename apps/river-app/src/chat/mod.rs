@@ -9,6 +9,7 @@
 //! from an invite code and inviting someone are only for rooms from the node: each is a
 //! [`Command`] too, and what became of it comes back as [`WorkView`]s and an invitation's link.
 
+pub mod avatar_hue;
 mod background;
 mod conversation;
 #[cfg(test)]
@@ -593,6 +594,8 @@ pub struct Chat {
     pub discover: discover::DiscoverUi,
     /// A modal notice shown when a River link in chat cannot be opened directly (`(title, body)`).
     pub link_notice: Option<(&'static str, String)>,
+    /// What this device's avatar colours are made from ([`avatar_hue`]).
+    pub avatar_seed: avatar_hue::AvatarSeed,
 }
 
 /// Snapshot of which chat dialog, overlay, sub-view, or composer mode is active for stale pop-up
@@ -665,7 +668,7 @@ impl Chat {
         }
     }
 
-    /// Take this device's settings (appearance, size, do not disturb, private previews) from
+    /// Take this device's settings (appearance, size, do not disturb, avatar colours, ...) from
     /// `old`, the chat being replaced for another node: they belong to the device, not to the
     /// node. A change `old` had not saved yet is still saved.
     pub fn keep_device_settings(&mut self, old: &mut Chat) {
@@ -685,11 +688,17 @@ impl Chat {
             &mut self.spellcheck_languages_dirty,
             &mut old.spellcheck_languages_dirty,
         );
+        std::mem::swap(&mut self.avatar_seed, &mut old.avatar_seed);
         // The Discover reader is not the node's: it reaches whichever node the link uses at
         // its next connection (it closes on close). Its index is Atlas's signed list, the same
         // from any node, and kept so a reopen that finds it unchanged still shows it.
         old.close_discover();
         std::mem::swap(&mut self.discover, &mut old.discover);
+    }
+
+    /// The hue of a member's avatar, by their [`Member::full_id`], in the room keyed `room`.
+    pub(crate) fn avatar_hue(&self, room: &str, full_id: i64) -> u16 {
+        self.avatar_seed.hue(room, full_id)
     }
 
     /// The appearance to save, once, if it changed since the last call.
@@ -986,6 +995,9 @@ impl Chat {
             spellcheck_dirty: false,
             spellcheck_languages: Vec::new(),
             spellcheck_languages_dirty: false,
+            // Replaced by the stored one in the live app; should that ever be missed, colours
+            // differ from run to run but are still nobody else's to work out.
+            avatar_seed: avatar_hue::AvatarSeed::random(),
             shortcuts_open: false,
             dm: Default::default(),
             discover: Default::default(),
@@ -1028,6 +1040,7 @@ impl Chat {
             data.day_zero,
             data.now,
         );
+        chat.avatar_seed = avatar_hue::AvatarSeed::EXAMPLE;
         // Nothing is read from the network here, so Discover has nothing listed.
         chat.discover.index = river_discover::DiscoverIndex::Empty;
         chat

@@ -105,8 +105,8 @@ impl MessageExt for Message {
     }
 }
 
-// Member ids, shared across rooms so one person keeps one avatar colour. They are chosen so
-// the seven people get seven different hues (see `style::avatar_colors`).
+// Member ids, shared across rooms. `AvatarSeed::EXAMPLE` is chosen so that the people of each
+// room get different hues.
 const ME: MemberId = 21;
 const MAYA: MemberId = 12;
 const JONAS: MemberId = 30;
