@@ -307,7 +307,7 @@ test.describe("narrow screens", () => {
     const subtitle = await page.getByTestId("discover-subtitle").boundingBox();
     const closeBtn = await page.getByTestId("discover-close").boundingBox();
     expect(subtitle!.x).toBeGreaterThanOrEqual(0);
-    expect(subtitle!.x + subtitle!.width).toBeLessThanOrEqual(closeBtn!.x + 1);
+    expect(subtitle!.x + subtitle!.width).toBeLessThanOrEqual(closeBtn!.x);
     const card = await page.getByTestId("discover-card").first().boundingBox();
     expect(card!.x).toBeGreaterThanOrEqual(0);
     expect(card!.x + card!.width).toBeLessThanOrEqual(360);

@@ -47,25 +47,17 @@ mod tests {
         }
     }
 
-    /// Strip `//` comments so doc comments cannot satisfy or trip source checks.
-    fn strip_line_comments(src: &str) -> String {
-        src.lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// Cards must not repeat "Name as Atlas listed it"; Atlas attribution for the
     /// directory lives once in the view subtitle under the "Discover rooms" heading.
     #[test]
     fn discover_cards_omit_repetitive_listed_name_and_view_shows_subtitle() {
-        let component = strip_line_comments(
+        let component = crate::util::strip_comments(
             include_str!("components/discover.rs")
                 .split("#[cfg(test)]")
                 .next()
                 .unwrap(),
         );
-        let view = strip_line_comments(
+        let view = crate::util::strip_comments(
             include_str!("../../discover/src/view.rs")
                 .split("#[cfg(test)]")
                 .next()
@@ -83,24 +75,24 @@ mod tests {
             .split_once("pub fn DiscoverPane(")
             .expect("DiscoverPane exists")
             .1;
-        let (pane_body, card_src) = after_pane
-            .split_once("fn Card(")
-            .expect("DiscoverPane before Card");
+        let (pane_header, pane_rest) = after_pane
+            .split_once("match pane(&index)")
+            .expect("DiscoverPane header precedes pane match");
         assert_eq!(
-            pane_body.matches(r#""{DISCOVER_SUBTITLE}""#).count(),
+            pane_header.matches(r#""{DISCOVER_SUBTITLE}""#).count(),
             1,
             "DiscoverPane must interpolate DISCOVER_SUBTITLE once in the view header"
         );
         assert_eq!(
-            pane_body
+            pane_header
                 .matches(r#""data-testid": "discover-subtitle""#)
                 .count(),
             1,
-            "DiscoverPane must render a single discover-subtitle element"
+            "DiscoverPane must render a single discover-subtitle element in the view header"
         );
         assert!(
-            !card_src.contains("DISCOVER_SUBTITLE"),
-            "Card must not repeat DISCOVER_SUBTITLE per card"
+            !pane_rest.contains("DISCOVER_SUBTITLE"),
+            "DISCOVER_SUBTITLE must appear only in the view header, not in pane bodies or cards"
         );
     }
 }

@@ -790,11 +790,27 @@ fn discover_dialog_keeps_subtitle_and_close_inside_minimum_window() {
         .iter()
         .find(|e| e.key.as_deref() == Some("dialog-subtitle") && !e.exiting)
         .expect("dialog-subtitle");
+    let list = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("discover-list") && !e.exiting)
+        .expect("discover-list");
     let close = els
         .iter()
         .find(|e| e.key.as_deref() == Some("discover-close") && !e.exiting)
         .expect("discover-close");
 
+    assert!(
+        list.rect[3] >= 60.0,
+        "discover-list {:?} collapsed instead of retaining usable height (dialog {:?})",
+        list.rect,
+        dialog.rect
+    );
+    assert!(
+        list.rect[1] + list.rect[3] <= close.rect[1] + 0.5,
+        "discover-list {:?} overlaps discover-close {:?}",
+        list.rect,
+        close.rect
+    );
     assert!(
         subtitle.rect[0] + subtitle.rect[2] <= dialog.rect[0] + dialog.rect[2] + 0.5,
         "subtitle {:?} overflows dialog {:?}",

@@ -312,7 +312,7 @@ fn small_tag(text: String, p: &Palette) -> El {
         .child(label(text, st::SMALL, p.text_muted))
 }
 
-/// One listed room. Its title is Atlas's (stated once in the dialog subtitle);
+/// One listed room. Directory attribution appears once in the dialog subtitle;
 /// any snippet carries its own attribution below it.
 fn card(hit: &RoomHit, member: bool, p: &Palette) -> El {
     let owner = hit.owner_key.clone();
