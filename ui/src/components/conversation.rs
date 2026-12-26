@@ -1964,8 +1964,16 @@ pub fn Conversation() -> Element {
             // The new room opens at its newest message; this also cancels a
             // request made in the old room, and drops the captures taken from
             // the OLD room's geometry, which must not restore into the new
-            // room (#505).
-            reader_position.request_end(room);
+            // room (#505). Unless it opens for a jump to a message, which must
+            // not pass through the end: that would read everything below it.
+            let for_jump = reply_highlight::PENDING_MESSAGE_JUMP
+                .try_peek()
+                .is_ok_and(|jump| jump.as_ref().is_some_and(|(to, _)| Some(*to) == room));
+            if for_jump {
+                reader_position.open_for_jump();
+            } else {
+                reader_position.request_end(room);
+            }
             reader_position.extend_newer.set(false);
             reader_position
                 .room_epoch
@@ -2733,8 +2741,13 @@ pub fn Conversation() -> Element {
             };
             *pending = None;
             drop(pending);
+            let opening = reader_position.take_opening_jump();
             let Some(idx) = idx else {
                 drop(groups_guard);
+                if opening {
+                    reader_position.request_end(Some(room));
+                    complete_scroll_request(&reader_position, opening_snap_done);
+                }
                 crate::util::defer(|| {
                     crate::components::toast::show_toast(
                         "Could not find that message in the room.",

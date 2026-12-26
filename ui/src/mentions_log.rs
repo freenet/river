@@ -12,12 +12,11 @@
 //! What qualifies is the badge's and the notification's own predicate
 //! (`notifications::text_mentions_or_replies_to_self`).
 //!
-//! **Read** means the user has had the message on screen, opened it from the
-//! inbox, or marked it read. Opening a room at its newest message does not read
+//! **Read** means the user has had the message on screen, or marked it read. Opening a room at its newest message does not read
 //! a mention further up, which is what the in-room jump bar is for. A message
-//! already behind the room's read marker when the log first sees it is taken as
-//! read, but only as a guess: every session scans the rooms afresh, so what the
-//! log already knows about a message always beats it ([`ReadMark`]). Read items
+//! already behind the room's read marker on a session's first look at the room
+//! is taken as read, but only as a guess: every session scans the rooms afresh,
+//! so what the log already knows about a message always beats it ([`ReadMark`]). Read items
 //! stay listed.
 //!
 //! A reply counts only while the room still holds the message it answers, as
@@ -61,7 +60,7 @@ pub(crate) enum ReadMark {
     /// knows better after this one was saved.
     BehindMarker,
     Unread,
-    /// Seen on screen, jumped to, or marked read.
+    /// Seen on screen, or marked read.
     Read,
 }
 
@@ -95,17 +94,20 @@ pub(crate) struct MentionsLog {
     pub(crate) items: Vec<MentionItem>,
 }
 
-/// Items that must not come back from a stored copy of the log.
+/// What the rooms say now, which beats any copy of the log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Dropped {
+pub(crate) struct RoomFacts {
     /// Messages their author deleted.
     deleted: HashSet<(RoomKey, MessageId)>,
     /// Rooms the user left.
     left: HashSet<RoomKey>,
+    /// New text of edited messages, as snippets.
+    edited: HashMap<(RoomKey, MessageId), String>,
 }
 
-impl Dropped {
-    fn holds(&self, item: &MentionItem) -> bool {
+impl RoomFacts {
+    /// Must `item` not come back from a stored copy?
+    fn drops(&self, item: &MentionItem) -> bool {
         self.left.contains(&item.room)
             || (!self.deleted.is_empty()
                 && self.deleted.contains(&(item.room, item.message.clone())))
@@ -127,8 +129,8 @@ impl MentionsLog {
     /// Add every item of `other` this log does not hold. An item in both takes
     /// the stronger [`ReadMark`] and the earlier time (a sender's clock running
     /// ahead is held to "now", which is later on every scan), and keeps this
-    /// log's other fields. Then apply `dropped` and the bound.
-    pub(crate) fn merge(&mut self, other: MentionsLog, dropped: &Dropped) {
+    /// log's other fields. Then apply `facts` and the bound.
+    pub(crate) fn merge(&mut self, other: MentionsLog, facts: &RoomFacts) {
         let mut at: HashMap<(RoomKey, MessageId), usize> = self
             .items
             .iter()
@@ -148,7 +150,14 @@ impl MentionsLog {
                 }
             }
         }
-        self.items.retain(|item| !dropped.holds(item));
+        self.items.retain(|item| !facts.drops(item));
+        if !facts.edited.is_empty() {
+            for item in &mut self.items {
+                if let Some(text) = facts.edited.get(&(item.room, item.message.clone())) {
+                    item.snippet.clone_from(text);
+                }
+            }
+        }
         // Total order, so two tabs holding the same items store the same bytes.
         self.items.sort_by(|a, b| {
             (b.time_ms, &b.message, &b.room).cmp(&(a.time_ms, &a.message, &a.room))
@@ -227,30 +236,19 @@ fn snippet_of(text: &str) -> String {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScanDelta {
     found: Vec<MentionItem>,
-    /// New text of edited messages.
-    edited: Vec<(RoomKey, MessageId, String)>,
-    /// A message was deleted or a room left since the last scan.
-    drops_changed: bool,
+    /// [`RoomFacts`] changed since the last scan.
+    facts_changed: bool,
 }
 
 impl ScanDelta {
     fn is_empty(&self) -> bool {
-        self.found.is_empty() && self.edited.is_empty() && !self.drops_changed
+        self.found.is_empty() && !self.facts_changed
     }
 
     /// Apply to `log`. Whether it changed.
-    fn apply(self, log: &mut MentionsLog, dropped: &Dropped) -> bool {
+    fn apply(self, log: &mut MentionsLog, facts: &RoomFacts) -> bool {
         let before = log.clone();
-        log.merge(MentionsLog { items: self.found }, dropped);
-        for (room, message, snippet) in self.edited {
-            if let Some(item) = log
-                .items
-                .iter_mut()
-                .find(|item| item.room == room && item.message == message)
-            {
-                item.snippet = snippet;
-            }
-        }
+        log.merge(MentionsLog { items: self.found }, facts);
         *log != before
     }
 }
@@ -275,13 +273,16 @@ struct ScannedRoom {
     /// read, which must not count as reading them. Kept for the session only:
     /// if the page reloads before the secret arrives, the marker decides.
     unreadable: HashMap<MessageId, bool>,
+    /// Every message the room held, for telling whether its read marker was
+    /// among them.
+    held: HashSet<MessageId>,
 }
 
 /// Finds mentions and replies in the rooms, deciding each message once.
 #[derive(Default)]
 pub(crate) struct Scanner {
     rooms: HashMap<RoomKey, ScannedRoom>,
-    dropped: Dropped,
+    facts: RoomFacts,
 }
 
 fn hash_of(value: impl std::hash::Hash) -> u64 {
@@ -330,9 +331,9 @@ impl Scanner {
         self.rooms
             .retain(|key, _| rooms.map.keys().any(|vk| vk.as_bytes() == key));
         let left: HashSet<RoomKey> = rooms.removed_rooms.iter().map(|vk| vk.to_bytes()).collect();
-        if left != self.dropped.left {
-            self.dropped.left = left;
-            delta.drops_changed = true;
+        if left != self.facts.left {
+            self.facts.left = left;
+            delta.facts_changed = true;
         }
         for (vk, room) in &rooms.map {
             self.scan_room(vk.to_bytes(), room, now_ms, &mut delta);
@@ -347,30 +348,30 @@ impl Scanner {
         };
         // A placeholder: its messages have not arrived, so this is no look at
         // them.
-        if room.is_awaiting_initial_sync() {
+        if room.has_placeholder_state() {
             return;
         }
         let readable = readable_by(room);
         let print = fingerprint(room, readable);
         // `rescan`: decide every message again, for a new secret or identity.
-        let (first_look, rescan, decided, was_unreadable) = match self.rooms.remove(&key) {
+        let (held, rescan, decided, was_unreadable) = match self.rooms.remove(&key) {
             Some(seen) if seen.fingerprint == print => {
                 self.rooms.insert(key, seen);
                 return;
             }
             Some(seen) => (
-                false,
+                Some(seen.held),
                 seen.readable_by != readable,
                 seen.decided,
                 seen.unreadable,
             ),
-            None => (true, false, HashMap::new(), HashMap::new()),
+            None => (None, false, HashMap::new(), HashMap::new()),
         };
 
         let recent = &room.room_state.recent_messages;
         let actions = &recent.actions_state;
         for id in &actions.deleted {
-            delta.drops_changed |= self.dropped.deleted.insert((key, id.clone()));
+            delta.facts_changed |= self.facts.deleted.insert((key, id.clone()));
         }
 
         // The same rule the unread badge uses: no marker, or one that rolled
@@ -380,6 +381,13 @@ impl Scanner {
             .as_ref()
             .and_then(|marker| recent.messages.iter().position(|m| m.id() == *marker))
             .map_or(0, |at| at + 1);
+        // Whether the marker was set before the messages this scan finds came. It
+        // was not on the first look, nor when a merge of another copy of the
+        // room brought them together with a marker further on.
+        let marker_is_older = held.is_some_and(|held| {
+            let marker = room.last_read_message_id.as_ref();
+            marker.is_none_or(|marker| held.contains(marker))
+        });
         let self_authored = SelfAuthoredIndex::new(&recent.messages, self_id);
         let mut present = HashMap::with_capacity(recent.messages.len());
         let mut unreadable = HashMap::new();
@@ -400,15 +408,15 @@ impl Scanner {
                 continue;
             }
             if let Some(text) = edit {
-                delta.edited.push((key, id.clone(), snippet_of(text)));
+                let text = snippet_of(text);
+                let was = self.facts.edited.insert((key, id.clone()), text.clone());
+                delta.facts_changed |= was != Some(text);
             }
-            // The marker says nothing about a message that came later than it
-            // moved, however early its sender's clock puts it, nor about a
-            // mention an edit added since.
-            let news = match before {
-                None => !first_look,
-                Some(before) => before.edit != edit_hash && !before.addressed,
-            };
+            // An older marker says nothing about a message that came after it,
+            // however early its sender's clock puts it, nor about a mention an
+            // edit added since.
+            let news = marker_is_older
+                && before.is_none_or(|before| before.edit != edit_hash && !before.addressed);
             let behind_marker = was_unreadable
                 .get(&id)
                 .copied()
@@ -469,6 +477,7 @@ impl Scanner {
                 // Only what the room still holds, so bounded by the room.
                 decided: present,
                 unreadable,
+                held: recent.messages.iter().map(|m| m.id()).collect(),
             },
         );
     }
@@ -531,8 +540,8 @@ thread_local! {
     static SCANNER: std::cell::RefCell<Scanner> = std::cell::RefCell::new(Scanner::default());
 }
 
-fn dropped_now() -> Dropped {
-    SCANNER.with(|s| s.borrow().dropped.clone())
+fn facts_now() -> RoomFacts {
+    SCANNER.with(|s| s.borrow().facts.clone())
 }
 
 /// Record new mentions and replies. Called from an effect, which this
@@ -550,8 +559,8 @@ pub(crate) fn record_from_rooms() {
         return;
     }
     crate::util::defer(move || {
-        let dropped = dropped_now();
-        change_log(|log| delta.apply(log, &dropped));
+        let facts = facts_now();
+        change_log(|log| delta.apply(log, &facts));
     });
 }
 
@@ -574,10 +583,10 @@ pub(crate) fn mark_read(which: impl Fn(&MentionItem) -> bool + 'static) {
 /// Fold in a log an older delegate generation held (the migration walk).
 pub(crate) fn merge_recovered(recovered: MentionsLog) {
     crate::util::defer(move || {
-        let dropped = dropped_now();
+        let facts = facts_now();
         change_log(|log| {
             let before = log.clone();
-            log.merge(recovered, &dropped);
+            log.merge(recovered, &facts);
             *log != before
         });
     });
@@ -593,11 +602,11 @@ pub(crate) fn merge_recovered(recovered: MentionsLog) {
 fn reconcile(
     current: Option<&[u8]>,
     local: &MentionsLog,
-    dropped: &Dropped,
+    facts: &RoomFacts,
 ) -> Result<Option<(MentionsLog, Vec<u8>)>, String> {
     let mut merged = local.clone();
     let stored = current.and_then(MentionsLog::decode).unwrap_or_default();
-    merged.merge(stored, dropped);
+    merged.merge(stored, facts);
     if merged.items.is_empty() && current.is_none() {
         return Ok(None);
     }
@@ -667,11 +676,11 @@ mod storage {
             let _ = tx.send(MENTIONS_LOG.peek().clone());
         });
         let local = rx.await.map_err(|_| "log unreadable".to_string())?;
-        let dropped = dropped_now();
+        let facts = facts_now();
         let merged = Rc::new(RefCell::new(None));
         let out = merged.clone();
         cas_write_delegate_key(MENTIONS_LOG_STORAGE_KEY.to_vec(), move |current| {
-            Ok(reconcile(current, &local, &dropped)?.map(|(log, bytes)| {
+            Ok(reconcile(current, &local, &facts)?.map(|(log, bytes)| {
                 *out.borrow_mut() = Some(log);
                 bytes
             }))
@@ -681,7 +690,7 @@ mod storage {
         if let Some(stored) = stored {
             crate::util::defer(move || {
                 let mut log = MENTIONS_LOG.peek().clone();
-                log.merge(stored, &dropped_now());
+                log.merge(stored, &facts_now());
                 if *MENTIONS_LOG.peek() != log {
                     *MENTIONS_LOG.write() = log;
                 }

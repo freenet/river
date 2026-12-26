@@ -142,6 +142,24 @@ test.describe("Mentions inbox", () => {
     });
   }
 
+  // The conversation is not mounted behind a public room being viewed, so the
+  // jump lands on its first render.
+  test("jumping from a viewed public room does not read the messages below the mention", async ({ page }) => {
+    await page.goto("/");
+    await waitForApp(page);
+    const key = await callRiverTest(page, "viewableRoomKey", "hard");
+    await openWithNothingUnread(page, `/?room=${key}`);
+    await deliverBuriedMention(page, "not the end");
+    const unread = roomUnreadBadge(page, ROOM);
+    const before = (await unread.textContent())!;
+    await openInbox(page);
+    await entry(page, "not the end").getByTestId("mention-open").click();
+    await expectJumpedTo(page, "not the end");
+    await selectListedRoom(page, OTHER);
+    await settle(page);
+    await expect(unread).toHaveText(before);
+  });
+
   test("jumps to a message further back than the rendered history", async ({ page }) => {
     await openWithNothingUnread(page, "/?deep-history-room");
     const deep = "Deep History Room";

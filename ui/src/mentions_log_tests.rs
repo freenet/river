@@ -113,7 +113,7 @@ fn the_room(rooms: &mut Rooms) -> &mut RoomData {
 /// One scan applied to `log`.
 fn record(scanner: &mut Scanner, rooms: &Rooms, log: &mut MentionsLog) -> bool {
     let delta = scanner.scan(rooms, NOW);
-    delta.apply(log, &scanner.dropped)
+    delta.apply(log, &scanner.facts)
 }
 
 fn item(n: i64) -> MentionItem {
@@ -241,7 +241,7 @@ fn a_deleted_message_leaves_the_log_and_a_stored_copy_cannot_bring_it_back() {
     assert!(record(&mut scanner, &rooms, &mut log));
     assert!(log.items.is_empty());
 
-    let (merged, _) = reconcile(Some(&stored), &log, &scanner.dropped)
+    let (merged, _) = reconcile(Some(&stored), &log, &scanner.facts)
         .unwrap()
         .unwrap();
     assert!(merged.items.is_empty());
@@ -293,7 +293,7 @@ fn a_sender_clock_running_ahead_is_held_to_now() {
 fn the_log_keeps_only_the_newest_items() {
     let mut log = MentionsLog::default();
     let items = (0..MAX_ITEMS as i64 + 5).map(item).collect();
-    log.merge(MentionsLog { items }, &Dropped::default());
+    log.merge(MentionsLog { items }, &RoomFacts::default());
     assert_eq!(log.items.len(), MAX_ITEMS);
     assert_eq!(log.items[0].time_ms, MAX_ITEMS as i64 + 4);
     assert_eq!(log.items.last().unwrap().time_ms, 5);
@@ -310,7 +310,7 @@ fn a_save_merges_with_what_is_stored() {
     let local = MentionsLog {
         items: vec![item(3), item(1)],
     };
-    let none = Dropped::default();
+    let none = RoomFacts::default();
     let (merged, bytes) = reconcile(Some(&stored.encode().unwrap()), &local, &none)
         .unwrap()
         .unwrap();
@@ -376,7 +376,7 @@ fn opened_below_a_mention() -> (Rooms, Vec<u8>) {
 #[test]
 fn a_reload_keeps_an_unread_mention_unread() {
     let (rooms, stored) = opened_below_a_mention();
-    let none = Dropped::default();
+    let none = RoomFacts::default();
 
     // The rooms first, then the stored log.
     let mut log = MentionsLog::default();
@@ -403,7 +403,7 @@ fn a_reload_keeps_an_unread_mention_unread() {
 #[test]
 fn a_recovered_log_beats_a_guess_already_stored() {
     let (rooms, old) = opened_below_a_mention();
-    let none = Dropped::default();
+    let none = RoomFacts::default();
     let mut log = MentionsLog::default();
     record(&mut Scanner::default(), &rooms, &mut log);
     let (_, saved) = reconcile(None, &log, &none).unwrap().unwrap();
@@ -552,6 +552,53 @@ fn an_edit_behind_the_marker_is_unread_only_when_it_adds_the_mention() {
     assert!(scanner.scan(&rooms, NOW).is_empty());
 }
 
+/// Another copy of the room (an older delegate's, on a migration) brings
+/// messages and the marker that covered them together.
+#[test]
+fn messages_that_come_with_their_marker_are_judged_by_it() {
+    let (first, old, read) = (
+        says(OWNER, 1, "first"),
+        mention(10),
+        says(OWNER, 20, "read"),
+    );
+    let mut rooms = rooms(room(vec![first.clone()]));
+    the_room(&mut rooms).last_read_message_id = Some(first.id());
+    let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+    record(&mut scanner, &rooms, &mut log);
+    let room = the_room(&mut rooms);
+    room.room_state
+        .recent_messages
+        .messages
+        .extend([old, read.clone()]);
+    room.last_read_message_id = Some(read.id());
+    record(&mut scanner, &rooms, &mut log);
+    assert_eq!(log.items[0].mark, ReadMark::BehindMarker);
+}
+
+/// The scan can run before the stored log arrives, and an edit that took the
+/// mention out finds no item of its own.
+#[test]
+fn a_stored_copy_does_not_bring_back_text_from_before_an_edit() {
+    let msg = mention(1);
+    let mut rooms = rooms(room(vec![msg.clone()]));
+    let mut log = MentionsLog::default();
+    record(&mut Scanner::default(), &rooms, &mut log);
+    let stored = log.encode().unwrap();
+    the_room(&mut rooms)
+        .room_state
+        .recent_messages
+        .actions_state
+        .edited_content
+        .insert(msg.id(), "never mind".to_string());
+    let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+    record(&mut scanner, &rooms, &mut log);
+    assert!(log.items.is_empty(), "premise");
+    let (merged, _) = reconcile(Some(&stored), &log, &scanner.facts)
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.items[0].snippet, "never mind");
+}
+
 /// A later scan holds a fast clock to a later "now"; the item must not climb.
 #[test]
 fn a_rescan_does_not_move_an_item_up() {
@@ -567,7 +614,7 @@ fn a_rescan_does_not_move_an_item_up() {
             MentionsLog {
                 items: vec![second.clone()],
             },
-            &Dropped::default(),
+            &RoomFacts::default(),
         );
         assert_eq!(held.items[0].time_ms, 5);
     }

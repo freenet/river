@@ -205,7 +205,7 @@ fn MentionsPanel() -> Element {
                 if rows.is_empty() {
                     p {
                         "data-testid": "mentions-inbox-empty",
-                        class: "px-5 py-10 text-center text-sm text-text-muted",
+                        class: "px-5 py-10 text-center text-[13px] text-text-muted",
                         if show_all {
                             "When someone mentions you or replies to you, in any room, it shows here."
                         } else {
@@ -278,9 +278,9 @@ fn MentionRow(item: MentionItem, place: Whereabouts, room: String) -> Element {
         }
         div {
             class: if note.is_some() {
-                "mt-0.5 text-sm text-text [overflow-wrap:anywhere]"
+                "mt-0.5 text-[15px] text-text [overflow-wrap:anywhere]"
             } else {
-                "mt-0.5 text-sm text-text [overflow-wrap:anywhere] line-clamp-3"
+                "mt-0.5 text-[15px] text-text [overflow-wrap:anywhere] line-clamp-3"
             },
             "{item.snippet}"
         }

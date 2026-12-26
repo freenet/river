@@ -37,7 +37,22 @@ async function openDm(page: Page) {
 export const DIALOG_CASES: DialogCase[] = [
   {
     name: "mentions and replies",
-    open: (p) => p.getByTestId("rail-mentions-button").click(),
+    open: async (p) => {
+      await callRiverTest(p, "deliverMention", "Team Chat Room", "for the dialog");
+      await p.getByTestId("rail-mentions-button").click();
+      await expect(p.getByTestId("mentions-list")).toContainText("for the dialog");
+    },
+    title: (p) => p.getByRole("heading", { name: "Mentions & replies", exact: true }),
+  },
+  {
+    name: "mentions and replies, nothing unread",
+    open: async (p) => {
+      await callRiverTest(p, "deliverMention", "Team Chat Room", "for the dialog");
+      await p.getByTestId("rail-mentions-button").click();
+      await p.getByTestId("mentions-mark-all-read").click();
+      await p.getByTestId("mentions-tab-unread").click();
+      await expect(p.getByTestId("mentions-inbox-empty")).toBeVisible();
+    },
     title: (p) => p.getByRole("heading", { name: "Mentions & replies", exact: true }),
   },
   {

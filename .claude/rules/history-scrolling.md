@@ -282,7 +282,7 @@ dialog (`modal_a11y::any_dialog_open`, the inbox included) and the mobile
 message sheet, and is checked again when they close; the small popovers (the
 reaction picker, a reactor list) do not count. The room's marker only supplies
 a guess (`ReadMark::BehindMarker`) for messages found on the first look at a
-room in a session. One that lands behind the marker later, or that an edit
+room in a session, or that came together with the marker. One that lands behind the marker later, or that an edit
 turns into a mention, is unread. So opening a room at its end leaves a
 mention further up unread, and the jump bar at the top of the history offers
 it. The check runs after renders, settles, resizes, log changes and the
@@ -291,8 +291,8 @@ scrolls nothing.
 
 The bar's jump and the inbox's are the waiting-list Jump's row request (above),
 through the same `PENDING_MESSAGE_JUMP`. The inbox sets it with the room
-switch, so it replaces the opening move to the end, and the messages below the
-target stay unread. A target the room no longer
+switch, and the room then opens at the message without passing through its end
+(`ReaderPosition::open_for_jump`), so the messages below it stay unread. A target the room no longer
 holds shows a toast.
 
 The app root's width is the viewport's (`.app-root { width: 100vw }` in

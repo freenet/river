@@ -153,6 +153,9 @@ pub(super) fn use_mention_tracking(reader: Rc<ReaderPosition>, surfaces: Reactio
     #[cfg(target_arch = "wasm32")]
     use_effect(move || {
         signal_guard::anchor();
+        reader
+            .under_sheet
+            .set(surfaces.mobile_for_render().is_some());
         if MENTIONS_LOG.try_read().is_err() {
             signal_guard::schedule_nudge();
             return;
@@ -161,9 +164,6 @@ pub(super) fn use_mention_tracking(reader: Rc<ReaderPosition>, surfaces: Reactio
             signal_guard::schedule_nudge();
             return;
         }
-        reader
-            .under_sheet
-            .set(surfaces.mobile_for_render().is_some());
         note_mentions_on_screen(&reader);
     });
     #[cfg(not(target_arch = "wasm32"))]
