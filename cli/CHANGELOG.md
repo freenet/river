@@ -4,6 +4,11 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `identity import` takes a token that lost its line breaks, for example in a
+  notes app, instead of calling it empty. `--token` accepts a token that starts
+  with its BEGIN line, and an empty token gets a clearer message.
+
 ## [0.2.37] - 2026-12-25
 
 ### Fixed

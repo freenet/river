@@ -246,7 +246,7 @@ fn the_web_ui_still_exports_and_imports_with_the_same_type() {
     let web = include_str!("../../../../ui/src/components/members.rs").replace("\r\n", "\n");
     assert!(web.contains("use river_core::room_state::identity::IdentityExport;"));
     assert!(web.contains("export.to_armored_string()"));
-    assert!(web.contains("IdentityExport::from_armored_string(without_bom(&input))"));
+    assert!(web.contains("match parse_pasted_token(&input) {"));
     let literal = web
         .split("let export = IdentityExport {")
         .nth(1)
@@ -304,7 +304,7 @@ fn a_token_is_checked_before_anything_else_happens() {
     assert!(
         parse_token("-----BEGIN RIVER IDENTITY-----\n-----END RIVER IDENTITY-----")
             .unwrap_err()
-            .contains("Empty identity token")
+            .contains("nothing between the BEGIN and END lines")
     );
     let long = "1".repeat(MAX_TOKEN_LEN + 1);
     assert!(parse_token(&long).unwrap_err().contains("far longer"));
@@ -1062,5 +1062,153 @@ fn the_token_check_uses_the_decoders_alphabet() {
         let ours = could_be_identity_token(&c.to_string().repeat(MIN_BARE_TOKEN_LEN));
         let theirs = bs58::decode(c.to_string()).into_vec().is_ok();
         assert_eq!(ours, theirs, "{c:?}");
+    }
+}
+
+/// `token` as other apps hand it back: a notes or chat app can lose or
+/// change the line breaks, swap in look-alike characters, or lose part of
+/// the marker lines.
+fn mangled(token: &str) -> Vec<(&'static str, String)> {
+    let bare: Vec<&str> = token.lines().filter(|l| !l.starts_with("-----")).collect();
+    assert!(bare.len() > 1, "premise: the token has line breaks to lose");
+    vec![
+        ("as exported", token.to_string()),
+        ("flattened with spaces", token.replace('\n', " ")),
+        ("flattened with nothing", token.replace('\n', "")),
+        ("CRLF", token.replace('\n', "\r\n")),
+        ("a blank line between lines", token.replace('\n', "\n\n")),
+        ("no markers", bare.join("\n")),
+        ("no markers, flattened with spaces", bare.join(" ")),
+        ("no markers, flattened with nothing", bare.concat()),
+        ("no-break spaces", token.replace(['\n', ' '], "\u{a0}")),
+        ("zero-width spaces", token.replace('\n', "\u{200b}")),
+        (
+            "a marker split over two lines",
+            token.replace("RIVER ", "RIVER\n"),
+        ),
+        ("dashes joined", token.replace("-----", "\u{2014}\u{2014}-")),
+        ("last dashes missed", token[..token.len() - 3].to_string()),
+        ("END cut short", token[..token.len() - 10].to_string()),
+        (
+            "byte order mark, flattened",
+            format!("\u{feff}{}", token.replace('\n', " ")),
+        ),
+        ("rewrapped", token.replacen('\n', " ", 1)),
+        ("text around it", format!("My token:\n{token} thanks")),
+        (
+            "text around it, flattened",
+            format!("My token: {} (edited)", token.replace('\n', " ")),
+        ),
+        (
+            "BEGIN's last dashes missed",
+            token.replacen("IDENTITY-----", "IDENTITY", 1),
+        ),
+        (
+            "END's first dashes missed",
+            token.replace("-----END", "END"),
+        ),
+        ("no dashes", token.replace('-', "")),
+        ("direction marks", format!("\u{202a}{token}\u{202c}")),
+    ]
+}
+
+/// A notes app that lost the token's line breaks must not lose the
+/// identity: one line of it used to be read as an empty token.
+#[test]
+fn a_token_mangled_by_another_app_still_imports() {
+    let token = golden().trim().to_string();
+    let real = IdentityExport::from_armored_string(&token).unwrap();
+    for (how, text) in mangled(&token) {
+        let got = parse_token(&text).unwrap_or_else(|e| panic!("{how}: {e}"));
+        assert_eq!(got.to_armored_string(), real.to_armored_string(), "{how}");
+    }
+}
+
+/// Reading the text more leniently skips none of the decoder's checks.
+#[test]
+fn a_mangled_token_still_has_to_check_out() {
+    let mut wrong_key = IdentityExport::from_armored_string(golden().trim()).unwrap();
+    wrong_key.signing_key = SigningKey::from_bytes(&[99; 32]);
+    let mut forged = IdentityExport::from_armored_string(golden().trim()).unwrap();
+    forged.authorized_member.signature = ed25519_dalek::Signature::from_bytes(&[1; 64]);
+    // An inviter in the chain whose own record nobody signed.
+    let mut chain = IdentityExport::from_armored_string(golden().trim()).unwrap();
+    let mut link = chain.authorized_member.clone();
+    link.signature = ed25519_dalek::Signature::from_bytes(&[1; 64]);
+    chain.invite_chain.push(link);
+    for (export, why) in [
+        (wrong_key, "does not match"),
+        (forged, "Invalid authorized_member signature"),
+        (chain, "Invalid invite chain signature"),
+    ] {
+        for (how, text) in mangled(&export.to_armored_string()) {
+            let err = parse_token(&text).unwrap_err().to_string();
+            assert!(err.contains(why), "{how}: {err}");
+        }
+    }
+    // Two tokens at once is not one token.
+    let two = format!("{0} {0}", golden().trim().to_string());
+    assert!(parse_token(&two).is_err());
+}
+
+/// Whatever the decoder took by itself still imports: it ignores any line that
+/// starts with five dashes, whatever the line says.
+#[test]
+fn everything_the_decoder_takes_still_imports() {
+    let token = golden().trim().to_string();
+    for text in [
+        token.replace("-----BEGIN RIVER IDENTITY", "-----begin river identity"),
+        token.replace("-----END RIVER IDENTITY-----", "-----END"),
+        format!("{token} thanks"),
+        format!("{token}\n----- sent from my phone"),
+        format!("-----Original message-----\n{token}"),
+    ] {
+        IdentityExport::from_armored_string(&text).expect("premise: the decoder takes it");
+        let got = parse_token(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(got.to_armored_string(), token);
+    }
+}
+
+/// Text with dashes in it, or that names the markers, is still not a token.
+#[test]
+fn text_with_dashes_is_not_called_an_empty_token() {
+    for text in [
+        "-",
+        "-----",
+        "\u{2014}",
+        "RIVER-ID",
+        "T-R-Y",
+        "END",
+        "-----END RIVER IDENTITY-----\nsome words",
+        NOT_AN_IDENTITY_TOKEN,
+    ] {
+        let err = parse_token(text).unwrap_err().to_string();
+        assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+    }
+    // A damaged token on one line gets the decoder's reason, not "empty".
+    let damaged = "-----BEGIN RIVER IDENTITY----- not/base58 -----END RIVER IDENTITY-----";
+    let err = parse_token(damaged).unwrap_err().to_string();
+    assert!(err.contains("Base58"), "{err}");
+}
+
+/// An empty box and markers with nothing between them each say what to do.
+#[test]
+fn nothing_to_import_is_said_plainly() {
+    for blank in ["", "  \n\t", "\u{feff}"] {
+        let err = parse_token(blank).unwrap_err().to_string();
+        assert_eq!(err, "Paste an identity token.", "{blank:?}");
+    }
+    for hollow in [
+        "-----BEGIN RIVER IDENTITY-----\n-----END RIVER IDENTITY-----",
+        "-----BEGIN RIVER IDENTITY----- -----END RIVER IDENTITY-----",
+        "-----BEGIN RIVER IDENTITY-----",
+    ] {
+        let err = parse_token(hollow).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "There is nothing between the BEGIN and END lines. \
+             Copy the whole token and try again.",
+            "{hollow:?}"
+        );
     }
 }
