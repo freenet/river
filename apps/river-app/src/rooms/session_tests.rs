@@ -12255,6 +12255,8 @@ fn short_link_lookup_resolves_through_session_and_handles_missing_and_cancel() {
     let pace = Pace {
         // Avoid the production 7 s timer retry firing mid-test on slow CI.
         short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        // Nor send a lookup beside a signing key request that a slow machine leaves unanswered.
+        short_busy_grace: Some(Duration::from_secs(60)),
         resync_focus: Duration::ZERO,
         ..quick()
     };

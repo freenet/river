@@ -7068,8 +7068,9 @@ mod tests {
     fn assert_time_grows_linearly(what: &str, label: impl Fn(usize) -> String) {
         const SMALL: usize = 250;
         const GROWTH: u32 = 8;
-        // Linear work grows by `GROWTH`, quadratic work by its square.
-        const LIMIT: u32 = 2 * GROWTH;
+        // Linear work grows by `GROWTH`, quadratic work by its square (64). A busy machine has
+        // been seen to stretch the linear 8 to 15.
+        const LIMIT: u32 = 3 * GROWTH;
         let time = |md: &str| {
             let start = std::time::Instant::now();
             std::hint::black_box(super::prepare(md));
