@@ -5010,6 +5010,7 @@ fn the_sweep_gate_is_closed_by_each_thing_it_waits_for() {
         read_pending_or_due: false,
         subscribes_pending: false,
         update_owed: false,
+        short_link_pending: false,
         complete_read: true,
         settled: true,
         writes: true,
@@ -5046,6 +5047,13 @@ fn the_sweep_gate_is_closed_by_each_thing_it_waits_for() {
     assert!(
         !SweepGate {
             subscribes_pending: true,
+            ..open
+        }
+        .open()
+    );
+    assert!(
+        !SweepGate {
+            short_link_pending: true,
             ..open
         }
         .open()
@@ -12247,6 +12255,8 @@ fn short_link_lookup_resolves_through_session_and_handles_missing_and_cancel() {
     let pace = Pace {
         // Avoid the production 7 s timer retry firing mid-test on slow CI.
         short_resolve_timeouts: Some((Duration::from_secs(60), Duration::from_secs(20))),
+        // Nor send a lookup beside a signing key request that a slow machine leaves unanswered.
+        short_busy_grace: Some(Duration::from_secs(60)),
         resync_focus: Duration::ZERO,
         ..quick()
     };
@@ -12925,4 +12935,76 @@ fn short_link_breaks_through_persistent_busy_after_busy_grace() {
                 )
             })
     });
+}
+
+/// The signing key sweep sends nothing beside a short-link lookup: an error that names nothing
+/// could then be either's, so nobody would take it and the lookup's quick retry would be lost.
+#[test]
+fn the_signing_key_sweep_waits_while_a_short_link_lookup_is_pending() {
+    let owner = SigningKey::from_bytes(&[95; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let node = fake_node(vec![]);
+    // Every key request fails, so the sweep always has another due within `key_retry_max`.
+    node.with(|w| w.key_play.errors = usize::MAX);
+    let base = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        key_delay: Duration::ZERO,
+        // An unanswered key request must not end in a reconnect, which sends the GET again.
+        delegate_deadline: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(3600), Duration::from_secs(3600))),
+        short_busy_grace: Some(Duration::from_secs(3600)),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&base], "short-vs-sweep", pace);
+    session.wait_until("the sweep keeps asking", || {
+        node.with(|w| w.key_reads.len() >= 3)
+    });
+
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_until("short lookup GET sent", || {
+        node.with(|w| w.reads_of(resolver_id) == 1)
+    });
+    // A sweep request sent from now on would stay out.
+    let key_reads = node.with(|w| {
+        w.key_play.silent = true;
+        w.key_reads.len()
+    });
+    // Several times `key_retry_max`.
+    std::thread::sleep(Duration::from_millis(600));
+
+    let fail_lookup = || {
+        node.with(|w| {
+            w.push_error(
+                ErrorKind::OperationError {
+                    cause: "lookup failed".into(),
+                }
+                .into(),
+            )
+        })
+    };
+    fail_lookup();
+    session.wait_until("the lookup is retried after an unnamed error", || {
+        node.with(|w| w.reads_of(resolver_id) == 2)
+    });
+    assert_eq!(
+        node.with(|w| w.key_reads.len()),
+        key_reads,
+        "the sweep sent a request beside the lookup"
+    );
+    fail_lookup();
+    session.wait_until("the lookup fails after its retry", || {
+        session.updates().iter().any(|u| {
+            matches!(
+                u,
+                RoomsUpdate::ShortLink { handle: h, result: Err(why) }
+                    if *h == handle.0 && why.contains("Couldn't look up")
+            )
+        })
+    });
+    session.wait_until("the sweep goes on once the lookup is over", || {
+        node.with(|w| w.key_reads.len() > key_reads)
+    });
+    assert_eq!(node.with(|w| w.connections.len()), 1);
 }

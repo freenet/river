@@ -53,10 +53,10 @@
 //! **Strictly lowest priority, one request at a time.** Delegate answers carry no request id,
 //! and an error names nothing. The sweep sends only when the session is quiet
 //! ([`super::session`]'s gate: no task works, no read is out, pending or due, no subscribe is
-//! pending, no update is owed, the read was complete, and a few seconds have passed since
-//! it). A task or read starts only when the sweep has nothing out, so the only thing a user's
-//! action can wait for is the one request already out, at most the delegate deadline. An
-//! answer is taken only if it is the kind awaited for the room awaited. A request unanswered
+//! pending, no update is owed, no short-link lookup is pending, the read was complete, and a
+//! few seconds have passed since it). A task or read starts only when the sweep has nothing
+//! out, so the only thing a user's action can wait for is the one request already out, at most
+//! the delegate deadline. An answer is taken only if it is the kind awaited for the room awaited. A request unanswered
 //! for the delegate deadline drops the connection, as for a read.
 //!
 //! **Failures retry later, never in a loop.** An error answer (`DelegateError::Other` from

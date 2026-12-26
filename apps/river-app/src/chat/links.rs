@@ -7047,15 +7047,51 @@ mod tests {
             (format!("{}paypal.com", "https:".repeat(500)), 0usize),
             ("foohttps:bar:https:a@paypal.com".to_owned(), 0usize),
         ];
-        let start = std::time::Instant::now();
         for (label, want) in &cases {
             let md = format!("[{label}](https://evil.example/)");
             assert_eq!(opens(&prepare(&md)).len(), *want, "len={}", label.len());
         }
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(500),
-            "unexpectedly slow repeated-scheme scan: {:?}",
+        assert_time_grows_linearly("https:", |n| "https:".repeat(n));
+        assert_time_grows_linearly("https: ", |n| "https: ".repeat(n));
+        assert_time_grows_linearly("// ", |n| "// ".repeat(n));
+        assert_time_grows_linearly("https:...paypal.com", |n| {
+            format!("{}paypal.com", "https:".repeat(n))
+        });
+    }
+
+    /// Checks that preparing a link whose label is `label(n)` takes time in proportion to `n`.
+    ///
+    /// It compares two sizes instead of setting a time limit, which a slow or busy machine can
+    /// miss whatever the code does. Other work on the machine only ever adds time, so the fastest
+    /// run of each size is the closest to the code's own cost, and more runs are made before
+    /// calling it a failure.
+    fn assert_time_grows_linearly(what: &str, label: impl Fn(usize) -> String) {
+        const SMALL: usize = 250;
+        const GROWTH: u32 = 8;
+        // Linear work grows by `GROWTH`, quadratic work by its square (64). A busy machine has
+        // been seen to stretch the linear 8 to 15.
+        const LIMIT: u32 = 3 * GROWTH;
+        let time = |md: &str| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(super::prepare(md));
             start.elapsed()
+        };
+        let small = format!("[{}](https://evil.example/)", label(SMALL));
+        let large = format!(
+            "[{}](https://evil.example/)",
+            label(SMALL * GROWTH as usize)
+        );
+        let (mut best_small, mut best_large) = (time(&small), time(&large));
+        for run in 2..=12 {
+            best_small = best_small.min(time(&small));
+            best_large = best_large.min(time(&large));
+            if run >= 4 && best_large < best_small * LIMIT {
+                return;
+            }
+        }
+        panic!(
+            "{what:?}: {GROWTH} times the text took {best_large:?} against {best_small:?}, not \
+             under {LIMIT} times as long"
         );
     }
 

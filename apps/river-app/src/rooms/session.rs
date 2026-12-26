@@ -1230,6 +1230,7 @@ fn follow_on(
                     .outbox
                     .owes_within(&r.stored.owner_vk, pace.key_owed_cap, Instant::now())
             }),
+            short_link_pending: rooms.short_resolver.has_pending(),
             complete_read: rooms.complete && !rooms.store_missing,
             settled: last_read.elapsed() >= pace.key_delay,
             writes,
@@ -1597,6 +1598,9 @@ struct SweepGate {
     subscribes_pending: bool,
     /// An update's answer, asked for less than `key_owed_cap` ago, is owed, for the same reason.
     update_owed: bool,
+    /// A short-link lookup is under way, for the same reason: with a sweep request out too, an
+    /// error that names nothing is taken by neither, and the lookup loses its quick retry.
+    short_link_pending: bool,
     /// The last read of the stored rooms was complete, and the store is there.
     complete_read: bool,
     /// A few seconds have passed since that read.
@@ -1612,6 +1616,7 @@ impl SweepGate {
             && !self.read_pending_or_due
             && !self.subscribes_pending
             && !self.update_owed
+            && !self.short_link_pending
             && self.complete_read
             && self.settled
             && self.writes
