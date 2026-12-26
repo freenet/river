@@ -154,6 +154,11 @@ mod stack {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(super) fn any_open() -> bool {
+        DIALOG_STACK.with(|s| s.borrow().top().is_some())
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(super) fn is_topmost(token: u64) -> bool {
         DIALOG_STACK.with(|s| s.borrow().is_topmost(token))
     }
@@ -176,6 +181,28 @@ mod stack {
     pub(super) fn generation() -> u64 {
         DIALOG_STACK.with(|s| s.borrow().generation())
     }
+}
+
+/// Whether a dialog is open: [`any_dialog_open`] as a signal, a tick later, for
+/// an effect that must run again when the last one closes.
+#[cfg(target_arch = "wasm32")]
+pub(crate) static DIALOG_OPEN: GlobalSignal<bool> = Global::new(|| false);
+
+/// Whether any dialog that uses this module is open now.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn any_dialog_open() -> bool {
+    stack::any_open()
+}
+
+/// The stack changed: bring [`DIALOG_OPEN`] up to date.
+#[cfg(target_arch = "wasm32")]
+fn publish_dialog_open() {
+    crate::util::defer(|| {
+        let open = any_dialog_open();
+        if *DIALOG_OPEN.peek() != open {
+            *DIALOG_OPEN.write() = open;
+        }
+    });
 }
 
 /// Returns `true` when `dialog_id` is currently topmost on `DIALOG_STACK` (or
@@ -303,6 +330,7 @@ pub(crate) fn use_dialog_a11y(
                 }
             });
             let tok = stack::push_dialog(dialog_id.clone(), active);
+            publish_dialog_open();
             (
                 tok,
                 Rc::new(Cell::new(true)),
@@ -475,7 +503,9 @@ pub(crate) fn use_dialog_a11y(
                 }
             }
             let should_restore = latest_props.borrow().2;
-            if let Some(restore) = stack::pop_dialog(token) {
+            let popped = stack::pop_dialog(token);
+            publish_dialog_open();
+            if let Some(restore) = popped {
                 if should_restore && !restore.openers.is_empty() {
                     // Defer until after Dioxus flushes DOM removals so controls
                     // detached in the same render pass (e.g. closing both

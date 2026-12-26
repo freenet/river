@@ -255,17 +255,25 @@ impl ScanDelta {
     }
 }
 
+/// What a scan made of one message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Decided {
+    /// Hash of the edit it had then, 0 for none: an edit can add a mention.
+    edit: u64,
+    /// It mentioned the user or replied to them.
+    addressed: bool,
+}
+
 /// What the last scan of a room saw.
 struct ScannedRoom {
     fingerprint: u64,
     /// Who "self" was and which secrets were held: a change rescans the room.
     readable_by: u64,
-    /// Messages already decided, with the hash of the edit they had then (0 for
-    /// none): an edit can add a mention.
-    decided: HashMap<MessageId, u64>,
+    decided: HashMap<MessageId, Decided>,
     /// Messages that could not be decrypted yet, and whether the read marker
     /// was past them when first met. The marker moves on while they cannot be
-    /// read, which must not count as reading them.
+    /// read, which must not count as reading them. Kept for the session only:
+    /// if the page reloads before the secret arrives, the marker decides.
     unreadable: HashMap<MessageId, bool>,
 }
 
@@ -337,16 +345,26 @@ impl Scanner {
         let Some(self_id) = room.self_member_id() else {
             return;
         };
+        // A placeholder: its messages have not arrived, so this is no look at
+        // them.
+        if room.is_awaiting_initial_sync() {
+            return;
+        }
         let readable = readable_by(room);
         let print = fingerprint(room, readable);
-        let (decided, was_unreadable) = match self.rooms.remove(&key) {
+        // `rescan`: decide every message again, for a new secret or identity.
+        let (first_look, rescan, decided, was_unreadable) = match self.rooms.remove(&key) {
             Some(seen) if seen.fingerprint == print => {
                 self.rooms.insert(key, seen);
                 return;
             }
-            Some(seen) if seen.readable_by == readable => (seen.decided, seen.unreadable),
-            Some(seen) => (HashMap::new(), seen.unreadable),
-            None => Default::default(),
+            Some(seen) => (
+                false,
+                seen.readable_by != readable,
+                seen.decided,
+                seen.unreadable,
+            ),
+            None => (true, false, HashMap::new(), HashMap::new()),
         };
 
         let recent = &room.room_state.recent_messages;
@@ -375,18 +393,26 @@ impl Scanner {
                 continue;
             }
             let edit = actions.edited_content.get(&id);
+            let edit_hash = edit.map_or(0, hash_of);
+            let before = decided.get(&id).copied();
+            if let Some(before) = before.filter(|d| !rescan && d.edit == edit_hash) {
+                present.insert(id, before);
+                continue;
+            }
             if let Some(text) = edit {
                 delta.edited.push((key, id.clone(), snippet_of(text)));
             }
-            let edit_hash = edit.map_or(0, hash_of);
-            if decided.get(&id) == Some(&edit_hash) {
-                present.insert(id, edit_hash);
-                continue;
-            }
+            // The marker says nothing about a message that came later than it
+            // moved, however early its sender's clock puts it, nor about a
+            // mention an edit added since.
+            let news = match before {
+                None => !first_look,
+                Some(before) => before.edit != edit_hash && !before.addressed,
+            };
             let behind_marker = was_unreadable
                 .get(&id)
                 .copied()
-                .unwrap_or(index < first_unread);
+                .unwrap_or(!news && index < first_unread);
             // Unreadable for now: decided once its secret arrives, which
             // changes the fingerprint.
             let Some(sent_text) = crate::components::conversation::try_decrypt_message_content(
@@ -396,9 +422,15 @@ impl Scanner {
                 unreadable.insert(id, behind_marker);
                 continue;
             };
-            present.insert(id.clone(), edit_hash);
             let text = edit.unwrap_or(&sent_text);
-            if !text_mentions_or_replies_to_self(msg, text, &room.secrets, &self_authored) {
+            let addressed =
+                text_mentions_or_replies_to_self(msg, text, &room.secrets, &self_authored);
+            let now = Decided {
+                edit: edit_hash,
+                addressed,
+            };
+            present.insert(id.clone(), now);
+            if !addressed {
                 continue;
             }
             let sent_ms = crate::util::utc_datetime(msg.message.time).timestamp_millis();
@@ -447,7 +479,8 @@ impl Scanner {
 pub(crate) enum Whereabouts {
     /// In the room, or the room's messages have not arrived yet: jump to it.
     InRoom,
-    /// Older than the messages the room keeps: only the snippet is left.
+    /// Older than the messages the room keeps, or removed with a banned
+    /// member's: only the snippet is left.
     RolledOut,
     /// The room is not loaded.
     NoRoom,

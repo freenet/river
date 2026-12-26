@@ -4,6 +4,7 @@
 //! Policy: `.claude/rules/history-scrolling.md`, "Mentions".
 
 use super::history_scroll::ReaderPosition;
+use super::reaction_picker::ReactionSurfaces;
 use super::reply_highlight::PENDING_MESSAGE_JUMP;
 use crate::components::app::CURRENT_ROOM;
 use crate::components::icons::{line_icon, CHEVRON_UP_ICON_PATH};
@@ -93,7 +94,12 @@ fn check_mentions(reader: &ReaderPosition) {
     ) else {
         return;
     };
-    if !crate::components::foreground::in_foreground(true, &history) {
+    // Unlike the room's own read rule, a dialog or the message sheet over the
+    // history keeps a mention under it unread.
+    if !crate::components::foreground::in_foreground(true, &history)
+        || crate::modal_a11y::any_dialog_open()
+        || reader.under_sheet.get()
+    {
         return;
     }
     let view_top = history.get_bounding_client_rect().top() + history.client_top() as f64;
@@ -141,9 +147,9 @@ fn check_mentions(reader: &ReaderPosition) {
     }
 }
 
-/// Check again when the log changes: it records an arrival after the render
-/// that shows it.
-pub(super) fn use_mention_tracking(reader: Rc<ReaderPosition>) {
+/// Check again when the log changes (it records an arrival after the render that
+/// shows it), and when whatever covered the history closes.
+pub(super) fn use_mention_tracking(reader: Rc<ReaderPosition>, surfaces: ReactionSurfaces) {
     #[cfg(target_arch = "wasm32")]
     use_effect(move || {
         signal_guard::anchor();
@@ -151,10 +157,17 @@ pub(super) fn use_mention_tracking(reader: Rc<ReaderPosition>) {
             signal_guard::schedule_nudge();
             return;
         }
+        if crate::modal_a11y::DIALOG_OPEN.try_read().is_err() {
+            signal_guard::schedule_nudge();
+            return;
+        }
+        reader
+            .under_sheet
+            .set(surfaces.mobile_for_render().is_some());
         note_mentions_on_screen(&reader);
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = reader;
+    let _ = (reader, surfaces);
 }
 
 /// "2 unread mentions above", at the top of the history. Pressing it jumps to

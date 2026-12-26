@@ -71,7 +71,7 @@ fn open_item(item: MentionItem) {
             owner_key: Some(room),
         };
         // Leave a public room being viewed read-only, and Discover.
-        crate::public_room::close();
+        crate::public_room::close_now();
         *MOBILE_VIEW.write() = MobileView::Chat;
         *PENDING_MESSAGE_JUMP.write() = Some((room, format!("{:?}", item.message.0)));
         spawn(async move {
@@ -142,9 +142,9 @@ fn MentionsPanel() -> Element {
 
     let tab = |on: bool| {
         if on {
-            "px-3 py-1.5 rounded-md text-[13px] font-semibold bg-surface text-text"
+            "px-3 py-1.5 rounded-md text-[13px] font-semibold border border-border bg-surface text-text"
         } else {
-            "px-3 py-1.5 rounded-md text-[13px] text-text-muted hover:text-text transition-colors"
+            "px-3 py-1.5 rounded-md text-[13px] border border-transparent text-text-muted hover:text-text transition-colors"
         }
     };
 
@@ -253,7 +253,7 @@ fn MentionRow(item: MentionItem, place: Whereabouts, room: String) -> Element {
     let note = match place {
         Whereabouts::InRoom => None,
         Whereabouts::RolledOut => {
-            Some("Older than this room's history, so only this copy is left.")
+            Some("No longer in this room's history, so only this copy is left.")
         }
         Whereabouts::NoRoom => Some("This room is not loaded, so only this copy can be shown."),
     };

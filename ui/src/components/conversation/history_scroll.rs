@@ -118,6 +118,10 @@ pub(super) struct ReaderPosition {
     /// cleared by the post-render history effect so a premature reveal resize does
     /// not drop the request before the expanded window has rendered.
     row_needs_render: std::cell::Cell<bool>,
+    /// The mobile message sheet is open over the history, so a mention there is
+    /// not on screen (`mention_jump.rs`).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) under_sheet: std::cell::Cell<bool>,
     /// The next render extends a held range by one page of newer items.
     pub(super) extend_newer: std::cell::Cell<bool>,
     /// Bumped on every room change, so a deferred trim can detect one.

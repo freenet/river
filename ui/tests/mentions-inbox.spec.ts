@@ -1,5 +1,5 @@
 import { test, expect, Locator, Page } from "@playwright/test";
-import { committedRow, panicsOf, selectListedRoom, selectRoom, setTabVisibility, settle, waitForApp } from "./example-room";
+import { committedRow, openSheetFromRow, panicsOf, roomUnreadBadge, selectListedRoom, selectRoom, setTabVisibility, settle, waitForApp } from "./example-room";
 import {
   expectParkedAwayFromEnd,
   inHistoryView,
@@ -118,9 +118,29 @@ test.describe("Mentions inbox", () => {
     await openInbox(page);
     await page.getByTestId("mentions-tab-all").click();
     const item = entry(page, "gone soon");
-    await expect(item.getByTestId("mention-gone-note")).toContainText("Older than this room's history");
+    await expect(item.getByTestId("mention-gone-note")).toContainText("No longer in this room's history");
     await expect(item.getByTestId("mention-open")).toHaveCount(0);
   });
+
+  for (const [where, room, path, below] of [
+    ["rendered", ROOM, "/", 12],
+    ["not rendered", "Deep History Room", "/?deep-history-room", 90],
+  ] as const) {
+    test(`jumping to a ${where} mention in another room does not read the messages below it`, async ({ page }) => {
+      await openWithNothingUnread(page, path);
+      await selectListedRoom(page, OTHER);
+      await deliverBuriedMention(page, "not the end", room, below);
+      const unread = roomUnreadBadge(page, room);
+      await expect(unread).toBeVisible();
+      const before = (await unread.textContent())!;
+      await openInbox(page);
+      await entry(page, "not the end").getByTestId("mention-open").click();
+      await expectJumpedTo(page, "not the end");
+      await selectListedRoom(page, OTHER);
+      await settle(page);
+      await expect(unread).toHaveText(before);
+    });
+  }
 
   test("jumps to a message further back than the rendered history", async ({ page }) => {
     await openWithNothingUnread(page, "/?deep-history-room");
@@ -178,6 +198,57 @@ test.describe("Reading a mention", () => {
     await settle(page);
     await expect(inboxBadge(page)).toHaveText("1");
     await setTabVisibility(page, "visible");
+    await expect(inboxBadge(page)).toHaveCount(0);
+  });
+
+  const COVERS: [string, (page: Page) => Promise<void>][] = [
+    ["the inbox", openInbox],
+    [
+      "another dialog",
+      async (page) => {
+        await page.getByTestId("create-room-button").click();
+        await expect(page.getByRole("heading", { name: "Create New Room" })).toBeVisible();
+      },
+    ],
+  ];
+  for (const [cover, open] of COVERS) {
+    test(`one that arrives under ${cover} stays unread until it is on screen`, async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await openWithNothingUnread(page);
+      await selectListedRoom(page, ROOM);
+      await settle(page);
+      await open(page);
+      await callRiverTest(page, "deliverMention", ROOM, "under a dialog");
+      await expect(committedRow(page, "under a dialog")).toHaveCount(1);
+      await settle(page);
+      await expect(inboxBadge(page)).toHaveText("1");
+      // On screen once the dialog closes, with no scroll or resize to notice.
+      await page.keyboard.press("Escape");
+      await expect(inboxBadge(page)).toHaveCount(0);
+
+      // Pushed above the view before the dialog closes, it is offered.
+      await open(page);
+      await callRiverTest(page, "deliverMention", ROOM, "gone by");
+      await callRiverTest(page, "deliverToRoom", ROOM, 12, "y".repeat(600));
+      await settle(page);
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("mention-jump-bar")).toContainText("1 unread mention above");
+      await expect(inboxBadge(page)).toHaveText("1");
+    });
+  }
+
+  test("one that arrives under the phone's message sheet stays unread until it closes", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openWithNothingUnread(page);
+    await selectRoom(page, ROOM);
+    await callRiverTest(page, "deliverToRoom", ROOM, 1, "tap me");
+    await settle(page);
+    await openSheetFromRow(page, committedRow(page, "tap me 00"));
+    await callRiverTest(page, "deliverMention", ROOM, "under the sheet");
+    await expect(committedRow(page, "under the sheet")).toHaveCount(1);
+    await settle(page);
+    await expect(inboxBadge(page)).toHaveText("1");
+    await page.keyboard.press("Escape");
     await expect(inboxBadge(page)).toHaveCount(0);
   });
 
@@ -252,9 +323,9 @@ test.describe("The mention jump bar", () => {
 
 /// A mention, then enough long messages after it to push it above the view, all
 /// in ROOM while another room is open.
-async function deliverBuriedMention(page: Page, text: string) {
-  await callRiverTest(page, "deliverMention", ROOM, text);
-  await callRiverTest(page, "deliverToRoom", ROOM, 12, "y".repeat(600));
+async function deliverBuriedMention(page: Page, text: string, room = ROOM, below = 12) {
+  await callRiverTest(page, "deliverMention", room, text);
+  await callRiverTest(page, "deliverToRoom", room, below, "y".repeat(600));
   await expect(inboxBadge(page)).toHaveText("1");
 }
 

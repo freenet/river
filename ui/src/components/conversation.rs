@@ -2545,7 +2545,7 @@ pub fn Conversation() -> Element {
             mention_jump::note_mentions_on_screen(&reader_position);
         });
     }
-    mention_jump::use_mention_tracking(reader_position.clone());
+    mention_jump::use_mention_tracking(reader_position.clone(), reaction_surfaces);
 
     // Handler for toggling a reaction on a message (add or remove)
     let handle_toggle_reaction = {

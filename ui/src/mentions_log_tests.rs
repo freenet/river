@@ -487,6 +487,71 @@ fn an_edit_that_adds_a_mention_is_found() {
     );
 }
 
+/// The read marker only says something about messages that were there when it
+/// moved.
+#[test]
+fn a_mention_that_lands_behind_the_marker_later_is_unread() {
+    let read = says(OWNER, 20, "read");
+    let mut rooms = rooms(room(vec![read.clone()]));
+    the_room(&mut rooms).last_read_message_id = Some(read.id());
+    let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+    record(&mut scanner, &rooms, &mut log);
+    // Its sender's clock is behind, or it was slow to arrive.
+    the_room(&mut rooms)
+        .room_state
+        .recent_messages
+        .messages
+        .insert(0, mention(10));
+    record(&mut scanner, &rooms, &mut log);
+    assert!(log.items[0].is_unread());
+}
+
+/// The placeholder of a room that has not synced says nothing about what was
+/// there when the marker moved.
+#[test]
+fn the_first_sync_of_a_room_is_its_first_look() {
+    let (old, read) = (mention(10), says(OWNER, 20, "read"));
+    let mut synced = room(vec![old, read.clone()]);
+    synced.last_read_message_id = Some(read.id());
+    let mut waiting = room(vec![]);
+    waiting.room_state = ChatRoomStateV1::default();
+    waiting.last_read_message_id = Some(read.id());
+    assert!(waiting.is_awaiting_initial_sync(), "premise");
+    let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+    record(&mut scanner, &rooms(waiting), &mut log);
+    record(&mut scanner, &rooms(synced), &mut log);
+    assert_eq!(log.items[0].mark, ReadMark::BehindMarker);
+}
+
+#[test]
+fn an_edit_behind_the_marker_is_unread_only_when_it_adds_the_mention() {
+    let (plain, addressed) = (says(OWNER, 1, "hello"), mention(2));
+    let mut rooms = rooms(room(vec![plain.clone(), addressed.clone()]));
+    the_room(&mut rooms).last_read_message_id = Some(addressed.id());
+    let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+    record(&mut scanner, &rooms, &mut log);
+    let token = river_core::mention::encode_mention(id_of(&sk(ME)), "Me");
+    let edits = &mut the_room(&mut rooms)
+        .room_state
+        .recent_messages
+        .actions_state
+        .edited_content;
+    edits.insert(plain.id(), format!("hello {token}"));
+    edits.insert(addressed.id(), format!("hey {token}, typo fixed"));
+    record(&mut scanner, &rooms, &mut log);
+    let mark = |id| log.items.iter().find(|i| i.message == id).unwrap().mark;
+    assert_eq!(mark(plain.id()), ReadMark::Unread);
+    assert_eq!(mark(addressed.id()), ReadMark::BehindMarker);
+    assert_eq!(log.items.len(), 2);
+    // Nothing changed, so nothing to do, edits or not.
+    the_room(&mut rooms)
+        .room_state
+        .recent_messages
+        .messages
+        .push(says(OWNER, 3, "more"));
+    assert!(scanner.scan(&rooms, NOW).is_empty());
+}
+
 /// A later scan holds a fast clock to a later "now"; the item must not climb.
 #[test]
 fn a_rescan_does_not_move_an_item_up() {

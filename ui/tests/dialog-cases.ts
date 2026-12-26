@@ -36,6 +36,11 @@ async function openDm(page: Page) {
 
 export const DIALOG_CASES: DialogCase[] = [
   {
+    name: "mentions and replies",
+    open: (p) => p.getByTestId("rail-mentions-button").click(),
+    title: (p) => p.getByRole("heading", { name: "Mentions & replies", exact: true }),
+  },
+  {
     name: "create room",
     open: (p) => p.getByTestId("create-room-button").click(),
     title: (p) => p.getByRole("heading", { name: "Create New Room", exact: true }),

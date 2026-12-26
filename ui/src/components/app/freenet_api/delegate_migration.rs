@@ -1244,9 +1244,9 @@ pub(crate) trait RiverImportSeam {
         std::future::ready(entries)
     }
 
-    /// Merge a recovered Mentions & Replies log, which saves itself. Default:
-    /// nothing (a seam without a log).
-    fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+    /// Merge a recovered Mentions & Replies log, which saves itself. No
+    /// default: a seam that forgot it would drop the log without a word.
+    fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog);
 
     /// Persist everything merged so far; `Ok` only when the save REALLY
     /// landed. This is the durability boundary the crate's flush contract
@@ -2157,6 +2157,8 @@ impl<C: RiverDelegateChannel, S: RiverImportSeam> JournaledSuccessorIo
 pub(crate) struct NoImports;
 
 impl RiverImportSeam for NoImports {
+    fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
     async fn merge_rooms(&mut self, _rooms: Rooms, _source_rank: u32) -> Result<(), String> {
         Err("a journal-only operation tried to import rooms".to_string())
     }
@@ -7211,6 +7213,8 @@ mod tests {
         });
         struct HoldsAll(MemorySeam);
         impl RiverImportSeam for HoldsAll {
+            fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await
             }
@@ -7599,6 +7603,8 @@ mod tests {
         });
         struct Blind(MemorySeam);
         impl RiverImportSeam for Blind {
+            fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await
             }

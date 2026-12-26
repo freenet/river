@@ -276,9 +276,14 @@ Known limitations:
 
 A message that @mentions the reader or replies to them is read on its own rule,
 not the room's marker (`mentions_log.rs`, `conversation/mention_jump.rs`): once
-at least half its row has been on screen in the foreground, or it was jumped
-to, dismissed or marked read. The room's marker only supplies a guess for a
-message the log does not hold yet (`ReadMark::BehindMarker`). So opening a room at its end leaves a
+at least half its row has been on screen in the foreground, or it was
+dismissed or marked read. Unlike the room's marker, it stays unread under any
+dialog (`modal_a11y::any_dialog_open`, the inbox included) and the mobile
+message sheet, and is checked again when they close; the small popovers (the
+reaction picker, a reactor list) do not count. The room's marker only supplies
+a guess (`ReadMark::BehindMarker`) for messages found on the first look at a
+room in a session. One that lands behind the marker later, or that an edit
+turns into a mention, is unread. So opening a room at its end leaves a
 mention further up unread, and the jump bar at the top of the history offers
 it. The check runs after renders, settles, resizes, log changes and the
 foreground re-check, never while a request is pending or a reveal is not restored, and
@@ -286,7 +291,8 @@ scrolls nothing.
 
 The bar's jump and the inbox's are the waiting-list Jump's row request (above),
 through the same `PENDING_MESSAGE_JUMP`. The inbox sets it with the room
-switch, so it replaces the opening move to the end. A target the room no longer
+switch, so it replaces the opening move to the end, and the messages below the
+target stay unread. A target the room no longer
 holds shows a toast.
 
 The app root's width is the viewport's (`.app-root { width: 100vw }` in
