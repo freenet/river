@@ -32,7 +32,7 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
 
 use river_discover::atlas::RoomHit;
 use river_discover::view::{
-    EMPTY_TITLE, HIDDEN_TITLE, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
+    DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
     attribution, availability_note, narrowed, pane, tag_chips,
 };
 use river_discover::{DiscoverIndex, Unavailable};
@@ -312,16 +312,16 @@ fn small_tag(text: String, p: &Palette) -> El {
         .child(label(text, st::SMALL, p.text_muted))
 }
 
-/// One listed room. Its title and snippet are Atlas's, said so under each.
+/// One listed room. Its title is Atlas's (stated once in the dialog subtitle);
+/// any snippet carries its own attribution below it.
 fn card(hit: &RoomHit, member: bool, p: &Palette) -> El {
     let owner = hit.owner_key.clone();
-    let mut title = col().grow(1.0).min_w(0.0).gap(2.0).child(
+    let title = col().grow(1.0).min_w(0.0).child(
         label(hit.title.clone(), st::ROOM_STRONG, p.text)
             .wrap()
             .w_full()
             .key(format!("discover-card-title-{}", hit.owner_key)),
     );
-    title = title.child(label(LISTED_NAME, st::SMALL, p.text_muted));
     let mut side = col().gap(4.0);
     if hit.featured {
         side = side.child(
@@ -395,6 +395,7 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
     let mut body = DialogSpec::new("discover", "Discover rooms", |s: &mut RiverApp| {
         s.chat.close_discover()
     })
+    .subtitle(DISCOVER_SUBTITLE)
     .body_key("discover-body")
     .width(560.0);
     match shown(index) {

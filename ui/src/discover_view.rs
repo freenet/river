@@ -46,4 +46,35 @@ mod tests {
             }
         }
     }
+
+    /// Cards must not repeat "Name as Atlas listed it"; Atlas attribution for the
+    /// directory lives once in the view subtitle under the "Discover rooms" heading.
+    #[test]
+    fn discover_cards_omit_repetitive_listed_name_and_view_shows_subtitle() {
+        let component = include_str!("components/discover.rs");
+        let view = include_str!("../../discover/src/view.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            !view.contains("LISTED_NAME") && !view.contains("Name as Atlas listed it"),
+            "river-discover view.rs must not define LISTED_NAME"
+        );
+        assert!(
+            !component.contains("LISTED_NAME") && !component.contains("Name as Atlas listed it"),
+            "components/discover.rs must not render the per-card listed-name label"
+        );
+        let (pane_src, card_src) = component
+            .split_once("fn Card(")
+            .expect("DiscoverPane before Card");
+        assert!(
+            pane_src.contains("DISCOVER_SUBTITLE")
+                && pane_src.contains(r#""data-testid": "discover-subtitle""#),
+            "DiscoverPane must render DISCOVER_SUBTITLE once in the view header"
+        );
+        assert!(
+            !card_src.contains("DISCOVER_SUBTITLE"),
+            "Card must not repeat DISCOVER_SUBTITLE per card"
+        );
+    }
 }

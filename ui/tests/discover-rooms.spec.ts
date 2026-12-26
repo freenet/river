@@ -55,6 +55,10 @@ test("the header button is there with rooms, and the list shows listed rooms but
     await expect(page.getByTestId("discover")).not.toContainText(hidden);
   }
 
+  // Atlas attribution for listed room names appears once under the heading, not per card.
+  await expect(page.getByTestId("discover-subtitle")).toHaveText("Public rooms indexed by Atlas");
+  await expect(page.getByTestId("discover")).not.toContainText("Name as Atlas listed it");
+
   const cards = page.getByTestId("discover-card");
   // Featured first, with Atlas's text attributed to Atlas and never to the owner.
   await expect(cards.nth(0).getByTestId("discover-card-featured")).toBeVisible();

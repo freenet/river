@@ -712,3 +712,45 @@ fn a_tag_switched_on_keeps_its_chip_when_the_index_drops_it() {
     assert!(rt.state.chat.discover.tags.is_empty());
     assert!(rt.find(&format!("discover-card-{}", owner(11))).is_some());
 }
+
+#[test]
+fn cards_do_not_repeat_the_atlas_name_label_and_the_view_shows_one_subtitle() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (rt, _) = open(last(&views));
+    let cards = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("discover-card-title-"))
+        })
+        .count();
+    assert!(cards >= 2, "expected multiple room cards, got {cards}");
+    assert!(
+        !shows(&rt, "Name as Atlas listed it"),
+        "cards must not repeat the per-card Atlas name label"
+    );
+    let subtitles: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("dialog-subtitle"))
+        .collect();
+    assert_eq!(
+        subtitles.len(),
+        1,
+        "one view-level subtitle under Discover rooms"
+    );
+    assert_eq!(
+        subtitles[0].text.as_deref(),
+        Some("Public rooms indexed by Atlas")
+    );
+    let subtitle_mentions = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .filter(|t| t.contains("Public rooms indexed by Atlas"))
+        .count();
+    assert_eq!(subtitle_mentions, 1, "subtitle appears once, not per card");
+}

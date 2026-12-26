@@ -8,8 +8,8 @@ use crate::components::icons::{line_icon, SEARCH_ICON_PATH};
 use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
 use crate::discover_view::{
-    attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN, EMPTY_TITLE,
-    HIDDEN_TITLE, LINK_HINT, LISTED_NAME, LOADING_BODY, LOADING_TITLE, NO_MATCH,
+    attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN,
+    DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY, LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
 
@@ -100,8 +100,15 @@ pub fn DiscoverPane() -> Element {
                     let _ = e.set_focus(true).await;
                 });
             },
-            div { class: "flex items-center justify-between gap-3 px-4 md:px-6 h-[60px] flex-shrink-0 border-b border-border",
-                h1 { class: "text-lg font-semibold text-text", "Discover rooms" }
+            div { class: "flex items-center justify-between gap-3 px-4 md:px-6 min-h-[60px] py-2 flex-shrink-0 border-b border-border",
+                div { class: "min-w-0",
+                    h1 { class: "text-lg font-semibold text-text leading-tight", "Discover rooms" }
+                    p {
+                        class: "text-xs text-text-muted leading-tight mt-0.5",
+                        "data-testid": "discover-subtitle",
+                        "{DISCOVER_SUBTITLE}"
+                    }
+                }
                 button {
                     r#type: "button",
                     "data-testid": "discover-close",
@@ -254,10 +261,7 @@ fn Card(hit: RoomHit) -> Element {
                 class: "w-full text-left p-4 rounded-xl bg-surface hover:bg-surface-hover border border-border transition-colors",
                 onclick: move |_| open_card(owner_key.clone()),
                 span { class: "flex items-start justify-between gap-2",
-                    span { class: "block min-w-0",
-                        span { class: "block text-base font-semibold text-text break-words", "data-testid": "discover-card-title", "{hit.title}" }
-                        span { class: "block text-[11px] text-text-muted", "{LISTED_NAME}" }
-                    }
+                    span { class: "block min-w-0 text-base font-semibold text-text break-words", "data-testid": "discover-card-title", "{hit.title}" }
                     span { class: "flex flex-col items-end gap-1 flex-shrink-0",
                         if hit.featured {
                             span { class: "px-2 py-0.5 rounded-full text-[11px] bg-accent-soft text-link", "data-testid": "discover-card-featured", "Featured" }
