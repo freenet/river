@@ -158,7 +158,7 @@ test.describe("newcomer Back up identity and Import ID", () => {
     await box.fill("-----BEGIN RIVER IDENTITY----- -----END RIVER IDENTITY-----");
     await submit.click();
     await expect(error).toHaveText(
-      "There is nothing between the BEGIN and END lines. Copy the whole token and paste it again.",
+      "There is nothing between the BEGIN and END lines. Copy the whole token and try again.",
     );
 
     // The room is already here, so a token that was read asks before replacing.

@@ -2732,7 +2732,7 @@ pub const NO_IDENTITY_TOKEN: &str = "Paste an identity token.";
 /// What import says about a token's first and last lines with no identity
 /// between them.
 pub const EMPTY_IDENTITY_TOKEN: &str = "There is nothing between the BEGIN and END lines. \
-     Copy the whole token and paste it again.";
+     Copy the whole token and try again.";
 
 /// What import says about pasted text that is not an identity token, instead
 /// of the decoder's Base58 error.
@@ -2754,10 +2754,8 @@ pub const MIN_BARE_TOKEN_LEN: usize = 100;
 /// Notepad writes at the start of a saved file.
 fn is_blank(c: char) -> bool {
     c.is_whitespace()
-        || matches!(
-            c,
-            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// A hyphen, or one of the longer dashes an app may turn hyphens into.
@@ -2765,59 +2763,90 @@ fn is_dash(c: char) -> bool {
     matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}')
 }
 
-/// The base58 text of a pasted token: no first and last lines, no white space.
+/// `text` without the characters that cannot be part of an identity: blanks and
+/// dashes. Base58 has neither.
+fn squeezed(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_blank(c) && !is_dash(c))
+        .collect()
+}
+
+/// The base58 text of a pasted token: what follows the BEGIN marker, up to the
+/// END marker. Either marker may be missing.
 ///
-/// The BEGIN and END markers are found by their words, not by line, because a
-/// notes or chat app can put the whole token on one line (river-core's decoder
-/// drops every line that starts with `-----`, so it would drop all of it). A
-/// marker that was only partly copied is dropped too. Base58 has no dash and no
-/// white space, so nothing of the identity is lost, and the decoder still
-/// checks the keys and signatures of what is left.
+/// The markers are found by their words, not by line, because a notes or chat
+/// app can put the whole token on one line. Text with two BEGIN markers is
+/// returned whole, which does not decode: it is not for us to pick a token.
 fn identity_token_body(pasted: &str) -> String {
-    let text: String = pasted.chars().filter(|&c| !is_blank(c)).collect();
-    if !text.contains(is_dash) {
+    let text = squeezed(pasted);
+    if text.matches(TOKEN_BEGIN_WORDS).count() > 1 {
         return text;
     }
-    text.split(is_dash)
-        .filter(|part| !TOKEN_BEGIN_WORDS.contains(part) && !TOKEN_END_WORDS.contains(part))
-        .collect()
+    let after = text
+        .split_once(TOKEN_BEGIN_WORDS)
+        .map_or(text.as_str(), |(_, after)| after);
+    after
+        .split_once(TOKEN_END_WORDS)
+        .map_or(after, |(body, _)| body)
+        .to_string()
+}
+
+/// Whether a line of the text starts with the BEGIN marker.
+fn has_begin_line(pasted: &str) -> bool {
+    pasted
+        .lines()
+        .any(|line| squeezed(line).starts_with(TOKEN_BEGIN_WORDS))
+}
+
+/// Whether text is all base58 and long enough to be a token's body.
+fn is_bare_token(text: &str) -> bool {
+    text.len() >= MIN_BARE_TOKEN_LEN && text.chars().all(|c| BASE58_ALPHABET.contains(c))
 }
 
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
-/// Text with a line that starts with `-----BEGIN RIVER IDENTITY-----` always
-/// could. So could text without one whose body ([`identity_token_body`]) is all
-/// base58 and at least [`MIN_BARE_TOKEN_LEN`] long, a token pasted without its
-/// armor lines. Text with no body counts as an empty token. Anything else (a
-/// sentence, such as an old Export error copied by mistake) is not a token.
+/// Text with a line that starts with the BEGIN marker always could. So could
+/// text whose body ([`identity_token_body`]) is all base58 and at least
+/// [`MIN_BARE_TOKEN_LEN`] long, such as a token pasted without its armor lines.
+/// Anything else (a sentence, such as an old Export error copied by mistake) is
+/// not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
-    let begins = pasted.lines().any(|line| {
-        let line: String = line.chars().filter(|&c| !is_blank(c)).collect();
-        line.trim_start_matches(is_dash)
-            .starts_with(TOKEN_BEGIN_WORDS)
-    });
-    let body = identity_token_body(pasted);
-    begins
-        || body.is_empty()
-        || (body.chars().count() >= MIN_BARE_TOKEN_LEN
-            && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
+    has_begin_line(pasted) || is_bare_token(&identity_token_body(pasted))
 }
 
 /// The text to hand to the decoder for a pasted token, or what import says when
 /// there is no token in it. Every client reads a token through this.
+///
+/// Text the decoder takes as it is goes to it as it is. The decoder drops every
+/// line that starts with `-----`, so for a token on one line it would drop all
+/// of it; that token's body is found here ([`identity_token_body`]). The
+/// decoder checks the keys and signatures either way.
 pub fn identity_token_payload(pasted: &str) -> Result<String, &'static str> {
     if pasted.chars().all(is_blank) {
         return Err(NO_IDENTITY_TOKEN);
     }
-    if !could_be_identity_token(pasted) {
-        return Err(NOT_AN_IDENTITY_TOKEN);
+    let whole = pasted.trim_matches(is_blank);
+    if IdentityExport::from_armored_string(whole).is_ok() {
+        return Ok(whole.to_string());
     }
-    let body = identity_token_body(pasted);
-    if body.is_empty() {
+    let body = identity_token_body(whole);
+    if is_bare_token(&body) {
+        return Ok(body);
+    }
+    let begins = has_begin_line(whole);
+    if body.is_empty() && (begins || squeezed(whole) == TOKEN_END_WORDS) {
         return Err(EMPTY_IDENTITY_TOKEN);
     }
-    Ok(body)
+    if !begins {
+        return Err(NOT_AN_IDENTITY_TOKEN);
+    }
+    // A damaged token. The decoder says what is wrong with it, from the whole
+    // text unless it would drop every line of that and call it empty.
+    let kept = whole
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.trim().starts_with("-----"));
+    Ok(if kept { whole.to_string() } else { body })
 }
 // END identity token check
 
@@ -9933,8 +9962,6 @@ mod tests {
             assert!(could_be_identity_token(
                 "-----BEGIN RIVER IDENTITY-----\nnot base58 at all\n-----END RIVER IDENTITY-----"
             ));
-            // Empty text is not called a sentence: it gets its own message.
-            assert!(could_be_identity_token(""));
         }
 
         #[test]
@@ -9990,6 +10017,22 @@ mod tests {
                     "byte order mark, flattened",
                     format!("\u{feff}{}", token.replace('\n', " ")),
                 ),
+                ("rewrapped", token.replacen('\n', " ", 1)),
+                ("text around it", format!("My token:\n{token} thanks")),
+                (
+                    "text around it, flattened",
+                    format!("My token: {} (edited)", token.replace('\n', " ")),
+                ),
+                (
+                    "BEGIN's last dashes missed",
+                    token.replacen("IDENTITY-----", "IDENTITY", 1),
+                ),
+                (
+                    "END's first dashes missed",
+                    token.replace("-----END", "END"),
+                ),
+                ("no dashes", token.replace('-', "")),
+                ("direction marks", format!("\u{202a}{token}\u{202c}")),
             ]
         }
 
@@ -10032,6 +10075,46 @@ mod tests {
             assert!(parse_pasted_token(&two).is_err());
         }
 
+        /// Whatever the decoder took by itself still imports: it ignores any line that
+        /// starts with five dashes, whatever the line says.
+        #[test]
+        fn everything_the_decoder_takes_still_imports() {
+            let token = real_token();
+            for text in [
+                token.replace("-----BEGIN RIVER IDENTITY", "-----begin river identity"),
+                token.replace("-----END RIVER IDENTITY-----", "-----END"),
+                format!("{token} thanks"),
+                format!("{token}\n----- sent from my phone"),
+                format!("-----Original message-----\n{token}"),
+            ] {
+                IdentityExport::from_armored_string(&text).expect("premise: the decoder takes it");
+                let got = parse_pasted_token(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+                assert_eq!(got.to_armored_string(), token);
+            }
+        }
+
+        /// Text with dashes in it, or that names the markers, is still not a token.
+        #[test]
+        fn text_with_dashes_is_not_called_an_empty_token() {
+            for text in [
+                "-",
+                "-----",
+                "\u{2014}",
+                "RIVER-ID",
+                "T-R-Y",
+                "END",
+                "-----END RIVER IDENTITY-----\nsome words",
+                NOT_AN_IDENTITY_TOKEN,
+            ] {
+                let err = parse_pasted_token(text).unwrap_err().to_string();
+                assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+            }
+            // A damaged token on one line gets the decoder's reason, not "empty".
+            let damaged = "-----BEGIN RIVER IDENTITY----- not/base58 -----END RIVER IDENTITY-----";
+            let err = parse_pasted_token(damaged).unwrap_err().to_string();
+            assert!(err.contains("Base58"), "{err}");
+        }
+
         /// An empty box and markers with nothing between them each say what to do.
         #[test]
         fn nothing_to_import_is_said_plainly() {
@@ -10048,7 +10131,7 @@ mod tests {
                 assert_eq!(
                     err,
                     "There is nothing between the BEGIN and END lines. \
-                     Copy the whole token and paste it again.",
+                     Copy the whole token and try again.",
                     "{hollow:?}"
                 );
             }

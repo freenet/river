@@ -1093,6 +1093,22 @@ fn mangled(token: &str) -> Vec<(&'static str, String)> {
             "byte order mark, flattened",
             format!("\u{feff}{}", token.replace('\n', " ")),
         ),
+        ("rewrapped", token.replacen('\n', " ", 1)),
+        ("text around it", format!("My token:\n{token} thanks")),
+        (
+            "text around it, flattened",
+            format!("My token: {} (edited)", token.replace('\n', " ")),
+        ),
+        (
+            "BEGIN's last dashes missed",
+            token.replacen("IDENTITY-----", "IDENTITY", 1),
+        ),
+        (
+            "END's first dashes missed",
+            token.replace("-----END", "END"),
+        ),
+        ("no dashes", token.replace('-', "")),
+        ("direction marks", format!("\u{202a}{token}\u{202c}")),
     ]
 }
 
@@ -1135,6 +1151,46 @@ fn a_mangled_token_still_has_to_check_out() {
     assert!(parse_token(&two).is_err());
 }
 
+/// Whatever the decoder took by itself still imports: it ignores any line that
+/// starts with five dashes, whatever the line says.
+#[test]
+fn everything_the_decoder_takes_still_imports() {
+    let token = golden().trim().to_string();
+    for text in [
+        token.replace("-----BEGIN RIVER IDENTITY", "-----begin river identity"),
+        token.replace("-----END RIVER IDENTITY-----", "-----END"),
+        format!("{token} thanks"),
+        format!("{token}\n----- sent from my phone"),
+        format!("-----Original message-----\n{token}"),
+    ] {
+        IdentityExport::from_armored_string(&text).expect("premise: the decoder takes it");
+        let got = parse_token(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(got.to_armored_string(), token);
+    }
+}
+
+/// Text with dashes in it, or that names the markers, is still not a token.
+#[test]
+fn text_with_dashes_is_not_called_an_empty_token() {
+    for text in [
+        "-",
+        "-----",
+        "\u{2014}",
+        "RIVER-ID",
+        "T-R-Y",
+        "END",
+        "-----END RIVER IDENTITY-----\nsome words",
+        NOT_AN_IDENTITY_TOKEN,
+    ] {
+        let err = parse_token(text).unwrap_err().to_string();
+        assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+    }
+    // A damaged token on one line gets the decoder's reason, not "empty".
+    let damaged = "-----BEGIN RIVER IDENTITY----- not/base58 -----END RIVER IDENTITY-----";
+    let err = parse_token(damaged).unwrap_err().to_string();
+    assert!(err.contains("Base58"), "{err}");
+}
+
 /// An empty box and markers with nothing between them each say what to do.
 #[test]
 fn nothing_to_import_is_said_plainly() {
@@ -1151,7 +1207,7 @@ fn nothing_to_import_is_said_plainly() {
         assert_eq!(
             err,
             "There is nothing between the BEGIN and END lines. \
-             Copy the whole token and paste it again.",
+             Copy the whole token and try again.",
             "{hollow:?}"
         );
     }
