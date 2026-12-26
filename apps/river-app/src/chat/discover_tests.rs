@@ -754,3 +754,63 @@ fn cards_do_not_repeat_the_atlas_name_label_and_the_view_shows_one_subtitle() {
         .count();
     assert_eq!(subtitle_mentions, 1, "subtitle appears once, not per card");
 }
+
+#[test]
+fn discover_dialog_keeps_subtitle_and_close_inside_minimum_window() {
+    let rooms: Vec<_> = (1u8..=16)
+        .map(|i| {
+            let mut r = room(i, 1, &format!("Public Room {i}"), owner(20 + i));
+            r.snippet = format!("Room {i} description");
+            r.tags = vec![format!("topic-{i}"), format!("category-{i}")];
+            r
+        })
+        .collect();
+    let encoded = river_discover::atlas::fixtures::encode(&build(rooms).state);
+    let (mut w, views) = worker(Some(encoded), false);
+    run(&mut w, 1);
+    let (mut s, _) = node_app(last(&views));
+    s.chat.open_discover();
+    let size = (640.0, 480.0);
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, size, env);
+    rt.on_key = crate::spec().on_key;
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+
+    let els = rt.elements();
+    let dialog = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("discover-dialog") && !e.exiting)
+        .expect("discover-dialog");
+    let subtitle = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("dialog-subtitle") && !e.exiting)
+        .expect("dialog-subtitle");
+    let close = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("discover-close") && !e.exiting)
+        .expect("discover-close");
+
+    assert!(
+        subtitle.rect[0] + subtitle.rect[2] <= dialog.rect[0] + dialog.rect[2] + 0.5,
+        "subtitle {:?} overflows dialog {:?}",
+        subtitle.rect,
+        dialog.rect
+    );
+    assert!(
+        close.rect[1] >= 0.0 && close.rect[1] + close.rect[3] <= size.1,
+        "discover-close {:?} clipped outside {size:?} (dialog {:?})",
+        close.rect,
+        dialog.rect
+    );
+    assert!(
+        close.rect[1] + close.rect[3] <= dialog.rect[1] + dialog.rect[3] + 0.5,
+        "discover-close {:?} overflows dialog {:?}",
+        close.rect,
+        dialog.rect
+    );
+}

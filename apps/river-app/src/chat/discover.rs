@@ -507,6 +507,8 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                         .scroll(rune::ScrollSpec {
                             stick_bottom: false,
                         })
+                        .shrink()
+                        .min_h(0.0)
                         .max_h((win_h - 260.0).max(200.0))
                         .scroll_bar(k),
                 );

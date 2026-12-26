@@ -56,7 +56,9 @@ test("the header button is there with rooms, and the list shows listed rooms but
   }
 
   // Atlas attribution for listed room names appears once under the heading, not per card.
+  await expect(page.getByTestId("discover-subtitle")).toBeVisible();
   await expect(page.getByTestId("discover-subtitle")).toHaveText("Public rooms indexed by Atlas");
+  await expect(page.getByTestId("discover").getByText("Public rooms indexed by Atlas")).toHaveCount(1);
   await expect(page.getByTestId("discover")).not.toContainText("Name as Atlas listed it");
 
   const cards = page.getByTestId("discover-card");
@@ -301,6 +303,11 @@ test.describe("narrow screens", () => {
     await expect(titles(page)).toHaveCount(4);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
+    await expect(page.getByTestId("discover-subtitle")).toBeVisible();
+    const subtitle = await page.getByTestId("discover-subtitle").boundingBox();
+    const closeBtn = await page.getByTestId("discover-close").boundingBox();
+    expect(subtitle!.x).toBeGreaterThanOrEqual(0);
+    expect(subtitle!.x + subtitle!.width).toBeLessThanOrEqual(closeBtn!.x + 1);
     const card = await page.getByTestId("discover-card").first().boundingBox();
     expect(card!.x).toBeGreaterThanOrEqual(0);
     expect(card!.x + card!.width).toBeLessThanOrEqual(360);
