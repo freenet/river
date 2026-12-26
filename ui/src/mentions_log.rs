@@ -507,7 +507,7 @@ pub(crate) fn whereabouts(items: &[MentionItem], rooms: &Rooms) -> Vec<Whereabou
                 return Whereabouts::NoRoom;
             };
             let ids = held.entry(item.room).or_insert_with(|| {
-                (!room.is_awaiting_initial_sync()).then(|| {
+                (!room.has_placeholder_state()).then(|| {
                     let messages = &room.room_state.recent_messages.messages;
                     messages.iter().map(|m| m.id()).collect()
                 })

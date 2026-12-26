@@ -1943,6 +1943,8 @@ pub fn Conversation() -> Element {
     // The reaction picker's target and the open reactor list, shared by
     // every message group without being read by them (`reaction_picker.rs`).
     let reaction_surfaces = reaction_picker::use_reaction_surfaces();
+    // Whether the open room was opened for a jump, for the effect below.
+    let opened_for_jump = use_hook(|| Rc::new(std::cell::Cell::new(false)));
     let room_changed_this_render = {
         // `Option<Option<..>>` so the very first render (no room recorded yet)
         // also counts as a change and starts from a clean window.
@@ -1969,6 +1971,7 @@ pub fn Conversation() -> Element {
             let for_jump = reply_highlight::PENDING_MESSAGE_JUMP
                 .try_peek()
                 .is_ok_and(|jump| jump.as_ref().is_some_and(|(to, _)| Some(*to) == room));
+            opened_for_jump.set(for_jump);
             if for_jump {
                 reader_position.open_for_jump();
             } else {
@@ -2016,8 +2019,12 @@ pub fn Conversation() -> Element {
                 // Re-gate the backfill sentinel; see `opening_snap_done`.
                 opening_snap_done.set(false);
                 // Hide the scroll-to-latest button until the observer reports
-                // on the new room.
-                newest_in_view.set(true);
+                // on the new room. Not when it opens for a jump: the observer
+                // reports changes only, so if the end was out of view and still
+                // is, nothing would show the button again.
+                if !opened_for_jump.get() {
+                    newest_in_view.set(true);
+                }
             }
         });
     }

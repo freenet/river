@@ -160,6 +160,21 @@ test.describe("Mentions inbox", () => {
     await expect(unread).toHaveText(before);
   });
 
+  // The Latest observer reports changes only, and it last reported the end out
+  // of view, so it has nothing new to say about the room jumped into.
+  test("a jump from a room scrolled up offers the way down to the latest", async ({ page }) => {
+    await openWithNothingUnread(page, "/?deep-history-room");
+    await selectListedRoom(page, "Deep History Room");
+    await settle(page);
+    await readerScrollsWithoutGesture(page, (await scrollMetrics(page)).max / 2);
+    await expect(page.getByTestId("scroll-to-bottom"), "premise: scrolled up").toBeVisible({ timeout: 15_000 });
+    await deliverBuriedMention(page, "way down");
+    await openInbox(page);
+    await entry(page, "way down").getByTestId("mention-open").click();
+    await expectJumpedTo(page, "way down");
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+  });
+
   test("jumps to a message further back than the rendered history", async ({ page }) => {
     await openWithNothingUnread(page, "/?deep-history-room");
     const deep = "Deep History Room";
@@ -345,6 +360,8 @@ async function deliverBuriedMention(page: Page, text: string, room = ROOM, below
   await callRiverTest(page, "deliverMention", room, text);
   await callRiverTest(page, "deliverToRoom", room, below, "y".repeat(600));
   await expect(inboxBadge(page)).toHaveText("1");
+  // The badge can count the mention before the messages after it have landed.
+  await settle(page);
 }
 
 test.describe("Mentions inbox on a phone", () => {
@@ -361,5 +378,16 @@ test.describe("Mentions inbox on a phone", () => {
     await entry(page, "phone ping").getByTestId("mention-open").click();
     await expect(page.getByRole("heading", { name: ROOM })).toBeVisible();
     await expectJumpedTo(page, "phone ping");
+  });
+
+  test("a jump from the rooms panel offers the way down to the latest", async ({ page }) => {
+    await openWithNothingUnread(page);
+    await selectRoom(page, OTHER);
+    await deliverBuriedMention(page, "way down");
+    await page.getByTestId("hamburger-rooms-button").filter({ visible: true }).click();
+    await page.getByTestId("rail-mentions-button-mobile").click();
+    await entry(page, "way down").getByTestId("mention-open").click();
+    await expectJumpedTo(page, "way down");
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
   });
 });

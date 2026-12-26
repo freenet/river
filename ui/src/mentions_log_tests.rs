@@ -516,7 +516,7 @@ fn the_first_sync_of_a_room_is_its_first_look() {
     let mut waiting = room(vec![]);
     waiting.room_state = ChatRoomStateV1::default();
     waiting.last_read_message_id = Some(read.id());
-    assert!(waiting.is_awaiting_initial_sync(), "premise");
+    assert!(waiting.has_placeholder_state(), "premise");
     let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
     record(&mut scanner, &rooms(waiting), &mut log);
     record(&mut scanner, &rooms(synced), &mut log);
