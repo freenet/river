@@ -4,10 +4,19 @@ Command-line interface for [River](https://github.com/freenet/river), a decentra
 
 ## Prerequisites
 
-* [Rust toolchain](https://rustup.rs/) (`cargo install riverctl` builds it from source, so a Rust toolchain is required)
-* A running [Freenet peer](https://freenet.org/quickstart/)
+A running [Freenet peer](https://freenet.org/quickstart/).
 
 ## Install
+
+`riverctl` is a separate download. The River desktop app does not include it.
+
+**Prebuilt binary:** download the archive for your system from the
+[latest release](https://github.com/freenet/river/releases/latest), unpack it, and put `riverctl`
+somewhere on your `PATH`. There are builds for Windows and Linux on x86_64, and for Intel and Apple
+silicon Macs. If macOS blocks the downloaded file, run `xattr -d com.apple.quarantine riverctl` in
+its folder.
+
+**From source:** on any other system, or if you have the [Rust toolchain](https://rustup.rs/):
 
 ```bash
 cargo install riverctl
