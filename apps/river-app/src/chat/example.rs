@@ -105,8 +105,8 @@ impl MessageExt for Message {
     }
 }
 
-// Member ids, shared across rooms so one person keeps one avatar colour. They are chosen so
-// the seven people get seven different hues (see `style::avatar_colors`).
+// Member ids, shared across rooms. `AvatarSeed::EXAMPLE` is chosen so that the people of each
+// room get different hues.
 const ME: MemberId = 21;
 const MAYA: MemberId = 12;
 const JONAS: MemberId = 30;
@@ -194,6 +194,7 @@ fn town_square() -> Room {
         messages: b.messages,
         joins: Vec::new(),
         me: ME,
+        me_full_id: i64::from(ME),
         unread: 0,
         send_block: None,
         rejoin: None,
@@ -260,6 +261,7 @@ fn design_crew() -> Room {
         messages: b.messages,
         joins: Vec::new(),
         me: ME,
+        me_full_id: i64::from(ME),
         unread: 2,
         send_block: None,
         rejoin: None,
@@ -316,6 +318,7 @@ fn rust_help() -> Room {
         messages: b.messages,
         joins: Vec::new(),
         me: ME,
+        me_full_id: i64::from(ME),
         unread: 2,
         send_block: None,
         rejoin: None,
@@ -361,6 +364,7 @@ fn family() -> Room {
         messages: b.messages,
         joins: Vec::new(),
         me: ME,
+        me_full_id: i64::from(ME),
         unread: 0,
         send_block: None,
         rejoin: None,
@@ -396,6 +400,7 @@ fn book_club() -> Room {
         messages: Vec::new(),
         joins: Vec::new(),
         me: ME,
+        me_full_id: i64::from(ME),
         unread: 0,
         send_block: None,
         rejoin: None,

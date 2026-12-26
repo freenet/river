@@ -34,6 +34,10 @@ One dialog, opened by the gear in the room list header or Ctrl+, (Cmd+, on a Mac
 
 Linux Ctrl+Right/Ctrl+Delete follow Rune's word rule (start of the next word); an end-of-word override was tried (river#957, closed): it cannot scroll the caret into view nor match Rune's undo records from outside Rune; revisit when Rune has a forward-word-rule setting.
 
+## Avatar colours
+
+`src/chat/avatar_hue.rs` gives every avatar its hue: a keyed hash of the member's `full_id` under a per-room salt, never of the view's own small member `id`, which moves when anyone joins or leaves (freenet/river#1295). The salt comes from 32 random bytes made at the first start (`load_avatar_seed`) and kept in base58 as `avatar_colour_seed` in the preferences file; it has no setting. It must never come from a signing key. A memoized row that draws an avatar must have the hue in its hash.
+
 ## Windows self-install
 
 `apps/desktop/src/winstall.rs` (pure decisions, tested everywhere) and `winstall/imp.rs` (Windows only). A plain launch of `river.exe` from outside `%LOCALAPPDATA%\Programs\River` opens a small window (`river_app::self_install_app`, scenes `self-install*`) offering Install or Run without installing. The running exe and the install folder are both resolved (`is_installed_copy`: junctions, 8.3 names) before they are compared.

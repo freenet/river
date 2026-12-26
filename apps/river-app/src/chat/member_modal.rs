@@ -778,7 +778,7 @@ pub(super) fn member_modal(chat: &Chat, room: &Room, uid: &str, k: &Kit, layer: 
             .w_full()
             .gap(12.0)
             .center_y()
-            .child(avatar(Some(m), m.id, 40.0))
+            .child(avatar(Some(m), chat.avatar_hue(&room.key, m.full_id), 40.0))
             .child(
                 label(m.nickname.clone(), st::TITLE, p.text)
                     .wrap_anywhere()
