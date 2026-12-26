@@ -75,7 +75,7 @@ pub(super) fn jump_to_reply_target(_row_id: &str) {}
 /// Pending `(room_owner, message_anchor_key)` to jump to via `Conversation`
 /// and `ReaderPosition` (handles hidden reveal, Discover close, and off-window
 /// expansion).
-pub(super) static PENDING_NEWCOMER_JUMP: dioxus::prelude::GlobalSignal<
+pub(crate) static PENDING_MESSAGE_JUMP: dioxus::prelude::GlobalSignal<
     Option<(ed25519_dalek::VerifyingKey, String)>,
 > = dioxus::prelude::Global::new(|| None);
 
@@ -100,7 +100,7 @@ pub(crate) fn jump_to_newcomer_message(
         if *MOBILE_VIEW.peek() != MobileView::Chat {
             *MOBILE_VIEW.write() = MobileView::Chat;
         }
-        PENDING_NEWCOMER_JUMP.with_mut(|p| *p = Some((room, anchor_key)));
+        PENDING_MESSAGE_JUMP.with_mut(|p| *p = Some((room, anchor_key)));
     });
 }
 

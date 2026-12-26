@@ -196,6 +196,10 @@ type RiverTestHooks = {
   sendDmToPeer(peerIndex: 0 | 1, text: string): Promise<string>;
   // How long a mouse click on the room description waits before toggling.
   setDescriptionClickWaitMs(ms: number): void;
+  // A message from "Test Sender A" that @mentions the user arrives in the named room, open or not.
+  deliverMention(room: string, text: string): void;
+  // `count` messages "<text> NN" from the same sender arrive in the named room, open or not.
+  deliverToRoom(room: string, count: number, text: string): void;
   // Message group renders since the last call (the count restarts at 0).
   takeMessageGroupRenders(): number;
   // Invite-via-DM sends wait before signing until releaseInviteSends.

@@ -404,7 +404,15 @@ added to prevent.
 `outbound_dms` normally holds the same texts and more. The crate walk merges one a
 move left in a peer's predecessor, as sent DMs; an unreadable one is skipped.
 
-**The deliberate exception: `river_avatar_colour_seed_v1`** (the per-device
+Two keys are deliberate exceptions, with no fixed probe in either importer.
+
+**Exception 1: `river_mentions_log_v1`** (the Mentions & Replies log,
+`ui/src/mentions_log.rs`), for the first reason given for the seed below.
+The crate walk finds it by listing (`RecoveredItem::MentionsLog`), merges it into
+this tab's log and answers `AlreadyAuthoritative`; the log then saves itself, so
+a failure there never holds the identity-import gate.
+
+**Exception 2: `river_avatar_colour_seed_v1`** (the per-device
 avatar colour seed, `ui/src/avatar_salt.rs`). It is carried by the crate walk
 ONLY, and best-effort:
 - no fixed probe in either importer: a probe is one more GET per pending

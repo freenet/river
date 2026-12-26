@@ -236,7 +236,7 @@ Known limitations:
   history, and a quoted message that is not rendered is left alone (no
   paging). The highlight is a two-second Web Animations API animation on the
   whole row; it changes no height.
-- A waiting-list Jump to message (`PENDING_NEWCOMER_JUMP` /
+- A waiting-list Jump to message, and a jump to a mention (`PENDING_MESSAGE_JUMP` /
   `ScrollTarget::Row`) IS a `ReaderPosition` request: it closes Discover,
   switches from the mobile Members view to Chat if needed, tries
   `complete_scroll_request` against already-mounted rows first when the
@@ -271,6 +271,23 @@ Known limitations:
   without scrolling. Scrolling
   through a partial range does not advance it. Every mark-read path is
   bounded by the message published in `NEWEST_SEEN`.
+
+## Mentions
+
+A message that @mentions the reader or replies to them is read on its own rule,
+not the room's marker (`mentions_log.rs`, `conversation/mention_jump.rs`): once
+at least half its row has been on screen in the foreground, or it was jumped
+to, dismissed or marked read. The room's marker only supplies a guess for a
+message the log does not hold yet (`ReadMark::BehindMarker`). So opening a room at its end leaves a
+mention further up unread, and the jump bar at the top of the history offers
+it. The check runs after renders, settles, resizes, log changes and the
+foreground re-check, never while a request is pending or a reveal is not restored, and
+scrolls nothing.
+
+The bar's jump and the inbox's are the waiting-list Jump's row request (above),
+through the same `PENDING_MESSAGE_JUMP`. The inbox sets it with the room
+switch, so it replaces the opening move to the end. A target the room no longer
+holds shows a toast.
 
 The app root's width is the viewport's (`.app-root { width: 100vw }` in
 `tailwind.css`), not just `position: fixed; inset: 0`. Narrowing the window,

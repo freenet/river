@@ -114,7 +114,7 @@ pub(super) struct ReaderPosition {
     /// The pending explicit scroll, if any. While newer items are held back
     /// the render first selects the latest range for it.
     request: std::cell::RefCell<Option<ScrollRequest>>,
-    /// Set when `PENDING_NEWCOMER_JUMP` dirties `window_items` for a `Row` request,
+    /// Set when `PENDING_MESSAGE_JUMP` dirties `window_items` for a `Row` request,
     /// cleared by the post-render history effect so a premature reveal resize does
     /// not drop the request before the expanded window has rendered.
     row_needs_render: std::cell::Cell<bool>,
@@ -1118,6 +1118,7 @@ pub(super) fn install_scroll_settle_listener(
                 remember_reading_position(&reader);
                 note_newest_seen(&reader);
             }
+            super::mention_jump::note_mentions_on_screen(&reader);
         }) as Box<dyn FnMut()>)
     };
     let settle_fn: js_sys::Function = settle.as_ref().unchecked_ref::<js_sys::Function>().clone();
@@ -1300,6 +1301,8 @@ pub(super) fn observe_history_resize(
     let callback_reader = reader.clone();
     let cb = Closure::wrap(Box::new(move |_: js_sys::Array| {
         on_history_resize(&callback_reader, opening_snap_done);
+        // A reveal can put a mention on screen with no scroll and no render.
+        super::mention_jump::note_mentions_on_screen(&callback_reader);
     }) as Box<dyn FnMut(js_sys::Array)>);
     let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) else {
         return false;

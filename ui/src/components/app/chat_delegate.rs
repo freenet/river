@@ -8513,7 +8513,7 @@ fn content_hash(bytes: &[u8]) -> u64 {
 /// arm the debounce on the first write of a session whether or not the bytes
 /// compared equal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CasWriteOutcome {
+pub(crate) enum CasWriteOutcome {
     /// New bytes were persisted.
     Stored,
     /// The delegate already held these exact bytes; no store was issued.
@@ -8715,7 +8715,10 @@ where
 
 /// [`cas_write_key`] bound to a real delegate key over the websocket. See
 /// [`CasWriteOutcome`] for what the three results mean.
-async fn cas_write_delegate_key<R>(key: Vec<u8>, reconcile: R) -> Result<CasWriteOutcome, String>
+pub(crate) async fn cas_write_delegate_key<R>(
+    key: Vec<u8>,
+    reconcile: R,
+) -> Result<CasWriteOutcome, String>
 where
     R: FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>,
 {
@@ -9237,6 +9240,8 @@ async fn fire_load_outbound_dms_request(attempt: u32) {
     // Once per load attempt (list answered, registered, or the 30 s fallback):
     // an avatar seed read that gave up may try again.
     crate::avatar_salt::current_delegate_present();
+    // And the Mentions & Replies log is read, by its first merge-and-save.
+    crate::mentions_log::current_delegate_present();
 
     let request = ChatDelegateRequestMsg::GetRequest {
         key: ChatDelegateKey::new(OUTBOUND_DMS_STORAGE_KEY.to_vec()),

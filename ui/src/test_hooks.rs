@@ -1450,6 +1450,75 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // A message from Test Sender A that @mentions the user arrives in the room
+    // named `room`, open or not.
+    set_hook(
+        "deliverMention",
+        Closure::<dyn FnMut(String, String)>::new(move |room_name: String, text: String| {
+            crate::util::defer(move || {
+                ROOMS.with_mut(|rooms| {
+                    let Some((room_key, room)) = rooms
+                        .map
+                        .iter_mut()
+                        .find(|(_, room)| room.display_name() == room_name)
+                    else {
+                        wasm_bindgen::throw_str("deliverMention: no such room");
+                    };
+                    let me = room
+                        .self_member_id()
+                        .expect("example rooms have an identity");
+                    let sk = SigningKey::from_bytes(&[0x5A; 32]);
+                    admit_with_nickname(room, room_key, &sk, "Test Sender A");
+                    let token = river_core::mention::encode_mention(me, "You");
+                    let message = signed_message(
+                        room_key,
+                        &sk,
+                        RoomMessageBody::public(format!("{token} {text}")),
+                        crate::util::get_current_system_time(),
+                    );
+                    room.room_state.recent_messages.messages.push(message);
+                    prune_to_cap(room);
+                });
+            });
+        })
+        .into_js_value(),
+    );
+
+    // `count` messages "<text> NN" from Test Sender A arrive, in one mutation,
+    // in the room named `room`, open or not.
+    set_hook(
+        "deliverToRoom",
+        Closure::<dyn FnMut(String, u32, String)>::new(
+            move |room_name: String, count: u32, text: String| {
+                crate::util::defer(move || {
+                    ROOMS.with_mut(|rooms| {
+                        let Some((room_key, room)) = rooms
+                            .map
+                            .iter_mut()
+                            .find(|(_, room)| room.display_name() == room_name)
+                        else {
+                            wasm_bindgen::throw_str("deliverToRoom: no such room");
+                        };
+                        let sk = SigningKey::from_bytes(&[0x5A; 32]);
+                        admit_with_nickname(room, room_key, &sk, "Test Sender A");
+                        let now = crate::util::get_current_system_time();
+                        for i in 0..count {
+                            let message = signed_message(
+                                room_key,
+                                &sk,
+                                RoomMessageBody::public(format!("{text} {i:02}")),
+                                now + std::time::Duration::from_millis(u64::from(i) + 1),
+                            );
+                            room.room_state.recent_messages.messages.push(message);
+                        }
+                        prune_to_cap(room);
+                    });
+                });
+            },
+        )
+        .into_js_value(),
+    );
+
     set_hook(
         "insertMessageBeforeLast",
         Closure::<dyn FnMut(String)>::new(move |text: String| {

@@ -290,6 +290,10 @@ the identity-import gate. It has no fixed probe and did not raise
 `.claude/rules/river-publish.md` for why. It is stored by the UI in the
 existing KV store, so it needs no delegate change and no migration entry.
 
+`river_mentions_log_v1` (the Mentions & Replies log, `ui/src/mentions_log.rs`)
+is carried by the same walk, with no fixed probe either: the walk merges a
+predecessor's log into this device's, which saves itself.
+
 ## Legacy generations are compacted, never shrunk in keys
 
 Every legacy generation keeps its copy of every room after migration. On a
