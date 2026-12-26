@@ -35,6 +35,14 @@ fn people() -> Vec<(SigningKey, &'static str)> {
 
 /// A public room of the owner, the user and `people`, each of whom wrote one message.
 fn room(f: &Fixture, people: &[(SigningKey, &str)]) -> Room {
+    room_of(f, state(f, people))
+}
+
+fn room_of(f: &Fixture, state: ChatRoomStateV1) -> Room {
+    LiveRoom::new(f.stored(state)).view(&local_minutes)
+}
+
+fn state(f: &Fixture, people: &[(SigningKey, &str)]) -> ChatRoomStateV1 {
     let mut state = ChatRoomStateV1 {
         configuration: AuthorizedConfigurationV1::new(
             Configuration {
@@ -79,7 +87,7 @@ fn room(f: &Fixture, people: &[(SigningKey, &str)]) -> Room {
     }
     // As the contract keeps the list.
     state.members.members.sort_by_key(|m| m.member.id());
-    LiveRoom::new(f.stored(state)).view(&local_minutes)
+    state
 }
 
 fn show(rt: &mut Runtime<RiverApp>, room: Room) {
@@ -284,4 +292,47 @@ fn kept_rows_are_drawn_again_when_only_the_colours_change() {
     let now = discs(&rt, &model::initials(name));
     assert_eq!(now.len(), theirs.len());
     assert!(now.iter().all(|c| *c == before), "their disc in the thread");
+}
+
+/// The room drops a member it removed or found inactive, which must not change the colour of
+/// what they wrote, nor of the user's own face in a direct-message thread when it was the user.
+#[test]
+fn someone_no_longer_listed_keeps_their_colour() {
+    let f = Fixture::new();
+    let everyone = people();
+    let (key, name) = &everyone[0];
+    let peer = MemberId::from(&key.verifying_key());
+    let full = state(&f, &everyone);
+    let mut rt = window(room_of(&f, full.clone()));
+    let (theirs, own) = (colour(&rt, name), colour(&rt, ME));
+
+    // Their message is still there.
+    let mut without_them = full.clone();
+    without_them
+        .members
+        .members
+        .retain(|m| m.member.id() != peer);
+    let room = room_of(&f, without_them);
+    let room_key = room.key.clone();
+    show(&mut rt, room);
+    let left = discs(&rt, &model::initials(name));
+    assert!(!left.is_empty(), "their message is shown");
+    assert!(left.iter().all(|c| *c == theirs));
+
+    // Nothing of the user's is left in the room.
+    let mut without_me = full;
+    let me = f.me_id();
+    without_me.members.members.retain(|m| m.member.id() != me);
+    without_me
+        .recent_messages
+        .messages
+        .retain(|m| m.message.author != me);
+    let room = room_of(&f, without_me);
+    assert!(
+        room.member(room.me).is_none(),
+        "the view has no entry for you"
+    );
+    show(&mut rt, room);
+    open_thread(&mut rt, &room_key, peer, name);
+    assert_eq!(discs(&rt, "Y"), [own], "your own disc in the thread");
 }

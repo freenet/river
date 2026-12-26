@@ -1656,8 +1656,7 @@ fn face_hue(chat: &Chat, room_key: &str, uid: &str, mine: bool) -> u16 {
         chat.rooms()
             .iter()
             .find(|r| r.key == room_key)
-            .and_then(|r| r.member(r.me))
-            .map(|m| m.full_id)
+            .map(|r| r.me_full_id)
     } else {
         uid.parse().ok()
     };

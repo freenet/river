@@ -43,6 +43,7 @@ use rune::{AppHandle, AppSpec, Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use address::NodeChoice;
+use chat::avatar_hue::{AvatarSeed, SEED_PREF};
 
 pub use chat::Chat;
 pub use node::{InstallStep, MANUAL_INSTALL_URL, NodeHost, NodeProbe};
@@ -208,15 +209,46 @@ fn load_spellcheck(prefs: &rune::prefs::Prefs, chat: &mut chat::Chat) {
     chat.spellcheck_languages = spell_langs;
 }
 
-/// Give `chat` this device's avatar colour seed. Returns a new one to save when none is stored
-/// (the first start, or the preferences were lost): everyone's colours change that once.
-fn load_avatar_seed(prefs: &rune::prefs::Prefs, chat: &mut chat::Chat) -> Option<String> {
-    use chat::avatar_hue::{AvatarSeed, SEED_PREF};
+/// This device's avatar colour seed. One is made and saved when none is stored (the first start,
+/// or the preferences were lost): everyone's colours change that once.
+fn load_avatar_seed(prefs: &rune::prefs::Prefs) -> AvatarSeed {
     let stored = prefs
         .get::<String>(SEED_PREF)
         .and_then(|s| AvatarSeed::decode(&s));
-    chat.avatar_seed = stored.unwrap_or_else(AvatarSeed::random);
-    stored.is_none().then(|| chat.avatar_seed.encode())
+    if let Some(seed) = stored {
+        return seed;
+    }
+    let made = AvatarSeed::random();
+    let Some(path) = prefs.path() else {
+        return made;
+    };
+    save_new_avatar_seed(path, made).unwrap_or_else(|e| {
+        crate::diag!(
+            "River: couldn't save {SEED_PREF}: {}",
+            crate::diag::scrub(&e)
+        );
+        made
+    })
+}
+
+/// Save `made`, unless the file holds a seed after all, which is then the one to use: `Prefs`
+/// reads as empty when the file could not be read at that moment (a sharing violation, say), and
+/// a good seed must not be replaced for that.
+fn save_new_avatar_seed(path: &std::path::Path, made: AvatarSeed) -> Result<AvatarSeed, String> {
+    let held = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| format!("{} is not readable as preferences: {e}", path.display()))?
+            .get(SEED_PREF)
+            .and_then(|v| v.as_str())
+            .and_then(AvatarSeed::decode),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("couldn't read {}: {e}", path.display())),
+    };
+    if let Some(held) = held {
+        return Ok(held);
+    }
+    merge_pref(path, SEED_PREF, &made.encode())?;
+    Ok(made)
 }
 
 fn merge_pref<T: serde::Serialize + ?Sized>(
@@ -340,9 +372,7 @@ impl RiverApp {
                 .unwrap_or_default(),
         );
         load_spellcheck(&prefs, &mut chat);
-        if let Some(seed) = load_avatar_seed(&prefs, &mut chat) {
-            save_pref(chat::avatar_hue::SEED_PREF, &seed);
-        }
+        chat.avatar_seed = load_avatar_seed(&prefs);
         chat.node.choice = node;
         chat.node.notice = startup.notice;
         chat.node.problem = startup.problem;
@@ -4473,16 +4503,26 @@ mod tests {
     /// start, and it stays when the node changes.
     #[test]
     fn avatar_colours_are_the_same_after_a_restart_and_on_another_node() {
-        use chat::avatar_hue::{AvatarSeed, SEED_PREF};
         let production = include_str!("lib.rs")
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("the file's code");
         assert!(
-            production.contains("load_avatar_seed(&prefs, &mut chat)")
-                && production.contains("save_pref(chat::avatar_hue::SEED_PREF, &seed)"),
-            "the live app must read the seed and save a new one"
+            production.contains("chat.avatar_seed = load_avatar_seed(&prefs)"),
+            "the live app must use the stored seed"
         );
+        let dir = std::env::temp_dir().join(format!("river-avatar-seed-{}", std::process::id()));
+        let path = dir.join("prefs.json");
+        let read_too_early = rune::prefs::Prefs::at(&path);
+        merge_pref(&path, "another", "kept").expect("written");
+        let first = load_avatar_seed(&rune::prefs::Prefs::at(&path));
+        let again = rune::prefs::Prefs::at(&path);
+        assert_eq!(load_avatar_seed(&again), first, "after a restart");
+        assert_eq!(again.get::<String>("another").as_deref(), Some("kept"));
+        // A start whose first read of the file found nothing does not replace the seed.
+        assert_eq!(load_avatar_seed(&read_too_early), first);
+        assert_eq!(load_avatar_seed(&rune::prefs::Prefs::at(&path)), first);
+
         let new_chat = || {
             chat::Chat::new(
                 chat::Source::Node(chat::LinkStatus::Loading),
@@ -4492,28 +4532,22 @@ mod tests {
                 0,
             )
         };
-        let dir = std::env::temp_dir().join(format!("river-avatar-seed-{}", std::process::id()));
-        let path = dir.join("prefs.json");
-        let mut first = new_chat();
-        let made = load_avatar_seed(&rune::prefs::Prefs::at(&path), &mut first)
-            .expect("the first start makes a seed to save");
-        merge_pref(&path, SEED_PREF, &made).expect("written");
+        let (mut here, mut on_another_node) = (new_chat(), new_chat());
+        here.avatar_seed = first;
+        on_another_node.keep_device_settings(&mut here);
+        assert_eq!(on_another_node.avatar_seed, first);
 
-        let mut later = new_chat();
-        let saved = load_avatar_seed(&rune::prefs::Prefs::at(&path), &mut later);
-        assert_eq!(saved, None, "nothing new to save");
-        assert_eq!(later.avatar_seed, first.avatar_seed);
-
-        let mut on_another_node = new_chat();
-        on_another_node.keep_device_settings(&mut later);
-        assert_eq!(on_another_node.avatar_seed, first.avatar_seed);
-
-        // A value this build cannot read is replaced, never used as a known seed.
+        // A value this build cannot read is replaced once, never used as a known seed.
         merge_pref(&path, SEED_PREF, "not a seed").expect("written");
-        let mut replaced = new_chat();
-        assert!(load_avatar_seed(&rune::prefs::Prefs::at(&path), &mut replaced).is_some());
-        assert_ne!(replaced.avatar_seed, first.avatar_seed);
-        assert_ne!(replaced.avatar_seed, AvatarSeed::EXAMPLE);
+        let replaced = load_avatar_seed(&rune::prefs::Prefs::at(&path));
+        assert_ne!(replaced, first);
+        assert_ne!(replaced, AvatarSeed::EXAMPLE);
+        assert_eq!(load_avatar_seed(&rune::prefs::Prefs::at(&path)), replaced);
+        // A file that cannot be used as preferences is left alone; the run still has a seed.
+        let unusable = dir.join("a-folder");
+        std::fs::create_dir_all(&unusable).unwrap();
+        load_avatar_seed(&rune::prefs::Prefs::at(&unusable));
+        assert!(unusable.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -895,6 +895,7 @@ impl LiveRoom {
             messages,
             joins,
             me: me_id,
+            me_full_id: me.map_or(0, |me| me.0.0),
             unread,
             send_block: None,
             rejoin: None,

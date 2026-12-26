@@ -457,6 +457,9 @@ pub struct Room {
     pub joins: Vec<Join>,
     /// Which member this device is in the room.
     pub me: MemberId,
+    /// This device's [`Member::full_id`] in the room, known even when `members` has no entry for
+    /// `me` (removed, or inactive and pruned). 0 without a local identity.
+    pub me_full_id: i64,
     /// Messages that arrived since this device last read the room.
     pub unread: usize,
     /// Why you can't send here, if you can't: the composer says it instead of taking text.
@@ -1061,6 +1064,7 @@ mod tests {
             messages: vec![msg(7, 2, 900)],
             joins: Vec::new(),
             me: 1,
+            me_full_id: 1,
             unread: 0,
             send_block: None,
             rejoin: None,
