@@ -286,8 +286,19 @@ fn export_refusal(status: &AdmissionStatus, room_admits_by_pow: bool) -> &'stati
 // into the room contract and chat delegate, and riverctl pins its published
 // version.
 
-/// The first line of every identity token (`IdentityExport::to_armored_string`).
-pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+/// The words of a token's first and last lines (`-----BEGIN RIVER IDENTITY-----`
+/// and `-----END RIVER IDENTITY-----`) without the spaces and dashes. Neither can
+/// be part of the identity itself: base58 has no capital I.
+const TOKEN_BEGIN_WORDS: &str = "BEGINRIVERIDENTITY";
+const TOKEN_END_WORDS: &str = "ENDRIVERIDENTITY";
+
+/// What import says when nothing was pasted.
+pub const NO_IDENTITY_TOKEN: &str = "Paste an identity token.";
+
+/// What import says about a token's first and last lines with no identity
+/// between them.
+pub const EMPTY_IDENTITY_TOKEN: &str = "There is nothing between the BEGIN and END lines. \
+     Copy the whole token and paste it again.";
 
 /// What import says about pasted text that is not an identity token, instead
 /// of the decoder's Base58 error.
@@ -304,40 +315,75 @@ pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkm
 /// base58, such as "Thanks", from being taken for a token.
 pub const MIN_BARE_TOKEN_LEN: usize = 100;
 
-/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
-/// writes at the start of a saved file. The decoder trims whitespace from each
-/// line but not this mark, so a token saved that way would not decode. Every
-/// client calls this before the check and before decoding.
-pub fn without_bom(pasted: &str) -> &str {
-    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+/// White space, and the characters that take no space on screen: a soft hyphen,
+/// zero-width spaces and joiners, direction marks, and the byte order mark
+/// Notepad writes at the start of a saved file.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
+/// A hyphen, or one of the longer dashes an app may turn hyphens into.
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}')
+}
+
+/// The base58 text of a pasted token: no first and last lines, no white space.
+///
+/// The BEGIN and END markers are found by their words, not by line, because a
+/// notes or chat app can put the whole token on one line (river-core's decoder
+/// drops every line that starts with `-----`, so it would drop all of it). A
+/// marker that was only partly copied is dropped too. Base58 has no dash and no
+/// white space, so nothing of the identity is lost, and the decoder still
+/// checks the keys and signatures of what is left.
+fn identity_token_body(pasted: &str) -> String {
+    let text: String = pasted.chars().filter(|&c| !is_blank(c)).collect();
+    if !text.contains(is_dash) {
+        return text;
+    }
+    text.split(is_dash)
+        .filter(|part| !TOKEN_BEGIN_WORDS.contains(part) && !TOKEN_END_WORDS.contains(part))
+        .collect()
 }
 
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
-/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
-/// text without it whose body (the lines the decoder keeps: trimmed, not
-/// empty, not a `-----` armor line) is all base58 and at least
-/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
-/// armor lines left off. Empty text also goes to the decoder, which says it is
-/// empty. Anything else (a sentence, such as an old Export error copied by
-/// mistake) is not a token.
+/// Text with a line that starts with `-----BEGIN RIVER IDENTITY-----` always
+/// could. So could text without one whose body ([`identity_token_body`]) is all
+/// base58 and at least [`MIN_BARE_TOKEN_LEN`] long, a token pasted without its
+/// armor lines. Text with no body counts as an empty token. Anything else (a
+/// sentence, such as an old Export error copied by mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
-    let pasted = without_bom(pasted);
-    if pasted
-        .lines()
-        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
-    {
-        return true;
-    }
-    let body: String = pasted
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .collect();
-    body.is_empty()
+    let begins = pasted.lines().any(|line| {
+        let line: String = line.chars().filter(|&c| !is_blank(c)).collect();
+        line.trim_start_matches(is_dash)
+            .starts_with(TOKEN_BEGIN_WORDS)
+    });
+    let body = identity_token_body(pasted);
+    begins
+        || body.is_empty()
         || (body.chars().count() >= MIN_BARE_TOKEN_LEN
             && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
+}
+
+/// The text to hand to the decoder for a pasted token, or what import says when
+/// there is no token in it. Every client reads a token through this.
+pub fn identity_token_payload(pasted: &str) -> Result<String, &'static str> {
+    if pasted.chars().all(is_blank) {
+        return Err(NO_IDENTITY_TOKEN);
+    }
+    if !could_be_identity_token(pasted) {
+        return Err(NOT_AN_IDENTITY_TOKEN);
+    }
+    let body = identity_token_body(pasted);
+    if body.is_empty() {
+        return Err(EMPTY_IDENTITY_TOKEN);
+    }
+    Ok(body)
 }
 // END identity token check
 
@@ -500,10 +546,15 @@ async fn export_identity(
 /// (such as an old Export error copied by mistake) is said to be one in plain
 /// words, not with the decoder's Base58 error (freenet/river#1218).
 fn parse_pasted_token(armored: &str) -> Result<IdentityExport> {
-    if !could_be_identity_token(armored) {
-        return Err(anyhow!("{}", NOT_AN_IDENTITY_TOKEN));
-    }
-    IdentityExport::from_armored_string(without_bom(armored))
+    let payload = identity_token_payload(armored).map_err(|why| {
+        anyhow!(match why {
+            // There is no box to paste into here.
+            NO_IDENTITY_TOKEN =>
+                "The identity token is empty. Give it with --token, --file or on stdin.",
+            why => why,
+        })
+    })?;
+    IdentityExport::from_armored_string(&payload)
         .map_err(|e| anyhow!("Invalid identity token: {}", e))
 }
 
@@ -1249,19 +1300,10 @@ mod newcomer_export_tests {
         }
     }
 
-    #[test]
-    fn import_says_a_sentence_is_not_a_token_and_still_takes_real_ones() {
-        for text in [
-            "Cannot export: membership data not available. Try sending a message first.",
-            "Thanks",
-        ] {
-            let err = parse_pasted_token(text).unwrap_err().to_string();
-            assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
-            assert!(!err.contains("Base58"));
-        }
+    fn real_token() -> String {
         let owner = SigningKey::from_bytes(&[7u8; 32]);
         let owner_id = MemberId::from(&owner.verifying_key());
-        let token = IdentityExport {
+        IdentityExport {
             room_owner: owner.verifying_key(),
             signing_key: owner.clone(),
             authorized_member: AuthorizedMember::new(
@@ -1278,7 +1320,20 @@ mod newcomer_export_tests {
             self_nickname: None,
             invitation_secrets: Default::default(),
         }
-        .to_armored_string();
+        .to_armored_string()
+    }
+
+    #[test]
+    fn import_says_a_sentence_is_not_a_token_and_still_takes_real_ones() {
+        for text in [
+            "Cannot export: membership data not available. Try sending a message first.",
+            "Thanks",
+        ] {
+            let err = parse_pasted_token(text).unwrap_err().to_string();
+            assert_eq!(err, NOT_AN_IDENTITY_TOKEN, "{text:?}");
+            assert!(!err.contains("Base58"));
+        }
+        let token = real_token();
         parse_pasted_token(&token).expect("an armored token");
         // Saved by Notepad, with a byte order mark first.
         parse_pasted_token(&format!("\u{feff}{token}")).expect("a token after a BOM");
@@ -1295,5 +1350,100 @@ mod newcomer_export_tests {
         .unwrap_err()
         .to_string()
         .starts_with("Invalid identity token:"));
+    }
+
+    /// `token` as other apps hand it back: a notes or chat app can lose or
+    /// change the line breaks, swap in look-alike characters, or lose part of
+    /// the marker lines.
+    fn mangled(token: &str) -> Vec<(&'static str, String)> {
+        let bare: Vec<&str> = token.lines().filter(|l| !l.starts_with("-----")).collect();
+        assert!(bare.len() > 1, "premise: the token has line breaks to lose");
+        vec![
+            ("as exported", token.to_string()),
+            ("flattened with spaces", token.replace('\n', " ")),
+            ("flattened with nothing", token.replace('\n', "")),
+            ("CRLF", token.replace('\n', "\r\n")),
+            ("a blank line between lines", token.replace('\n', "\n\n")),
+            ("no markers", bare.join("\n")),
+            ("no markers, flattened with spaces", bare.join(" ")),
+            ("no markers, flattened with nothing", bare.concat()),
+            ("no-break spaces", token.replace(['\n', ' '], "\u{a0}")),
+            ("zero-width spaces", token.replace('\n', "\u{200b}")),
+            (
+                "a marker split over two lines",
+                token.replace("RIVER ", "RIVER\n"),
+            ),
+            ("dashes joined", token.replace("-----", "\u{2014}\u{2014}-")),
+            ("last dashes missed", token[..token.len() - 3].to_string()),
+            ("END cut short", token[..token.len() - 10].to_string()),
+            (
+                "byte order mark, flattened",
+                format!("\u{feff}{}", token.replace('\n', " ")),
+            ),
+        ]
+    }
+
+    /// A notes app that lost the token's line breaks must not lose the
+    /// identity: one line of it used to be read as an empty token.
+    #[test]
+    fn a_token_mangled_by_another_app_still_imports() {
+        let token = real_token();
+        let real = IdentityExport::from_armored_string(&token).unwrap();
+        for (how, text) in mangled(&token) {
+            let got = parse_pasted_token(&text).unwrap_or_else(|e| panic!("{how}: {e}"));
+            assert_eq!(got.to_armored_string(), real.to_armored_string(), "{how}");
+        }
+    }
+
+    /// Reading the text more leniently skips none of the decoder's checks.
+    #[test]
+    fn a_mangled_token_still_has_to_check_out() {
+        let mut wrong_key = IdentityExport::from_armored_string(&real_token()).unwrap();
+        wrong_key.signing_key = SigningKey::from_bytes(&[99; 32]);
+        let mut forged = IdentityExport::from_armored_string(&real_token()).unwrap();
+        forged.authorized_member.signature = ed25519_dalek::Signature::from_bytes(&[1; 64]);
+        // An inviter in the chain whose own record nobody signed.
+        let mut chain = IdentityExport::from_armored_string(&real_token()).unwrap();
+        let mut link = chain.authorized_member.clone();
+        link.signature = ed25519_dalek::Signature::from_bytes(&[1; 64]);
+        chain.invite_chain.push(link);
+        for (export, why) in [
+            (wrong_key, "does not match"),
+            (forged, "Invalid authorized_member signature"),
+            (chain, "Invalid invite chain signature"),
+        ] {
+            for (how, text) in mangled(&export.to_armored_string()) {
+                let err = parse_pasted_token(&text).unwrap_err().to_string();
+                assert!(err.contains(why), "{how}: {err}");
+            }
+        }
+        // Two tokens at once is not one token.
+        let two = format!("{0} {0}", real_token());
+        assert!(parse_pasted_token(&two).is_err());
+    }
+
+    /// An empty box and markers with nothing between them each say what to do.
+    #[test]
+    fn nothing_to_import_is_said_plainly() {
+        for blank in ["", "  \n\t", "\u{feff}"] {
+            let err = parse_pasted_token(blank).unwrap_err().to_string();
+            assert_eq!(
+                err, "The identity token is empty. Give it with --token, --file or on stdin.",
+                "{blank:?}"
+            );
+        }
+        for hollow in [
+            "-----BEGIN RIVER IDENTITY-----\n-----END RIVER IDENTITY-----",
+            "-----BEGIN RIVER IDENTITY----- -----END RIVER IDENTITY-----",
+            "-----BEGIN RIVER IDENTITY-----",
+        ] {
+            let err = parse_pasted_token(hollow).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "There is nothing between the BEGIN and END lines. \
+                 Copy the whole token and paste it again.",
+                "{hollow:?}"
+            );
+        }
     }
 }

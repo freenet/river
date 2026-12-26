@@ -94,8 +94,19 @@ fn plain(s: &str, max: usize) -> String {
 // into the room contract and chat delegate, and riverctl pins its published
 // version.
 
-/// The first line of every identity token (`IdentityExport::to_armored_string`).
-pub const IDENTITY_TOKEN_FIRST_LINE: &str = "-----BEGIN RIVER IDENTITY-----";
+/// The words of a token's first and last lines (`-----BEGIN RIVER IDENTITY-----`
+/// and `-----END RIVER IDENTITY-----`) without the spaces and dashes. Neither can
+/// be part of the identity itself: base58 has no capital I.
+const TOKEN_BEGIN_WORDS: &str = "BEGINRIVERIDENTITY";
+const TOKEN_END_WORDS: &str = "ENDRIVERIDENTITY";
+
+/// What import says when nothing was pasted.
+pub const NO_IDENTITY_TOKEN: &str = "Paste an identity token.";
+
+/// What import says about a token's first and last lines with no identity
+/// between them.
+pub const EMPTY_IDENTITY_TOKEN: &str = "There is nothing between the BEGIN and END lines. \
+     Copy the whole token and paste it again.";
 
 /// What import says about pasted text that is not an identity token, instead
 /// of the decoder's Base58 error.
@@ -112,46 +123,82 @@ pub const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkm
 /// base58, such as "Thanks", from being taken for a token.
 pub const MIN_BARE_TOKEN_LEN: usize = 100;
 
-/// `pasted` without a leading UTF-8 byte order mark (U+FEFF), which Notepad
-/// writes at the start of a saved file. The decoder trims whitespace from each
-/// line but not this mark, so a token saved that way would not decode. Every
-/// client calls this before the check and before decoding.
-pub fn without_bom(pasted: &str) -> &str {
-    pasted.strip_prefix('\u{feff}').unwrap_or(pasted)
+/// White space, and the characters that take no space on screen: a soft hyphen,
+/// zero-width spaces and joiners, direction marks, and the byte order mark
+/// Notepad writes at the start of a saved file.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
+/// A hyphen, or one of the longer dashes an app may turn hyphens into.
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}')
+}
+
+/// The base58 text of a pasted token: no first and last lines, no white space.
+///
+/// The BEGIN and END markers are found by their words, not by line, because a
+/// notes or chat app can put the whole token on one line (river-core's decoder
+/// drops every line that starts with `-----`, so it would drop all of it). A
+/// marker that was only partly copied is dropped too. Base58 has no dash and no
+/// white space, so nothing of the identity is lost, and the decoder still
+/// checks the keys and signatures of what is left.
+fn identity_token_body(pasted: &str) -> String {
+    let text: String = pasted.chars().filter(|&c| !is_blank(c)).collect();
+    if !text.contains(is_dash) {
+        return text;
+    }
+    text.split(is_dash)
+        .filter(|part| !TOKEN_BEGIN_WORDS.contains(part) && !TOKEN_END_WORDS.contains(part))
+        .collect()
 }
 
 /// Whether pasted text could be an identity token, so is worth handing to the
 /// decoder.
 ///
-/// Text with the `-----BEGIN RIVER IDENTITY-----` line always could. So could
-/// text without it whose body (the lines the decoder keeps: trimmed, not
-/// empty, not a `-----` armor line) is all base58 and at least
-/// [`MIN_BARE_TOKEN_LEN`] long, since the decoder accepts a token with the
-/// armor lines left off. Empty text also goes to the decoder, which says it is
-/// empty. Anything else (a sentence, such as an old Export error copied by
-/// mistake) is not a token.
+/// Text with a line that starts with `-----BEGIN RIVER IDENTITY-----` always
+/// could. So could text without one whose body ([`identity_token_body`]) is all
+/// base58 and at least [`MIN_BARE_TOKEN_LEN`] long, a token pasted without its
+/// armor lines. Text with no body counts as an empty token. Anything else (a
+/// sentence, such as an old Export error copied by mistake) is not a token.
 pub fn could_be_identity_token(pasted: &str) -> bool {
-    let pasted = without_bom(pasted);
-    if pasted
-        .lines()
-        .any(|line| line.trim() == IDENTITY_TOKEN_FIRST_LINE)
-    {
-        return true;
-    }
-    let body: String = pasted
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .collect();
-    body.is_empty()
+    let begins = pasted.lines().any(|line| {
+        let line: String = line.chars().filter(|&c| !is_blank(c)).collect();
+        line.trim_start_matches(is_dash)
+            .starts_with(TOKEN_BEGIN_WORDS)
+    });
+    let body = identity_token_body(pasted);
+    begins
+        || body.is_empty()
         || (body.chars().count() >= MIN_BARE_TOKEN_LEN
             && body.chars().all(|c| BASE58_ALPHABET.contains(c)))
+}
+
+/// The text to hand to the decoder for a pasted token, or what import says when
+/// there is no token in it. Every client reads a token through this.
+pub fn identity_token_payload(pasted: &str) -> Result<String, &'static str> {
+    if pasted.chars().all(is_blank) {
+        return Err(NO_IDENTITY_TOKEN);
+    }
+    if !could_be_identity_token(pasted) {
+        return Err(NOT_AN_IDENTITY_TOKEN);
+    }
+    let body = identity_token_body(pasted);
+    if body.is_empty() {
+        return Err(EMPTY_IDENTITY_TOKEN);
+    }
+    Ok(body)
 }
 // END identity token check
 
 /// Read and check a pasted token. The error is what the screen says, in the web UI's words:
-/// "Paste an identity token." for an empty box, [`NOT_AN_IDENTITY_TOKEN`] for text that is not
-/// a token at all ([`could_be_identity_token`]), and otherwise "Invalid token: ...", bounded and
+/// [`NO_IDENTITY_TOKEN`] for an empty box, [`EMPTY_IDENTITY_TOKEN`] for BEGIN and END lines with
+/// nothing between them, [`NOT_AN_IDENTITY_TOKEN`] for text that is not a token at all
+/// ([`could_be_identity_token`]), and otherwise "Invalid token: ...", bounded and
 /// with nothing the token could use to draw on the screen.
 ///
 /// river-core's decoder checks that the signing key is the member's and the signatures of the
@@ -160,16 +207,11 @@ pub fn could_be_identity_token(pasted: &str) -> bool {
 /// names this room's owner, and the member's invite chain leads, link by link with every
 /// signature checked, to the owner (or the member is the owner, self-signed).
 pub fn parse_token(pasted: &str) -> Result<IdentityExport, String> {
-    if pasted.trim().is_empty() {
-        return Err("Paste an identity token.".into());
-    }
     if pasted.len() > MAX_TOKEN_LEN {
         return Err("Invalid token: it is far longer than an identity token.".into());
     }
-    if !could_be_identity_token(pasted) {
-        return Err(NOT_AN_IDENTITY_TOKEN.into());
-    }
-    let export = IdentityExport::from_armored_string(without_bom(pasted))
+    let payload = identity_token_payload(pasted)?;
+    let export = IdentityExport::from_armored_string(&payload)
         .map_err(|e| format!("Invalid token: {}", plain(&e, 160)))?;
     check_chain(&export).map_err(|why| format!("Invalid token: {why}"))?;
     Ok(export)

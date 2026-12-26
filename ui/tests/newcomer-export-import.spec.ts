@@ -128,4 +128,49 @@ test.describe("newcomer Back up identity and Import ID", () => {
     await expect(dialog).not.toContainText("Invalid token");
     expect(panics).toEqual([]);
   });
+
+  // A user's notes app lost the token's line breaks, and Import ID called the
+  // whole token "Empty identity token".
+  test("Import takes a real exported token whose line breaks were lost", async ({ page }) => {
+    const panics = panicsOf(page);
+    await joinOpenRoom(page);
+    await callRiverTest(page, "sponsorSelf");
+    await page.getByTestId("export-id-button").click();
+    const exported = page.locator("#export-identity-modal");
+    const field = exported.getByTestId("export-identity-token");
+    await expect(field).toHaveValue(/^-----BEGIN RIVER IDENTITY-----\n[^]+\n-----END RIVER IDENTITY-----$/);
+    const token = await field.inputValue();
+    await exported.getByRole("button", { name: "Close" }).click();
+    await expect(exported).toHaveCount(0);
+
+    await callRiverTest(page, "completeMigrationJournal");
+    await callRiverTest(page, "setRoomsLoadStateKeepingRooms", "loaded");
+    await page.getByTestId("import-id-button").click();
+    const dialog = page.locator("#import-identity-modal");
+    const box = dialog.getByRole("textbox", { name: "Identity token" });
+    const submit = dialog.getByTestId("import-identity-submit");
+    const error = dialog.getByTestId("import-identity-error");
+    await expect(submit).toBeEnabled();
+
+    // Nothing to import: say what to do.
+    await submit.click();
+    await expect(error).toHaveText("Paste an identity token.");
+    await box.fill("-----BEGIN RIVER IDENTITY----- -----END RIVER IDENTITY-----");
+    await submit.click();
+    await expect(error).toHaveText(
+      "There is nothing between the BEGIN and END lines. Copy the whole token and paste it again.",
+    );
+
+    // The room is already here, so a token that was read asks before replacing.
+    const readToken = dialog.getByTestId("import-identity-replace-warning");
+    const lines = token.split("\n");
+    for (const text of [lines.join(" "), lines.join(""), lines.slice(1, -1).join(" ")]) {
+      await box.fill(text);
+      await expect(readToken).toHaveCount(0);
+      await submit.click();
+      await expect(readToken).toBeVisible();
+      await expect(error).toHaveCount(0);
+    }
+    expect(panics).toEqual([]);
+  });
 });
