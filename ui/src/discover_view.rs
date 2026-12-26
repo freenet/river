@@ -46,4 +46,53 @@ mod tests {
             }
         }
     }
+
+    /// Cards must not repeat "Name as Atlas listed it"; Atlas attribution for the
+    /// directory lives once in the view subtitle under the "Discover rooms" heading.
+    #[test]
+    fn discover_cards_omit_repetitive_listed_name_and_view_shows_subtitle() {
+        let component = crate::util::strip_comments(
+            include_str!("components/discover.rs")
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap(),
+        );
+        let view = crate::util::strip_comments(
+            include_str!("../../discover/src/view.rs")
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap(),
+        );
+        assert!(
+            !view.contains("LISTED_NAME") && !view.contains("Name as Atlas listed it"),
+            "river-discover view.rs must not define LISTED_NAME"
+        );
+        assert!(
+            !component.contains("LISTED_NAME") && !component.contains("Name as Atlas listed it"),
+            "components/discover.rs must not render the per-card listed-name label"
+        );
+        let after_pane = component
+            .split_once("pub fn DiscoverPane(")
+            .expect("DiscoverPane exists")
+            .1;
+        let (pane_header, pane_rest) = after_pane
+            .split_once("match pane(&index)")
+            .expect("DiscoverPane header precedes pane match");
+        assert_eq!(
+            pane_header.matches(r#""{DISCOVER_SUBTITLE}""#).count(),
+            1,
+            "DiscoverPane must interpolate DISCOVER_SUBTITLE once in the view header"
+        );
+        assert_eq!(
+            pane_header
+                .matches(r#""data-testid": "discover-subtitle""#)
+                .count(),
+            1,
+            "DiscoverPane must render a single discover-subtitle element in the view header"
+        );
+        assert!(
+            !pane_rest.contains("DISCOVER_SUBTITLE"),
+            "DISCOVER_SUBTITLE must appear only in the view header, not in pane bodies or cards"
+        );
+    }
 }

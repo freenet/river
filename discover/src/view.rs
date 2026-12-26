@@ -29,8 +29,9 @@ pub const HIDDEN_TITLE: &str = "All listed rooms are hidden by safe search.";
 /// Under the empty and hidden panes: a room link is the other way in.
 pub const LINK_HINT: &str = "Have a link to a room? Open it to read and join.";
 pub const NO_MATCH: &str = "No rooms match your search.";
-/// Under a card's title, which is Atlas's and never the owner's own words.
-pub const LISTED_NAME: &str = "Name as Atlas listed it";
+/// Quiet subtitle shown once under the "Discover rooms" heading so Atlas
+/// attribution for the directory does not repeat on every card.
+pub const DISCOVER_SUBTITLE: &str = "Public rooms indexed by Atlas";
 
 pub fn pane(index: &DiscoverIndex) -> Pane<'_> {
     match index {
