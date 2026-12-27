@@ -110,7 +110,20 @@ fn element_by_id(id: &str) -> Option<web_sys::Element> {
 #[cfg(target_arch = "wasm32")]
 pub struct SentinelObserver {
     observer: web_sys::IntersectionObserver,
+    sentinel: web_sys::Element,
     _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SentinelObserver {
+    /// Report where the sentinel is now, changed or not. A caller that sets
+    /// its signal itself needs this, or the signal can stay wrong: the
+    /// observer has nothing to say while its own last report still holds.
+    pub fn report_again(&self) {
+        // Observing a target anew always reports it once.
+        self.observer.unobserve(&self.sentinel);
+        self.observer.observe(&self.sentinel);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -161,6 +174,7 @@ fn observe_sentinel(
     observer.observe(sentinel);
     Some(SentinelObserver {
         observer,
+        sentinel: sentinel.clone(),
         _callback: callback,
     })
 }

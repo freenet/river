@@ -175,6 +175,39 @@ test.describe("Mentions inbox", () => {
     await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
   });
 
+  test("a jump to the newest message from a room scrolled up offers no way down", async ({ page }) => {
+    await openWithNothingUnread(page, "/?deep-history-room");
+    await selectListedRoom(page, "Deep History Room");
+    await settle(page);
+    await readerScrollsWithoutGesture(page, (await scrollMetrics(page)).max / 2);
+    await expect(page.getByTestId("scroll-to-bottom"), "premise: scrolled up").toBeVisible({ timeout: 15_000 });
+    await callRiverTest(page, "deliverMention", ROOM, "at the end");
+    await expect(inboxBadge(page)).toHaveText("1");
+    await openInbox(page);
+    await entry(page, "at the end").getByTestId("mention-open").click();
+    await expectJumpedTo(page, "at the end");
+    await expect(page.getByTestId("scroll-to-bottom")).toHaveCount(0);
+  });
+
+  // Leaving a room changes the open room too, and hides the history's end.
+  test("a jump after leaving a room scrolled up offers the way down to the latest", async ({ page }) => {
+    await openWithNothingUnread(page, "/?deep-history-room");
+    await selectListedRoom(page, "Deep History Room");
+    await settle(page);
+    await readerScrollsWithoutGesture(page, (await scrollMetrics(page)).max / 2);
+    await expect(page.getByTestId("scroll-to-bottom"), "premise: scrolled up").toBeVisible({ timeout: 15_000 });
+    await deliverBuriedMention(page, "way down");
+    await page.getByTestId("room-info-button").click();
+    await page.getByTestId("edit-room-leave-button").click();
+    await page.getByRole("button", { name: "Confirm Leave" }).click();
+    await expect(page.getByRole("heading", { name: "Deep History Room" })).toHaveCount(0);
+    await settle(page);
+    await openInbox(page);
+    await entry(page, "way down").getByTestId("mention-open").click();
+    await expectJumpedTo(page, "way down");
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+  });
+
   test("jumps to a message further back than the rendered history", async ({ page }) => {
     await openWithNothingUnread(page, "/?deep-history-room");
     const deep = "Deep History Room";
@@ -390,4 +423,21 @@ test.describe("Mentions inbox on a phone", () => {
     await expectJumpedTo(page, "way down");
     await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
   });
+
+  // At startup the last room is restored when storage answers, which can be
+  // after the reader has opened the rooms panel over the chat.
+  for (const restored of [ROOM, OTHER]) {
+    test(`a jump after ${restored} was restored behind the rooms panel offers the way down`, async ({ page }) => {
+      await openWithNothingUnread(page);
+      await deliverBuriedMention(page, "way down");
+      await page.getByTestId("hamburger-rooms-button").filter({ visible: true }).click();
+      await settle(page);
+      await callRiverTest(page, "switchRoom", restored);
+      await settle(page);
+      await page.getByTestId("rail-mentions-button-mobile").click();
+      await entry(page, "way down").getByTestId("mention-open").click();
+      await expectJumpedTo(page, "way down");
+      await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+    });
+  }
 });

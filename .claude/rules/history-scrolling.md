@@ -262,7 +262,9 @@ Known limitations:
   the message's edge, never the spacer. It carries no row or anchor key.
 - Latest appears when the newest message's bottom is more than 4px below
   the visible area, or a held range withholds newer messages. The margin is
-  measured against the message, not the padding below it.
+  measured against the message, not the padding below it. Its observer reports
+  changes only, so whatever sets `newest_in_view` by hand (a room change) must
+  also call `SentinelObserver::report_again`.
 - A room's read marker advances when the history is in the foreground (not
   required for following), has completed its reveal restore, the rendered
   range reaches the room's latest message, and that message's bottom is on

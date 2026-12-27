@@ -517,6 +517,20 @@ fn the_first_sync_of_a_room_is_its_first_look() {
     waiting.room_state = ChatRoomStateV1::default();
     waiting.last_read_message_id = Some(read.id());
     assert!(waiting.has_placeholder_state(), "premise");
+    // Until it syncs, nothing says a message has left it.
+    let stored = says(OWNER, 1, "stored");
+    let item = {
+        let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
+        record(&mut scanner, &rooms(room(vec![mention(1)])), &mut log);
+        MentionItem {
+            message: stored.id(),
+            ..log.items[0].clone()
+        }
+    };
+    assert_eq!(
+        whereabouts(&[item], &rooms(waiting.clone())),
+        [Whereabouts::InRoom]
+    );
     let (mut scanner, mut log) = (Scanner::default(), MentionsLog::default());
     record(&mut scanner, &rooms(waiting), &mut log);
     record(&mut scanner, &rooms(synced), &mut log);

@@ -1943,8 +1943,6 @@ pub fn Conversation() -> Element {
     // The reaction picker's target and the open reactor list, shared by
     // every message group without being read by them (`reaction_picker.rs`).
     let reaction_surfaces = reaction_picker::use_reaction_surfaces();
-    // Whether the open room was opened for a jump, for the effect below.
-    let opened_for_jump = use_hook(|| Rc::new(std::cell::Cell::new(false)));
     let room_changed_this_render = {
         // `Option<Option<..>>` so the very first render (no room recorded yet)
         // also counts as a change and starts from a clean window.
@@ -1971,7 +1969,6 @@ pub fn Conversation() -> Element {
             let for_jump = reply_highlight::PENDING_MESSAGE_JUMP
                 .try_peek()
                 .is_ok_and(|jump| jump.as_ref().is_some_and(|(to, _)| Some(*to) == room));
-            opened_for_jump.set(for_jump);
             if for_jump {
                 reader_position.open_for_jump();
             } else {
@@ -1996,6 +1993,14 @@ pub fn Conversation() -> Element {
         changed
     };
 
+    // The Latest observer, once the effect that installs it has run.
+    #[cfg(target_arch = "wasm32")]
+    let latest_observer = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(
+            None::<crate::components::scroll_to_latest::SentinelObserver>,
+        ))
+    });
+
     // Re-window when the reader opens a DIFFERENT room. The window means "how
     // far back have I looked in THIS room", so carrying it across rooms would
     // render a freshly-opened room to the depth of the last one.
@@ -2006,6 +2011,8 @@ pub fn Conversation() -> Element {
     // window the reader had scrolled back through — dropping them to the newest
     // 60 items mid-read.
     {
+        #[cfg(target_arch = "wasm32")]
+        let latest_observer = latest_observer.clone();
         let prev_windowed_room =
             use_hook(|| Rc::new(std::cell::Cell::new(None::<ed25519_dalek::VerifyingKey>)));
         use_effect(move || {
@@ -2019,11 +2026,13 @@ pub fn Conversation() -> Element {
                 // Re-gate the backfill sentinel; see `opening_snap_done`.
                 opening_snap_done.set(false);
                 // Hide the scroll-to-latest button until the observer reports
-                // on the new room. Not when it opens for a jump: the observer
-                // reports changes only, so if the end was out of view and still
-                // is, nothing would show the button again.
-                if !opened_for_jump.get() {
-                    newest_in_view.set(true);
+                // on the new room, and have it report: otherwise it speaks only
+                // on a change, and an end that was out of view and still is
+                // would leave the button hidden.
+                newest_in_view.set(true);
+                #[cfg(target_arch = "wasm32")]
+                if let Some(observer) = latest_observer.borrow().as_ref() {
+                    observer.report_again();
                 }
             }
         });
@@ -2468,10 +2477,9 @@ pub fn Conversation() -> Element {
                 note_newest_seen(&reader_position);
             }
         });
-        // Leaked, so it never disconnects: the Conversation component is
-        // mounted once and never unmounted (hidden/shown via CSS), so this
-        // leak is bounded, and `use_effect` has no cleanup hook.
-        std::mem::forget(observer);
+        // Kept for the room-change effect above, and disconnected with this
+        // component, which a viewed public room replaces.
+        *latest_observer.borrow_mut() = observer;
     });
 
     // The settle listener and the resize observer. Installed once each, in
