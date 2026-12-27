@@ -7321,6 +7321,14 @@ mod tests {
         impl RiverImportSeam for RecordingSeam {
             fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
 
+            async fn carry_archived_record(
+                &mut self,
+                _from: [u8; 32],
+                _record: crate::components::app::freenet_api::archived_recovery::Record,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
             async fn merge_rooms(&mut self, _rooms: Rooms, source_rank: u32) -> Result<(), String> {
                 self.room_merges.push(source_rank);
                 Ok(())

@@ -1248,6 +1248,15 @@ pub(crate) trait RiverImportSeam {
     /// default: a seam that forgot it would drop the log without a word.
     fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog);
 
+    /// Merge the archived-generation record of predecessor `from` into the
+    /// successor's, durably (`archived_recovery::carry_record`). No default,
+    /// for the same reason.
+    fn carry_archived_record(
+        &mut self,
+        from: [u8; 32],
+        record: super::archived_recovery::Record,
+    ) -> impl Future<Output = Result<(), String>>;
+
     /// Persist everything merged so far; `Ok` only when the save REALLY
     /// landed. This is the durability boundary the crate's flush contract
     /// exists for — a failure here re-counts this predecessor's optimistic
@@ -1321,6 +1330,14 @@ impl LiveImportSeam {
 impl RiverImportSeam for LiveImportSeam {
     fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog) {
         crate::mentions_log::merge_recovered(log);
+    }
+
+    async fn carry_archived_record(
+        &mut self,
+        from: [u8; 32],
+        record: super::archived_recovery::Record,
+    ) -> Result<(), String> {
+        super::archived_recovery::carry_record(from, record).await
     }
 
     async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -2159,6 +2176,14 @@ pub(crate) struct NoImports;
 impl RiverImportSeam for NoImports {
     fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
 
+    async fn carry_archived_record(
+        &mut self,
+        _from: [u8; 32],
+        _record: super::archived_recovery::Record,
+    ) -> Result<(), String> {
+        Err("a journal-only operation tried to carry a record".to_string())
+    }
+
     async fn merge_rooms(&mut self, _rooms: Rooms, _source_rank: u32) -> Result<(), String> {
         Err("a journal-only operation tried to import rooms".to_string())
     }
@@ -2549,6 +2574,14 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
     let refused = read_short_index_record(channel, &successor).await.ok();
     reader.short_index_refused = refused.clone().unwrap_or_default();
     reader.prewarm(lineage).await;
+    let mut seam = seam;
+    // Before anything is imported, so a tab closed during the walk keeps it. A
+    // failure costs a repeated question; later walks try again.
+    if let Some((from, record)) = newest_archived_record(&mut reader, lineage).await {
+        if let Err(e) = seam.carry_archived_record(from, record).await {
+            warn!("archived generations: the earlier record was not carried over ({e})");
+        }
+    }
     let mut writer = RiverSuccessorIo::new(channel, seam, successor.clone()).with_lineage(lineage);
     writer.walk_answers = reader.walk_answers.clone();
     let report = migrate_delegate_secrets_journaled(
@@ -2566,6 +2599,44 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
         salvage_short_index_rooms(channel, &mut seam, &successor, lineage, refused, salvage).await;
     }
     (report, seam, found_seed)
+}
+
+/// The archived-generation record of the newest predecessor that has one, with
+/// that predecessor's key (freenet/river#1276). Asks only a predecessor whose
+/// pre-warm listing names one, so it costs other users nothing.
+async fn newest_archived_record<C: RiverDelegateChannel>(
+    reader: &mut RiverPredecessorIo<'_, C>,
+    lineage: &[DelegateLineageEntry],
+) -> Option<([u8; 32], super::archived_recovery::Record)> {
+    use super::archived_recovery::{
+        decode_predecessor_record, predecessor_record_kind, PredecessorRecord, Record,
+        ARCHIVED_RECORD_KEY,
+    };
+    let mut newest_first: Vec<&DelegateLineageEntry> = lineage.iter().collect();
+    newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
+    for entry in newest_first {
+        let kind = match reader.prewarmed.get(&entry.delegate_key[..]) {
+            Some(Prewarmed::Listed(keys)) => predecessor_record_kind(keys),
+            _ => None,
+        };
+        let record = match kind {
+            None => continue,
+            Some(PredecessorRecord::DesktopOnly) => Record::default(),
+            Some(PredecessorRecord::Stored) => {
+                let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
+                match reader.get_key(&key, ARCHIVED_RECORD_KEY).await {
+                    Ok(Some(bytes)) => decode_predecessor_record(&bytes),
+                    Ok(None) => Record::default(),
+                    Err(e) => {
+                        warn!("archived generations: an earlier record could not be read ({e})");
+                        return None;
+                    }
+                }
+            }
+        };
+        return Some((entry.delegate_key, record));
+    }
+    None
 }
 
 /// Carry `record`, the earliest seed a walk found ([`walk_with`]'s third
@@ -3339,6 +3410,7 @@ mod tests {
         /// like `merge_from_source` after a per-room failure (#591).
         err_after_apply_for: Option<VerifyingKey>,
         mentions: Vec<crate::mentions_log::MentionsLog>,
+        archived_records: Vec<([u8; 32], super::super::archived_recovery::Record)>,
     }
 
     impl MemorySeam {
@@ -3359,6 +3431,7 @@ mod tests {
                 raw_orders_seen: Vec::new(),
                 err_after_apply_for: None,
                 mentions: Vec::new(),
+                archived_records: Vec::new(),
             }
         }
     }
@@ -3366,6 +3439,16 @@ mod tests {
     impl RiverImportSeam for MemorySeam {
         fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog) {
             self.mentions.push(log);
+        }
+
+        async fn carry_archived_record(
+            &mut self,
+            from: [u8; 32],
+            record: super::super::archived_recovery::Record,
+        ) -> Result<(), String> {
+            self.events.push("record");
+            self.archived_records.push((from, record));
+            Ok(())
         }
 
         async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -4533,6 +4616,70 @@ mod tests {
                     .any(|p| matches!(p, PredecessorMigration::Imported { generation: 2, .. })),
                 "{:?}",
                 report.predecessors
+            );
+        }
+    }
+
+    /// freenet/river#1276: the walk hands over the newest predecessor's record
+    /// of the archived generations, before it imports anything.
+    #[test]
+    fn the_newest_predecessors_archived_record_is_carried_first() {
+        use super::super::archived_recovery::{Record, ARCHIVED_RECORD_KEY};
+        let record = |fill: u8| Record {
+            declined: vec![[fill; 32]],
+            ..Default::default()
+        };
+        let desktop = b"__river_app_archived_walk__:done".to_vec();
+        let web = ARCHIVED_RECORD_KEY.to_vec();
+        let room = chat_delegate::room_storage_key(&vk(4));
+        let slot = cbor(&RoomSlot::Present(Box::new(room_with_identity(vk(4), 6))));
+        type Held = Option<(Vec<u8>, Vec<u8>)>;
+        let cases: Vec<(Held, Held, Vec<([u8; 32], Record)>)> = vec![
+            (None, None, vec![]),
+            (
+                Some((web.clone(), cbor(&record(1)))),
+                Some((web.clone(), cbor(&record(2)))),
+                vec![(lineage3()[2].delegate_key, record(2))],
+            ),
+            (
+                Some((web.clone(), cbor(&record(1)))),
+                None,
+                vec![(lineage3()[0].delegate_key, record(1))],
+            ),
+            // The desktop app read an archived generation; this UI never asked.
+            (
+                None,
+                Some((desktop, vec![1])),
+                vec![(lineage3()[2].delegate_key, Record::default())],
+            ),
+            // Unreadable: ask again.
+            (
+                None,
+                Some((web, vec![0xFF, 0x00])),
+                vec![(lineage3()[2].delegate_key, Record::default())],
+            ),
+        ];
+        for (in_gen0, in_gen2, want) in cases {
+            let mut gen0 = DelegateSim::default();
+            let mut gen2 = DelegateSim::default();
+            gen2.store.insert(room.clone(), slot.clone());
+            gen0.store.extend(in_gen0);
+            gen2.store.extend(in_gen2);
+            let channel = MockChannel::default()
+                .with_delegate(&pred_key(0), gen0)
+                .with_delegate(&pred_key(1), DelegateSim::default())
+                .with_delegate(&pred_key(2), gen2)
+                .with_delegate(&successor_key(), DelegateSim::default());
+            let (_, seam) = walk(&channel, MemorySeam::new());
+            assert_eq!(seam.archived_records, want);
+            assert!(seam.rooms.map.contains_key(&vk(4)), "the rooms still come");
+            if !want.is_empty() {
+                assert_eq!(seam.events.first(), Some(&"record"), "{:?}", seam.events);
+            }
+            assert_eq!(
+                channel.stored(&successor_key(), ARCHIVED_RECORD_KEY),
+                None,
+                "merged by the seam, never copied as an item"
             );
         }
     }
@@ -7215,6 +7362,14 @@ mod tests {
         impl RiverImportSeam for HoldsAll {
             fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
 
+            async fn carry_archived_record(
+                &mut self,
+                from: [u8; 32],
+                record: super::super::archived_recovery::Record,
+            ) -> Result<(), String> {
+                self.0.carry_archived_record(from, record).await
+            }
+
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await
             }
@@ -7604,6 +7759,14 @@ mod tests {
         struct Blind(MemorySeam);
         impl RiverImportSeam for Blind {
             fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
+            async fn carry_archived_record(
+                &mut self,
+                from: [u8; 32],
+                record: super::super::archived_recovery::Record,
+            ) -> Result<(), String> {
+                self.0.carry_archived_record(from, record).await
+            }
 
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await

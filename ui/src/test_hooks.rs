@@ -3080,9 +3080,9 @@ fn deliver_timed(sk: &SigningKey, nickname: &str, messages: Vec<TimedMessage>) {
 
 /// What a real arrival does once the room is at `max_recent_messages`: drop
 /// the oldest of its kind (join events have a window of their own). Mirrors the
-/// room's `post_apply_cleanup` message caps (common/src/room_state.rs) — without this, the hooks grow the
-/// message list unboundedly and the at-cap index-shift path (#505)
-/// is unreachable from the browser suite.
+/// room's `post_apply_cleanup` message caps (common/src/room_state.rs).
+/// Without this, the hooks grow the message list unboundedly and the at-cap
+/// index-shift path (#505) is unreachable from the browser suite.
 fn prune_to_cap(state: &mut river_core::room_state::ChatRoomStateV1) {
     let max = state.configuration.configuration.max_recent_messages;
     let non_events = state.recent_messages.non_event_count();

@@ -5260,8 +5260,9 @@ pub fn own_eviction(room: &LiveRoom) -> Option<crate::chat::model::NewcomerEvict
 }
 
 /// The viewer's own records in `room`, oldest first by the room's order, each `true` for a
-/// visible text message and `false` for any other record (a reaction, an edit, a delete, an
-/// event, a message already deleted). The room counts every record toward a newcomer's allowance.
+/// visible text message and `false` for any other record (a reaction, an edit, a delete, a
+/// message already deleted). The room counts every record but an event (it keeps none by a
+/// newcomer) toward a newcomer's allowance.
 pub fn own_records(room: &LiveRoom) -> Vec<bool> {
     let Some(vk) = room.stored.self_verifying_key() else {
         return Vec::new();

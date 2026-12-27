@@ -267,9 +267,9 @@ pub(crate) fn own_eviction_of(
 /// Whether the newcomer's next send would make the room drop a message they can
 /// see. `records` are the author's records the room holds or is about to hold
 /// (sent, not yet applied), oldest first, each `true` when it is a visible text
-/// message and `false` for any other record: a reaction, an edit, a delete, an
-/// event, a message already deleted. The room counts every record toward the
-/// allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
+/// message and `false` for any other record: a reaction, an edit, a delete, a
+/// message already deleted. The room counts every record but an event (it keeps
+/// none by a newcomer) toward the allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
 /// keeps the newest by `(time, id)`), so one more record evicts the oldest
 /// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
 /// newcomers, so there is no oldest message to name. The desktop app runs the
