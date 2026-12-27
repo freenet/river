@@ -167,6 +167,8 @@ conversation out of history.
 - The event window is also how long a member who has never spoken stays in a
   busy room, since nothing else of theirs holds their place. Making it much
   smaller drops silent joiners sooner.
+- The windows do not shield a room from `max_members`: the authors of both can
+  together outnumber it, and that cap goes by invite depth, not by who spoke.
 
 ## The ban cap keeps bans in a fixed order
 

@@ -246,8 +246,8 @@ pub(crate) fn own_eviction_of(
     let mut key_indices = HashMap::new();
     for (idx, m) in held.into_iter().enumerate() {
         let id = m.id();
-        // Events (`join_event`, etc.) count toward the author's cap like actions,
-        // but are not visible text messages and must not trigger eviction warnings.
+        // An event (`join_event`, etc.) is not a visible text message and must not
+        // trigger eviction warnings. The room keeps none by a newcomer.
         let visible = !m.message.content.is_action()
             && !m.message.content.is_event()
             && !messages.is_deleted(&id);

@@ -499,10 +499,7 @@ pub fn install_test_hooks() {
                             now + std::time::Duration::from_millis(u64::from(i)),
                         ));
                     }
-                    // A full window drops its oldest messages as new ones arrive.
-                    let max = state.configuration.configuration.max_recent_messages;
-                    let extra = state.recent_messages.messages.len().saturating_sub(max);
-                    state.recent_messages.messages.drain(..extra);
+                    prune_to_cap(state);
                 })
             },
         )
@@ -1293,7 +1290,7 @@ pub fn install_test_hooks() {
                     let mut appended = false;
                     with_current_room_mut(|room, room_key| {
                         push_test_message(room, room_key, text, Delivery::Append);
-                        prune_to_cap(room);
+                        prune_to_cap(&mut room.room_state);
                         appended = true;
                     });
                     if appended {
@@ -1477,7 +1474,7 @@ pub fn install_test_hooks() {
                         crate::util::get_current_system_time(),
                     );
                     room.room_state.recent_messages.messages.push(message);
-                    prune_to_cap(room);
+                    prune_to_cap(&mut room.room_state);
                 });
             });
         })
@@ -1511,7 +1508,7 @@ pub fn install_test_hooks() {
                             );
                             room.room_state.recent_messages.messages.push(message);
                         }
-                        prune_to_cap(room);
+                        prune_to_cap(&mut room.room_state);
                     });
                 });
             },
@@ -1625,7 +1622,7 @@ pub fn install_test_hooks() {
                             Delivery::Append,
                         );
                     }
-                    prune_to_cap(room);
+                    prune_to_cap(&mut room.room_state);
                 });
             });
         })
@@ -3077,26 +3074,32 @@ fn deliver_timed(sk: &SigningKey, nickname: &str, messages: Vec<TimedMessage>) {
             .recent_messages
             .messages
             .extend(signed.into_iter().map(|(message, _)| message));
-        prune_to_cap(room);
+        prune_to_cap(&mut room.room_state);
     });
 }
 
-/// What a real arrival does once the room is at `max_recent_messages`: drain
-/// the oldest. Mirrors the room's `post_apply_cleanup` message cap
-/// (common/src/room_state.rs) — without this, the hooks grow the
+/// What a real arrival does once the room is at `max_recent_messages`: drop
+/// the oldest of its kind (join events have a window of their own). Mirrors the
+/// room's `post_apply_cleanup` message caps (common/src/room_state.rs) — without this, the hooks grow the
 /// message list unboundedly and the at-cap index-shift path (#505)
 /// is unreachable from the browser suite.
-fn prune_to_cap(room: &mut RoomData) {
-    let max = room
-        .room_state
-        .configuration
-        .configuration
-        .max_recent_messages;
-    let messages = &mut room.room_state.recent_messages.messages;
-    if messages.len() > max {
-        let excess = messages.len() - max;
-        messages.drain(0..excess);
-    }
+fn prune_to_cap(state: &mut river_core::room_state::ChatRoomStateV1) {
+    let max = state.configuration.configuration.max_recent_messages;
+    let non_events = state.recent_messages.non_event_count();
+    let messages = &mut state.recent_messages.messages;
+    let mut extra = non_events.saturating_sub(max);
+    let mut extra_events = (messages.len() - non_events)
+        .saturating_sub(river_core::room_state::message::max_recent_events(max));
+    messages.retain(|m| {
+        let extra = if m.message.content.is_event() {
+            &mut extra_events
+        } else {
+            &mut extra
+        };
+        let keep = *extra == 0;
+        *extra = extra.saturating_sub(1);
+        keep
+    });
 }
 
 /// Run `f` on the current room in ONE `ROOMS` mutation. It writes `ROOMS`, so
@@ -3190,7 +3193,7 @@ fn deliver(messages: impl IntoIterator<Item = (String, Delivery)>) {
         for (text, delivery) in messages {
             push_test_message(room, room_key, text, delivery);
         }
-        prune_to_cap(room);
+        prune_to_cap(&mut room.room_state);
     });
 }
 
