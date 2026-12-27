@@ -2094,10 +2094,16 @@ fn why_not_kept(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> String {
         return KEY_NOT_HERE.into();
     }
     let keeps = state.configuration.configuration.max_recent_messages;
-    let held = &state.recent_messages.messages;
-    if held.len() >= keeps
+    // Events have a window of their own, so only the other messages fill this one.
+    let held = state
+        .recent_messages
+        .messages
+        .iter()
+        .filter(|m| !m.message.content.is_event());
+    if held.clone().count() >= keeps
         && messages.iter().any(|m| {
-            held.first()
+            held.clone()
+                .next()
                 .is_none_or(|o| m.message.time <= o.message.time)
         })
     {

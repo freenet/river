@@ -42,7 +42,8 @@ pub struct MessagesV1 {
 /// The total order the `max_recent_messages` cap retains by: messages sort
 /// ascending on `(time, id)` and `post_apply_cleanup` keeps the newest
 /// `max_recent_messages` of those whose authors it keeps, so this key
-/// decides which of them survives a merge.
+/// decides which of them survives a merge. Events are capped apart from the
+/// rest, by the same key ([`max_recent_events`]).
 ///
 /// `id` breaks ties deterministically; without it two messages sharing a
 /// timestamp would order differently on different peers.
@@ -78,6 +79,11 @@ pub struct MessageOrderKey {
 /// and discards nothing, so its id set only grows. Each exchange therefore
 /// either grows a bounded set or strictly advances a bounded key: no cycles.
 ///
+/// Events and all other messages are two disjoint sets with a cap each, told
+/// apart by the message's own signed content, so sender and receiver always
+/// agree which set a message is in. Each set has its own horizon and the
+/// argument above holds for each alone.
+///
 /// Deliberately conservative — publishing the oldest HELD key rather than the
 /// exact post-merge cutoff means a peer may occasionally accept a message it
 /// then prunes, costing one extra round. The opposite error (an over-stated
@@ -111,18 +117,36 @@ pub enum RetentionHorizon {
 /// freenet/freenet-core#4857.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct MessagesSummary {
+    /// Every message held, events included.
     pub message_ids: BTreeSet<MessageId>,
+    /// The horizon of the messages that are not events.
     pub horizon: RetentionHorizon,
+    /// The horizon of the events.
+    pub event_horizon: RetentionHorizon,
 }
 
-/// One delta may carry `max(max_recent_messages, MIN_MESSAGES_DELTA_BOUND)`
-/// messages. See `MessagesV1::apply_delta`.
+/// How many events (joins) a room keeps beside its `max_recent_messages` other
+/// messages: half as many, rounded up, so any room that keeps messages has
+/// room for a join.
+///
+/// Events have a window of their own so that a burst of joins does not push
+/// the conversation out of the room. It is not small, because a member is kept
+/// only while something of theirs is held (`post_apply_cleanup`): a member who
+/// has not spoken stays in the room for as long as their join event does.
+pub fn max_recent_events(max_recent_messages: usize) -> usize {
+    max_recent_messages.div_ceil(2)
+}
+
+/// The floor of [`messages_work_bound`].
 const MIN_MESSAGES_DELTA_BOUND: usize = 1_000;
 
-/// The most NEW messages one delta may carry under `max_recent_messages`:
-/// `max(max_recent_messages, 1000)`. See `MessagesV1::apply_delta`.
+/// The most NEW messages one delta may carry under `max_recent_messages`: all
+/// that a room holds, events included, or 1000 if that is more. See
+/// `MessagesV1::apply_delta`.
 pub fn messages_work_bound(max_recent_messages: usize) -> usize {
-    max_recent_messages.max(MIN_MESSAGES_DELTA_BOUND)
+    max_recent_messages
+        .saturating_add(max_recent_events(max_recent_messages))
+        .max(MIN_MESSAGES_DELTA_BOUND)
 }
 
 impl ComposableState for MessagesV1 {
@@ -168,7 +192,7 @@ impl ComposableState for MessagesV1 {
 
     /// NOTE: unlike every other field in `ChatRoomStateV1`, this `summarize`
     /// READS `parent_state` (for `max_recent_messages`, which sizes the
-    /// retention horizon). Callers must pass the SUMMARIZING peer's own state,
+    /// retention horizons). Callers must pass the SUMMARIZING peer's own state,
     /// which is what `summarize_state` in the contract and every `merge` call
     /// site do. Passing a cheap `ChatRoomStateV1::default()` sentinel — as
     /// `room_synchronizer` used to — reads the DEFAULT cap instead of the
@@ -179,10 +203,11 @@ impl ComposableState for MessagesV1 {
         parent_state: &Self::ParentState,
         _parameters: &Self::Parameters,
     ) -> Self::Summary {
+        let max_recent_messages = parent_state.configuration.configuration.max_recent_messages;
         MessagesSummary {
             message_ids: self.messages.iter().map(|m| m.id()).collect(),
-            horizon: self
-                .retention_horizon(parent_state.configuration.configuration.max_recent_messages),
+            horizon: self.retention_horizon(max_recent_messages),
+            event_horizon: self.event_retention_horizon(max_recent_messages),
         }
     }
 
@@ -199,10 +224,17 @@ impl ComposableState for MessagesV1 {
     ) -> Option<Self::Delta> {
         // A message the receiver would prune the instant it applied it must
         // never be offered, or the pair loops forever re-sending it.
-        let retained_by_receiver = |m: &AuthorizedMessageV1| match &old_state_summary.horizon {
-            RetentionHorizon::Open => true,
-            RetentionHorizon::OldestRetained(oldest) => m.order_key() > *oldest,
-            RetentionHorizon::Closed => false,
+        let retained_by_receiver = |m: &AuthorizedMessageV1| {
+            let horizon = if m.message.content.is_event() {
+                &old_state_summary.event_horizon
+            } else {
+                &old_state_summary.horizon
+            };
+            match horizon {
+                RetentionHorizon::Open => true,
+                RetentionHorizon::OldestRetained(oldest) => m.order_key() > *oldest,
+                RetentionHorizon::Closed => false,
+            }
         };
 
         let delta: Vec<AuthorizedMessageV1> = self
@@ -270,8 +302,8 @@ impl ComposableState for MessagesV1 {
         if let Some(delta) = delta {
             // A bound on the compute work one delta can cause, not a room
             // rule: each message costs a signature check. A delta derived
-            // from a peer's held messages never exceeds that peer's
-            // `max_recent_messages`. A peer still holding more from before a
+            // from a peer's held messages never exceeds what that peer's
+            // caps keep. A peer still holding more from before a
             // big `max_recent_messages` reduction offers only messages above
             // this peer's retention horizon, and is refused at worst until it
             // receives the new configuration and trims its own set.
@@ -344,9 +376,10 @@ impl ComposableState for MessagesV1 {
                 .then_with(|| a.id().cmp(&b.id()))
         });
 
-        // The `max_recent_messages` cap is not applied here:
-        // `post_apply_cleanup` applies it after bans and pruning, keeping the
-        // newest by `(time, id)` among the messages whose authors it keeps,
+        // The caps (`max_recent_messages`, and `max_recent_events` for events)
+        // are not applied here: `post_apply_cleanup` applies them after bans
+        // and pruning, keeping the newest by `(time, id)` among the messages
+        // whose authors it keeps,
         // so a message of a member cleanup removes never takes a slot. That
         // truncation is what makes the merge non-monotonic, so it MUST stay
         // paired with the retention horizon that `summarize` publishes and
@@ -393,7 +426,8 @@ fn admissible_in_room(msg: &AuthorizedMessageV1, room: &ChatRoomStateV1) -> bool
 
 impl MessagesV1 {
     /// The [`RetentionHorizon`] this peer publishes for the given
-    /// `max_recent_messages`.
+    /// `max_recent_messages`, over its messages that are not events. Events
+    /// have their own ([`Self::event_retention_horizon`]).
     ///
     /// Computed as the MINIMUM held key rather than the exact post-prune
     /// cutoff, and only once the peer is at or over capacity. Two consequences
@@ -407,18 +441,44 @@ impl MessagesV1 {
     ///   full-state PUT could arrive unsorted; taking the min is correct either
     ///   way and avoids an out-of-bounds index.
     pub fn retention_horizon(&self, max_recent_messages: usize) -> RetentionHorizon {
-        if max_recent_messages == 0 {
+        self.horizon_of(false, max_recent_messages)
+    }
+
+    /// [`Self::retention_horizon`] over the events held, against
+    /// [`max_recent_events`].
+    pub fn event_retention_horizon(&self, max_recent_messages: usize) -> RetentionHorizon {
+        self.horizon_of(true, max_recent_events(max_recent_messages))
+    }
+
+    /// The horizon of the events, or of everything else, under `cap`.
+    fn horizon_of(&self, events: bool, cap: usize) -> RetentionHorizon {
+        if cap == 0 {
             return RetentionHorizon::Closed;
         }
-        if self.messages.len() < max_recent_messages {
+        let keys = || {
+            self.messages
+                .iter()
+                .filter(|m| m.message.content.is_event() == events)
+                .map(|m| m.order_key())
+        };
+        if keys().count() < cap {
             return RetentionHorizon::Open;
         }
-        match self.messages.iter().map(|m| m.order_key()).min() {
+        match keys().min() {
             Some(oldest) => RetentionHorizon::OldestRetained(oldest),
-            // Unreachable: len >= max_recent_messages >= 1 means non-empty.
+            // Unreachable: a count >= cap >= 1 means non-empty.
             // `Open` is the safe fallback (offers more, never drops).
             None => RetentionHorizon::Open,
         }
+    }
+
+    /// How many messages that are not events are held: what
+    /// `max_recent_messages` limits.
+    pub fn non_event_count(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| !m.message.content.is_event())
+            .count()
     }
 
     /// Rebuild the computed actions state by scanning all action messages.
@@ -1470,6 +1530,7 @@ mod tests {
         let open_summary = |ids: &[MessageId]| MessagesSummary {
             message_ids: ids.iter().cloned().collect(),
             horizon: RetentionHorizon::Open,
+            event_horizon: RetentionHorizon::Open,
         };
 
         // Test with partial old summary
