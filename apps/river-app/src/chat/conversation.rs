@@ -711,6 +711,29 @@ impl Chat {
         let plan = self.history_plan(room);
         plan.msg_to_group.get(msg_key).cloned()
     }
+
+    /// Whether the history row holding `msg_key` is among `rows`, the rows in view. Always true
+    /// for a room short enough that every row is kept drawn.
+    pub(super) fn history_row_in(
+        &self,
+        room: &Room,
+        msg_key: &str,
+        rows: Option<&std::ops::Range<usize>>,
+    ) -> bool {
+        if room.messages.len() + room.joins.len() <= VIRTUALIZE_HISTORY_THRESHOLD {
+            return true;
+        }
+        let plan = self.history_plan(room);
+        let (Some(rows), Some(first)) = (rows, plan.msg_to_group.get(msg_key)) else {
+            return false;
+        };
+        let key = format!("group-{first}");
+        plan.keys
+            .iter()
+            .take(rows.end)
+            .skip(rows.start)
+            .any(|k| *k == key)
+    }
 }
 
 fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
@@ -765,6 +788,10 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             )
             .virtual_rows_version(version)
             .virtual_rows_append_only()
+            .on_visible_rows(|s: &mut RiverApp, rows| {
+                s.chat.inbox.set_rows(rows);
+                false
+            })
     } else {
         let mut list = col()
             .key("history")
@@ -1563,6 +1590,13 @@ pub(super) fn text_button(
 
 fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit) -> El {
     let mut c = col().key(format!("msg-{}", m.key)).w_full().gap(5.0);
+    if m.author != room.me && room.is_for_me(m) {
+        // A mention counts as read once it was on screen (`Chat::read_mentions_on_screen`).
+        let (key, mounted) = (m.key.clone(), m.key.clone());
+        c = c
+            .on_mount(move |s: &mut RiverApp, _| s.chat.inbox.set_on_screen(&mounted, false))
+            .on_visible(move |s: &mut RiverApp, on, _| s.chat.inbox.set_on_screen(&key, on));
+    }
     // As the web UI: a quote of a message that is in the room jumps to it; a reply whose
     // target is not (pruned, deleted, moderated) says so and is not pressable. The web UI
     // shows no author or preview then either.

@@ -897,6 +897,19 @@ impl LiveRoom {
             me: me_id,
             me_full_id: me.map_or(0, |me| me.0.0),
             unread,
+            read_to: self
+                .stored
+                .last_read_message_id
+                .as_ref()
+                .filter(|id| message_ids.contains_key(id))
+                .map(message_key),
+            deleted: state
+                .recent_messages
+                .actions_state
+                .deleted
+                .iter()
+                .map(message_key)
+                .collect(),
             send_block: None,
             rejoin: None,
             not_member: false,

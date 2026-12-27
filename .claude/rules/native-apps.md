@@ -34,6 +34,17 @@ One dialog, opened by the gear in the room list header or Ctrl+, (Cmd+, on a Mac
 
 Linux Ctrl+Right/Ctrl+Delete follow Rune's word rule (start of the next word); an end-of-word override was tried (river#957, closed): it cannot scroll the caret into view nor match Rune's undo records from outside Rune; revisit when Rune has a forward-word-rule setting.
 
+## Inbox
+
+One dialog of two tabs, opened from the room list or with Ctrl+I (Cmd+I on a Mac): `src/chat/overview.rs`, scenes `chat-overview*` and `chat-inbox-mentions`. **Unread** lists direct-message threads and rooms with unread messages. **Mentions** lists single messages that mention the user or reply to them, read ones too, from the log in `src/chat/mentions.rs` (the web UI's is `ui/src/mentions_log.rs`, in the chat delegate; the two are not shared).
+
+- The log is filled by `InboxLog::scan` over every rooms update, not from `notify::arrivals`, which is silent for the first update after a start or a reconnect: the one that brings what came while the user was away.
+- A mention is read when it was on screen in a window in front, was opened from the inbox, or was marked read. Opening its room is not enough. On screen is Rune's `on_visible` on the message; a row a long history drops gets no "gone" report, so the visible row range is checked too, and only after a few frames with the current rooms (`SETTLE_FRAMES`).
+- An item leaves the log when its author deletes the message (`Room::deleted`), when the user leaves the room here, or past the newest 200. A message the room merely dropped (`max_recent_messages`) stays, with its text.
+- **How far each room was read** is kept beside it, as a message and its time, not a scroll offset (freenet/river#1066 is about restoring the scroll the same way). It is recorded only where the node is told (`Chat::report_room_read`), so what a window that was away never showed is unread after a restart. The unread count at start is the smaller of the node's and this one, and this one alone when the room no longer holds the message the node's position names.
+- Both are in `inbox.json` in the app's config directory (`src/rooms/inbox_store.rs`), mode 0600, per node address. It holds message text, private rooms' included. Snapshots and tests have no store.
+- `overview.rs` never reads a direct-message thread: its rows are drawn by `dm_view.rs` (`unread_dm_rows`), and a test checks it.
+
 ## Avatar colours
 
 `src/chat/avatar_hue.rs` gives every avatar its hue: a keyed hash of the member's `full_id` under a per-room salt, never of the view's own small member `id`, which moves when anyone joins or leaves (freenet/river#1295). The salt comes from 32 random bytes made at the first start (`load_avatar_seed`) and kept in base58 as `avatar_colour_seed` in the preferences file; it has no setting. It must never come from a signing key. A memoized row that draws an avatar must have the hue in its hash.

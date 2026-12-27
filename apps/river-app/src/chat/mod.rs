@@ -50,6 +50,7 @@ pub(crate) mod markdown;
 pub mod member_list;
 mod member_modal;
 mod mention;
+pub mod mentions;
 mod message_copy;
 pub mod model;
 pub(crate) mod name_tags;
@@ -556,8 +557,18 @@ pub struct Chat {
     flash: Option<search::Flash>,
     /// A drag that began on a reply's strip travelled past a click.
     reply_dragged: bool,
-    /// Whether the unread and mentions overview is open ([`overview`]).
+    /// Whether the inbox is open ([`overview`]).
     pub overview: bool,
+    /// The inbox's tab.
+    pub overview_tab: overview::Tab,
+    /// The mention shown whole in the inbox (room and message key), since its room no longer
+    /// holds it.
+    overview_expanded: Option<(String, String)>,
+    /// The composer had the keyboard when the inbox opened: closing it gives it back.
+    overview_restore: bool,
+    /// The Mentions & Replies log and how far each room was read, kept across restarts
+    /// ([`mentions`]).
+    pub inbox: mentions::InboxLog,
     /// A message to scroll to once the room it is in is on screen.
     reveal: Option<overview::Reveal>,
     /// Each room's scroll offset when it was left away from its end, and the one being restored.
@@ -866,7 +877,9 @@ impl Chat {
             return;
         }
         let (room_key, up_to) = (room.key.clone(), newest.key.clone());
+        let time = newest.time.min(self.now);
         self.read_sent.insert(room_key.clone(), up_to.clone());
+        self.inbox.note_read(&room_key, &up_to, time);
         // Not something the user asked for: it goes beside `outgoing`, not in it.
         let command = Command {
             room: room_key,
@@ -1017,6 +1030,10 @@ impl Chat {
             flash: None,
             reply_dragged: false,
             overview: false,
+            overview_tab: Default::default(),
+            overview_expanded: None,
+            overview_restore: false,
+            inbox: Default::default(),
             reveal: None,
             scroll_memory: Default::default(),
             reply_notices: Default::default(),
@@ -1276,8 +1293,20 @@ impl Chat {
         for room in &mut rooms {
             if let Some(mark) = self.read.get(&room.key) {
                 room.unread = mark.unread(room);
+            } else if let Some(mark) = self.inbox.read_mark(&room.key) {
+                // Read in an earlier run. The node's own position may be further on (read on
+                // another device), or gone with the message it named.
+                let here = mark.unread(room);
+                room.unread = match room.read_to {
+                    Some(_) => room.unread.min(here),
+                    None => here,
+                };
             }
         }
+        if self.full_list {
+            self.inbox.settle_leaving(&rooms);
+        }
+        self.inbox.scan(&self.rooms, &rooms, now);
         let first = !self.node_rooms_shown && !rooms.is_empty();
         self.reads_held = true;
         self.set_rooms(rooms);
@@ -1426,6 +1455,7 @@ impl Chat {
     fn select_room(&mut self, key: &str) {
         if key != self.selected {
             self.remember_scroll();
+            self.inbox.clear_on_screen();
         }
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return;
@@ -1784,6 +1814,7 @@ impl Chat {
             self.settings.in_section,
             self.dnd.settings.schedule.is_some(),
             self.overview,
+            self.overview_tab == overview::Tab::Mentions,
             self.discover.open,
             self.shortcuts_open,
             self.link_menu.is_some(),
@@ -2507,6 +2538,7 @@ impl Chat {
         }
         self.close_discover();
         self.close_switcher();
+        self.overview_restore = false;
         self.close_overview();
         self.close_shortcuts();
         self.close_dialog();
